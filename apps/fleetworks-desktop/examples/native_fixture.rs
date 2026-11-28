@@ -839,6 +839,21 @@ mod native {
         state.fixture_show_triage_notice();
     }
 
+    fn inbox_qa_explain_notification(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        let mut previous = QaTurn::queued(
+            "fixture-previous-turn".into(),
+            "fixture-previous-request".into(),
+            "Was the actor index rebuilding?".into(),
+        );
+        previous.state = QaTurnState::Answered;
+        previous.reply = Some("The actor index was rebuilding during the last check.".into());
+        previous.response_time_ms = Some(3_420);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(previous));
+        state.fixture_show_triage_job_notice();
+    }
+
     fn workstation_status(state: &mut State) {
         readiness_scenes::embedded_status_checks(state);
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
@@ -1043,6 +1058,10 @@ mod native {
                     inbox_qa_off(state, BackendKind::Remote);
                 }),
                 ("inbox-qa-ready", inbox_qa_ready),
+                (
+                    "inbox-qa-explain-notification",
+                    inbox_qa_explain_notification,
+                ),
                 ("inbox-qa-pending", |state| {
                     inbox_qa_turn(state, QaTurnState::Running, None, None);
                 }),

@@ -310,6 +310,8 @@ jobs:
             --scene inbox-qa-trace-matte \
             --scene inbox-qa-trace-reduced-motion \
             --scene inbox-qa-sources \
+            --scene jobs-assistant-explain \
+            --scene inbox-qa-explain-notification \
             --scene inbox-qa-stopped \
             --scene inbox-qa-evidence-expired \
             --scene inbox-qa-pack-missing \
@@ -323,6 +325,10 @@ jobs:
             --scene workstation-settings-assistant-pack-error \
             --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
             --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
+            --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
+            --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-explain-preview \
             --script "workstation-settings-assistant-pack-error=$scripts/workstation-settings-compute-scroll.json" \
             --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details \
             --size 1280x800 --size 640x480 --scale 1

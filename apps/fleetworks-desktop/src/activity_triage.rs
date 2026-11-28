@@ -12,7 +12,7 @@ use rune_kit::Kit;
 use crate::app::Load;
 use crate::app::Page;
 use crate::icons;
-use crate::inbox_qa::SourceOrigin;
+use crate::inbox_qa::ExplainOrigin;
 use crate::logs::ActivityTab;
 use crate::State;
 
@@ -58,12 +58,13 @@ impl State {
         self.permits_triage_source(&source).then_some(source)
     }
 
-    fn explain_notice_source(&self, notice_id: u64) -> Option<ChatSourceReference> {
+    fn explain_notice_source(&self, notice_id: u64) -> Option<(ChatSourceReference, &str)> {
         if !self.can_explain_activity() {
             return None;
         }
-        let source = self.notification_source(notice_id)?;
-        self.permits_triage_source(&source).then_some(source)
+        let (source, title) = self.notification_source(notice_id)?;
+        self.permits_triage_source(&source)
+            .then_some((source, title))
     }
 
     pub(crate) fn triage_job_is_shared(&self, id: &str) -> bool {
@@ -80,20 +81,19 @@ impl State {
     }
 }
 
-pub(crate) fn explain_notice_button(
-    state: &State,
-    notice_id: u64,
-    title: &str,
-    kit: &Kit,
-) -> Option<El> {
-    let source = state.explain_notice_source(notice_id)?;
-    let title = title.to_owned();
+pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) -> Option<El> {
+    let (source, _) = state.explain_notice_source(notice_id)?;
     Some(
         explain_icon(state, "Explain this notification in Assistant")
             .on_press_tx(move |state: &mut State, tx| {
-                if state.explain_notice_source(notice_id).as_ref() == Some(&source) {
-                    state.prefill_inbox_question(&source, &title, SourceOrigin::Notification, tx);
-                }
+                let Some((current, title)) = state
+                    .explain_notice_source(notice_id)
+                    .filter(|(current, _)| current == &source)
+                else {
+                    return;
+                };
+                let title = title.to_owned();
+                state.explain_inbox_source(&current, &title, ExplainOrigin::Notification, tx);
             })
             .build(kit)
             .key(format!("inbox-item-{notice_id}-explain")),
@@ -110,7 +110,7 @@ pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
                 };
                 if state.triage_job_source().as_ref() == Some(&source) {
                     let title = detail.job.title.clone();
-                    state.prefill_inbox_question(&source, &title, SourceOrigin::Selection, tx);
+                    state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
                 }
             })
             .build(kit)
@@ -124,7 +124,7 @@ fn explain_icon(state: &State, help: &str) -> IconButton {
         .control_size(ControlSize::Large)
         .label("Explain in Assistant")
         .help(help)
-        .disabled(!state.can_prefill_inbox_question())
+        .disabled(!state.can_start_inbox_explanation())
 }
 
 #[cfg(test)]
@@ -193,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn notice_icon_prefills_from_the_row_once_the_generator_is_ready() {
+    fn notice_icon_opens_a_fresh_explanation_once_the_generator_is_ready() {
         const EXPLAIN: &str = "inbox-item-1-explain";
         let mut initial = triage_state();
         initial.fixture_show_triage_notice();
@@ -216,20 +216,24 @@ mod tests {
         runtime.frame(0.9);
         press(&mut runtime, EXPLAIN, 1.0);
         let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("What happened with this readiness check?"));
+        assert!(!tree.contains("What happened with this readiness check?"));
         assert!(tree.contains("Attached evidence: Readiness · Actor search was unavailable"));
         assert!(tree.contains("Remove readiness source: Readiness · Actor search was unavailable"));
-        assert!(runtime.find("inbox-qa-attached-source").is_some());
+        assert!(runtime.find("inbox-qa-explain-inbox-icon").is_some());
+        assert!(runtime.find("inbox-qa-attached-source").is_none());
         assert!(runtime.find("inbox-item-1-detail").is_none());
         assert!(runtime.find("inbox-qa-exchange").is_none());
         assert_eq!(runtime.state.inbox.unread(), unread);
 
+        let question = "Did actor search recover?";
+        runtime.key(KeyEvent {
+            key: Key::Text(question.into()),
+            mods: Mods::default(),
+        });
+        runtime.frame(1.2);
         press(&mut runtime, "inbox-qa-clear-source", 1.25);
-        assert!(runtime.find("inbox-qa-attached-source").is_none());
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("What happened with this readiness check?"));
+        assert!(runtime.find("inbox-qa-explain-preview").is_none());
+        assert!(runtime.accessibility_json().to_string().contains(question));
     }
 
     fn private_job_state() -> State {
@@ -270,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn explain_private_job_prefills_the_composer_without_submitting() {
+    fn explain_private_job_opens_a_fresh_composer_without_submitting() {
         let mut initial = private_job_state();
         initial.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
         let mut runtime = runtime(initial);
@@ -290,8 +294,9 @@ mod tests {
 
         press(&mut runtime, JOB_EXPLAIN, 0.5);
         let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("What happened with this job?"));
+        assert!(!tree.contains("What happened with this job?"));
         assert!(tree.contains("Attached evidence: Job · Actor index"));
+        assert!(runtime.find("inbox-qa-explain-job-icon").is_some());
         assert!(runtime.find("inbox-qa-exchange").is_none());
 
         runtime.key(KeyEvent {

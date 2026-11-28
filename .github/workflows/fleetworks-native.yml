@@ -189,7 +189,7 @@ jobs:
             --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
             --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
             --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
-            --scene inbox-qa-sources \
+            --scene inbox-qa-sources --scene jobs-assistant-explain --scene inbox-qa-explain-notification \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
             --scene inbox-qa-sandbox-unsupported \
@@ -199,6 +199,10 @@ jobs:
             --scene workstation-settings-assistant-pack-error \
             --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
             --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
+            --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
+            --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-explain-preview \
             --size 1280x800 --size 640x480 --scale 1
       - name: Select the exact Inbox QA pack for this Mac
         if: inputs.inbox-qa

@@ -270,15 +270,17 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 detail.job.state = response.receipt.state.clone();
                 detail.job.phase = detail.job.state.clone();
                 let paused = detail.job.state == "paused";
-                detail.job.can_cancel = paused;
+                let resumed =
+                    response.receipt.action == JobAction::Resume && detail.job.state == "queued";
+                detail.job.can_cancel = paused || resumed;
                 detail.job.can_resume = paused;
                 detail.job.can_retry = false;
                 detail.job.can_stop = false;
                 detail.job.stop_pauses = false;
                 detail.job.can_delete = false;
-                detail.job.activity_actions_available = paused;
-                detail.activity_actions_available = paused;
-                detail.job.action_reason_code = if paused {
+                detail.job.activity_actions_available = detail.job.can_cancel;
+                detail.activity_actions_available = detail.job.activity_actions_available;
+                detail.job.action_reason_code = if detail.job.activity_actions_available {
                     "supported"
                 } else {
                     "operation_or_state_not_supported"

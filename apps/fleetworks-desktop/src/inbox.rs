@@ -745,8 +745,12 @@ impl State {
         self.inbox.open = true;
     }
 
-    #[cfg(test)]
-    pub(crate) fn fixture_show_triage_job_notice(&mut self) {
+    /// Open a synthetic private job notification with an authorized human-facing job name.
+    #[doc(hidden)]
+    pub fn fixture_show_triage_job_notice(&mut self) {
+        if !self.fixture {
+            return;
+        }
         let id = "fixture-failed-job".to_owned();
         self.inbox.record_known_job(id.clone(), "running".into());
         self.inbox.observe_job_update(
@@ -774,7 +778,10 @@ impl State {
         }
     }
 
-    pub(crate) fn notification_source(&self, notice_id: u64) -> Option<ChatSourceReference> {
+    pub(crate) fn notification_source(
+        &self,
+        notice_id: u64,
+    ) -> Option<(ChatSourceReference, &str)> {
         if !self.inbox.open {
             return None;
         }
@@ -782,14 +789,18 @@ impl State {
         if !self.inbox.expanded.contains(&item.topic) {
             return None;
         }
-        let (kind, id) = match &item.topic {
-            Topic::Readiness(id) => (ChatSourceKind::Readiness, id.as_str().to_owned()),
+        let (kind, id, title) = match &item.topic {
+            Topic::Readiness(id) => (
+                ChatSourceKind::Readiness,
+                id.as_str().to_owned(),
+                &item.title,
+            ),
             Topic::Job(id) if item.private_job && !self.triage_job_is_shared(id) => {
-                (ChatSourceKind::Job, id.clone())
+                (ChatSourceKind::Job, id.clone(), &item.group_title)
             }
             _ => return None,
         };
-        ChatSourceReference::new(kind, id).ok()
+        Some((ChatSourceReference::new(kind, id).ok()?, title))
     }
 
     /// Fold the current authorized activity and readiness snapshots into the Inbox.
@@ -1452,10 +1463,7 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
                 .child(trigger)
                 .children(action)
                 .children(crate::activity_triage::explain_notice_button(
-                    state,
-                    id,
-                    &item.title,
-                    kit,
+                    state, id, kit,
                 ))
                 .children(item.job_notice.as_ref().map(|_| {
                     delete_job_notice_button(id, state.inbox.history.deleting.is_some(), kit)

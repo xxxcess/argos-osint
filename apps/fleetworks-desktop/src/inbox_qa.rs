@@ -90,6 +90,8 @@ const TRANSCRIPT_HEADER: &str = "inbox-qa-transcript-header";
 const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
 const PREVIOUS_EXCHANGE_USED: &str = "inbox-qa-previous-exchange-used";
+const EXPLAIN_PREVIEW: &str = "inbox-qa-explain-preview";
+const EXPLAIN_SOURCE_ROW: &str = "inbox-qa-explain-source-row";
 const SETTINGS_CARD: &str = "inbox-qa-settings-card";
 const SETTINGS_STATUS: &str = "inbox-qa-settings-status";
 const SETTINGS_ERROR: &str = "inbox-qa-settings-error";
@@ -240,14 +242,21 @@ impl HistoryDirection {
     }
 }
 
-pub(crate) enum SourceOrigin {
-    Selection,
+#[derive(Clone, Copy)]
+pub(crate) enum ExplainOrigin {
+    Job,
     Notification,
+}
+
+#[derive(Clone, Copy)]
+enum SourceOrigin {
+    Selection,
+    Explain(ExplainOrigin),
 }
 
 struct SelectedSource {
     reference: ChatSourceReference,
-    label: String,
+    title: String,
     origin: SourceOrigin,
 }
 
@@ -306,6 +315,14 @@ impl Default for InboxQa {
 }
 
 impl InboxQa {
+    fn explanation(&self) -> Option<(&SelectedSource, ExplainOrigin)> {
+        let source = self.source.as_ref()?;
+        let SourceOrigin::Explain(origin) = source.origin else {
+            return None;
+        };
+        Some((source, origin))
+    }
+
     fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
         // A composer request retains its attachment across transport retries.
         if origin == SubmissionOrigin::Composer {
@@ -873,7 +890,7 @@ impl State {
             })
     }
 
-    pub(crate) fn can_prefill_inbox_question(&self) -> bool {
+    pub(crate) fn can_start_inbox_explanation(&self) -> bool {
         self.supports_workstation_triage()
             && self.inbox_qa_visible()
             && self.inbox_generator_ready()
@@ -882,38 +899,49 @@ impl State {
             && self.inbox_qa.active().is_none()
     }
 
-    pub(crate) fn prefill_inbox_question(
+    pub(crate) fn explain_inbox_source(
         &mut self,
         source: &ChatSourceReference,
         name: &str,
-        origin: SourceOrigin,
+        origin: ExplainOrigin,
         tx: &mut Tx,
     ) {
-        if !self.can_prefill_inbox_question() {
+        if !self.can_start_inbox_explanation()
+            || !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
+        {
             return;
         }
-        let prompt = match source.kind {
-            ChatSourceKind::Job => "What happened with this job?",
-            ChatSourceKind::Readiness => "What happened with this readiness check?",
-            _ => return,
-        };
-        if !self.inbox.open && source.kind == ChatSourceKind::Job && !self.has_active_confirmation()
+        if !self.inbox.open
+            && matches!(origin, ExplainOrigin::Job)
+            && source.kind == ChatSourceKind::Job
+            && !self.has_active_confirmation()
         {
             self.open_inbox_from(crate::activity_triage::JOB_EXPLAIN);
         }
         if !self.inbox.open {
             return;
         }
-        if self.inbox_qa.draft.text.trim().is_empty() {
-            self.inbox_qa.draft = TextEdit::new(prompt);
-        }
+        self.inbox_qa.draft = TextEdit::new("");
         self.inbox_qa.source = Some(SelectedSource {
             reference: source.clone(),
-            label: format!("{} · {name}", citation_kind(source.kind)),
-            origin,
+            title: name.trim().to_owned(),
+            origin: SourceOrigin::Explain(origin),
         });
         self.inbox_qa.status = None;
+        self.inbox_qa.reset_transcript_view();
+        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
         tx.focus(COMPOSER, true);
+    }
+
+    fn clear_inbox_qa_source(&mut self, tx: &mut Tx) {
+        if self.inbox_qa.explanation().is_some() {
+            tx.scroll_to_y(
+                crate::inbox::SCROLL,
+                self.inbox_qa.reply_scroll_offset.get(),
+            );
+        }
+        self.inbox_qa.source = None;
+        tx.focus(COMPOSER, tx.focus_visible());
     }
 
     fn can_send_inbox_qa(&self) -> bool {
@@ -1311,7 +1339,10 @@ impl State {
     ) -> bool {
         let dispatched = self.dispatch_inbox_qa(Request::Submit(request.clone()));
         // Runtime tests replace transport with an explicit admission reply.
-        if !dispatched && !(cfg!(test) && self.fixture && origin == SubmissionOrigin::NextRoute) {
+        let simulated = cfg!(test)
+            && self.fixture
+            && (origin == SubmissionOrigin::NextRoute || self.inbox_qa.explanation().is_some());
+        if !dispatched && !simulated {
             return false;
         }
         self.inbox_qa.begin_submission(request, origin);
@@ -1340,7 +1371,10 @@ impl State {
         };
         if source.is_some_and(|source| {
             source.reference.kind == ChatSourceKind::Job
-                && matches!(source.origin, SourceOrigin::Notification)
+                && matches!(
+                    source.origin,
+                    SourceOrigin::Explain(ExplainOrigin::Notification)
+                )
         }) && has_feature(QA_JOB_NOTIFICATION_LOGS_FEATURE)
         {
             request.with_job_notification()
@@ -2188,6 +2222,83 @@ fn response_time(milliseconds: u64, kit: &Kit) -> El {
         )
 }
 
+fn explanation_preview(
+    source: &SelectedSource,
+    origin: ExplainOrigin,
+    min_height: f32,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let (glyph, glyph_key) = match origin {
+        ExplainOrigin::Job => (&icons::JOBS, "inbox-qa-explain-job-icon"),
+        ExplainOrigin::Notification => (&icons::INBOX, "inbox-qa-explain-inbox-icon"),
+    };
+    let kind = citation_kind(source.reference.kind);
+    let (title, label) = if source.title.is_empty() {
+        (kind, kind.to_owned())
+    } else {
+        (source.title.as_str(), format!("{kind} · {}", source.title))
+    };
+    let avatar = material::glass_control(
+        rune::row()
+            .key("inbox-qa-explain-avatar")
+            .size(46.0, 46.0)
+            .center()
+            .radius(23.0)
+            .a11y_hidden()
+            .child(
+                rune::icon(glyph, 20.0)
+                    .key(glyph_key)
+                    .color(StatusTone::Accent.fg()),
+            ),
+        preferences,
+    );
+    let name = rune::row()
+        .role("group")
+        .label(format!("Attached evidence: {label}"))
+        .shrink()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            rune::icon(&icons::PAPERCLIP, 14.0)
+                .color(kit.c.icon_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            rune::text(title)
+                .font(kit.ty.ui_medium)
+                .color(kit.c.std_text)
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        );
+    rune::col()
+        .key(EXPLAIN_PREVIEW)
+        .w_full()
+        .min_h(min_height)
+        .center()
+        .gap(6.0)
+        .transition(rune::Transition::none())
+        .child(avatar)
+        .child(
+            rune::row()
+                .key(EXPLAIN_SOURCE_ROW)
+                .max_w(264.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(name)
+                .child(remove_source_button(
+                    source.reference.kind,
+                    &label,
+                    false,
+                    kit,
+                )),
+        )
+}
+
 pub(crate) fn exchange(
     state: &State,
     kit: &Kit,
@@ -2198,6 +2309,15 @@ pub(crate) fn exchange(
         return None;
     }
     let qa = &state.inbox_qa;
+    if let Some((source, origin)) = qa.explanation() {
+        return Some(explanation_preview(
+            source,
+            origin,
+            min_height,
+            kit,
+            preferences,
+        ));
+    }
     let browsing = state.browsed_inbox_qa_turn().is_some();
     let pending = qa.pending.as_ref().filter(|_| !browsing);
     let displayed_turn = state.displayed_inbox_qa_turn();
@@ -2329,18 +2449,18 @@ pub(crate) fn exchange(
 }
 
 pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -> El {
-    let tracing = state.displayed_trace_open();
+    let separate_view = state.displayed_trace_open() || state.inbox_qa.explanation().is_some();
     let scroll = rune::col()
         .key(crate::inbox::SCROLL)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec {
-            stick_bottom: !tracing,
+            stick_bottom: !separate_view,
         })
         .scroll_anchor()
         .child(rune::col().w_full().padding(padding).children(chat));
-    if tracing {
+    if separate_view {
         return scroll;
     }
     let scroll = scroll.on_at_bottom(|state: &mut State, at_bottom| {
@@ -2355,7 +2475,9 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
 
 pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
     let displayed_turn = state.displayed_inbox_qa_turn();
-    if displayed_turn.is_none() && state.inbox_qa.pending.is_none() {
+    if state.inbox_qa.explanation().is_some()
+        || (displayed_turn.is_none() && state.inbox_qa.pending.is_none())
+    {
         return None;
     }
     let (context_label, context_usage) = if state.displayed_trace_open() {
@@ -2399,6 +2521,9 @@ pub(crate) fn transcript_footer(
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> Option<El> {
+    if state.inbox_qa.explanation().is_some() {
+        return None;
+    }
     let displayed_turn = state.displayed_inbox_qa_turn();
     let has_exchange = displayed_turn.is_some() || state.inbox_qa.pending.is_some();
     let attachment = source_control(state, kit, preferences);
@@ -2525,6 +2650,17 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     footer_layer(content.child(message_row), preferences)
 }
 
+fn remove_source_button(kind: ChatSourceKind, label: &str, disabled: bool, kit: &Kit) -> El {
+    let kind = citation_kind(kind).to_lowercase();
+    transcript_icon(kit.glyph.close)
+        .label(format!("Remove {kind} source: {label}"))
+        .help(format!("Remove attached evidence: {label}"))
+        .disabled(disabled)
+        .on_press_tx(State::clear_inbox_qa_source)
+        .build(kit)
+        .key("inbox-qa-clear-source")
+}
+
 fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
     let ready = state.inbox_generator_ready();
     let qa = &state.inbox_qa;
@@ -2533,18 +2669,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
     }
     let disabled = !ready || qa.composer_submission_pending();
     if let Some(source) = &qa.source {
-        let label = &source.label;
-        let kind = citation_kind(source.reference.kind).to_lowercase();
-        let remove = transcript_icon(kit.glyph.close)
-            .label(format!("Remove {kind} source: {label}"))
-            .help(format!("Remove attached evidence: {label}"))
-            .disabled(disabled)
-            .on_press_tx(|state: &mut State, tx| {
-                state.inbox_qa.source = None;
-                tx.focus(COMPOSER, tx.focus_visible());
-            })
-            .build(kit)
-            .key("inbox-qa-clear-source");
+        let label = &source.title;
         return Some(material::glass_control(
             rune::row()
                 .key("inbox-qa-attached-source")
@@ -2572,7 +2697,12 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
                         .truncate()
                         .a11y_hidden(),
                 )
-                .child(remove),
+                .child(remove_source_button(
+                    source.reference.kind,
+                    label,
+                    disabled,
+                    kit,
+                )),
             preferences,
         ));
     }
@@ -2586,7 +2716,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
             .on_press_tx(move |state: &mut State, tx| {
                 state.inbox_qa.source = Some(SelectedSource {
                     reference: source.clone(),
-                    label: current.label.clone(),
+                    title: current.label.clone(),
                     origin: SourceOrigin::Selection,
                 });
                 tx.focus(COMPOSER, tx.focus_visible());
@@ -3049,7 +3179,7 @@ mod tests {
                         "actor_catalog".into(),
                     )
                     .unwrap(),
-                    label: "Actor catalog".into(),
+                    title: "Actor catalog".into(),
                     origin: SourceOrigin::Selection,
                 });
                 state.fixture = false;
@@ -3354,51 +3484,172 @@ mod tests {
     }
 
     #[test]
-    fn job_notice_explain_opts_in_once_and_preserves_the_retry_payload() {
-        let mut runtime = qa_drawer((640.0, 480.0), None);
-        runtime.update(|state, _| {
-            state.inbox = crate::inbox::Inbox::default();
-            state.fixture_show_triage_job_notice();
-            let capabilities = state.connection.capabilities.as_mut().unwrap();
-            capabilities.features.push(QA_TRIAGE_FEATURE.into());
-        });
-        press_disclosure(&mut runtime, "inbox-item-1-explain", 1.0);
-        assert_eq!(
-            runtime.state.inbox_qa.draft.text,
-            "What happened with this job?"
-        );
-        let prepare = |state: &State, request_id: &str| {
-            state
-                .inbox_question_request(
-                    request_id.into(),
-                    state.registration.context.as_ref().unwrap(),
-                    &state.inbox_qa.draft.text,
-                )
-                .unwrap()
-        };
-        let legacy = prepare(&runtime.state, "fixture-job-notice");
-        assert!(!legacy.job_notification);
-        assert_eq!(legacy.source.as_ref().unwrap().id, "fixture-failed-job");
+    fn explain_replaces_the_exchange_until_a_fresh_sourced_submission() {
+        const JOB_ID: &str = "fixture-failed-job";
+        const QUESTION: &str = "Did the indexing job finish?";
+        const UNSENT: &str = "Question from before opening Explain";
+        const SEND: &str = "inbox-qa-send";
+        const CLEAR: &str = "inbox-qa-clear-source";
+        for (size, origin, glyph) in [
+            (
+                (640.0, 480.0),
+                ExplainOrigin::Job,
+                "inbox-qa-explain-job-icon",
+            ),
+            (
+                (1280.0, 800.0),
+                ExplainOrigin::Notification,
+                "inbox-qa-explain-inbox-icon",
+            ),
+        ] {
+            let mut previous = turn(QaTurnState::Answered, 3);
+            previous.reply = Some("Actor search was unavailable earlier. ".repeat(90));
+            let mut runtime = qa_drawer(size, Some(previous));
+            runtime.update(|state, tx| {
+                state.inbox = crate::inbox::Inbox::default();
+                state.fixture_show_triage_job_notice();
+                state.inbox_qa.draft = TextEdit::new(UNSENT);
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .push(QA_TRIAGE_FEATURE.into());
+                tx.scroll_to_y(crate::inbox::SCROLL, 22.0);
+            });
+            runtime.frame(0.75);
+            assert!(runtime.find(REPLY).is_some());
+            assert!(runtime.find(CONTEXT_DIAL).is_some());
+            let before = runtime.state.inbox_qa.reply_scroll_offset.get();
+            assert!((before - 22.0).abs() < 1.0);
 
-        runtime.update(|state, _| {
-            state
-                .connection
-                .capabilities
-                .as_mut()
-                .unwrap()
-                .features
-                .push(QA_JOB_NOTIFICATION_LOGS_FEATURE.into());
-            let submitted = prepare(state, "fixture-job-notice");
-            assert!(submitted.job_notification);
-            assert_eq!(submitted.source, legacy.source);
-            state
+            let open = |runtime: &mut Runtime<State>, now| match origin {
+                ExplainOrigin::Job => {
+                    runtime.update(|state, tx| {
+                        state.inbox.close();
+                        let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into())
+                            .expect("fixture job reference");
+                        state.explain_inbox_source(&source, "Fixture job", origin, tx);
+                        // Match the settings and history refresh that completes on open.
+                        state.inbox_qa.resume = false;
+                    });
+                    runtime.frame(now);
+                }
+                ExplainOrigin::Notification => {
+                    press_disclosure(runtime, "inbox-item-1-explain", now)
+                }
+            };
+            open(&mut runtime, 1.0);
+            runtime.frame(0.25);
+            assert_eq!(runtime.state.inbox_qa.draft.text, "");
+            assert!(runtime.state.inbox_qa.draft.focused);
+            assert!(runtime.state.inbox_qa.pending.is_none());
+            assert!(runtime.find(glyph).is_some());
+            for key in [
+                REPLY,
+                TRANSCRIPT_HEADER,
+                TRANSCRIPT_FOOTER,
+                "inbox-qa-attached-source",
+            ] {
+                assert!(runtime.find(key).is_none(), "{key} remained during Explain");
+            }
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Attached evidence: Job · Fixture job"));
+            assert!(!tree.contains("Attached evidence: Job · Job failed"));
+            assert!(runtime.find("inbox-filter").is_some());
+            let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
+            let avatar = runtime.presented("inbox-qa-explain-avatar").unwrap().0;
+            let row = runtime.presented(EXPLAIN_SOURCE_ROW).unwrap().0;
+            let mid_x = scroll[0] + scroll[2] / 2.0;
+            assert!((avatar[0] + avatar[2] / 2.0 - mid_x).abs() < 1.0);
+            assert!((row[0] + row[2] / 2.0 - mid_x).abs() < 1.0);
+            assert!(avatar[1] + avatar[3] <= row[1]);
+            assert!((avatar[1] + row[1] + row[3] - 2.0 * scroll[1] - scroll[3]).abs() < 2.0);
+            assert!(avatar[1] >= scroll[1] - 0.5);
+            assert!(row[1] + row[3] <= scroll[1] + scroll[3] + 0.5);
+
+            runtime.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            assert!(
+                runtime.find(EXPLAIN_PREVIEW).is_some(),
+                "an empty send hid Explain"
+            );
+            let type_question = |runtime: &mut Runtime<State>| {
+                runtime.key(KeyEvent {
+                    key: Key::Text(QUESTION.into()),
+                    mods: Mods::default(),
+                });
+                runtime.frame(0.25);
+                assert_eq!(runtime.state.inbox_qa.draft.text, QUESTION);
+            };
+            type_question(&mut runtime);
+            press_disclosure(&mut runtime, CLEAR, 1.5);
+            runtime.frame(0.25);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert!(runtime.find(REPLY).is_some());
+            assert!(runtime.find(CONTEXT_DIAL).is_some());
+            assert!((runtime.state.inbox_qa.reply_scroll_offset.get() - before).abs() < 1.0);
+            assert_eq!(runtime.state.inbox_qa.draft.text, QUESTION);
+
+            open(&mut runtime, 2.0);
+            assert_eq!(runtime.state.inbox_qa.draft.text, "");
+            type_question(&mut runtime);
+            let prepare = |state: &State, request_id: &str| {
+                state
+                    .inbox_question_request(
+                        request_id.into(),
+                        state.registration.context.as_ref().unwrap(),
+                        QUESTION,
+                    )
+                    .unwrap()
+            };
+            let legacy = prepare(&runtime.state, "legacy-job-notice");
+            assert!(!legacy.job_notification);
+            runtime.update(|state, _| {
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .push(QA_JOB_NOTIFICATION_LOGS_FEATURE.into());
+            });
+            runtime.frame(0.25);
+            let (x, y) = runtime.find(SEND).expect("visible Send action");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.25);
+            let request = &runtime
+                .state
                 .inbox_qa
-                .begin_submission(submitted.clone(), SubmissionOrigin::Composer);
-            assert_eq!(state.inbox_qa.pending.as_ref().unwrap().request, submitted);
-            let follow_up = prepare(state, "fixture-job-follow-up");
+                .pending
+                .as_ref()
+                .expect("dispatched request")
+                .request;
+            let source = request.source.as_ref().expect("retained job attachment");
+            assert_eq!(request.source, legacy.source);
+            assert_eq!(source.kind, ChatSourceKind::Job);
+            assert_eq!(source.id, JOB_ID);
+            assert_eq!(request.question, QUESTION);
+            assert_eq!(
+                request.job_notification,
+                matches!(origin, ExplainOrigin::Notification)
+            );
+
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert!(runtime.find(QUESTION_ROW).is_some());
+            assert!(runtime.find(ANSWER_ROW).is_some());
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains(QUESTION));
+            assert!(tree.contains("Queued"));
+            let follow_up = prepare(&runtime.state, "fixture-job-follow-up");
             assert!(follow_up.source.is_none());
             assert!(!follow_up.job_notification);
-        });
+        }
     }
 
     #[test]

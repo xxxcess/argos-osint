@@ -5,6 +5,9 @@
 //! response instructions. The companion supplies only the retained context authorized for
 //! the current turn.
 
+#[path = "qa_calculation.rs"]
+pub mod qa_calculation;
+
 use std::collections::BTreeSet;
 use std::io;
 
@@ -605,7 +608,7 @@ impl QaWorkerPlan {
     /// Derive the approved Writing reply from the result committed in Thinking.
     #[must_use]
     pub fn calculated_reply(&self, question: &str, thinking: &QaWorkerThinking) -> Option<String> {
-        let calculation = crate::qa_calculation::calculate(question)?;
+        let calculation = qa_calculation::calculate(question)?;
         let equation = calculation.equation();
         if self.note != equation
             || (thinking.text != equation

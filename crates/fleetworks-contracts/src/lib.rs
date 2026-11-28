@@ -14,7 +14,6 @@ pub mod embedded_resources;
 pub mod ipc;
 pub mod operational_logs;
 pub mod pairing;
-pub mod qa_calculation;
 pub mod qa_worker;
 pub mod readiness;
 pub mod search;
@@ -36,6 +35,7 @@ pub use ipc::IpcPayload;
 pub use ipc::LocalIpcClient;
 pub use ipc::LocalIpcTransport;
 pub use ipc::ShutdownAck;
+pub use qa_worker::qa_calculation;
 
 use serde::{Deserialize, Serialize};
 

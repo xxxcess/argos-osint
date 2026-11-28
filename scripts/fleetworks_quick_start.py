@@ -893,7 +893,7 @@ def main():
                         help="Build only the desktop in the shared Cargo cache and reuse the verified companion")
     parser.add_argument("--start-embedded", action="store_true",
                         help="Select and start Embedded through the app's macOS accessibility controls")
-    parser.add_argument("--inbox-artifact", type=int, help="Install a verified offline Inbox model pack")
+    parser.add_argument("--inbox-artifact", type=int, help="Install a verified Assistant pack for an app without bundled support")
     parser.add_argument("--no-inbox-sync", action="store_true", help="Skip automatic Inbox pack synchronization")
     parser.add_argument("--output", type=Path,
                         help="Managed bundle directory (default: target/native/<platform>/<profile>)")
@@ -942,6 +942,8 @@ def main():
             stopped = bundle_pid(app) is None
             manifest = read_receipt(output / native.NATIVE_MANIFEST)
             bundled_inbox = "inbox_qa_pack" in manifest
+            require(not bundled_inbox or args.inbox_artifact is None,
+                    "This app already includes verified Assistant support. Use --inbox-artifact with an unbundled app.")
             automatic = (stopped and not bundled_inbox
                          and not args.no_inbox_sync and args.inbox_artifact is None)
             prelaunch = stopped and state.is_dir()

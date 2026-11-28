@@ -17,7 +17,7 @@ import time
 
 from fleetworks_local_backend_smoke import check_zero_bound_sockets, resolve_companion_binary
 from fleetworks_qa_pack import install_gated_fixture
-from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB
+from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB, bundled_inbox_worker
 
 GATEWAY_QUESTION = "Is the gateway ready?"
 MEMORY_QUESTION = "What is the current memory usage ?"
@@ -87,13 +87,16 @@ def install_gated_pack(home, args):
     return worker, pointer, digests
 
 
-def companion_proxy(home, app):
+def companion_proxy(home, app, pack_override=None):
     proxy = home / "argos-api-host"
     journal = home / "qa-ipc-journal.jsonl"
     observer = Path(__file__).resolve().with_name("fleetworks_qa_ipc_observer.py")
     # The real launcher strips ambient settings before starting the fixture proxy.
-    command = ["/usr/bin/env", f"FLEETWORKS_QA_MEMORY_MIB={FIXTURE_MODEL_MEMORY_MIB}",
-               "/usr/bin/python3", "-B", str(observer), str(resolve_companion_binary(app=app)), str(journal)]
+    command = ["/usr/bin/env", f"FLEETWORKS_QA_MEMORY_MIB={FIXTURE_MODEL_MEMORY_MIB}"]
+    if pack_override is not None:
+        command += [f"FLEETWORKS_QA_PACK_ROOT={pack_override['root']}",
+                    f"FLEETWORKS_QA_MANIFEST_SHA256={pack_override['manifest_sha256']}"]
+    command += ["/usr/bin/python3", "-B", str(observer), str(resolve_companion_binary(app=app)), str(journal)]
     proxy.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
     proxy.chmod(0o700)
     return proxy, journal
@@ -385,10 +388,11 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     subprocess.run(["scrot", "--overwrite", str(output / "workstation-actor-seed-confirmation.png")],
                    check=True, timeout=5)
     button("maintenance-cancel")
-    state = home / ".fleetworks/local-backend/embedded"
-    fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w") as file:
-        json.dump(pointer, file)
+    if pointer is not None:
+        state = home / ".fleetworks/local-backend/embedded"
+        fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as file:
+            json.dump(pointer, file)
     button("nav-workstation")
     button("open-workstation-settings")
     button("settings-category-connection", "Connection")
@@ -944,7 +948,8 @@ def main():
         runtime = home / "run"
         runtime.mkdir(mode=0o700)
         worker, pointer, digests = install_gated_pack(home, args)
-        proxy, journal = companion_proxy(home, args.app)
+        has_bundled_pack = bundled_inbox_worker(args.app, digests) is not None
+        proxy, journal = companion_proxy(home, args.app, pointer if has_bundled_pack else None)
         environment = {**os.environ, "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
                        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state")}
@@ -955,7 +960,8 @@ def main():
         with subprocess.Popen([str(args.app.resolve() / "bin/fleetworks-desktop"), "--diagnostic",
                                "--local-backend-bin", str(proxy)], env=environment) as app:
             try:
-                test_window(app, pyatspi.Registry, pyatspi, home, worker, pointer, digests, journal, output)
+                test_window(app, pyatspi.Registry, pyatspi, home, worker,
+                            None if has_bundled_pack else pointer, digests, journal, output)
             except Exception as error:
                 try:
                     retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)

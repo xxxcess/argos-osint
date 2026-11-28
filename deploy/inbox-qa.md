@@ -2,13 +2,13 @@
 
 Inbox Assistant starts Off. In an Embedded workstation, turn on **Backend inference**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
 
-GPT-2 Small runs Thinking and Writing on one resident worker. In Workstation Settings → Connection, **Backend inference** controls startup and shows the active model or a pack problem. Existing Decision preferences are accepted for compatibility.
+GPT-2 Small runs Thinking and Writing on one resident worker. In Workstation Settings → Connection, **Backend inference** controls startup and shows readiness or a pack problem. Existing Decision preferences are accepted for compatibility.
 
 Workstation Status keeps its deterministic warnings and diagnostic checks available during startup and when inference is off.
 
 ## Verified offline packs
 
-Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Backend inference** to start Assistant. The companion verifies the included files and loads them directly from the package.
+Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Backend inference** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
 
 For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 

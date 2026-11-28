@@ -180,11 +180,6 @@ pub(crate) fn availability_reason(error: &anyhow::Error) -> QaAvailabilityReason
         .map_or(QaAvailabilityReason::WorkerStartFailed, |failure| failure.0)
 }
 
-fn invalid_installed_pack(error: &anyhow::Error) -> bool {
-    availability_reason(error) == QaAvailabilityReason::PackInvalid
-        && error.downcast_ref::<PackSource>() != Some(&PackSource::Bundled)
-}
-
 fn pack_pointer_error(error: anyhow::Error) -> anyhow::Error {
     let reason = if pointer_missing(&error) {
         QaAvailabilityReason::PackMissing
@@ -387,25 +382,13 @@ impl QaWorkerSupervisor {
         &self,
         candidate: PackCandidate,
         target: QaModelTarget,
-        allow_bundled: bool,
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<(WorkerSession, PackCandidate)> {
-        let mut verified = self.verify_candidate(candidate, target, progress).await?;
-        if allow_bundled && verified.model_target != Some(target) {
-            // A bundled Small checkpoint avoids downloading assets to test an
-            // older profile pack's runtime.
-            if let Some(bundled) = bundled_pack().await? {
-                verified = self
-                    .verify_candidate(bundled, target, progress)
-                    .await
-                    .map_err(|error| error.context(PackSource::Bundled))?;
-            }
-        }
         let VerifiedPack {
             root: pack,
             model_target: packed_target,
             candidate,
-        } = verified;
+        } = self.verify_candidate(candidate, target, progress).await?;
         if packed_target.is_none() {
             return Err(warm_error(
                 "pack_generation_target",
@@ -440,14 +423,13 @@ impl QaWorkerSupervisor {
         slot: &mut Option<WorkerSession>,
         candidate: PackCandidate,
         target: QaModelTarget,
-        allow_bundled: bool,
         stopped: &mut watch::Receiver<()>,
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<()> {
         let (session, candidate) = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            result = self.connect(candidate, target, allow_bundled, progress) => result?,
+            result = self.connect(candidate, target, progress) => result?,
         };
         let session = slot.insert(session);
         let child_pid = session.child_id();
@@ -504,58 +486,19 @@ impl QaWorkerSupervisor {
         stop_worker(&mut slot).await?;
         let target = select_workstation_model(preference).await?;
         selected_model(target);
-        if let Some(pointer) = override_pack().map_err(pack_pointer_error)? {
-            return self
-                .connect_ready(
-                    &mut slot,
-                    PackCandidate::installed(pointer),
-                    target,
-                    false,
-                    &mut stopped,
-                    progress,
-                )
-                .await;
-        }
-        let allow_bundled = target == QaModelTarget::Gpt2Small;
-        let state_dir = self.state_dir.clone();
-        let installed = tokio::select! {
-            biased;
-            _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            result = tokio::task::spawn_blocking(move || load_installed_pointer(&state_dir, target)) => result?,
+        let candidate = if let Some(pointer) = override_pack().map_err(pack_pointer_error)? {
+            PackCandidate::installed(pointer)
+        } else {
+            let state_dir = self.state_dir.clone();
+            let load = move || load_pack_candidate(&state_dir, target, env::current_exe);
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
+                result = tokio::task::spawn_blocking(load) => result??,
+            }
         };
-        let result = match installed {
-            Ok(pointer) => {
-                self.connect_ready(
-                    &mut slot,
-                    PackCandidate::installed(pointer),
-                    target,
-                    allow_bundled,
-                    &mut stopped,
-                    progress,
-                )
-                .await
-            }
-            Err(error) if allow_bundled && pointer_missing(&error) => {
-                if let Some(bundled) = bundled_pack().await? {
-                    return self
-                        .connect_ready(&mut slot, bundled, target, false, &mut stopped, progress)
-                        .await;
-                }
-                Err(pack_pointer_error(error))
-            }
-            Err(error) => Err(pack_pointer_error(error)),
-        };
-        if let Err(error) = &result {
-            if allow_bundled && invalid_installed_pack(error) {
-                if let Some(bundled) = bundled_pack().await? {
-                    stop_worker(&mut slot).await?;
-                    return self
-                        .connect_ready(&mut slot, bundled, target, false, &mut stopped, progress)
-                        .await;
-                }
-            }
-        }
-        result
+        self.connect_ready(&mut slot, candidate, target, &mut stopped, progress)
+            .await
     }
 
     pub(crate) async fn active_model(&self) -> Option<QaModelTarget> {
@@ -1244,16 +1187,31 @@ fn pointer_missing(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-async fn bundled_pack() -> Result<Option<PackCandidate>> {
-    tokio::task::spawn_blocking(|| read_bundled_pack(&env::current_exe()?))
-        .await?
-        .map_err(|error| {
-            warm_error(
-                "bundle_pack",
-                error.context(WarmFailure(QaAvailabilityReason::PackInvalid)),
-            )
-            .context(PackSource::Bundled)
-        })
+fn load_pack_candidate(
+    state_dir: &Path,
+    target: QaModelTarget,
+    executable: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<PackCandidate> {
+    if target == QaModelTarget::Gpt2Small {
+        // The installed app upgrades the worker and model together. Retained
+        // profile pointers are used when the companion has no declared bundle.
+        let bundled = executable()
+            .map_err(anyhow::Error::from)
+            .and_then(|path| read_bundled_pack(&path))
+            .map_err(|error| {
+                warm_error(
+                    "bundle_pack",
+                    error.context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+                )
+                .context(PackSource::Bundled)
+            })?;
+        if let Some(candidate) = bundled {
+            return Ok(candidate);
+        }
+    }
+    load_installed_pointer(state_dir, target)
+        .map(PackCandidate::installed)
+        .map_err(pack_pointer_error)
 }
 
 fn read_bundled_pack(executable: &Path) -> Result<Option<PackCandidate>> {
@@ -1726,20 +1684,12 @@ mod tests {
         fs::write(&pointer, b"malformed pointer").unwrap();
         fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(reason(), QaAvailabilityReason::PackInvalid);
-        let invalid = load_installed_pointer(state.path(), QaModelTarget::Gpt2Small)
-            .err()
-            .map(pack_pointer_error)
-            .expect("the profile contains a malformed pointer");
-        assert!(invalid_installed_pack(&invalid));
-        assert!(invalid_installed_pack(&two_pass_capability_error(
-            PackSource::Installed
-        )));
-        assert!(!invalid_installed_pack(&two_pass_capability_error(
-            PackSource::Bundled
-        )));
-        assert!(!invalid_installed_pack(
-            &invalid.context(PackSource::Bundled)
-        ));
+        for source in [PackSource::Installed, PackSource::Bundled] {
+            assert_eq!(
+                availability_reason(&two_pass_capability_error(source)),
+                QaAvailabilityReason::PackInvalid
+            );
+        }
         assert_eq!(
             availability_reason(&anyhow!("private synthetic worker failure")),
             QaAvailabilityReason::WorkerStartFailed
@@ -1747,23 +1697,50 @@ mod tests {
     }
 
     #[test]
-    fn bundled_pack_requires_fixed_paths_and_matching_manifest_pins() {
+    fn bundled_small_pack_takes_priority_and_requires_matching_manifest_pins() {
         let app = tempfile::tempdir().unwrap();
         let executable = app.path().join(BUNDLED_COMPANION);
         fs::create_dir_all(executable.parent().unwrap()).unwrap();
         fs::write(&executable, b"test companion").unwrap();
-        assert!(read_bundled_pack(&executable).unwrap().is_none());
+
+        let small = QaModelTarget::Gpt2Small;
+        let pack_manifest = |worker_digest: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol": QA_WORKER_PROTOCOL,
+                "model_revision": small.revision(),
+                "target": host_target(),
+                "files": BTreeMap::from([(WORKER_BINARY, worker_digest)]),
+            }))
+            .unwrap()
+        };
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let installed_root = state.path().join("older-pack");
+        fs::create_dir(&installed_root).unwrap();
+        let installed_manifest = pack_manifest(&"d".repeat(64));
+        let installed_digest = format!("{:x}", Sha256::digest(&installed_manifest));
+        fs::write(installed_root.join(MANIFEST), &installed_manifest).unwrap();
+        let pointer = state.path().join("qa-pack.json");
+        fs::write(
+            &pointer,
+            serde_json::to_vec(&serde_json::json!({
+                "root": installed_root,
+                "manifest_sha256": installed_digest,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+        let select = |target| load_pack_candidate(state.path(), target, || Ok(executable.clone()));
+        let installed = select(small).unwrap();
+        assert_eq!(installed.pointer.root, installed_root);
+        assert_eq!(installed.pointer.manifest_sha256, installed_digest);
+        assert_eq!(installed.source, PackSource::Installed);
 
         let pack = app.path().join(BUNDLED_PACK);
         fs::create_dir_all(&pack).unwrap();
         let worker_digest = "a".repeat(64);
-        let inner = serde_json::to_vec(&serde_json::json!({
-            "protocol": QA_WORKER_PROTOCOL,
-            "model_revision": QaModelTarget::Gpt2Small.revision(),
-            "target": host_target(),
-            "files": BTreeMap::from([(WORKER_BINARY, &worker_digest)]),
-        }))
-        .unwrap();
+        let inner = pack_manifest(&worker_digest);
         fs::write(pack.join(MANIFEST), &inner).unwrap();
         let digest = format!("{:x}", Sha256::digest(&inner));
         let native_path = app.path().join(NATIVE_MANIFEST);
@@ -1785,10 +1762,13 @@ mod tests {
             fs::write(&native_path, serde_json::to_vec(native).unwrap()).unwrap();
         };
         write_manifest(&native);
-        let bundled = read_bundled_pack(&executable).unwrap().unwrap();
+        let bundled = select(small).unwrap();
         assert_eq!(bundled.pointer.root, pack);
         assert_eq!(bundled.pointer.manifest_sha256, digest);
         assert_eq!(bundled.source, PackSource::Bundled);
+        let medium = select(QaModelTarget::Gpt2Medium).unwrap();
+        assert_eq!(medium.pointer.root, installed_root);
+        assert_eq!(medium.source, PackSource::Installed);
         assert!(read_bundled_pack(&pack.join("misplaced-companion"))
             .unwrap()
             .is_none());
@@ -1803,7 +1783,13 @@ mod tests {
         );
         native["inbox_qa_pack"]["relative_path"] = serde_json::Value::String("../pack".into());
         write_manifest(&native);
-        assert!(read_bundled_pack(&executable).is_err());
+        let error = select(small)
+            .err()
+            .expect("a malformed declared bundle must be rejected");
+        assert_eq!(
+            availability_reason(&error),
+            QaAvailabilityReason::PackInvalid
+        );
 
         let linked = native_path.with_extension("linked");
         fs::rename(&native_path, &linked).unwrap();

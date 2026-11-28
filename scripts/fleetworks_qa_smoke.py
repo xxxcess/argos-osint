@@ -1502,10 +1502,10 @@ def run_catalog(args):
 
 @contextmanager
 def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
-                        isolated_root=None, inference_profile=None):
+                        isolated_root=None, inference_profile=None, pack_override=None):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
                                        qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
-                                       qa_inference_profile=inference_profile)
+                                       qa_inference_profile=inference_profile, qa_pack_override=pack_override)
     try:
         session.hello()
         ensured, _ = session.request_json({"op": "registration_ensure", "args": {
@@ -1643,7 +1643,7 @@ def exercise_readiness_routes(request, context):
     require(not quiet.get("next_routes"), "No suggestions retained Next links")
 
 
-def verify_profile_override(binary, state):
+def verify_profile_override(binary, state, *, worker_path=None):
     profile = checked_inference_profile({
         "thinking_input_target": 416, "thinking_input_max": 416,
         "writing_input_target": 432, "writing_input_max": 432,
@@ -1655,11 +1655,16 @@ def verify_profile_override(binary, state):
         updated = request("settings", {"context": context, "expected_revision": before["revision"],
                                        "enabled": True})
         ready = ready_model(request, "gpt2-small", updated=updated)
+
+        def model():
+            return embedded_tree(session.proc.pid, worker_path=worker_path)
+
+        require(len(model()) == 1, "The expected worker was not selected with the profile override")
         reply = settled_turn(request, context, "profile-override", "hi", mode="dialogue", profile=profile)
         require(reply["thinking_trace"]["input_window_tokens"] == profile["thinking_input_target"]
                 and reply["context"]["window_tokens"] == profile["writing_input_target"],
                 "an actual inference pass skipped the profile override")
-        stop_model(request, registration, lambda: embedded_tree(session.proc.pid), ready)
+        stop_model(request, registration, model, ready)
         return {"profile": profile, "thinking": reply["thinking_trace"]["input_tokens"],
                 "thinking_window": reply["thinking_trace"]["input_window_tokens"],
                 "trace_tokens": reply["thinking_trace"]["output_tokens"],
@@ -1805,7 +1810,14 @@ def run_embedded(args):
         override_state.mkdir(mode=0o700)
         if bundled_worker is None:
             shutil.copy2(state / "qa-pack.json", override_state / "qa-pack.json")
-        result["profile_override"] = verify_profile_override(binary, override_state)
+        else:
+            pack.install(argparse.Namespace(archive=args.archive, output=root / "previous-pack",
+                                            state_dir=override_state, target=digests["target"],
+                                            archive_sha256=digests["archive_sha256"],
+                                            manifest_sha256=digests["manifest_sha256"]))
+        result["profile_override"] = verify_profile_override(binary, override_state, worker_path=bundled_worker)
+        if bundled_worker is not None:
+            result["bundled_worker_preferred_over_installed_pack"] = True
 
     if linux:
         result["named_default_startup"] = named_default_startup(args, binary, digests)
@@ -1815,10 +1827,12 @@ def run_embedded(args):
         state = root / "state"
         state.mkdir(mode=0o700)
         worker, pointer = pack.install_gated_fixture(args.archive, root / "pack", args.gated_worker, digests)
-        descriptor = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(descriptor, "w") as file:
-            json.dump(pointer, file)
-        with embedded_qa_session(binary, state) as (session, registration, request):
+        if bundled_worker is None:
+            descriptor = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                json.dump(pointer, file)
+        override = pointer if bundled_worker is not None else None
+        with embedded_qa_session(binary, state, pack_override=override) as (session, registration, request):
             require(session.transport_attestation == attestation, "Stop fixture did not negotiate the same socket")
             def gated_model():
                 return embedded_tree(session.proc.pid, worker_path=worker)

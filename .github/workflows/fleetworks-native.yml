@@ -147,6 +147,7 @@ jobs:
             --scene command-panel --scene command-panel-opaque \
             --scene catalog --scene catalog-opaque \
             --scene workstation-settings --scene workstation-settings-matte \
+            --scene workstation-resources \
             --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
             --scene workstation-settings-assistant-pack-error \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \

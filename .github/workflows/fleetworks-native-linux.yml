@@ -245,6 +245,7 @@ jobs:
             --scene workstation-settings \
             --scene workstation-settings-matte \
             --scene workstation-settings-reduced-motion \
+            --scene workstation-resources \
             --scene tools-catalog-ready \
             --scene tools-catalog-ready-matte \
             --scene models-ready \

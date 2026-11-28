@@ -1,6 +1,7 @@
 //! Dedicated durable Jobs consumer for the Embedded Assistant.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::future::poll_fn;
 use std::future::Future;
 use std::time::Duration;
@@ -43,6 +44,7 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 const OPERATIONAL_COMMIT_RESERVE_MS: i64 = 500;
+const WORKER_EVENT_BUFFER: usize = 4;
 const WARM_RETRY: Duration = Duration::from_secs(10);
 
 struct Executor {
@@ -660,7 +662,15 @@ impl Executor {
                 return Err(error.into());
             }
         };
-        let deadline = Instant::now() + inference_budget(&evidence, Utc::now().timestamp_millis());
+        let now_ms = Utc::now().timestamp_millis();
+        let budget = inference_budget(&evidence, now_ms);
+        tracing::debug!(
+            qa_turn_stage = "planning_budget",
+            evidence_age_ms = now_ms.saturating_sub(evidence.sampled_at_ms),
+            inference_budget_ms = budget.as_millis() as u64,
+            "Inbox QA turn has a bounded inference budget"
+        );
+        let deadline = Instant::now() + budget;
         let prepared = self
             .prepare(&mut evidence, &lease, &delivery, permit, stop, deadline)
             .await;
@@ -787,7 +797,7 @@ impl Executor {
             return RunResult::Error;
         };
         if Instant::now() >= deadline {
-            return self.finish_expired_evidence(lease).await;
+            return self.finish_inference_deadline(evidence, lease).await;
         }
         if evidence.request.dialogue.is_none() {
             return RunResult::Error;
@@ -795,7 +805,7 @@ impl Executor {
         let mut publication = Publication::new(model_target);
         publication.history_available = self.history_available;
         let started = Instant::now();
-        let (sender, mut receiver) = mpsc::channel(4);
+        let (sender, mut receiver) = mpsc::channel(WORKER_EVENT_BUFFER);
         let cancel = CancellationToken::new();
         let inference = self
             .model
@@ -805,12 +815,17 @@ impl Executor {
         let mut model_finished = false;
         let mut model_polled = false;
         let mut received_event = false;
-        let mut result = loop {
+        let mut result = 'inference: loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break RunResult::Stopped,
                 () = tokio::time::sleep_until(deadline) => {
                     if uses_fresh_evidence(evidence) {
+                        tracing::info!(
+                            qa_turn_stage = "writing_deadline",
+                            writing_elapsed_ms = started.elapsed().as_millis() as u64,
+                            "Inbox QA Writing used the remaining evidence budget"
+                        );
                         break self.finish_expired_evidence(lease).await;
                     }
                     tracing::warn!(qa_turn_stage = "turn_deadline", "Inbox QA turn exceeded its budget");
@@ -847,21 +862,37 @@ impl Executor {
                         break RunResult::Error;
                     };
                     received_event = true;
-                    match timeout(AUTH_TIMEOUT, publication.publish(&self.repo, lease, evidence, event)).await {
-                        Ok(Ok(RunResult::More)) => {}
-                        Ok(Ok(other)) => {
-                            if matches!(other, RunResult::Fenced) {
-                                tracing::warn!(qa_turn_stage = "publication_fenced", "Inbox QA event publication was fenced");
+                    // The operational worker can deliver its complete approved reply and
+                    // evidence together. A waiting terminal frame can use one writer
+                    // transaction. Frames that are still streaming publish normally.
+                    let mut events = vec![event];
+                    if is_operational(evidence) {
+                        for _ in 0..WORKER_EVENT_BUFFER {
+                            let Ok(event) = receiver.try_recv() else { break };
+                            events.push(event);
+                        }
+                    }
+                    let terminal_buffered = matches!(events.last(), Some(QaWorkerEvent::Complete { .. }));
+                    for event in events {
+                        match timeout(
+                            AUTH_TIMEOUT,
+                            publication.publish(&self.repo, lease, evidence, event, terminal_buffered),
+                        ).await {
+                            Ok(Ok(RunResult::More)) => {}
+                            Ok(Ok(other)) => {
+                                if matches!(other, RunResult::Fenced) {
+                                    tracing::warn!(qa_turn_stage = "publication_fenced", "Inbox QA event publication was fenced");
+                                }
+                                break 'inference other;
                             }
-                            break other;
-                        }
-                        Ok(Err(_)) => {
-                            tracing::warn!(qa_turn_stage = "publication_error", "Inbox QA event publication failed");
-                            break RunResult::Error;
-                        }
-                        Err(_) => {
-                            tracing::warn!(qa_turn_stage = "publication_timeout", "Inbox QA event publication exceeded its budget");
-                            break RunResult::Error;
+                            Ok(Err(_)) => {
+                                tracing::warn!(qa_turn_stage = "publication_error", "Inbox QA event publication failed");
+                                break 'inference RunResult::Error;
+                            }
+                            Err(_) => {
+                                tracing::warn!(qa_turn_stage = "publication_timeout", "Inbox QA event publication exceeded its budget");
+                                break 'inference RunResult::Error;
+                            }
                         }
                     }
                 }
@@ -898,10 +929,21 @@ impl Executor {
         result
     }
 
+    async fn finish_inference_deadline(
+        &self,
+        evidence: &FrozenEvidence,
+        lease: &DeliveryLease,
+    ) -> RunResult {
+        if !uses_fresh_evidence(evidence) {
+            return RunResult::Error;
+        }
+        self.finish_expired_evidence(lease).await
+    }
+
     async fn finish_expired_evidence(&self, lease: &DeliveryLease) -> RunResult {
         match timeout(
             AUTH_TIMEOUT,
-            store::publish(&self.repo, lease, QaTurnState::InsufficientContext, None),
+            store::publish_expired_evidence(&self.repo, lease),
         )
         .await
         {
@@ -933,7 +975,7 @@ impl Executor {
         deadline: Instant,
     ) -> RunResult {
         if Instant::now() >= deadline {
-            return self.finish_expired_evidence(lease).await;
+            return self.finish_inference_deadline(evidence, lease).await;
         }
         let admission_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
         let context = tokio::select! {
@@ -967,7 +1009,7 @@ impl Executor {
         };
         let budget = deadline.saturating_duration_since(Instant::now());
         if budget.is_zero() {
-            return self.finish_expired_evidence(lease).await;
+            return self.finish_inference_deadline(evidence, lease).await;
         }
 
         let cancel = CancellationToken::new();
@@ -1039,7 +1081,7 @@ impl Executor {
             }
         };
         if Instant::now() >= deadline {
-            return self.finish_expired_evidence(lease).await;
+            return self.finish_inference_deadline(evidence, lease).await;
         }
         plan.thinking = Some(thinking);
         let Some(request) = plan.request(evidence) else {
@@ -1270,6 +1312,7 @@ struct Publication {
     model_target: QaModelTarget,
     sequence: QaWorkerSequence,
     cited: BTreeMap<String, QaFinding>,
+    published_findings: BTreeSet<String>,
     history_available: bool,
 }
 
@@ -1279,6 +1322,7 @@ impl Publication {
             model_target,
             sequence: QaWorkerSequence::default(),
             cited: BTreeMap::new(),
+            published_findings: BTreeSet::new(),
             history_available: false,
         }
     }
@@ -1313,7 +1357,6 @@ impl Publication {
         if complete && selected.len() != evidence.sources.len() {
             return None;
         }
-        let deferred = defer_findings(evidence);
         let mut findings = Vec::new();
         for passage in selected {
             let finding = self.cited.get(&passage.source_id)?;
@@ -1324,7 +1367,7 @@ impl Publication {
             if !source.observation_is_valid(evidence.sampled_at_ms, now_ms) {
                 return None;
             }
-            if deferred {
+            if !self.published_findings.contains(&passage.source_id) {
                 findings.push(finding.clone());
             }
         }
@@ -1337,16 +1380,18 @@ impl Publication {
         lease: &DeliveryLease,
         evidence: &FrozenEvidence,
         event: QaWorkerEvent,
+        terminal_buffered: bool,
     ) -> Result<RunResult> {
         self.sequence.accept(&evidence.request, &event)?;
         let (state, context, reply, findings) = match event {
             QaWorkerEvent::Delta { text, .. } => {
-                if (is_operational(evidence) || is_contextual(evidence))
-                    && (defer_findings(evidence)
-                        || !observation_is_fresh(
-                            evidence.sampled_at_ms,
-                            Utc::now().timestamp_millis(),
-                        ))
+                if terminal_buffered
+                    || (is_operational(evidence) || is_contextual(evidence))
+                        && (defer_findings(evidence)
+                            || !observation_is_fresh(
+                                evidence.sampled_at_ms,
+                                Utc::now().timestamp_millis(),
+                            ))
                 {
                     return Ok(RunResult::More);
                 }
@@ -1376,11 +1421,13 @@ impl Publication {
                 };
                 // Independent current facts can appear while the rest of the reply is pending.
                 // Grouped and historical facts stay together under the terminal lease fence.
-                if !defer_findings(evidence)
-                    && !store::publish(repo, lease, QaTurnState::Running, Some(finding.clone()))
+                if !terminal_buffered && !defer_findings(evidence) {
+                    if !store::publish(repo, lease, QaTurnState::Running, Some(finding.clone()))
                         .await?
-                {
-                    return Ok(RunResult::Fenced);
+                    {
+                        return Ok(RunResult::Fenced);
+                    }
+                    self.published_findings.insert(source_id.clone());
                 }
                 self.cited.insert(source_id, finding);
                 return Ok(RunResult::More);
@@ -1397,7 +1444,11 @@ impl Publication {
                         if uses_fresh_evidence(evidence)
                             && !observation_is_fresh(evidence.sampled_at_ms, now_ms) =>
                     {
-                        (QaTurnState::InsufficientContext, None, Vec::new())
+                        return Ok(if store::publish_expired_evidence(repo, lease).await? {
+                            RunResult::Completed
+                        } else {
+                            RunResult::Fenced
+                        });
                     }
                     QaWorkerOutcome::Answered => {
                         match self.accepted_reply(evidence, context, reply, now_ms) {

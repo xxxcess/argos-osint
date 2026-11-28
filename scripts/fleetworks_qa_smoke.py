@@ -427,8 +427,10 @@ def expired_operational_turn_keeps_generator(request, registration, model):
         turn = expired["turn"]
         terminal = [event for event in expired["events"] if event["state"] in TERMINAL]
         require(not expired["gap"] and turn["state"] == "insufficient_context" and not turn.get("reply")
+                and turn.get("limitation") == "observation_expired" and not turn.get("thinking_trace")
                 and not turn.get("provisional_reply") and len(terminal) == 1
-                and not any(event.get("provisional_delta") for event in expired["events"])
+                and not any(event.get("provisional_delta") or event.get("thinking_trace")
+                            for event in expired["events"])
                 and all(finding in held["turn"]["findings"] for finding in turn["findings"]),
                 "Expired evidence retained a stale reply or published a new finding")
 

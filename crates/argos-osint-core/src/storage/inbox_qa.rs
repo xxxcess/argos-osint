@@ -405,12 +405,25 @@ impl FrozenEvidence {
         ))
     }
 
-    fn expired_at(&self, now: i64) -> bool {
+    fn uses_evidence(&self) -> bool {
         self.request
             .dialogue
             .as_ref()
             .is_some_and(|dialogue| dialogue.kind.uses_evidence())
-            && !(0..=MAX_EVIDENCE_AGE_MS).contains(&now.saturating_sub(self.sampled_at_ms))
+    }
+
+    fn expired_at(&self, now: i64) -> bool {
+        let stale =
+            |sampled_at| !(0..=MAX_EVIDENCE_AGE_MS).contains(&now.saturating_sub(sampled_at));
+        self.uses_evidence()
+            && (stale(self.sampled_at_ms)
+                || self.sources.iter().any(|source| {
+                    matches!(
+                        source.provenance,
+                        None | Some(QaEvidenceProvenance::Current)
+                    ) && DateTime::parse_from_rfc3339(&source.observed_at)
+                        .is_ok_and(|reading| stale(reading.timestamp_millis()))
+                }))
     }
 }
 
@@ -540,6 +553,13 @@ impl Exchange {
         for event in &mut self.events {
             event.thinking_trace = None;
         }
+    }
+
+    fn mark_evidence_expired(&mut self) {
+        self.clear_thinking();
+        self.turn.next_routes = None;
+        self.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
+        self.turn.limitation = Some(QaTurnLimitation::ObservationExpired);
     }
 
     fn hide_fenced_additions(&mut self, caller: &Actor) {
@@ -2097,7 +2117,7 @@ pub async fn accept_plan(
         }
         if let Some(thinking) = &plan.thinking {
             if evidence.expired_at(now_ms()) {
-                exchange.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
+                exchange.mark_evidence_expired();
                 append_in(
                     &tx,
                     &row.owner,
@@ -2163,6 +2183,43 @@ pub async fn publish_unavailable(
         }
         exchange.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
         exchange.turn.limitation = Some(limitation);
+        append_in(
+            &tx,
+            &row.owner,
+            row.generation,
+            &mut exchange,
+            QaTurnState::InsufficientContext,
+            None,
+        )
+        .await?;
+        Ok(true)
+    })
+    .await?
+    .value)
+}
+
+/// Seal operational work when its evidence budget expires under the current lease.
+pub async fn publish_expired_evidence(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+) -> Result<bool, TxError> {
+    Ok(write(repo, |tx| async move {
+        let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
+            return Ok(false);
+        };
+        if exchange.turn.state != QaTurnState::Running
+            || !matches!(
+                exchange.turn.stage,
+                Some(QaTurnStage::Working | QaTurnStage::Thinking | QaTurnStage::Writing)
+            )
+            || !exchange
+                .evidence
+                .as_ref()
+                .is_some_and(FrozenEvidence::uses_evidence)
+        {
+            return Err(abort("invalid_part"));
+        }
+        exchange.mark_evidence_expired();
         append_in(
             &tx,
             &row.owner,
@@ -2345,41 +2402,34 @@ async fn publish_parts(
                 return Ok(false);
             };
             let mut state = state;
-            if let Some(findings) = terminal_findings {
-                let expired = exchange
+            let checked_at = now_ms();
+            let expired = matches!(
+                state,
+                QaTurnState::Answered | QaTurnState::InsufficientContext
+            ) && exchange
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.expired_at(checked_at));
+            if expired {
+                exchange.mark_evidence_expired();
+                state = QaTurnState::InsufficientContext;
+                reply = None;
+            }
+            let pending_findings = terminal_findings.filter(|_| !expired).unwrap_or_default();
+            if !pending_findings.is_empty() {
+                let evidence = exchange
                     .evidence
                     .as_ref()
-                    .is_some_and(|evidence| evidence.expired_at(now_ms()));
-                if expired {
-                    reply = None;
-                    if state == QaTurnState::Answered {
-                        state = QaTurnState::InsufficientContext;
-                    }
-                } else {
-                    if !findings.is_empty() {
-                        let evidence = exchange
-                            .evidence
-                            .as_ref()
-                            .ok_or_else(|| abort("invalid_part"))?;
-                        if findings.iter().any(|finding| {
-                            !evidence.sources.iter().any(|source| {
-                                source.reference == finding.source
-                                    && source.observed_at == finding.observed_at
-                                    && source.provenance == finding.provenance
-                                    && source.observation_is_valid(evidence.sampled_at_ms, now_ms())
-                            })
-                        }) {
-                            return Err(abort("invalid_part"));
-                        }
-                    }
-                    for finding in findings {
-                        record_event(
-                            &mut exchange,
-                            QaTurnState::Running,
-                            Some(finding.clone()),
-                            None,
-                        )?;
-                    }
+                    .ok_or_else(|| abort("invalid_part"))?;
+                if pending_findings.iter().any(|finding| {
+                    !evidence.sources.iter().any(|source| {
+                        source.reference == finding.source
+                            && source.observed_at == finding.observed_at
+                            && source.provenance == finding.provenance
+                            && source.observation_is_valid(evidence.sampled_at_ms, checked_at)
+                    })
+                }) {
+                    return Err(abort("invalid_part"));
                 }
             }
             let dialogue = exchange
@@ -2432,8 +2482,11 @@ async fn publish_parts(
                                 if !plan.negotiated {
                                     return true;
                                 }
-                                passages.len() == exchange.turn.findings.len()
-                                    && passages.into_iter().zip(&exchange.turn.findings).all(
+                                let findings =
+                                    exchange.turn.findings.iter().chain(pending_findings);
+                                passages.len()
+                                    == exchange.turn.findings.len() + pending_findings.len()
+                                    && passages.into_iter().zip(findings).all(
                                         |(passage, finding)| {
                                             evidence
                                                 .sources
@@ -2444,7 +2497,7 @@ async fn publish_parts(
                                                 .is_some_and(|source| {
                                                     source.observation_is_valid(
                                                         evidence.sampled_at_ms,
-                                                        now_ms(),
+                                                        checked_at,
                                                     ) && *finding
                                                         == source.finding(
                                                             passage.text.clone(),
@@ -2486,7 +2539,7 @@ async fn publish_parts(
                         _ => {}
                     }
                     if let Some(routes) = next_routes.filter(|routes| {
-                        !exchange.turn.findings.is_empty()
+                        (!exchange.turn.findings.is_empty() || !pending_findings.is_empty())
                             && exchange
                                 .conversation
                                 .focus
@@ -2512,6 +2565,27 @@ async fn publish_parts(
                 {
                     exchange.turn.used_previous_exchange = true;
                 }
+                if state == QaTurnState::Answered {
+                    // Validation and route authorization can cross the deadline.
+                    if exchange
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.expired_at(now_ms()))
+                    {
+                        exchange.mark_evidence_expired();
+                        state = QaTurnState::InsufficientContext;
+                        reply = None;
+                    } else {
+                        for finding in pending_findings {
+                            record_event(
+                                &mut exchange,
+                                QaTurnState::Running,
+                                Some(finding.clone()),
+                                None,
+                            )?;
+                        }
+                    }
+                }
                 exchange.turn.writing_output_tokens = context.and_then(|usage| usage.output_tokens);
                 exchange.turn.writing_duration_ms =
                     context.and_then(|usage| usage.writing_duration_ms);
@@ -2528,6 +2602,8 @@ async fn publish_parts(
                         u64::try_from(exchange.generator_generation.unwrap_or(row.generation)).ok();
                 }
             }
+            let finding = finding
+                .filter(|_| exchange.turn.limitation != Some(QaTurnLimitation::ObservationExpired));
             append_in(
                 &tx,
                 &row.owner,
@@ -2711,8 +2787,46 @@ pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::DateTime;
+    use fleetworks_contracts::qa_worker::QaPassage;
+    use fleetworks_contracts::qa_worker::QaWorkerDialogue;
+
     use super::{retained_generated_reply, ChatSourceKind, ChatSourceReference};
+    use super::{FrozenEvidence, QaDialogueKind, QaEvidenceProvenance, QaWorkerRequest, Source};
     use super::{QaContextUsage, QaFinding, QaTurn, QaTurnNotice, QaTurnState};
+
+    #[test]
+    fn current_reading_expires_even_when_the_snapshot_is_newer() {
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Is the gateway ready?".into(),
+            vec![QaPassage::new("current".into(), "Gateway is ready.".into())],
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Operational,
+            history: Vec::new(),
+        });
+        let mut evidence = FrozenEvidence {
+            request,
+            sampled_at_ms: 10_000,
+            sources: vec![Source {
+                opaque_id: "current".into(),
+                reference: ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into())
+                    .unwrap(),
+                label: "Gateway".into(),
+                observed_at: DateTime::from_timestamp_millis(9_000).unwrap().to_rfc3339(),
+                provenance: Some(QaEvidenceProvenance::Current),
+                measurement: None,
+                whole_passage: false,
+            }],
+        };
+        assert!(!evidence.expired_at(14_000));
+        assert!(evidence.expired_at(14_001));
+        evidence.sources[0].provenance = Some(QaEvidenceProvenance::PreviousObservation);
+        assert!(!evidence.expired_at(14_001));
+        assert!(evidence.expired_at(15_001));
+    }
 
     #[test]
     fn recall_requires_a_stored_answer_with_verified_generator_usage() {

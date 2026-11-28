@@ -1678,6 +1678,9 @@ fn answer_state(turn: &QaTurn, has_text: bool) -> chat_ui::TurnState {
                 Some(QaTurnLimitation::QuestionTooLong) => {
                     "Question exceeds the model context window"
                 }
+                Some(QaTurnLimitation::ObservationExpired) => {
+                    "Workstation data expired. Ask again."
+                }
                 _ => "Verified answer unavailable",
             },
         },
@@ -1870,7 +1873,6 @@ fn thinking_trace_button(turn_id: &str, trace: &QaThinkingTrace, kit: &Kit) -> E
         .on_press_tx(move |state: &mut State, tx| state.show_inbox_qa_trace(&turn_id, tx))
         .build(kit)
         .key(TRACE_TOGGLE)
-        .pin(None, Some(2.0), Some(12.0), None)
 }
 
 fn thinking_trace_view(
@@ -2329,10 +2331,8 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
     if displayed_turn.is_none() && state.inbox_qa.pending.is_none() {
         return None;
     }
-    let trace = state.displayed_thinking_trace();
-    let trace_open = state.displayed_trace_open();
-    let (context_label, context_usage) = if trace_open {
-        let usage = trace.and_then(|trace| {
+    let (context_label, context_usage) = if state.displayed_trace_open() {
+        let usage = state.displayed_thinking_trace().and_then(|trace| {
             let window = trace.input_window_tokens?;
             Some(QaContextUsage::new(window, trace.input_tokens, 1))
         });
@@ -2343,10 +2343,6 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
             displayed_turn.and_then(|turn| turn.context),
         )
     };
-    let trace_control = displayed_turn
-        .zip(trace)
-        .filter(|_| !trace_open && !state.displayed_sources_open())
-        .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
     Some(
         rune::row()
             .key(TRANSCRIPT_HEADER)
@@ -2367,8 +2363,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
                             .shrink()
                             .truncate()
                     }),
-            )
-            .children(trace_control),
+            ),
     )
 }
 
@@ -2387,13 +2382,14 @@ pub(crate) fn transcript_footer(
         .filter(|turn| turn.state.is_terminal())
         .and_then(|turn| turn.response_time_ms)
         .map(|milliseconds| response_time(milliseconds, kit));
+    let transcript_actions = !state.displayed_sources_open() && !state.displayed_trace_open();
     let sources = displayed_turn
-        .filter(|turn| {
-            !turn.findings.is_empty()
-                && !state.displayed_sources_open()
-                && !state.displayed_trace_open()
-        })
+        .filter(|turn| transcript_actions && !turn.findings.is_empty())
         .map(|turn| sources_button(turn, kit));
+    let trace = displayed_turn
+        .filter(|_| transcript_actions)
+        .zip(state.displayed_thinking_trace())
+        .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
     Some(
         rune::row()
             .key(TRANSCRIPT_FOOTER)
@@ -2405,7 +2401,8 @@ pub(crate) fn transcript_footer(
             .children(timing)
             .child(rune::spacer())
             .children(attachment)
-            .children(sources),
+            .children(sources)
+            .children(trace),
     )
 }
 
@@ -2836,10 +2833,15 @@ mod tests {
             runtime.frame(0.75);
             runtime.frame(1.0);
 
-            let (header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
+            let (footer, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
+            let (scroll, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
+            let (composer, _) = runtime.presented("inbox-qa-footer").unwrap();
             let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
             assert_context_meter(&runtime, "Model context window", 420, 512);
-            assert!((brain[0] + brain[2] - header[0] - header[2] + 12.0).abs() < 0.5);
+            assert!((brain[0] + brain[2] - footer[0] - footer[2] + 12.0).abs() < 0.5);
+            assert!(brain[1] >= footer[1] && brain[1] + brain[3] <= footer[1] + footer[3]);
+            assert!(footer[1] >= scroll[1] + scroll[3] - 0.5);
+            assert!(footer[1] + footer[3] <= composer[1] + 0.5);
             assert!(runtime.elements().iter().any(|el| {
                 el.key.as_deref() == Some(TRACE_TOGGLE)
                     && el.label.as_deref() == Some("View thinking trace, 1.4 seconds")
@@ -2857,6 +2859,7 @@ mod tests {
                 thinking_window,
             );
             assert!(runtime.find(REPLY).is_none());
+            assert!(runtime.find(TRACE_TOGGLE).is_none());
             assert!(runtime.find("inbox-qa-stop").is_some());
             assert!(runtime.find(COMPOSER).is_some());
             assert!(runtime.elements().iter().any(|el| {
@@ -2894,12 +2897,20 @@ mod tests {
             assert!(runtime.elements().iter().any(|el| {
                 el.key.as_deref() == Some(TRACE_TOGGLE) && el.focused && el.focus_visible
             }));
+            let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
+            let (timer, _) = runtime.presented(RESPONSE_TIME).unwrap();
+            assert!(timer[0] + timer[2] < brain[0]);
+            assert!((timer[1] + timer[3] * 0.5 - brain[1] - brain[3] * 0.5).abs() < 0.5);
             assert_eq!(runtime.state.inbox_qa.draft.text, "Unsent question");
             assert!((runtime.state.inbox_qa.reply_scroll_offset.get() - saved).abs() < 1.0);
 
-            press_disclosure(&mut runtime, TRACE_TOGGLE, 2.5);
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 2.5);
+            assert!(runtime.find(SOURCES_CONTENT).is_some());
+            assert!(runtime.find(TRACE_TOGGLE).is_none());
+            press_disclosure(&mut runtime, SOURCES_BACK, 3.0);
+            press_disclosure(&mut runtime, TRACE_TOGGLE, 3.5);
             runtime.update(|state, _| state.inbox_qa.adopt(None));
-            runtime.frame(3.0);
+            runtime.frame(4.0);
             assert!(runtime.find(TRACE_TOGGLE).is_none());
             assert!(runtime.find(TRACE_CONTENT).is_none());
             assert!(runtime.state.inbox_qa.trace_view.is_none());

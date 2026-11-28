@@ -57,6 +57,7 @@ pub(crate) const FEATURE: &str = "inbox-qa-v2";
 
 const MAX_ADMISSION_FRESHNESS_RETRIES: usize = 4;
 const ADMISSION_FRESHNESS_BACKOFF: Duration = Duration::from_millis(50);
+const MAX_REUSED_HEALTH_AGE_MS: i64 = 250;
 const MAX_SUMMARY_PASSAGES: usize = 6;
 const JOB_LOG_TAIL_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -1320,7 +1321,7 @@ async fn snapshot(
         .map_err(storage_error)?;
     let now = chrono::Utc::now().timestamp_millis();
     // Leave headroom for decoding within the five-second evidence budget.
-    let health_boundary = terminal_boundary.max(now - 1_000);
+    let health_boundary = terminal_boundary.max(now - MAX_REUSED_HEALTH_AGE_MS);
     let boundary = terminal_boundary.max(now - 1);
     let intent = runtime.intent;
     let source = request.source.as_ref();

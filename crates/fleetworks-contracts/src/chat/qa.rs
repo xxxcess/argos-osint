@@ -763,6 +763,7 @@ pub enum QaTurnNotice {
 pub enum QaTurnLimitation {
     CapabilityUnavailable,
     QuestionTooLong,
+    ObservationExpired,
     #[serde(other)]
     Unknown,
 }
@@ -1242,6 +1243,19 @@ mod tests {
         let trace: QaThinkingTrace = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(trace.input_window_tokens, None);
         assert_eq!(serde_json::to_value(trace).unwrap(), legacy);
+    }
+
+    #[test]
+    fn observation_expiry_has_a_distinct_wire_limitation() {
+        let encoded = serde_json::json!("observation_expired");
+        assert_eq!(
+            serde_json::to_value(QaTurnLimitation::ObservationExpired).unwrap(),
+            encoded
+        );
+        assert_eq!(
+            serde_json::from_value::<QaTurnLimitation>(encoded).unwrap(),
+            QaTurnLimitation::ObservationExpired
+        );
     }
 
     #[test]

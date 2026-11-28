@@ -863,8 +863,21 @@ fn prepare_input(
         let Some(ids) = bounded_ids(tokenizer, &prompt, window_tokens, eos) else {
             return Ok(PreparedInput::TooLarge);
         };
-        return Ok(match request.plan.and_then(reported_inbox_summary) {
-            Some(summary) => constrained_input(tokenizer, request, &prompt, ids, &[summary]),
+        let calculation = if request.dialogue.kind == QaDialogueKind::General {
+            request
+                .plan
+                .zip(request.writing)
+                .and_then(|(plan, writing)| {
+                    plan.calculated_reply(request.question, writing.thinking)
+                })
+        } else {
+            None
+        };
+        let approved = calculation
+            .as_deref()
+            .or_else(|| request.plan.and_then(reported_inbox_summary));
+        return Ok(match approved {
+            Some(reply) => constrained_input(tokenizer, request, &prompt, ids, &[reply]),
             None => PreparedInput::Ready(ids, ReplyDecoding::Freeform),
         });
     }

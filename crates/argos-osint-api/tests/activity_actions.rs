@@ -335,11 +335,11 @@ async fn scenario() {
         .await,
         (StatusCode::OK, receipt)
     );
-    let mut response=repo.db().query("SELECT VALUE count() FROM job_action WHERE job_id='action-api-job' GROUP ALL; RETURN type::record('task','action-api-job:execute').state;")
+    let mut response=repo.db().query("RETURN array::len((SELECT VALUE id FROM job_action WHERE job_id='action-api-job' LIMIT 2)); RETURN type::record('task','action-api-job:execute').state;")
         .await.expect("committed action observation").check().expect("observation statements");
     assert_eq!(
-        response.take::<Vec<i64>>(0).expect("one action receipt"),
-        vec![1]
+        response.take::<Option<i64>>(0).expect("one action receipt"),
+        Some(1)
     );
     assert_eq!(
         response

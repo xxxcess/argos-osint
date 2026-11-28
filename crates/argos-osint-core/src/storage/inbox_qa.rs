@@ -2280,6 +2280,9 @@ pub async fn publish_draft(
                 .as_ref()
                 .and_then(|plan| plan.request(evidence));
             let request = planned_request.as_ref().unwrap_or(&evidence.request);
+            if request.calculated_reply().is_some() {
+                return Err(abort("invalid_part"));
+            }
             let draft = exchange
                 .turn
                 .provisional_reply
@@ -2508,6 +2511,8 @@ async fn publish_parts(
                                         },
                                     )
                             })
+                        } else if let Some(calculated) = request.calculated_reply() {
+                            reply == calculated.as_str()
                         } else {
                             valid_uncited_reply(&request, reply)
                         }

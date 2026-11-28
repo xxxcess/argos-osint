@@ -307,6 +307,7 @@ jobs:
             --scene inbox-qa-answered \
             --scene inbox-qa-trace-writing \
             --scene inbox-qa-trace-answered \
+            --scene inbox-qa-math-trace \
             --scene inbox-qa-trace-matte \
             --scene inbox-qa-trace-reduced-motion \
             --scene inbox-qa-sources \

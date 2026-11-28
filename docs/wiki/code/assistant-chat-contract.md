@@ -85,6 +85,7 @@ Focus, pending choices and accepted plans follow the turn store's 15-minute expi
 | Checks mentioned in the previous reply | After “Status check?”, ask “Which ones are unresolved?” or “What are the 7 failed ones?” The reply uses the counts from the earlier summary to identify the group and checks its current state. |
 | The previous exchange | “What was your last answer?” or “Recap the last exchange.” |
 | General knowledge | “What is the capital of Japan?” |
+| Standalone arithmetic | “What is 5 * 5?” Thinking records the exact equation and Writing uses its result. |
 | Workstation observation with an explanation | “What is the current memory usage, and what is RAM?” |
 | Inbox notifications | “What are my most important notifications?” |
 

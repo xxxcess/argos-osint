@@ -746,6 +746,11 @@ def exercise(request, registration, model, readiness, running_jobs):
     )
     require(inbox["reply"] == "registration, warning (1 unread of 1). connection, informational (1 unread of 1).",
             "the generator changed the reported Inbox priority, severity, or counts")
+    arithmetic = ask("arithmetic", "what is 5 * 5?", mode="dialogue")
+    require("5 * 5 = 25." in arithmetic["thinking_trace"]["text"],
+            "arithmetic Thinking did not preserve the verified calculation")
+    require(arithmetic["reply"] == "The answer is 25.",
+            "arithmetic Writing did not return the exact answer")
     stop_model(request, registration, model, ready)
 
     return {"model_warm_ms": ready_ms, "admission_ms": admission_ms, "first_cited_finding_ms": first_finding_ms,
@@ -759,7 +764,7 @@ def exercise(request, registration, model, readiness, running_jobs):
             "local_observation_history": True, "ordered_turn_stages": True,
             "generated_time_clarification": True,
             "general_with_workstation_context": True, "notification_context": True,
-            "generated_dialogue": True, "startup_stages": sorted(stages),
+            "generated_dialogue": True, "arithmetic_two_pass": True, "startup_stages": sorted(stages),
             "default_model_target": current["model_target"], "worker_reused": True,
             "local_dialogue_rss_bytes": dialogue_rss_bytes,
             "frozen_samples": readings}

@@ -23,6 +23,7 @@ use argos_osint_core::storage::jobs::MAX_WORKER_RECOVERIES;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use argos_osint_core::storage::tx;
+use chrono::Duration;
 use chrono::Utc;
 use fleetworks_contracts::actor_index::ActorIndexGeneration;
 use fleetworks_contracts::actor_index::ActorIndexReceipt;
@@ -306,6 +307,13 @@ async fn acknowledge_seed_projection(repo: &Repository) {
         .await
         .expect("index claim")
         .expect("index lease");
+    assert!(matches!(
+        actor_search_outbox::prepare(repo, "fixture-index", &status, at)
+            .await
+            .expect("observe the partial seed's index tail"),
+        actor_search_outbox::Preparation::Waiting
+    ));
+    let at = at + Duration::milliseconds(i64::from(status.limits.partial_tail_ms));
     let actor_search_outbox::Preparation::Batch { lease, prepared } =
         actor_search_outbox::prepare(repo, "fixture-index", &status, at)
             .await

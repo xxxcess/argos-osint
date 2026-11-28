@@ -10,6 +10,7 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaNextRoute;
 
+use fleetworks_contracts::qa_calculation::calculate;
 use fleetworks_contracts::qa_worker::verified_operational_sources;
 use fleetworks_contracts::qa_worker::QaClarification;
 use fleetworks_contracts::qa_worker::QaDialogueKind;
@@ -132,7 +133,16 @@ pub fn response_plan(evidence: &FrozenEvidence, context: &PlanContext) -> Respon
                 .as_ref()
                 .is_none_or(|focus| focus.allows_suggestions())
     });
-    let note = match (mode, guidance.is_some()) {
+    let calculation = if dialogue_kind == Some(QaDialogueKind::General)
+        && context.inbox_notifications.is_none()
+    {
+        calculate(&evidence.request.question)
+    } else {
+        None
+    };
+    let note = calculation
+        .map(|calculation| calculation.equation())
+        .unwrap_or_else(|| match (mode, guidance.is_some()) {
         _ if contextual => "Explain the general part of the question.",
         (ResponseMode::Historical, true) => {
             "Explain the recorded observations and offer the approved check."
@@ -166,7 +176,7 @@ pub fn response_plan(evidence: &FrozenEvidence, context: &PlanContext) -> Respon
             _ => "Respond briefly to the current conversational request.",
         },
     }
-    .to_owned();
+    .to_owned());
     let ordered_passages = evidence
         .request
         .passages
@@ -307,6 +317,45 @@ mod tests {
         assert!(legacy.plan.is_none());
         plan.negotiated = true;
         assert!(plan.request(&evidence).unwrap().passages[1].job_log_tail);
+    }
+
+    #[test]
+    fn standalone_arithmetic_freezes_the_equation_for_thinking() {
+        let mut evidence = FrozenEvidence {
+            request: QaWorkerRequest::new(
+                "turn".into(),
+                "snapshot".into(),
+                "what is 5 * 5?".into(),
+                Vec::new(),
+            ),
+            sources: Vec::new(),
+            sampled_at_ms: 1,
+        };
+        evidence.request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::General,
+            history: Vec::new(),
+        });
+        let context = PlanContext {
+            focus: None,
+            pending: None,
+            guidance: None,
+            history_requested: false,
+            inbox_notifications: None,
+            decision_preference: QaDecisionPreference::RulesOnly,
+            decision_generation: 1,
+        };
+        let mut plan = response_plan(&evidence, &context);
+        plan.negotiated = true;
+        let request = plan.request(&evidence).unwrap();
+        assert_eq!(request.plan.unwrap().note, "5 * 5 = 25.");
+        assert!(plan.requires_worker_support);
+        assert!(plan.ordered_passages.is_empty());
+
+        evidence.request.question = "Who is Einstein?".into();
+        assert_eq!(
+            response_plan(&evidence, &context).note,
+            "Answer the question using your knowledge."
+        );
     }
 
     #[test]

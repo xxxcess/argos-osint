@@ -1374,6 +1374,26 @@ impl Publication {
         Some((reply, findings))
     }
 
+    fn calculated_reply(
+        evidence: &FrozenEvidence,
+        outcome: QaWorkerOutcome,
+        context: Option<QaContextUsage>,
+    ) -> Option<String> {
+        // Older two-pass packs decode arithmetic as free-form prose. Render
+        // the accepted calculation once the actual Writing pass has completed.
+        if !matches!(
+            outcome,
+            QaWorkerOutcome::Answered | QaWorkerOutcome::InsufficientContext
+        ) || !context.is_some_and(|usage| {
+            usage.model_windows > 0
+                && usage.writing_duration_ms.is_some()
+                && usage.output_tokens.is_some_and(|tokens| tokens > 0)
+        }) {
+            return None;
+        }
+        evidence.request.calculated_reply()
+    }
+
     async fn publish(
         &mut self,
         repo: &Repository,
@@ -1386,6 +1406,7 @@ impl Publication {
         let (state, context, reply, findings) = match event {
             QaWorkerEvent::Delta { text, .. } => {
                 if terminal_buffered
+                    || evidence.request.calculated_reply().is_some()
                     || (is_operational(evidence) || is_contextual(evidence))
                         && (defer_findings(evidence)
                             || !observation_is_fresh(
@@ -1439,46 +1460,52 @@ impl Publication {
                 ..
             } => {
                 let now_ms = Utc::now().timestamp_millis();
-                let (state, reply, findings) = match outcome {
-                    QaWorkerOutcome::Answered
-                        if uses_fresh_evidence(evidence)
-                            && !observation_is_fresh(evidence.sampled_at_ms, now_ms) =>
-                    {
-                        return Ok(if store::publish_expired_evidence(repo, lease).await? {
-                            RunResult::Completed
-                        } else {
-                            RunResult::Fenced
-                        });
-                    }
-                    QaWorkerOutcome::Answered => {
-                        match self.accepted_reply(evidence, context, reply, now_ms) {
-                            Some((reply, findings)) => {
-                                (QaTurnState::Answered, Some(reply), findings)
-                            }
-                            None => (QaTurnState::Failed, None, Vec::new()),
-                        }
-                    }
-                    QaWorkerOutcome::InsufficientContext => {
-                        (QaTurnState::InsufficientContext, None, Vec::new())
-                    }
-                    QaWorkerOutcome::InputTooLarge => {
-                        return Ok(
-                            if store::publish_unavailable(
-                                repo,
-                                lease,
-                                QaTurnLimitation::QuestionTooLong,
-                            )
-                            .await?
-                            {
+                let (state, reply, findings) = if let Some(calculated) =
+                    Self::calculated_reply(evidence, outcome, context)
+                {
+                    (QaTurnState::Answered, Some(calculated), Vec::new())
+                } else {
+                    match outcome {
+                        QaWorkerOutcome::Answered
+                            if uses_fresh_evidence(evidence)
+                                && !observation_is_fresh(evidence.sampled_at_ms, now_ms) =>
+                        {
+                            return Ok(if store::publish_expired_evidence(repo, lease).await? {
                                 RunResult::Completed
                             } else {
                                 RunResult::Fenced
-                            },
-                        );
+                            });
+                        }
+                        QaWorkerOutcome::Answered => {
+                            match self.accepted_reply(evidence, context, reply, now_ms) {
+                                Some((reply, findings)) => {
+                                    (QaTurnState::Answered, Some(reply), findings)
+                                }
+                                None => (QaTurnState::Failed, None, Vec::new()),
+                            }
+                        }
+                        QaWorkerOutcome::InsufficientContext => {
+                            (QaTurnState::InsufficientContext, None, Vec::new())
+                        }
+                        QaWorkerOutcome::InputTooLarge => {
+                            return Ok(
+                                if store::publish_unavailable(
+                                    repo,
+                                    lease,
+                                    QaTurnLimitation::QuestionTooLong,
+                                )
+                                .await?
+                                {
+                                    RunResult::Completed
+                                } else {
+                                    RunResult::Fenced
+                                },
+                            );
+                        }
+                        QaWorkerOutcome::Failed => (QaTurnState::Failed, None, Vec::new()),
+                        QaWorkerOutcome::Cancelled => (QaTurnState::Canceled, None, Vec::new()),
+                        _ => return Err(anyhow!("unsupported Inbox QA outcome")),
                     }
-                    QaWorkerOutcome::Failed => (QaTurnState::Failed, None, Vec::new()),
-                    QaWorkerOutcome::Cancelled => (QaTurnState::Canceled, None, Vec::new()),
-                    _ => return Err(anyhow!("unsupported Inbox QA outcome")),
                 };
                 (state, context, reply, findings)
             }

@@ -164,6 +164,7 @@ const MAX_TWO_PASS_INPUT_TOKENS: u16 = 800;
 const MAX_TRACE_TOKENS: u16 = 96;
 const MAX_OBSERVATION_TIME_BYTES: usize = 40;
 const MAX_PLAN_NOTE_BYTES: usize = 256;
+const THINKING_NOTE_INTRO: &str = "Plan for this turn. ";
 const MAX_PLAN_FOCUS_BYTES: usize = 512;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_OPAQUE_ID_BYTES: usize = 128;
@@ -358,6 +359,22 @@ impl QaWorkerRequest {
         }
     }
 
+    /// The exact answer from an accepted standalone arithmetic calculation.
+    /// Ordinary dialogue plans and historical requests keep their existing behavior.
+    #[must_use]
+    pub fn calculated_reply(&self) -> Option<String> {
+        if self.dialogue.as_ref()?.kind != QaDialogueKind::General {
+            return None;
+        }
+        let thinking = self.thinking.as_ref()?;
+        if thinking.turn_id != self.turn_id || thinking.snapshot_id != self.snapshot_id {
+            return None;
+        }
+        self.plan
+            .as_ref()?
+            .calculated_reply(&self.question, thinking)
+    }
+
     /// Validate identifiers and size limits before work can enter the model.
     pub fn validate(&self) -> io::Result<()> {
         if !opaque_id(&self.turn_id)
@@ -512,7 +529,7 @@ impl QaWorkerThinking {
         };
         let note = &plan.note;
         let alternative = plan.guidance.map_or_else(
-            || format!("Plan for this turn. {note}{evidence}"),
+            || format!("{THINKING_NOTE_INTRO}{note}{evidence}"),
             |guidance| format!("{note}{evidence} Next check. {}", guidance.text()),
         );
         Some([format!("{note}{evidence}"), alternative])
@@ -583,6 +600,20 @@ impl QaWorkerPlan {
             guidance,
             clarification: None,
         }
+    }
+
+    /// Derive the approved Writing reply from the result committed in Thinking.
+    #[must_use]
+    pub fn calculated_reply(&self, question: &str, thinking: &QaWorkerThinking) -> Option<String> {
+        let calculation = crate::qa_calculation::calculate(question)?;
+        let equation = calculation.equation();
+        if self.note != equation
+            || (thinking.text != equation
+                && thinking.text.strip_prefix(THINKING_NOTE_INTRO) != Some(equation.as_str()))
+        {
+            return None;
+        }
+        Some(format!("The answer is {}.", calculation.value()))
     }
 
     fn valid_for(&self, request: &QaWorkerRequest) -> bool {
@@ -1316,6 +1347,48 @@ mod tests {
                 "{impossible:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn arithmetic_writing_uses_the_exact_accepted_thinking_result() {
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "what is 5 * 5?".into(),
+            Vec::new(),
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::General,
+            history: Vec::new(),
+        });
+        request.plan = Some(QaWorkerPlan::new(
+            String::new(),
+            "5 * 5 = 25.".into(),
+            Vec::new(),
+            None,
+        ));
+        assert_eq!(request.calculated_reply(), None, "wait for Thinking");
+
+        for text in QaWorkerThinking::records_for(&request, false).unwrap() {
+            request.thinking = Some(QaWorkerThinking {
+                turn_id: request.turn_id.clone(),
+                snapshot_id: request.snapshot_id.clone(),
+                text,
+                source_ids: Vec::new(),
+                thinking_duration_ms: 100,
+                input_tokens: 80,
+                output_tokens: 12,
+                profile: QaInferenceProfile::default(),
+            });
+            request.validate().unwrap();
+            assert_eq!(
+                request.calculated_reply().as_deref(),
+                Some("The answer is 25.")
+            );
+        }
+        request.thinking.as_mut().unwrap().text = "5 * 5 = 20.".into();
+        assert!(request.validate().is_err());
+        assert_eq!(request.calculated_reply(), None);
     }
 
     #[test]

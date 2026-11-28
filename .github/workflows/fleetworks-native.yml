@@ -188,6 +188,7 @@ jobs:
             --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
             --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
             --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
+            --scene inbox-qa-math-trace \
             --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
             --scene inbox-qa-sources --scene jobs-assistant-explain --scene inbox-qa-explain-notification \
             --scene inbox-qa-pack-missing \

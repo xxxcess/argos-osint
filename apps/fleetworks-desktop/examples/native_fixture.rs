@@ -787,6 +787,30 @@ mod native {
         state.fixture_show_inbox_qa_trace();
     }
 
+    fn inbox_qa_math_trace(state: &mut State) {
+        registered(state);
+        state.seed_inbox_qa_drawer_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        let mut turn = QaTurn::queued(
+            "fixture-math-turn".into(),
+            "fixture-math-request".into(),
+            "what is 5 * 5?".into(),
+        );
+        let profile = QaInferenceProfile::default();
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 5;
+        turn.reply = Some("The answer is 25.".into());
+        turn.response_time_ms = Some(582);
+        turn.thinking_trace = Some(
+            QaThinkingTrace::new("5 * 5 = 25.".into(), 425, 84, 6)
+                .with_input_window_tokens(profile.thinking_input_target),
+        );
+        turn.context = Some(QaContextUsage::new(profile.writing_input_target, 106, 1));
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(turn));
+        state.fixture_show_inbox_qa_trace();
+    }
+
     fn triage_connection(state: &mut State, phase: QaPhase) {
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
@@ -1090,6 +1114,7 @@ mod native {
                     state.fixture_show_inbox_qa_trace();
                 }),
                 ("inbox-qa-trace-answered", inbox_qa_answer_trace),
+                ("inbox-qa-math-trace", inbox_qa_math_trace),
                 ("inbox-qa-trace-matte", |state| {
                     review_appearance(state, inbox_qa_answer_trace, ReviewAppearance::Matte);
                 }),

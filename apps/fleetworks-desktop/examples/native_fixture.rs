@@ -39,6 +39,7 @@ mod native {
     use fleetworks_contracts::context::Permission;
     use fleetworks_contracts::context::RegisteredContext;
     use fleetworks_contracts::qa_worker::QaContextUsage;
+    use fleetworks_contracts::qa_worker::QaInferenceProfile;
     use fleetworks_contracts::readiness::DatasetKind;
     use fleetworks_contracts::readiness::DatasetRef;
     use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -720,7 +721,7 @@ mod native {
                     .into(),
             );
             turn.context = Some(QaContextUsage::new(
-                QaModelTarget::Gpt2Small.input_tokens(),
+                QaInferenceProfile::default().writing_input_target,
                 448,
                 1,
             ));

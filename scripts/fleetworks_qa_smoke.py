@@ -1768,7 +1768,11 @@ def run_embedded(args):
             result = exercise(request, registration, model, readiness, running_jobs)
             result["installer_stages"] = ["downloading_pack", "verifying_pack"]
             attestation = session.transport_attestation
-        result["profile_override"] = verify_profile_override(binary, state)
+        # The override uses the same verified worker with a fresh Embedded registration.
+        override_state = root / "profile-override-state"
+        override_state.mkdir(mode=0o700)
+        shutil.copy2(state / "qa-pack.json", override_state / "qa-pack.json")
+        result["profile_override"] = verify_profile_override(binary, override_state)
 
     if linux:
         result["named_default_startup"] = named_default_startup(args, binary, digests)

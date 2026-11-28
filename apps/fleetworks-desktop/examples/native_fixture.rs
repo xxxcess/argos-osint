@@ -840,16 +840,15 @@ mod native {
         state.fixture_show_workstation_settings();
     }
 
-    fn assistant_settings(state: &mut State, provisioning: bool) {
+    fn assistant_settings(state: &mut State, phase: QaPhase) {
         registered(state);
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
-        let mut settings = gpt2_settings(if provisioning {
-            QaPhase::Starting
-        } else {
-            QaPhase::Ready
-        });
-        settings.startup_stage = provisioning.then_some(QaStartupStage::DownloadingPack);
+        let mut settings = gpt2_settings(phase);
+        settings.startup_stage =
+            (phase == QaPhase::Starting).then_some(QaStartupStage::VerifyingPack);
+        settings.availability_reason =
+            (phase == QaPhase::Unavailable).then_some(QaAvailabilityReason::PackInvalid);
         state.seed_inbox_qa_fixture(settings, None);
         state.fixture_show_gateway_qa_details();
     }
@@ -1089,10 +1088,13 @@ mod native {
                     state.fixture_show_resource_settings();
                 }),
                 ("workstation-settings-assistant", |state| {
-                    assistant_settings(state, false);
+                    assistant_settings(state, QaPhase::Ready);
                 }),
                 ("workstation-settings-assistant-provisioning", |state| {
-                    assistant_settings(state, true);
+                    assistant_settings(state, QaPhase::Starting);
+                }),
+                ("workstation-settings-assistant-pack-error", |state| {
+                    assistant_settings(state, QaPhase::Unavailable);
                 }),
                 ("toolbar-telemetry-populated", toolbar_telemetry_populated),
                 ("tools-catalog-ready-matte", |state| {

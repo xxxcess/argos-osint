@@ -90,6 +90,9 @@ const TRANSCRIPT_HEADER: &str = "inbox-qa-transcript-header";
 const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
 const PREVIOUS_EXCHANGE_USED: &str = "inbox-qa-previous-exchange-used";
+const SETTINGS_CARD: &str = "inbox-qa-settings-card";
+const SETTINGS_STATUS: &str = "inbox-qa-settings-status";
+const SETTINGS_ERROR: &str = "inbox-qa-settings-error";
 const SETTINGS_CONTROL: &str = "inbox-qa-toggle";
 #[cfg(test)]
 const REPLY: &str = "chat-message-inbox-qa-answer";
@@ -1518,9 +1521,9 @@ fn problem_for_reason(reason: QaAvailabilityReason) -> Option<EmbeddedProblem> {
     Some(problem)
 }
 
-fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
+fn problem_toggle(state: &State, kit: &Kit) -> El {
     let expanded = state.inbox_qa.details_open;
-    let toggle = rune_kit::Button::new("Details")
+    rune_kit::Button::new("Details")
         .variant(rune_kit::ButtonVariant::Ghost)
         .on_press_tx(|state: &mut State, tx| {
             state.inbox_qa.details_open = !state.inbox_qa.details_open;
@@ -1529,19 +1532,30 @@ fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
         .build(kit)
         .key(DETAILS_TOGGLE)
         .label("Inference availability details")
-        .expanded(expanded);
+        .expanded(expanded)
+}
+
+fn problem_status(problem: &EmbeddedProblem, kit: &Kit) -> El {
+    hint(problem.status, kit)
+        .color(StatusTone::Warn.fg())
+        .font(kit.ty.small_medium)
+        .role("status")
+        .live_region(LiveRegion::Polite)
+}
+
+fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
     rune::col()
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .child(
-            hint(problem.status, kit)
-                .color(StatusTone::Warn.fg())
-                .font(kit.ty.small_medium)
-                .role("status"),
+        .child(problem_status(&problem, kit))
+        .child(rune::row().child(problem_toggle(state, kit)))
+        .children(
+            state
+                .inbox_qa
+                .details_open
+                .then(|| hint(problem.details, kit).key(DETAILS)),
         )
-        .child(rune::row().child(toggle))
-        .children(expanded.then(|| hint(problem.details, kit).key(DETAILS)))
 }
 
 pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
@@ -1549,12 +1563,14 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
     let problem = embedded_problem(state);
     let phase_view = match (problem.is_some(), phase) {
         (false, Some((label, tone))) => Some(
-            crate::ui_components::status_pill(label, None, tone, kit)
-                .key("inbox-qa-settings-status")
-                .live_region(LiveRegion::Polite),
+            rune::row().child(
+                crate::ui_components::status_pill(label, None, tone, kit)
+                    .key(SETTINGS_STATUS)
+                    .live_region(LiveRegion::Polite),
+            ),
         ),
         (false, None) if state.inbox_qa.status.is_none() => Some(inference_loading(
-            "inbox-qa-settings-status",
+            SETTINGS_STATUS,
             "Checking backend inference",
             preferences,
         )),
@@ -1569,16 +1585,23 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
             |target| format!("{} runs on this device", target.label()),
         );
     let mut content = rune::col()
+        .key(SETTINGS_CARD)
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(hint(&device, kit));
+        // Keep the clipped glass card and its controls in the same layout commit as the status.
+        .instant_changes()
+        .transition(rune::Transition::none())
+        .child(hint(&device, kit))
+        .children(phase_view);
     let mut actions = rune::row()
+        .key("inbox-qa-settings-actions")
         .w_full()
+        .min_w(0.0)
         .flex_wrap()
         .center_y()
         .gap(8.0)
-        .children(phase_view);
+        .children(problem.as_ref().map(|_| problem_toggle(state, kit)));
     if let Some(settings) = state.inbox_qa_settings() {
         if state.can_manage_inbox_qa() {
             let enable = !settings.enabled;
@@ -1602,14 +1625,19 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
             kit,
         ));
     }
-    if let Some(problem) = problem {
-        content = content.child(problem_content(state, problem, kit));
+    if let Some(problem) = &problem {
+        content = content.child(problem_status(problem, kit).key(SETTINGS_ERROR));
     } else if let Some(status) = state.inbox_qa.status {
         content = content.child(hint(status, kit).role("status"));
     } else if phase.is_some_and(|(label, _)| label == "Unavailable") && state.supports_inbox_qa() {
         content = content.child(hint(UNAVAILABLE_NUDGE, kit));
     }
-    content.child(actions)
+    content.child(actions).children(problem.and_then(|problem| {
+        state
+            .inbox_qa
+            .details_open
+            .then(|| hint(problem.details, kit).key(DETAILS))
+    }))
 }
 
 const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable backend inference.";
@@ -4410,6 +4438,92 @@ mod tests {
     }
 
     #[test]
+    fn connection_pack_failure_replaces_verification_on_the_first_frame() {
+        const VERIFYING: &str = "Verifying Assistant files";
+        const PACK_FAILURE: &str = "Embedded QA pack could not be verified";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = active_drawer(size);
+            runtime.update(|state, _| {
+                state
+                    .accessibility
+                    .fixture_override
+                    .as_mut()
+                    .unwrap()
+                    .reduced_motion = false;
+                state.inbox.close();
+                state.open_connection_settings();
+                let mut settings = QaSettings::new(true, QaPhase::Starting, 2, 1, true);
+                settings.startup_stage = Some(QaStartupStage::VerifyingPack);
+                state.inbox_qa.apply_settings(settings, 1.0);
+            });
+            runtime.frame(0.5);
+            runtime.frame(0.5);
+            assert!(runtime.accessibility_json().to_string().contains(VERIFYING));
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(SETTINGS_CONTROL);
+                tx.focus(SETTINGS_CONTROL, true);
+            });
+            runtime.frame(0.5);
+
+            runtime.update(|state, tx| {
+                let mut settings = QaSettings::new(true, QaPhase::Unavailable, 2, 1, true);
+                settings.availability_reason = Some(QaAvailabilityReason::PackInvalid);
+                state.inbox_qa.apply_settings(settings, tx.clock());
+                tx.animated();
+            });
+            runtime.frame(0.0);
+            let elements = runtime.elements();
+            assert!(
+                !elements.iter().any(|el| {
+                    el.key.as_deref() == Some(SETTINGS_STATUS)
+                        || el.text.as_deref() == Some(VERIFYING)
+                }),
+                "the outgoing verification message still exists at {size:?}"
+            );
+            let tree = runtime.accessibility_json();
+            assert_eq!(accessibility_nodes_with_key(&tree, SETTINGS_ERROR), 1);
+            assert!(tree.to_string().contains(PACK_FAILURE));
+            let mut controls = elements
+                .iter()
+                .filter(|el| el.key.as_deref() == Some(SETTINGS_CONTROL));
+            let turn_off = controls.next().expect("Turn Off remains available");
+            assert!(
+                controls.next().is_none(),
+                "Turn Off still has an outgoing duplicate"
+            );
+            assert!(!turn_off.exiting && turn_off.focused && turn_off.focus_visible);
+            assert_eq!(turn_off.label.as_deref(), Some("Turn Off"));
+
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(DETAILS_TOGGLE);
+                tx.focus(DETAILS_TOGGLE, true);
+            });
+            runtime.frame(0.5);
+            runtime.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.0);
+            let (card, _) = runtime.presented(SETTINGS_CARD).unwrap();
+            let [error, details_button, turn_off, details] =
+                [SETTINGS_ERROR, DETAILS_TOGGLE, SETTINGS_CONTROL, DETAILS]
+                    .map(|key| runtime.presented(key).unwrap().0);
+            assert!(error[1] + error[3] <= details_button[1] + 0.5);
+            assert!(
+                details_button[0] + details_button[2] <= turn_off[0] + 0.5
+                    || details_button[1] + details_button[3] <= turn_off[1] + 0.5
+            );
+            assert!(turn_off[1] + turn_off[3] <= details[1] + 0.5);
+            for rect in [error, details_button, turn_off, details] {
+                assert!(
+                    rect[1] >= card[1] - 0.5 && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
+                    "element {rect:?} clipped by inference card {card:?} at {size:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn embedded_startup_stages_appear_in_the_inbox_footer_and_connection_settings() {
         let stages = [
             (
@@ -4463,10 +4577,7 @@ mod tests {
         runtime.frame(5.0);
         runtime.frame(5.25);
         let tree = runtime.accessibility_json();
-        assert_eq!(
-            accessibility_nodes_with_key(&tree, "inbox-qa-settings-status"),
-            1
-        );
+        assert_eq!(accessibility_nodes_with_key(&tree, SETTINGS_STATUS), 1);
         assert!(tree.to_string().contains("Activating Assistant model"));
     }
 

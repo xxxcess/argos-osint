@@ -148,6 +148,7 @@ jobs:
             --scene catalog --scene catalog-opaque \
             --scene workstation-settings --scene workstation-settings-matte \
             --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
             --scene jobs-related-activity --scene inbox-related-activity-limited \
@@ -182,6 +183,7 @@ jobs:
             --scene inbox-qa-worker-start-failed \
             --scene gateway-qa-sandbox-unsupported \
             --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
             --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
             --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
             --size 1280x800 --size 640x480 --scale 1

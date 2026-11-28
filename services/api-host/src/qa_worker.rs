@@ -66,7 +66,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -156,6 +155,11 @@ impl fmt::Display for WarmFailure {
 
 impl std::error::Error for WarmFailure {}
 
+fn two_pass_capability_error() -> anyhow::Error {
+    anyhow!("QA pack requires GPT-2 Thinking and Writing support")
+        .context(WarmFailure(QaAvailabilityReason::PackInvalid))
+}
+
 pub(crate) fn availability_reason(error: &anyhow::Error) -> QaAvailabilityReason {
     error
         .downcast_ref::<WarmFailure>()
@@ -214,7 +218,7 @@ impl Drop for WarmStage {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PackPointer {
     root: PathBuf,
@@ -235,6 +239,7 @@ pub(crate) struct QaWorkerSupervisor {
     state_dir: PathBuf,
     model_admission: Arc<Mutex<()>>,
     session: Mutex<Option<WorkerSession>>,
+    incompatible_pack: Mutex<Option<(QaModelTarget, PackPointer)>>,
     stopping: watch::Sender<()>,
 }
 
@@ -244,6 +249,7 @@ impl QaWorkerSupervisor {
             state_dir,
             model_admission: Arc::new(Mutex::new(())),
             session: Mutex::new(None),
+            incompatible_pack: Mutex::new(None),
             stopping: watch::channel(()).0,
         }
     }
@@ -255,15 +261,25 @@ impl QaWorkerSupervisor {
 
     async fn connect(
         &self,
+        pointer: PackPointer,
         target: QaModelTarget,
         progress: &(dyn Fn(QaStartupStage) + Sync),
-    ) -> Result<WorkerSession> {
+    ) -> Result<(WorkerSession, PackPointer)> {
+        // This is a negative cache only. Any different pointer must pass the
+        // complete pack verification and readiness check before use.
+        if self
+            .incompatible_pack
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|(model, pack)| *model == target && *pack == pointer)
+        {
+            return Err(two_pass_capability_error());
+        }
         let state_dir = self.state_dir.clone();
-        let (pointer_loaded, pointer_observed) = oneshot::channel();
+        progress(QaStartupStage::VerifyingPack);
         let mut stage = WarmStage::new("pack_verification");
         let verification = tokio::task::spawn_blocking(move || {
-            let pointer = worker_pack_pointer(&state_dir, target).map_err(pack_pointer_error)?;
-            let _ = pointer_loaded.send(());
             let invalid_pack = || WarmFailure(QaAvailabilityReason::PackInvalid);
             let (pack, packed_target) = verify_pack(&pointer)
                 .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
@@ -277,14 +293,11 @@ impl QaWorkerSupervisor {
             sandbox::protect_state(&state_dir, &pack).map_err(|error| {
                 warm_error("sandbox_state_boundary", error.context(invalid_pack()))
             })?;
-            Ok::<_, anyhow::Error>((pack, packed_target))
+            Ok::<_, anyhow::Error>((pack, packed_target, pointer))
         });
-        if pointer_observed.await.is_ok() {
-            progress(QaStartupStage::VerifyingPack);
-        }
         let verified = timeout(WARM_LIMIT, verification).await;
         stage.finish();
-        let (pack, packed_target) = verified?.map_err(|_| {
+        let (pack, packed_target, pointer) = verified?.map_err(|_| {
             warm_error(
                 "pack_verification",
                 anyhow!("QA pack verification did not finish"),
@@ -307,7 +320,8 @@ impl QaWorkerSupervisor {
         let model = tokio::fs::canonicalize(model).await?;
         sandbox::protect_state(&self.state_dir, &model)?;
         progress(QaStartupStage::LoadingModel);
-        WorkerSession::child(&pack, &model, target)
+        let session = WorkerSession::child(&pack, &model, target)?;
+        Ok((session, pointer))
     }
 
     async fn connect_ready(
@@ -317,11 +331,20 @@ impl QaWorkerSupervisor {
         stopped: &mut watch::Receiver<()>,
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<()> {
-        let session = slot.insert(tokio::select! {
+        let state_dir = self.state_dir.clone();
+        let connect = async {
+            let pointer =
+                tokio::task::spawn_blocking(move || worker_pack_pointer(&state_dir, target))
+                    .await?
+                    .map_err(pack_pointer_error)?;
+            self.connect(pointer, target, progress).await
+        };
+        let (session, pointer) = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            result = self.connect(target, progress) => result?,
-        });
+            result = connect => result?,
+        };
+        let session = slot.insert(session);
         let child_pid = session.child_id();
         let mut stage = WarmStage::new("worker_ready_frame");
         let resident_limit = session.resident_limit;
@@ -336,10 +359,8 @@ impl QaWorkerSupervisor {
         };
         stage.finish();
         if ready.is_ok() && session.response_plan != ResponsePlanSupport::TwoPass {
-            ready = Err(
-                anyhow!("QA pack requires GPT-2 Thinking and Writing support")
-                    .context(WarmFailure(QaAvailabilityReason::PackInvalid)),
-            );
+            *self.incompatible_pack.lock().await = Some((target, pointer));
+            ready = Err(two_pass_capability_error());
             failure_stage = Some("worker_two_pass_capability");
         }
         if let Err(error) = ready {
@@ -1447,6 +1468,61 @@ mod tests {
             availability_reason(&anyhow!("private synthetic worker failure")),
             QaAvailabilityReason::WorkerStartFailed
         );
+    }
+
+    #[tokio::test]
+    async fn suppresses_startup_progress_only_for_the_same_incompatible_pack() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(state.path().to_owned());
+        let target = QaModelTarget::Gpt2Small;
+        let installed = state.path().join("qa-pack.json");
+        let staged = state.path().join("qa-pack.next");
+        let old_root = state.path().join("old-pack");
+        let new_root = state.path().join("replacement-pack");
+        let old_digest = "a".repeat(64);
+        *supervisor.incompatible_pack.lock().await = Some((
+            target,
+            PackPointer {
+                root: old_root.clone(),
+                manifest_sha256: old_digest.clone(),
+            },
+        ));
+        for (model, root, digest, expected_progress) in [
+            (target, &old_root, old_digest.clone(), 0),
+            (target, &old_root, "b".repeat(64), 1),
+            (QaModelTarget::Gpt2Medium, &old_root, old_digest.clone(), 1),
+            (target, &new_root, old_digest, 1),
+        ] {
+            fs::write(
+                &staged,
+                serde_json::json!({ "root": root, "manifest_sha256": digest }).to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&staged, &installed).unwrap();
+            let pointer = load_installed_pointer(state.path(), model).unwrap();
+            let verification_started = AtomicUsize::new(0);
+            let error = supervisor
+                .connect(pointer, model, &|stage| {
+                    assert_eq!(stage, QaStartupStage::VerifyingPack);
+                    verification_started.fetch_add(1, Ordering::Relaxed);
+                })
+                .await
+                .err()
+                .expect("the fixture has no worker files");
+            assert_eq!(
+                availability_reason(&error),
+                QaAvailabilityReason::PackInvalid
+            );
+            assert_eq!(
+                verification_started.load(Ordering::Relaxed),
+                expected_progress
+            );
+        }
     }
 
     #[test]

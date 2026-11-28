@@ -25,7 +25,7 @@ The default pack contains the verified worker, runtime libraries and GPT-2 Small
 
 Thinking and Writing each start with a 512-token input target and can expand to 800 when required observations need the room. The Thinking record fits 64 tokens ordinarily and up to 96 when expanded. Writing includes the accepted record and has up to 128 output positions, 60 words and 1,024 bytes. The context meter shows the fitted input window and token use for the pass on screen.
 
-The companion asks the worker for plan support with `FLEETWORKS_QA_RESPONSE_PLAN=1`. The worker confirms support in its Ready response before it can receive the new fields. Older packs keep their existing request shape and can use their 512-token window. If a request requires plan support, the older worker reports unavailable capability for that turn. [Protocol and tokenizer limits](../docs/wiki/code/assistant-chat-contract.md#models-and-lifecycle)
+The Embedded companion requests GPT-2 Thinking and Writing with `FLEETWORKS_QA_TWO_PASS=1`. The worker confirms two-pass support in its Ready response before the composer enables Send. Replace packs that predate this capability with a verified pack for the current release and architecture. [Protocol and tokenizer limits](../docs/wiki/code/assistant-chat-contract.md#models-and-lifecycle)
 
 ## Host requirements
 

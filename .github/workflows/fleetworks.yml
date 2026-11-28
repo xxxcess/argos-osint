@@ -466,10 +466,11 @@ jobs:
 
   gsd_ui:
     name: "GSD Nightly: UI"
-    needs: scope
+    needs: [scope, inbox_qa_packs]
     if: >-
-      (needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
-      needs.scope.outputs.desktop_macos == 'true' || needs.scope.outputs.web == 'true'
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
+         needs.scope.outputs.desktop_macos == 'true' || needs.scope.outputs.web == 'true') }}
     uses: ./.github/workflows/gsd-nightly-ui.yml
     with:
       head: ${{ needs.scope.outputs.head }}
@@ -954,11 +955,22 @@ jobs:
         with:
           ref: ${{ needs.scope.outputs.head }}
           persist-credentials: false
-      - name: Download current-run verified native archives
+      - name: Select exact verified Mac release archives
+        if: fromJson(needs.scope.outputs.release_plan).native
+        id: native_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B .github/scripts/inbox_qa_artifact.py \
+            --family Fleetworks-macOS-Desktop-App-x86_64-apple-darwin \
+            --family Fleetworks-macOS-Desktop-App-aarch64-apple-darwin
+      - name: Download the exact verified native archives by ID
         if: fromJson(needs.scope.outputs.release_plan).native
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: Fleetworks-macOS-Desktop-App-*-${{ github.run_id }}.${{ github.run_attempt }}
+          artifact-ids: ${{ steps.native_release.outputs.ids }}
           path: ${{ runner.temp }}/release
           digest-mismatch: error
       - name: Download current-run verified Linux digests and image archives

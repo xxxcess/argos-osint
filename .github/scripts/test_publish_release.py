@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from inbox_qa_smoke_receipt import build_release_receipt
+
 SPEC = importlib.util.spec_from_file_location("publish_release", Path(__file__).with_name("publish_release.py"))
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
@@ -74,12 +76,15 @@ class PublicationTests(unittest.TestCase):
             archive = target_dir / f"Fleetworks-Inbox-QA-Pack-{target}.tar.gz"
             archive.write_bytes(f"QA archive {target}".encode())
             receipt = archive.with_name(archive.name + ".digests.json")
-            receipt.write_text(json.dumps({
-                "target": target, "source_sha": plan["head"], "version": plan["version"],
-                "model_revision": release.GENERATOR_REVISION, "archive": archive.name,
-                "generated_dialogue": True,
+            pack = {
+                "target": target, "source_sha": plan["head"], "chat_model": "gpt2-small",
+                "model_revision": release.GENERATOR_REVISION, "archive_bytes": archive.stat().st_size,
                 "archive_sha256": release.sha256(archive), "manifest_sha256": "e" * 64,
-                "status": "passed", "runtime": "embedded-unix-socket", "native_archive_sha256": native_digest,
+            }
+            evidence = {
+                "target": target, "source_sha": plan["head"],
+                "generated_dialogue": True,
+                "runtime": "embedded-unix-socket",
                 "transport_attestation": {
                     "transport": "embedded-unix-socket",
                     "socket_family": "unix",
@@ -91,7 +96,11 @@ class PublicationTests(unittest.TestCase):
                 },
                 "terminal_state": "answered", "terminal_events": 1, "model_pid_count": 1,
                 "cancelled_terminal_state": "canceled", "cancelled_terminal_events": 1,
-            }))
+            }
+            receipt.write_text(json.dumps(build_release_receipt(
+                evidence, pack, target=target, head=plan["head"], version=plan["version"],
+                native_archive_sha256=native_digest,
+            )))
 
     def test_failed_or_untrusted_plan_cannot_call_publish_tools(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(release, "run") as run:
@@ -320,7 +329,7 @@ class PublicationTests(unittest.TestCase):
     def test_invalid_inbox_qa_pairs_stop_publication(self):
         for fault in ("missing", "archive", "source", "wrong_native", "untrusted",
                       "stdio", "missing_handshake", "wrong_family", "wrong_window",
-                      "missing_cancel", "duplicate_cancel", "boolean_count"):
+                      "missing_cancel", "duplicate_cancel", "boolean_count", "missing_dialogue"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 plan = self.plan()
@@ -356,6 +365,8 @@ class PublicationTests(unittest.TestCase):
                         evidence["cancelled_terminal_events"] = 2
                     elif fault == "boolean_count":
                         evidence["terminal_events"] = True
+                    elif fault == "missing_dialogue":
+                        del evidence["generated_dialogue"]
                     receipt.write_text(json.dumps(evidence))
 
                 with mock.patch.object(release, "run") as run, \

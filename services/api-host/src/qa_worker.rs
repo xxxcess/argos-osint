@@ -76,8 +76,21 @@ const PACK_DIGEST_ENV: &str = "FLEETWORKS_QA_MANIFEST_SHA256";
 const MANIFEST: &str = "manifest.json";
 const WORKER_BINARY: &str = "bin/fleetworks-assistant-bert";
 const SOCKET_LISTENER_BINARY: &str = "bin/fleetworks-assistant-bert-listener";
+#[cfg(target_os = "macos")]
+const BUNDLED_COMPANION: &str = "Contents/MacOS/argos-api-host";
+#[cfg(target_os = "macos")]
+const NATIVE_MANIFEST: &str = "Contents/Resources/fleetworks-manifest.json";
+#[cfg(target_os = "macos")]
+const BUNDLED_PACK: &str = "Contents/Resources/inbox-qa-pack";
+#[cfg(target_os = "linux")]
+const BUNDLED_COMPANION: &str = "bin/argos-api-host";
+#[cfg(target_os = "linux")]
+const NATIVE_MANIFEST: &str = "share/fleetworks/fleetworks-manifest.json";
+#[cfg(target_os = "linux")]
+const BUNDLED_PACK: &str = "share/fleetworks/resources/inbox-qa-pack";
 const MAX_POINTER_BYTES: u64 = 4 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_NATIVE_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_PACK_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PACK_FILES: usize = 32;
 const WARM_LIMIT: Duration = Duration::from_secs(45);
@@ -155,15 +168,21 @@ impl fmt::Display for WarmFailure {
 
 impl std::error::Error for WarmFailure {}
 
-fn two_pass_capability_error() -> anyhow::Error {
+fn two_pass_capability_error(source: PackSource) -> anyhow::Error {
     anyhow!("QA pack requires GPT-2 Thinking and Writing support")
         .context(WarmFailure(QaAvailabilityReason::PackInvalid))
+        .context(source)
 }
 
 pub(crate) fn availability_reason(error: &anyhow::Error) -> QaAvailabilityReason {
     error
         .downcast_ref::<WarmFailure>()
         .map_or(QaAvailabilityReason::WorkerStartFailed, |failure| failure.0)
+}
+
+fn invalid_installed_pack(error: &anyhow::Error) -> bool {
+    availability_reason(error) == QaAvailabilityReason::PackInvalid
+        && error.downcast_ref::<PackSource>() != Some(&PackSource::Bundled)
 }
 
 fn pack_pointer_error(error: anyhow::Error) -> anyhow::Error {
@@ -225,6 +244,63 @@ struct PackPointer {
     manifest_sha256: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PackSource {
+    Installed,
+    Bundled,
+}
+
+impl fmt::Display for PackSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Installed => "installed QA pack",
+            Self::Bundled => "bundled QA pack",
+        })
+    }
+}
+
+impl PackSource {
+    fn trusts_owner(self, owner: u32) -> bool {
+        owner == uid() || (self == Self::Bundled && owner == 0)
+    }
+}
+
+struct PackCandidate {
+    pointer: PackPointer,
+    source: PackSource,
+    native_pins: Option<BTreeMap<String, String>>,
+}
+
+impl PackCandidate {
+    fn installed(pointer: PackPointer) -> Self {
+        Self {
+            pointer,
+            source: PackSource::Installed,
+            native_pins: None,
+        }
+    }
+}
+
+struct VerifiedPack {
+    root: PathBuf,
+    model_target: Option<QaModelTarget>,
+    candidate: PackCandidate,
+}
+
+#[derive(Deserialize)]
+struct NativeManifest {
+    target: String,
+    files: BTreeMap<String, String>,
+    inbox_qa_pack: Option<BundledPack>,
+}
+
+#[derive(Deserialize)]
+struct BundledPack {
+    relative_path: String,
+    manifest_sha256: String,
+    model_target: QaModelTarget,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -239,7 +315,7 @@ pub(crate) struct QaWorkerSupervisor {
     state_dir: PathBuf,
     model_admission: Arc<Mutex<()>>,
     session: Mutex<Option<WorkerSession>>,
-    incompatible_pack: Mutex<Option<(QaModelTarget, PackPointer)>>,
+    incompatible_packs: Mutex<BTreeMap<PackSource, (QaModelTarget, PackPointer)>>,
     stopping: watch::Sender<()>,
 }
 
@@ -249,7 +325,7 @@ impl QaWorkerSupervisor {
             state_dir,
             model_admission: Arc::new(Mutex::new(())),
             session: Mutex::new(None),
-            incompatible_pack: Mutex::new(None),
+            incompatible_packs: Mutex::new(BTreeMap::new()),
             stopping: watch::channel(()).0,
         }
     }
@@ -259,50 +335,85 @@ impl QaWorkerSupervisor {
         self
     }
 
-    async fn connect(
+    async fn verify_candidate(
         &self,
-        pointer: PackPointer,
+        candidate: PackCandidate,
         target: QaModelTarget,
         progress: &(dyn Fn(QaStartupStage) + Sync),
-    ) -> Result<(WorkerSession, PackPointer)> {
+    ) -> Result<VerifiedPack> {
         // This is a negative cache only. Any different pointer must pass the
         // complete pack verification and readiness check before use.
         if self
-            .incompatible_pack
+            .incompatible_packs
             .lock()
             .await
-            .as_ref()
-            .is_some_and(|(model, pack)| *model == target && *pack == pointer)
+            .get(&candidate.source)
+            .is_some_and(|(model, pack)| *model == target && *pack == candidate.pointer)
         {
-            return Err(two_pass_capability_error());
+            return Err(two_pass_capability_error(candidate.source));
         }
         let state_dir = self.state_dir.clone();
         progress(QaStartupStage::VerifyingPack);
         let mut stage = WarmStage::new("pack_verification");
         let verification = tokio::task::spawn_blocking(move || {
             let invalid_pack = || WarmFailure(QaAvailabilityReason::PackInvalid);
-            let (pack, packed_target) = verify_pack(&pointer)
-                .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
-            if packed_target.is_none() {
-                return Err(warm_error(
-                    "pack_generation_target",
-                    anyhow!("QA pack requires a verified generation runtime")
-                        .context(invalid_pack()),
-                ));
+            if candidate.source == PackSource::Bundled {
+                protect_private_directory(&state_dir).map_err(|error| {
+                    warm_error("pack_state_directory", error.context(invalid_pack()))
+                })?;
             }
+            let (pack, packed_target) = verify_pack(&candidate)
+                .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
             sandbox::protect_state(&state_dir, &pack).map_err(|error| {
                 warm_error("sandbox_state_boundary", error.context(invalid_pack()))
             })?;
-            Ok::<_, anyhow::Error>((pack, packed_target, pointer))
+            Ok::<_, anyhow::Error>(VerifiedPack {
+                root: pack,
+                model_target: packed_target,
+                candidate,
+            })
         });
         let verified = timeout(WARM_LIMIT, verification).await;
         stage.finish();
-        let (pack, packed_target, pointer) = verified?.map_err(|_| {
+        verified?.map_err(|_| {
             warm_error(
                 "pack_verification",
                 anyhow!("QA pack verification did not finish"),
             )
-        })??;
+        })?
+    }
+
+    async fn connect(
+        &self,
+        candidate: PackCandidate,
+        target: QaModelTarget,
+        allow_bundled: bool,
+        progress: &(dyn Fn(QaStartupStage) + Sync),
+    ) -> Result<(WorkerSession, PackCandidate)> {
+        let mut verified = self.verify_candidate(candidate, target, progress).await?;
+        if allow_bundled && verified.model_target != Some(target) {
+            // A bundled Small checkpoint avoids downloading assets to test an
+            // older profile pack's runtime.
+            if let Some(bundled) = bundled_pack().await? {
+                verified = self
+                    .verify_candidate(bundled, target, progress)
+                    .await
+                    .map_err(|error| error.context(PackSource::Bundled))?;
+            }
+        }
+        let VerifiedPack {
+            root: pack,
+            model_target: packed_target,
+            candidate,
+        } = verified;
+        if packed_target.is_none() {
+            return Err(warm_error(
+                "pack_generation_target",
+                anyhow!("QA pack requires a verified generation runtime")
+                    .context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+            )
+            .context(candidate.source));
+        }
         let model = if packed_target == Some(target) {
             pack.join("model")
         } else {
@@ -321,28 +432,22 @@ impl QaWorkerSupervisor {
         sandbox::protect_state(&self.state_dir, &model)?;
         progress(QaStartupStage::LoadingModel);
         let session = WorkerSession::child(&pack, &model, target)?;
-        Ok((session, pointer))
+        Ok((session, candidate))
     }
 
     async fn connect_ready(
         &self,
         slot: &mut Option<WorkerSession>,
+        candidate: PackCandidate,
         target: QaModelTarget,
+        allow_bundled: bool,
         stopped: &mut watch::Receiver<()>,
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<()> {
-        let state_dir = self.state_dir.clone();
-        let connect = async {
-            let pointer =
-                tokio::task::spawn_blocking(move || worker_pack_pointer(&state_dir, target))
-                    .await?
-                    .map_err(pack_pointer_error)?;
-            self.connect(pointer, target, progress).await
-        };
-        let (session, pointer) = tokio::select! {
+        let (session, candidate) = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            result = connect => result?,
+            result = self.connect(candidate, target, allow_bundled, progress) => result?,
         };
         let session = slot.insert(session);
         let child_pid = session.child_id();
@@ -359,8 +464,11 @@ impl QaWorkerSupervisor {
         };
         stage.finish();
         if ready.is_ok() && session.response_plan != ResponsePlanSupport::TwoPass {
-            *self.incompatible_pack.lock().await = Some((target, pointer));
-            ready = Err(two_pass_capability_error());
+            self.incompatible_packs
+                .lock()
+                .await
+                .insert(candidate.source, (target, candidate.pointer));
+            ready = Err(two_pass_capability_error(candidate.source));
             failure_stage = Some("worker_two_pass_capability");
         }
         if let Err(error) = ready {
@@ -396,8 +504,58 @@ impl QaWorkerSupervisor {
         stop_worker(&mut slot).await?;
         let target = select_workstation_model(preference).await?;
         selected_model(target);
-        self.connect_ready(&mut slot, target, &mut stopped, progress)
-            .await
+        if let Some(pointer) = override_pack().map_err(pack_pointer_error)? {
+            return self
+                .connect_ready(
+                    &mut slot,
+                    PackCandidate::installed(pointer),
+                    target,
+                    false,
+                    &mut stopped,
+                    progress,
+                )
+                .await;
+        }
+        let allow_bundled = target == QaModelTarget::Gpt2Small;
+        let state_dir = self.state_dir.clone();
+        let installed = tokio::select! {
+            biased;
+            _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
+            result = tokio::task::spawn_blocking(move || load_installed_pointer(&state_dir, target)) => result?,
+        };
+        let result = match installed {
+            Ok(pointer) => {
+                self.connect_ready(
+                    &mut slot,
+                    PackCandidate::installed(pointer),
+                    target,
+                    allow_bundled,
+                    &mut stopped,
+                    progress,
+                )
+                .await
+            }
+            Err(error) if allow_bundled && pointer_missing(&error) => {
+                if let Some(bundled) = bundled_pack().await? {
+                    return self
+                        .connect_ready(&mut slot, bundled, target, false, &mut stopped, progress)
+                        .await;
+                }
+                Err(pack_pointer_error(error))
+            }
+            Err(error) => Err(pack_pointer_error(error)),
+        };
+        if let Err(error) = &result {
+            if allow_bundled && invalid_installed_pack(error) {
+                if let Some(bundled) = bundled_pack().await? {
+                    stop_worker(&mut slot).await?;
+                    return self
+                        .connect_ready(&mut slot, bundled, target, false, &mut stopped, progress)
+                        .await;
+                }
+            }
+        }
+        result
     }
 
     pub(crate) async fn active_model(&self) -> Option<QaModelTarget> {
@@ -1086,11 +1244,104 @@ fn pointer_missing(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn worker_pack_pointer(state_dir: &Path, target: QaModelTarget) -> Result<PackPointer> {
-    if let Some(pointer) = override_pack()? {
-        return Ok(pointer);
+async fn bundled_pack() -> Result<Option<PackCandidate>> {
+    tokio::task::spawn_blocking(|| read_bundled_pack(&env::current_exe()?))
+        .await?
+        .map_err(|error| {
+            warm_error(
+                "bundle_pack",
+                error.context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+            )
+            .context(PackSource::Bundled)
+        })
+}
+
+fn read_bundled_pack(executable: &Path) -> Result<Option<PackCandidate>> {
+    let companion_path = Path::new(BUNDLED_COMPANION);
+    if !executable.is_absolute() || !executable.ends_with(companion_path) {
+        return Ok(None);
     }
-    load_installed_pointer(state_dir, target)
+    let Some(app) = executable
+        .ancestors()
+        .nth(companion_path.components().count())
+    else {
+        return Ok(None);
+    };
+    let native_manifest = app.join(NATIVE_MANIFEST);
+    if let Err(error) = fs::symlink_metadata(&native_manifest) {
+        return if error.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(error.into())
+        };
+    }
+    protect_bundle_ancestors(app, &native_manifest)?;
+    let manifest = open_pack_file(
+        &native_manifest,
+        MAX_NATIVE_MANIFEST_BYTES,
+        PackSource::Bundled,
+    )?;
+    let mut bytes = Vec::new();
+    manifest
+        .take(MAX_NATIVE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_NATIVE_MANIFEST_BYTES,
+        "native manifest exceeds its bound"
+    );
+    let native: NativeManifest =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid native bundle manifest"))?;
+    let Some(bundle) = native.inbox_qa_pack else {
+        return Ok(None);
+    };
+    ensure!(
+        native.target == host_target()
+            && bundle.relative_path == BUNDLED_PACK
+            && bundle.model_target == QaModelTarget::Gpt2Small
+            && valid_sha(&bundle.manifest_sha256),
+        "native bundle declares an incompatible QA pack"
+    );
+    let root = app.join(BUNDLED_PACK);
+    protect_bundle_ancestors(app, &root)?;
+    protect_bundle_ancestors(app, executable)?;
+    let prefix = format!("{BUNDLED_PACK}/");
+    let mut pins: BTreeMap<String, String> = native
+        .files
+        .into_iter()
+        .filter_map(|(path, digest)| {
+            path.strip_prefix(&prefix)
+                .map(|name| (name.to_owned(), digest))
+        })
+        .collect();
+    ensure!(
+        pins.remove(MANIFEST).as_ref() == Some(&bundle.manifest_sha256)
+            && pins.len() <= MAX_PACK_FILES,
+        "native bundle does not pin its QA pack"
+    );
+    Ok(Some(PackCandidate {
+        pointer: PackPointer {
+            root,
+            manifest_sha256: bundle.manifest_sha256,
+        },
+        source: PackSource::Bundled,
+        native_pins: Some(pins),
+    }))
+}
+
+fn protect_bundle_ancestors(app: &Path, path: &Path) -> Result<()> {
+    for directory in path.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(directory)?;
+        ensure!(
+            metadata.is_dir()
+                && PackSource::Bundled.trusts_owner(metadata.uid())
+                && metadata.mode() & 0o022 == 0,
+            "QA pack bundle directory must be protected"
+        );
+        if directory == app {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn load_installed_pointer(state_dir: &Path, target: QaModelTarget) -> Result<PackPointer> {
@@ -1125,7 +1376,7 @@ fn load_installed_pointer(state_dir: &Path, target: QaModelTarget) -> Result<Pac
 }
 
 fn read_pointer(path: &Path) -> Result<PackPointer> {
-    let mut pointer = open_pack_file(path, MAX_POINTER_BYTES)?;
+    let mut pointer = open_pack_file(path, MAX_POINTER_BYTES, PackSource::Installed)?;
     ensure!(
         pointer.metadata()?.mode() & 0o777 == 0o600,
         "QA pack pointer must be private"
@@ -1142,7 +1393,7 @@ fn read_pointer(path: &Path) -> Result<PackPointer> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid QA pack pointer"))
 }
 
-fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
+fn open_pack_file(path: &Path, max_size: u64, source: PackSource) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1151,7 +1402,7 @@ fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
     ensure!(
         metadata.is_file()
             && metadata.nlink() == 1
-            && metadata.uid() == uid()
+            && source.trusts_owner(metadata.uid())
             && metadata.mode() & 0o022 == 0
             && (1..=max_size).contains(&metadata.len()),
         "QA pack file must have a protected identity"
@@ -1159,7 +1410,12 @@ fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
     Ok(file)
 }
 
-fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)> {
+fn verify_pack(candidate: &PackCandidate) -> Result<(PathBuf, Option<QaModelTarget>)> {
+    let PackCandidate {
+        pointer,
+        source,
+        native_pins,
+    } = candidate;
     ensure!(
         pointer.root.is_absolute(),
         "QA pack directory must be absolute"
@@ -1170,11 +1426,11 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
     );
     let metadata = fs::symlink_metadata(&pointer.root)?;
     ensure!(
-        metadata.is_dir() && metadata.uid() == uid() && metadata.mode() & 0o022 == 0,
+        metadata.is_dir() && source.trusts_owner(metadata.uid()) && metadata.mode() & 0o022 == 0,
         "QA pack directory must be protected"
     );
     let root = pointer.root.canonicalize()?;
-    let manifest = open_pack_file(&root.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+    let manifest = open_pack_file(&root.join(MANIFEST), MAX_MANIFEST_BYTES, *source)?;
     let mut bytes = Vec::new();
     manifest
         .take(MAX_MANIFEST_BYTES + 1)
@@ -1199,6 +1455,12 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
         .any(|name| name.starts_with("model/generator/"));
     if legacy_model && has_generator {
         packed_target = Some(QaModelTarget::FlanT5Small);
+    }
+    if let Some(pins) = native_pins {
+        ensure!(
+            packed_target == Some(QaModelTarget::Gpt2Small) && &manifest.files == pins,
+            "QA pack files or model do not match the native bundle"
+        );
     }
     ensure!(
         manifest.protocol == QA_WORKER_PROTOCOL
@@ -1275,7 +1537,7 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
             if kind.is_dir() {
                 let metadata = entry.metadata()?;
                 ensure!(
-                    metadata.uid() == uid() && metadata.mode() & 0o022 == 0,
+                    source.trusts_owner(metadata.uid()) && metadata.mode() & 0o022 == 0,
                     "QA pack directory must be protected"
                 );
                 pending.push(path);
@@ -1291,7 +1553,7 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
             } else {
                 (&mut total_bytes, MAX_PACK_BYTES)
             };
-            let file = open_pack_file(&path, limit - *used)?;
+            let file = open_pack_file(&path, limit - *used, *source)?;
             if matches!(relative, WORKER_BINARY | SOCKET_LISTENER_BINARY) {
                 ensure!(
                     file.metadata()?.mode() & 0o100 != 0,
@@ -1464,10 +1726,89 @@ mod tests {
         fs::write(&pointer, b"malformed pointer").unwrap();
         fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(reason(), QaAvailabilityReason::PackInvalid);
+        let invalid = load_installed_pointer(state.path(), QaModelTarget::Gpt2Small)
+            .err()
+            .map(pack_pointer_error)
+            .expect("the profile contains a malformed pointer");
+        assert!(invalid_installed_pack(&invalid));
+        assert!(invalid_installed_pack(&two_pass_capability_error(
+            PackSource::Installed
+        )));
+        assert!(!invalid_installed_pack(&two_pass_capability_error(
+            PackSource::Bundled
+        )));
+        assert!(!invalid_installed_pack(
+            &invalid.context(PackSource::Bundled)
+        ));
         assert_eq!(
             availability_reason(&anyhow!("private synthetic worker failure")),
             QaAvailabilityReason::WorkerStartFailed
         );
+    }
+
+    #[test]
+    fn bundled_pack_requires_fixed_paths_and_matching_manifest_pins() {
+        let app = tempfile::tempdir().unwrap();
+        let executable = app.path().join(BUNDLED_COMPANION);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"test companion").unwrap();
+        assert!(read_bundled_pack(&executable).unwrap().is_none());
+
+        let pack = app.path().join(BUNDLED_PACK);
+        fs::create_dir_all(&pack).unwrap();
+        let worker_digest = "a".repeat(64);
+        let inner = serde_json::to_vec(&serde_json::json!({
+            "protocol": QA_WORKER_PROTOCOL,
+            "model_revision": QaModelTarget::Gpt2Small.revision(),
+            "target": host_target(),
+            "files": BTreeMap::from([(WORKER_BINARY, &worker_digest)]),
+        }))
+        .unwrap();
+        fs::write(pack.join(MANIFEST), &inner).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&inner));
+        let native_path = app.path().join(NATIVE_MANIFEST);
+        let mut native = serde_json::json!({
+            "target": host_target(),
+            "files": BTreeMap::from([
+                (format!("{BUNDLED_PACK}/{MANIFEST}"), &digest),
+                (format!("{BUNDLED_PACK}/{WORKER_BINARY}"), &worker_digest),
+            ]),
+            "inbox_qa_pack": {
+                "relative_path": BUNDLED_PACK,
+                "manifest_sha256": digest,
+                "model_target": "gpt2-small",
+                "archive_sha256": "b".repeat(64),
+                "run_attempt": 1,
+            },
+        });
+        let write_manifest = |native: &serde_json::Value| {
+            fs::write(&native_path, serde_json::to_vec(native).unwrap()).unwrap();
+        };
+        write_manifest(&native);
+        let bundled = read_bundled_pack(&executable).unwrap().unwrap();
+        assert_eq!(bundled.pointer.root, pack);
+        assert_eq!(bundled.pointer.manifest_sha256, digest);
+        assert_eq!(bundled.source, PackSource::Bundled);
+        assert!(read_bundled_pack(&pack.join("misplaced-companion"))
+            .unwrap()
+            .is_none());
+
+        native["files"][format!("{BUNDLED_PACK}/{WORKER_BINARY}")] =
+            serde_json::Value::String("c".repeat(64));
+        write_manifest(&native);
+        let conflicting = read_bundled_pack(&executable).unwrap().unwrap();
+        assert_eq!(
+            verify_pack(&conflicting).unwrap_err().to_string(),
+            "QA pack files or model do not match the native bundle"
+        );
+        native["inbox_qa_pack"]["relative_path"] = serde_json::Value::String("../pack".into());
+        write_manifest(&native);
+        assert!(read_bundled_pack(&executable).is_err());
+
+        let linked = native_path.with_extension("linked");
+        fs::rename(&native_path, &linked).unwrap();
+        std::os::unix::fs::symlink(&linked, &native_path).unwrap();
+        assert!(read_bundled_pack(&executable).is_err());
     }
 
     #[tokio::test]
@@ -1484,13 +1825,16 @@ mod tests {
         let old_root = state.path().join("old-pack");
         let new_root = state.path().join("replacement-pack");
         let old_digest = "a".repeat(64);
-        *supervisor.incompatible_pack.lock().await = Some((
-            target,
-            PackPointer {
-                root: old_root.clone(),
-                manifest_sha256: old_digest.clone(),
-            },
-        ));
+        supervisor.incompatible_packs.lock().await.insert(
+            PackSource::Installed,
+            (
+                target,
+                PackPointer {
+                    root: old_root.clone(),
+                    manifest_sha256: old_digest.clone(),
+                },
+            ),
+        );
         for (model, root, digest, expected_progress) in [
             (target, &old_root, old_digest.clone(), 0),
             (target, &old_root, "b".repeat(64), 1),
@@ -1507,7 +1851,7 @@ mod tests {
             let pointer = load_installed_pointer(state.path(), model).unwrap();
             let verification_started = AtomicUsize::new(0);
             let error = supervisor
-                .connect(pointer, model, &|stage| {
+                .verify_candidate(PackCandidate::installed(pointer), model, &|stage| {
                     assert_eq!(stage, QaStartupStage::VerifyingPack);
                     verification_started.fetch_add(1, Ordering::Relaxed);
                 })

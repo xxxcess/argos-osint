@@ -521,9 +521,10 @@ def prepare_artifact(args, info, target, output, app, current, shared):
     artifact, run, attempt = artifact_metadata(args.app_artifact, target, APP_ARTIFACT_FAMILIES[profile])
     require(build_inputs_match(run["head_sha"], local_desktop=args.rebuild_desktop),
             "The selected artifact's build inputs differ from this checkout. Use a compatible Actions artifact")
+    largest_archive = native.MAX_NATIVE_ARCHIVE_BYTES + native.MAX_INBOX_PACK_ARCHIVE_BYTES
     with tempfile.TemporaryDirectory(prefix=".native-quick-start-", dir=output.parent) as temp:
         temporary = Path(temp)
-        with download_artifact(artifact, temporary, native.MAX_NATIVE_ARCHIVE_BYTES + 1024**2) as outer:
+        with download_artifact(artifact, temporary, largest_archive + 1024**2) as outer:
             manifest = read_json_member(outer, native.NATIVE_MANIFEST)
             require(manifest["revision"] == run["head_sha"] and manifest["run_id"] == str(run["id"])
                     and manifest["run_attempt"] == attempt and manifest["target"] == target
@@ -535,6 +536,9 @@ def prepare_artifact(args, info, target, output, app, current, shared):
             name = native.native_archive_name(manifest["version"], target, run["head_sha"], run["id"], attempt)
             require(sorted(outer.namelist()) == sorted([name, name + ".sha256", native.NATIVE_MANIFEST]),
                     "The Actions app artifact contains unexpected files")
+            archive_limit = largest_archive if "inbox_qa_pack" in manifest else native.MAX_NATIVE_ARCHIVE_BYTES
+            require(0 < outer.getinfo(name).file_size <= archive_limit,
+                    "The app archive exceeds the limit for its manifest")
             if not args.rebuild_desktop and current == manifest:
                 check_bundle(app, current, target, profile=profile)
                 return app
@@ -551,7 +555,7 @@ def prepare_artifact(args, info, target, output, app, current, shared):
             else:
                 ensure_replaceable(output, app, current, target)
                 archive = temporary / name
-                copy_member(outer, name, archive, native.MAX_NATIVE_ARCHIVE_BYTES)
+                copy_member(outer, name, archive, archive_limit)
                 copy_member(outer, name + ".sha256", archive.with_name(name + ".sha256"), 1024)
         staged = temporary / "bundle"
         if args.rebuild_desktop:
@@ -936,14 +940,16 @@ def main():
             require_private_profile(profile)
             state = profile / ".fleetworks" / "local-backend" / "embedded"
             stopped = bundle_pid(app) is None
-            automatic = stopped and not args.no_inbox_sync and args.inbox_artifact is None
+            manifest = read_receipt(output / native.NATIVE_MANIFEST)
+            bundled_inbox = "inbox_qa_pack" in manifest
+            automatic = (stopped and not bundled_inbox
+                         and not args.no_inbox_sync and args.inbox_artifact is None)
             prelaunch = stopped and state.is_dir()
             if prelaunch:
                 if args.inbox_artifact is not None:
                     install_inbox(args.inbox_artifact, target, profile, state)
                 elif automatic:
-                    revision = read_receipt(output / native.NATIVE_MANIFEST)["revision"]
-                    sync_inbox(target, revision, profile, state)
+                    sync_inbox(target, manifest["revision"], profile, state)
             pid, state = open_app(app, profile, start_embedded=args.start_embedded or bool(args.inbox_artifact))
             running = embedded_running(app, pid, state)
             if args.inbox_artifact is not None:
@@ -952,10 +958,11 @@ def main():
                     install_inbox(args.inbox_artifact, target, profile, state, replace_existing=False)
                 print("Offline Inbox pack verified. Enable Backend inference in Settings → Connection.")
             elif automatic and not prelaunch and args.start_embedded and running:
-                revision = read_receipt(output / native.NATIVE_MANIFEST)["revision"]
-                sync_inbox(target, revision, profile, state)
+                sync_inbox(target, manifest["revision"], profile, state)
             if running:
                 print(f"Embedded companion launched with state in {state}")
+                if bundled_inbox and args.inbox_artifact is None:
+                    print("Assistant support is included. Enable Backend inference in Settings → Connection.")
             else:
                 print("Choose the default workstation folder to start Embedded.")
     except KeyboardInterrupt:

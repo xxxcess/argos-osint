@@ -1733,12 +1733,30 @@ def named_default_startup(args, binary, digests):
                 "contextual_status_used_generator": True}
 
 
+def bundled_inbox_worker(app, digests):
+    linux = digests["target"] == "x86_64-unknown-linux-gnu"
+    manifest_root, resource_root = (("share/fleetworks", "share/fleetworks/resources") if linux
+                                    else ("Contents/Resources", "Contents/Resources"))
+    manifest = json.loads((app / manifest_root / "fleetworks-manifest.json").read_text())
+    bundled = manifest.get("inbox_qa_pack")
+    if bundled is None:
+        return None
+    relative_path = f"{resource_root}/inbox-qa-pack"
+    require(manifest["revision"] == digests["source_sha"] and manifest["target"] == digests["target"]
+            and bundled["relative_path"] == relative_path and bundled["model_target"] == "gpt2-small"
+            and bundled["archive_sha256"] == digests["archive_sha256"]
+            and bundled["manifest_sha256"] == digests["manifest_sha256"],
+            "The bundled worker and standalone smoke pack are from different builds")
+    return (app / relative_path / pack.WORKER).resolve(strict=True)
+
+
 def run_embedded(args):
     # Run this program inside a network-denied environment for release verification.
     require(not any((Path.home() / path).exists() for path in (
         ".cache/torch", ".cache/huggingface", ".cache/.rustbert")), "use a fresh HOME for the offline smoke")
     binary = embedded.resolve_companion_binary(app=args.app)
     digests = json.loads(args.digests.read_text())
+    bundled_worker = bundled_inbox_worker(args.app, digests)
     linux = digests["target"] == "x86_64-unknown-linux-gnu"
     if linux:
         require({name for _, name in socket.if_nameindex()} == {"lo"},
@@ -1747,13 +1765,14 @@ def run_embedded(args):
         root = Path(temporary)
         state = root / "state"
         state.mkdir(mode=0o700)
-        pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
-                                        target=digests["target"], archive_sha256=digests["archive_sha256"],
-                                        manifest_sha256=digests["manifest_sha256"]))
+        if bundled_worker is None:
+            pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
+                                            target=digests["target"], archive_sha256=digests["archive_sha256"],
+                                            manifest_sha256=digests["manifest_sha256"]))
         with embedded_qa_session(binary, state, reject_model_target=True) as (session, registration, request):
 
             def model():
-                return embedded_tree(session.proc.pid)
+                return embedded_tree(session.proc.pid, worker_path=bundled_worker)
 
             def readiness():
                 value, _ = session.request_json({"op": "workstation_readiness"}, registration=registration)
@@ -1773,11 +1792,17 @@ def run_embedded(args):
             require(not request("settings").get("startup_stage"), "Installer progress lingered after its producer exited")
             result = exercise(request, registration, model, readiness, running_jobs)
             result["installer_stages"] = ["downloading_pack", "verifying_pack"]
+            if bundled_worker is not None:
+                require(not any((state / name).exists()
+                                for name in ("qa-pack.json", "qa-model-packs", "qa-model-assets")),
+                        "Bundled GPT-2 required a pack pointer or model download")
+                result["bundled_worker"] = True
             attestation = session.transport_attestation
         # The override uses the same verified worker with a fresh Embedded registration.
         override_state = root / "profile-override-state"
         override_state.mkdir(mode=0o700)
-        shutil.copy2(state / "qa-pack.json", override_state / "qa-pack.json")
+        if bundled_worker is None:
+            shutil.copy2(state / "qa-pack.json", override_state / "qa-pack.json")
         result["profile_override"] = verify_profile_override(binary, override_state)
 
     if linux:

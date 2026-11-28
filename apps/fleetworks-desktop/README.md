@@ -42,7 +42,9 @@ The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on
 
 #### Add the Assistant pack
 
-Quick Start checks for a compatible, verified Assistant pack for the selected build and Mac architecture. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip the automatic check.
+If the package includes Assistant support, turn on **Backend inference** in **Settings → Connection**. The Embedded companion verifies and loads the included files on the device.
+
+For a build without bundled Assistant support, Quick Start checks for a compatible, verified pack for the selected build and Mac architecture. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
 
 To select a specific pack, find the **Fleetworks-Inbox-QA-Pack** artifact from a completed Fleetworks Actions run with compatible worker inputs. Intel uses `x86_64-apple-darwin` and Apple Silicon uses `aarch64-apple-darwin`. Use the numeric artifact ID from its link as `QA_ARTIFACT_ID`. The launcher checks the matching platform’s Embedded inference smoke receipt, including the archive and manifest digests. Use `--pr` or `--commit` to select the intended source.
 

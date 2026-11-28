@@ -575,6 +575,18 @@ class AutomaticInboxTest(unittest.TestCase):
         self.assertEqual(events, ["open", "sync"])
         sync.assert_called_once()
 
+    def test_bundled_pack_skips_a_second_download(self):
+        self.receipt["inbox_qa_pack"] = {
+            "relative_path": "Contents/Resources/inbox-qa-pack",
+            "manifest_sha256": "b" * 64,
+            "model_target": "gpt2-small",
+        }
+        (self.output / launcher.native.NATIVE_MANIFEST).write_text(json.dumps(self.receipt))
+        events, sync, install = self.run_launch(["--start-embedded"], fresh=True)
+        self.assertEqual(events, ["open"])
+        sync.assert_not_called()
+        install.assert_not_called()
+
     def test_opt_out_skips_sync_and_explicit_install_remains_strict(self):
         opted_out, sync, install = self.run_launch(["--start-embedded", "--no-inbox-sync"])
         self.assertEqual(opted_out, ["open"])

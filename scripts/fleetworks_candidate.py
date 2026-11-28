@@ -10,7 +10,6 @@ import codecs
 import gzip
 import hashlib
 import http.client
-import io
 import json
 import os
 import plistlib
@@ -31,6 +30,7 @@ import urllib.request
 import zipfile
 from pathlib import Path, PurePosixPath
 
+import fleetworks_qa_pack as qa_pack
 from fleetworks_platform import DARWIN_NATIVE_TARGETS, LINUX_NATIVE_TARGETS, NATIVE_TARGETS, detect, resolve_native_target
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,6 +63,10 @@ CLIENT_ENGINE_FREE_PACKAGES = ("fleetworks-desktop", "fleetworks-contracts", "fl
 ALLOWED_RUSQLITE_PARENTS = ("fleetworks-jobs",)
 MAX_NATIVE_UNPACKED_BYTES = 1024 * 1024 * 1024
 MAX_NATIVE_ARCHIVE_BYTES = 512 * 1024 * 1024
+INBOX_PACK_DIRECTORY = "inbox-qa-pack"
+INBOX_PACK_MODEL = "gpt2-small"
+MAX_INBOX_PACK_UNPACKED_BYTES = qa_pack.MAX_BASE_UNPACKED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
+MAX_INBOX_PACK_ARCHIVE_BYTES = qa_pack.MAX_BASE_COMPRESSED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
 DIAGNOSTIC_STARTUP_PROBE_SECONDS = 2.0
 DIAGNOSTIC_ECHO_LIMIT = 256 * 1024
 DIAGNOSTIC_TAIL_LIMIT = 8 * 1024
@@ -638,8 +642,9 @@ def _zip_app(app, archive):
 
 
 def _tar_gz_bundle(bundle_dir, archive):
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w") as output:
+    with archive.open("xb") as raw, \
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed, \
+            tarfile.open(fileobj=compressed, mode="w|") as output:
         for path in [bundle_dir, *sorted(bundle_dir.rglob("*"))]:
             relative = path.relative_to(bundle_dir.parent).as_posix()
             info = tarfile.TarInfo(relative)
@@ -658,9 +663,6 @@ def _tar_gz_bundle(bundle_dir, archive):
                 info.size = path.stat().st_size
                 with path.open("rb") as source:
                     output.addfile(info, source)
-    with archive.open("xb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
-            compressed.write(buffer.getvalue())
 
 
 def _linux_desktop_entry():
@@ -717,10 +719,117 @@ def _stage_executable(source, destination, target, *, runner=None):
     return destination.stat().st_size
 
 
+def _inbox_pack_requested(archive, digests, with_companion):
+    if (archive is None) != (digests is None):
+        raise ValueError("Bundle the Inbox pack with both --inbox-pack-archive and --inbox-pack-digests")
+    if archive is not None and not with_companion:
+        raise ValueError("A bundled Inbox pack requires the Embedded companion")
+    return archive is not None
+
+
+def _inbox_pack_path(target):
+    resources = "share/fleetworks/resources" if target in LINUX_NATIVE_TARGETS else "Contents/Resources"
+    return f"{resources}/{INBOX_PACK_DIRECTORY}"
+
+
+def _inbox_pack_receipt(archive, digests, target, revision):
+    archive_info = archive.lstat()
+    if not stat.S_ISREG(archive_info.st_mode) or not 0 < archive_info.st_size <= MAX_INBOX_PACK_ARCHIVE_BYTES:
+        raise ValueError("Bundled Inbox pack archive must be a bounded regular file")
+    if not stat.S_ISREG(digests.lstat().st_mode):
+        raise ValueError("Bundled Inbox pack digests must be a regular file")
+    with digests.open("rb") as source:
+        raw = source.read(qa_pack.MAX_MANIFEST + 1)
+    if len(raw) > qa_pack.MAX_MANIFEST:
+        raise ValueError("Bundled Inbox pack digests exceed their size limit")
+    receipt = json.loads(raw, object_pairs_hook=qa_pack.unique_pairs)
+    if not isinstance(receipt, dict) or receipt.get("target") != target \
+            or receipt.get("source_sha") != revision \
+            or receipt.get("chat_model") != INBOX_PACK_MODEL \
+            or receipt.get("model_revision") != qa_pack.CHAT_MODELS[INBOX_PACK_MODEL]["revision"] \
+            or type(receipt.get("archive_bytes")) is not int \
+            or receipt["archive_bytes"] != archive_info.st_size \
+            or any(not qa_pack.is_digest(receipt.get(key)) for key in ("archive_sha256", "manifest_sha256")) \
+            or ("run_attempt" in receipt and (type(receipt["run_attempt"]) is not int or receipt["run_attempt"] < 1)):
+        raise ValueError("Inbox pack digests must match the exact native revision, target, GPT-2 Small and archive size")
+    return receipt
+
+
+def _bundle_inbox_pack(app, archive, receipt, target):
+    relative_path = _inbox_pack_path(target)
+    qa_pack.install(argparse.Namespace(
+        archive=archive, output=app / relative_path, state_dir=None, target=target,
+        chat_model=INBOX_PACK_MODEL, archive_sha256=receipt["archive_sha256"],
+        manifest_sha256=receipt["manifest_sha256"],
+    ))
+    metadata = {
+        "relative_path": relative_path, "manifest_sha256": receipt["manifest_sha256"],
+        "model_target": INBOX_PACK_MODEL, "archive_sha256": receipt["archive_sha256"],
+    }
+    if "run_attempt" in receipt:
+        metadata["run_attempt"] = receipt["run_attempt"]
+    return metadata
+
+
+def _verify_native_sizes(sizes, pack_path):
+    pack_prefix = f"{pack_path}/" if pack_path is not None else None
+    pack_bytes = sum(size for name, size in sizes.items() if pack_prefix and name.startswith(pack_prefix))
+    base_bytes = sum(sizes.values()) - pack_bytes
+    if base_bytes > MAX_NATIVE_UNPACKED_BYTES:
+        raise ValueError(f"Native bundle exceeds 1 GiB unpacked limit ({base_bytes} bytes)")
+    if pack_bytes > MAX_INBOX_PACK_UNPACKED_BYTES:
+        raise ValueError(f"Bundled Inbox pack exceeds its unpacked limit ({pack_bytes} bytes)")
+
+
+def _verify_archive_size(archive_bytes, has_pack):
+    if has_pack:
+        if archive_bytes > MAX_NATIVE_ARCHIVE_BYTES + MAX_INBOX_PACK_ARCHIVE_BYTES:
+            raise ValueError(f"Native archive exceeds its bundled Inbox size limit ({archive_bytes} bytes)")
+    elif archive_bytes > MAX_NATIVE_ARCHIVE_BYTES:
+        raise ValueError(f"Native archive exceeds 512 MiB compressed limit ({archive_bytes} bytes)")
+
+
+def _verified_inbox_pack_metadata(manifest, target, sizes):
+    relative_path = _inbox_pack_path(target)
+    prefix = f"{relative_path}/"
+    files = {name.removeprefix(prefix): size for name, size in sizes.items() if name.startswith(prefix)}
+    if relative_path in sizes:
+        raise ValueError("Inbox pack resource must be a directory")
+    if "inbox_qa_pack" not in manifest:
+        if files:
+            raise ValueError("Native archive contains an undeclared Inbox pack")
+        return None
+    pack = manifest["inbox_qa_pack"]
+    required = {"relative_path", "manifest_sha256", "model_target", "archive_sha256"}
+    if manifest["format"] != NATIVE_FORMAT or not isinstance(manifest.get("companion"), dict) \
+            or not isinstance(pack, dict) or set(pack) - required - {"run_attempt"} \
+            or not required <= pack.keys() \
+            or pack["relative_path"] != relative_path or pack["model_target"] != INBOX_PACK_MODEL \
+            or any(not qa_pack.is_digest(pack[key]) for key in ("manifest_sha256", "archive_sha256")) \
+            or ("run_attempt" in pack and (type(pack["run_attempt"]) is not int or pack["run_attempt"] < 1)):
+        raise ValueError("Native manifest has invalid bundled Inbox pack metadata")
+    if not 0 < files.get(qa_pack.MANIFEST, 0) <= qa_pack.MAX_MANIFEST \
+            or qa_pack.WORKER not in files or len(files) > qa_pack.MAX_FILES + 1 \
+            or any(name != qa_pack.MANIFEST and not qa_pack.allowed_file(name, target) for name in files):
+        raise ValueError("Native archive does not contain the declared Inbox pack inventory")
+    if manifest["files"].get(prefix + qa_pack.MANIFEST) != pack["manifest_sha256"]:
+        raise ValueError("Native and Inbox pack manifest digests differ")
+    return pack
+
+
+def _validate_extracted_inbox_pack(app, pack, target):
+    if pack is None:
+        return
+    data = qa_pack.verify_directory(app / pack["relative_path"], target, pack["manifest_sha256"])
+    if qa_pack.model_for_pack(data) != INBOX_PACK_MODEL:
+        raise ValueError("Native archive does not contain the declared GPT-2 Small model")
+
+
 def package_native(destination, binary, resources, *, version, target, revision, profile,
                    rune_revision, toolchain, dirty, minimum_os=None, bundle_version=None,
                    run_id=None, attempt="1", workflow="local", archive=False,
-                   cargo_lock_sha256="", companion_binary=None, runner=None):
+                   cargo_lock_sha256="", companion_binary=None, inbox_pack_archive=None,
+                   inbox_pack_digests=None, runner=None):
     """Stage a checked complete app and replace only this helper's outputs.
 
     Packaging/architecture/library checks are not a GUI, signing, notarization
@@ -731,12 +840,18 @@ def package_native(destination, binary, resources, *, version, target, revision,
         raise ValueError("Unsupported native target or profile")
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{40}", rune_revision):
         raise ValueError("Native packaging requires exact source and Rune revisions")
+    pack_receipt = None
+    if _inbox_pack_requested(inbox_pack_archive, inbox_pack_digests, companion_binary is not None):
+        inbox_pack_archive = Path(inbox_pack_archive)
+        pack_receipt = _inbox_pack_receipt(inbox_pack_archive, Path(inbox_pack_digests), target, revision)
     short_version, build_version = apple_versions(version, bundle_version)
     resources = Path(resources)
     if resources.is_symlink():
         raise ValueError("Native resource directory cannot be a symlink")
     resources = resources.resolve()
     resource_files = _resource_files(resources)
+    if (resources / INBOX_PACK_DIRECTORY).exists():
+        raise ValueError("Native resources must supply the Inbox pack through the verified pack inputs")
     binary = Path(binary)
     if binary.is_symlink():
         raise ValueError("Native binary cannot be a symlink")
@@ -900,6 +1015,8 @@ def package_native(destination, binary, resources, *, version, target, revision,
             bundle_resources = bundled_resources
             embedded_manifest = bundled_resources / "fleetworks-manifest.json"
         _bundle_default_datasets(bundle_resources, dataset_pins)
+        if pack_receipt is not None:
+            manifest["inbox_qa_pack"] = _bundle_inbox_pack(app, inbox_pack_archive, pack_receipt, target)
         dataset_dir = bundle_resources.relative_to(app).as_posix() + "/datasets"
         verified_digests = {f"{dataset_dir}/{pin['filename']}": pin["sha256"]
                             for pin in dataset_pins["datasets"].values()}
@@ -909,9 +1026,9 @@ def package_native(destination, binary, resources, *, version, target, revision,
                 name = path.relative_to(app).as_posix()
                 manifest["files"][name] = verified_digests.get(name) or sha256(path)
         _write_json(embedded_manifest, manifest)
-        unpacked_bytes = sum(path.stat().st_size for path in app.rglob("*") if path.is_file())
-        if unpacked_bytes > MAX_NATIVE_UNPACKED_BYTES:
-            raise ValueError(f"Native bundle exceeds 1 GiB unpacked limit ({unpacked_bytes} bytes)")
+        sizes = {path.relative_to(app).as_posix(): path.stat().st_size for path in app.rglob("*") if path.is_file()}
+        unpacked_bytes = sum(sizes.values())
+        _verify_native_sizes(sizes, _inbox_pack_path(target) if pack_receipt is not None else None)
         _write_json(stage / manifest_name, manifest)
         outputs = [bundle_name, manifest_name]
         digest = None
@@ -922,8 +1039,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
             else:
                 _zip_app(app, stage / archive_file)
             archive_bytes = (stage / archive_file).stat().st_size
-            if archive_bytes > MAX_NATIVE_ARCHIVE_BYTES:
-                raise ValueError(f"Native archive exceeds 512 MiB compressed limit ({archive_bytes} bytes)")
+            _verify_archive_size(archive_bytes, pack_receipt is not None)
             digest = sha256(stage / archive_file)
             (stage / (archive_file + ".sha256")).write_text(checksum_line(stage / archive_file, digest), encoding="utf-8")
             outputs.extend([archive_file, archive_file + ".sha256"])
@@ -1201,13 +1317,15 @@ def _extract_linux_archive(archive, destination, *, expected_digest, version, ta
     exe_name = f"{LINUX_APP}/bin/{NATIVE_BINARY}"
     companion_name = f"{LINUX_APP}/bin/{COMPANION_BINARY}"
     with tarfile.open(archive, "r:gz") as tar:
-        members = tar.getmembers()
-        names = [member.name for member in members]
-        if not members or len(members) > 10000 or len(set(names)) != len(names):
-            raise ValueError("Native archive has missing, duplicate or excessive entries")
-        if sum(member.size for member in members) > MAX_NATIVE_UNPACKED_BYTES:
-            raise ValueError("Native archive exceeds its uncompressed size limit")
-        for member in members:
+        members = []
+        names = set()
+        total_bytes = 0
+        for member in tar:
+            if len(members) >= 10000 or member.name in names:
+                raise ValueError("Native archive has duplicate or excessive entries")
+            total_bytes += member.size
+            if member.size < 0 or total_bytes > MAX_NATIVE_UNPACKED_BYTES + MAX_INBOX_PACK_UNPACKED_BYTES:
+                raise ValueError("Native archive exceeds its uncompressed size limit")
             path = PurePosixPath(member.name)
             if len(member.name) > 1024 or any(ord(char) < 32 for char in member.name) \
                     or path.is_absolute() or ".." in path.parts or "\\" in member.name \
@@ -1216,10 +1334,12 @@ def _extract_linux_archive(archive, destination, *, expected_digest, version, ta
                 raise ValueError("Native archive contains an unsafe or unexpected path")
             if member.issym() or member.islnk() or not (member.isdir() or member.isfile()):
                 raise ValueError("Native archive contains forbidden symlinks or special files")
-            expected_mode = 0o755 if (member.isdir() or member.name in (exe_name, companion_name)) else 0o644
-            if (member.mode & 0o777) != expected_mode:
-                raise ValueError("Native archive entry permissions are invalid")
-        if embedded_name not in names or tar.getmember(embedded_name).size > 1024 * 1024:
+            if member.isdir() and member.size:
+                raise ValueError("Native archive directory contains unexpected bytes")
+            members.append(member)
+            names.add(member.name)
+        if embedded_name not in names or not tar.getmember(embedded_name).isfile() \
+                or tar.getmember(embedded_name).size > 1024 * 1024:
             raise ValueError("Native archive has no bounded embedded manifest")
         with tar.extractfile(tar.getmember(embedded_name)) as manifest_stream:
             manifest = json.loads(manifest_stream.read())
@@ -1240,9 +1360,20 @@ def _extract_linux_archive(archive, destination, *, expected_digest, version, ta
         file_names = {f"{LINUX_APP}/{name}" for name in hashes} | {embedded_name}
         if file_names != {member.name for member in members if member.isfile()}:
             raise ValueError("Native archive files do not match the manifest")
-        _verify_bundled_datasets(manifest, "share/fleetworks/resources", {
+        sizes = {
             member.name.partition("/")[2]: member.size for member in members if member.isfile()
-        })
+        }
+        _verify_bundled_datasets(manifest, "share/fleetworks/resources", sizes)
+        pack = _verified_inbox_pack_metadata(manifest, target, sizes)
+        _verify_native_sizes(sizes, pack["relative_path"] if pack is not None else None)
+        _verify_archive_size(archive.stat().st_size, pack is not None)
+        executables = {exe_name, companion_name}
+        if pack is not None:
+            executables.update(f"{LINUX_APP}/{pack['relative_path']}/{name}" for name in qa_pack.EXECUTABLES)
+        for member in members:
+            expected_mode = 0o755 if member.isdir() or member.name in executables else 0o644
+            if (member.mode & 0o7777) != expected_mode:
+                raise ValueError("Native archive entry permissions are invalid")
         for name, expected in hashes.items():
             if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
                 raise ValueError("Native manifest contains an invalid file digest")
@@ -1271,6 +1402,7 @@ def _extract_linux_archive(archive, destination, *, expected_digest, version, ta
     if libraries != manifest.get("libraries"):
         raise ValueError("Native library dependencies do not match the manifest")
     _validate_extracted_companion(app, manifest, target, f"bin/{COMPANION_BINARY}", runner=runner)
+    _validate_extracted_inbox_pack(app, pack, target)
     return app, manifest
 
 
@@ -1287,7 +1419,8 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         raise ValueError("A packaging-job SHA-256 is required for native verification")
     if target not in NATIVE_TARGETS or not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("An exact native target and source revision are required")
-    if archive.is_symlink() or not archive.is_file() or archive.stat().st_size > MAX_NATIVE_ARCHIVE_BYTES:
+    if archive.is_symlink() or not archive.is_file() \
+            or archive.stat().st_size > MAX_NATIVE_ARCHIVE_BYTES + MAX_INBOX_PACK_ARCHIVE_BYTES:
         raise ValueError("Native archive must be a bounded regular file")
     if sha256(archive) != expected_digest:
         raise ValueError("Native archive does not match the packaging job's SHA-256")
@@ -1307,7 +1440,7 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         names = [entry.filename for entry in entries]
         if not entries or len(entries) > 10000 or len(set(names)) != len(names):
             raise ValueError("Native archive has missing, duplicate or excessive entries")
-        if sum(entry.file_size for entry in entries) > MAX_NATIVE_UNPACKED_BYTES:
+        if sum(entry.file_size for entry in entries) > MAX_NATIVE_UNPACKED_BYTES + MAX_INBOX_PACK_UNPACKED_BYTES:
             raise ValueError("Native archive exceeds its uncompressed size limit")
         for entry in entries:
             path = PurePosixPath(entry.filename)
@@ -1317,12 +1450,8 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
                     or entry.filename.rstrip("/") != path.as_posix():
                 raise ValueError("Native archive contains an unsafe or unexpected path")
             mode = entry.external_attr >> 16
-            expected = (stat.S_IFDIR | 0o755) if entry.is_dir() else \
-                (stat.S_IFREG | (0o755 if entry.filename in (
-                    f"{NATIVE_APP}/Contents/MacOS/{NATIVE_BINARY}",
-                    f"{NATIVE_APP}/Contents/MacOS/{COMPANION_BINARY}",
-                ) else 0o644))
-            if mode != expected or entry.flag_bits & 1:
+            if stat.S_IFMT(mode) != (stat.S_IFDIR if entry.is_dir() else stat.S_IFREG) \
+                    or (entry.is_dir() and entry.file_size) or entry.flag_bits & 1:
                 raise ValueError("Native archive entry type, permissions or encryption is invalid")
         if embedded_name not in names or zipped.getinfo(embedded_name).file_size > 1024 * 1024:
             raise ValueError("Native archive has no bounded embedded manifest")
@@ -1343,9 +1472,24 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
         file_names = {f"{NATIVE_APP}/{name}" for name in hashes} | {embedded_name}
         if file_names != {entry.filename for entry in entries if not entry.is_dir()}:
             raise ValueError("Native archive files do not match the manifest")
-        _verify_bundled_datasets(manifest, "Contents/Resources", {
+        sizes = {
             entry.filename.partition("/")[2]: entry.file_size for entry in entries if not entry.is_dir()
-        })
+        }
+        _verify_bundled_datasets(manifest, "Contents/Resources", sizes)
+        pack = _verified_inbox_pack_metadata(manifest, target, sizes)
+        _verify_native_sizes(sizes, pack["relative_path"] if pack is not None else None)
+        _verify_archive_size(archive.stat().st_size, pack is not None)
+        executables = {
+            f"{NATIVE_APP}/Contents/MacOS/{NATIVE_BINARY}",
+            f"{NATIVE_APP}/Contents/MacOS/{COMPANION_BINARY}",
+        }
+        if pack is not None:
+            executables.update(f"{NATIVE_APP}/{pack['relative_path']}/{name}" for name in qa_pack.EXECUTABLES)
+        for entry in entries:
+            mode = entry.external_attr >> 16
+            expected_permissions = 0o755 if entry.is_dir() or entry.filename in executables else 0o644
+            if (mode & 0o7777) != expected_permissions:
+                raise ValueError("Native archive entry type, permissions or encryption is invalid")
         directories = {str(parent) + "/" for name in file_names
                        for parent in PurePosixPath(name).parents if str(parent) != "."}
         if any(entry.filename not in directories for entry in entries if entry.is_dir()):
@@ -1384,6 +1528,7 @@ def extract_native(archive, destination, *, expected_digest, version, target, re
     if libraries != manifest.get("libraries"):
         raise ValueError("Native library dependencies do not match the manifest")
     _validate_extracted_companion(app, manifest, target, f"Contents/MacOS/{COMPANION_BINARY}", runner=runner)
+    _validate_extracted_inbox_pack(app, pack, target)
     return app, manifest
 
 
@@ -1400,6 +1545,12 @@ def native_main(args):
     toolchain = validate_toolchain(info)
     destination = native_output(args.output, target, args.profile)
     with_companion = getattr(args, "with_companion", False)
+    inbox_pack_archive = getattr(args, "inbox_pack_archive", None)
+    inbox_pack_digests = getattr(args, "inbox_pack_digests", None)
+    bundle_inbox = _inbox_pack_requested(
+        inbox_pack_archive, inbox_pack_digests,
+        with_companion if args.command == "build-native" else getattr(args, "companion_binary", None) is not None,
+    )
     command = cargo_native_command(target, args.profile, agent=args.agent, implicit_host=args.target == "host") if args.command == "build-native" else None
     companion_command = (
         cargo_companion_command(
@@ -1424,6 +1575,8 @@ def native_main(args):
     revision, dirty = repository_identity(revision=args.revision)
     if (args.require_clean or os.environ.get("CI") == "true") and dirty:
         raise ValueError("CI/release native candidates require a clean exact-revision checkout")
+    if bundle_inbox:
+        _inbox_pack_receipt(Path(inbox_pack_archive), Path(inbox_pack_digests), target, revision)
     rune_revision = locked_rune_revision()
     resources = args.resources or ROOT / "apps/fleetworks-desktop/resources"
     if command:
@@ -1462,6 +1615,8 @@ def native_main(args):
     )
     if companion_binary is not None:
         package_kwargs["companion_binary"] = companion_binary
+    if bundle_inbox:
+        package_kwargs.update(inbox_pack_archive=inbox_pack_archive, inbox_pack_digests=inbox_pack_digests)
     result = package_native(destination, binary, resources, **package_kwargs)
     print(result["app"], flush=True)
     print(json.dumps({key: value for key, value in result.items() if key != "identity"}, indent=2), flush=True)
@@ -1496,6 +1651,10 @@ def main():
         command.add_argument("--run-attempt", default=os.environ.get("GITHUB_RUN_ATTEMPT", "1"))
         command.add_argument("--workflow", default=os.environ.get("GITHUB_WORKFLOW", "local"))
         command.add_argument("--archive", action="store_true")
+        command.add_argument("--inbox-pack-archive", type=Path,
+                             help="Trusted exact-revision GPT-2 Small Inbox pack archive")
+        command.add_argument("--inbox-pack-digests", type=Path,
+                             help="Trusted CI digest receipt for the Inbox pack archive")
         command.add_argument("--open", action="store_true")
         command.add_argument("--diagnostic", action="store_true", help="Launch foreground --diagnostic mode with early-crash capture (requires --open)")
         command.add_argument("--dry-run", action="store_true")

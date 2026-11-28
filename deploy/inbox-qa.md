@@ -8,7 +8,9 @@ Workstation Status keeps its deterministic warnings and diagnostic checks availa
 
 ## Verified offline packs
 
-On macOS, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and Mac architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
+Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Backend inference** to start Assistant. The companion verifies the included files and loads them directly from the package.
+
+For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 
 Use the offline pack and digest record for the app’s architecture. Obtain the digests from the trusted release or the exact CI artifact used for verification. The importer verifies the archive, manifest, native architecture, worker, libraries, and pinned model assets.
 

@@ -58,4 +58,4 @@ For changes to embedded or compatibility behavior, run the applicable [native em
 
 Report the completed outcome, current blocker and next decisive check. Base estimates on observed complete command times and remaining stages; do not repeatedly promise “almost done.” If work overruns, explain the cause and reduce optional work instead of moving the finish line.
 
-Keep guidance concise: one canonical rule, links from other entrypoints, and only role-specific differences. Apply small reversible workflow fixes within existing scope; defer broader improvements. Final handoffs state what changed, what was verified and what remains.
+Use [Fleetworks retro](../../../.opencode/skills/fleetworks-retro/SKILL.md) to turn observed workflow friction into a small verified change or a concrete follow-up. Keep guidance at its canonical source and link it from other entry points. The final handoff states what changed, what was verified and what remains.

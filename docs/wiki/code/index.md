@@ -26,7 +26,7 @@ Start with the [workspace manifest](../../../Cargo.toml). The native macOS app c
 
 | Topic | Canonical reference |
 | --- | --- |
-| Pipeline boundaries and data flow | [Architecture](architecture.md) |
+| Pipeline boundaries and data flow | [Architecture](architecture.md) · [Architecture review skill](../../../.opencode/skills/fleetworks-architecture-review/SKILL.md) |
 | Six-domain classifier | [Classifier](classifier.md) |
 | Model and provider scheduling | [Providers](../concepts/providers.md) |
 | Rust style | [Repository Rust style](../../../.opencode/skills/argos-rust-style/SKILL.md) · [Conventions](conventions.md#rust-style) |

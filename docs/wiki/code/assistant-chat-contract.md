@@ -110,6 +110,8 @@ The worker counts each serialized input, including framing, with the active toke
 
 Turning Brain off reaps the resident worker and clears retained turns. A model change fences active output and keeps completed exchanges under their existing history lifetime. Legacy Decision settings still decode and have no effect on startup or a running worker. Missing, incompatible and resource-constrained packs expose the corresponding startup state. An expired live observation produces insufficient context. The companion checks the same lease, authorization and deadline for plan acceptance and reply publication. [Worker handshake](../../../crates/fleetworks-contracts/src/qa_worker.rs) · [Turn transport](../../../crates/fleetworks-contracts/src/chat/qa.rs)
 
+For private worker protocol changes, compile the contracts crate and both standalone worker binaries. The listener and model process include the shared protocol source under their own module roots. Use the worker-pack CI lane to check those imports before relying on packaged inference. [Standalone manifest](../../../tools/assistant-bert/Cargo.toml) · [Worker-pack CI](../../../.github/workflows/fleetworks-inbox-qa-pack.yml)
+
 ### Operations
 
 | Private operation | Permission |

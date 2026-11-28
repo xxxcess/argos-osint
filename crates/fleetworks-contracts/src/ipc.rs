@@ -88,8 +88,10 @@ use crate::ATLAS_CYCLES_PATH;
 use crate::CAPABILITIES_PATH;
 use crate::JOBS_PATH;
 use crate::JOB_CANCEL_PATH;
+use crate::JOB_DELETE_PATH;
 use crate::JOB_DETAIL_PATH;
 use crate::JOB_RETRY_PATH;
+use crate::JOB_STOP_PATH;
 use crate::READY_PATH;
 use crate::TOOL_RESULT_PATH;
 use crate::TOOL_RUN_PATH;
@@ -576,7 +578,7 @@ pub struct RegistrationRetireRequest {
     pub expected_revision: u64,
 }
 
-/// Request payload for `/api/v1/jobs/retry` and `/api/v1/jobs/cancel`.
+/// Request payload shared by Retry, Cancel, Stop and Delete job actions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -707,6 +709,8 @@ pub enum IpcOperation {
     ToolRun(ToolRunRequest),
     JobRetry(JobActionRequest),
     JobCancel(JobActionRequest),
+    JobStop(JobActionRequest),
+    JobDelete(JobActionRequest),
     DatasetUploadStart(DatasetUploadRequest),
     DatasetUploadChunk {
         upload_id: String,
@@ -790,6 +794,8 @@ impl fmt::Debug for IpcOperation {
             Self::ToolRun(r) => f.debug_tuple("ToolRun").field(r).finish(),
             Self::JobRetry(r) => f.debug_tuple("JobRetry").field(r).finish(),
             Self::JobCancel(r) => f.debug_tuple("JobCancel").field(r).finish(),
+            Self::JobStop(r) => f.debug_tuple("JobStop").field(r).finish(),
+            Self::JobDelete(r) => f.debug_tuple("JobDelete").field(r).finish(),
             Self::DatasetUploadStart(r) => f.debug_tuple("DatasetUploadStart").field(r).finish(),
             Self::DatasetUploadChunk {
                 upload_id,
@@ -884,6 +890,8 @@ impl IpcOperation {
         "tool_run",
         "job_retry",
         "job_cancel",
+        "job_stop",
+        "job_delete",
         "dataset_upload_start",
         "dataset_upload_chunk",
         "dataset_upload_finish",
@@ -946,6 +954,8 @@ impl IpcOperation {
             Self::ToolRun(_) => "tool_run",
             Self::JobRetry(_) => "job_retry",
             Self::JobCancel(_) => "job_cancel",
+            Self::JobStop(_) => "job_stop",
+            Self::JobDelete(_) => "job_delete",
             Self::DatasetUploadStart(_) => "dataset_upload_start",
             Self::DatasetUploadChunk { .. } => "dataset_upload_chunk",
             Self::DatasetUploadFinish { .. } => "dataset_upload_finish",
@@ -1009,6 +1019,8 @@ impl IpcOperation {
             Self::ToolRun(_) => (IpcMethod::Post, TOOL_RUN_PATH),
             Self::JobRetry(_) => (IpcMethod::Post, JOB_RETRY_PATH),
             Self::JobCancel(_) => (IpcMethod::Post, JOB_CANCEL_PATH),
+            Self::JobStop(_) => (IpcMethod::Post, JOB_STOP_PATH),
+            Self::JobDelete(_) => (IpcMethod::Post, JOB_DELETE_PATH),
             Self::DatasetUploadStart(_) => (IpcMethod::Post, DATASET_UPLOADS_PATH),
             Self::DatasetUploadChunk { .. } => (IpcMethod::Post, DATASET_UPLOAD_CHUNK_PATH),
             Self::DatasetUploadFinish { .. } => (IpcMethod::Post, DATASET_UPLOAD_FINISH_PATH),
@@ -1110,6 +1122,8 @@ impl IpcOperation {
             TOOL_RUN_PATH => decode_body(body_bytes).map(Self::ToolRun),
             JOB_RETRY_PATH => decode_body(body_bytes).map(Self::JobRetry),
             JOB_CANCEL_PATH => decode_body(body_bytes).map(Self::JobCancel),
+            JOB_STOP_PATH => decode_body(body_bytes).map(Self::JobStop),
+            JOB_DELETE_PATH => decode_body(body_bytes).map(Self::JobDelete),
             DATASET_UPLOADS_PATH => decode_body(body_bytes).map(Self::DatasetUploadStart),
             ACTOR_SEED_PATH => decode_body(body_bytes).map(Self::SeedActors),
             CLASSIFIER_TRAIN_PATH => decode_body(body_bytes).map(Self::TrainClassifier),

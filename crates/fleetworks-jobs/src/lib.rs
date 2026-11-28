@@ -86,12 +86,17 @@ impl Store {
             let version: i64 =
                 transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
             ensure!(
-                version <= 1,
+                version <= 2,
                 "Jobs database schema {version} is newer than this executable"
             );
             if version == 0 {
                 transaction.execute_batch(include_str!("schema.sql"))?;
-                transaction.pragma_update(None, "user_version", 1)?;
+            }
+            if version < 2 {
+                transaction.execute_batch(
+                    "CREATE TABLE retired_log_jobs (job_id TEXT PRIMARY KEY) WITHOUT ROWID;",
+                )?;
+                transaction.pragma_update(None, "user_version", 2)?;
             }
             transaction.commit()?;
             Ok(connection)

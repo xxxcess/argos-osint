@@ -776,6 +776,18 @@ fn an_outdated_tail_reply_never_overwrites_newer_state() {
 }
 
 #[test]
+fn deleted_cached_job_cannot_return_in_an_in_flight_history_page() {
+    let mut jobs = loaded_jobs(Some(2));
+    let tail = jobs.handle(JobsEvent::More, now()).read.expect("tail read");
+    assert!(jobs.complete(&tail, Ok(page(&binding("a"), 2, Some(3)))));
+    let stale = jobs.handle(JobsEvent::More, now()).read.expect("next page");
+    jobs.remove_deleted_job("fixture-job-2");
+    assert!(!jobs.complete(&stale, Ok(page(&binding("a"), 2, None))));
+    let ids: Vec<_> = jobs.rows().into_iter().map(|row| row.id).collect();
+    assert_eq!(ids, ["fixture-job-1"]);
+}
+
+#[test]
 fn a_scope_switch_clears_loaded_rows_and_ignores_the_old_tail_reply() {
     let mut jobs = loaded_jobs(Some(2));
     let tail = jobs.handle(JobsEvent::More, now()).read.expect("tail read");

@@ -46,6 +46,8 @@ fn row(id: &str, app: &str, operation: &str, state: &str) -> ActivityJob {
         status_only: false,
         can_cancel: false,
         can_retry: false,
+        can_stop: false,
+        can_delete: false,
         action_reason_code: "not_offered".into(),
     }
 }

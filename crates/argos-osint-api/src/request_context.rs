@@ -34,7 +34,7 @@ pub(crate) const REGISTRATION_HEADER: &str = "x-fleetworks-registration";
 pub(crate) const REGISTRATION_REVISION_HEADER: &str = "x-fleetworks-registration-revision";
 pub(crate) const DELEGATION_HEADER: &str = "x-fleetworks-delegation";
 const MAX_DELEGATION_BYTES: usize = 8192;
-const PERMISSIONS: [Permission; 11] = [
+const PERMISSIONS: [Permission; 13] = [
     Permission::ReadBackend,
     Permission::RegisterWorkstation,
     Permission::RebindWorkstation,
@@ -46,6 +46,8 @@ const PERMISSIONS: [Permission; 11] = [
     Permission::ReadWorkstationActivity,
     Permission::RetryJob,
     Permission::CancelJob,
+    Permission::StopJob,
+    Permission::DeleteJob,
 ];
 
 /// Global resource reads do not require selecting an arbitrary native folder.
@@ -196,7 +198,10 @@ impl ResolvedRequest {
     }
 
     /// One bounded private header, created from server-resolved authority only.
-    pub(crate) fn delegation_header(&self) -> Result<HeaderValue, ContextFailure> {
+    pub(crate) fn delegation_header(
+        &self,
+        include_job_action_availability: bool,
+    ) -> Result<HeaderValue, ContextFailure> {
         let proof = match &self.proof {
             AdmissionProof::None => ProofWire::None,
             AdmissionProof::Native {
@@ -220,10 +225,11 @@ impl ResolvedRequest {
             scope_id: self.authority.scope_id.clone(),
             access_epoch: self.authority.access_epoch.clone(),
             purpose: self.authority.purpose,
-            // The internal hop receives only this operation's authority. A
-            // Native credential's registration/maintenance grants must not
-            // silently become a private Brain or Jobs credential requirement.
-            permissions: delegation_permissions(self.required_permission, &self.authority),
+            permissions: delegation_permissions(
+                self.required_permission,
+                &self.authority,
+                include_job_action_availability,
+            ),
             proof,
         };
         let bytes = serde_json::to_vec(&wire).map_err(|_| ContextFailure::unavailable())?;
@@ -472,18 +478,36 @@ async fn resolve_authority(
     })
 }
 
-fn delegation_permissions(required: Permission, authority: &RequestAuthority) -> Vec<Permission> {
+fn delegation_permissions(
+    required: Permission,
+    authority: &RequestAuthority,
+    include_job_action_availability: bool,
+) -> Vec<Permission> {
+    const JOB_ACTIONS: [Permission; 4] = [
+        Permission::CancelJob,
+        Permission::RetryJob,
+        Permission::StopJob,
+        Permission::DeleteJob,
+    ];
     let mut permissions = BTreeSet::from([required]);
     if authority.purpose == CredentialPurpose::WebRelay {
         permissions.insert(Permission::ResolveWebSession);
     }
     // Action membership is checked independently from the operation grant.
-    if matches!(required, Permission::RetryJob | Permission::CancelJob)
+    if JOB_ACTIONS.contains(&required)
         && authority
             .permissions
             .contains(&Permission::ReadWorkstationActivity)
     {
         permissions.insert(Permission::ReadWorkstationActivity);
+    }
+    // Job list and detail handlers need these grants to compute availability.
+    if required == Permission::ReadWorkstationActivity && include_job_action_availability {
+        permissions.extend(
+            JOB_ACTIONS
+                .into_iter()
+                .filter(|permission| authority.permissions.contains(permission)),
+        );
     }
     permissions.into_iter().collect()
 }
@@ -845,13 +869,15 @@ mod tests {
         assert_eq!(
             delegation_permissions(
                 Permission::ReadBackend,
-                &authority(CredentialPurpose::Native)
+                &authority(CredentialPurpose::Native),
+                false,
             ),
             vec![Permission::ReadBackend]
         );
         let web = delegation_permissions(
             Permission::SubmitInteractive,
             &authority(CredentialPurpose::WebRelay),
+            false,
         );
         assert_eq!(
             web.into_iter().collect::<BTreeSet<_>>(),
@@ -863,9 +889,35 @@ mod tests {
         native
             .permissions
             .remove(&Permission::ReadWorkstationActivity);
+        for permission in [
+            Permission::CancelJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
+        ] {
+            assert_eq!(
+                delegation_permissions(permission, &native, false),
+                vec![permission]
+            );
+        }
+    }
+
+    #[test]
+    fn job_detail_delegates_only_granted_action_availability() {
+        let mut native = authority(CredentialPurpose::Native);
+        native.permissions = [
+            Permission::ReadWorkstationActivity,
+            Permission::ManageConfiguration,
+            Permission::StopJob,
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(
-            delegation_permissions(Permission::CancelJob, &native),
-            vec![Permission::CancelJob]
+            delegation_permissions(Permission::ReadWorkstationActivity, &native, true),
+            vec![Permission::ReadWorkstationActivity, Permission::StopJob]
+        );
+        assert_eq!(
+            delegation_permissions(Permission::ReadWorkstationActivity, &native, false),
+            vec![Permission::ReadWorkstationActivity]
         );
     }
 }

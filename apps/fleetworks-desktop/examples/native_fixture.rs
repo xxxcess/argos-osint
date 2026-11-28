@@ -301,6 +301,8 @@ mod native {
             status_only: false,
             can_cancel: false,
             can_retry: false,
+            can_stop: false,
+            can_delete: false,
             action_reason_code: "not_observed".into(),
         };
         jobs_scenes::install(state, vec![job.clone()]);
@@ -656,7 +658,12 @@ mod native {
         settings
     }
 
-    fn inbox_qa_turn(state: &mut State, stage: QaTurnState, work: Option<QaTurnStage>) {
+    fn inbox_qa_turn(
+        state: &mut State,
+        stage: QaTurnState,
+        work: Option<QaTurnStage>,
+        limitation: Option<QaTurnLimitation>,
+    ) {
         registered(state);
         state.seed_inbox_qa_overflow_fixture();
         state.backend_kind = BackendKind::Local;
@@ -673,8 +680,10 @@ mod native {
         if stage == QaTurnState::Running && work.is_none() {
             turn.provisional_reply = Some("Let me check actor search readiness.".into());
         }
-        if stage == QaTurnState::InsufficientContext {
-            turn.limitation = Some(QaTurnLimitation::CapabilityUnavailable);
+        turn.limitation = limitation;
+        if limitation == Some(QaTurnLimitation::ObservationExpired) {
+            turn.completed_at = Some(1_767_225_605);
+            turn.response_time_ms = Some(5_000);
         }
         let profile = QaInferenceProfile::default();
         if work == Some(QaTurnStage::Writing)
@@ -759,11 +768,16 @@ mod native {
     }
 
     fn inbox_qa_writing(state: &mut State) {
-        inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Writing));
+        inbox_qa_turn(
+            state,
+            QaTurnState::Running,
+            Some(QaTurnStage::Writing),
+            None,
+        );
     }
 
     fn inbox_qa_answered(state: &mut State) {
-        inbox_qa_turn(state, QaTurnState::Answered, None);
+        inbox_qa_turn(state, QaTurnState::Answered, None, None);
     }
 
     fn inbox_qa_answer_trace(state: &mut State) {
@@ -789,7 +803,7 @@ mod native {
             .as_mut()
             .expect("synthetic permissions")
             .permissions
-            .push(Permission::RetryJob);
+            .extend([Permission::RetryJob, Permission::DeleteJob]);
         let Load::Ready(detail) = &mut state.backend.detail else {
             panic!("Actor seed fixture must set job detail");
         };
@@ -798,6 +812,7 @@ mod native {
         detail.job.phase = "Failed".into();
         detail.job.error_summary = "Task lease expired after maximum worker recoveries".into();
         detail.job.can_retry = true;
+        detail.job.can_delete = true;
         detail.job.activity_actions_available = true;
         detail.job.action_reason_code = "supported".into();
         detail.activity_actions_available = true;
@@ -1026,16 +1041,26 @@ mod native {
                 }),
                 ("inbox-qa-ready", inbox_qa_ready),
                 ("inbox-qa-pending", |state| {
-                    inbox_qa_turn(state, QaTurnState::Running, None);
+                    inbox_qa_turn(state, QaTurnState::Running, None, None);
                 }),
                 ("inbox-qa-queued", |state| {
-                    inbox_qa_turn(state, QaTurnState::Queued, None);
+                    inbox_qa_turn(state, QaTurnState::Queued, None, None);
                 }),
                 ("inbox-qa-working", |state| {
-                    inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Working));
+                    inbox_qa_turn(
+                        state,
+                        QaTurnState::Running,
+                        Some(QaTurnStage::Working),
+                        None,
+                    );
                 }),
                 ("inbox-qa-thinking", |state| {
-                    inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Thinking));
+                    inbox_qa_turn(
+                        state,
+                        QaTurnState::Running,
+                        Some(QaTurnStage::Thinking),
+                        None,
+                    );
                 }),
                 ("inbox-qa-writing", inbox_qa_writing),
                 ("inbox-qa-trace-writing", |state| {
@@ -1054,12 +1079,25 @@ mod native {
                     );
                 }),
                 ("inbox-qa-history-unavailable", |state| {
-                    inbox_qa_turn(state, QaTurnState::InsufficientContext, None);
+                    inbox_qa_turn(
+                        state,
+                        QaTurnState::InsufficientContext,
+                        None,
+                        Some(QaTurnLimitation::CapabilityUnavailable),
+                    );
                 }),
                 ("inbox-qa-answered", inbox_qa_answered),
                 ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-stopped", |state| {
-                    inbox_qa_turn(state, QaTurnState::Canceled, None);
+                    inbox_qa_turn(state, QaTurnState::Canceled, None, None);
+                }),
+                ("inbox-qa-evidence-expired", |state| {
+                    inbox_qa_turn(
+                        state,
+                        QaTurnState::InsufficientContext,
+                        None,
+                        Some(QaTurnLimitation::ObservationExpired),
+                    );
                 }),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);
@@ -1258,7 +1296,14 @@ mod native {
                 ("jobs-query-loading", jobs_scenes::loading),
                 ("jobs-query-error", jobs_scenes::error),
                 ("jobs-status-only", jobs_scenes::status_only),
+                ("job-cancel-available", job_action_scenes::cancel_available),
                 ("job-cancel-preview", job_action_scenes::cancel_preview),
+                ("job-stop-available", job_action_scenes::stop_available),
+                ("job-stop-preview", job_action_scenes::stop_preview),
+                ("job-stop-receipt", job_action_scenes::stop_receipt),
+                ("job-delete-available", job_action_scenes::delete_available),
+                ("job-delete-preview", job_action_scenes::delete_preview),
+                ("job-delete-receipt", job_action_scenes::delete_receipt),
                 ("job-retry-preview", job_action_scenes::retry_preview),
                 ("job-cancel-receipt", job_action_scenes::cancel_receipt),
                 ("job-retry-receipt", job_action_scenes::retry_receipt),

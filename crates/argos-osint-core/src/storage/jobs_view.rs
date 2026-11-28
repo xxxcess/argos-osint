@@ -6,7 +6,7 @@
 //! written with [`set_job_meta`]; unknown timing stays `None`
 //! ("Unavailable"), never zero-filled. Visibility follows
 //! `job_cleanup::eligible`: created inside the 72-hour execution window and
-//! not retired.
+//! not retired. A pending individual delete stays visible for recovery.
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -21,8 +21,9 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 use crate::jobs_view::{task_label, AttemptRow, JobCounts, JobDetail, JobFilter, JobRow, TaskRow};
 
 /// Visible jobs (alias-free; `$cutoff` bound by the caller).
-pub(crate) const ELIGIBLE: &str = "created_at >= <datetime>$cutoff \
-    AND !record::exists(type::record('job_retirement', record::id(id)))";
+pub(crate) const ELIGIBLE: &str = "((created_at >= <datetime>$cutoff \
+    AND !record::exists(type::record('job_retirement', record::id(id)))) \
+    OR type::record('job_retirement', record::id(id)).reason = 'operator_delete_pending')";
 
 // Keep the running stack reachable even when active work/history fills the page.
 const RANK: &str = "IF kind = 'service' AND state = 'running' AND operation IN ['api_server', 'web_server'] { -1 } \
@@ -390,7 +391,9 @@ pub struct ActivityJobRow {
     pub activity_actions_available: bool,
     pub status_only: bool,
     pub can_cancel: bool,
+    pub can_stop: bool,
     pub can_retry: bool,
+    pub can_delete: bool,
     pub action_reason_code: String,
 }
 
@@ -451,7 +454,7 @@ struct ActivityPrivacy {
 
 pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
     let mut job = row(raw);
-    // A retry/cancel grant and durable action association are independent of
+    // Action grants and durable action association are independent of
     // membership. The activity reader cannot assert either one.
     job.cancellable = false;
     if !private {
@@ -473,7 +476,9 @@ pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
         activity_actions_available: false,
         status_only: !private,
         can_cancel: false,
+        can_stop: false,
         can_retry: false,
+        can_delete: false,
         action_reason_code: "durable_action_not_enabled".into(),
     }
 }

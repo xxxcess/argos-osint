@@ -111,6 +111,8 @@ fn detail(id: &str, kind: SubmissionKind, private: bool) -> JobDetail {
             status_only: !private,
             can_cancel: false,
             can_retry: false,
+            can_stop: false,
+            can_delete: false,
             action_reason_code: "not_observed".into(),
         },
         maintenance_result: None,

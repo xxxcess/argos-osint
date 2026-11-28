@@ -596,6 +596,8 @@ mod embedded {
             Permission::ReadWorkstationActivity,
             Permission::RetryJob,
             Permission::CancelJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
         ]
     }
 

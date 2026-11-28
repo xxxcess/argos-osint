@@ -154,6 +154,10 @@ pub struct ActivityJob {
     #[serde(default)]
     pub can_retry: bool,
     #[serde(default)]
+    pub can_stop: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
     pub action_reason_code: String,
 }
 

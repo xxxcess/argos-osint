@@ -154,6 +154,9 @@ jobs:
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
             --scene jobs-related-activity --scene inbox-related-activity-limited \
+            --scene job-cancel-available --scene job-cancel-preview --scene job-cancel-receipt \
+            --scene job-stop-available --scene job-stop-preview --scene job-stop-receipt \
+            --scene job-delete-available --scene job-delete-preview --scene job-delete-receipt \
             --size 1440x860 --size 640x480 --scale 1 \
             --script registration-ready=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-open.json \
             --script-expect-key registration-ready=workstation-settings-body
@@ -175,7 +178,7 @@ jobs:
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/inbox-qa" \
             --scene inbox-qa-off-embedded --scene inbox-qa-off-distributed --scene inbox-qa-pending \
             --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
-            --scene inbox-qa-answered --scene inbox-qa-stopped \
+            --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
             --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
             --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
             --scene inbox-qa-sources \

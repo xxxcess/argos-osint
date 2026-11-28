@@ -163,9 +163,11 @@ Schema 10 adds pairing and credential records. Coordinate bootstrap and compatib
 
 `@tag:jobs-persistence`
 
-Jobs SQLite owns safe summaries, not provider stdout/payloads. Membership/private eligibility applies before querying that owner, including counts/facets/cursors. Native displays a bounded selected-job queue/log view; finite updates pause when hidden/unfocused and never cancel accepted jobs. No tabs or filter/follow/copy/export/retry/cancel toolbar.
+Jobs SQLite owns bounded operational summaries. Membership and private eligibility apply before querying that owner, including counts, facets, and cursors. The native selected-job view pauses finite log updates when hidden or unfocused.
 
 Richer backend APIs retain independent permissions. Opaque cursors bind proof/scope/snapshot, expire and require restart after invalidation. Follow/export stay bounded; partial exports and unavailable counts remain explicit.
+
+The selected native view offers **Cancel** for authorized queued jobs, **Stop** for authorized running jobs, and **Delete** for authorized completed or failed jobs. Delete requires confirmation and permanently removes job history and its stored logs. Private job ownership and state are rechecked by the backend. Distributed credentials configure `stop_job` and `delete_job` as separate grants alongside `read_workstation_activity`.
 
 **Layout.** The newest job appears under **Latest**. The remaining jobs are grouped under **Running**, **Queued**, **Failed**, and **Completed**, followed by **Other** when needed. Jobs stay newest first within each group. Select a job to slide into its details and authorized operational logs. **Back to jobs** returns to the list and restores focus to the selected row when it is still loaded. Reduced Motion swaps the views directly.
 

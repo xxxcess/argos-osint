@@ -252,6 +252,8 @@ mod tests {
             status_only: false,
             can_cancel: false,
             can_retry: false,
+            can_stop: false,
+            can_delete: false,
             action_reason_code: String::new(),
         };
         initial.backend.selected_job = Some(job.id.clone());

@@ -969,6 +969,15 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             "jobs-body",
         );
     }
+    if state.job_delete_completed() {
+        body = body.child(
+            line("Job and logs deleted", kit)
+                .key("job-action-receipt")
+                .role("status")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT)),
+        );
+    }
     if let Some(message) = load_view(
         &state.backend.jobs,
         "Workstation activity has not been observed.",
@@ -1177,6 +1186,158 @@ fn actor_seed_retry_confirmation(
         })
 }
 
+const KEEP_JOB_KEY: &str = "job-action-keep";
+const CONFIRM_JOB_ACTION_KEY: &str = "job-action-confirm";
+
+#[derive(Clone, Copy)]
+struct LogJobAction {
+    action: JobAction,
+    key: &'static str,
+    verb: &'static str,
+    confirm: &'static str,
+    effect: &'static str,
+}
+
+impl LogJobAction {
+    fn from_state(state: &str) -> Option<Self> {
+        Self::from_action(match state {
+            "queued" => JobAction::Cancel,
+            "running" => JobAction::Stop,
+            "completed" | "failed" => JobAction::Delete,
+            _ => return None,
+        })
+    }
+
+    fn from_action(action: JobAction) -> Option<Self> {
+        let (key, verb, confirm, effect) = match action {
+            JobAction::Cancel => (
+                "job-cancel-preview",
+                "Cancel",
+                "Confirm cancellation",
+                "This job is queued. Cancelling prevents it from starting.",
+            ),
+            JobAction::Stop => (
+                "job-stop-preview",
+                "Stop",
+                "Confirm stop",
+                "This stops the job and its running stages. The logs stay available.",
+            ),
+            JobAction::Delete => (
+                "job-delete-preview",
+                "Delete",
+                "Delete permanently",
+                "This permanently removes the job, its child jobs, and their stored logs.",
+            ),
+            JobAction::Retry => return None,
+        };
+        Some(Self {
+            action,
+            key,
+            verb,
+            confirm,
+            effect,
+        })
+    }
+
+    fn dismiss(self, state: &mut State, tx: &mut Tx) {
+        if matches!(state.job_actions.response, Load::Loading) {
+            return;
+        }
+        state.job_actions.confirmation = None;
+        let return_key = if state.job_action_disabled_reason(self.action).is_none() {
+            self.key
+        } else {
+            "jobs-back-to-list"
+        };
+        tx.focus(return_key, tx.focus_visible());
+    }
+
+    fn button(self, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+        ActionButton::new(format!("{} job", self.verb))
+            .key(self.key)
+            .finish(MetalFinish::ObsidianPill)
+            .on_press_tx(move |state: &mut State, tx| {
+                state.preview_job_action(self.action);
+                if state.job_actions.confirmation.is_some() {
+                    tx.focus(KEEP_JOB_KEY, tx.focus_visible());
+                }
+            })
+            .build(
+                kit,
+                preferences,
+                (!preferences.matte()).then_some(&state.pointer_offset),
+            )
+    }
+}
+
+fn log_job_confirmation(
+    state: &State,
+    confirmation: &JobActionConfirmation,
+    action: LogJobAction,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    detail_width: f32,
+) -> El {
+    let pending = matches!(state.job_actions.response, Load::Loading);
+    let unavailable = (!pending)
+        .then(|| state.job_action_disabled_reason(action.action))
+        .flatten();
+    let description = if pending {
+        "Preparing the request…"
+    } else {
+        unavailable.as_deref().unwrap_or(action.effect)
+    };
+    let title = if confirmation.title.is_empty() {
+        "this job"
+    } else {
+        &confirmation.title
+    };
+    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    let keep = ActionButton::new("Keep job")
+        .key(KEEP_JOB_KEY)
+        .disabled(pending)
+        .on_press_tx(move |state: &mut State, tx| action.dismiss(state, tx))
+        .build(kit, preferences, pointer_ref);
+    let confirm = ActionButton::new(action.confirm)
+        .key(CONFIRM_JOB_ACTION_KEY)
+        .finish(MetalFinish::FracturedDanger)
+        .busy(pending)
+        .disabled(unavailable.is_some())
+        .on_press_tx(|state: &mut State, tx| {
+            state.confirm_job_action();
+            state.restore_deleted_job_focus(tx);
+        })
+        .build(kit, preferences, pointer_ref);
+    let buttons = if detail_width < 420.0 {
+        rune::col()
+    } else {
+        rune::row().center_y()
+    };
+    card(
+        state,
+        preferences,
+        StatusTone::Warn,
+        rune::col()
+            .key("job-action-confirmation")
+            .child(
+                heading(format!("{} {title}?", action.verb), kit)
+                    .role("heading")
+                    .wrap_anywhere(),
+            )
+            .child(quiet(description, kit))
+            .child(buttons.gap(8.0).child(keep).child(confirm))
+            .on_key(move |state: &mut State, event, tx| {
+                if event.key != Key::Escape {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    action.dismiss(state, tx);
+                }
+                true
+            }),
+    )
+}
+
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let back = ActionButton::new("Back to jobs")
@@ -1277,16 +1438,23 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             if !error_summary.is_empty() {
                 details = details.child(line(error_summary, kit).role("alert"));
             }
-            let retry_confirmation = state
+            let confirmation = state
                 .job_actions
                 .confirmation
                 .as_ref()
-                .filter(|item| item.action == JobAction::Retry && item.job_id == detail.job.id);
+                .filter(|item| item.job_id == detail.job.id);
+            let retry_confirmation = confirmation.filter(|item| item.action == JobAction::Retry);
+            let log_confirmation = confirmation.and_then(|pending| {
+                LogJobAction::from_action(pending.action).map(|action| (pending, action))
+            });
             let is_actor_seed =
                 matches!(detail.job.operation.as_str(), "actor_seed" | "seed_actors");
             if let Some(confirmation) = retry_confirmation.filter(|_| is_actor_seed) {
                 details = details.child(actor_seed_retry_confirmation(state, confirmation, kit));
-            } else if detail.job.state == "failed" || detail.job.can_retry {
+            } else if detail.job.state == "failed"
+                && detail.job.can_retry
+                && (confirmation.is_none() || retry_confirmation.is_some())
+            {
                 let retry_reason = state.job_action_disabled_reason(JobAction::Retry);
                 let retry_busy = matches!(state.job_actions.response, Load::Loading);
                 details = details.child(
@@ -1382,29 +1550,41 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         .child(action_buttons),
                 ));
             }
-            let matching_attempt = state.job_actions.attempt.as_ref().is_some_and(|(item, _)| {
-                item.action == JobAction::Retry && item.job_id == detail.job.id
-            });
+            let matching_attempt = state
+                .job_actions
+                .attempt
+                .as_ref()
+                .filter(|(item, _)| item.job_id == detail.job.id)
+                .map(|(item, _)| item.action);
             match &state.job_actions.response {
-                Load::Loading if matching_attempt => {
+                Load::Loading if matching_attempt.is_some() => {
+                    let label = match matching_attempt {
+                        Some(JobAction::Cancel) => "Submitting cancellation…",
+                        Some(JobAction::Stop) => "Requesting stop…",
+                        Some(JobAction::Delete) => "Deleting job and logs…",
+                        _ => "Submitting retry…",
+                    };
                     details = details.child(ui_components::async_status_strip(
                         "job-action-loading",
-                        "Submitting retry…",
-                        "Sending scoped retry trigger to backend gateway",
+                        label,
+                        "Waiting for the backend receipt",
                         true,
                         StatusTone::Accent,
                         preferences,
                         kit,
                     ));
                 }
-                Load::Ready(receipt)
-                    if receipt.receipt.job_id == detail.job.id
-                        && receipt.receipt.action == JobAction::Retry =>
-                {
+                Load::Ready(receipt) if receipt.receipt.job_id == detail.job.id => {
+                    let label = match receipt.receipt.action {
+                        JobAction::Cancel => "Job cancelled",
+                        JobAction::Retry => "Retry queued",
+                        JobAction::Stop => "Job stopped",
+                        JobAction::Delete => "Job and logs deleted",
+                    };
                     details = details.child(
                         ui_components::async_status_strip(
                             "job-action-receipt",
-                            "Retry queued",
+                            label,
                             format!(
                                 "Action {} · state {}",
                                 receipt.receipt.action_id, receipt.receipt.state
@@ -1417,13 +1597,16 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         .role("status"),
                     );
                 }
-                Load::Failed(error) if matching_attempt => {
+                Load::Failed(error) if matching_attempt.is_some() => {
                     details = details.child(line(error.clone(), kit).role("alert")).child(
                         ActionButton::new("Retry exact request")
                             .key("job-action-retry-exact")
                             .icon(&icons::REFRESH)
                             .finish(MetalFinish::GoldCta)
-                            .on_press(|state: &mut State| state.retry_exact_job_action())
+                            .on_press_tx(|state: &mut State, tx| {
+                                state.retry_exact_job_action();
+                                state.restore_deleted_job_focus(tx);
+                            })
                             .build(kit, preferences, pointer_ref),
                     );
                 }
@@ -1439,6 +1622,13 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 details = details.child(result.view(kit));
             }
             let worker_summary = job_worker_sync_summary(&detail.job);
+            let log_action = LogJobAction::from_state(&detail.job.state)
+                .filter(|action| {
+                    confirmation.is_none()
+                        && matching_attempt != Some(action.action)
+                        && state.job_action_disabled_reason(action.action).is_none()
+                })
+                .map(|action| action.button(state, kit, preferences));
             details = details.child(
                 rune::row()
                     .w_full()
@@ -1458,8 +1648,19 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         None,
                         tone,
                         kit,
-                    )),
+                    ))
+                    .children(log_action),
             );
+            if let Some((confirmation, action)) = log_confirmation {
+                details = details.child(log_job_confirmation(
+                    state,
+                    confirmation,
+                    action,
+                    kit,
+                    preferences,
+                    detail_width,
+                ));
+            }
             // One status strip with one key. Its title follows the job and the live toggle, never
             // the individual request, so follow polls do not swap text or resize the section.
             let job_active = crate::backend::job_is_active(&detail.job.state)

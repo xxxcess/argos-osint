@@ -32,7 +32,9 @@ use fleetworks_contracts::context::OriginSource;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::JOB_CANCEL_PATH;
+use fleetworks_contracts::JOB_DELETE_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
+use fleetworks_contracts::JOB_STOP_PATH;
 use serde_json::json;
 use serde_json::Value;
 use tower::ServiceExt;
@@ -210,6 +212,8 @@ async fn scenario() {
             Permission::ReadWorkstationActivity,
             Permission::CancelJob,
             Permission::RetryJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
         ]
         .into_iter()
         .collect(),
@@ -236,6 +240,34 @@ async fn scenario() {
             .expect("scoped policy"),
     );
     let input = json!({"id":"action-api-job","request_id":"cancel-action-once"});
+    for path in [JOB_STOP_PATH, JOB_DELETE_PATH] {
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                path,
+                READER,
+                Some(&registration),
+                input.clone()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                path,
+                ACTOR,
+                Some(&registration),
+                input.clone()
+            )
+            .await
+            .0,
+            StatusCode::CONFLICT,
+        );
+    }
     assert_eq!(
         call(
             &app,
@@ -275,6 +307,8 @@ async fn scenario() {
     )
     .await;
     assert_eq!(actor_view["rows"][0]["can_cancel"], true);
+    assert_eq!(actor_view["rows"][0]["can_stop"], false);
+    assert_eq!(actor_view["rows"][0]["can_delete"], false);
     let (status, receipt) = call(
         &app,
         "POST",

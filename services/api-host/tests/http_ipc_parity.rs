@@ -128,8 +128,10 @@ use fleetworks_contracts::ATLAS_CYCLES_PATH;
 use fleetworks_contracts::CAPABILITIES_PATH;
 use fleetworks_contracts::JOBS_PATH;
 use fleetworks_contracts::JOB_CANCEL_PATH;
+use fleetworks_contracts::JOB_DELETE_PATH;
 use fleetworks_contracts::JOB_DETAIL_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
+use fleetworks_contracts::JOB_STOP_PATH;
 use fleetworks_contracts::TOOL_RESULT_PATH;
 use fleetworks_contracts::TOOL_RUN_PATH;
 use fleetworks_search_index::config::LocalEngineConfig;
@@ -531,6 +533,8 @@ impl HttpHarness {
             Permission::ReadWorkstationActivity,
             Permission::RetryJob,
             Permission::CancelJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
         ]);
         let credential = ScopedCredential::new(
             "parity-http-native-cred".to_owned(),
@@ -627,6 +631,60 @@ struct SharedFlowResult {
     seed_job_id: String,
     seed_request_id: String,
     canonical_actor_id: String,
+}
+
+async fn delete_finished_seed(
+    client: &Client,
+    result: &SharedFlowResult,
+    transport: &str,
+    report: &mut ParityReport,
+) {
+    let query = [("id", result.seed_job_id.as_str())];
+    let before: serde_json::Value = client
+        .get_with_query(JOB_DETAIL_PATH, &query)
+        .await
+        .expect("finished seed detail");
+    assert_eq!(before["job"]["can_delete"], true, "{transport}: {before}");
+    let input = json!({
+        "id": result.seed_job_id,
+        "request_id": format!("parity-delete-finished-{transport}"),
+    });
+    let receipt: serde_json::Value = client
+        .post(JOB_DELETE_PATH, &input)
+        .await
+        .expect("delete the isolated finished seed and logs");
+    assert_eq!(receipt["done"], true);
+    assert_eq!(receipt["receipt"]["state"], "deleted");
+    assert_eq!(receipt["receipt"]["job_id"], result.seed_job_id);
+    assert_eq!(
+        client
+            .post::<serde_json::Value>(JOB_DELETE_PATH, &input)
+            .await
+            .unwrap(),
+        receipt,
+        "{transport}: Delete returns its original receipt after removal"
+    );
+    assert_eq!(
+        client
+            .get_with_query::<serde_json::Value>(JOB_DETAIL_PATH, &query)
+            .await
+            .unwrap_err(),
+        ClientError::Status(404)
+    );
+    let readiness = client
+        .workstation_readiness()
+        .await
+        .expect("post-delete readiness");
+    assert!(readiness.checks.iter().any(|check| {
+        check.id == ReadinessCheckId::ActorCatalog && check.state == ReadinessState::Ready
+    }));
+    let summary =
+        "Finished job disappears, deletion receipt replays, and Actor Catalog stays ready";
+    if transport == "http" {
+        report.record_http("job_delete", "live_parity", summary);
+    } else {
+        report.record_ipc("job_delete", "live_parity", summary);
+    }
 }
 
 async fn run_shared_flow(
@@ -1805,34 +1863,45 @@ async fn run_shared_flow(
         "id": "missing-job-1",
         "request_id": format!("parity-job-act-{transport}"),
     });
+    for (path, operation) in [
+        (JOB_RETRY_PATH, "job_retry"),
+        (JOB_CANCEL_PATH, "job_cancel"),
+        (JOB_STOP_PATH, "job_stop"),
+        (JOB_DELETE_PATH, "job_delete"),
+    ] {
+        assert_eq!(
+            client
+                .post::<serde_json::Value>(path, &missing_job_action)
+                .await
+                .unwrap_err(),
+            ClientError::Status(404),
+            "{transport}: {operation} on an absent job returns 404"
+        );
+        if matches!(path, JOB_RETRY_PATH | JOB_CANCEL_PATH) {
+            record(
+                &mut *report,
+                operation,
+                "live_parity",
+                "Absent job returns 404",
+            );
+        }
+    }
     assert_eq!(
         client
-            .post::<serde_json::Value>(JOB_RETRY_PATH, &missing_job_action)
+            .post::<serde_json::Value>(
+                JOB_STOP_PATH,
+                &json!({"id":seed_receipt.job_id,"request_id":format!("parity-stop-finished-{transport}")})
+            )
             .await
             .unwrap_err(),
-        ClientError::Status(404),
-        "{transport}: missing job_retry returns 404"
+        ClientError::Status(409),
+        "{transport}: Stop requires a running job"
     );
     record(
-        &mut *report,
-        "job_retry",
+        report,
+        "job_stop",
         "live_parity",
-        "missing job_retry 404 parity",
-    );
-
-    assert_eq!(
-        client
-            .post::<serde_json::Value>(JOB_CANCEL_PATH, &missing_job_action)
-            .await
-            .unwrap_err(),
-        ClientError::Status(404),
-        "{transport}: missing job_cancel returns 404"
-    );
-    record(
-        &mut *report,
-        "job_cancel",
-        "live_parity",
-        "missing job_cancel 404 parity",
+        "Absent job returns 404; completed job returns 409",
     );
 
     // Both transports retire Natural writes and retain protected historical reads.
@@ -2054,6 +2123,10 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
             .is_some_and(|obs| obs.status == "complete"),
         "durable setup_jobs seed observation must persist in embedded SurrealDB"
     );
+    let registered_http_client = http_client
+        .with_registered_context(&http_res.registered_context)
+        .expect("bind HTTP delete to the original registration");
+    delete_finished_seed(&registered_http_client, &http_res, "http", &mut report).await;
     let context_db = Path::new("context").join("workstation-context.sqlite3");
     assert!(
         !http.root.join(&context_db).exists(),
@@ -2229,6 +2302,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         http_res.canonical_actor_id, ipc_res.canonical_actor_id,
         "HTTP and IPC must derive identical deterministic canonical actor IDs for the same CSV input"
     );
+    delete_finished_seed(&ipc_client2, &ipc_res, "ipc", &mut report).await;
 
     // Record executable intentional-exception scenarios.
     report.record_exception(IntentionalExceptionRecord {

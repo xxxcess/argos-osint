@@ -7,16 +7,20 @@ use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::connect_registry::RegistryAuthority;
 use argos_osint_core::storage::job_actions;
 use argos_osint_core::storage::job_actions::Action;
+use argos_osint_core::storage::job_actions::DeletePreparation;
 use argos_osint_core::storage::job_context::InteractiveAdmission;
 use argos_osint_core::storage::job_dispatch;
 use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::jobs::NewJob;
 use argos_osint_core::storage::jobs::NewTask;
+use argos_osint_core::storage::jobs_view;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
+use chrono::Duration;
 use chrono::Utc;
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
+use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::JobOrigin;
 use fleetworks_contracts::context::OriginSource;
 use fleetworks_contracts::context::RegisteredContext;
@@ -137,6 +141,272 @@ async fn state(repo: &Repository, table: &str, id: &str) -> Option<String> {
         .check()
         .expect("state statement");
     response.take(0).expect("bounded state")
+}
+
+#[tokio::test]
+async fn running_stop_closes_the_owned_attempt_and_fences_its_completion() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "scoped_stop_action").await;
+    initialize(&repo).await;
+    let creator = context(&repo, &register(&repo, "node-a", "stop-registration").await).await;
+    let other = context(
+        &repo,
+        &register(&repo, "node-b", "other-registration").await,
+    )
+    .await;
+    let job_id = "running-owned";
+    enqueue(&repo, &native(&creator, "submit-stop"), job_id).await;
+    let request = native(&creator, "stop-accepted");
+    assert!(job_actions::perform(&repo, &request, Action::Stop, job_id)
+        .await
+        .is_err());
+
+    let now = Utc::now();
+    let dispatch = job_dispatch::claim_ready(repo.db(), job_dispatch::ATLAS_POOL, "relay", now)
+        .await
+        .expect("read Atlas dispatch")
+        .expect("queued Atlas dispatch");
+    let claim = job_dispatch::claim_delivery(
+        repo.db(),
+        &dispatch.envelope,
+        "worker",
+        60,
+        now,
+        "claim-stop",
+    )
+    .await
+    .expect("claim running task");
+    let job_dispatch::DeliveryClaim::Claimed(lease) = claim else {
+        panic!("expected an active lease");
+    };
+    let availability =
+        job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.into()])
+            .await
+            .expect("running action availability");
+    assert!(availability[0].can_stop);
+    assert!(!availability[0].can_cancel && !availability[0].can_delete);
+    assert!(
+        job_actions::perform(&repo, &native(&other, "forged-stop"), Action::Stop, job_id)
+            .await
+            .is_err()
+    );
+
+    let stopped = job_actions::perform(&repo, &request, Action::Stop, job_id)
+        .await
+        .expect("guarded Stop");
+    assert_eq!(
+        (stopped.state.as_str(), stopped.affected_tasks),
+        ("cancelled", 1)
+    );
+    assert_eq!(
+        state(&repo, "job", job_id).await.as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(
+        state(&repo, "task", "running-owned:execute")
+            .await
+            .as_deref(),
+        Some("cancelled")
+    );
+    let late_finish = job_dispatch::finish_delivery(
+        repo.db(),
+        &lease,
+        job_dispatch::DeliveryOutcome::Complete {
+            result_ref: "late-result",
+        },
+        Utc::now(),
+    )
+    .await
+    .expect("stale completion result");
+    assert_eq!(late_finish, job_dispatch::DeliveryFinish::Stale);
+    let attempts: Vec<String> = repo.db()
+        .query("SELECT VALUE outcome FROM attempt WHERE root=type::record('job','running-owned') AND finished_at!=NONE")
+        .await.expect("closed attempt").check().expect("attempt query")
+        .take(0).expect("attempt outcome");
+    assert_eq!(attempts, ["cancelled"]);
+    assert_eq!(
+        job_actions::perform(&repo, &request, Action::Stop, job_id)
+            .await
+            .expect("replayed Stop"),
+        stopped,
+    );
+}
+
+#[tokio::test]
+async fn reserved_delete_resumes_from_finished_activity_and_leaves_only_guarded_receipts() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "scoped_delete_action").await;
+    initialize(&repo).await;
+    let creator = context(
+        &repo,
+        &register(&repo, "node-a", "delete-registration").await,
+    )
+    .await;
+    let other = context(
+        &repo,
+        &register(&repo, "node-b", "other-registration").await,
+    )
+    .await;
+    let job_id = "delete-root";
+    enqueue(&repo, &native(&creator, "submit-delete"), job_id).await;
+    let request = native(&creator, "delete-first");
+    assert!(job_actions::prepare_delete(&repo, &request, job_id)
+        .await
+        .is_err());
+
+    jobs::create_job(
+        repo.db(),
+        &NewJob {
+            id: "delete-child",
+            kind: "maintenance",
+            operation: "index_actor_catalog",
+            parent: Some(job_id),
+            created_at: Utc::now(),
+        },
+        &[],
+    )
+    .await
+    .expect("owned causal child");
+    repo.db()
+        .query("UPDATE type::record('job','delete-root') SET state='failed',finished_at=time::now() RETURN NONE;
+                UPDATE type::record('task','delete-root:execute') SET state='failed',finished_at=time::now() RETURN NONE;")
+        .await.expect("finish root").check().expect("root terminal fixture");
+    assert!(
+        job_actions::prepare_delete(&repo, &request, job_id)
+            .await
+            .is_err(),
+        "a running descendant prevents Delete"
+    );
+    repo.db()
+        .query("UPDATE type::record('job','delete-child') SET state='completed',finished_at=time::now() RETURN NONE;
+                CREATE type::record('argos_event','root-log') SET job_id='delete-root',seq=1,ts=<string>time::now() RETURN NONE;
+                CREATE type::record('argos_event','child-log') SET job_id='delete-child',seq=2,ts=<string>time::now() RETURN NONE;
+                CREATE type::record('argos_event','neighbor-log') SET job_id='keep-neighbor',seq=3,ts=<string>time::now() RETURN NONE;")
+        .await.expect("finish child").check().expect("child and logs fixture");
+
+    let DeletePreparation::Pending(plan) = job_actions::prepare_delete(&repo, &request, job_id)
+        .await
+        .expect("reserved Delete")
+    else {
+        panic!("a new deletion needs its private logs purged");
+    };
+    assert_eq!(plan.job_ids, ["delete-child", "delete-root"]);
+    let scope = ActivityScope::for_workstation(&creator);
+    assert!(
+        jobs_view::get_activity_job(repo.db(), "fixture-scope", &scope, job_id)
+            .await
+            .expect("pending row remains addressable")
+            .is_some()
+    );
+    let availability =
+        job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.into()])
+            .await
+            .expect("pending Delete is visible");
+    assert!(availability[0].can_delete && !availability[0].can_retry);
+    assert!(
+        job_actions::prepare_delete(&repo, &native(&other, "forged-delete"), job_id)
+            .await
+            .is_err()
+    );
+    assert!(job_actions::perform(
+        &repo,
+        &native(&creator, "conflicting-retry"),
+        Action::Retry,
+        job_id
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        jobs::clear_jobs_by_status(repo.db(), &["failed"], Utc::now())
+            .await
+            .expect("history purge while reserved")
+            .jobs,
+        0
+    );
+    assert_eq!(
+        jobs::cleanup_batch(
+            repo.db(),
+            Utc::now() + Duration::hours(jobs::EXECUTION_WINDOW_HOURS + 1)
+        )
+        .await
+        .expect("retention while reserved")
+        .value
+        .jobs,
+        0,
+        "retention must leave the pending tree",
+    );
+    assert_eq!(state(&repo, "job", job_id).await.as_deref(), Some("failed"));
+
+    let resumed = native(&creator, "delete-after-restart");
+    assert_eq!(
+        job_actions::prepare_delete(&repo, &resumed, job_id)
+            .await
+            .expect("new request from the same registration resumes"),
+        DeletePreparation::Pending(plan.clone()),
+    );
+    enqueue(&repo, &native(&creator, "keep-submission"), "keep-neighbor").await;
+    assert!(
+        job_actions::prepare_delete(&repo, &resumed, "keep-neighbor")
+            .await
+            .is_err()
+    );
+    let mut wrong_plan = plan.clone();
+    wrong_plan.job_ids.pop();
+    assert!(job_actions::finalize_delete(&repo, &resumed, &wrong_plan)
+        .await
+        .is_err());
+    let done = job_actions::finalize_delete(&repo, &resumed, &plan)
+        .await
+        .expect("finalize exact tree after log-owner completion");
+    assert_eq!((done.state.as_str(), done.affected_tasks), ("deleted", 1));
+    assert_eq!(done.action_id, plan.action_id);
+    for proof in [&request, &resumed] {
+        assert_eq!(
+            job_actions::prepare_delete(&repo, proof, job_id)
+                .await
+                .expect("lost response replay"),
+            DeletePreparation::Complete(done.clone()),
+        );
+    }
+    assert!(
+        jobs_view::get_activity_job(repo.db(), "fixture-scope", &scope, job_id)
+            .await
+            .expect("final history read")
+            .is_none()
+    );
+    assert!(state(&repo, "job", "delete-child").await.is_none());
+    assert!(state(&repo, "task", "delete-root:execute").await.is_none());
+    assert_eq!(
+        state(&repo, "job", "keep-neighbor").await.as_deref(),
+        Some("queued")
+    );
+    let mut remaining = repo
+        .db()
+        .query(
+            "SELECT VALUE job_id FROM argos_event;
+         SELECT VALUE job_id FROM job_event WHERE job_id IN ['delete-root','delete-child'];
+         SELECT VALUE job_id FROM job_origin WHERE job_id='delete-root';",
+        )
+        .await
+        .expect("exact purge read")
+        .check()
+        .expect("purge queries");
+    assert_eq!(
+        remaining.take::<Vec<String>>(0).expect("remaining logs"),
+        ["keep-neighbor"]
+    );
+    assert!(remaining
+        .take::<Vec<String>>(1)
+        .expect("lifecycle logs")
+        .is_empty());
+    assert_eq!(
+        remaining.take::<Vec<String>>(2).expect("audit provenance"),
+        [job_id]
+    );
 }
 
 #[tokio::test]

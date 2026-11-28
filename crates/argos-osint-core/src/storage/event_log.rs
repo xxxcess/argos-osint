@@ -230,6 +230,11 @@ pub async fn record_event(db: &Surreal<Any>, event: &NewEvent) -> Result<String>
         let key = key.clone();
         async move {
             let mut content = content;
+            if !content.job_id.is_empty()
+                && !super::jobs::allow_log_append_in(&tx, &content.job_id).await?
+            {
+                return Ok(());
+            }
             content.seq = next_seq(&tx).await?;
             run(
                 &tx,

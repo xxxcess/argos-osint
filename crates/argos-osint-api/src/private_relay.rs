@@ -36,8 +36,8 @@ impl Service {
 
     fn allows(self, method: &Method, path: &str) -> bool {
         use fleetworks_contracts::{
-            JOBS_PATH, JOB_CANCEL_PATH, JOB_DETAIL_PATH, JOB_RETRY_PATH, TOOL_RESULT_PATH,
-            TOOL_RUN_PATH,
+            JOBS_PATH, JOB_CANCEL_PATH, JOB_DELETE_PATH, JOB_DETAIL_PATH, JOB_RETRY_PATH,
+            JOB_STOP_PATH, TOOL_RESULT_PATH, TOOL_RUN_PATH,
         };
         match self {
             // The Brain router has already selected the operation.
@@ -70,7 +70,10 @@ impl Service {
                         | "/api/v1/logs"
                         | "/api/v1/logs/export"
                         | "/api/v1/logs/follow"
-                ) | (&Method::POST, JOB_RETRY_PATH | JOB_CANCEL_PATH)
+                ) | (
+                    &Method::POST,
+                    JOB_RETRY_PATH | JOB_CANCEL_PATH | JOB_STOP_PATH | JOB_DELETE_PATH
+                )
             ),
         }
     }
@@ -119,21 +122,27 @@ impl PrivateClient {
     }
 
     pub(crate) async fn forward(self, request: Request) -> Result<Response, Response> {
-        // Only gateway middleware can supply this extension. Never copy an
-        // inbound delegation, claimed origin, cookie or authorization header.
-        let context = request
-            .extensions()
-            .get::<ResolvedRequest>()
-            .ok_or_else(|| ContextFailure::registration_required().into_response())?;
-        let delegation = context
-            .delegation_header()
-            .map_err(IntoResponse::into_response)?;
         // The service router selects the operation. Request data cannot
         // change the upstream origin.
         let uri = request.uri();
         if !self.service.allows(request.method(), uri.path()) {
             return Err(StatusCode::METHOD_NOT_ALLOWED.into_response());
         }
+        // Only gateway middleware can supply this extension. Never copy an
+        // inbound delegation, claimed origin, cookie or authorization header.
+        let context = request
+            .extensions()
+            .get::<ResolvedRequest>()
+            .ok_or_else(|| ContextFailure::registration_required().into_response())?;
+        let job_availability = matches!(self.service, Service::Jobs)
+            && matches!(request.method(), &Method::GET | &Method::HEAD)
+            && matches!(
+                uri.path(),
+                fleetworks_contracts::JOBS_PATH | fleetworks_contracts::JOB_DETAIL_PATH
+            );
+        let delegation = context
+            .delegation_header(job_availability)
+            .map_err(IntoResponse::into_response)?;
         if uri
             .query()
             .is_some_and(|query| query.len() > MAX_QUERY_BYTES)

@@ -6,7 +6,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use fleetworks_contracts::{JOBS_PATH, JOB_CANCEL_PATH, JOB_DETAIL_PATH, JOB_RETRY_PATH};
+use fleetworks_contracts::{
+    JOBS_PATH, JOB_CANCEL_PATH, JOB_DELETE_PATH, JOB_DETAIL_PATH, JOB_RETRY_PATH, JOB_STOP_PATH,
+};
 
 use crate::private_relay::{PrivateClient, Service};
 use crate::{ApiResult, ApiState};
@@ -25,6 +27,8 @@ pub(crate) fn routes() -> Router<ApiState> {
         .route(JOB_DETAIL_PATH, get(crate::activity::job))
         .route(JOB_RETRY_PATH, post(crate::activity_actions::retry))
         .route(JOB_CANCEL_PATH, post(crate::activity_actions::cancel))
+        .route(JOB_STOP_PATH, post(crate::activity_actions::stop))
+        .route(JOB_DELETE_PATH, post(crate::activity_actions::delete))
         .merge(crate::operational_logs::routes())
 }
 

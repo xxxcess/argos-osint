@@ -34,6 +34,7 @@ use fleetworks_contracts::dataset_upload::DATASET_UPLOADS_PATH;
 use fleetworks_contracts::ipc::IpcOperation;
 use fleetworks_contracts::ipc::IpcOutcome;
 use fleetworks_contracts::ipc::IpcPayload;
+use fleetworks_contracts::ipc::JobActionRequest;
 use fleetworks_contracts::ipc::MAX_IPC_CHUNK_BYTES;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -901,48 +902,30 @@ impl LocalGateway {
                 json_payload(receipt)
             }
             IpcOperation::JobRetry(request) => {
-                let context = self
-                    .resolve(
-                        principal,
-                        registration,
-                        Permission::RetryJob,
-                        ContextRequirement::Registered,
-                    )
-                    .await?;
-                Ok(IpcPayload::Json(
-                    activity_actions::perform_request(
-                        &self.state,
-                        &context,
-                        activity_actions::ActionRequest {
-                            id: request.id,
-                            request_id: request.request_id,
-                        },
-                        job_actions::Action::Retry,
-                    )
-                    .await?,
-                ))
+                self.handle_job_action(principal, registration, request, job_actions::Action::Retry)
+                    .await
             }
             IpcOperation::JobCancel(request) => {
-                let context = self
-                    .resolve(
-                        principal,
-                        registration,
-                        Permission::CancelJob,
-                        ContextRequirement::Registered,
-                    )
-                    .await?;
-                Ok(IpcPayload::Json(
-                    activity_actions::perform_request(
-                        &self.state,
-                        &context,
-                        activity_actions::ActionRequest {
-                            id: request.id,
-                            request_id: request.request_id,
-                        },
-                        job_actions::Action::Cancel,
-                    )
-                    .await?,
-                ))
+                self.handle_job_action(
+                    principal,
+                    registration,
+                    request,
+                    job_actions::Action::Cancel,
+                )
+                .await
+            }
+            IpcOperation::JobStop(request) => {
+                self.handle_job_action(principal, registration, request, job_actions::Action::Stop)
+                    .await
+            }
+            IpcOperation::JobDelete(request) => {
+                self.handle_job_action(
+                    principal,
+                    registration,
+                    request,
+                    job_actions::Action::Delete,
+                )
+                .await
             }
             IpcOperation::DatasetUploadStart(request) => {
                 self.handle_dataset_upload_start(principal, registration, request)
@@ -1182,6 +1165,31 @@ impl LocalGateway {
             }
             _ => Err(DispatchError::bad_request("Unsupported IPC operation")),
         }
+    }
+
+    async fn handle_job_action(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        registration: Option<&RegisteredContext>,
+        request: JobActionRequest,
+        action: job_actions::Action,
+    ) -> Result<IpcPayload, DispatchError> {
+        let permission = activity_actions::permission(action)?;
+        let context = self
+            .resolve(
+                principal,
+                registration,
+                permission,
+                ContextRequirement::Registered,
+            )
+            .await?;
+        let input = activity_actions::ActionRequest {
+            id: request.id,
+            request_id: request.request_id,
+        };
+        Ok(IpcPayload::Json(
+            activity_actions::perform_request(&self.state, &context, input, action).await?,
+        ))
     }
 
     async fn enforce_reset_fence(
@@ -1928,6 +1936,8 @@ mod tests {
             Permission::SubmitInteractive,
             Permission::RetryJob,
             Permission::CancelJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
             Permission::MaintainBackend,
             Permission::ManageConfiguration,
         ]

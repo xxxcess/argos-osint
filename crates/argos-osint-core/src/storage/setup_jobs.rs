@@ -587,6 +587,68 @@ pub(super) async fn record_completed_input_in(
     Ok(())
 }
 
+/// Retain verified legacy input completion before its job history is removed.
+pub(super) async fn retain_completed_inputs_in(tx: &Tx, job_ids: &[String]) -> Result<(), TxError> {
+    #[derive(SurrealValue)]
+    struct CompletedSetup {
+        job_id: String,
+        operation: String,
+        payload_json: String,
+        result_json: String,
+    }
+
+    let mut response = jobs::run(
+        tx,
+        tx.query(
+            "SELECT record::id(id) AS job_id,operation,payload_json,result_json FROM $operations
+             WHERE operation IN $setup_pools AND result_json!=''
+               AND type::record('job',record::id(id)).state='completed';",
+        )
+        .bind((
+            "operations",
+            job_ids
+                .iter()
+                .map(|id| jobs::rid("setup_operation", id))
+                .collect::<Vec<_>>(),
+        ))
+        .bind(("setup_pools", vec![SEED_POOL, TRAIN_POOL])),
+    )
+    .await?;
+    let records: Vec<CompletedSetup> = jobs::take(&mut response, 0)?;
+    for record in records {
+        let Some(dataset) = successful_dataset(
+            &record.operation,
+            &StoredResult {
+                payload_json: record.payload_json,
+                result_json: record.result_json,
+            },
+        ) else {
+            continue;
+        };
+        let mut response = jobs::run(
+            tx,
+            tx.query(
+                "RETURN $pin.job_id=$job AND $dataset.validated
+                   AND $dataset.kind=$kind AND $dataset.sha256=$sha AND $dataset.size_bytes=$size;",
+            )
+            .bind((
+                "pin",
+                jobs::rid("setup_dataset_pin", &digest(&[&dataset.id, &record.job_id])),
+            ))
+            .bind(("job", record.job_id))
+            .bind(("dataset", jobs::rid("setup_dataset", &dataset.id)))
+            .bind(("kind", dataset_kind(dataset.kind)))
+            .bind(("sha", dataset.sha256.to_ascii_lowercase()))
+            .bind(("size", dataset.size_bytes as i64)),
+        )
+        .await?;
+        if jobs::take::<Option<bool>>(&mut response, 0)? == Some(true) {
+            remember_completed_input(tx, &record.operation, &dataset).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Minimal setup facts suitable for a registered Embedded maintenance operator.
 pub struct EmbeddedSetupObservation {
     pub catalog_sha256: Option<String>,

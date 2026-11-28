@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, ensure, Context, Result};
+pub use fleetworks_jobs::logs::MAX_JOB_LOG_PURGE;
 use fleetworks_jobs::Store;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
@@ -175,6 +176,16 @@ pub async fn execute(command: LogCommand) -> Result<Value> {
             serde_json::from_slice(&bytes).context("invalid Jobs log response")
         }
     }
+}
+
+/// Durably purge the bounded job cohort from the process-owned Jobs store.
+/// The guarded Jobs HTTP handler and the Embedded companion both own this
+/// store locally. Ordinary internal log senders have no erase command.
+pub async fn purge_job_logs(job_ids: &[String]) -> Result<()> {
+    let Some(Backend::Local(store)) = BACKEND.get() else {
+        return Err(anyhow!("Job log deletion requires the local Jobs owner"));
+    };
+    store.purge_job_logs(job_ids).await
 }
 
 /// Executes against the Jobs process-owned store without remote dispatch.

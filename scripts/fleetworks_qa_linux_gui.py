@@ -21,6 +21,7 @@ from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB
 
 SUMMARY_QUESTION = "What is the current workstation readiness?"
 MEMORY_QUESTION = "What is the current memory usage ?"
+TRACE_QUESTION = "hi"
 SEARCH_QUESTION = "Why isn't actor search ready?"
 NEXT_PROMPTS = ("Is actor search ready now?", "What changed in actor search indexing over the last hour?")
 SOURCES_TOGGLE = "inbox-qa-sources-toggle"
@@ -29,6 +30,7 @@ SOURCES_BACK = "inbox-qa-sources-back"
 TRACE_TOGGLE = "inbox-qa-trace-toggle"
 TRACE_CONTENT = "inbox-qa-trace"
 TRACE_BACK = "inbox-qa-trace-back"
+CONTEXT_METER = "inbox-qa-context"
 PREVIOUS_EXCHANGE = "inbox-qa-history-previous"
 NEXT_EXCHANGE = "inbox-qa-history-next"
 DRAWER = "inbox-layer"
@@ -458,20 +460,37 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
         return submitted_at
 
-    started = submit(SUMMARY_QUESTION, timeout=110)
-
-    def first_frame(expected_admissions, *, expanded):
+    def held_turn(expected_admissions, submitted_at, checkpoint):
         records = read_journal(journal)
         admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
         if len(admitted) < expected_admissions:
             return None
         require(len(admitted) == expected_admissions, "the UI submitted more exchanges than expected")
-        turn_id = admitted[-1]["turn_id"]
-        pages = event_pages(records, turn_id)
-        require(not any(row["state"] in TERMINAL for row in pages),
-                "the turn finished before the barrier was released")
-        if not pages or pages[-1]["state"] != "running" or len(pages[-1]["findings"]) != 1:
+        pages = event_pages(records, admitted[-1]["turn_id"])
+        terminal = next((page for page in pages if page["state"] in TERMINAL), None)
+        if terminal is not None:
+            elapsed_ms = (time.monotonic() - submitted_at) * 1000
+            last_running = next((page for page in reversed(pages) if page["state"] == "running"), None)
+            cursor = last_running["cursor"] if last_running is not None else None
+            findings = len(last_running["findings"]) if last_running is not None else 0
+            raise AssertionError(
+                f"{checkpoint} reached {terminal['state']} at cursor {terminal['cursor']} "
+                f"before release, {elapsed_ms:.1f} ms after submit. "
+                f"Last Running cursor {cursor}, {findings} committed findings."
+            )
+        if not pages or pages[-1]["state"] != "running":
             return None
+        companions = [row["companion_pid"] for row in records if "companion_pid" in row]
+        require(len(companions) == 1, "expected one IPC companion")
+        return pages[-1], companions[0]
+
+    def first_frame(expected_admissions, submitted_at, *, expanded):
+        checkpoint = "first finding with Sources open" if expanded else "first finding with Sources collapsed"
+        held = held_turn(expected_admissions, submitted_at, checkpoint)
+        if held is None or len(held[0]["findings"]) != 1:
+            return None
+        page, companion = held
+        turn_id = page["turn_id"]
         stop_key = "inbox-qa-stop"
         first_key, second_key = (f"chat-citation-{turn_id}-{index}" for index in range(2))
         nodes = find_many({stop_key, SOURCES_TOGGLE, SOURCES_CONTENT, SOURCES_BACK, first_key, second_key},
@@ -483,14 +502,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         if sources is None:
             return None
         require(second_key not in nodes, "the drawer showed another citation before release")
-        companions = [row["companion_pid"] for row in records if "companion_pid" in row]
-        require(len(companions) == 1, "expected one IPC companion")
-        return pages[-1], companions[0], sources, stop
-
-    _, _, toggle, _ = wait_for(lambda: first_frame(1, expanded=False), app,
-                               "collapsed Sources for the first finding and enabled Stop", timeout=16)
-    first_ms = round((time.monotonic() - started) * 1000, 1)
-    subprocess.run(["scrot", "--overwrite", str(output / "first-finding-sources-collapsed.png")], check=True, timeout=5)
+        return page, companion, sources, stop
 
     def thinking_control():
         nodes = find_many({TRACE_TOGGLE, "inbox-qa-stop"}, {TRACE_TOGGLE, "inbox-qa-stop"})
@@ -502,28 +514,13 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             return brain
         return None
 
-    brain = wait_for(thinking_control, app, "timed Thinking control while Writing is held", timeout=4)
-    thinking_label = brain.name
-    require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
-
-    def visible_trace():
-        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", "inbox-qa-stop", COMPOSER}
-        nodes = find_many(keys, {TRACE_BACK, "inbox-qa-stop"})
-        if all(screen_bounds(nodes.get(key), atspi) is not None for key in keys):
-            return nodes[TRACE_BACK]
-        return None
-
-    wait_for(visible_trace, app, "Thinking trace with Stop and the composer on the same frame", timeout=4)
-    subprocess.run(["scrot", "--overwrite", str(output / "thinking-trace-while-writing.png")],
-                   check=True, timeout=5)
-    button(TRACE_BACK, "Back to transcript", timeout=4)
-    wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
-             "focus returned to the timed Thinking control", timeout=4)
-    _, _, toggle, _ = wait_for(lambda: first_frame(1, expanded=False), app,
-                               "Writing and collapsed Sources restored after the trace", timeout=4)
-
+    started = submit(SUMMARY_QUESTION, timeout=110)
+    _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
+                               "collapsed Sources for the first finding and enabled Stop", timeout=16)
+    first_ms = round((time.monotonic() - started) * 1000, 1)
+    subprocess.run(["scrot", "--overwrite", str(output / "first-finding-sources-collapsed.png")], check=True, timeout=5)
     require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
-    early, companion, citation, _ = wait_for(lambda: first_frame(1, expanded=True), app,
+    early, companion, citation, _ = wait_for(lambda: first_frame(1, started, expanded=True), app,
                                             "an early citation and enabled Stop", timeout=4)
     early_citation = citation_details(citation)
     require(len(early_citation) == 3 and early_citation[2].startswith("Observed "),
@@ -567,16 +564,16 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         ):
             return None
         if any(screen_bounds(find(key), atspi) is None
-               for key in ("inbox-qa-response-time", "inbox-qa-context")):
+               for key in ("inbox-qa-response-time", CONTEXT_METER)):
             return None
         return True
 
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "completed-turn.png")], check=True, timeout=5)
 
-    submit(MEMORY_QUESTION)
+    metric_started = submit(MEMORY_QUESTION)
     _, metric_companion, _, _ = wait_for(
-        lambda: first_frame(2, expanded=False), app,
+        lambda: first_frame(2, metric_started, expanded=False), app,
         "first generated memory finding at the worker barrier", timeout=16,
     )
     require(metric_companion == companion, "the companion changed while producing the metric reply")
@@ -674,12 +671,12 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
             "browsing the transcript submitted another turn")
 
-    submit(SUMMARY_QUESTION)
-    _, _, toggle, _ = wait_for(lambda: first_frame(3, expanded=False), app,
+    cancel_started = submit(SUMMARY_QUESTION)
+    _, _, toggle, _ = wait_for(lambda: first_frame(3, cancel_started, expanded=False), app,
                                "a separate Running turn with collapsed Sources", timeout=16)
     require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
     pending, cancel_companion, citation, position = wait_for(
-        lambda: first_frame(3, expanded=True), app,
+        lambda: first_frame(3, cancel_started, expanded=True), app,
         "a separate Running turn with its first citation", timeout=4,
     )
     cancel_citation = citation_details(citation)
@@ -721,6 +718,92 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
 
+    # A greeting has the 30-second conversational deadline and holds on its first draft
+    # delta. Keep the trace journey outside the short operational evidence window.
+    trace_admissions = 4
+    trace_started = submit(TRACE_QUESTION)
+
+    def held_conversation():
+        held = held_turn(trace_admissions, trace_started, "conversational Writing")
+        if held is None or transcript_shows(TRACE_QUESTION) is None:
+            return None
+        brain = thinking_control()
+        answer = find("chat-message-inbox-qa-answer")
+        if brain is None or answer is None or not any(
+            node.name == "Draft · unverified" and screen_bounds(node, atspi) is not None
+            for node in descendants(answer)
+        ):
+            return None
+        page, companion = held
+        return page, companion, brain
+
+    def context_usage(node, label):
+        if screen_bounds(node, atspi) is None or node.name != label:
+            return None
+        value = node.queryValue()
+        used, window = value.currentValue, value.maximumValue
+        require(window in (512, 800) and 0 < used <= window and int(used) == used,
+                f"{label} has invalid usage {used} of {window} tokens")
+        return {"input_tokens": int(used), "window_tokens": int(window)}
+
+    def visible_trace(*, running):
+        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER, COMPOSER}
+        buttons = {TRACE_BACK}
+        if running:
+            keys.add("inbox-qa-stop")
+            buttons.add("inbox-qa-stop")
+        nodes = find_many(keys, buttons)
+        if all(screen_bounds(nodes.get(key), atspi) is not None for key in keys):
+            return context_usage(nodes[CONTEXT_METER], "Thinking context window")
+        return None
+
+    trace_early, trace_companion, brain = wait_for(
+        held_conversation, app, "timed Thinking control with the held conversational draft", timeout=16,
+    )
+    require(trace_companion == companion and not trace_early["findings"],
+            "the trace fixture switched companion or acquired operational evidence")
+    thinking_label = brain.name
+    require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
+    thinking_usage = wait_for(lambda: visible_trace(running=True), app,
+                              "Thinking meter, Stop and composer on the same frame", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "thinking-trace-while-writing.png")],
+                   check=True, timeout=5)
+    button(TRACE_BACK, "Back to transcript", timeout=4)
+    wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
+             "focus returned to the timed Thinking control", timeout=4)
+    _, _, brain = wait_for(held_conversation, app, "held draft restored after the trace", timeout=4)
+    require(brain.queryAction().doAction(0), "Fleetworks could not reopen the Thinking trace")
+    require(wait_for(lambda: visible_trace(running=True), app, "reopened Thinking meter", timeout=4)
+            == thinking_usage, "Thinking usage changed when reopening the same trace")
+    release_gate(trace_companion, worker)
+    trace_released_ms = round((time.monotonic() - trace_started) * 1000, 1)
+
+    def completed_trace():
+        pages = event_pages(read_journal(journal), trace_early["turn_id"])
+        if not pages or pages[-1]["state"] not in TERMINAL:
+            return None
+        elapsed_ms = (time.monotonic() - trace_started) * 1000
+        final_trace = settled_turn(
+            pages, trace_early, "answered",
+            timing=f"; trace gate released at {trace_released_ms} ms, terminal observed at {elapsed_ms:.1f} ms",
+        )
+        if find("inbox-qa-stop") is not None:
+            return None
+        usage = visible_trace(running=False)
+        if usage is not None:
+            require(usage == thinking_usage, "Writing completion replaced the open Thinking usage")
+            return final_trace
+        return None
+
+    wait_for(completed_trace, app, "Thinking meter retained after Writing completes", timeout=12)
+    button(TRACE_BACK, "Back to transcript", timeout=4)
+    wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
+             "accepted timed Thinking control restored after completion", timeout=4)
+    writing_usage = wait_for(lambda: context_usage(find(CONTEXT_METER), "Model context window"),
+                             app, "Writing usage restored on return to the reply", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "writing-context-after-trace.png")],
+                   check=True, timeout=5)
+
     def settle_followup(question, expected_admissions):
         def turn_page(*, terminal=False):
             records = read_journal(journal)
@@ -757,7 +840,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     next_evidence = []
     for index, prompt in enumerate(NEXT_PROMPTS):
         # Recreate the same initiating question before choosing each independent route.
-        origin_count = 4 + 2 * index
+        origin_count = trace_admissions + 1 + 2 * index
         submit(SEARCH_QUESTION)
         origin = settle_followup(SEARCH_QUESTION, origin_count)
         require(origin["state"] == "answered" and origin["findings"],
@@ -819,6 +902,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "transcript_boundary_arrows_hidden": True, "message_times_visible": True,
         "response_duration_and_context_visible": True,
         "thinking_trace_while_writing": thinking_label,
+        "thinking_context": thinking_usage, "writing_context": writing_usage,
         "next_route_journeys": next_evidence,
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],

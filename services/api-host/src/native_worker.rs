@@ -566,42 +566,48 @@ async fn handle(
     };
     let finish = match &outcome {
         WorkerOutcome::Complete { result_ref } => {
-            crate::setup_jobs::record_job_event(
-                repo,
-                &lease.task,
-                Severity::Info,
-                "task.completed",
-                format!("Completed {}", jobs::job_title(&lease.task.operation)),
-            )
-            .await;
-            job_dispatch::finish_delivery(
+            let finish = job_dispatch::finish_delivery(
                 repo.db(),
                 &lease,
                 DeliveryOutcome::Complete { result_ref },
                 Utc::now(),
             )
-            .await?
+            .await?;
+            if finish == DeliveryFinish::Completed {
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Info,
+                    "task.completed",
+                    format!("Completed {}", jobs::job_title(&lease.task.operation)),
+                )
+                .await;
+            }
+            finish
         }
         WorkerOutcome::Failed { reason } => {
-            crate::setup_jobs::record_job_event(
-                repo,
-                &lease.task,
-                Severity::Error,
-                "task.failed",
-                format!(
-                    "Failed {}: {}",
-                    jobs::job_title(&lease.task.operation),
-                    reason
-                ),
-            )
-            .await;
-            job_dispatch::finish_delivery(
+            let finish = job_dispatch::finish_delivery(
                 repo.db(),
                 &lease,
                 DeliveryOutcome::Failed { reason },
                 Utc::now(),
             )
-            .await?
+            .await?;
+            if finish == DeliveryFinish::Failed {
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Error,
+                    "task.failed",
+                    format!(
+                        "Failed {}: {}",
+                        jobs::job_title(&lease.task.operation),
+                        reason
+                    ),
+                )
+                .await;
+            }
+            finish
         }
         WorkerOutcome::RetrySeedPressure { reason } => {
             // The dispatcher applies the existing finite attempt limit.
@@ -617,17 +623,6 @@ async fn handle(
             .await?
         }
         WorkerOutcome::Relinquish { reason } => {
-            crate::setup_jobs::record_job_event(
-                repo,
-                &lease.task,
-                Severity::Info,
-                "task.relinquished",
-                format!(
-                    "Relinquished {} on worker shutdown",
-                    jobs::job_title(&lease.task.operation)
-                ),
-            )
-            .await;
             let finish = job_dispatch::finish_delivery(
                 repo.db(),
                 &lease,
@@ -637,21 +632,34 @@ async fn handle(
             .await?;
             if finish == DeliveryFinish::Relinquished {
                 relinquished.fetch_add(1, Ordering::AcqRel);
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Info,
+                    "task.relinquished",
+                    format!(
+                        "Relinquished {} on worker shutdown",
+                        jobs::job_title(&lease.task.operation)
+                    ),
+                )
+                .await;
             }
             finish
         }
         WorkerOutcome::Stale => {
-            crate::setup_jobs::record_job_event(
-                repo,
-                &lease.task,
-                Severity::Warn,
-                "task.lease_lost",
-                format!(
-                    "Stopped {}: worker lease expired or job cancelled",
-                    jobs::job_title(&lease.task.operation)
-                ),
-            )
-            .await;
+            if lease.task.pool != setup_jobs::SEED_POOL {
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Warn,
+                    "task.lease_lost",
+                    format!(
+                        "Stopped {}: worker lease expired or job cancelled",
+                        jobs::job_title(&lease.task.operation)
+                    ),
+                )
+                .await;
+            }
             received.settle(Disposition::Ack).await?;
             return Ok(());
         }

@@ -101,10 +101,20 @@ fn state_tone(value: &str) -> StatusTone {
         StatusTone::Ok
     } else if lower.contains("run") || lower.contains("pend") || lower.contains("queue") {
         StatusTone::Info
+    } else if lower == "paused" {
+        StatusTone::Warn
     } else if lower.contains("fail") || lower.contains("err") {
         StatusTone::Err
     } else {
         StatusTone::Neutral
+    }
+}
+
+fn job_state_label(state: &str) -> &str {
+    if state == "paused" {
+        "Paused"
+    } else {
+        state
     }
 }
 
@@ -991,6 +1001,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             let mut groups = [
                 ("Running", Vec::new()),
                 ("Queued", Vec::new()),
+                ("Paused", Vec::new()),
                 ("Failed", Vec::new()),
                 ("Completed", Vec::new()),
                 ("Other", Vec::new()),
@@ -999,9 +1010,10 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 let group = match job.state.as_str() {
                     "running" => 0,
                     "queued" | "retry_scheduled" => 1,
-                    "failed" => 2,
-                    "completed" => 3,
-                    _ => 4,
+                    "paused" => 2,
+                    "failed" => 3,
+                    "completed" => 4,
+                    _ => 5,
                 };
                 groups[group].1.push(job);
             }
@@ -1080,7 +1092,7 @@ fn job_row(
                 .child(quiet(truncate_id(&job.id, 24), kit).label(job.id.clone())),
         )
         .child(ui_components::status_pill(
-            job.state.clone(),
+            job_state_label(&job.state),
             None,
             tone,
             kit,
@@ -1100,7 +1112,7 @@ fn job_row(
     )
     .key(activity_job_key(&job.id))
     .role("button")
-    .label(format!("{title} · {}", job.state))
+    .label(format!("{title} · {}", job_state_label(&job.state)))
     .focusable(true)
     .on_press_tx(move |state: &mut State, tx| {
         state.select_job(&id);
@@ -1199,28 +1211,44 @@ struct LogJobAction {
 }
 
 impl LogJobAction {
-    fn from_state(state: &str) -> Option<Self> {
-        Self::from_action(match state {
-            "queued" => JobAction::Cancel,
-            "running" => JobAction::Stop,
-            "completed" | "failed" => JobAction::Delete,
-            _ => return None,
-        })
+    fn for_state(state: &str) -> &'static [JobAction] {
+        match state {
+            "queued" => &[JobAction::Cancel],
+            "running" => &[JobAction::Stop],
+            "paused" => &[JobAction::Resume, JobAction::Cancel],
+            "completed" | "failed" | "cancelled" => &[JobAction::Delete],
+            _ => &[],
+        }
     }
 
-    fn from_action(action: JobAction) -> Option<Self> {
+    fn from_action(action: JobAction, job: &crate::backend::ActivityJob) -> Option<Self> {
         let (key, verb, confirm, effect) = match action {
             JobAction::Cancel => (
                 "job-cancel-preview",
                 "Cancel",
                 "Confirm cancellation",
-                "This job is queued. Cancelling prevents it from starting.",
+                if job.state == "paused" {
+                    "This cancels the paused job. Its logs stay available."
+                } else {
+                    "This job is queued. Cancelling prevents it from starting."
+                },
+            ),
+            JobAction::Resume => (
+                "job-resume-preview",
+                "Resume",
+                "Resume from checkpoint",
+                "Queue this job to continue from its saved checkpoint.",
             ),
             JobAction::Stop => (
                 "job-stop-preview",
                 "Stop",
                 "Confirm stop",
-                "This stops the job and its running stages. The logs stay available.",
+                if job.stop_pauses && matches!(job.operation.as_str(), "actor_seed" | "seed_actors")
+                {
+                    "This pauses Actor seed at its saved checkpoint. Resume continues from that progress."
+                } else {
+                    "This stops the job and its running stages. The logs stay available."
+                },
             ),
             JobAction::Delete => (
                 "job-delete-preview",
@@ -1293,14 +1321,19 @@ fn log_job_confirmation(
         &confirmation.title
     };
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let keep = ActionButton::new("Keep job")
+    let resuming = action.action == JobAction::Resume;
+    let keep = ActionButton::new(if resuming { "Stay paused" } else { "Keep job" })
         .key(KEEP_JOB_KEY)
         .disabled(pending)
         .on_press_tx(move |state: &mut State, tx| action.dismiss(state, tx))
         .build(kit, preferences, pointer_ref);
     let confirm = ActionButton::new(action.confirm)
         .key(CONFIRM_JOB_ACTION_KEY)
-        .finish(MetalFinish::FracturedDanger)
+        .finish(if resuming {
+            MetalFinish::FracturedConfirm
+        } else {
+            MetalFinish::FracturedDanger
+        })
         .busy(pending)
         .disabled(unavailable.is_some())
         .on_press_tx(|state: &mut State, tx| {
@@ -1316,7 +1349,11 @@ fn log_job_confirmation(
     card(
         state,
         preferences,
-        StatusTone::Warn,
+        if resuming {
+            StatusTone::Accent
+        } else {
+            StatusTone::Warn
+        },
         rune::col()
             .key("job-action-confirmation")
             .child(
@@ -1383,7 +1420,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 detail.job.id, detail.job.state, detail.job.phase
             )),
             Some(ui_components::status_pill(
-                detail.job.state.clone(),
+                job_state_label(&detail.job.state),
                 None,
                 tone,
                 kit,
@@ -1445,7 +1482,8 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 .filter(|item| item.job_id == detail.job.id);
             let retry_confirmation = confirmation.filter(|item| item.action == JobAction::Retry);
             let log_confirmation = confirmation.and_then(|pending| {
-                LogJobAction::from_action(pending.action).map(|action| (pending, action))
+                LogJobAction::from_action(pending.action, &detail.job)
+                    .map(|action| (pending, action))
             });
             let is_actor_seed =
                 matches!(detail.job.operation.as_str(), "actor_seed" | "seed_actors");
@@ -1560,6 +1598,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 Load::Loading if matching_attempt.is_some() => {
                     let label = match matching_attempt {
                         Some(JobAction::Cancel) => "Submitting cancellation…",
+                        Some(JobAction::Resume) => "Queuing resume…",
                         Some(JobAction::Stop) => "Requesting stop…",
                         Some(JobAction::Delete) => "Deleting job and logs…",
                         _ => "Submitting retry…",
@@ -1577,7 +1616,9 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 Load::Ready(receipt) if receipt.receipt.job_id == detail.job.id => {
                     let label = match receipt.receipt.action {
                         JobAction::Cancel => "Job cancelled",
+                        JobAction::Resume => "Resume queued",
                         JobAction::Retry => "Retry queued",
+                        JobAction::Stop if receipt.receipt.state == "paused" => "Job paused",
                         JobAction::Stop => "Job stopped",
                         JobAction::Delete => "Job and logs deleted",
                     };
@@ -1622,12 +1663,13 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 details = details.child(result.view(kit));
             }
             let worker_summary = job_worker_sync_summary(&detail.job);
-            let log_action = LogJobAction::from_state(&detail.job.state)
+            let log_actions = LogJobAction::for_state(&detail.job.state)
+                .iter()
+                .copied()
                 .filter(|action| {
-                    confirmation.is_none()
-                        && matching_attempt != Some(action.action)
-                        && state.job_action_disabled_reason(action.action).is_none()
+                    confirmation.is_none() && state.job_action_disabled_reason(*action).is_none()
                 })
+                .filter_map(|action| LogJobAction::from_action(action, &detail.job))
                 .map(|action| action.button(state, kit, preferences));
             details = details.child(
                 rune::row()
@@ -1640,17 +1682,26 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                             .grow(1.0),
                     )
                     .child(ui_components::status_pill(
-                        if worker_summary.is_empty() {
-                            detail.job.state.clone()
+                        if worker_summary.is_empty() || detail.job.state == "paused" {
+                            job_state_label(&detail.job.state)
                         } else {
-                            worker_summary.clone()
+                            &worker_summary
                         },
                         None,
                         tone,
                         kit,
                     ))
-                    .children(log_action),
+                    .children(log_actions),
             );
+            if detail.job.action_reason_code == "actor_index_settling"
+                && state.permission(Permission::DeleteJob)
+            {
+                details = details.children(
+                    state
+                        .job_action_disabled_reason(JobAction::Delete)
+                        .map(|reason| quiet(reason, kit).role("status")),
+                );
+            }
             if let Some((confirmation, action)) = log_confirmation {
                 details = details.child(log_job_confirmation(
                     state,
@@ -1998,9 +2049,13 @@ fn operation_job_card_status(
         .or(fallback_job);
 
     let (title, detail_text, tone, active_progress) = match observed {
-        Some((job, _)) if crate::backend::job_is_active(&job.state) => {
+        Some((job, _))
+            if crate::backend::job_is_active(&job.state)
+                || (operation == MaintenanceOperation::SeedActors && job.state == "paused") =>
+        {
             let stage_title = match job.state.as_str() {
                 "running" => "Running",
+                "paused" => "Paused",
                 "retry_scheduled" => "Retrying",
                 _ => "Queued",
             };
@@ -2014,7 +2069,9 @@ fn operation_job_card_status(
                 _ => None,
             };
             let mut parts = vec![format!("Job {short_id}")];
-            if !phase.is_empty() {
+            if job.state == "paused" {
+                parts.push("Checkpoint saved".into());
+            } else if !phase.is_empty() {
                 parts.push(phase.to_owned());
             }
             if let Some(counts) = count_text {

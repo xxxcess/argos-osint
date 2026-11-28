@@ -134,6 +134,7 @@ def create_native_credentials(workspace, token, scope="smoke-scope", epoch="smok
                 "retry_job",
                 "cancel_job",
                 "stop_job",
+                "resume_job",
                 "delete_job",
             ],
             "token_file": token_file.name,

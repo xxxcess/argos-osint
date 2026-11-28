@@ -102,6 +102,8 @@ pub enum MaintenancePreflight {
     ConfigurationRevisionMissing,
     UnresolvedReindexAttempt,
     ActorCatalogNotSeeded,
+    ActorSeedInProgress,
+    ActorSeedPaused,
     ActorIndexInProgress,
     ConsumerUnavailable,
     UnsupportedOperation,
@@ -138,6 +140,8 @@ impl MaintenancePreflight {
             Self::ActorCatalogNotSeeded => {
                 Some("Complete actor seeding with actors in the database before building the index".into())
             }
+            Self::ActorSeedInProgress => Some("An actor seed is already queued or running.".into()),
+            Self::ActorSeedPaused => Some("Resume or cancel the paused actor seed in Jobs & Logs.".into()),
             Self::ActorIndexInProgress => Some("Actor indexing is already in progress.".into()),
             Self::Uploading => Some("Validating and uploading the selected CSV…".into()),
             Self::RequestPending => {
@@ -164,6 +168,8 @@ impl MaintenancePreflight {
             Self::ConfigurationRevisionMissing => ("Sync config", StatusTone::Warn),
             Self::UnresolvedReindexAttempt => ("Resolve attempt", StatusTone::Warn),
             Self::ActorCatalogNotSeeded => ("Seed actors first", StatusTone::Warn),
+            Self::ActorSeedInProgress => ("Seed in progress", StatusTone::Info),
+            Self::ActorSeedPaused => ("Seed paused", StatusTone::Warn),
             Self::ActorIndexInProgress => ("Indexing", StatusTone::Info),
             Self::ActionDisabled(_) => ("Unavailable", StatusTone::Warn),
             Self::ConsumerUnavailable | Self::UnsupportedOperation => {
@@ -326,6 +332,28 @@ impl Maintenance {
         self.receipt_poll_revisions[slot] = self.receipt_poll_revisions[slot].wrapping_add(1);
     }
 
+    pub(crate) fn forget_operation_job(&mut self, job_id: &str) {
+        let Some(slot) = self.operation_jobs.iter().position(|record| {
+            record
+                .as_ref()
+                .is_some_and(|record| record.job_id == job_id)
+        }) else {
+            return;
+        };
+        self.operation_jobs[slot] = None;
+        self.receipt_poll_requests[slot] = None;
+        self.receipt_poll_revisions[slot] = self.receipt_poll_revisions[slot].wrapping_add(1);
+    }
+
+    fn observed_after_seed_acceptance(&self, observed_at: &str) -> bool {
+        self.seed_accepted_at.as_ref().is_none_or(|accepted| {
+            chrono::DateTime::parse_from_rfc3339(observed_at)
+                .ok()
+                .zip(chrono::DateTime::parse_from_rfc3339(accepted).ok())
+                .is_some_and(|(observed, accepted)| observed > accepted)
+        })
+    }
+
     pub(crate) fn update_operation_job_detail(
         &mut self,
         operation: MaintenanceOperation,
@@ -351,17 +379,18 @@ impl Maintenance {
         was_active && !now_active
     }
 
-    /// Bounded list of tracked maintenance job IDs that have not yet reached a terminal state.
+    /// Track accepted maintenance jobs until they settle. A paused seed can resume or cancel.
     #[must_use]
     pub fn active_receipt_jobs(&self) -> Vec<(MaintenanceOperation, String)> {
         self.operation_jobs
             .iter()
             .flatten()
             .filter(|record| {
-                record
-                    .detail
-                    .as_ref()
-                    .is_none_or(|detail| crate::backend::job_is_active(&detail.job.state))
+                record.detail.as_ref().is_none_or(|detail| {
+                    crate::backend::job_is_active(&detail.job.state)
+                        || (record.operation == MaintenanceOperation::SeedActors
+                            && detail.job.state == "paused")
+                })
             })
             .map(|record| (record.operation, record.job_id.clone()))
             .collect()
@@ -775,12 +804,35 @@ impl State {
                     return MaintenancePreflight::ChecksStale;
                 }
                 if !action.allowed {
-                    if action.disabled_reason.as_deref() == Some("actor_seed_required")
-                        && operation == MaintenanceOperation::ReindexActors
-                    {
-                        return MaintenancePreflight::ActorCatalogNotSeeded;
+                    return match (operation, action.disabled_reason.as_deref()) {
+                        (MaintenanceOperation::SeedActors, Some("actor_seed_in_progress")) => {
+                            MaintenancePreflight::ActorSeedInProgress
+                        }
+                        (MaintenanceOperation::SeedActors, Some("actor_seed_paused")) => {
+                            MaintenancePreflight::ActorSeedPaused
+                        }
+                        (MaintenanceOperation::ReindexActors, Some("actor_seed_required")) => {
+                            MaintenancePreflight::ActorCatalogNotSeeded
+                        }
+                        _ => MaintenancePreflight::ActionDisabled(action.disabled_reason.clone()),
+                    };
+                }
+                if operation == MaintenanceOperation::SeedActors
+                    && !self
+                        .maintenance
+                        .observed_after_seed_acceptance(&check.observed_at)
+                {
+                    if let Some(record) = self.maintenance.operation_job(operation) {
+                        match record
+                            .detail
+                            .as_ref()
+                            .map(|detail| detail.job.state.as_str())
+                        {
+                            Some("paused") => return MaintenancePreflight::ActorSeedPaused,
+                            Some(state) if !crate::backend::job_is_active(state) => {}
+                            _ => return MaintenancePreflight::ActorSeedInProgress,
+                        }
                     }
-                    return MaintenancePreflight::ActionDisabled(action.disabled_reason.clone());
                 }
                 if self.configuration_revision().is_none() {
                     return MaintenancePreflight::ConfigurationRevisionMissing;
@@ -795,14 +847,7 @@ impl State {
                             && self.readiness_check_fresh(check)
                             && self
                                 .maintenance
-                                .seed_accepted_at
-                                .as_ref()
-                                .is_none_or(|accepted| {
-                                    chrono::DateTime::parse_from_rfc3339(&check.observed_at)
-                                        .ok()
-                                        .zip(chrono::DateTime::parse_from_rfc3339(accepted).ok())
-                                        .is_some_and(|(observed, accepted)| observed > accepted)
-                                })
+                                .observed_after_seed_acceptance(&check.observed_at)
                     });
                     if !catalog_ready {
                         return MaintenancePreflight::ActorCatalogNotSeeded;
@@ -1623,7 +1668,7 @@ impl State {
                         operation,
                         revision,
                         &job_id,
-                        result.map_err(|error| error.to_string()),
+                        result,
                     );
                 });
             });
@@ -1640,7 +1685,7 @@ impl State {
         operation: MaintenanceOperation,
         revision: u64,
         job_id: &str,
-        result: Result<JobDetail, String>,
+        result: Result<JobDetail, ClientError>,
     ) {
         let Some(slot) = operation_slot(operation) else {
             return;
@@ -1662,10 +1707,16 @@ impl State {
                     self.refresh_jobs_after_admission();
                 }
             }
+            Err(ClientError::Status(404)) if operation == MaintenanceOperation::SeedActors => {
+                self.maintenance.forget_operation_job(job_id);
+                if !self.fixture {
+                    self.refresh_readiness();
+                }
+            }
             Err(error) => {
                 if let Some(record) = self.maintenance.operation_jobs[slot].as_mut() {
                     if record.job_id == job_id {
-                        record.poll_error = Some(error);
+                        record.poll_error = Some(error.to_string());
                     }
                 }
             }

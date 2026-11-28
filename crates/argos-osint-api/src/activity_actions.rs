@@ -51,6 +51,14 @@ pub(crate) async fn stop(
     perform(state, context, input, Action::Stop).await
 }
 
+pub(crate) async fn resume(
+    State(state): State<ApiState>,
+    context: Option<Extension<ResolvedRequest>>,
+    Json(input): Json<ActionRequest>,
+) -> ApiResult {
+    perform(state, context, input, Action::Resume).await
+}
+
 pub(crate) async fn delete(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
@@ -64,6 +72,7 @@ pub(crate) fn permission(action: Action) -> Result<Permission, ContextFailure> {
         Action::Cancel => Ok(Permission::CancelJob),
         Action::Retry => Ok(Permission::RetryJob),
         Action::Stop => Ok(Permission::StopJob),
+        Action::Resume => Ok(Permission::ResumeJob),
         Action::Delete => Ok(Permission::DeleteJob),
         _ => Err(ContextFailure::forbidden()),
     }
@@ -105,10 +114,10 @@ pub(crate) async fn perform_request(
             .await
             .map_err(action_error)?
     };
-    let retry = action == Action::Retry;
+    let requeues_work = matches!(action, Action::Retry | Action::Resume);
     Ok(json!({
-        "done": !retry,
-        "requeued": if retry { receipt.affected_tasks } else { 0 },
+        "done": !requeues_work,
+        "requeued": if requeues_work { receipt.affected_tasks } else { 0 },
         "receipt": receipt,
     }))
 }

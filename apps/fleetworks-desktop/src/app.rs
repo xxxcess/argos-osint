@@ -1036,12 +1036,23 @@ impl State {
         false
     }
 
+    fn selected_job_needs_status_refresh(&self) -> bool {
+        self.selected_job_is_active()
+            || matches!(
+                &self.backend.detail,
+                Load::Ready(detail)
+                    if self.backend.selected_job.as_deref() == Some(detail.job.id.as_str())
+                        && (detail.job.state == "paused"
+                            || detail.job.action_reason_code == "actor_index_settling")
+            )
+    }
+
     pub(crate) fn jobs_poll_due(&self, now: f64) -> bool {
         self.page == Page::Jobs
             && !self.fixture
             && self.connected()
             && self.scoped_logs.window_focused
-            && (self.job_list_has_active() || self.selected_job_is_active())
+            && (self.job_list_has_active() || self.selected_job_needs_status_refresh())
             && now >= self.jobs_refresh_at
     }
 
@@ -1057,7 +1068,7 @@ impl State {
     pub(crate) fn refresh_active_job_status(&mut self, now: f64) {
         self.jobs_refresh_at = now + 2.0;
         if let Some(id) = self.backend.selected_job.clone() {
-            if self.selected_job_is_active()
+            if self.selected_job_needs_status_refresh()
                 && !self.backend.in_flight(crate::backend::ReadKind::JobDetail)
             {
                 self.backend_read(crate::backend::ReadRequest::JobDetail { id });
@@ -1277,7 +1288,7 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
-    if state.job_list_has_active() || state.selected_job_is_active() {
+    if state.job_list_has_active() || state.selected_job_needs_status_refresh() {
         if state.jobs_poll_due(now) {
             state.refresh_active_job_status(now);
             changed = true;

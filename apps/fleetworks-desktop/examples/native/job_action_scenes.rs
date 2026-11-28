@@ -19,6 +19,7 @@ fn setup(state: &mut State, action: JobAction) {
         .permissions
         .extend([
             Permission::CancelJob,
+            Permission::ResumeJob,
             Permission::RetryJob,
             Permission::StopJob,
             Permission::DeleteJob,
@@ -28,6 +29,7 @@ fn setup(state: &mut State, action: JobAction) {
         detail.job.title = "Synthetic collection job".into();
         detail.job.state = match action {
             JobAction::Cancel => "queued",
+            JobAction::Resume => "paused",
             JobAction::Retry => "failed",
             JobAction::Stop => "running",
             JobAction::Delete => "completed",
@@ -36,7 +38,8 @@ fn setup(state: &mut State, action: JobAction) {
         detail.job.phase = detail.job.state.clone();
         detail.job.progress_done = None;
         detail.job.progress_total = None;
-        detail.job.can_cancel = action == JobAction::Cancel;
+        detail.job.can_cancel = matches!(action, JobAction::Cancel | JobAction::Resume);
+        detail.job.can_resume = action == JobAction::Resume;
         detail.job.can_retry = action == JobAction::Retry;
         detail.job.can_stop = action == JobAction::Stop;
         detail.job.can_delete = action == JobAction::Delete;
@@ -46,11 +49,14 @@ fn setup(state: &mut State, action: JobAction) {
     }
     align_selected_row(state);
     state.backend.logs = Load::Idle;
-    if matches!(action, JobAction::Stop | JobAction::Delete) {
-        let message = if action == JobAction::Stop {
-            "Collection worker checkpoint recorded"
-        } else {
-            "Collection finished"
+    if matches!(
+        action,
+        JobAction::Stop | JobAction::Delete | JobAction::Resume
+    ) {
+        let message = match action {
+            JobAction::Stop => "Collection worker checkpoint recorded",
+            JobAction::Resume => "Actor seed checkpoint recorded",
+            _ => "Collection finished",
         };
         state.sync_log_binding();
         state.scoped_logs.select_target(LogTarget::Job {
@@ -120,11 +126,59 @@ pub fn stop_receipt(state: &mut State) {
     stop_preview(state);
     state.confirm_job_action();
 }
+fn actor_seed_checkpoint(state: &mut State) {
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.operation = "actor_seed".into();
+        detail.job.title = "Actor seed".into();
+        detail.job.progress_done = Some(12);
+        detail.job.progress_total = Some(20);
+        detail.job.stop_pauses = detail.job.can_stop;
+    }
+    if let Some(row) = state.scoped_logs.rows.first_mut() {
+        row.message = "Actor seed checkpoint recorded".into();
+    }
+    align_selected_row(state);
+}
+pub fn stop_seed_preview(state: &mut State) {
+    stop_available(state);
+    actor_seed_checkpoint(state);
+    state.preview_job_action(JobAction::Stop);
+}
+pub fn stop_seed_receipt(state: &mut State) {
+    stop_seed_preview(state);
+    state.confirm_job_action();
+}
+pub fn resume_preview(state: &mut State) {
+    setup(state, JobAction::Resume);
+    actor_seed_checkpoint(state);
+    state.preview_job_action(JobAction::Resume);
+}
+pub fn resume_receipt(state: &mut State) {
+    resume_preview(state);
+    state.confirm_job_action();
+}
+pub fn cancel_paused_preview(state: &mut State) {
+    setup(state, JobAction::Resume);
+    actor_seed_checkpoint(state);
+    state.preview_job_action(JobAction::Cancel);
+}
 pub fn delete_available(state: &mut State) {
     setup(state, JobAction::Delete);
 }
 pub fn delete_preview(state: &mut State) {
     delete_available(state);
+    state.preview_job_action(JobAction::Delete);
+}
+pub fn delete_cancelled_preview(state: &mut State) {
+    delete_available(state);
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.state = "cancelled".into();
+        detail.job.phase = "Cancelled".into();
+    }
+    if let Some(row) = state.scoped_logs.rows.first_mut() {
+        row.message = "Collection worker stopped".into();
+    }
+    align_selected_row(state);
     state.preview_job_action(JobAction::Delete);
 }
 pub fn delete_receipt(state: &mut State) {
@@ -177,18 +231,22 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 .1
                 .id
                 .clone();
+            let requeues = matches!(action, JobAction::Retry | JobAction::Resume);
+            let pauses =
+                matches!(&state.backend.detail, Load::Ready(detail) if detail.job.stop_pauses);
             state.complete_job_action(
                 state.job_actions.revision(),
                 Ok(JobActionResponse {
-                    done: *action != JobAction::Retry,
-                    requeued: u64::from(*action == JobAction::Retry),
+                    done: !requeues,
+                    requeued: u64::from(requeues),
                     receipt: JobActionReceipt {
                         action_id: "synthetic-action-receipt".into(),
                         job_id: id,
                         action: *action,
                         state: match action {
                             JobAction::Cancel => "cancelled",
-                            JobAction::Retry => "queued",
+                            JobAction::Retry | JobAction::Resume => "queued",
+                            JobAction::Stop if pauses => "paused",
                             JobAction::Stop => "cancelled",
                             JobAction::Delete => "deleted",
                         }
@@ -198,7 +256,7 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 }),
             );
             match action {
-                JobAction::Stop => assert_eq!(state.scoped_logs.rows.len(), 1),
+                JobAction::Stop | JobAction::Resume => assert_eq!(state.scoped_logs.rows.len(), 1),
                 JobAction::Delete => assert!(state.scoped_logs.rows.is_empty()),
                 _ => {}
             }
@@ -211,13 +269,21 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
             {
                 detail.job.state = response.receipt.state.clone();
                 detail.job.phase = detail.job.state.clone();
-                detail.job.can_cancel = false;
+                let paused = detail.job.state == "paused";
+                detail.job.can_cancel = paused;
+                detail.job.can_resume = paused;
                 detail.job.can_retry = false;
                 detail.job.can_stop = false;
+                detail.job.stop_pauses = false;
                 detail.job.can_delete = false;
-                detail.job.activity_actions_available = false;
-                detail.activity_actions_available = false;
-                detail.job.action_reason_code = "operation_or_state_not_supported".into();
+                detail.job.activity_actions_available = paused;
+                detail.activity_actions_available = paused;
+                detail.job.action_reason_code = if paused {
+                    "supported"
+                } else {
+                    "operation_or_state_not_supported"
+                }
+                .into();
             }
             align_selected_row(state);
         }

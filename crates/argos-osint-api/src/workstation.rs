@@ -288,6 +288,7 @@ struct Observations {
     captured: Instant,
     at: String,
     checks: Vec<ReadinessCheck>,
+    actor_seed_state: Option<String>,
     atlas_checkpoint: AtlasCheckpoint,
 }
 
@@ -443,36 +444,35 @@ fn unavailable(id: ReadinessCheckId, at: &str) -> ReadinessCheck {
     )
 }
 
-async fn catalog(state: &ApiState, at: &str) -> ReadinessCheck {
+async fn catalog(state: &ApiState, at: &str) -> (ReadinessCheck, Option<String>) {
     let repo = state.repo.clone();
     let result = crate::run_shielded_timeout(DEADLINE, async move {
         let receipt = setup_jobs::actor_seed_observation(&repo).await?;
+        let seed_state = setup_jobs::active_actor_seed_state(&repo).await?;
         let mut response = repo
             .db()
-            .query("RETURN array::len((SELECT VALUE id FROM brain_actor WHERE scope_key=$scope LIMIT 1)) > 0;
-                SELECT VALUE IF job_id != '' {
-                    ((type::record('job',job_id).state ?? '') IN ['queued','running','waiting','reconciling']
-                    OR array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id)
-                        AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0)
-                } ELSE { false } FROM ONLY setup_resource:actor_catalog;")
+            .query("RETURN array::len((SELECT VALUE id FROM brain_actor WHERE scope_key=$scope LIMIT 1)) > 0;")
             .bind(("scope", argos_osint_core::actor_catalog::SCOPE))
             .await?
             .check()?;
         let has_actors = response.take::<Option<bool>>(0)?.unwrap_or(false);
-        let seed_active = response.take::<Option<bool>>(1)?.unwrap_or(false);
-        Ok::<_, anyhow::Error>((receipt, has_actors, seed_active))
+        Ok::<_, anyhow::Error>((receipt, has_actors, seed_state))
     })
     .await;
     match result {
-        Some(Ok((receipt, has_actors, seed_active))) => {
-            catalog_observation(receipt.as_ref(), has_actors, seed_active, at)
-        }
-        _ => check(
-            ReadinessCheckId::ActorCatalog,
-            ReadinessState::Unavailable,
-            "seed_receipt_unavailable",
-            "Cannot verify the actor seed receipt and canonical records",
-            at,
+        Some(Ok((receipt, has_actors, seed_state))) => (
+            catalog_observation(receipt.as_ref(), has_actors, seed_state.as_deref(), at),
+            seed_state,
+        ),
+        _ => (
+            check(
+                ReadinessCheckId::ActorCatalog,
+                ReadinessState::Unavailable,
+                "seed_receipt_unavailable",
+                "Cannot verify the actor seed receipt and canonical records",
+                at,
+            ),
+            None,
         ),
     }
 }
@@ -480,10 +480,19 @@ async fn catalog(state: &ApiState, at: &str) -> ReadinessCheck {
 fn catalog_observation(
     receipt: Option<&setup_jobs::SeedObservation>,
     has_actors: bool,
-    seed_active: bool,
+    seed_state: Option<&str>,
     at: &str,
 ) -> ReadinessCheck {
-    if seed_active {
+    if seed_state == Some("paused") {
+        return check(
+            ReadinessCheckId::ActorCatalog,
+            ReadinessState::NotReady,
+            "database_seed_paused",
+            "The actor seed is paused. Resume or cancel it in Jobs & Logs.",
+            at,
+        );
+    }
+    if seed_state.is_some() {
         return check(
             ReadinessCheckId::ActorCatalog,
             ReadinessState::Running,
@@ -688,7 +697,7 @@ async fn collect(
             .ok()?
             .and_then(declared_candidate)
     };
-    let (database, catalog, search, services, local_candidate) = tokio::join!(
+    let (database, (catalog, actor_seed_state), search, services, local_candidate) = tokio::join!(
         crate::run_shielded_timeout(DEADLINE, async move {
             database_repo.db().query("RETURN 1").await?.check()
         }),
@@ -799,6 +808,7 @@ async fn collect(
         captured: Instant::now(),
         at,
         checks,
+        actor_seed_state,
         atlas_checkpoint,
     }
 }
@@ -836,9 +846,22 @@ fn maintenance_action(
     permitted: bool,
     registered: bool,
     catalog_ready: bool,
+    actor_seed_state: Option<&str>,
 ) -> ReadinessAction {
     let mut available = action(id, enabled, permitted, registered);
-    if id == ReadinessActionId::RebuildActorIndex {
+    if id == ReadinessActionId::SeedActors {
+        available
+            .preconditions
+            .push("actor_seed_slot_available".into());
+        if available.allowed {
+            available.disabled_reason = match actor_seed_state {
+                Some("paused") => Some("actor_seed_paused".into()),
+                Some("queued" | "running") => Some("actor_seed_in_progress".into()),
+                _ => None,
+            };
+            available.allowed = available.disabled_reason.is_none();
+        }
+    } else if id == ReadinessActionId::RebuildActorIndex {
         available.preconditions.extend([
             "completed_actor_seed".into(),
             "canonical_actor_records".into(),
@@ -997,6 +1020,7 @@ fn qa_readiness_reason(check: &ReadinessCheck) -> &'static str {
         (ReadinessState::Running, "database_seed_running") => {
             "The accepted seed has not yet completed."
         }
+        (ReadinessState::NotReady, "database_seed_paused") => "The actor seed is paused.",
         (ReadinessState::Unavailable, "seed_receipt_unavailable") => {
             "The seed receipt and canonical records could not be checked."
         }
@@ -1054,6 +1078,7 @@ pub(crate) async fn read_report(
     let mut checks = observations.checks.clone();
     let observed_at = observations.at.clone();
     let atlas_checkpoint = observations.atlas_checkpoint.clone();
+    let actor_seed_state = observations.actor_seed_state.clone();
     drop(cache);
     let permitted = principal.permits(Permission::MaintainBackend);
     let context = context.filter(|context| {
@@ -1174,6 +1199,7 @@ pub(crate) async fn read_report(
                 permitted,
                 registered,
                 catalog_ready,
+                actor_seed_state.as_deref(),
             ));
         }
     }
@@ -1258,7 +1284,7 @@ mod tests {
                 "The bounded datastore read did not complete successfully.",
             )),
         );
-        let incomplete_catalog = catalog_observation(None, true, false, AT);
+        let incomplete_catalog = catalog_observation(None, true, None, AT);
         assert_eq!(
             qa_fact(&incomplete_catalog),
             Some((
@@ -1332,32 +1358,35 @@ mod tests {
             processed: 2,
             total: 2,
         };
-        let observe = |receipt: Option<&setup_jobs::SeedObservation>, has_actors, seed_active| {
-            catalog_observation(receipt, has_actors, seed_active, "2026-01-01T00:00:00Z")
+        let observe = |receipt: Option<&setup_jobs::SeedObservation>, has_actors, seed_state| {
+            catalog_observation(receipt, has_actors, seed_state, "2026-01-01T00:00:00Z")
         };
         assert_eq!(
-            observe(Some(&receipt), true, false).state,
+            observe(Some(&receipt), true, None).state,
             ReadinessState::Ready
         );
         assert_eq!(
-            observe(Some(&receipt), false, false).state,
+            observe(Some(&receipt), false, None).state,
             ReadinessState::NotReady
         );
         assert_eq!(
-            observe(Some(&receipt), true, true).state,
+            observe(Some(&receipt), true, Some("queued")).state,
             ReadinessState::Running,
             "accepted reseed blocks indexing before its worker replaces the old receipt"
         );
-        assert_eq!(observe(None, true, false).state, ReadinessState::NotReady);
+        let paused = observe(Some(&receipt), true, Some("paused"));
+        assert_eq!(paused.state, ReadinessState::NotReady);
+        assert_eq!(paused.reason_code, "database_seed_paused");
+        assert_eq!(observe(None, true, None).state, ReadinessState::NotReady);
         receipt.processed = 1;
         assert_eq!(
-            observe(Some(&receipt), true, false).state,
+            observe(Some(&receipt), true, None).state,
             ReadinessState::NotReady
         );
         receipt.processed = 0;
         receipt.total = 0;
         assert_eq!(
-            observe(Some(&receipt), true, false).state,
+            observe(Some(&receipt), true, None).state,
             ReadinessState::NotReady
         );
     }
@@ -1368,10 +1397,10 @@ mod tests {
             ReadinessActionId::SeedActors,
             ReadinessActionId::TrainClassifier,
         ] {
-            assert!(maintenance_action(id, true, true, true, false).allowed);
-            assert!(!maintenance_action(id, false, true, true, true).allowed);
-            assert!(!maintenance_action(id, true, false, true, true).allowed);
-            assert!(!maintenance_action(id, true, true, false, true).allowed);
+            assert!(maintenance_action(id, true, true, true, false, None).allowed);
+            assert!(!maintenance_action(id, false, true, true, true, None).allowed);
+            assert!(!maintenance_action(id, true, false, true, true, None).allowed);
+            assert!(!maintenance_action(id, true, true, false, true, None).allowed);
         }
         let index = maintenance_action(
             ReadinessActionId::RebuildActorIndex,
@@ -1379,6 +1408,7 @@ mod tests {
             true,
             true,
             false,
+            None,
         );
         assert!(!index.allowed);
         assert_eq!(
@@ -1386,9 +1416,36 @@ mod tests {
             Some("actor_seed_required")
         );
         assert!(
-            maintenance_action(ReadinessActionId::RebuildActorIndex, true, true, true, true)
-                .allowed
+            maintenance_action(
+                ReadinessActionId::RebuildActorIndex,
+                true,
+                true,
+                true,
+                true,
+                None
+            )
+            .allowed
         );
+    }
+
+    #[test]
+    fn seed_action_requires_an_unoccupied_slot() {
+        for (state, reason) in [
+            ("queued", "actor_seed_in_progress"),
+            ("running", "actor_seed_in_progress"),
+            ("paused", "actor_seed_paused"),
+        ] {
+            let seed = maintenance_action(
+                ReadinessActionId::SeedActors,
+                true,
+                true,
+                true,
+                false,
+                Some(state),
+            );
+            assert!(!seed.allowed);
+            assert_eq!(seed.disabled_reason.as_deref(), Some(reason));
+        }
     }
 
     #[test]

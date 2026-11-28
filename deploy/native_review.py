@@ -30,7 +30,7 @@ TOKEN_NAMES = (
 NATIVE_PERMISSIONS = (
     "read_backend", "register_workstation", "rebind_workstation", "manage_configuration",
     "maintain_backend", "submit_interactive", "read_workstation_activity", "retry_job", "cancel_job",
-    "stop_job", "delete_job",
+    "stop_job", "resume_job", "delete_job",
 )
 
 

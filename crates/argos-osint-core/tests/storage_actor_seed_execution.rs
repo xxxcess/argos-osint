@@ -24,6 +24,9 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use argos_osint_core::storage::tx;
 use chrono::Utc;
+use fleetworks_contracts::actor_index::ActorIndexGeneration;
+use fleetworks_contracts::actor_index::ActorIndexReceipt;
+use fleetworks_contracts::actor_index::ActorIndexStatus;
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::context::JobOrigin;
 use fleetworks_contracts::context::MutationContext;
@@ -34,7 +37,9 @@ use fleetworks_contracts::readiness::DatasetRef;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::MaintenanceReceipt;
 use fleetworks_contracts::readiness::MaintenanceRequest;
+use futures_util::StreamExt;
 use surrealdb::types::RecordId;
+use tokio::sync::Notify;
 
 async fn claim_seed(repo: &Repository) -> ClaimedTask {
     claim_seed_dataset(repo, "fixture", 'b').await.task
@@ -67,7 +72,11 @@ async fn seed_context(repo: &Repository) -> (RegistryAuthority, RegisteredContex
     (authority, context)
 }
 
-async fn submit_embedded_seed(repo: &Repository, label: &str, hash: char) -> MaintenanceReceipt {
+async fn submit_embedded_seed(
+    repo: &Repository,
+    label: &str,
+    hash: char,
+) -> Result<MaintenanceReceipt, tx::TxError> {
     let (authority, context) = seed_context(repo).await;
     let dataset = DatasetRef::new(
         format!("dataset-seed-repeat-{label}"),
@@ -107,8 +116,7 @@ async fn submit_embedded_seed(repo: &Repository, label: &str, hash: char) -> Mai
         }
     })
     .await
-    .expect("repeat admission")
-    .value
+    .map(|committed| committed.value)
 }
 
 async fn claim_seed_dataset(
@@ -243,6 +251,81 @@ fn actors(count: usize) -> Vec<Actor> {
             metadata: BTreeMap::new(),
         })
         .collect()
+}
+
+async fn seed_action(repo: &Repository, job_id: &str, action: Action, request_id: &str) -> String {
+    let (authority, context) = seed_context(repo).await;
+    let origin = JobOrigin::new(
+        &context,
+        OriginSource::Native,
+        request_id.into(),
+        Utc::now().to_rfc3339(),
+        1,
+        Vec::new(),
+    );
+    let admission =
+        InteractiveAdmission::native(authority, context, origin).expect("registered seed action");
+    job_actions::perform(repo, &admission, action, job_id)
+        .await
+        .expect("apply seed action")
+        .state
+}
+
+async fn acknowledge_seed_projection(repo: &Repository) {
+    let source = actor_search_outbox::observe(repo)
+        .await
+        .expect("source status")
+        .expect("seed source");
+    let at = Utc::now();
+    let status = ActorIndexStatus {
+        protocol: 1,
+        deployment_id: source.deployment_id,
+        source_epoch: "fixture-source".into(),
+        schema_version: 1,
+        analyzer_version: 1,
+        tantivy_version: "0.27.0".into(),
+        index_format_version: 7,
+        active: Some(ActorIndexGeneration {
+            generation: "g1".into(),
+            committed_checkpoint: 0,
+            visible_checkpoint: 0,
+            source_complete: false,
+            writer_epoch: 0,
+        }),
+        rebuilding: None,
+        retained_generations: 0,
+        retained_generation_ids: Vec::new(),
+        manifest_checksum: None,
+        recovery_available: false,
+        limits: Default::default(),
+        pressure: None,
+        state: "not_built".into(),
+        reason_code: None,
+    };
+    actor_search_outbox::claim(repo, "fixture-index", at)
+        .await
+        .expect("index claim")
+        .expect("index lease");
+    let actor_search_outbox::Preparation::Batch { lease, prepared } =
+        actor_search_outbox::prepare(repo, "fixture-index", &status, at)
+            .await
+            .expect("prepare committed seed projections")
+    else {
+        panic!("paused seed has a committed index batch");
+    };
+    let batch = &prepared.batch;
+    let receipt = ActorIndexReceipt {
+        batch_id: batch.batch_id.clone(),
+        checksum: batch.content_checksum().expect("batch checksum"),
+        index_generation: batch.index_generation.clone(),
+        committed_checkpoint: batch.through_checkpoint,
+        visible_checkpoint: batch.through_checkpoint,
+        writer_epoch: batch.writer_epoch,
+        replayed: false,
+    };
+    actor_search_outbox::acknowledge(repo, &lease, &receipt, at)
+        .await
+        .expect("record exact reader-visible receipt");
 }
 
 #[tokio::test]
@@ -389,10 +472,10 @@ async fn streamed_claimed_imports_merge_selected_identities_and_keep_other_actor
     let repo = server.repo("seed_execution", "stream_merge").await;
     let cancel = AtomicBool::new(false);
     let first = claim_seed_dataset(&repo, "first", 'a').await;
-    let active_repeat = submit_embedded_seed(&repo, "active", 'a').await;
-    assert_eq!(active_repeat.job_id, first.task.job_id);
-    assert!(active_repeat.reused);
-    assert!(!active_repeat.already_completed);
+    assert!(matches!(
+        submit_embedded_seed(&repo, "active", 'a').await,
+        Err(tx::TxError::Abort(code)) if code == "setup:resource_busy"
+    ));
 
     let execution = actor_catalog::SeedExecution::from_claimed(&repo, &first.task, &cancel)
         .await
@@ -523,7 +606,9 @@ async fn streamed_claimed_imports_merge_selected_identities_and_keep_other_actor
         .expect("model a pre-upgrade database without content markers")
         .check()
         .expect("remove synthetic marker");
-    let legacy = submit_embedded_seed(&repo, "legacy", 'a').await;
+    let legacy = submit_embedded_seed(&repo, "legacy", 'a')
+        .await
+        .expect("verified legacy completion reuse");
     assert!(legacy.already_completed && legacy.job_id.is_empty());
     assert_eq!(support::count(repo.db(), "setup_completed_input").await, 1);
 
@@ -542,9 +627,13 @@ async fn streamed_claimed_imports_merge_selected_identities_and_keep_other_actor
         .expect("remove old job result and upload metadata to model retention")
         .check()
         .expect("retention statements");
-    let old_source = submit_embedded_seed(&repo, "retained", 'a').await;
+    let old_source = submit_embedded_seed(&repo, "retained", 'a')
+        .await
+        .expect("verified retained completion reuse");
     assert!(old_source.already_completed && old_source.reused && old_source.job_id.is_empty());
-    let current_source = submit_embedded_seed(&repo, "current", 'c').await;
+    let current_source = submit_embedded_seed(&repo, "current", 'c')
+        .await
+        .expect("verified current completion reuse");
     assert!(current_source.already_completed && current_source.job_id.is_empty());
     assert_eq!(support::count(repo.db(), "job").await, jobs);
     assert_eq!(
@@ -674,6 +763,169 @@ async fn pressure_retry_reopens_and_resumes_only_uncommitted_rows() {
         revisions.take::<Vec<i64>>(0).expect("actor revisions"),
         [1, 1],
         "the resumed seed never writes the committed actor a second time"
+    );
+}
+
+#[tokio::test]
+async fn stop_fences_live_seed_and_resume_after_restart_skips_its_committed_prefix() {
+    let Some(mut server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("seed_execution", "paused_cursor").await;
+    let first = claim_seed_dataset(&repo, "pause", 'b').await;
+    let job_id = &first.task.job_id;
+    let cancel = AtomicBool::new(false);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &first.task, &cancel)
+        .await
+        .expect("original seed claim");
+    let committed = Notify::new();
+    let continue_worker = Notify::new();
+    let batches =
+        futures_util::stream::iter([Ok(actors(1))]).chain(futures_util::stream::once(async {
+            continue_worker.notified().await;
+            Ok(actors(2).split_off(1))
+        }));
+    let mut work = Box::pin(actor_catalog::seed_actors_stream_claimed(
+        &repo,
+        2,
+        batches,
+        &execution,
+        &cancel,
+        |progress| {
+            if progress.processed == 1 {
+                committed.notify_one();
+            }
+        },
+    ));
+    tokio::select! {
+        _ = committed.notified() => {}
+        result = &mut work => panic!("seed finished without reaching the pause boundary: {result:?}"),
+    }
+    let (authority, context) = seed_context(&repo).await;
+    let available = job_actions::availability(
+        &repo,
+        authority.scope_id(),
+        &context,
+        std::slice::from_ref(job_id),
+    )
+    .await
+    .expect("live seed capabilities");
+    assert!(available[0].can_stop && available[0].stop_pauses);
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Stop, "stop-seed").await,
+        "paused"
+    );
+    continue_worker.notify_one();
+    assert!(
+        work.as_mut().await.is_err(),
+        "the fenced worker cannot publish its next batch"
+    );
+    drop(work);
+    assert!(
+        !cancel.load(Ordering::Acquire),
+        "database fencing works before local cancellation"
+    );
+    assert_eq!(support::count(repo.db(), "brain_actor").await, 1);
+    let checkpoint = setup_jobs::actor_seed_checkpoint(&repo, job_id, &"b".repeat(64))
+        .await
+        .expect("read paused cursor")
+        .expect("the pause preserves its source");
+    assert_eq!(
+        (
+            checkpoint.status.as_str(),
+            checkpoint.processed,
+            checkpoint.total
+        ),
+        ("paused", 1, 2)
+    );
+    assert!(
+        !job_dispatch::renew_delivery(repo.db(), &first, 300, Utc::now())
+            .await
+            .expect("stale renewal rejected")
+    );
+    assert!(job_dispatch::claim_ready(
+        repo.db(),
+        setup_jobs::SEED_POOL,
+        "fixture-relay",
+        Utc::now()
+    )
+    .await
+    .expect("paused relay state")
+    .is_none());
+
+    acknowledge_seed_projection(&repo).await;
+    let mut jobs = repo
+        .db()
+        .query("SELECT VALUE state FROM job WHERE operation='index_actor_catalog';")
+        .await
+        .expect("read completed index child")
+        .check()
+        .expect("index state query");
+    assert_eq!(
+        jobs.take::<Vec<String>>(0).expect("index child state"),
+        ["completed"]
+    );
+    assert_eq!(
+        setup_jobs::active_actor_seed_state(&repo)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("paused")
+    );
+
+    drop(repo);
+    server.restart();
+    let repo = server.repo("seed_execution", "paused_cursor").await;
+    assert_eq!(
+        setup_jobs::active_actor_seed_state(&repo)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("paused")
+    );
+    assert!(matches!(
+        submit_embedded_seed(&repo, "while-paused", 'b').await,
+        Err(tx::TxError::Abort(code)) if code == "setup:resource_busy"
+    ));
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Resume, "resume-seed").await,
+        "queued"
+    );
+    let resumed = claim_ready_seed(&repo, "resumed-pause").await;
+    assert_eq!(resumed.task.id, first.task.id);
+    assert!(resumed.task.lease_epoch > first.task.lease_epoch);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &resumed.task, &cancel)
+        .await
+        .expect("replacement seed claim");
+    let first_report = std::cell::Cell::new(None);
+    let result = actor_catalog::seed_actors_stream_claimed(
+        &repo,
+        2,
+        futures_util::stream::iter([Ok(actors(2))]),
+        &execution,
+        &cancel,
+        |progress| {
+            if first_report.get().is_none() {
+                first_report.set(Some(progress.processed));
+            }
+        },
+    )
+    .await
+    .expect("resumed seed completes");
+    assert_eq!(first_report.get(), Some(1));
+    assert!(result.complete);
+    let mut revisions = repo
+        .db()
+        .query("SELECT VALUE revision FROM brain_actor ORDER BY id")
+        .await
+        .expect("read seed revisions")
+        .check()
+        .expect("revision query");
+    assert_eq!(
+        revisions
+            .take::<Vec<i64>>(0)
+            .expect("output actor revisions"),
+        [1, 1]
     );
 }
 

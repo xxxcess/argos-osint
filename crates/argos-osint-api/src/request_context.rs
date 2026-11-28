@@ -34,7 +34,7 @@ pub(crate) const REGISTRATION_HEADER: &str = "x-fleetworks-registration";
 pub(crate) const REGISTRATION_REVISION_HEADER: &str = "x-fleetworks-registration-revision";
 pub(crate) const DELEGATION_HEADER: &str = "x-fleetworks-delegation";
 const MAX_DELEGATION_BYTES: usize = 8192;
-const PERMISSIONS: [Permission; 13] = [
+const PERMISSIONS: [Permission; 14] = [
     Permission::ReadBackend,
     Permission::RegisterWorkstation,
     Permission::RebindWorkstation,
@@ -47,6 +47,7 @@ const PERMISSIONS: [Permission; 13] = [
     Permission::RetryJob,
     Permission::CancelJob,
     Permission::StopJob,
+    Permission::ResumeJob,
     Permission::DeleteJob,
 ];
 
@@ -483,10 +484,11 @@ fn delegation_permissions(
     authority: &RequestAuthority,
     include_job_action_availability: bool,
 ) -> Vec<Permission> {
-    const JOB_ACTIONS: [Permission; 4] = [
+    const JOB_ACTIONS: [Permission; 5] = [
         Permission::CancelJob,
         Permission::RetryJob,
         Permission::StopJob,
+        Permission::ResumeJob,
         Permission::DeleteJob,
     ];
     let mut permissions = BTreeSet::from([required]);
@@ -892,6 +894,7 @@ mod tests {
         for permission in [
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ] {
             assert_eq!(
@@ -908,12 +911,17 @@ mod tests {
             Permission::ReadWorkstationActivity,
             Permission::ManageConfiguration,
             Permission::StopJob,
+            Permission::ResumeJob,
         ]
         .into_iter()
         .collect();
         assert_eq!(
             delegation_permissions(Permission::ReadWorkstationActivity, &native, true),
-            vec![Permission::ReadWorkstationActivity, Permission::StopJob]
+            vec![
+                Permission::ReadWorkstationActivity,
+                Permission::StopJob,
+                Permission::ResumeJob,
+            ]
         );
         assert_eq!(
             delegation_permissions(Permission::ReadWorkstationActivity, &native, false),

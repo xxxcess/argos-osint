@@ -1213,7 +1213,7 @@ pub(super) fn job_owner_prefix(job_id: &str) -> String {
 }
 
 #[derive(SurrealValue)]
-struct SeedCheckpoint {
+pub(super) struct SeedCheckpoint {
     status: String,
     lease_until: String,
     fingerprint: String,
@@ -1221,6 +1221,106 @@ struct SeedCheckpoint {
     processed: usize,
     total: usize,
     aliases: usize,
+}
+
+impl SeedCheckpoint {
+    fn job_epoch(&self, job_id: &str) -> Option<i64> {
+        let (epoch, _) = self
+            .owner
+            .strip_prefix(&job_owner_prefix(job_id))?
+            .split_once(':')?;
+        epoch.parse().ok().filter(|epoch| *epoch > 0)
+    }
+
+    pub(super) fn matches_job(&self, job_id: &str, fingerprint: &str, lease_epoch: i64) -> bool {
+        self.job_epoch(job_id)
+            .is_some_and(|epoch| epoch <= lease_epoch)
+            && self.fingerprint == fingerprint
+            && self.total > 0
+            && self.processed <= self.total
+            && match self.status.as_str() {
+                "running" | "failed" | "paused" => true,
+                "complete" => self.processed == self.total,
+                _ => false,
+            }
+    }
+
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.processed, self.total)
+    }
+
+    pub(super) fn retained_for_resume(&self) -> bool {
+        matches!(self.status.as_str(), "paused" | "complete")
+    }
+
+    pub(super) async fn pause_in(
+        &self,
+        tx: &Tx,
+        job_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), TxError> {
+        if !matches!(self.status.as_str(), "running" | "failed") {
+            return Ok(());
+        }
+        run(
+            tx,
+            tx.query(
+                "UPDATE brain_actor_seed:catalog SET status='paused',lease_until='',
+                    index_pause_reason='',updated_at=$now WHERE owner=$owner RETURN NONE",
+            )
+            .bind(("owner", self.owner.clone()))
+            .bind(("now", now.to_rfc3339())),
+        )
+        .await?;
+        if self.status == "running" {
+            super::actor_search_outbox::close_cause_in(
+                tx,
+                &super::actor_search_outbox::SourceCause {
+                    parent_job: job_id.to_owned(),
+                    operation_id: self.owner.clone(),
+                },
+                true,
+                now,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn job_seed_checkpoint_in(
+    tx: &Tx,
+    job_id: &str,
+) -> Result<Option<SeedCheckpoint>, TxError> {
+    let mut response = run(
+        tx,
+        tx.query(
+            "SELECT status,lease_until,fingerprint,owner,processed,total,aliases
+             FROM ONLY brain_actor_seed:catalog WHERE string::starts_with(owner,$prefix)",
+        )
+        .bind(("prefix", job_owner_prefix(job_id))),
+    )
+    .await?;
+    take(&mut response, 0)
+}
+
+pub(super) async fn cancel_job_seed_checkpoint_in(
+    tx: &Tx,
+    job_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "UPDATE brain_actor_seed:catalog SET status='cancelled',lease_until='',
+                index_pause_reason='',updated_at=$now
+             WHERE status='paused' AND string::starts_with(owner,$prefix) RETURN NONE",
+        )
+        .bind(("prefix", job_owner_prefix(job_id)))
+        .bind(("now", now.to_rfc3339())),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn acquire_seed_in(
@@ -1247,13 +1347,13 @@ async fn acquire_seed_in(
         ..Progress::default()
     };
     if let Some(previous) = previous {
-        let resume_previous = resume.and_then(|(job_id, epoch)| {
-            let prefix = job_owner_prefix(job_id);
-            let (previous_epoch, _) = previous.owner.strip_prefix(&prefix)?.split_once(':')?;
-            Some((job_id, epoch > previous_epoch.parse::<i64>().ok()?))
-        });
+        let resume_previous =
+            resume.and_then(|(job_id, epoch)| Some((job_id, epoch > previous.job_epoch(job_id)?)));
         let takes_over = resume_previous.is_some_and(|(_, takes_over)| takes_over);
         let running = previous.status == "running";
+        if previous.status == "paused" && !takes_over {
+            return Err(TxError::Abort("actor seed is paused".into()));
+        }
         if running && previous.lease_until > at && !takes_over {
             return Err(TxError::Abort("actor seed is already running".into()));
         }
@@ -1348,6 +1448,8 @@ where
         async move {
             if let Some(execution) = execution {
                 execution.check_in(&tx, cancel).await?;
+            } else {
+                super::setup_jobs::fence_unclaimed_seed_in(&tx).await?;
             }
             let progress = acquire_seed_in(
                 &tx,
@@ -1384,9 +1486,9 @@ where
     .await;
     if result.is_err() {
         run_tx(repo.db(),RetryPolicy::default(),|tx| {let owner=owner.clone();let cause=cause.clone();async move {
-            let mut response=run(&tx,tx.query("RETURN (SELECT VALUE owner FROM ONLY brain_actor_seed:catalog)=$owner").bind(("owner",owner.clone()))).await?;
+            let mut response=run(&tx,tx.query("RETURN count(UPDATE brain_actor_seed:catalog SET status='failed',lease_until=''
+                WHERE owner=$owner AND status='running' RETURN VALUE id)=1").bind(("owner",owner))).await?;
             if super::jobs::take::<Option<bool>>(&mut response,0)?==Some(true) {
-                run(&tx,tx.query("UPDATE brain_actor_seed:catalog SET status='failed',lease_until='' RETURN NONE")).await?;
                 if let Some(cause)=cause {super::actor_search_outbox::close_cause_in(&tx,&cause,true,chrono::Utc::now()).await?;}
             }
             Ok(())

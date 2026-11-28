@@ -392,30 +392,41 @@ async fn seed(
     drop(operation);
     let produced = producer.await;
     if let Err(error) = &complete {
-        let reason = safe_failure_reason(error);
-        let message =
-            match setup_jobs::actor_seed_checkpoint(repo, &task.job_id, &dataset.sha256).await {
-                Ok(Some(checkpoint)) if checkpoint.status == "failed" => {
-                    let _ = setup_jobs::record_result(
-                        repo,
-                        task,
-                        &json!({
-                            "operation": "actor_seed",
-                            "dataset_sha256": dataset.sha256,
-                            "processed": checkpoint.processed,
-                            "total": checkpoint.total,
-                            "database_seeded": false,
-                        }),
-                    )
-                    .await;
+        if let Ok(Some(checkpoint)) =
+            setup_jobs::actor_seed_checkpoint(repo, &task.job_id, &dataset.sha256).await
+        {
+            // A paused source already has its own action receipt. Publish
+            // failure details only under the worker's still-current lease.
+            if checkpoint.status == "failed"
+                && setup_jobs::record_result(
+                    repo,
+                    task,
+                    &json!({
+                        "operation": "actor_seed",
+                        "dataset_sha256": dataset.sha256,
+                        "processed": checkpoint.processed,
+                        "total": checkpoint.total,
+                        "database_seeded": false,
+                    }),
+                )
+                .await
+                .is_ok()
+            {
+                record_job_event(
+                    repo,
+                    task,
+                    Severity::Error,
+                    "worker.error",
                     format!(
                         "Actor seed stopped at {} / {} committed rows: {}",
-                        checkpoint.processed, checkpoint.total, reason
-                    )
-                }
-                _ => format!("Actor seed stopped: {reason}"),
-            };
-        record_job_event(repo, task, Severity::Error, "worker.error", message).await;
+                        checkpoint.processed,
+                        checkpoint.total,
+                        safe_failure_reason(error)
+                    ),
+                )
+                .await;
+            }
+        }
     }
     let complete = complete?;
     produced.context("actor batch producer stopped")??;

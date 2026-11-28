@@ -4,9 +4,9 @@
 //! Dashboard metadata (app, title, provider, model, tool, refs, error text,
 //! durable timing, attempt caps) lives on `job` / `task` / `attempt` and is
 //! written with [`set_job_meta`]; unknown timing stays `None`
-//! ("Unavailable"), never zero-filled. Visibility follows
-//! `job_cleanup::eligible`: created inside the 72-hour execution window and
-//! not retired. A pending individual delete stays visible for recovery.
+//! ("Unavailable"), never zero-filled. The execution window starts at
+//! creation or the latest checkpoint action. Paused jobs and pending
+//! individual deletions remain visible for recovery.
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -21,7 +21,8 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 use crate::jobs_view::{task_label, AttemptRow, JobCounts, JobDetail, JobFilter, JobRow, TaskRow};
 
 /// Visible jobs (alias-free; `$cutoff` bound by the caller).
-pub(crate) const ELIGIBLE: &str = "((created_at >= <datetime>$cutoff \
+pub(crate) const ELIGIBLE: &str =
+    "(((state = 'paused' OR (checkpoint_activity_at ?? created_at) >= <datetime>$cutoff) \
     AND !record::exists(type::record('job_retirement', record::id(id)))) \
     OR type::record('job_retirement', record::id(id)).reason = 'operator_delete_pending')";
 
@@ -392,6 +393,8 @@ pub struct ActivityJobRow {
     pub status_only: bool,
     pub can_cancel: bool,
     pub can_stop: bool,
+    pub stop_pauses: bool,
+    pub can_resume: bool,
     pub can_retry: bool,
     pub can_delete: bool,
     pub action_reason_code: String,
@@ -477,6 +480,8 @@ pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
         status_only: !private,
         can_cancel: false,
         can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
         can_retry: false,
         can_delete: false,
         action_reason_code: "durable_action_not_enabled".into(),

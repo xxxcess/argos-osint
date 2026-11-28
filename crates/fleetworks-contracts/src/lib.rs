@@ -59,11 +59,13 @@ pub const JOBS_PATH: &str = "/api/v1/jobs";
 pub const JOB_DETAIL_PATH: &str = "/api/v1/jobs/detail";
 /// Retry failed job tasks.
 pub const JOB_RETRY_PATH: &str = "/api/v1/jobs/retry";
-/// Cancel a queued job.
+/// Cancel a queued or paused job.
 pub const JOB_CANCEL_PATH: &str = "/api/v1/jobs/cancel";
 /// Request a cooperative stop for a running job.
 pub const JOB_STOP_PATH: &str = "/api/v1/jobs/stop";
-/// Permanently delete a completed or failed job and its stored logs.
+/// Resume a paused job from its retained checkpoint.
+pub const JOB_RESUME_PATH: &str = "/api/v1/jobs/resume";
+/// Permanently delete a completed, failed or cancelled job and its stored logs.
 pub const JOB_DELETE_PATH: &str = "/api/v1/jobs/delete";
 /// Start a manual tool call on the authenticated API.
 pub const TOOL_RUN_PATH: &str = "/api/v1/tools/run";

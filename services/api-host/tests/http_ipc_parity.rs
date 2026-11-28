@@ -130,6 +130,7 @@ use fleetworks_contracts::JOBS_PATH;
 use fleetworks_contracts::JOB_CANCEL_PATH;
 use fleetworks_contracts::JOB_DELETE_PATH;
 use fleetworks_contracts::JOB_DETAIL_PATH;
+use fleetworks_contracts::JOB_RESUME_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
 use fleetworks_contracts::JOB_STOP_PATH;
 use fleetworks_contracts::TOOL_RESULT_PATH;
@@ -534,6 +535,7 @@ impl HttpHarness {
             Permission::RetryJob,
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ]);
         let credential = ScopedCredential::new(
@@ -1867,6 +1869,7 @@ async fn run_shared_flow(
         (JOB_RETRY_PATH, "job_retry"),
         (JOB_CANCEL_PATH, "job_cancel"),
         (JOB_STOP_PATH, "job_stop"),
+        (JOB_RESUME_PATH, "job_resume"),
         (JOB_DELETE_PATH, "job_delete"),
     ] {
         assert_eq!(
@@ -1886,23 +1889,25 @@ async fn run_shared_flow(
             );
         }
     }
-    assert_eq!(
-        client
-            .post::<serde_json::Value>(
-                JOB_STOP_PATH,
-                &json!({"id":seed_receipt.job_id,"request_id":format!("parity-stop-finished-{transport}")})
-            )
-            .await
-            .unwrap_err(),
-        ClientError::Status(409),
-        "{transport}: Stop requires a running job"
-    );
-    record(
-        report,
-        "job_stop",
-        "live_parity",
-        "Absent job returns 404; completed job returns 409",
-    );
+    for (path, operation) in [(JOB_STOP_PATH, "job_stop"), (JOB_RESUME_PATH, "job_resume")] {
+        assert_eq!(
+            client
+                .post::<serde_json::Value>(
+                    path,
+                    &json!({"id":seed_receipt.job_id,"request_id":format!("parity-{operation}-finished-{transport}")})
+                )
+                .await
+                .unwrap_err(),
+            ClientError::Status(409),
+            "{transport}: {operation} conflicts with a completed job"
+        );
+        record(
+            &mut *report,
+            operation,
+            "live_parity",
+            "Absent job returns 404. A completed job returns 409.",
+        );
+    }
 
     // Both transports retire Natural writes and retain protected historical reads.
     let candidate = CandidateIdentity::new(

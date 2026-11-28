@@ -47,6 +47,8 @@ fn row(id: &str, app: &str, operation: &str, state: &str) -> ActivityJob {
         can_cancel: false,
         can_retry: false,
         can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
         can_delete: false,
         action_reason_code: "not_offered".into(),
     }
@@ -122,6 +124,7 @@ pub fn grouped_list(state: &mut State) {
         ),
         ("synthetic-failed", "jobs", "Actor seed", "failed"),
         ("synthetic-queued", "jobs", "Actor seed", "queued"),
+        ("synthetic-paused", "jobs", "Actor seed", "paused"),
         (
             "synthetic-running",
             "brain",
@@ -274,6 +277,7 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
         JobsStatusFilter::Completed => "completed",
         JobsStatusFilter::Stopped => "cancelled",
         JobsStatusFilter::Retrying => "retry_scheduled",
+        JobsStatusFilter::Paused => "paused",
         JobsStatusFilter::Active => "running",
         JobsStatusFilter::All => "queued",
     };

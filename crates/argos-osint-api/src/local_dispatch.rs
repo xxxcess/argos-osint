@@ -918,6 +918,15 @@ impl LocalGateway {
                 self.handle_job_action(principal, registration, request, job_actions::Action::Stop)
                     .await
             }
+            IpcOperation::JobResume(request) => {
+                self.handle_job_action(
+                    principal,
+                    registration,
+                    request,
+                    job_actions::Action::Resume,
+                )
+                .await
+            }
             IpcOperation::JobDelete(request) => {
                 self.handle_job_action(
                     principal,
@@ -1937,6 +1946,7 @@ mod tests {
             Permission::RetryJob,
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
             Permission::MaintainBackend,
             Permission::ManageConfiguration,

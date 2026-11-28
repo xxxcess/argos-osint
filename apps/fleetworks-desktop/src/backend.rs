@@ -156,6 +156,10 @@ pub struct ActivityJob {
     #[serde(default)]
     pub can_stop: bool,
     #[serde(default)]
+    pub stop_pauses: bool,
+    #[serde(default)]
+    pub can_resume: bool,
+    #[serde(default)]
     pub can_delete: bool,
     #[serde(default)]
     pub action_reason_code: String,
@@ -650,6 +654,7 @@ impl State {
                         }
                     }
                     self.backend.detail = Load::Ready(*detail);
+                    self.reconcile_job_action_on_detail();
                     self.sync_operational_logs_with_selected_job(transitioned);
                     if reveal_logs {
                         self.reveal_control(crate::logs::SECTION_KEY);

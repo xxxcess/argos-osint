@@ -101,9 +101,10 @@ pub const CLAIM_CANDIDATES_SURQL: &str = "SELECT record::id(id) AS id, priority,
      record::id(job) AS job_id, record::id(root) AS root_id, operation, pool, input_hash, \
      array::len(deps) AS dep_count, deps.state AS dep_states, \
      (job.cancel_requested OR array::any(job.ancestors.cancel_requested)) AS cancelled, \
-     (job.created_at >= <datetime>$fresh_after OR operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn']) AS fresh, \
+     ((job.checkpoint_activity_at ?? job.created_at) >= <datetime>$fresh_after OR operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn']) AS fresh, \
      record::exists(type::record('job_retirement', record::id(root))) AS retired \
      FROM task WHERE state = 'queued' AND pool = $pool AND next_eligible_at <= <datetime>$now \
+     AND job.state != 'paused' \
      AND (operation NOT IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] OR \
        (job.state IN ['queued','running','reconciling'] AND !job.stopped)) \
      ORDER BY priority, created_at LIMIT $k START $start";
@@ -1312,7 +1313,7 @@ pub(crate) async fn settle_finished_job_in(tx: &Tx, job_id: &str) -> Result<bool
     let open = |state: &str| {
         matches!(
             state,
-            "queued" | "running" | "retry_scheduled" | "waiting" | "pending"
+            "queued" | "running" | "paused" | "retry_scheduled" | "waiting" | "pending"
         )
     };
     if tasks.iter().any(|task| open(&task.state)) {
@@ -1744,14 +1745,15 @@ async fn tree_busy(tx: &Tx, root: &str, protect_active_jobs: bool) -> Result<boo
     // Task jobs start as `running` even before a task is claimed. Only a
     // running task proves that work is in flight; services have no task row
     // and must instead be protected by their own active lifecycle state.
-    // Explicit history clearing also preserves active task-job descendants;
-    // retention expires idle task jobs in any state after the window.
+    // A paused root or descendant still owns its checkpoint, regardless of age.
+    // Explicit history clearing also preserves active task-job descendants.
     let mut res = run(
         tx,
         tx.query(
-            "RETURN count(SELECT id FROM task WHERE root = $r AND state = 'running') \
-             + count(SELECT id FROM job WHERE root = $r AND (kind = 'service' OR $protect_active_jobs) \
-               AND state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked']) \
+            "RETURN count(SELECT id FROM task WHERE root = $r AND state IN ['running','paused']) \
+             + count(SELECT id FROM job WHERE root = $r AND (state = 'paused' OR \
+               ((kind = 'service' OR $protect_active_jobs) AND \
+                state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked']))) \
              + count(SELECT id FROM job WHERE root=$r AND operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled'])",
         )
         .bind(("r", rid("job", root)))
@@ -1876,8 +1878,8 @@ pub(super) async fn allow_log_append_in(tx: &Tx, job_id: &str) -> Result<bool, T
 }
 
 /// One bounded retention batch: delete root job trees older than the 72-hour
-/// execution window (from immutable `created_at`, any status) that have no
-/// running task, leaving a retirement marker. Idempotent.
+/// execution window without active leases or retained paused checkpoints.
+/// Checkpoint actions renew the window without changing `created_at`.
 pub async fn cleanup_batch(
     db: &Surreal<Any>,
     now: DateTime<Utc>,
@@ -1892,7 +1894,8 @@ pub async fn cleanup_batch(
                 &tx,
                 tx.query(
                     "SELECT VALUE record::id(id) FROM job WHERE parent = NONE \
-                     AND kind != 'service' AND created_at < <datetime>$cutoff \
+                     AND kind != 'service' AND state != 'paused' \
+                     AND (checkpoint_activity_at ?? created_at) < <datetime>$cutoff \
                      AND (type::record('job_retirement',record::id(id)).reason ?? '') != $pending \
                      AND !(operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled']) \
                      ORDER BY created_at LIMIT $n",
@@ -1931,7 +1934,14 @@ pub async fn clear_jobs_by_status(
             return Err(TxError::Abort(format!("{s} is not a terminal job state")));
         }
     }
-    let states: Vec<String> = states.iter().map(|s| s.to_string()).collect();
+    let states: Vec<String> = states
+        .iter()
+        .filter(|&&state| state != "paused")
+        .map(|state| state.to_string())
+        .collect();
+    if states.is_empty() {
+        return Ok(CleanupCounts::default());
+    }
     let now_s = ts(now);
     let mut total = CleanupCounts::default();
     let mut skip = 0i64;

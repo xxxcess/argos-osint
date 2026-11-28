@@ -3,6 +3,7 @@
 
 mod support;
 
+use argos_osint_core::evidence::content_hash;
 use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::connect_registry::RegistryAuthority;
 use argos_osint_core::storage::job_actions;
@@ -16,15 +17,20 @@ use argos_osint_core::storage::jobs::NewTask;
 use argos_osint_core::storage::jobs_view;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
+use argos_osint_core::storage::tx;
 use chrono::Duration;
 use chrono::Utc;
 use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::connect::RegistrationReceipt;
 use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::JobOrigin;
+use fleetworks_contracts::context::MutationContext;
 use fleetworks_contracts::context::OriginSource;
 use fleetworks_contracts::context::RegisteredContext;
+use fleetworks_contracts::readiness::DatasetKind;
+use fleetworks_contracts::readiness::DatasetRef;
 use fleetworks_contracts::readiness::MaintenanceOperation;
+use fleetworks_contracts::readiness::MaintenanceRequest;
 use support::Server;
 
 fn authority(credential: &str) -> RegistryAuthority {
@@ -186,6 +192,7 @@ async fn running_stop_closes_the_owned_attempt_and_fences_its_completion() {
             .await
             .expect("running action availability");
     assert!(availability[0].can_stop);
+    assert!(!availability[0].stop_pauses);
     assert!(!availability[0].can_cancel && !availability[0].can_delete);
     assert!(
         job_actions::perform(&repo, &native(&other, "forged-stop"), Action::Stop, job_id)
@@ -232,6 +239,392 @@ async fn running_stop_closes_the_owned_attempt_and_fences_its_completion() {
             .expect("replayed Stop"),
         stopped,
     );
+    let availability =
+        job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.into()])
+            .await
+            .expect("cancelled job can be removed");
+    assert!(availability[0].can_delete && !availability[0].can_resume);
+    let delete = native(&creator, "delete-stopped");
+    let DeletePreparation::Pending(plan) = job_actions::prepare_delete(&repo, &delete, job_id)
+        .await
+        .expect("reserve cancelled job deletion")
+    else {
+        panic!("new deletion has a log purge plan");
+    };
+    assert_eq!(
+        job_actions::finalize_delete(&repo, &delete, &plan)
+            .await
+            .expect("delete cancelled job history")
+            .state,
+        "deleted",
+    );
+}
+
+#[tokio::test]
+async fn paused_seed_requeues_the_original_task_or_can_be_cancelled_and_deleted() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "scoped_resume_seed").await;
+    seed_checkpoint_lifecycle(repo, CancelSeedAt::Paused).await;
+}
+
+#[tokio::test]
+async fn cancelling_queued_resume_fences_delivery_and_waits_for_the_committed_index() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "scoped_cancel_queued_resume").await;
+    seed_checkpoint_lifecycle(repo, CancelSeedAt::QueuedAfterResume).await;
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CancelSeedAt {
+    Paused,
+    QueuedAfterResume,
+}
+
+async fn seed_checkpoint_lifecycle(repo: Repository, cancel_at: CancelSeedAt) {
+    initialize(&repo).await;
+    job_dispatch::enable_pool(repo.db(), setup_jobs::SEED_POOL)
+        .await
+        .expect("explicit seed pool");
+    setup_jobs::enable_operation(repo.db(), MaintenanceOperation::SeedActors, true)
+        .await
+        .expect("explicit seed operation");
+    let creator = context(
+        &repo,
+        &register(&repo, "node-a", "resume-registration").await,
+    )
+    .await;
+    let other = context(
+        &repo,
+        &register(&repo, "node-b", "resume-other-registration").await,
+    )
+    .await;
+    let dataset = DatasetRef::new(
+        "resume-fixture".into(),
+        DatasetKind::ActorCatalog,
+        "c".repeat(64),
+        128,
+    )
+    .expect("previously validated fixture bytes");
+    let fingerprint = dataset.sha256.clone();
+    let admission = native(&creator, "seed-checkpoint");
+    setup_jobs::register_dataset(
+        &repo,
+        admission.authority(),
+        &dataset,
+        setup_jobs::DATASET_TTL,
+    )
+    .await
+    .expect("register fixture bytes");
+    let request = MaintenanceRequest::for_seed(
+        admission.origin().request_id.clone(),
+        MutationContext::new(&creator).with_configuration_revision(1),
+        dataset,
+    )
+    .expect("typed seed request");
+    let admission = &admission;
+    let request = &request;
+    let receipt = tx::run_tx(
+        repo.db(),
+        tx::RetryPolicy::default(),
+        |transaction| async move {
+            setup_jobs::admit_in(
+                &transaction,
+                admission.authority(),
+                admission.context(),
+                admission.origin(),
+                MaintenanceOperation::SeedActors,
+                request,
+            )
+            .await
+        },
+    )
+    .await
+    .expect("accept seed through guarded setup admission")
+    .value;
+    let job_id = receipt.job_id.as_str();
+    let now = Utc::now();
+    let first = job_dispatch::claim_ready(repo.db(), setup_jobs::SEED_POOL, "relay", now)
+        .await
+        .expect("poll seed outbox")
+        .expect("admitted seed message");
+    let claim =
+        job_dispatch::claim_delivery(repo.db(), &first.envelope, "worker", 60, now, "seed-first")
+            .await
+            .expect("claim seed");
+    let job_dispatch::DeliveryClaim::Claimed(lease) = claim else {
+        panic!("expected an active seed lease");
+    };
+    // Model a committed batch retained just before its source attempt ends.
+    let checkpoint_owner = format!(
+        "setup:{}:{}:fixture",
+        content_hash(job_id),
+        lease.task.lease_epoch,
+    );
+    repo.db()
+        .query(
+            "UPSERT brain_actor_seed:catalog SET status='failed',fingerprint=$fingerprint,
+             owner=$owner,processed=4,total=10,aliases=2,lease_until='',updated_at=$now RETURN NONE;",
+        )
+        .bind(("fingerprint", fingerprint.clone()))
+        .bind(("owner", checkpoint_owner))
+        .bind(("now", now.to_rfc3339()))
+        .await
+        .expect("record fixture checkpoint")
+        .check()
+        .expect("checkpoint statement");
+    let running = job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+        .await
+        .expect("running capabilities");
+    assert!(running[0].can_stop && running[0].stop_pauses && !running[0].can_resume);
+
+    let stop = native(&creator, "pause-seed");
+    let stopped = job_actions::perform(&repo, &stop, Action::Stop, job_id)
+        .await
+        .expect("Stop commits a resumable pause");
+    assert_eq!(stopped.state, "paused");
+    assert_eq!(
+        state(&repo, "task", &first.envelope.task_id)
+            .await
+            .as_deref(),
+        Some("paused")
+    );
+    assert_eq!(
+        job_dispatch::finish_delivery(
+            repo.db(),
+            &lease,
+            job_dispatch::DeliveryOutcome::Complete {
+                result_ref: "late-seed"
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("old lease is rejected after pause"),
+        job_dispatch::DeliveryFinish::Stale,
+    );
+    let after_window = now + Duration::hours(jobs::EXECUTION_WINDOW_HOURS + 1);
+    assert_eq!(
+        jobs::cleanup_batch(repo.db(), after_window)
+            .await
+            .expect("retention sweep")
+            .value
+            .jobs,
+        0,
+    );
+    assert_eq!(
+        jobs::clear_jobs_by_status(repo.db(), &["paused", "cancelled"], after_window)
+            .await
+            .expect("history sweep")
+            .jobs,
+        0,
+    );
+    assert_eq!(
+        jobs::interrupt_expired_leases(repo.db(), after_window)
+            .await
+            .expect("lease recovery")
+            .value,
+        0,
+    );
+    assert!(!jobs::settle_finished_job(repo.db(), job_id)
+        .await
+        .expect("settlement check"));
+
+    let paused = job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+        .await
+        .expect("paused capabilities");
+    let paused = &paused[0];
+    assert!(paused.can_resume && paused.can_cancel && !paused.can_stop && !paused.can_delete);
+    assert!(
+        job_actions::prepare_delete(&repo, &native(&creator, "delete-paused"), job_id)
+            .await
+            .is_err(),
+        "a paused job cannot be deleted",
+    );
+    assert!(
+        job_actions::perform(
+            &repo,
+            &native(&other, "forged-resume"),
+            Action::Resume,
+            job_id
+        )
+        .await
+        .is_err(),
+        "another workstation does not own the checkpoint",
+    );
+    let resume = native(&creator, "resume-seed");
+    let resumed = job_actions::perform(&repo, &resume, Action::Resume, job_id)
+        .await
+        .expect("resume the exact seed");
+    assert_eq!(resumed.state, "queued");
+    let checkpoint = setup_jobs::actor_seed_checkpoint(&repo, job_id, &fingerprint)
+        .await
+        .expect("read checkpoint for resumed seed")
+        .expect("retained cursor");
+    assert_eq!(
+        (
+            checkpoint.status.as_str(),
+            checkpoint.processed,
+            checkpoint.total
+        ),
+        ("paused", 4, 10),
+    );
+    assert_eq!(
+        job_actions::perform(&repo, &resume, Action::Resume, job_id)
+            .await
+            .expect("resume receipt replay"),
+        resumed,
+    );
+    let now = Utc::now();
+    let second = job_dispatch::claim_ready(repo.db(), setup_jobs::SEED_POOL, "relay", now)
+        .await
+        .expect("poll resumed outbox")
+        .expect("resumed task message");
+    assert_eq!(second.envelope.job_id, first.envelope.job_id);
+    assert_eq!(second.envelope.task_id, first.envelope.task_id);
+    assert!(second.envelope.revision > first.envelope.revision);
+    assert!(matches!(
+        job_dispatch::claim_delivery(
+            repo.db(),
+            &second.envelope,
+            "worker",
+            60,
+            now,
+            "seed-second"
+        )
+        .await
+        .expect("claim resumed seed"),
+        job_dispatch::DeliveryClaim::Claimed(_)
+    ));
+    job_actions::perform(
+        &repo,
+        &native(&creator, "pause-again"),
+        Action::Stop,
+        job_id,
+    )
+    .await
+    .expect("pause resumed seed again");
+
+    let index_id = "seed-index-fixture";
+    let queued = if cancel_at == CancelSeedAt::QueuedAfterResume {
+        jobs::create_job(
+            repo.db(),
+            &NewJob {
+                id: index_id,
+                kind: "maintenance",
+                operation: "index_actor_catalog",
+                parent: Some(job_id),
+                created_at: Utc::now(),
+            },
+            &[],
+        )
+        .await
+        .expect("attribute the committed index child");
+        repo.db()
+            .query(
+                "UPDATE $child SET state='queued' RETURN NONE;
+                 CREATE $cause SET parent_job=$parent,operation_id='fixture-committed-index',
+                    total_events=4,closed=true,partial_source=true RETURN NONE;",
+            )
+            .bind(("child", surrealdb::types::RecordId::new("job", index_id)))
+            .bind((
+                "cause",
+                surrealdb::types::RecordId::new("actor_search_cause", index_id),
+            ))
+            .bind(("parent", job_id.to_owned()))
+            .await
+            .expect("readable committed index work")
+            .check()
+            .expect("index fixture statements");
+        job_actions::perform(
+            &repo,
+            &native(&creator, "resume-to-cancel"),
+            Action::Resume,
+            job_id,
+        )
+        .await
+        .expect("resume for queued cancellation");
+        let actions =
+            job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+                .await
+                .expect("queued resume actions");
+        assert!(actions[0].can_cancel && !actions[0].can_resume && !actions[0].can_stop);
+        job_dispatch::claim_ready(repo.db(), setup_jobs::SEED_POOL, "relay", Utc::now())
+            .await
+            .expect("read the resumed relay envelope")
+    } else {
+        None
+    };
+    let cancel = native(&creator, "cancel-seed");
+    let cancelled = job_actions::perform(&repo, &cancel, Action::Cancel, job_id)
+        .await
+        .expect("cancel the checkpoint-bound seed");
+    assert_eq!(cancelled.state, "cancelled");
+    assert_eq!(
+        job_actions::perform(&repo, &cancel, Action::Cancel, job_id)
+            .await
+            .expect("replay cancellation"),
+        cancelled,
+    );
+    if cancel_at == CancelSeedAt::QueuedAfterResume {
+        let queued = queued.expect("queued resume had an outbox envelope");
+        assert!(matches!(
+            job_dispatch::claim_delivery(
+                repo.db(),
+                &queued.envelope,
+                "worker",
+                60,
+                Utc::now(),
+                "cancelled-resume-claim",
+            )
+            .await
+            .expect("check the stale resumed envelope"),
+            job_dispatch::DeliveryClaim::Stale
+        ));
+        let actions =
+            job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+                .await
+                .expect("cancellation while the committed index settles");
+        assert_eq!(actions[0].reason_code, "actor_index_settling");
+        assert!(!actions[0].can_delete);
+        assert!(job_actions::prepare_delete(
+            &repo,
+            &native(&creator, "delete-before-index"),
+            job_id
+        )
+        .await
+        .is_err());
+        repo.db()
+            .query(
+                "UPDATE $child SET state='completed',finished_at=time::now() RETURN NONE;
+                 UPDATE $cause SET done=true,acknowledged_events=total_events RETURN NONE;",
+            )
+            .bind(("child", surrealdb::types::RecordId::new("job", index_id)))
+            .bind((
+                "cause",
+                surrealdb::types::RecordId::new("actor_search_cause", index_id),
+            ))
+            .await
+            .expect("finish the committed index")
+            .check()
+            .expect("index settlement statements");
+    }
+    let DeletePreparation::Pending(plan) =
+        job_actions::prepare_delete(&repo, &native(&creator, "delete-cancelled"), job_id)
+            .await
+            .expect("cancelled seed is eligible for deletion")
+    else {
+        panic!("new deletion has a log purge plan");
+    };
+    if cancel_at == CancelSeedAt::QueuedAfterResume {
+        assert_eq!(plan.job_ids.len(), 2);
+        assert!(plan.job_ids.iter().any(|id| id == index_id));
+        assert!(plan.job_ids.iter().any(|id| id == job_id));
+    } else {
+        assert_eq!(plan.job_ids, [job_id]);
+    }
 }
 
 #[tokio::test]

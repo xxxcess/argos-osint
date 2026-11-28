@@ -21,6 +21,8 @@ use crate::app::State;
 use crate::backend::ActivityJob;
 use crate::backend::ActivityJobs;
 use crate::backend::JobDetail;
+use crate::backend::ReadKind;
+use crate::backend::ReadResult;
 use crate::connection::ConnectionStatus;
 
 fn fixture() -> State {
@@ -32,6 +34,7 @@ fn fixture() -> State {
         Permission::ReadBackend,
         Permission::ReadWorkstationActivity,
         Permission::CancelJob,
+        Permission::ResumeJob,
         Permission::RetryJob,
         Permission::StopJob,
         Permission::DeleteJob,
@@ -72,6 +75,8 @@ fn fixture() -> State {
         can_cancel: true,
         can_retry: false,
         can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
         can_delete: false,
         action_reason_code: "supported".into(),
     };
@@ -112,17 +117,21 @@ fn reply(state: &mut State, intent: &Intent) {
             );
         }
         Intent::PostJobAction { action } => {
+            let pauses =
+                matches!(&state.backend.detail, Load::Ready(detail) if detail.job.stop_pauses);
             let lifecycle = match action {
                 JobAction::Cancel => "cancelled",
-                JobAction::Retry => "queued",
+                JobAction::Retry | JobAction::Resume => "queued",
+                JobAction::Stop if pauses => "paused",
                 JobAction::Stop => "cancelled",
                 JobAction::Delete => "deleted",
             };
+            let requeues = matches!(action, JobAction::Retry | JobAction::Resume);
             state.complete_job_action(
                 state.job_actions.revision(),
                 Ok(JobActionResponse {
-                    done: *action != JobAction::Retry,
-                    requeued: u64::from(*action == JobAction::Retry),
+                    done: !requeues,
+                    requeued: u64::from(requeues),
                     receipt: JobActionReceipt {
                         action_id: "synthetic-action-receipt".into(),
                         job_id: "synthetic-job".into(),
@@ -173,10 +182,12 @@ fn job_fixture(job_state: &str) -> State {
     let mut state = fixture();
     if let Load::Ready(detail) = &mut state.backend.detail {
         detail.job.state = job_state.into();
-        detail.job.can_cancel = job_state == "queued";
+        detail.job.can_cancel = matches!(job_state, "queued" | "paused");
         detail.job.can_stop = job_state == "running";
-        detail.job.can_delete = matches!(job_state, "completed" | "failed");
+        detail.job.can_resume = job_state == "paused";
+        detail.job.can_delete = matches!(job_state, "completed" | "failed" | "cancelled");
     }
+    state.sync_log_binding();
     state.scoped_logs.rows.push(
         serde_json::from_value(serde_json::json!({
             "id": "synthetic-job-event",
@@ -218,6 +229,12 @@ fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() 
             "job-delete-preview",
             "Job and logs deleted",
         ),
+        (
+            "cancelled",
+            JobAction::Delete,
+            "job-delete-preview",
+            "Job and logs deleted",
+        ),
     ] {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = Runtime::new(
@@ -234,6 +251,7 @@ fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() 
             runtime.frame(clock);
             for key in [
                 "job-cancel-preview",
+                "job-resume-preview",
                 "job-stop-preview",
                 "job-delete-preview",
             ] {
@@ -300,6 +318,141 @@ fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() 
             }
         }
     }
+}
+
+fn observe_seed_state(state: &mut State, lifecycle: &str) {
+    let Load::Ready(detail) = &state.backend.detail else {
+        panic!("synthetic Actor seed detail");
+    };
+    let mut detail = detail.clone();
+    detail.job.operation = "actor_seed".into();
+    detail.job.state = lifecycle.into();
+    detail.job.can_stop = lifecycle == "running";
+    detail.job.stop_pauses = detail.job.can_stop;
+    detail.job.can_resume = lifecycle == "paused";
+    detail.job.can_cancel = lifecycle == "paused";
+    detail.job.progress_done = Some(12);
+    detail.job.progress_total = Some(20);
+    let revision = state
+        .backend
+        .revisions
+        .entry(ReadKind::JobDetail)
+        .or_default();
+    *revision += 1;
+    let revision = *revision;
+    state.complete_backend_read(
+        ReadKind::JobDetail,
+        revision,
+        Ok(ReadResult::JobDetail(Box::new(detail))),
+    );
+}
+
+#[test]
+fn actor_seed_stop_and_resume_keep_progress_logs_and_only_authorized_actions() {
+    const STOP: &str = "job-stop-preview";
+    const RESUME: &str = "job-resume-preview";
+    const CANCEL: &str = "job-cancel-preview";
+    const CONFIRM: &str = "job-action-confirm";
+    for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        let mut state = job_fixture("running");
+        observe_seed_state(&mut state, "running");
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            size,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        runtime.frame(clock);
+        assert!(runtime.find(STOP).is_some());
+        assert!(runtime.find(RESUME).is_none());
+        assert!(runtime.find(CANCEL).is_none());
+        click(&mut runtime, STOP, &mut clock);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("pauses Actor seed at its saved checkpoint"));
+        click(&mut runtime, CONFIRM, &mut clock);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Job paused"));
+        assert!(runtime.find(RESUME).is_none());
+
+        runtime.update(|state, _| observe_seed_state(state, "paused"));
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        assert!(runtime.find(RESUME).is_some());
+        assert!(runtime.find(CANCEL).is_some());
+        assert!(runtime.find(STOP).is_none());
+        assert!(runtime.find("job-delete-preview").is_none());
+        assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
+        click(&mut runtime, RESUME, &mut clock);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.label.as_deref() == Some("Stay paused") && element.focused }));
+        click(&mut runtime, CONFIRM, &mut clock);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Resume queued"));
+        assert!(runtime.find(RESUME).is_none());
+        assert!(runtime.find(CANCEL).is_none());
+
+        for lifecycle in ["queued", "running"] {
+            runtime.update(move |state, _| observe_seed_state(state, lifecycle));
+            clock += 1.0 / 60.0;
+            runtime.frame(clock);
+        }
+        assert!(runtime.find(STOP).is_some());
+        assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
+        assert!(
+            matches!(&runtime.state.backend.detail, Load::Ready(detail) if detail.job.progress_done == Some(12))
+        );
+    }
+}
+
+#[test]
+fn paused_actions_use_independent_permission_and_availability_and_keep_logs_on_cancel() {
+    let mut state = job_fixture("paused");
+    let Load::Ready(detail) = &mut state.backend.detail else {
+        panic!("paused seed detail")
+    };
+    detail.job.can_cancel = false;
+    assert!(state
+        .job_action_disabled_reason(JobAction::Cancel)
+        .is_some());
+    assert!(state
+        .job_action_disabled_reason(JobAction::Resume)
+        .is_none());
+    let Load::Ready(detail) = &mut state.backend.detail else {
+        panic!("paused seed detail")
+    };
+    detail.job.can_cancel = true;
+    state
+        .connection
+        .capabilities
+        .as_mut()
+        .expect("synthetic permissions")
+        .permissions
+        .retain(|permission| *permission != Permission::ResumeJob);
+    assert!(state
+        .job_action_disabled_reason(JobAction::Resume)
+        .is_some());
+    assert!(state
+        .job_action_disabled_reason(JobAction::Delete)
+        .is_some());
+    state.preview_job_action(JobAction::Cancel);
+    state.confirm_job_action();
+    assert!(
+        matches!(&state.job_actions.response, Load::Ready(receipt) if receipt.receipt.state == "cancelled")
+    );
+    assert_eq!(state.scoped_logs.rows.len(), 1);
 }
 
 #[test]

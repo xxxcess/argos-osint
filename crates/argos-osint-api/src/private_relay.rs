@@ -36,8 +36,8 @@ impl Service {
 
     fn allows(self, method: &Method, path: &str) -> bool {
         use fleetworks_contracts::{
-            JOBS_PATH, JOB_CANCEL_PATH, JOB_DELETE_PATH, JOB_DETAIL_PATH, JOB_RETRY_PATH,
-            JOB_STOP_PATH, TOOL_RESULT_PATH, TOOL_RUN_PATH,
+            JOBS_PATH, JOB_CANCEL_PATH, JOB_DELETE_PATH, JOB_DETAIL_PATH, JOB_RESUME_PATH,
+            JOB_RETRY_PATH, JOB_STOP_PATH, TOOL_RESULT_PATH, TOOL_RUN_PATH,
         };
         match self {
             // The Brain router has already selected the operation.
@@ -72,7 +72,11 @@ impl Service {
                         | "/api/v1/logs/follow"
                 ) | (
                     &Method::POST,
-                    JOB_RETRY_PATH | JOB_CANCEL_PATH | JOB_STOP_PATH | JOB_DELETE_PATH
+                    JOB_RETRY_PATH
+                        | JOB_CANCEL_PATH
+                        | JOB_STOP_PATH
+                        | JOB_RESUME_PATH
+                        | JOB_DELETE_PATH
                 )
             ),
         }

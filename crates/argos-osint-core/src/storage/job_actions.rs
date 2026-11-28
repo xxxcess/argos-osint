@@ -16,6 +16,7 @@ use surrealdb::types::SurrealValue;
 use super::connect_registry;
 use super::job_context::InteractiveAdmission;
 use super::job_dispatch;
+use super::job_dispatch::SeedCancelSource;
 use super::jobs;
 use super::repo::Repository;
 use super::setup_jobs;
@@ -74,6 +75,7 @@ const TERMINAL_TASK_STATES: &[&str] = &[
 pub enum Action {
     Cancel,
     Stop,
+    Resume,
     Retry,
     Delete,
 }
@@ -83,6 +85,7 @@ impl Action {
         match self {
             Self::Cancel => "cancel",
             Self::Stop => "stop",
+            Self::Resume => "resume",
             Self::Retry => "retry",
             Self::Delete => "delete",
         }
@@ -96,6 +99,8 @@ pub struct ActionAvailability {
     pub job_id: String,
     pub can_cancel: bool,
     pub can_stop: bool,
+    pub stop_pauses: bool,
+    pub can_resume: bool,
     pub can_retry: bool,
     pub can_delete: bool,
     pub reason_code: String,
@@ -139,7 +144,9 @@ struct Head {
     stopped: bool,
     owned: bool,
     children: bool,
-    seed_retry_children_safe: bool,
+    seed_children_safe: bool,
+    checkpoint_seed: bool,
+    queued_to_resume: bool,
     task_count: i64,
     task_id: String,
     task_state: String,
@@ -150,6 +157,22 @@ struct Head {
     delete_pending: bool,
     pending_registration_id: Option<String>,
     tree_allowed: bool,
+    tree_jobs_terminal: bool,
+    tree_tasks_terminal: bool,
+    active_index_children_only: bool,
+}
+
+impl Head {
+    fn checkpoint_cancel_source(&self) -> Option<SeedCancelSource> {
+        if !(self.checkpoint_seed && self.seed_children_safe && self.tree_allowed) {
+            return None;
+        }
+        match (self.state.as_str(), self.task_state.as_str()) {
+            ("paused", "paused") => Some(SeedCancelSource::Paused),
+            ("queued", "queued") if self.queued_to_resume => Some(SeedCancelSource::ResumedQueued),
+            _ => None,
+        }
+    }
 }
 
 #[derive(SurrealValue)]
@@ -217,7 +240,18 @@ const EXCLUSIVE_ORIGIN: &str = "(type::record('job_origin',record::id(id)).scope
 const SAVED_FIELDS: &str = "action_key, job_id, action, scope_id, deployment_id,
     registration_id, workstation_id, receipt_json, delete_plan_json, delete_intent_key";
 
+const QUEUED_RESUME: &str =
+    "state='queued' AND phase='Queued to resume' AND checkpoint_activity_at!=NONE";
+
+const ACTIVE_ACTOR_INDEX_CHILD: &str = "parent=root AND kind='maintenance'
+    AND operation='index_actor_catalog'
+    AND state IN ['queued','running','waiting','retry_scheduled','reconciling']
+    AND (type::record('actor_search_cause',record::id(id)).parent_job ?? '')=record::id(root)
+    AND (type::record('actor_search_cause',record::id(id)).closed ?? false)
+    AND !(type::record('actor_search_cause',record::id(id)).done ?? true)";
+
 fn head_query() -> String {
+    let eligible = super::jobs_view::ELIGIBLE;
     format!(
         "SELECT record::id(id) AS job_id,kind,operation,state,(parent=NONE) AS is_root,cancel_requested,stopped,
      (({EXCLUSIVE_ORIGIN})
@@ -225,14 +259,29 @@ fn head_query() -> String {
          AND scope_id=$scope AND deployment_id=$deployment AND workstation_id=$node LIMIT 1))>0) AS owned,
      (array::len((SELECT VALUE id FROM job WHERE parent=$parent.id LIMIT 1))>0
        OR array::len((SELECT VALUE id FROM job_ancestor WHERE ancestor=$parent.id LIMIT 1))>0) AS children,
-     IF operation='actor_seed' AND state='failed' {{
+     IF operation='actor_seed' AND (state IN ['running','paused','failed'] OR ({QUEUED_RESUME})) {{
        array::len((SELECT VALUE id FROM job WHERE parent=$parent.id
          AND (kind!='maintenance' OR operation!='index_actor_catalog'
            OR (type::record('actor_search_cause',record::id(id)).parent_job ?? '')!=record::id(parent))
          LIMIT 1))=0
        AND array::len((SELECT VALUE id FROM job_ancestor WHERE ancestor=$parent.id
          AND (job.parent ?? job)!=ancestor LIMIT 1))=0
-     }} ELSE {{ false }} AS seed_retry_children_safe,
+     }} ELSE {{ false }} AS seed_children_safe,
+     IF operation='actor_seed' AND kind='maintenance'
+         AND (state IN ['running','paused'] OR ({QUEUED_RESUME})) {{
+         (type::record('setup_operation',record::id(id)).operation ?? '')=operation
+         AND (type::record('setup_operation',record::id(id)).payload_hash ?? '')!=''
+         AND type::record('setup_operation',record::id(id)).payload_hash=
+           (SELECT VALUE input_hash FROM task WHERE job=$parent.id AND lease_epoch>0 LIMIT 1)[0]
+         AND (setup_resource:actor_catalog.job_id ?? '')=record::id(id)
+         AND setup_resource:actor_catalog.payload_hash=
+           type::record('setup_operation',record::id(id)).payload_hash
+         AND setup_resource:actor_catalog.scope_id=$scope
+     }} ELSE {{ false }} AS checkpoint_seed,
+     IF operation='actor_seed' AND ({QUEUED_RESUME}) {{
+        array::len((SELECT VALUE id FROM task WHERE job=$parent.id AND state='queued'
+           AND attempts>0 AND lease_until=NONE AND lease_owner='' AND process_owner='' LIMIT 1))>0
+     }} ELSE {{false}} AS queued_to_resume,
      array::len((SELECT VALUE id FROM task WHERE job=$parent.id LIMIT 2)) AS task_count,
      (SELECT VALUE record::id(id) FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_id,
      (SELECT VALUE state FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_state,
@@ -243,20 +292,28 @@ fn head_query() -> String {
      (type::record('job_retirement',record::id(id)).reason ?? '')=$pending AS delete_pending,
      (SELECT VALUE registration_id FROM job_action WHERE job_id=record::id($parent.id)
        AND action='delete' AND delete_plan_json!=NONE LIMIT 1)[0] AS pending_registration_id,
-     IF parent=NONE AND state IN ['running','completed','failed'] {{
+     IF parent=NONE AND (state IN ['running','paused','completed','failed','cancelled']
+         OR (operation='actor_seed' AND ({QUEUED_RESUME}))) {{
        array::len((SELECT VALUE id FROM job WHERE root=$parent.id LIMIT $tree_jobs))<$tree_jobs
        AND array::len((SELECT VALUE id FROM task WHERE root=$parent.id LIMIT $tree_tasks))<$tree_tasks
        AND array::len((SELECT VALUE id FROM job WHERE root=$parent.id
          AND (kind='service' OR !({EXCLUSIVE_ORIGIN})) LIMIT 1))=0
-       AND (state='running' OR
-         (array::len((SELECT VALUE id FROM job WHERE root=$parent.id
-           AND state NOT IN $terminal_jobs LIMIT 1))=0
-         AND array::len((SELECT VALUE id FROM task WHERE root=$parent.id
-           AND state NOT IN $terminal_tasks LIMIT 1))=0))
-     }} ELSE {{false}} AS tree_allowed
-     FROM job WHERE id IN $jobs AND kind!='service' AND (
-       (created_at>=<datetime>$cutoff AND !record::exists(type::record('job_retirement',record::id(id))))
-       OR type::record('job_retirement',record::id(id)).reason=$pending) LIMIT 200"
+     }} ELSE {{false}} AS tree_allowed,
+     IF parent=NONE AND state IN ['completed','failed','cancelled'] {{
+       array::len((SELECT VALUE id FROM job WHERE root=$parent.id
+         AND state NOT IN $terminal_jobs LIMIT 1))=0
+     }} ELSE {{false}} AS tree_jobs_terminal,
+     IF parent=NONE AND state IN ['completed','failed','cancelled'] {{
+       array::len((SELECT VALUE id FROM task WHERE root=$parent.id
+         AND (state NOT IN $terminal_tasks OR !record::exists(job) OR job.root!=$parent.id)
+         LIMIT 1))=0
+     }} ELSE {{false}} AS tree_tasks_terminal,
+     IF parent=NONE AND operation='actor_seed' AND kind='maintenance' AND state='cancelled' {{
+       array::len((SELECT VALUE id FROM job WHERE root=$parent.id
+         AND (record::exists(type::record('job_retirement',record::id(id)))
+           OR (state NOT IN $terminal_jobs AND !({ACTIVE_ACTOR_INDEX_CHILD}))) LIMIT 1))=0
+     }} ELSE {{false}} AS active_index_children_only
+     FROM job WHERE id IN $jobs AND kind!='service' AND {eligible} LIMIT 200"
     )
 }
 
@@ -278,50 +335,62 @@ fn available(head: &Head, registration_id: &str) -> ActionAvailability {
         && !head.cancel_requested
         && !head.stopped
         && !head.delete_pending;
-    let expected_pool = pool_for_operation(&head.operation);
-    let can_cancel = safe
+    let exact_task = safe
+        && pool_for_operation(&head.operation) == Some(head.task_pool.as_str())
+        && head.task_operation == head.operation;
+    let checkpoint_cancel = if exact_task {
+        head.checkpoint_cancel_source()
+    } else {
+        None
+    };
+    let queued_cancel = exact_task
         && !head.children
-        && expected_pool.is_some_and(|pool| {
-            head.task_pool == pool
-                && head.task_operation == head.operation
-                && head.state == "queued"
-                && head.task_state == "queued"
-                && head.attempts == 0
-        });
+        && head.state == "queued"
+        && head.task_state == "queued"
+        && head.attempts == 0;
+    let can_cancel = queued_cancel || checkpoint_cancel.is_some();
+    let can_resume =
+        matches!(checkpoint_cancel, Some(SeedCancelSource::Paused)) && head.retry_enabled;
     // Each seed attempt can leave a tracked index projection for its committed
     // batches. Retrying the source task preserves those child jobs.
-    let can_retry = safe
-        && (!head.children || head.seed_retry_children_safe)
+    let can_retry = exact_task
+        && (!head.children || head.seed_children_safe)
         && head.retry_enabled
-        && expected_pool.is_some_and(|pool| {
-            head.task_pool == pool
-                && head.task_operation == head.operation
-                && head.state == "failed"
-                && head.task_state == "failed"
-        });
-    let can_stop = safe
+        && head.state == "failed"
+        && head.task_state == "failed";
+    let can_stop = exact_task
         && head.tree_allowed
-        && expected_pool.is_some_and(|pool| {
-            head.task_pool == pool
-                && head.task_operation == head.operation
-                && head.state == "running"
-                && head.task_state == "running"
-        });
+        && head.state == "running"
+        && head.task_state == "running"
+        && (head.operation != setup_jobs::SEED_POOL
+            || (head.checkpoint_seed && head.seed_children_safe));
+    let stop_pauses = can_stop && head.checkpoint_seed;
     let can_delete = exact
         && head.tree_allowed
-        && matches!(head.state.as_str(), "completed" | "failed")
+        && head.tree_jobs_terminal
+        && head.tree_tasks_terminal
+        && matches!(head.state.as_str(), "completed" | "failed" | "cancelled")
         && (!head.delete_pending
             || head.pending_registration_id.as_deref() == Some(registration_id));
     ActionAvailability {
         job_id: head.job_id.clone(),
         can_cancel,
         can_stop,
+        stop_pauses,
+        can_resume,
         can_retry,
         can_delete,
         reason_code: if !head.owned {
             "shared_or_unowned_work"
-        } else if can_cancel || can_stop || can_retry || can_delete {
+        } else if can_cancel || can_stop || can_resume || can_retry || can_delete {
             "supported"
+        } else if exact
+            && head.tree_allowed
+            && head.tree_tasks_terminal
+            && !head.tree_jobs_terminal
+            && head.active_index_children_only
+        {
+            "actor_index_settling"
         } else {
             "operation_or_state_not_supported"
         }
@@ -375,9 +444,28 @@ pub async fn availability(
             && !setup_jobs::retry_ready_db(repo.db(), &head.job_id, &head.operation).await?
         {
             item.can_retry = false;
-            if !item.can_delete {
-                item.reason_code = "operation_or_state_not_supported".into();
-            }
+        }
+        if item.stop_pauses
+            && !job_dispatch::actor_seed_pause_ready_db(repo.db(), &head.job_id, &head.task_id)
+                .await?
+        {
+            item.can_stop = false;
+            item.stop_pauses = false;
+        }
+        if item.can_resume
+            && !job_dispatch::paused_actor_seed_ready_db(repo.db(), &head.job_id, &head.task_id)
+                .await?
+        {
+            item.can_resume = false;
+        }
+        if item.reason_code == "supported"
+            && !(item.can_cancel
+                || item.can_stop
+                || item.can_resume
+                || item.can_retry
+                || item.can_delete)
+        {
+            item.reason_code = "operation_or_state_not_supported".into();
         }
         items.push(item);
     }
@@ -698,26 +786,59 @@ pub async fn perform(
             let at = jobs::ts(now);
             let (state, message, affected_tasks) = match action {
                 Action::Cancel if availability.can_cancel => {
-                    jobs::run(
-                        &tx,
-                        tx.query(
-                            "UPDATE $task SET state='cancelled',lease_epoch+=1,
-                             finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
-                             UPDATE $job SET state='cancelled',cancel_requested=true,stopped=true,
-                             phase='Cancelled before execution',finished_at=<datetime>$now,
-                             updated_at=<datetime>$now RETURN NONE;",
+                    let message = if let Some(source) = head.checkpoint_cancel_source() {
+                        let message = match source {
+                            SeedCancelSource::Paused => "Cancelled while paused",
+                            SeedCancelSource::ResumedQueued => "Cancelled before resuming",
+                        };
+                        if !job_dispatch::cancel_checkpointed_actor_seed_in(
+                            &tx, job_id, &head.task_id, source, now,
                         )
-                        .bind(("task", jobs::rid("task", &head.task_id)))
-                        .bind(("job", jobs::rid("job", job_id)))
-                        .bind(("now", at.clone())),
-                    )
-                    .await?;
-                    ("cancelled", "Cancelled before first execution", 1)
+                        .await?
+                        {
+                            return Err(abort("unsupported"));
+                        }
+                        message
+                    } else {
+                        jobs::run(
+                            &tx,
+                            tx.query(
+                                "UPDATE $task SET state='cancelled',lease_epoch+=1,
+                                 finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
+                                 UPDATE $job SET state='cancelled',cancel_requested=true,stopped=true,
+                                 phase='Cancelled before execution',finished_at=<datetime>$now,
+                                 updated_at=<datetime>$now RETURN NONE;",
+                            )
+                            .bind(("task", jobs::rid("task", &head.task_id)))
+                            .bind(("job", jobs::rid("job", job_id)))
+                            .bind(("now", at.clone())),
+                        )
+                        .await?;
+                        "Cancelled before first execution"
+                    };
+                    ("cancelled", message, 1)
                 }
                 Action::Stop if availability.can_stop => {
                     let tree = tree_in(&tx, admission, job_id, Action::Stop, false).await?;
-                    jobs::cancel_jobs_in(&tx, &tree.active_job_ids, &at).await?;
-                    ("cancelled", "Stopped by user", tree.affected_tasks)
+                    if availability.stop_pauses {
+                        if !job_dispatch::pause_actor_seed_in(&tx, job_id, &head.task_id, now)
+                            .await?
+                        {
+                            return Err(abort("unsupported"));
+                        }
+                        ("paused", "Paused by user", 1)
+                    } else {
+                        jobs::cancel_jobs_in(&tx, &tree.active_job_ids, &at).await?;
+                        ("cancelled", "Stopped by user", tree.affected_tasks)
+                    }
+                }
+                Action::Resume if availability.can_resume => {
+                    if !job_dispatch::resume_paused_actor_seed_in(&tx, job_id, &head.task_id, now)
+                        .await?
+                    {
+                        return Err(abort("unsupported"));
+                    }
+                    ("queued", "Queued to resume", 1)
                 }
                 Action::Retry if availability.can_retry => {
                     let pool =

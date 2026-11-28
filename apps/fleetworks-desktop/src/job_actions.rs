@@ -5,6 +5,7 @@ use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::JOB_CANCEL_PATH;
 use fleetworks_contracts::JOB_DELETE_PATH;
+use fleetworks_contracts::JOB_RESUME_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
 use fleetworks_contracts::JOB_STOP_PATH;
 use serde::Deserialize;
@@ -22,6 +23,7 @@ use crate::platform;
 #[serde(rename_all = "snake_case")]
 pub enum JobAction {
     Cancel,
+    Resume,
     Retry,
     Stop,
     Delete,
@@ -31,6 +33,7 @@ impl JobAction {
     fn permission(self) -> Permission {
         match self {
             Self::Cancel => Permission::CancelJob,
+            Self::Resume => Permission::ResumeJob,
             Self::Retry => Permission::RetryJob,
             Self::Stop => Permission::StopJob,
             Self::Delete => Permission::DeleteJob,
@@ -39,6 +42,7 @@ impl JobAction {
     fn route(self) -> &'static str {
         match self {
             Self::Cancel => JOB_CANCEL_PATH,
+            Self::Resume => JOB_RESUME_PATH,
             Self::Retry => JOB_RETRY_PATH,
             Self::Stop => JOB_STOP_PATH,
             Self::Delete => JOB_DELETE_PATH,
@@ -98,7 +102,17 @@ impl JobActionResponse {
                     && self.receipt.state == "queued"
                     && self.receipt.affected_tasks == 1
             }
-            JobAction::Stop => self.done && self.requeued == 0 && self.receipt.state == "cancelled",
+            JobAction::Resume => {
+                !self.done
+                    && self.receipt.state == "queued"
+                    && self.requeued > 0
+                    && self.requeued == self.receipt.affected_tasks
+            }
+            JobAction::Stop => {
+                self.done
+                    && self.requeued == 0
+                    && matches!(self.receipt.state.as_str(), "cancelled" | "paused")
+            }
             JobAction::Delete => self.done && self.requeued == 0 && self.receipt.state == "deleted",
         }
     }
@@ -111,6 +125,7 @@ pub struct JobActions {
     pub response: Load<JobActionResponse>,
     pub message: Option<String>,
     restore_jobs_focus: bool,
+    refreshed_after_receipt: bool,
     pub(crate) revision: u64,
     pub(crate) request: Option<RequestTask>,
 }
@@ -122,6 +137,7 @@ impl JobActions {
     pub(crate) fn invalidate_origin(&mut self) {
         self.confirmation = None;
         self.restore_jobs_focus = false;
+        self.refreshed_after_receipt = false;
         self.request = None;
         self.revision = self.revision.wrapping_add(1);
         if self.attempt.is_some() && matches!(self.response, Load::Loading) {
@@ -140,7 +156,9 @@ impl State {
         if self.registration.context.is_none() {
             return Some("Register this workspace first".into());
         }
-        if matches!(self.job_actions.response, Load::Loading) {
+        if matches!(self.job_actions.response, Load::Loading)
+            || self.job_action_needs_reconciliation()
+        {
             return Some("Waiting for the previous action receipt".into());
         }
         let Load::Ready(detail) = &self.backend.detail else {
@@ -156,12 +174,18 @@ impl State {
         let allowed = detail.activity_actions_available
             && detail.job.activity_actions_available
             && match action {
-                JobAction::Cancel => detail.job.state == "queued" && detail.job.can_cancel,
+                JobAction::Cancel => {
+                    matches!(detail.job.state.as_str(), "queued" | "paused")
+                        && detail.job.can_cancel
+                }
+                JobAction::Resume => detail.job.state == "paused" && detail.job.can_resume,
                 JobAction::Retry => detail.job.can_retry,
                 JobAction::Stop => detail.job.state == "running" && detail.job.can_stop,
                 JobAction::Delete => {
-                    matches!(detail.job.state.as_str(), "completed" | "failed")
-                        && detail.job.can_delete
+                    matches!(
+                        detail.job.state.as_str(),
+                        "completed" | "failed" | "cancelled"
+                    ) && detail.job.can_delete
                 }
             };
         if !allowed {
@@ -170,6 +194,9 @@ impl State {
                     "action_permission_required" => "Permission required for this job action",
                     "shared_or_unowned_work" => {
                         "This action is unavailable for shared work or another workspace"
+                    }
+                    "actor_index_settling" => {
+                        "Delete will be available after indexing committed actors."
                     }
                     _ => "The backend does not offer this action for the current job state",
                 }
@@ -274,6 +301,36 @@ impl State {
             && self.backend.selected_job.as_deref() == Some(confirmation.job_id.as_str())
     }
 
+    fn job_action_needs_reconciliation(&self) -> bool {
+        self.job_actions
+            .attempt
+            .as_ref()
+            .is_some_and(|(attempt, _)| {
+                self.job_action_context_current(attempt)
+                    && match &self.job_actions.response {
+                        Load::Failed(_) => true,
+                        Load::Ready(response) => {
+                            !self.job_actions.refreshed_after_receipt
+                                && !matches!(&self.backend.detail, Load::Ready(detail)
+                            if detail.job.state == response.receipt.state)
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    pub(crate) fn reconcile_job_action_on_detail(&mut self) {
+        if matches!(self.job_actions.response, Load::Ready(_))
+            && self
+                .job_actions
+                .attempt
+                .as_ref()
+                .is_some_and(|(attempt, _)| self.job_action_context_current(attempt))
+        {
+            self.job_actions.refreshed_after_receipt = true;
+        }
+    }
+
     pub(crate) fn job_delete_completed(&self) -> bool {
         matches!(&self.job_actions.response, Load::Ready(value) if value.receipt.action == JobAction::Delete)
             && self
@@ -356,6 +413,7 @@ impl State {
             Ok(_) => Load::Failed("Backend returned an unexpected action receipt; refresh the job before any new action".into()),
             Err(error) => Load::Failed(format!("Action outcome unconfirmed: {error}. Recheck this exact action or refresh the job.")),
         };
+        self.job_actions.refreshed_after_receipt = false;
         if !matches!(self.job_actions.response, Load::Ready(_))
             || !self.job_action_binding_current(confirmation)
         {
@@ -370,13 +428,17 @@ impl State {
                     self.back_to_jobs();
                     self.job_actions.restore_jobs_focus = true;
                 }
+                self.maintenance.forget_operation_job(&id);
                 self.scoped_jobs.remove_deleted_job(&id);
                 if let Load::Ready(jobs) = &mut self.backend.jobs {
                     jobs.rows.retain(|row| row.id != id);
                 }
             }
-            JobAction::Stop if selected => {
-                self.backend_read(crate::backend::ReadRequest::JobDetail { id });
+            JobAction::Cancel | JobAction::Resume | JobAction::Stop => {
+                if selected {
+                    self.backend_read(crate::backend::ReadRequest::JobDetail { id });
+                }
+                self.refresh_readiness();
             }
             _ if selected => self.select_job(&id),
             _ => return,

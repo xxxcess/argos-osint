@@ -302,6 +302,8 @@ mod native {
             can_cancel: false,
             can_retry: false,
             can_stop: false,
+            stop_pauses: false,
+            can_resume: false,
             can_delete: false,
             action_reason_code: "not_observed".into(),
         };
@@ -1212,6 +1214,14 @@ mod native {
                     readiness_scenes::partial_seed_progress,
                 ),
                 (
+                    "maintenance-running-seed-progress",
+                    readiness_scenes::running_seed_progress,
+                ),
+                (
+                    "maintenance-paused-seed-progress",
+                    readiness_scenes::paused_seed_progress,
+                ),
+                (
                     "workstation-bert-verified",
                     readiness_scenes::inference_verified,
                 ),
@@ -1301,8 +1311,26 @@ mod native {
                 ("job-stop-available", job_action_scenes::stop_available),
                 ("job-stop-preview", job_action_scenes::stop_preview),
                 ("job-stop-receipt", job_action_scenes::stop_receipt),
+                (
+                    "job-stop-seed-preview",
+                    job_action_scenes::stop_seed_preview,
+                ),
+                (
+                    "job-stop-seed-receipt",
+                    job_action_scenes::stop_seed_receipt,
+                ),
+                ("job-resume-preview", job_action_scenes::resume_preview),
+                ("job-resume-receipt", job_action_scenes::resume_receipt),
+                (
+                    "job-cancel-paused-preview",
+                    job_action_scenes::cancel_paused_preview,
+                ),
                 ("job-delete-available", job_action_scenes::delete_available),
                 ("job-delete-preview", job_action_scenes::delete_preview),
+                (
+                    "job-delete-cancelled-preview",
+                    job_action_scenes::delete_cancelled_preview,
+                ),
                 ("job-delete-receipt", job_action_scenes::delete_receipt),
                 ("job-retry-preview", job_action_scenes::retry_preview),
                 ("job-cancel-receipt", job_action_scenes::cancel_receipt),

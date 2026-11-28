@@ -1162,3 +1162,32 @@ fn selected_job_detail_is_not_overwritten_by_stale_list_refresh_and_tail_cursor_
         .clone();
     assert_eq!(next_tail.query.cursor, Some(cursor(3)));
 }
+
+#[test]
+fn list_refresh_does_not_regress_a_selected_paused_job_to_running() {
+    let mut state = state_with_jobs_head(None);
+    let Load::Ready(jobs) = &state.backend.jobs else {
+        panic!("synthetic Jobs list");
+    };
+    let mut job = jobs.rows[0].clone();
+    job.state = "paused".into();
+    job.operation = "actor_seed".into();
+    job.can_resume = true;
+    job.activity_actions_available = true;
+    state.backend.selected_job = Some(job.id.clone());
+    state.backend.detail = Load::Ready(crate::backend::JobDetail {
+        job,
+        stages: Vec::new(),
+        private_details_available: true,
+        activity_actions_available: true,
+        maintenance_result: None,
+    });
+
+    state.request_jobs(JobsEvent::Poll);
+    let poll = state.scoped_jobs.active_ticket().expect("poll").clone();
+    let mut stale_page = page(&poll.binding, 1, None);
+    stale_page.rows[0].state = "running".into();
+    state.complete_scoped_jobs(poll, Ok(stale_page));
+    assert!(matches!(&state.backend.detail, Load::Ready(detail)
+        if detail.job.state == "paused" && detail.job.can_resume));
+}

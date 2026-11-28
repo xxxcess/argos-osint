@@ -27,6 +27,7 @@ use sha2::Sha256;
 use surrealdb::engine::any::Any;
 use surrealdb::types::Duration as DbDuration;
 use surrealdb::types::SurrealValue;
+use surrealdb::IndexedResults;
 use surrealdb::Surreal;
 
 use super::connect_registry::RegistryAuthority;
@@ -64,6 +65,26 @@ pub async fn actor_seed_observation(repo: &Repository) -> Result<Option<SeedObse
         .await?
         .check()?;
     Ok(response.take(0)?)
+}
+
+/// Read the backend-wide Actor Seed slot without disclosing its job or owner.
+pub async fn active_actor_seed_state(repo: &Repository) -> Result<Option<String>, TxError> {
+    let mut response = repo
+        .db()
+        .query(format!("{RESOURCE_ROW_QUERY} {LIVE_SEED_SOURCE_QUERY}"))
+        .bind(("resource", jobs::rid("setup_resource", "actor_catalog")))
+        .bind(("now", jobs::ts(Utc::now())))
+        .await?
+        .check()?;
+    let row: Option<ResourceRow> = response.take(0)?;
+    Ok(match row.as_ref().map(|row| row.active_state.as_str()) {
+        Some("queued" | "waiting") => Some("queued".to_owned()),
+        Some("running" | "reconciling") => Some("running".to_owned()),
+        Some("paused") => Some("paused".to_owned()),
+        _ => response
+            .take::<Option<LiveSeedSource>>(1)?
+            .map(|source| source.status),
+    })
 }
 
 /// Read the committed seed checkpoint associated with this exact setup job and dataset.
@@ -298,7 +319,7 @@ pub async fn finish_upload_cleanup(repo: &Repository, id: &str) -> Result<(), Tx
     Ok(())
 }
 
-/// A queued job's durable pin retains immutable bytes beyond upload expiry.
+/// A job's durable pin retains immutable bytes beyond upload expiry.
 pub async fn dataset_for_job(
     repo: &Repository,
     job_id: &str,
@@ -308,26 +329,57 @@ pub async fn dataset_for_job(
         .validate()
         .map_err(|_| invalid("dataset_invalid"))?;
     let result = run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
-        let mut pin = jobs::run(
-            &tx,
-            tx.query("SELECT VALUE job_id FROM ONLY $pin").bind((
-                "pin",
-                jobs::rid("setup_dataset_pin", &digest(&[&expected.id, job_id])),
-            )),
-        )
-        .await?;
-        if jobs::take::<Option<String>>(&mut pin, 0)?.as_deref() != Some(job_id) {
-            return Err(invalid("dataset_not_pinned"));
-        }
-        let row = dataset_in(&tx, &expected.id).await?;
-        let actual = reference(&row)?;
-        if actual != *expected {
-            return Err(invalid("dataset_identity_conflict"));
-        }
-        Ok(actual)
+        pinned_dataset_in(&tx, job_id, expected).await
     })
     .await?;
     Ok(result.value)
+}
+
+async fn pinned_dataset_in(
+    tx: &Tx,
+    job_id: &str,
+    expected: &DatasetRef,
+) -> Result<DatasetRef, TxError> {
+    let mut pin = jobs::run(
+        tx,
+        tx.query("SELECT VALUE job_id FROM ONLY $pin").bind((
+            "pin",
+            jobs::rid("setup_dataset_pin", &digest(&[&expected.id, job_id])),
+        )),
+    )
+    .await?;
+    if jobs::take::<Option<String>>(&mut pin, 0)?.as_deref() != Some(job_id) {
+        return Err(invalid("dataset_not_pinned"));
+    }
+    let row = dataset_in(tx, &expected.id).await?;
+    let actual = reference(&row)?;
+    if actual != *expected {
+        return Err(invalid("dataset_identity_conflict"));
+    }
+    Ok(actual)
+}
+
+/// Validate the recorded Actor Seed payload and its retained staging pin.
+pub(super) async fn seed_resume_dataset_in(
+    tx: &Tx,
+    job_id: &str,
+    payload_json: &str,
+) -> Result<Option<DatasetRef>, TxError> {
+    let Ok(payload) = serde_json::from_str::<SetupPayload>(payload_json) else {
+        return Ok(None);
+    };
+    let Some(dataset) = payload.dataset.filter(|dataset| {
+        payload.operation == MaintenanceOperation::SeedActors
+            && dataset.kind == DatasetKind::ActorCatalog
+            && dataset.validate().is_ok()
+    }) else {
+        return Ok(None);
+    };
+    match pinned_dataset_in(tx, job_id, &dataset).await {
+        Ok(dataset) => Ok(Some(dataset)),
+        Err(TxError::Abort(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Explicit operator hook, enabled only after its real durable consumer exists.
@@ -357,15 +409,58 @@ struct RetryOperationRow {
     scope_id: String,
 }
 
-const RETRY_RESOURCE_QUERY: &str = "
-SELECT VALUE enabled FROM ONLY $dispatch;
-SELECT job_id, payload_hash, scope_id,
+const RESOURCE_ROW_QUERY: &str = "SELECT job_id, payload_hash, scope_id,
   IF job_id != '' {
-    ((type::record('job', job_id).state ?? '') IN ['queued','running','waiting','reconciling']
-     OR array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id) AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0)
-  } ELSE { false } AS active
-FROM ONLY $resource;
-SELECT operation, payload_hash, scope_id FROM ONLY $op;";
+    IF type::record('job',job_id).state IN ['queued','running','waiting','reconciling','paused'] {
+        type::record('job',job_id).state
+    } ELSE {
+        IF array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id)
+            AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0
+        { 'running' } ELSE { '' }
+    }
+  } ELSE { '' } AS active_state FROM ONLY $resource;";
+
+const LIVE_SEED_SOURCE_QUERY: &str = "SELECT status,owner FROM ONLY brain_actor_seed:catalog
+    WHERE status='paused' OR (status='running' AND lease_until>$now);";
+
+#[derive(SurrealValue)]
+struct LiveSeedSource {
+    status: String,
+    owner: String,
+}
+
+fn retry_resource_query(operation: &str) -> String {
+    let source = if operation == SEED_POOL {
+        LIVE_SEED_SOURCE_QUERY
+    } else {
+        ""
+    };
+    format!(
+        "SELECT VALUE enabled FROM ONLY $dispatch;
+         {RESOURCE_ROW_QUERY}
+         SELECT operation, payload_hash, scope_id FROM ONLY $op;
+         {source}"
+    )
+}
+
+fn retry_seed_source_busy(
+    response: &mut IndexedResults,
+    operation: &str,
+    job_id: &str,
+) -> Result<bool, TxError> {
+    if operation != SEED_POOL {
+        return Ok(false);
+    }
+    let source: Option<LiveSeedSource> = jobs::take(response, 3)?;
+    Ok(source.is_some_and(|source| {
+        // A new delivery for this exact job may take over its old running
+        // source lease. A direct import or a different job owns its own slot.
+        source.status == "paused"
+            || !source
+                .owner
+                .starts_with(&super::actor_catalog::job_owner_prefix(job_id))
+    }))
+}
 
 /// Check whether a failed setup job can safely be retried on its resource.
 pub(crate) async fn retry_ready_db(
@@ -377,18 +472,20 @@ pub(crate) async fn retry_ready_db(
         return Ok(false);
     };
     let mut response = db
-        .query(RETRY_RESOURCE_QUERY)
+        .query(retry_resource_query(operation))
         .bind(("dispatch", jobs::rid("setup_dispatch", operation)))
         .bind(("resource", jobs::rid("setup_resource", resource)))
         .bind(("op", jobs::rid("setup_operation", job_id)))
+        .bind(("now", jobs::ts(Utc::now())))
         .await?
         .check()?;
     let enabled: Option<bool> = response.take(0)?;
     let existing: Option<ResourceRow> = response.take(1)?;
     let stored: Option<RetryOperationRow> = response.take(2)?;
     Ok(enabled == Some(true)
-        && !existing.is_some_and(|row| row.active && row.job_id != job_id)
-        && stored.is_some_and(|row| row.operation == operation))
+        && !existing.is_some_and(|row| row.active() && row.job_id != job_id)
+        && stored.is_some_and(|row| row.operation == operation)
+        && !retry_seed_source_busy(&mut response, operation, job_id)?)
 }
 
 /// Serialize and re-bind a retried setup job onto its resource slot inside the caller TX.
@@ -412,16 +509,20 @@ pub(crate) async fn claim_retry_resource_in(
     }
     let mut response = jobs::run(
         tx,
-        tx.query(RETRY_RESOURCE_QUERY)
+        tx.query(retry_resource_query(operation))
             .bind(("dispatch", jobs::rid("setup_dispatch", operation)))
             .bind(("resource", resource.clone()))
-            .bind(("op", jobs::rid("setup_operation", job_id))),
+            .bind(("op", jobs::rid("setup_operation", job_id)))
+            .bind(("now", jobs::ts(Utc::now()))),
     )
     .await?;
     let enabled: Option<bool> = jobs::take(&mut response, 0)?;
     let existing: Option<ResourceRow> = jobs::take(&mut response, 1)?;
     let stored: Option<RetryOperationRow> = jobs::take(&mut response, 2)?;
-    if enabled != Some(true) || existing.is_some_and(|row| row.active && row.job_id != job_id) {
+    if enabled != Some(true)
+        || existing.is_some_and(|row| row.active() && row.job_id != job_id)
+        || retry_seed_source_busy(&mut response, operation, job_id)?
+    {
         return Ok(false);
     }
     let Some(stored) = stored.filter(|row| row.operation == operation) else {
@@ -471,7 +572,13 @@ struct ResourceRow {
     job_id: String,
     payload_hash: String,
     scope_id: String,
-    active: bool,
+    active_state: String,
+}
+
+impl ResourceRow {
+    fn active(&self) -> bool {
+        !self.active_state.is_empty()
+    }
 }
 
 #[derive(SurrealValue)]
@@ -789,13 +896,32 @@ async fn resource_has_same_content(
 
 /// Fence catalog replacement and deletion in the same transaction as index admission.
 pub async fn require_seeded_actors_in(transaction: &Tx) -> Result<(), TxError> {
-    let mut seed = transaction.query("UPSERT setup_resource:actor_catalog SET revision=(revision ?? 0)+1 RETURN NONE; SELECT VALUE IF job_id != '' { ((type::record('job',job_id).state ?? '') IN ['queued','running','waiting','reconciling'] OR array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id) AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0) } ELSE { false } FROM ONLY setup_resource:actor_catalog;")
-        .await?.check()?;
-    let active: Option<bool> = seed.take(1)?;
-    if active != Some(false) || !catalog_complete_in(transaction).await? {
+    let slot = lock_actor_seed_slot_in(transaction).await?;
+    if slot.active() || !catalog_complete_in(transaction).await? {
         return Err(TxError::Abort("maintenance:actors_not_seeded".into()));
     }
     Ok(())
+}
+
+/// Direct maintenance uses the same slot fence as the interactive seed queue.
+pub(super) async fn fence_unclaimed_seed_in(transaction: &Tx) -> Result<(), TxError> {
+    if lock_actor_seed_slot_in(transaction).await?.active() {
+        return Err(invalid("resource_busy"));
+    }
+    Ok(())
+}
+
+async fn lock_actor_seed_slot_in(transaction: &Tx) -> Result<ResourceRow, TxError> {
+    let mut seed = jobs::run(
+        transaction,
+        transaction
+            .query(format!(
+                "UPSERT $resource SET revision=(revision ?? 0)+1 RETURN NONE; {RESOURCE_ROW_QUERY}"
+            ))
+            .bind(("resource", jobs::rid("setup_resource", "actor_catalog"))),
+    )
+    .await?;
+    jobs::take::<Option<ResourceRow>>(&mut seed, 1)?.ok_or_else(|| invalid("resource_unavailable"))
 }
 
 async fn catalog_complete_in(tx: &Tx) -> Result<bool, TxError> {
@@ -1070,10 +1196,17 @@ async fn admit_with_mode(
     }
     // The revision guard creates an empty resource on first admission. Never
     // construct a record ID from that initial empty job_id.
-    let mut resource_row = jobs::run(tx, tx.query("SELECT job_id, payload_hash, scope_id, IF job_id != '' { ((type::record('job', job_id).state ?? '') IN ['queued','running','waiting','reconciling'] OR array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id) AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0) } ELSE { false } AS active FROM ONLY $resource").bind(("resource", resource.clone()))).await?;
+    let mut resource_row = jobs::run(
+        tx,
+        tx.query(RESOURCE_ROW_QUERY)
+            .bind(("resource", resource.clone())),
+    )
+    .await?;
     let existing: Option<ResourceRow> = jobs::take(&mut resource_row, 0)?;
-    if let Some(existing) = existing.filter(|row| row.active) {
-        if existing.scope_id != authority.scope_id() {
+    if let Some(existing) = existing.filter(ResourceRow::active) {
+        if operation == MaintenanceOperation::SeedActors
+            || existing.scope_id != authority.scope_id()
+        {
             return Err(invalid("resource_busy"));
         }
         if existing.payload_hash != payload_hash {
@@ -1106,6 +1239,17 @@ async fn admit_with_mode(
         );
         save_receipt_in(tx, &id, &payload_hash, &receipt).await?;
         return Ok(receipt);
+    }
+    if operation == MaintenanceOperation::SeedActors {
+        let mut source = jobs::run(
+            tx,
+            tx.query(LIVE_SEED_SOURCE_QUERY)
+                .bind(("now", jobs::ts(Utc::now()))),
+        )
+        .await?;
+        if jobs::take::<Option<LiveSeedSource>>(&mut source, 0)?.is_some() {
+            return Err(invalid("resource_busy"));
+        }
     }
     let complete = match (mode, request.dataset.as_ref()) {
         (AdmissionMode::Embedded(_), Some(dataset)) => {

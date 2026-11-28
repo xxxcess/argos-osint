@@ -37,6 +37,7 @@ pub enum Permission {
     RetryJob,
     CancelJob,
     StopJob,
+    ResumeJob,
     DeleteJob,
 }
 
@@ -57,6 +58,7 @@ impl Permission {
             Self::RetryJob => "retry_job",
             Self::CancelJob => "cancel_job",
             Self::StopJob => "stop_job",
+            Self::ResumeJob => "resume_job",
             Self::DeleteJob => "delete_job",
         }
     }
@@ -97,6 +99,7 @@ impl FromStr for Permission {
             "retry_job" => Ok(Self::RetryJob),
             "cancel_job" => Ok(Self::CancelJob),
             "stop_job" => Ok(Self::StopJob),
+            "resume_job" => Ok(Self::ResumeJob),
             "delete_job" => Ok(Self::DeleteJob),
             _ => Err(UnknownPermission),
         }
@@ -489,6 +492,7 @@ mod tests {
             Permission::RetryJob,
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ] {
             assert_eq!(permission.as_str().parse::<Permission>(), Ok(permission));

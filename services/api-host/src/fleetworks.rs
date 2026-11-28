@@ -325,6 +325,7 @@ pub(crate) fn internal_access_with_token(
             Permission::RetryJob,
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ]),
     )

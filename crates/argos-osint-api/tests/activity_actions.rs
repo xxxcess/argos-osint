@@ -33,6 +33,7 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::JOB_CANCEL_PATH;
 use fleetworks_contracts::JOB_DELETE_PATH;
+use fleetworks_contracts::JOB_RESUME_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
 use fleetworks_contracts::JOB_STOP_PATH;
 use serde_json::json;
@@ -213,6 +214,7 @@ async fn scenario() {
             Permission::CancelJob,
             Permission::RetryJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ]
         .into_iter()
@@ -240,7 +242,7 @@ async fn scenario() {
             .expect("scoped policy"),
     );
     let input = json!({"id":"action-api-job","request_id":"cancel-action-once"});
-    for path in [JOB_STOP_PATH, JOB_DELETE_PATH] {
+    for path in [JOB_STOP_PATH, JOB_RESUME_PATH, JOB_DELETE_PATH] {
         assert_eq!(
             call(
                 &app,
@@ -308,6 +310,7 @@ async fn scenario() {
     .await;
     assert_eq!(actor_view["rows"][0]["can_cancel"], true);
     assert_eq!(actor_view["rows"][0]["can_stop"], false);
+    assert_eq!(actor_view["rows"][0]["can_resume"], false);
     assert_eq!(actor_view["rows"][0]["can_delete"], false);
     let (status, receipt) = call(
         &app,
@@ -345,6 +348,19 @@ async fn scenario() {
             .as_deref(),
         Some("cancelled")
     );
+
+    let (status, cancelled_detail) = call(
+        &app,
+        "GET",
+        "/api/v1/jobs/detail?id=action-api-job",
+        ACTOR,
+        Some(&registration),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cancelled_detail["job"]["state"], "cancelled");
+    assert_eq!(cancelled_detail["job"]["can_delete"], true);
 
     // Failed actor_seed job also supports retry behind RetryJob permission & proof.
     repo.db()

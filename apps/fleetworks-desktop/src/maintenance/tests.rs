@@ -774,6 +774,79 @@ fn accepted_reseed_cannot_use_a_cached_ready_catalog_to_enable_index() {
 }
 
 #[test]
+fn actor_seed_controls_hold_when_the_backend_reports_a_running_or_paused_seed() {
+    for (reason, expected) in [
+        (
+            "actor_seed_in_progress",
+            MaintenancePreflight::ActorSeedInProgress,
+        ),
+        ("actor_seed_paused", MaintenancePreflight::ActorSeedPaused),
+    ] {
+        let mut state = state(false);
+        let Load::Ready(readiness) = &mut state.readiness else {
+            panic!("registered readiness")
+        };
+        let action = &mut readiness.checks[0].actions[0];
+        action.allowed = false;
+        action.disabled_reason = Some(reason.into());
+        assert_eq!(
+            state.maintenance_preflight(MaintenanceOperation::SeedActors),
+            expected
+        );
+        let mut runtime = runtime(state);
+        let mut clock = 0.0;
+        click(&mut runtime, SEED_ACTION_KEY, &mut clock);
+        click(&mut runtime, BUNDLED_CSV_KEY, &mut clock);
+        assert!(runtime.state.maintenance.csv_path_prompt.is_none());
+        assert!(runtime.state.maintenance.confirmation.is_none());
+        assert!(!runtime.state.intents.iter().any(|intent| {
+            matches!(
+                intent,
+                Intent::ChooseDataset { .. }
+                    | Intent::UploadDataset { .. }
+                    | Intent::Maintenance { .. }
+            )
+        }));
+    }
+}
+
+#[test]
+fn a_newly_accepted_seed_closes_the_gap_before_the_next_readiness_snapshot() {
+    let mut state = state(false);
+    let operation = MaintenanceOperation::SeedActors;
+    let id = "accepted-seed";
+    state.maintenance.seed_accepted_at = Some("2026-11-13T00:00:01Z".into());
+    state
+        .maintenance
+        .set_operation_job(operation, id.into(), false);
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorSeedInProgress
+    );
+    state.maintenance.update_operation_job_detail(
+        operation,
+        id,
+        synthetic_job_detail(id, "actor_seed", "paused", "Paused by user", None),
+    );
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorSeedPaused
+    );
+    assert_eq!(
+        state.maintenance.active_receipt_jobs(),
+        [(operation, id.to_owned())]
+    );
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("registered readiness")
+    };
+    readiness.checks[0].observed_at = "2026-11-13T00:00:02Z".into();
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::Ready
+    );
+}
+
+#[test]
 fn manual_index_build_waits_for_seed_and_existing_index_work() {
     let operation = MaintenanceOperation::ReindexActors;
     let mut state = state(false);

@@ -597,6 +597,7 @@ mod embedded {
             Permission::RetryJob,
             Permission::CancelJob,
             Permission::StopJob,
+            Permission::ResumeJob,
             Permission::DeleteJob,
         ]
     }

@@ -90,6 +90,7 @@ use crate::JOBS_PATH;
 use crate::JOB_CANCEL_PATH;
 use crate::JOB_DELETE_PATH;
 use crate::JOB_DETAIL_PATH;
+use crate::JOB_RESUME_PATH;
 use crate::JOB_RETRY_PATH;
 use crate::JOB_STOP_PATH;
 use crate::READY_PATH;
@@ -710,6 +711,7 @@ pub enum IpcOperation {
     JobRetry(JobActionRequest),
     JobCancel(JobActionRequest),
     JobStop(JobActionRequest),
+    JobResume(JobActionRequest),
     JobDelete(JobActionRequest),
     DatasetUploadStart(DatasetUploadRequest),
     DatasetUploadChunk {
@@ -795,6 +797,7 @@ impl fmt::Debug for IpcOperation {
             Self::JobRetry(r) => f.debug_tuple("JobRetry").field(r).finish(),
             Self::JobCancel(r) => f.debug_tuple("JobCancel").field(r).finish(),
             Self::JobStop(r) => f.debug_tuple("JobStop").field(r).finish(),
+            Self::JobResume(r) => f.debug_tuple("JobResume").field(r).finish(),
             Self::JobDelete(r) => f.debug_tuple("JobDelete").field(r).finish(),
             Self::DatasetUploadStart(r) => f.debug_tuple("DatasetUploadStart").field(r).finish(),
             Self::DatasetUploadChunk {
@@ -891,6 +894,7 @@ impl IpcOperation {
         "job_retry",
         "job_cancel",
         "job_stop",
+        "job_resume",
         "job_delete",
         "dataset_upload_start",
         "dataset_upload_chunk",
@@ -955,6 +959,7 @@ impl IpcOperation {
             Self::JobRetry(_) => "job_retry",
             Self::JobCancel(_) => "job_cancel",
             Self::JobStop(_) => "job_stop",
+            Self::JobResume(_) => "job_resume",
             Self::JobDelete(_) => "job_delete",
             Self::DatasetUploadStart(_) => "dataset_upload_start",
             Self::DatasetUploadChunk { .. } => "dataset_upload_chunk",
@@ -1020,6 +1025,7 @@ impl IpcOperation {
             Self::JobRetry(_) => (IpcMethod::Post, JOB_RETRY_PATH),
             Self::JobCancel(_) => (IpcMethod::Post, JOB_CANCEL_PATH),
             Self::JobStop(_) => (IpcMethod::Post, JOB_STOP_PATH),
+            Self::JobResume(_) => (IpcMethod::Post, JOB_RESUME_PATH),
             Self::JobDelete(_) => (IpcMethod::Post, JOB_DELETE_PATH),
             Self::DatasetUploadStart(_) => (IpcMethod::Post, DATASET_UPLOADS_PATH),
             Self::DatasetUploadChunk { .. } => (IpcMethod::Post, DATASET_UPLOAD_CHUNK_PATH),
@@ -1123,6 +1129,7 @@ impl IpcOperation {
             JOB_RETRY_PATH => decode_body(body_bytes).map(Self::JobRetry),
             JOB_CANCEL_PATH => decode_body(body_bytes).map(Self::JobCancel),
             JOB_STOP_PATH => decode_body(body_bytes).map(Self::JobStop),
+            JOB_RESUME_PATH => decode_body(body_bytes).map(Self::JobResume),
             JOB_DELETE_PATH => decode_body(body_bytes).map(Self::JobDelete),
             DATASET_UPLOADS_PATH => decode_body(body_bytes).map(Self::DatasetUploadStart),
             ACTOR_SEED_PATH => decode_body(body_bytes).map(Self::SeedActors),

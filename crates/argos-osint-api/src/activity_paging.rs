@@ -93,6 +93,7 @@ fn status(value: &str) -> Result<JobStatusFilter, ApiError> {
         "retrying" => JobStatusFilter::Retrying,
         "failed" => JobStatusFilter::Failed,
         "completed" => JobStatusFilter::Completed,
+        "paused" => JobStatusFilter::Paused,
         "stopped" => JobStatusFilter::Stopped,
         _ => return Err(crate::bad()),
     })

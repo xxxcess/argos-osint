@@ -141,6 +141,17 @@ impl State {
                 (self.backend.selected_job.clone(), &self.backend.jobs)
             {
                 if let Some(updated) = jobs.rows.iter().find(|job| job.id == selected_id).cloned() {
+                    // A pause and resume can move in either direction. Refresh the selected
+                    // detail before replacing its controls with a list observation.
+                    if matches!(&self.backend.detail, Load::Ready(detail)
+                        if detail.job.state != updated.state
+                            && (detail.job.state == "paused" || updated.state == "paused"))
+                    {
+                        if !self.fixture && !self.backend.in_flight(ReadKind::JobDetail) {
+                            self.backend_read(ReadRequest::JobDetail { id: selected_id });
+                        }
+                        return;
+                    }
                     let transitioned = match &mut self.backend.detail {
                         Load::Ready(detail)
                             if should_reconcile_detail_from_row(&detail.job, &updated) =>
@@ -226,6 +237,8 @@ fn should_reconcile_detail_from_row(
         || current.error_summary != candidate.error_summary
         || current.can_cancel != candidate.can_cancel
         || current.can_stop != candidate.can_stop
+        || current.stop_pauses != candidate.stop_pauses
+        || current.can_resume != candidate.can_resume
         || current.can_delete != candidate.can_delete
 }
 

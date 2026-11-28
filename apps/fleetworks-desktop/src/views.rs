@@ -1264,10 +1264,12 @@ pub(crate) fn actor_search_is_background_indexing(state: &State, check: &Readine
         && state.maintenance.pending_reindex.is_none()
         && active_actor_reindex(state).is_none()
         && queued_actor_reindex_id(state).is_none()
-        && !matches!(&state.readiness, Load::Ready(readiness) if readiness
+        && matches!(&state.readiness, Load::Ready(readiness) if readiness
             .checks
             .iter()
-            .any(|check| actor_catalog_needs_data(state, check)))
+            .any(|check| check.id == ReadinessCheckId::ActorCatalog
+                && check.state == ReadinessState::Ready
+                && state.readiness_check_fresh(check)))
         && !actor_search_is_paused(check)
 }
 
@@ -1276,12 +1278,6 @@ fn actor_search_is_paused(check: &ReadinessCheck) -> bool {
     reason.contains("pause")
         || reason.contains("paced")
         || check.explanation.to_ascii_lowercase().contains("paused")
-}
-
-fn actor_catalog_needs_data(state: &State, check: &ReadinessCheck) -> bool {
-    check.id == ReadinessCheckId::ActorCatalog
-        && check.state == ReadinessState::NotReady
-        && state.readiness_check_fresh(check)
 }
 
 pub(crate) fn active_actor_reindex(state: &State) -> Option<&crate::backend::ActivityJob> {

@@ -130,7 +130,7 @@ pub(crate) struct Observation {
     observed_at_ms: i64,
     /// (check identity, state) from the latest readiness read.
     pub checks: Vec<(ReadinessCheckId, ReadinessState)>,
-    pub tracked_actor_reindex: bool,
+    pub actor_index_catching_up: bool,
 }
 
 /// Authorized job status update used to reconcile bounded known job states.
@@ -533,7 +533,7 @@ impl Inbox {
             }
             let actor_running =
                 *id == ReadinessCheckId::ActorSearch && *state == ReadinessState::Running;
-            if actor_running && observation.tracked_actor_reindex {
+            if actor_running && !observation.actor_index_catching_up {
                 continue;
             }
             if actor_running || is_notable(*previous) || is_notable(*state) {
@@ -863,8 +863,9 @@ impl State {
             _ => Vec::new(),
         };
         let now = self.clock;
-        let tracked_actor_reindex = crate::views::active_actor_reindex(self).is_some()
-            || crate::views::queued_actor_reindex_id(self).is_some();
+        let actor_index_catching_up = matches!(&self.readiness, Load::Ready(readiness)
+            if readiness.checks.iter().any(|check|
+                crate::views::actor_search_is_background_indexing(self, check)));
         changed |= self.inbox.refresh_retained_labels(&jobs, &private_jobs);
         changed |= self.inbox.observe(
             now,
@@ -876,7 +877,7 @@ impl State {
                 job_notice_keys,
                 observed_at_ms: chrono::Utc::now().timestamp_millis(),
                 checks,
-                tracked_actor_reindex,
+                actor_index_catching_up,
             },
         );
         self.drive_job_notice_history();
@@ -1795,23 +1796,71 @@ mod tests {
     }
 
     #[test]
-    fn background_actor_progress_is_a_readiness_item_only_when_untracked() {
-        for tracked in [false, true] {
+    fn background_actor_progress_requires_catch_up_evidence() {
+        for catching_up in [false, true] {
             let mut inbox = Inbox::default();
             let mut base = obs(1, Link::Connected);
             base.checks = vec![(ReadinessCheckId::ActorSearch, ReadinessState::Unknown)];
             inbox.observe(0.0, base.clone());
 
-            base.tracked_actor_reindex = tracked;
+            base.actor_index_catching_up = catching_up;
             base.checks[0].1 = ReadinessState::Running;
-            assert_eq!(inbox.observe(1.0, base), !tracked);
-            if tracked {
+            assert_eq!(inbox.observe(1.0, base), catching_up);
+            if !catching_up {
                 assert_eq!(inbox.unread(), 0);
             } else {
                 let item = inbox.items().next().expect("actor readiness item");
                 assert_eq!(item.topic, Topic::Readiness(ReadinessCheckId::ActorSearch));
                 assert_eq!(item.title, crate::readiness_cards::ACTOR_INDEX_CATCH_UP);
             }
+        }
+    }
+
+    #[test]
+    fn actor_search_running_on_an_unseeded_workstation_does_not_notify() {
+        use fleetworks_contracts::readiness::ReadinessCheck;
+        use fleetworks_contracts::readiness::WorkstationReadiness;
+
+        for (catalog_state, fresh_for_ms, expected_notice) in [
+            (ReadinessState::NotReady, 30_000, false),
+            (ReadinessState::Running, 30_000, false),
+            (ReadinessState::Ready, 0, false),
+            (ReadinessState::Ready, 30_000, true),
+        ] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture = false;
+            let stamp = "2026-01-01T00:00:00Z";
+            let mut catalog = ReadinessCheck::new(
+                ReadinessCheckId::ActorCatalog,
+                catalog_state,
+                "synthetic_catalog".into(),
+                String::new(),
+                stamp.into(),
+            );
+            catalog.fresh_for_ms = fresh_for_ms;
+            let mut search = ReadinessCheck::new(
+                ReadinessCheckId::ActorSearch,
+                ReadinessState::Unknown,
+                "index_catching_up".into(),
+                String::new(),
+                stamp.into(),
+            );
+            search.fresh_for_ms = 30_000;
+            for phase in [ReadinessState::Unknown, ReadinessState::Running] {
+                search.state = phase;
+                state.readiness = crate::app::Load::Ready(WorkstationReadiness::new(
+                    state.connection.deployment_label().into(),
+                    stamp.into(),
+                    vec![catalog.clone(), search.clone()],
+                ));
+                state.readiness_received_at = Some(state.clock);
+                state.observe_inbox();
+            }
+            assert_eq!(
+                state.inbox.unread(),
+                usize::from(expected_notice),
+                "{catalog_state:?}"
+            );
         }
     }
 

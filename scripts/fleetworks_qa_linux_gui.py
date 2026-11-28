@@ -724,9 +724,12 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
 
     # A greeting has the 30-second conversational deadline and holds on its first draft
-    # delta. Keep the trace journey outside the short operational evidence window.
+    # delta. Stop may have unloaded the held worker. Allow its normal startup
+    # window before timing the interactions on a running conversational turn.
     trace_admissions = 4
-    trace_started = submit(TRACE_QUESTION)
+    trace_started = submit(TRACE_QUESTION, timeout=110)
+    wait_for(lambda: held_turn(trace_admissions, trace_started, "conversational startup"),
+             app, "the conversational turn to start after Stop", timeout=110)
 
     def held_conversation():
         held = held_turn(trace_admissions, trace_started, "conversational Writing")

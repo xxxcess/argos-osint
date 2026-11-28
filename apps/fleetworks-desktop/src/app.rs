@@ -980,9 +980,13 @@ impl State {
                 .is_some()
     }
 
+    fn workstation_maintenance_visible(&self) -> bool {
+        matches!(self.page, Page::Seed | Page::Workstation) && !self.setup_gateway
+    }
+
     pub(crate) fn maintenance_checks_due(&self, now: f64) -> bool {
-        if !matches!(self.page, Page::Seed | Page::Workstation)
-            || self.setup_gateway
+        let startup_checks = self.showing_embedded_health_checks();
+        if !(self.workstation_maintenance_visible() || startup_checks)
             || !self.connected()
             || !self.scoped_logs.window_focused
             || self.readiness_request.is_some()
@@ -991,6 +995,11 @@ impl State {
             return false;
         }
         match &self.readiness {
+            Load::Ready(_)
+                if startup_checks && crate::startup_checks::scoped_readiness(self).is_none() =>
+            {
+                true
+            }
             Load::Ready(readiness) => readiness.checks.iter().any(|check| {
                 self.readiness_check_applies(check)
                     && (check.state == ReadinessState::Running
@@ -1300,8 +1309,8 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_assistant();
     changed |= state.poll_scoped_logs();
     changed |= state.sync_jobs_binding();
-    if matches!(state.page, Page::Seed | Page::Workstation)
-        && !state.setup_gateway
+    let maintenance_visible = state.workstation_maintenance_visible();
+    if (maintenance_visible || state.showing_embedded_health_checks())
         && !state.fixture
         && state.connected()
         && state.scoped_logs.window_focused
@@ -1310,7 +1319,8 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             state.refresh_readiness();
             changed = true;
         }
-        if !state.maintenance.active_receipt_jobs().is_empty()
+        if maintenance_visible
+            && !state.maintenance.active_receipt_jobs().is_empty()
             && now >= state.maintenance_jobs_refresh_at
         {
             state.maintenance_jobs_refresh_at = now + 2.0;

@@ -305,13 +305,13 @@ jobs:
             --script-expect-key backend-choice-opening=startup-choose \
             --script-expect-key backend-choice-reduced-motion=startup-choose
 
-          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-await-workstation" --script-at 4.5 \
+          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-await-workstation" --script-at 8.5 \
             --script "startup-embedded-registered=$scripts/startup-await-workstation.json" \
             --script "startup-embedded-registered-reduced-motion=$scripts/startup-await-workstation.json" \
             --script-expect-key startup-embedded-registered=startup-enter-workstation \
             --script-expect-key startup-embedded-registered-reduced-motion=startup-enter-workstation
 
-          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-finish" --script-at 5.1 \
+          "${capture[@]}" "${registered[@]}" --output "$evidence/startup-finish" --script-at 9.1 \
             --script "startup-embedded-registered=$scripts/startup-enter-workstation.json" \
             --script "startup-embedded-registered-reduced-motion=$scripts/startup-enter-workstation.json" \
             --script-expect-key startup-embedded-registered=screen-workstation \

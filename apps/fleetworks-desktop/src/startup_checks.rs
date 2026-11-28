@@ -19,6 +19,7 @@ use crate::ui_components;
 pub(crate) enum CheckStatus {
     Pending,
     Checking,
+    LastReady,
     Passed,
     Failed,
     NeedsSetup,
@@ -46,6 +47,7 @@ pub(crate) fn row(
     let (caption, glyph, tone) = match status {
         CheckStatus::Pending => ("Pending", &glyphs::DASH, StatusTone::Neutral),
         CheckStatus::Checking => ("Checking", &glyphs::DASH, StatusTone::Cyan),
+        CheckStatus::LastReady => ("Last ready", &glyphs::DASH, StatusTone::Neutral),
         CheckStatus::Passed => ("Passed", &glyphs::CHECK, StatusTone::Ok),
         CheckStatus::Failed => ("Failed", &glyphs::CLOSE, StatusTone::Err),
         CheckStatus::NeedsSetup => ("Needs setup", &glyphs::DASH, StatusTone::Warn),
@@ -135,11 +137,15 @@ pub(crate) fn embedded_content(
             None if state.is_local_backend() && id.requires_distributed_backend() => continue,
             _ => {}
         }
-        let current = check.filter(|check| state.readiness_check_fresh(check));
+        let status = match check {
+            Some(check) if state.readiness_check_fresh(check) => status(check),
+            Some(check) if check.state == ReadinessState::Ready => CheckStatus::LastReady,
+            _ => missing,
+        };
         list = list.child(row(
             &format!("startup-wiring-health-check-{}", id.as_str()),
             title,
-            current.map_or(missing, status),
+            status,
             preferences,
             kit,
         ));

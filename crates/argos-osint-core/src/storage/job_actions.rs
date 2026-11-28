@@ -647,12 +647,12 @@ async fn tree_in(
         let terminal = TERMINAL_TASK_STATES.contains(&task.state.as_str());
         match action {
             Action::Delete if !terminal => return Err(abort("unsupported")),
-            Action::Stop if !terminal => {
-                if !matches!(task.state.as_str(), "queued" | "running")
-                    || active_job_ids.binary_search(&task.job_id).is_err()
-                {
-                    return Err(abort("unsupported"));
-                }
+            Action::Stop
+                if !terminal
+                    && (!matches!(task.state.as_str(), "queued" | "running")
+                        || active_job_ids.binary_search(&task.job_id).is_err()) =>
+            {
+                return Err(abort("unsupported"));
             }
             _ => {}
         }

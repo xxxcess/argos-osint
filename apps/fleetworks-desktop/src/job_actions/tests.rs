@@ -177,12 +177,21 @@ fn job_fixture(job_state: &str) -> State {
         detail.job.can_stop = job_state == "running";
         detail.job.can_delete = matches!(job_state, "completed" | "failed");
     }
-    state.scoped_logs.rows.push(crate::backend::LogEntry {
-        ts: "2026-11-12T12:00:00Z".into(),
-        severity: "info".into(),
-        message: "Synthetic operational summary".into(),
-        job_id: "synthetic-job".into(),
-    });
+    state.scoped_logs.rows.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "synthetic-job-event",
+            "ts": "2026-11-12T12:00:00Z",
+            "severity": "info",
+            "app": "atlas",
+            "event_type": "phase",
+            "message": "Synthetic operational summary",
+            "job_id": "synthetic-job",
+            "task_id": "",
+            "attempt_id": "",
+            "run_id": "",
+        }))
+        .expect("synthetic scoped log summary"),
+    );
     state
 }
 

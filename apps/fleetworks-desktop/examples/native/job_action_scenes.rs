@@ -1,7 +1,6 @@
 use fleetworks_contracts::context::Permission;
 use fleetworks_desktop::app::Intent;
 use fleetworks_desktop::app::Load;
-use fleetworks_desktop::backend::LogEntry;
 use fleetworks_desktop::job_actions::JobAction;
 use fleetworks_desktop::job_actions::JobActionReceipt;
 use fleetworks_desktop::job_actions::JobActionRequest;
@@ -53,12 +52,19 @@ fn setup(state: &mut State, action: JobAction) {
             "Collection finished"
         };
         state.scoped_logs.status = LogStatus::Ready;
-        state.scoped_logs.rows = vec![LogEntry {
-            ts: "2026-01-01T00:00:00Z".into(),
-            severity: "info".into(),
-            message: message.into(),
-            job_id: "synthetic-job".into(),
-        }];
+        state.scoped_logs.rows = vec![serde_json::from_value(serde_json::json!({
+            "id": "synthetic-job-event",
+            "ts": "2026-01-01T00:00:00Z",
+            "severity": "info",
+            "app": "atlas",
+            "event_type": "phase",
+            "message": message,
+            "job_id": "synthetic-job",
+            "task_id": "",
+            "attempt_id": "",
+            "run_id": "",
+        }))
+        .expect("synthetic scoped log summary")];
     }
 }
 

@@ -58,6 +58,18 @@ The script registers the verified pack in the Quick Start profile. In the app it
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 
+#### Clear Default workstation data
+
+Quit Fleetworks and run this command from the repository root to clear the Default folder's Embedded database, jobs, logs, search index, and Assistant conversations.
+
+```sh
+python3 -B scripts/fleetworks_reset_local_data.py --apply
+```
+
+Omit `--apply` to preview the directories. The script defaults to the Quick Start profile. Pass `--profile-dir "$HOME"` for the standard desktop profile or specify the home used by a custom Quick Start profile.
+
+The reset preserves API keys, model assignments, saved connections, resource preferences, and installed model files. Embedded registers again automatically when it starts with the fresh database. Enable **Backend inference** again to use the Assistant.
+
 ### Build and backend options
 
 Distributed setup in Settings uses [operator pairing and the system keyring](../../docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target). Each Embedded folder holds private companion state. See the [backend type and parity contract](../../docs/wiki/code/native-connections.md#backend-types-and-parity).

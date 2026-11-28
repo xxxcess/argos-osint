@@ -756,12 +756,7 @@ mod native {
     }
 
     fn inbox_qa_writing(state: &mut State) {
-        inbox_qa_turn(
-            state,
-            QaTurnState::Running,
-            Some(QaTurnStage::Writing),
-            None,
-        );
+        inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Writing));
     }
 
     fn inbox_qa_answered(state: &mut State) {

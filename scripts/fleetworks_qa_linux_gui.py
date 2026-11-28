@@ -19,7 +19,7 @@ from fleetworks_local_backend_smoke import check_zero_bound_sockets, resolve_com
 from fleetworks_qa_pack import install_gated_fixture
 from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB
 
-SUMMARY_QUESTION = "What is the current workstation readiness?"
+GATEWAY_QUESTION = "Is the gateway ready?"
 MEMORY_QUESTION = "What is the current memory usage ?"
 TRACE_QUESTION = "hi"
 SEARCH_QUESTION = "Why isn't actor search ready?"
@@ -46,7 +46,7 @@ def require(condition, description):
         raise AssertionError(description)
 
 
-def wait_for(probe, app, description, timeout=90):
+def wait_for(probe, app, description, timeout=90, *, interval=0.1):
     from gi.repository import GLib
 
     deadline = time.monotonic() + timeout
@@ -67,7 +67,7 @@ def wait_for(probe, app, description, timeout=90):
             value = None
         if value is not None:
             return value
-        time.sleep(0.1)
+        time.sleep(interval)
     if app.poll() is not None:
         raise RuntimeError(f"Fleetworks exited at {description} with status {app.returncode}")
     raise TimeoutError(f"Fleetworks window did not reach {description}")
@@ -250,10 +250,11 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                 return node
         return None
 
-    def find_many(keys, buttons):
+    def find_many(keys, buttons, *, within=None):
         # The streaming assertion needs several nodes from the same live frame.
         found = {}
-        for window in app_roots(app, registry):
+        roots = (within,) if within is not None else app_roots(app, registry)
+        for window in roots:
             for node in descendants(window):
                 key = node.get_accessible_id()
                 if key not in keys or key in found:
@@ -423,7 +424,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button("inbox-close", timeout=4)
     wait_for(lambda: True if shown_drawer() is None else None, app, "Inbox drawer closed", timeout=4)
     button(INBOX_TOOLBAR, timeout=4)
-    wait_for(shown_drawer, app, "Inbox drawer reopened from toolbar", timeout=4)
+    drawer = wait_for(shown_drawer, app, "Inbox drawer reopened from toolbar", timeout=4)
 
     def focus_composer():
         field = shown_composer()
@@ -495,7 +496,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         stop_key = "inbox-qa-stop"
         first_key, second_key = (f"chat-citation-{turn_id}-{index}" for index in range(2))
         nodes = find_many({stop_key, SOURCES_TOGGLE, SOURCES_CONTENT, SOURCES_BACK, first_key, second_key},
-                          {stop_key, SOURCES_TOGGLE, SOURCES_BACK})
+                          {stop_key, SOURCES_TOGGLE, SOURCES_BACK}, within=drawer)
         stop = screen_bounds(nodes.get(stop_key), atspi)
         if stop is None:
             return None
@@ -515,20 +516,21 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             return brain
         return None
 
-    started = submit(SUMMARY_QUESTION, timeout=110)
+    # Gateway readiness binds to one short live observation. The operational
+    # freshness window must cover Sources and release, with screenshots after it.
+    started = submit(GATEWAY_QUESTION, timeout=110)
     _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
-                               "collapsed Sources for the first finding and enabled Stop", timeout=16)
+                               "collapsed Sources for the first finding and enabled Stop", timeout=16, interval=0.03)
     first_ms = round((time.monotonic() - started) * 1000, 1)
-    subprocess.run(["scrot", "--overwrite", str(output / "first-finding-sources-collapsed.png")], check=True, timeout=5)
     require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
     early, companion, citation, _ = wait_for(lambda: first_frame(1, started, expanded=True), app,
-                                            "an early citation and enabled Stop", timeout=4)
+                                            "an early citation and enabled Stop", timeout=4, interval=0.03)
     early_citation = citation_details(citation)
-    require(len(early_citation) == 3 and early_citation[2].startswith("Observed "),
-            "the early citation omitted its title, text, or observation time")
-    subprocess.run(["scrot", "--overwrite", str(output / "first-finding.png")], check=True, timeout=5)
     release_gate(companion, worker)
     released_ms = round((time.monotonic() - started) * 1000, 1)
+    require(len(early_citation) == 3 and early_citation[0] == "Gateway"
+            and early_citation[1].startswith("Gateway ") and early_citation[2].startswith("Observed "),
+            "the early Gateway citation omitted its title, observation, or time")
 
     def completed_frame():
         records = read_journal(journal)
@@ -549,9 +551,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         if citation is None or citation_details(citation) != early_citation:
             return None
         count = len(final["findings"])
-        require(all(find_citation(final["turn_id"], index) is not None for index in range(count))
-                and find_citation(final["turn_id"], count) is None,
-                "drawer citations do not match the canonical exchange")
+        require(count == 1 and find_citation(final["turn_id"], 1) is None,
+                "drawer citations do not match the single canonical Gateway observation")
         return final
 
     final = wait_for(completed_frame, app, "completion in the same drawer", timeout=12)
@@ -575,7 +576,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     metric_started = submit(MEMORY_QUESTION)
     _, metric_companion, _, _ = wait_for(
         lambda: first_frame(2, metric_started, expanded=False), app,
-        "first generated memory finding at the worker barrier", timeout=16,
+        "first generated memory finding at the worker barrier", timeout=16, interval=0.03,
     )
     require(metric_companion == companion, "the companion changed while producing the metric reply")
     release_gate(metric_companion, worker)
@@ -636,7 +637,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                      if node.name == question and screen_bounds(node, atspi) is not None), None)
 
     button(PREVIOUS_EXCHANGE, "Previous exchange", timeout=12)
-    wait_for(lambda: transcript_shows(SUMMARY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
+    wait_for(lambda: transcript_shows(GATEWAY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
              app, "oldest readiness exchange with the previous arrow hidden", timeout=8)
     wait_for(lambda: focused_button(NEXT_EXCHANGE, "Next exchange"), app,
              "keyboard focus on the newer arrow at the oldest exchange", timeout=8)
@@ -649,7 +650,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(lambda: focused_button(SOURCES_BACK, "Back to reply"), app,
              "keyboard focus on Back to reply", timeout=8)
     subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
-    wait_for(lambda: transcript_shows(SUMMARY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
+    wait_for(lambda: transcript_shows(GATEWAY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
              app, "oldest readiness reply restored after Sources", timeout=8)
     wait_for(lambda: focused_button(SOURCES_TOGGLE), app,
              "focus restored to the original source trigger", timeout=8)
@@ -672,18 +673,17 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
             "browsing the transcript submitted another turn")
 
-    cancel_started = submit(SUMMARY_QUESTION)
+    cancel_started = submit(GATEWAY_QUESTION)
     _, _, toggle, _ = wait_for(lambda: first_frame(3, cancel_started, expanded=False), app,
-                               "a separate Running turn with collapsed Sources", timeout=16)
+                               "a separate Running turn with collapsed Sources", timeout=16, interval=0.03)
     require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
     pending, cancel_companion, citation, position = wait_for(
         lambda: first_frame(3, cancel_started, expanded=True), app,
-        "a separate Running turn with its first citation", timeout=4,
+        "a separate Running turn with its first citation", timeout=4, interval=0.03,
     )
     cancel_citation = citation_details(citation)
     require(cancel_companion == companion and pending["turn_id"] != final["turn_id"],
             "Stop used a different companion or the completed turn")
-    subprocess.run(["scrot", "--overwrite", str(output / "before-stop.png")], check=True, timeout=5)
     x, y, width, height = position
     subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2), "click", "1"],
                    check=True, timeout=5)

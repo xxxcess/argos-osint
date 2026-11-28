@@ -17,16 +17,26 @@ import time
 
 from fleetworks_local_backend_smoke import check_zero_bound_sockets, resolve_companion_binary
 from fleetworks_qa_pack import install_gated_fixture
-from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB
+from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB, bundled_inbox_worker
 
-SUMMARY_QUESTION = "What is the current workstation readiness?"
-MEMORY_QUESTION = "What's our RAM consumption right now?"
+GATEWAY_QUESTION = "Is the gateway ready?"
+MEMORY_QUESTION = "What is the current memory usage ?"
+TRACE_QUESTION = "hi"
+SEARCH_QUESTION = "Why isn't actor search ready?"
+NEXT_PROMPTS = ("Is actor search ready now?", "What changed in actor search indexing over the last hour?")
 SOURCES_TOGGLE = "inbox-qa-sources-toggle"
 SOURCES_CONTENT = "inbox-qa-sources"
+SOURCES_BACK = "inbox-qa-sources-back"
+TRACE_TOGGLE = "inbox-qa-trace-toggle"
+TRACE_CONTENT = "inbox-qa-trace"
+TRACE_BACK = "inbox-qa-trace-back"
+CONTEXT_METER = "inbox-qa-context"
+PREVIOUS_EXCHANGE = "inbox-qa-history-previous"
+NEXT_EXCHANGE = "inbox-qa-history-next"
 DRAWER = "inbox-layer"
 COMPOSER = "inbox-qa-composer"
 COMPOSER_LABEL = "Question for the Inbox assistant"
-WORKSTATION_ASSISTANT = "workstation-open-assistant"
+INBOX_TOOLBAR = "inbox-toggle"
 TERMINAL = {"answered", "insufficient_context", "failed", "canceled"}
 BUNDLED_ACTOR_ROWS = 94_987
 
@@ -36,7 +46,7 @@ def require(condition, description):
         raise AssertionError(description)
 
 
-def wait_for(probe, app, description, timeout=90):
+def wait_for(probe, app, description, timeout=90, *, interval=0.1):
     from gi.repository import GLib
 
     deadline = time.monotonic() + timeout
@@ -57,7 +67,7 @@ def wait_for(probe, app, description, timeout=90):
             value = None
         if value is not None:
             return value
-        time.sleep(0.1)
+        time.sleep(interval)
     if app.poll() is not None:
         raise RuntimeError(f"Fleetworks exited at {description} with status {app.returncode}")
     raise TimeoutError(f"Fleetworks window did not reach {description}")
@@ -77,13 +87,16 @@ def install_gated_pack(home, args):
     return worker, pointer, digests
 
 
-def companion_proxy(home, app):
+def companion_proxy(home, app, pack_override=None):
     proxy = home / "argos-api-host"
     journal = home / "qa-ipc-journal.jsonl"
     observer = Path(__file__).resolve().with_name("fleetworks_qa_ipc_observer.py")
     # The real launcher strips ambient settings before starting the fixture proxy.
-    command = ["/usr/bin/env", f"FLEETWORKS_QA_MEMORY_MIB={FIXTURE_MODEL_MEMORY_MIB}",
-               "/usr/bin/python3", "-B", str(observer), str(resolve_companion_binary(app=app)), str(journal)]
+    command = ["/usr/bin/env", f"FLEETWORKS_QA_MEMORY_MIB={FIXTURE_MODEL_MEMORY_MIB}"]
+    if pack_override is not None:
+        command += [f"FLEETWORKS_QA_PACK_ROOT={pack_override['root']}",
+                    f"FLEETWORKS_QA_MANIFEST_SHA256={pack_override['manifest_sha256']}"]
+    command += ["/usr/bin/python3", "-B", str(observer), str(resolve_companion_binary(app=app)), str(journal)]
     proxy.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
     proxy.chmod(0o700)
     return proxy, journal
@@ -200,10 +213,11 @@ def event_pages(records, turn_id):
     return [row for row in records if row.get("op") == "qa_events" and row.get("turn_id") == turn_id]
 
 
-def settled_turn(pages, first, expected_state):
+def settled_turn(pages, first, expected_state, *, timing=""):
     require(pages and all(not row["gap"] for row in pages), "fixture IPC event stream contained a cursor gap")
     final = pages[-1]
-    require(final["state"] == expected_state, f"same IPC turn did not finish {expected_state}")
+    require(final["state"] == expected_state,
+            f"same IPC turn expected {expected_state}, got {final['state']} at cursor {final['cursor']}{timing}")
     events = {}
     for page in pages:
         for event in page["events"]:
@@ -239,6 +253,26 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                 return node
         return None
 
+    def find_many(keys, buttons, *, within=None):
+        # The streaming assertion needs several nodes from the same live frame.
+        found = {}
+        roots = (within,) if within is not None else app_roots(app, registry)
+        for window in roots:
+            for node in descendants(window):
+                key = node.get_accessible_id()
+                if key not in keys or key in found:
+                    continue
+                state = node.getState()
+                if state.contains(atspi.STATE_DEFUNCT):
+                    continue
+                if key in buttons and (node.getRole() != atspi.ROLE_PUSH_BUTTON
+                                       or not state.contains(atspi.STATE_ENABLED)):
+                    continue
+                found[key] = node
+                if len(found) == len(keys):
+                    return found
+        return found
+
     def button(key, label=None, *, timeout=90):
         def activate():
             node = find(key, label=label, button=True)
@@ -250,46 +284,121 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
         wait_for(activate, app, key, timeout=timeout)
 
-    def sources_ready(expanded):
-        toggle = find(SOURCES_TOGGLE, button=True)
-        if screen_bounds(toggle, atspi) is None:
-            return None
-        sources = find(SOURCES_CONTENT)
-        citation = find("chat-citation-0")
+    def find_citation(turn_id, index):
+        return find(f"chat-citation-{turn_id}-{index}")
+
+    def message_time(message):
+        node = find(f"chat-message-inbox-qa-{message}-time")
+        if screen_bounds(node, atspi) is not None and re.fullmatch(r"(?:[1-9]|1[0-2]):[0-5]\d [AP]M", node.name or ""):
+            return node.name
+        return None
+
+    def sources_ready(turn_id, *, expanded, nodes=None):
+        citation_key = f"chat-citation-{turn_id}-0"
+        if nodes is None:
+            nodes = find_many({SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key},
+                              {SOURCES_BACK, SOURCES_TOGGLE})
+        sources = nodes.get(SOURCES_CONTENT)
+        citation = nodes.get(citation_key)
+        back = nodes.get(SOURCES_BACK)
+        toggle = nodes.get(SOURCES_TOGGLE)
         if expanded:
-            return citation if sources is not None and screen_bounds(citation, atspi) is not None else None
-        require(sources is None and citation is None, "a new turn's citations were visible before expanding Sources")
+            # The full-width panel replaces the reply, including its Sources trigger.
+            if toggle is not None or any(screen_bounds(node, atspi) is None for node in (sources, back, citation)):
+                return None
+            return citation
+        # Back restores the trigger while the outgoing panel can still be present in AT-SPI.
+        if screen_bounds(toggle, atspi) is None or any(node is not None for node in (sources, citation, back)):
+            return None
         return toggle
 
+    def citation_details(citation):
+        return tuple(child.name for child in citation if child is not None)
+
+    def focused_button(key, label=None):
+        node = find(key, label=label, button=True)
+        if screen_bounds(node, atspi) is not None and node.getState().contains(atspi.STATE_FOCUSED):
+            return node
+        return None
+
+    wait_for(lambda: screen_bounds(find("startup-local", button=True), atspi),
+             app, "visible Embedded folder chooser")
+    # Bare Xvfb has no window manager to grant focus. Workstation Status refreshes
+    # its checks only while the window is focused.
+    windows = subprocess.check_output(
+        ["xdotool", "search", "--onlyvisible", "--name", "^Fleetworks$"], text=True, timeout=5,
+    ).split()
+    require(len(windows) == 1, "expected one visible Fleetworks window on the fixture display")
+    subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
     button("startup-local")
-    button("connect-local")
-    button("gateway-setup-done")
-    state = home / ".fleetworks/local-backend/embedded"
-    fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "w") as file:
-        json.dump(pointer, file)
+
+    enter_key = "startup-enter-workstation"
+
+    def workstation_status():
+        screen = find("screen-workstation")
+        return screen if screen_bounds(screen, atspi) is not None else None
+
+    def embedded_checks_ready():
+        stage_key = "startup-stage-embedded-health"
+        checklist_key = "startup-wiring-health-checklist"
+        gateway_key = "startup-wiring-health-check-gateway"
+        keys = {stage_key, checklist_key, gateway_key, enter_key}
+        require(workstation_status() is None, "Workstation opened before Enter Workstation was pressed")
+        nodes = find_many(keys, {enter_key})
+        if any(screen_bounds(nodes.get(key), atspi) is None for key in keys):
+            return None
+        if (nodes[gateway_key].name in ("Gateway: Passed", "Gateway: Unavailable")
+                and nodes[enter_key].name == "Enter Workstation"):
+            return nodes[stage_key]
+        return None
 
     def bundled_actor_ready():
-        ready = find(None, label="Ready to seed")
-        rows = find(None, label=f"Bundled CSV · {BUNDLED_ACTOR_ROWS:,} rows validated")
-        local = find(None, label="Local CSV")
-        seed = find("startup-data-primary", label="Seed actors", button=True)
-        if any(screen_bounds(node, atspi) is None for node in (ready, rows, local, seed)):
+        rows = find("maintenance-dataset-validated", label=f"Bundled CSV · {BUNDLED_ACTOR_ROWS:,} rows validated")
+        local = find("maintenance-seed", button=True)
+        seed = find("maintenance-confirm", button=True)
+        if any(screen_bounds(node, atspi) is None for node in (rows, local, seed)):
             return None
-        require(local.getState().contains(atspi.STATE_ENABLED), "Local CSV is unavailable after validation")
         return True
 
     def require_no_seed():
         require(not any(row.get("op") == "seed_actors" for row in read_journal(journal)),
-                "startup accepted an actor seed without operator confirmation")
+                "the app accepted an actor seed without operator confirmation")
 
-    wait_for(bundled_actor_ready, app, "automatic validation of the bundled actor CSV", timeout=180)
+    wait_for(embedded_checks_ready, app, "Embedded health checks ready to enter")
+    # Observe the checklist beyond the former two-second automatic handoff.
+    time.sleep(2.25)
+    health_stage = wait_for(embedded_checks_ready, app, "retained Embedded health checklist", timeout=3)
+    buttons = [node.get_accessible_id() for node in descendants(health_stage)
+               if node.getRole() == atspi.ROLE_PUSH_BUTTON and screen_bounds(node, atspi) is not None]
+    require(buttons == [enter_key], f"Unexpected Embedded health controls: {buttons}")
     require_no_seed()
-    subprocess.run(["scrot", "--overwrite", str(output / "startup-actor-default.png")], check=True, timeout=5)
-    button("startup-data-skip", "Finish later")
+    subprocess.run(["scrot", "--overwrite", str(output / "startup-embedded-health.png")],
+                   check=True, timeout=5)
+    button(enter_key, "Enter Workstation", timeout=4)
+    wait_for(workstation_status, app, "Workstation Status after Enter Workstation", timeout=8)
+    require_no_seed()
+    require(find("workstation-build-actor-index", button=True) is None,
+            "the index build was available before a catalog was seeded")
+    subprocess.run(["scrot", "--overwrite", str(output / "startup-workstation-status.png")],
+                   check=True, timeout=5)
+    button("readiness-action-actor_catalog-SeedActors")
+    button("maintenance-bundled-csv")
+    wait_for(bundled_actor_ready, app, "validated actor CSV from Workstation Status", timeout=180)
+    require_no_seed()
+    subprocess.run(["scrot", "--overwrite", str(output / "workstation-actor-seed-confirmation.png")],
+                   check=True, timeout=5)
+    button("maintenance-cancel")
+    if pointer is not None:
+        state = home / ".fleetworks/local-backend/embedded"
+        fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as file:
+            json.dump(pointer, file)
+    button("nav-workstation")
+    button("open-workstation-settings")
+    button("settings-category-connection", "Connection")
     button("inbox-qa-toggle", "Turn On")
-    button("startup-inbox-qa-continue")
-    button("startup-data-continue", "Open Workstation")
+    button("close", "Close")
+    wait_for(lambda: find("workstation-settings-dialog") is None, app, "Settings dismissed", timeout=4)
 
     def shown_drawer():
         drawer = find(DRAWER)
@@ -314,40 +423,29 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         require(len(fields) <= 1, "Inbox exposed more than one editable question field")
         return fields[0] if fields else None
 
-    button("inbox-toggle")
-    wait_for(shown_composer, app, "Inbox drawer and editable composer opened from toolbar", timeout=4)
+    button(INBOX_TOOLBAR)
+    wait_for(shown_drawer, app, "Inbox drawer opened from toolbar", timeout=4)
     button("inbox-close", timeout=4)
     wait_for(lambda: True if shown_drawer() is None else None, app, "Inbox drawer closed", timeout=4)
-    button(WORKSTATION_ASSISTANT, "Open Assistant", timeout=4)
-    wait_for(shown_drawer, app, "Inbox drawer opened from Workstation Status", timeout=4)
+    button(INBOX_TOOLBAR, timeout=4)
+    drawer = wait_for(shown_drawer, app, "Inbox drawer reopened from toolbar", timeout=4)
 
-    def submit(question, *, timeout=20):
-        # A bare Xvfb display has no window manager to grant keyboard focus.
-        windows = subprocess.check_output(
-            ["xdotool", "search", "--onlyvisible", "--name", "^Fleetworks$"], text=True, timeout=5,
-        ).split()
-        require(len(windows) == 1, "expected one visible Fleetworks window on the fixture display")
-        subprocess.run(["xdotool", "windowfocus", "--sync", windows[0]], check=True, timeout=5)
-
-        def focus_composer():
-            field = shown_composer()
-            if field is None:
-                return None
-            if field.getState().contains(atspi.STATE_FOCUSED):
-                return field
-            require(field.queryComponent().grabFocus(), "Fleetworks composer rejected accessible focus")
+    def focus_composer():
+        field = shown_composer()
+        if field is None:
             return None
+        if field.getState().contains(atspi.STATE_FOCUSED):
+            return field
+        require(field.queryComponent().grabFocus(), "Fleetworks composer rejected accessible focus")
+        return None
 
+    def enter_draft(text, *, timeout=20):
         wait_for(focus_composer, app, "focused editable QA composer", timeout=timeout)
-        subprocess.run(["xdotool", "type", "--clearmodifiers", question], check=True, timeout=5)
+        subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True, timeout=5)
+        subprocess.run(["xdotool", "type", "--clearmodifiers", text], check=True, timeout=5)
 
-        def focused_with_send():
-            field = shown_composer()
-            if field is not None and field.getState().contains(atspi.STATE_FOCUSED):
-                return find("inbox-qa-send", button=True)
-            return None
-
-        wait_for(focused_with_send, app, "open Inbox with focused editable composer and enabled Send", timeout=8)
+    def verify_draft(text):
+        wait_for(focus_composer, app, "focused editable QA composer", timeout=8)
         # Prove this copy came from the current editor even when the preceding turn
         # used the same question. The display and its clipboard belong to this fixture.
         sentinel = ("qa-copy-" + secrets.token_hex(8)).encode()
@@ -356,49 +454,87 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         wait_for(lambda: True if read_x11_clipboard() == sentinel else None, app,
                  "unique X11 clipboard sentinel", timeout=3)
         subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a", "ctrl+c"], check=True, timeout=5)
-        expected = question.encode()
-        wait_for(lambda: focused_with_send() if read_x11_clipboard() == expected else None, app,
-                 "exact question copied from the focused QA composer", timeout=5)
+        wait_for(lambda: True if read_x11_clipboard() == text.encode() else None, app,
+                 "exact draft copied from the focused QA composer", timeout=5)
+
+    def submit(question, *, timeout=20):
+        enter_draft(question, timeout=timeout)
+        wait_for(lambda: find("inbox-qa-send", button=True), app, "enabled Inbox Send action", timeout=8)
+        verify_draft(question)
         submitted_at = time.monotonic()
         # Submit via the already-focused composer, using the same keyboard path as an operator.
         subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
         return submitted_at
 
-    started = submit(SUMMARY_QUESTION, timeout=110)
-
-    def first_frame(expected_admissions, *, expanded):
+    def held_turn(expected_admissions, submitted_at, checkpoint):
         records = read_journal(journal)
         admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
         if len(admitted) < expected_admissions:
             return None
         require(len(admitted) == expected_admissions, "the UI submitted more exchanges than expected")
         pages = event_pages(records, admitted[-1]["turn_id"])
-        require(not any(row["state"] in TERMINAL for row in pages),
-                "the turn finished before the barrier was released")
-        if not pages or pages[-1]["state"] != "running" or len(pages[-1]["findings"]) != 1:
+        terminal = next((page for page in pages if page["state"] in TERMINAL), None)
+        if terminal is not None:
+            elapsed_ms = (time.monotonic() - submitted_at) * 1000
+            last_running = next((page for page in reversed(pages) if page["state"] == "running"), None)
+            cursor = last_running["cursor"] if last_running is not None else None
+            findings = len(last_running["findings"]) if last_running is not None else 0
+            raise AssertionError(
+                f"{checkpoint} reached {terminal['state']} at cursor {terminal['cursor']} "
+                f"before release, {elapsed_ms:.1f} ms after submit. "
+                f"Last Running cursor {cursor}, {findings} committed findings."
+            )
+        if not pages or pages[-1]["state"] != "running":
             return None
-        stop = find("inbox-qa-stop", button=True)
-        if screen_bounds(stop, atspi) is None:
-            return None
-        sources = sources_ready(expanded)
-        if sources is None:
-            return None
-        require(find("chat-citation-1") is None, "the drawer showed another citation before release")
         companions = [row["companion_pid"] for row in records if "companion_pid" in row]
         require(len(companions) == 1, "expected one IPC companion")
-        return pages[-1], companions[0], sources.name if expanded else None
+        return pages[-1], companions[0]
 
-    wait_for(lambda: first_frame(1, expanded=False), app,
-             "collapsed Sources for the first finding and enabled Stop", timeout=16)
+    def first_frame(expected_admissions, submitted_at, *, expanded):
+        checkpoint = "first finding with Sources open" if expanded else "first finding with Sources collapsed"
+        held = held_turn(expected_admissions, submitted_at, checkpoint)
+        if held is None or len(held[0]["findings"]) != 1:
+            return None
+        page, companion = held
+        turn_id = page["turn_id"]
+        stop_key = "inbox-qa-stop"
+        first_key, second_key = (f"chat-citation-{turn_id}-{index}" for index in range(2))
+        nodes = find_many({stop_key, SOURCES_TOGGLE, SOURCES_CONTENT, SOURCES_BACK, first_key, second_key},
+                          {stop_key, SOURCES_TOGGLE, SOURCES_BACK}, within=drawer)
+        stop = screen_bounds(nodes.get(stop_key), atspi)
+        if stop is None:
+            return None
+        sources = sources_ready(turn_id, expanded=expanded, nodes=nodes)
+        if sources is None:
+            return None
+        require(second_key not in nodes, "the drawer showed another citation before release")
+        return page, companion, sources, stop
+
+    def thinking_control():
+        nodes = find_many({TRACE_TOGGLE, "inbox-qa-stop"}, {TRACE_TOGGLE, "inbox-qa-stop"})
+        brain = nodes.get(TRACE_TOGGLE)
+        if (screen_bounds(brain, atspi) is not None
+                and screen_bounds(nodes.get("inbox-qa-stop"), atspi) is not None
+                and re.fullmatch(r"View thinking trace, \d+(?:\.\d+)? (?:milliseconds?|seconds)",
+                                 brain.name or "")):
+            return brain
+        return None
+
+    # Gateway readiness binds to one short live observation. The operational
+    # freshness window must cover Sources and release, with screenshots after it.
+    started = submit(GATEWAY_QUESTION, timeout=110)
+    _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
+                               "collapsed Sources for the first finding and enabled Stop", timeout=16, interval=0.03)
     first_ms = round((time.monotonic() - started) * 1000, 1)
-    subprocess.run(["scrot", "--overwrite", str(output / "first-finding-sources-collapsed.png")], check=True, timeout=5)
-    button(SOURCES_TOGGLE)
-    early, companion, citation_name = wait_for(lambda: first_frame(1, expanded=True), app,
-                                                "an early citation and enabled Stop", timeout=4)
-    subprocess.run(["scrot", "--overwrite", str(output / "first-finding.png")], check=True, timeout=5)
-    wait_for(lambda: first_frame(1, expanded=True), app,
-             "the early citation and enabled Stop while completion is held", timeout=2)
+    require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
+    early, companion, citation, _ = wait_for(lambda: first_frame(1, started, expanded=True), app,
+                                            "an early citation and enabled Stop", timeout=4, interval=0.03)
+    early_citation = citation_details(citation)
     release_gate(companion, worker)
+    released_ms = round((time.monotonic() - started) * 1000, 1)
+    require(len(early_citation) == 3 and early_citation[0] == "Gateway"
+            and early_citation[1].startswith("Gateway ") and early_citation[2].startswith("Observed "),
+            "the early Gateway citation omitted its title, observation, or time")
 
     def completed_frame():
         records = read_journal(journal)
@@ -407,71 +543,151 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             return None
         require(len([row for row in records if row.get("op") == "qa_turn_submit"]) == 1,
                 "the UI admitted another turn during completion")
-        final = settled_turn(pages, early, "answered")
+        terminal_ms = (time.monotonic() - started) * 1000
+        final = settled_turn(
+            pages, early, "answered",
+            timing=(f"; first finding {first_ms:.1f} ms, gate released {released_ms:.1f} ms, "
+                    f"terminal observed {terminal_ms:.1f} ms after submit"),
+        )
         if find("inbox-qa-stop") is not None:
             return None
-        citation = sources_ready(expanded=True)
-        if citation is None or citation.name != citation_name:
+        citation = sources_ready(final["turn_id"], expanded=True)
+        if citation is None or citation_details(citation) != early_citation:
             return None
         count = len(final["findings"])
-        require(all(find(f"chat-citation-{i}") is not None for i in range(count))
-                and find(f"chat-citation-{count}") is None, "drawer citations do not match the canonical exchange")
+        require(count == 1 and find_citation(final["turn_id"], 1) is None,
+                "drawer citations do not match the single canonical Gateway observation")
         return final
 
     final = wait_for(completed_frame, app, "completion in the same drawer", timeout=12)
     completion_ms = round((time.monotonic() - started) * 1000, 1)
+    subprocess.run(["scrot", "--overwrite", str(output / "completed-sources.png")], check=True, timeout=5)
+    button(SOURCES_BACK, "Back to reply", timeout=4)
+
+    def completed_reply():
+        if sources_ready(final["turn_id"], expanded=False) is None or not all(
+            message_time(message) for message in ("question", "answer")
+        ):
+            return None
+        if any(screen_bounds(find(key), atspi) is None
+               for key in ("inbox-qa-response-time", CONTEXT_METER)):
+            return None
+        return True
+
+    wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "completed-turn.png")], check=True, timeout=5)
 
-    submit(MEMORY_QUESTION)
+    metric_started = submit(MEMORY_QUESTION)
+    _, metric_companion, _, _ = wait_for(
+        lambda: first_frame(2, metric_started, expanded=False), app,
+        "first generated memory finding at the worker barrier", timeout=16, interval=0.03,
+    )
+    require(metric_companion == companion, "the companion changed while producing the metric reply")
+    release_gate(metric_companion, worker)
 
     def grounded_memory(*, expanded):
-        admitted = [row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]
+        records = read_journal(journal)
+        admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
         if len(admitted) < 2:
             return None
         require(len(admitted) == 2, "the GUI submitted more than one metric turn")
-        turn = admitted[-1]
+        pages = event_pages(records, admitted[-1]["turn_id"])
+        if not pages or pages[-1]["state"] not in TERMINAL:
+            return None
+        turn = pages[-1]
         sample = turn["memory_observation"]
         require(turn["turn_id"] != final["turn_id"] and turn["state"] == "answered"
                 and len(turn["findings"]) == 1 and sample is not None,
                 "the metric did not resolve to one frozen memory observation")
         whole, tenths = divmod(sample["value"], 10)
-        answer = find("chat-message-inbox-qa-answer")
-        if answer is None:
-            return None
         expected_text = f"The API host memory usage is {whole}.{tenths}%."
-        expected_citation = f"Host metric: API host memory usage · {sample['observed_at']}"
-        if not any(
-            node.name == expected_text and screen_bounds(node, atspi) is not None
-            for node in descendants(answer)
-        ):
+        sources = sources_ready(turn["turn_id"], expanded=expanded)
+        if sources is None:
             return None
-        sources = sources_ready(expanded)
-        if sources is None or (expanded and sources.name != expected_citation):
-            return None
-        require(find("chat-citation-1") is None and find("inbox-qa-stop") is None,
+        if expanded:
+            observation = ("API host memory usage", expected_text, f"Observed {sample['observed_at']}")
+            if citation_details(sources) != observation:
+                return None
+            require(find("inbox-qa-sources-group-Host metric") is not None,
+                    "the memory observation was not grouped as a host metric")
+        else:
+            answer = find("chat-message-inbox-qa-answer")
+            allowed_text = (expected_text, "Here is the current status. " + expected_text,
+                            "Here are the current checks. " + expected_text)
+            if answer is None or not any(
+                node.name in allowed_text and screen_bounds(node, atspi) is not None
+                for node in descendants(answer)
+            ):
+                return None
+        require(find_citation(turn["turn_id"], 1) is None and find("inbox-qa-stop") is None,
                 "the completed memory answer showed unrelated evidence or an unfinished turn")
         return sample
 
     wait_for(lambda: grounded_memory(expanded=False), app,
              "grounded memory reading with collapsed Sources", timeout=16)
+    subprocess.run(["scrot", "--overwrite", str(output / "grounded-memory.png")], check=True, timeout=5)
     button(SOURCES_TOGGLE)
     memory = wait_for(lambda: grounded_memory(expanded=True), app,
                       "grounded memory reading and its original timestamp", timeout=4)
-    subprocess.run(["scrot", "--overwrite", str(output / "grounded-memory.png")], check=True, timeout=5)
+    subprocess.run(["scrot", "--overwrite", str(output / "grounded-memory-sources.png")], check=True, timeout=5)
+    button(SOURCES_BACK, "Back to reply", timeout=4)
+    wait_for(lambda: grounded_memory(expanded=False), app, "memory reply restored after Sources", timeout=8)
 
-    submit(SUMMARY_QUESTION)
-    wait_for(lambda: first_frame(3, expanded=False), app,
-             "a separate Running turn with collapsed Sources", timeout=16)
-    button(SOURCES_TOGGLE)
-    pending, cancel_companion, cancel_citation_name = wait_for(
-        lambda: first_frame(3, expanded=True), app,
-        "a separate Running turn with its first citation", timeout=4,
+    def transcript_shows(question, *, hidden_arrow=None):
+        message = find("chat-message-inbox-qa-question")
+        if message is None or hidden_arrow is not None and find(hidden_arrow) is not None:
+            return None
+        return next((node for node in descendants(message)
+                     if node.name == question and screen_bounds(node, atspi) is not None), None)
+
+    button(PREVIOUS_EXCHANGE, "Previous exchange", timeout=12)
+    wait_for(lambda: transcript_shows(GATEWAY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
+             app, "oldest readiness exchange with the previous arrow hidden", timeout=8)
+    wait_for(lambda: focused_button(NEXT_EXCHANGE, "Next exchange"), app,
+             "keyboard focus on the newer arrow at the oldest exchange", timeout=8)
+    button(SOURCES_TOGGLE, timeout=8)
+    previous_source = wait_for(lambda: sources_ready(final["turn_id"], expanded=True),
+                               app, "previous exchange with its original source", timeout=8)
+    require(citation_details(previous_source) == early_citation,
+            "history replaced the previous exchange's original citation")
+    subprocess.run(["scrot", "--overwrite", str(output / "previous-exchange-sources.png")], check=True, timeout=5)
+    wait_for(lambda: focused_button(SOURCES_BACK, "Back to reply"), app,
+             "keyboard focus on Back to reply", timeout=8)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
+    wait_for(lambda: transcript_shows(GATEWAY_QUESTION, hidden_arrow=PREVIOUS_EXCHANGE),
+             app, "oldest readiness reply restored after Sources", timeout=8)
+    wait_for(lambda: focused_button(SOURCES_TOGGLE), app,
+             "focus restored to the original source trigger", timeout=8)
+    subprocess.run(["scrot", "--overwrite", str(output / "previous-exchange.png")], check=True, timeout=5)
+
+    def focused_next_exchange():
+        focused = focused_button(NEXT_EXCHANGE, "Next exchange")
+        if focused is not None:
+            return focused
+        arrow = find(NEXT_EXCHANGE, label="Next exchange", button=True)
+        if screen_bounds(arrow, atspi) is not None:
+            require(arrow.queryComponent().grabFocus(), "the next exchange arrow rejected accessible focus")
+        return None
+
+    # Space activates the focused native control. Return is reserved for a default action.
+    wait_for(focused_next_exchange, app, "keyboard focus on the newer exchange arrow", timeout=8)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "space"], check=True, timeout=5)
+    wait_for(lambda: transcript_shows(MEMORY_QUESTION, hidden_arrow=NEXT_EXCHANGE),
+             app, "latest memory exchange with the next arrow hidden", timeout=8)
+    require(len([row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]) == 2,
+            "browsing the transcript submitted another turn")
+
+    cancel_started = submit(GATEWAY_QUESTION)
+    _, _, toggle, _ = wait_for(lambda: first_frame(3, cancel_started, expanded=False), app,
+                               "a separate Running turn with collapsed Sources", timeout=16, interval=0.03)
+    require(toggle.queryAction().doAction(0), "Fleetworks could not activate Sources")
+    pending, cancel_companion, citation, position = wait_for(
+        lambda: first_frame(3, cancel_started, expanded=True), app,
+        "a separate Running turn with its first citation", timeout=4, interval=0.03,
     )
+    cancel_citation = citation_details(citation)
     require(cancel_companion == companion and pending["turn_id"] != final["turn_id"],
             "Stop used a different companion or the completed turn")
-    position = wait_for(lambda: screen_bounds(find("inbox-qa-stop", button=True), atspi), app,
-                        "enabled Stop on the held turn", timeout=2)
-    subprocess.run(["scrot", "--overwrite", str(output / "before-stop.png")], check=True, timeout=5)
     x, y, width, height = position
     subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2), "click", "1"],
                    check=True, timeout=5)
@@ -488,13 +704,193 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         require(stopped[0]["state"] == "canceled" and stopped[0]["cursor"] == canceled["cursor"]
                 and canceled["cursor"] == pending["cursor"] + 1,
                 "Stop did not add exactly one terminal cursor to the held turn")
-        citation = sources_ready(expanded=True)
-        if citation is None or citation.name != cancel_citation_name:
+        citation = sources_ready(canceled["turn_id"], expanded=True)
+        if citation is None or citation_details(citation) != cancel_citation:
             return None
         return canceled
 
     canceled = wait_for(canceled_frame, app, "the retained canceled turn after clicking Stop", timeout=12)
+    subprocess.run(["scrot", "--overwrite", str(output / "canceled-sources.png")], check=True, timeout=5)
+    button(SOURCES_BACK, "Back to reply", timeout=4)
+
+    def stopped_reply():
+        answer = find("chat-message-inbox-qa-answer")
+        if answer is None or sources_ready(canceled["turn_id"], expanded=False) is None:
+            return None
+        return next((node for node in descendants(answer)
+                     if node.name == "Stopped" and screen_bounds(node, atspi) is not None), None)
+
+    wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
+
+    # A greeting has the 30-second conversational deadline and holds on its first draft
+    # delta. Keep the trace journey outside the short operational evidence window.
+    trace_admissions = 4
+    trace_started = submit(TRACE_QUESTION)
+
+    def held_conversation():
+        held = held_turn(trace_admissions, trace_started, "conversational Writing")
+        if held is None or transcript_shows(TRACE_QUESTION) is None:
+            return None
+        brain = thinking_control()
+        answer = find("chat-message-inbox-qa-answer")
+        if brain is None or answer is None or not any(
+            node.name == "Draft · unverified" and screen_bounds(node, atspi) is not None
+            for node in descendants(answer)
+        ):
+            return None
+        page, companion = held
+        return page, companion, brain
+
+    def context_usage(node, label):
+        if screen_bounds(node, atspi) is None or node.name != label:
+            return None
+        value = node.queryValue()
+        used, window = value.currentValue, value.maximumValue
+        require(window in (512, 800) and 0 < used <= window and int(used) == used,
+                f"{label} has invalid usage {used} of {window} tokens")
+        return {"input_tokens": int(used), "window_tokens": int(window)}
+
+    def visible_trace(*, running):
+        keys = {TRACE_CONTENT, TRACE_BACK, "inbox-qa-trace-text", CONTEXT_METER, COMPOSER}
+        buttons = {TRACE_BACK}
+        if running:
+            keys.add("inbox-qa-stop")
+            buttons.add("inbox-qa-stop")
+        nodes = find_many(keys, buttons)
+        if all(screen_bounds(nodes.get(key), atspi) is not None for key in keys):
+            return context_usage(nodes[CONTEXT_METER], "Thinking context window")
+        return None
+
+    trace_early, trace_companion, brain = wait_for(
+        held_conversation, app, "timed Thinking control with the held conversational draft", timeout=16,
+    )
+    require(trace_companion == companion and not trace_early["findings"],
+            "the trace fixture switched companion or acquired operational evidence")
+    thinking_label = brain.name
+    require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
+    thinking_usage = wait_for(lambda: visible_trace(running=True), app,
+                              "Thinking meter, Stop and composer on the same frame", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "thinking-trace-while-writing.png")],
+                   check=True, timeout=5)
+    button(TRACE_BACK, "Back to transcript", timeout=4)
+    wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
+             "focus returned to the timed Thinking control", timeout=4)
+    _, _, brain = wait_for(held_conversation, app, "held draft restored after the trace", timeout=4)
+    require(brain.queryAction().doAction(0), "Fleetworks could not reopen the Thinking trace")
+    require(wait_for(lambda: visible_trace(running=True), app, "reopened Thinking meter", timeout=4)
+            == thinking_usage, "Thinking usage changed when reopening the same trace")
+    release_gate(trace_companion, worker)
+    trace_released_ms = round((time.monotonic() - trace_started) * 1000, 1)
+
+    def completed_trace():
+        pages = event_pages(read_journal(journal), trace_early["turn_id"])
+        if not pages or pages[-1]["state"] not in TERMINAL:
+            return None
+        elapsed_ms = (time.monotonic() - trace_started) * 1000
+        final_trace = settled_turn(
+            pages, trace_early, "answered",
+            timing=f"; trace gate released at {trace_released_ms} ms, terminal observed at {elapsed_ms:.1f} ms",
+        )
+        if find("inbox-qa-stop") is not None:
+            return None
+        usage = visible_trace(running=False)
+        if usage is not None:
+            require(usage == thinking_usage, "Writing completion replaced the open Thinking usage")
+            return final_trace
+        return None
+
+    wait_for(completed_trace, app, "Thinking meter retained after Writing completes", timeout=12)
+    button(TRACE_BACK, "Back to transcript", timeout=4)
+    wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
+             "accepted timed Thinking control restored after completion", timeout=4)
+    writing_usage = wait_for(lambda: context_usage(find(CONTEXT_METER), "Model context window"),
+                             app, "Writing usage restored on return to the reply", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "writing-context-after-trace.png")],
+                   check=True, timeout=5)
+
+    def settle_followup(question, expected_admissions):
+        def turn_page(*, terminal=False):
+            records = read_journal(journal)
+            admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
+            if len(admitted) < expected_admissions:
+                return None
+            require(len(admitted) == expected_admissions, "a Next activation submitted two turns")
+            pages = event_pages(records, admitted[-1]["turn_id"])
+            if not pages:
+                return None
+            page = pages[-1]
+            if page["state"] in TERMINAL:
+                return page if find("inbox-qa-stop") is None else None
+            if not terminal and thinking_control() is not None:
+                return page
+            return None
+
+        wait_for(lambda: transcript_shows(question), app, f"submitted question {question}", timeout=20)
+        page = wait_for(turn_page, app, f"accepted Writing or terminal state for {question}", timeout=22)
+        if page["state"] not in TERMINAL:
+            # Comparisons keep their provisional evidence private until publication. Release
+            # the isolated worker once the visible Planning receipt confirms Writing started.
+            release_gate(companion, worker)
+            page = wait_for(lambda: turn_page(terminal=True), app, f"terminal turn for {question}", timeout=22)
+        return page
+
+    def ready_next_link(index):
+        node = find(f"inbox-qa-next-{index}", label=NEXT_PROMPTS[index])
+        if (screen_bounds(node, atspi) is not None and node.getRole() == atspi.ROLE_LINK
+                and node.getState().contains(atspi.STATE_ENABLED)):
+            return node
+        return None
+
+    next_evidence = []
+    for index, prompt in enumerate(NEXT_PROMPTS):
+        # Recreate the same initiating question before choosing each independent route.
+        origin_count = trace_admissions + 1 + 2 * index
+        submit(SEARCH_QUESTION)
+        origin = settle_followup(SEARCH_QUESTION, origin_count)
+        require(origin["state"] == "answered" and origin["findings"],
+                "the originating diagnostic lacked a verified answer and source")
+        for route_index in range(len(NEXT_PROMPTS)):
+            wait_for(lambda: ready_next_link(route_index), app, NEXT_PROMPTS[route_index], timeout=8)
+        subprocess.run(["scrot", "--overwrite", str(output / f"next-options-{index}.png")], check=True, timeout=5)
+
+        draft = "My unsent question about the workstation."
+        enter_draft(draft)
+        link = wait_for(lambda: ready_next_link(index), app, prompt, timeout=8)
+        if index == 0:
+            x, y, width, height = screen_bounds(link, atspi)
+            subprocess.run(
+                ["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                 "click", "--repeat", "2", "--delay", "30", "1"],
+                check=True, timeout=5,
+            )
+        else:
+            require(link.queryComponent().grabFocus(), "Next link rejected accessible focus")
+
+            def focused_link():
+                node = ready_next_link(index)
+                if node is not None and node.getState().contains(atspi.STATE_FOCUSED):
+                    return node
+                return None
+
+            wait_for(focused_link, app, "keyboard focus on the historical Next link", timeout=5)
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
+
+        followup = settle_followup(prompt, origin_count + 1)
+        require(followup["turn_id"] != origin["turn_id"], "Next reused the originating turn")
+        if index == 0:
+            require(followup["state"] == "answered" and followup["findings"],
+                    "the readiness Next link did not return a verified observation")
+        else:
+            require(followup["state"] in {"answered", "insufficient_context"},
+                    "the historical Next link did not report the scoped coverage")
+        verify_draft(draft)
+        next_evidence.append({
+            "prompt": prompt, "activation": "pointer_double_click" if index == 0 else "keyboard",
+            "state": followup["state"], "findings": len(followup["findings"]), "draft_preserved": True,
+        })
+        subprocess.run(["scrot", "--overwrite", str(output / f"next-reply-{index}.png")], check=True, timeout=5)
+
     require_no_seed()
     receipts = [row["transport_attestation"] for row in read_journal(journal) if "transport_attestation" in row]
     require(len(receipts) == 1, "Expected one actual packaged companion handshake")
@@ -502,19 +898,26 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "runtime": receipts[0]["transport"], "transport_attestation": receipts[0],
         "target": digests["target"], "source_sha": digests["source_sha"],
         "graphical": "x11", "first_citation_while_running": True,
-        "assistant_open_paths": ["inbox_toolbar", "workstation_status"],
+        "assistant_open_paths": ["inbox_toolbar"], "inbox_closed_and_reopened": True,
         "focused_editable_and_exact_typed_text": True,
         "typed_question_verification": "x11_clipboard",
         "sources_default_collapsed": True, "sources_retained_after_completion": True,
         "sources_retained_after_cancel": True,
+        "transcript_previous_and_next": True,
+        "transcript_boundary_arrows_hidden": True, "message_times_visible": True,
+        "response_duration_and_context_visible": True,
+        "thinking_trace_while_writing": thinking_label,
+        "thinking_context": thinking_usage, "writing_context": writing_usage,
+        "next_route_journeys": next_evidence,
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],
         "stop_while_running": True, "cancelled_terminal_state": canceled["state"],
         "cancelled_terminal_events": canceled["terminal_events"],
         "finding_count": len(final["findings"]), "duplicate_findings": 0,
-        "first_finding_ms": first_ms, "completion_ms": completion_ms,
+        "first_finding_ms": first_ms, "gate_release_ms": released_ms, "completion_ms": completion_ms,
         "grounded_memory": memory,
-        "startup_actor_validated_rows": BUNDLED_ACTOR_ROWS, "startup_actor_seed_accepted": False,
+        "startup_waited_for_entry": True,
+        "manual_actor_validated_rows": BUNDLED_ACTOR_ROWS, "actor_seed_accepted": False,
     }
     (output / "streaming.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result))
@@ -545,7 +948,8 @@ def main():
         runtime = home / "run"
         runtime.mkdir(mode=0o700)
         worker, pointer, digests = install_gated_pack(home, args)
-        proxy, journal = companion_proxy(home, args.app)
+        has_bundled_pack = bundled_inbox_worker(args.app, digests) is not None
+        proxy, journal = companion_proxy(home, args.app, pointer if has_bundled_pack else None)
         environment = {**os.environ, "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
                        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state")}
@@ -556,7 +960,8 @@ def main():
         with subprocess.Popen([str(args.app.resolve() / "bin/fleetworks-desktop"), "--diagnostic",
                                "--local-backend-bin", str(proxy)], env=environment) as app:
             try:
-                test_window(app, pyatspi.Registry, pyatspi, home, worker, pointer, digests, journal, output)
+                test_window(app, pyatspi.Registry, pyatspi, home, worker,
+                            None if has_bundled_pack else pointer, digests, journal, output)
             except Exception as error:
                 try:
                     retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)

@@ -1,6 +1,6 @@
 # Fleetworks agent orientation
 
-Fleetworks comprises a Rune macOS/Linux x86-64 API client, an Embedded companion, an operator-managed Distributed Linux backend (direct Docker Compose), and the React Native Web desktop. Venture, the six terminal clients, and legacy `argos` are retired. Six native sidebar destinations share deployment resources or registered activity; select the brand avatar for Workstation Status and the sidebar for Settings (`Settings → Connection` switches backends).
+Fleetworks comprises a Rune macOS/Linux x86-64 API client, an Embedded companion, an operator-managed Distributed Linux backend (direct Docker Compose), and the React Native Web desktop. Venture, the six terminal clients, and legacy `argos` are retired. Five native sidebar destinations share deployment resources or registered activity; select the brand avatar for Workstation Status and the sidebar for Settings (`Settings → Connection` switches backends).
 
 ## Backends and pairing
 

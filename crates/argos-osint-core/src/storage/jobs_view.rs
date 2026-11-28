@@ -6,7 +6,7 @@
 //! written with [`set_job_meta`]; unknown timing stays `None`
 //! ("Unavailable"), never zero-filled. Visibility follows
 //! `job_cleanup::eligible`: created inside the 72-hour execution window and
-//! not retired.
+//! not retired. A pending individual delete stays visible for recovery.
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -21,8 +21,9 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 use crate::jobs_view::{task_label, AttemptRow, JobCounts, JobDetail, JobFilter, JobRow, TaskRow};
 
 /// Visible jobs (alias-free; `$cutoff` bound by the caller).
-pub(crate) const ELIGIBLE: &str = "created_at >= <datetime>$cutoff \
-    AND !record::exists(type::record('job_retirement', record::id(id)))";
+pub(crate) const ELIGIBLE: &str = "((created_at >= <datetime>$cutoff \
+    AND !record::exists(type::record('job_retirement', record::id(id)))) \
+    OR type::record('job_retirement', record::id(id)).reason = 'operator_delete_pending')";
 
 // Keep the running stack reachable even when active work/history fills the page.
 const RANK: &str = "IF kind = 'service' AND state = 'running' AND operation IN ['api_server', 'web_server'] { -1 } \
@@ -390,7 +391,9 @@ pub struct ActivityJobRow {
     pub activity_actions_available: bool,
     pub status_only: bool,
     pub can_cancel: bool,
+    pub can_stop: bool,
     pub can_retry: bool,
+    pub can_delete: bool,
     pub action_reason_code: String,
 }
 
@@ -451,7 +454,7 @@ struct ActivityPrivacy {
 
 pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
     let mut job = row(raw);
-    // A retry/cancel grant and durable action association are independent of
+    // Action grants and durable action association are independent of
     // membership. The activity reader cannot assert either one.
     job.cancellable = false;
     if !private {
@@ -473,7 +476,9 @@ pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
         activity_actions_available: false,
         status_only: !private,
         can_cancel: false,
+        can_stop: false,
         can_retry: false,
+        can_delete: false,
         action_reason_code: "durable_action_not_enabled".into(),
     }
 }
@@ -640,6 +645,59 @@ pub async fn activity_job_counts(
         }
     }
     Ok(counts)
+}
+
+/// Name data for a private job in the registered workstation's running cohort.
+#[derive(SurrealValue)]
+#[non_exhaustive]
+pub struct RunningActivityJob {
+    pub job_id: String,
+    pub title: String,
+    pub operation: String,
+}
+
+/// Read the scoped running total and a bounded page of permitted names from one snapshot.
+pub async fn running_activity_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    limit: usize,
+) -> Result<(u64, Vec<RunningActivityJob>)> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let matched = format!(
+        "parent = NONE AND kind != 'service' AND state = 'running' AND {ELIGIBLE} AND ({})",
+        activity_membership()
+    );
+    let query = format!(
+        "SELECT VALUE count() FROM job WHERE {matched} GROUP ALL;
+         SELECT record::id(id) AS job_id,
+           IF string::len(title) <= 256 {{ title }} ELSE {{ '' }} AS title,
+           IF string::len(operation) <= 256 {{ operation }} ELSE {{ '' }} AS operation, updated_at
+         FROM job WHERE {matched} AND ({}) ORDER BY updated_at DESC, job_id LIMIT $limit;",
+        activity_private()
+    );
+    let committed = run_tx(db, RetryPolicy::default(), |tx| {
+        let query = query.clone();
+        async move {
+            let mut response = run(
+                &tx,
+                tx.query(query)
+                    .bind(("activity_scope", authority_scope.to_owned()))
+                    .bind(("activity_deployment", scope.deployment_id.clone()))
+                    .bind(("activity_node", scope.workstation_id.clone()))
+                    .bind(("cutoff", cutoff(Utc::now())))
+                    .bind(("limit", limit.clamp(1, 200) as i64)),
+            )
+            .await?;
+            let counts: Vec<i64> = take(&mut response, 0)?;
+            let rows: Vec<RunningActivityJob> = take(&mut response, 1)?;
+            Ok((counts.first().copied().unwrap_or_default(), rows))
+        }
+    })
+    .await?;
+    let (count, rows) = committed.value;
+    Ok((u64::try_from(count)?, rows))
 }
 
 /// Count failed top-level workstation jobs which finished in the 24 hours ending at `at`.

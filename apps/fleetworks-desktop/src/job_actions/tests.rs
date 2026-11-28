@@ -4,6 +4,9 @@ use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use rune::Env;
+use rune::Key;
+use rune::KeyEvent;
+use rune::Mods;
 use rune::Runtime;
 
 use super::JobAction;
@@ -30,6 +33,8 @@ fn fixture() -> State {
         Permission::ReadWorkstationActivity,
         Permission::CancelJob,
         Permission::RetryJob,
+        Permission::StopJob,
+        Permission::DeleteJob,
     ];
     state.connection.capabilities = Some(capabilities);
     let registration = RegistrationReceipt::new(
@@ -56,6 +61,8 @@ fn fixture() -> State {
         operation: "atlas_cycle".into(),
         state: "queued".into(),
         phase: "queued".into(),
+        active_since: String::new(),
+        finished_at: String::new(),
         progress_done: None,
         progress_total: None,
         error_summary: String::new(),
@@ -64,6 +71,8 @@ fn fixture() -> State {
         status_only: false,
         can_cancel: true,
         can_retry: false,
+        can_stop: false,
+        can_delete: false,
         action_reason_code: "supported".into(),
     };
     state.backend.jobs = Load::Ready(ActivityJobs {
@@ -102,25 +111,28 @@ fn reply(state: &mut State, intent: &Intent) {
                 Ok((confirmation, request)),
             );
         }
-        Intent::PostJobAction { action } => state.complete_job_action(
-            state.job_actions.revision(),
-            Ok(JobActionResponse {
-                done: *action == JobAction::Cancel,
-                requeued: u64::from(*action == JobAction::Retry),
-                receipt: JobActionReceipt {
-                    action_id: "synthetic-action-receipt".into(),
-                    job_id: "synthetic-job".into(),
-                    action: *action,
-                    state: if *action == JobAction::Cancel {
-                        "cancelled"
-                    } else {
-                        "queued"
-                    }
-                    .into(),
-                    affected_tasks: 1,
-                },
-            }),
-        ),
+        Intent::PostJobAction { action } => {
+            let lifecycle = match action {
+                JobAction::Cancel => "cancelled",
+                JobAction::Retry => "queued",
+                JobAction::Stop => "cancelled",
+                JobAction::Delete => "deleted",
+            };
+            state.complete_job_action(
+                state.job_actions.revision(),
+                Ok(JobActionResponse {
+                    done: *action != JobAction::Retry,
+                    requeued: u64::from(*action == JobAction::Retry),
+                    receipt: JobActionReceipt {
+                        action_id: "synthetic-action-receipt".into(),
+                        job_id: "synthetic-job".into(),
+                        action: *action,
+                        state: lifecycle.into(),
+                        affected_tasks: u64::from(*action != JobAction::Delete),
+                    },
+                }),
+            );
+        }
         _ => {}
     }
 }
@@ -135,6 +147,12 @@ fn queued_state_does_not_grant_an_action_without_server_availability_and_permiss
     assert!(state.job_actions.confirmation.is_none());
     if let Load::Ready(detail) = &mut state.backend.detail {
         detail.job.can_cancel = true;
+        detail.job.state = "running".into();
+    }
+    state.preview_job_action(JobAction::Cancel);
+    assert!(state.job_actions.confirmation.is_none());
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.state = "queued".into();
     }
     state
         .connection
@@ -151,42 +169,167 @@ fn queued_state_does_not_grant_an_action_without_server_availability_and_permiss
     assert!(state.intents.is_empty());
 }
 
-#[test]
-fn legacy_cancel_handler_requires_confirmation_while_native_jobs_remains_read_only() {
+fn job_fixture(job_state: &str) -> State {
     let mut state = fixture();
-    state.preview_job_action(JobAction::Cancel);
-    assert!(state.job_actions.confirmation.is_some());
-    assert!(!state
-        .intents
-        .iter()
-        .any(|intent| matches!(intent, Intent::PostJobAction { .. })));
-    state.confirm_job_action();
-    assert!(matches!(state.job_actions.response, Load::Ready(_)));
-    assert!(
-        matches!(&state.backend.detail,Load::Ready(detail) if detail.job.state=="queued"),
-        "a receipt does not optimistically overwrite the authoritative job row"
-    );
-    let mut runtime = Runtime::new(
-        state,
-        app::view,
-        (1180.0, 780.0),
-        Env {
-            system_dark: true,
-            scale: 1.0,
-        },
-    );
-    runtime.frame(0.0);
-    for key in [
-        "job-cancel-preview",
-        "job-retry-preview",
-        "job-action-confirm",
-    ] {
-        assert!(
-            runtime.find(key).is_none(),
-            "queued job fixture exposes neither retired cancel nor retry controls ({key})"
-        );
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.state = job_state.into();
+        detail.job.can_cancel = job_state == "queued";
+        detail.job.can_stop = job_state == "running";
+        detail.job.can_delete = matches!(job_state, "completed" | "failed");
     }
-    assert!(runtime.accessibility_json().to_string().contains("queued"));
+    state.scoped_logs.rows.push(
+        serde_json::from_value(serde_json::json!({
+            "id": "synthetic-job-event",
+            "ts": "2026-11-12T12:00:00Z",
+            "severity": "info",
+            "app": "atlas",
+            "event_type": "phase",
+            "message": "Synthetic operational summary",
+            "job_id": "synthetic-job",
+            "task_id": "",
+            "attempt_id": "",
+            "run_id": "",
+        }))
+        .expect("synthetic scoped log summary"),
+    );
+    state
+}
+
+#[test]
+fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() {
+    const CONFIRM: &str = "job-action-confirm";
+    const KEEP: &str = "job-action-keep";
+    for (job_state, action, preview, receipt) in [
+        (
+            "queued",
+            JobAction::Cancel,
+            "job-cancel-preview",
+            "Job cancelled",
+        ),
+        (
+            "running",
+            JobAction::Stop,
+            "job-stop-preview",
+            "Job stopped",
+        ),
+        (
+            "completed",
+            JobAction::Delete,
+            "job-delete-preview",
+            "Job and logs deleted",
+        ),
+    ] {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                job_fixture(job_state),
+                app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.reduced_motion = true;
+            let mut clock = 0.0;
+            runtime.frame(clock);
+            for key in [
+                "job-cancel-preview",
+                "job-stop-preview",
+                "job-delete-preview",
+            ] {
+                assert_eq!(runtime.find(key).is_some(), key == preview);
+            }
+            assert!(runtime.find(CONFIRM).is_none());
+            assert!(runtime.find("job-retry-preview").is_none());
+
+            click(&mut runtime, preview, &mut clock);
+            assert!(runtime.state.intents.is_empty());
+            assert!(runtime.find(preview).is_none());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(KEEP)
+                    && element.label.as_deref() == Some("Keep job")
+                    && element.focused
+            }));
+            if action == JobAction::Delete {
+                assert!(runtime.accessibility_json().to_string().contains(
+                    "This permanently removes the job, its child jobs, and their stored logs."
+                ));
+            }
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            clock += 1.0 / 60.0;
+            runtime.frame(clock);
+            assert!(runtime.find(CONFIRM).is_none());
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some(preview) && element.focused }));
+            assert!(runtime.state.intents.is_empty());
+
+            click(&mut runtime, preview, &mut clock);
+            click(&mut runtime, CONFIRM, &mut clock);
+            assert!(matches!(runtime.state.job_actions.response, Load::Ready(_)));
+            assert!(runtime.find(preview).is_none());
+            assert!(runtime.find(CONFIRM).is_none());
+            assert!(runtime.find("job-action-receipt").is_some());
+            assert!(runtime.accessibility_json().to_string().contains(receipt));
+            assert_eq!(
+                runtime.state.intents.iter().filter(|intent| {
+                    matches!(intent, Intent::PostJobAction { action: posted } if *posted == action)
+                }).count(),
+                1
+            );
+            if action == JobAction::Delete {
+                assert!(runtime.state.backend.selected_job.is_none());
+                assert!(matches!(runtime.state.backend.detail, Load::Idle));
+                assert!(runtime.state.scoped_logs.rows.is_empty());
+                assert!(runtime.find("activity-job-synthetic-job").is_none());
+                assert!(runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some("job-action-receipt") && element.focused
+                }));
+            } else {
+                assert!(
+                    matches!(&runtime.state.backend.detail, Load::Ready(detail) if detail.job.state == job_state),
+                    "the receipt leaves the authoritative job row for refresh"
+                );
+                if action == JobAction::Stop {
+                    assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn permanent_delete_confirmation_is_fenced_by_permission_and_private_terminal_availability() {
+    let mut state = job_fixture("completed");
+    let Load::Ready(detail) = &mut state.backend.detail else {
+        panic!("job detail")
+    };
+    detail.job.private_details_available = false;
+    state.preview_job_action(JobAction::Delete);
+    assert!(state.job_actions.confirmation.is_none());
+    let Load::Ready(detail) = &mut state.backend.detail else {
+        panic!("job detail")
+    };
+    detail.job.private_details_available = true;
+    state.preview_job_action(JobAction::Delete);
+    assert!(state.job_actions.confirmation.is_some());
+
+    state
+        .connection
+        .capabilities
+        .as_mut()
+        .expect("fixture capabilities")
+        .permissions
+        .retain(|permission| *permission != Permission::DeleteJob);
+    state.confirm_job_action();
+    assert!(state.job_actions.confirmation.is_none());
+    assert!(state.intents.is_empty());
+    assert!(state.backend.selected_job.is_some());
+    assert_eq!(state.scoped_logs.rows.len(), 1);
 }
 
 fn click(runtime: &mut Runtime<State>, key: &str, clock: &mut f64) {
@@ -210,6 +353,7 @@ fn failed_retryable_job_exposes_confirmed_native_retry_flow() {
         detail.job.phase = "Failed".into();
         detail.job.can_cancel = false;
         detail.job.can_retry = true;
+        detail.job.can_delete = true;
     }
     let mut runtime = Runtime::new(
         state,
@@ -224,12 +368,14 @@ fn failed_retryable_job_exposes_confirmed_native_retry_flow() {
     runtime.frame(clock);
     assert!(
         runtime.find("job-cancel-preview").is_none(),
-        "retired native cancel action remains unexposed"
+        "failed jobs do not offer cancellation"
     );
     assert!(
         runtime.find("job-retry-preview").is_some(),
         "failed retryable job exposes native retry button"
     );
+
+    assert!(runtime.find("job-delete-preview").is_some());
 
     click(&mut runtime, "job-retry-preview", &mut clock);
     assert!(runtime.state.job_actions.confirmation.is_some());
@@ -241,6 +387,7 @@ fn failed_retryable_job_exposes_confirmed_native_retry_flow() {
     assert!(runtime.find("job-action-confirmation").is_some());
     assert!(runtime.find("job-action-confirm").is_some());
 
+    assert!(runtime.find("job-retry-preview").is_some());
     click(&mut runtime, "job-action-confirm", &mut clock);
     assert!(matches!(runtime.state.job_actions.response, Load::Ready(_)));
     assert!(runtime.find("job-action-receipt").is_some());
@@ -250,6 +397,114 @@ fn failed_retryable_job_exposes_confirmed_native_retry_flow() {
             action: JobAction::Retry
         }
     )));
+}
+
+#[test]
+fn actor_seed_retry_replaces_the_button_and_keeps_one_row_through_preparation() {
+    const RETRY: &str = "job-retry-preview";
+    const ROW: &str = "job-action-confirmation";
+    const CONFIRM: &str = "job-action-confirm";
+    const CANCEL: &str = "job-action-cancel";
+    let element = |runtime: &Runtime<State>, key: &str| {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .unwrap_or_else(|| panic!("expected {key}"))
+    };
+    for (size, operation) in [
+        ((1180.0, 780.0), "actor_seed"),
+        ((640.0, 480.0), "seed_actors"),
+    ] {
+        let mut state = fixture();
+        let Load::Ready(detail) = &mut state.backend.detail else {
+            panic!("fixture job detail");
+        };
+        detail.job.operation = operation.into();
+        detail.job.title = "Actor seed".into();
+        detail.job.state = "failed".into();
+        detail.job.can_cancel = false;
+        detail.job.can_retry = true;
+        state.fixture_effect = None;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            size,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        runtime.frame(clock);
+
+        click(&mut runtime, RETRY, &mut clock);
+        assert!(runtime.find(ROW).is_some());
+        assert!(runtime.find(RETRY).is_none());
+        let confirm = element(&runtime, CONFIRM);
+        let cancel = element(&runtime, CANCEL);
+        let copy = element(&runtime, "actor-seed-retry-copy");
+        assert_eq!(confirm.role, "button");
+        assert_eq!(confirm.label.as_deref(), Some("Confirm retry"));
+        assert_eq!(cancel.role, "button");
+        assert_eq!(cancel.label.as_deref(), Some("Cancel retry"));
+        assert!(confirm.text.is_none() && cancel.text.is_none());
+        assert!(confirm.focused);
+        assert!(copy.target[0] + copy.target[2] <= confirm.target[0]);
+        assert!(confirm.target[0] < cancel.target[0]);
+        assert_eq!(confirm.target[1], cancel.target[1]);
+        assert!(cancel.target[0] + cancel.target[2] <= size.0);
+
+        click(&mut runtime, CANCEL, &mut clock);
+        assert!(runtime.find(ROW).is_none());
+        assert!(element(&runtime, RETRY).focused);
+
+        click(&mut runtime, RETRY, &mut clock);
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        assert!(runtime.find(ROW).is_none());
+        assert!(element(&runtime, RETRY).focused);
+        assert!(runtime.state.intents.is_empty());
+
+        click(&mut runtime, RETRY, &mut clock);
+        click(&mut runtime, CONFIRM, &mut clock);
+        assert!(matches!(runtime.state.job_actions.response, Load::Loading));
+        assert!(runtime.find(ROW).is_some());
+        assert!(runtime.find(RETRY).is_none());
+        assert!(!element(&runtime, CONFIRM).focusable);
+        assert!(!element(&runtime, CANCEL).focusable);
+        assert_eq!(
+            runtime.state.intents,
+            [Intent::PrepareJobAction {
+                action: JobAction::Retry
+            }]
+        );
+
+        runtime.update(|state, _| {
+            state.fixture_effect = Some(reply);
+            reply(
+                state,
+                &Intent::PrepareJobAction {
+                    action: JobAction::Retry,
+                },
+            );
+        });
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        assert!(runtime.find(ROW).is_none());
+        assert!(runtime.find("job-action-receipt").is_some());
+        assert!(runtime.state.intents.iter().any(|intent| matches!(
+            intent,
+            Intent::PostJobAction {
+                action: JobAction::Retry
+            }
+        )));
+    }
 }
 
 #[test]
@@ -264,31 +519,43 @@ fn uncertain_job_action_replays_the_exact_request_identity() {
             reply(state, intent);
         }
     }
-    let mut state = fixture();
-    state.fixture_effect = Some(lose_response);
-    state.preview_job_action(JobAction::Cancel);
-    state.confirm_job_action();
-    let request_id = state
-        .job_actions
-        .attempt
-        .as_ref()
-        .expect("retained action")
-        .1
-        .request_id
-        .clone();
-    state.fixture_effect = Some(reply);
-    state.retry_exact_job_action();
-    assert_eq!(
-        state
+    for (job_state, action) in [
+        ("queued", JobAction::Cancel),
+        ("completed", JobAction::Delete),
+    ] {
+        let mut state = job_fixture(job_state);
+        state.fixture_effect = Some(lose_response);
+        state.preview_job_action(action);
+        state.confirm_job_action();
+        assert!(matches!(state.job_actions.response, Load::Failed(_)));
+        assert!(state.backend.selected_job.is_some());
+        assert_eq!(state.scoped_logs.rows.len(), 1);
+        let request_id = state
             .job_actions
             .attempt
             .as_ref()
-            .expect("same action")
+            .expect("retained action")
             .1
-            .request_id,
-        request_id
-    );
-    assert!(matches!(state.job_actions.response, Load::Ready(_)));
+            .request_id
+            .clone();
+        state.fixture_effect = Some(reply);
+        state.retry_exact_job_action();
+        assert_eq!(
+            state
+                .job_actions
+                .attempt
+                .as_ref()
+                .expect("same action")
+                .1
+                .request_id,
+            request_id
+        );
+        assert!(matches!(state.job_actions.response, Load::Ready(_)));
+        assert_eq!(
+            state.backend.selected_job.is_none(),
+            action == JobAction::Delete
+        );
+    }
 }
 
 #[test]

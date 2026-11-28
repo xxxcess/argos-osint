@@ -1,10 +1,12 @@
-//! Explicit actions over server-advertised queued/failed job availability.
+//! Confirmed actions over server-advertised job availability.
 
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::JOB_CANCEL_PATH;
+use fleetworks_contracts::JOB_DELETE_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
+use fleetworks_contracts::JOB_STOP_PATH;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -21,6 +23,8 @@ use crate::platform;
 pub enum JobAction {
     Cancel,
     Retry,
+    Stop,
+    Delete,
 }
 
 impl JobAction {
@@ -28,12 +32,16 @@ impl JobAction {
         match self {
             Self::Cancel => Permission::CancelJob,
             Self::Retry => Permission::RetryJob,
+            Self::Stop => Permission::StopJob,
+            Self::Delete => Permission::DeleteJob,
         }
     }
     fn route(self) -> &'static str {
         match self {
             Self::Cancel => JOB_CANCEL_PATH,
             Self::Retry => JOB_RETRY_PATH,
+            Self::Stop => JOB_STOP_PATH,
+            Self::Delete => JOB_DELETE_PATH,
         }
     }
 }
@@ -69,12 +77,40 @@ pub struct JobActionResponse {
     pub receipt: JobActionReceipt,
 }
 
+impl JobActionResponse {
+    fn matches(&self, confirmation: &JobActionConfirmation) -> bool {
+        if self.receipt.job_id != confirmation.job_id
+            || self.receipt.action != confirmation.action
+            || self.receipt.action_id.is_empty()
+        {
+            return false;
+        }
+        match confirmation.action {
+            JobAction::Cancel => {
+                self.done
+                    && self.requeued == 0
+                    && self.receipt.state == "cancelled"
+                    && self.receipt.affected_tasks == 1
+            }
+            JobAction::Retry => {
+                !self.done
+                    && self.requeued == 1
+                    && self.receipt.state == "queued"
+                    && self.receipt.affected_tasks == 1
+            }
+            JobAction::Stop => self.done && self.requeued == 0 && self.receipt.state == "cancelled",
+            JobAction::Delete => self.done && self.requeued == 0 && self.receipt.state == "deleted",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct JobActions {
     pub confirmation: Option<JobActionConfirmation>,
     pub attempt: Option<(JobActionConfirmation, JobActionRequest)>,
     pub response: Load<JobActionResponse>,
     pub message: Option<String>,
+    restore_jobs_focus: bool,
     pub(crate) revision: u64,
     pub(crate) request: Option<RequestTask>,
 }
@@ -85,6 +121,7 @@ impl JobActions {
     }
     pub(crate) fn invalidate_origin(&mut self) {
         self.confirmation = None;
+        self.restore_jobs_focus = false;
         self.request = None;
         self.revision = self.revision.wrapping_add(1);
         if self.attempt.is_some() && matches!(self.response, Load::Loading) {
@@ -119,8 +156,13 @@ impl State {
         let allowed = detail.activity_actions_available
             && detail.job.activity_actions_available
             && match action {
-                JobAction::Cancel => detail.job.can_cancel,
+                JobAction::Cancel => detail.job.state == "queued" && detail.job.can_cancel,
                 JobAction::Retry => detail.job.can_retry,
+                JobAction::Stop => detail.job.state == "running" && detail.job.can_stop,
+                JobAction::Delete => {
+                    matches!(detail.job.state.as_str(), "completed" | "failed")
+                        && detail.job.can_delete
+                }
             };
         if !allowed {
             return Some(
@@ -222,10 +264,33 @@ impl State {
         self.send_job_action();
     }
 
-    fn job_action_context_current(&self, confirmation: &JobActionConfirmation) -> bool {
+    fn job_action_binding_current(&self, confirmation: &JobActionConfirmation) -> bool {
         self.origin_revision == confirmation.origin_revision
             && self.registration.context.as_ref() == Some(&confirmation.context)
+    }
+
+    fn job_action_context_current(&self, confirmation: &JobActionConfirmation) -> bool {
+        self.job_action_binding_current(confirmation)
             && self.backend.selected_job.as_deref() == Some(confirmation.job_id.as_str())
+    }
+
+    pub(crate) fn job_delete_completed(&self) -> bool {
+        matches!(&self.job_actions.response, Load::Ready(value) if value.receipt.action == JobAction::Delete)
+            && self
+                .job_actions
+                .attempt
+                .as_ref()
+                .is_some_and(|(confirmation, _)| self.job_action_binding_current(confirmation))
+    }
+
+    pub(crate) fn restore_deleted_job_focus(&mut self, tx: &mut rune::Tx) {
+        if std::mem::take(&mut self.job_actions.restore_jobs_focus)
+            && self.page == crate::app::Page::Jobs
+            && self.backend.selected_job.is_none()
+        {
+            tx.scroll_into_view("job-action-receipt");
+            tx.focus("job-action-receipt", tx.focus_visible());
+        }
     }
 
     fn send_job_action(&mut self) {
@@ -287,22 +352,36 @@ impl State {
             return;
         };
         self.job_actions.response = match result {
-            Ok(response) if response.receipt.job_id == confirmation.job_id && response.receipt.action == confirmation.action
-                && !response.receipt.action_id.is_empty() && response.receipt.affected_tasks == 1
-                && match confirmation.action {
-                    JobAction::Cancel => response.done && response.requeued == 0 && response.receipt.state == "cancelled",
-                    JobAction::Retry => !response.done && response.requeued == 1 && response.receipt.state == "queued",
-                } => Load::Ready(response),
+            Ok(response) if response.matches(confirmation) => Load::Ready(response),
             Ok(_) => Load::Failed("Backend returned an unexpected action receipt; refresh the job before any new action".into()),
             Err(error) => Load::Failed(format!("Action outcome unconfirmed: {error}. Recheck this exact action or refresh the job.")),
         };
-        let id = confirmation.job_id.clone();
-        if matches!(self.job_actions.response, Load::Ready(_))
-            && self.backend.selected_job.as_deref() == Some(id.as_str())
+        if !matches!(self.job_actions.response, Load::Ready(_))
+            || !self.job_action_binding_current(confirmation)
         {
-            self.select_job(&id);
-            self.request_jobs(JobsEvent::Poll);
+            return;
         }
+        let action = confirmation.action;
+        let id = confirmation.job_id.clone();
+        let selected = self.backend.selected_job.as_deref() == Some(id.as_str());
+        match action {
+            JobAction::Delete => {
+                if selected {
+                    self.back_to_jobs();
+                    self.job_actions.restore_jobs_focus = true;
+                }
+                self.scoped_jobs.remove_deleted_job(&id);
+                if let Load::Ready(jobs) = &mut self.backend.jobs {
+                    jobs.rows.retain(|row| row.id != id);
+                }
+            }
+            JobAction::Stop if selected => {
+                self.backend_read(crate::backend::ReadRequest::JobDetail { id });
+            }
+            _ if selected => self.select_job(&id),
+            _ => return,
+        }
+        self.request_jobs(JobsEvent::Poll);
     }
 }
 
@@ -353,11 +432,12 @@ impl GatewayEffects {
                 .post(confirmation.action.route(), &request)
                 .await
                 .map_err(|error| error.to_string());
-            ui.update(move |state, _| {
+            ui.update(move |state, tx| {
                 if state.connection.epoch == epoch
                     && state.origin_revision == confirmation.origin_revision
                 {
                     state.complete_job_action(revision, result);
+                    state.restore_deleted_job_focus(tx);
                 }
             });
         });

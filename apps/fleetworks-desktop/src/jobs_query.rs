@@ -360,6 +360,14 @@ impl JobsQueryState {
         }
     }
 
+    pub(crate) fn remove_deleted_job(&mut self, id: &str) {
+        self.cancel_reads();
+        if let Some(page) = &mut self.page {
+            page.rows.retain(|row| row.id != id);
+        }
+        self.more.retain(|row| row.id != id);
+    }
+
     pub fn draft_edited(&mut self) {
         self.dirty = true;
     }
@@ -609,7 +617,7 @@ impl JobsQueryState {
             && DateTime::parse_from_rfc3339(&page.observed_at).is_ok()
             && page.rows.iter().all(|row| {
                 row.private_details_available != row.status_only
-                    && (!(row.can_cancel || row.can_retry)
+                    && (!(row.can_cancel || row.can_retry || row.can_stop || row.can_delete)
                         || row.private_details_available && row.activity_actions_available)
                     && (!row.status_only
                         || row.title.is_empty()

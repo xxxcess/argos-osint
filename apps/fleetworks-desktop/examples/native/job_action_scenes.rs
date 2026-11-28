@@ -5,6 +5,7 @@ use fleetworks_desktop::job_actions::JobAction;
 use fleetworks_desktop::job_actions::JobActionReceipt;
 use fleetworks_desktop::job_actions::JobActionRequest;
 use fleetworks_desktop::job_actions::JobActionResponse;
+use fleetworks_desktop::logs::LogStatus;
 use fleetworks_desktop::State;
 
 fn setup(state: &mut State, action: JobAction) {
@@ -15,14 +16,20 @@ fn setup(state: &mut State, action: JobAction) {
         .as_mut()
         .expect("synthetic permissions")
         .permissions
-        .extend([Permission::CancelJob, Permission::RetryJob]);
+        .extend([
+            Permission::CancelJob,
+            Permission::RetryJob,
+            Permission::StopJob,
+            Permission::DeleteJob,
+        ]);
     if let Load::Ready(detail) = &mut state.backend.detail {
         detail.job.operation = "atlas_cycle".into();
         detail.job.title = "Synthetic collection job".into();
-        detail.job.state = if action == JobAction::Cancel {
-            "queued"
-        } else {
-            "failed"
+        detail.job.state = match action {
+            JobAction::Cancel => "queued",
+            JobAction::Retry => "failed",
+            JobAction::Stop => "running",
+            JobAction::Delete => "completed",
         }
         .into();
         detail.job.phase = detail.job.state.clone();
@@ -30,12 +37,35 @@ fn setup(state: &mut State, action: JobAction) {
         detail.job.progress_total = None;
         detail.job.can_cancel = action == JobAction::Cancel;
         detail.job.can_retry = action == JobAction::Retry;
+        detail.job.can_stop = action == JobAction::Stop;
+        detail.job.can_delete = action == JobAction::Delete;
         detail.job.action_reason_code = "supported".into();
         detail.job.activity_actions_available = true;
         detail.activity_actions_available = true;
     }
     align_selected_row(state);
     state.backend.logs = Load::Idle;
+    if matches!(action, JobAction::Stop | JobAction::Delete) {
+        let message = if action == JobAction::Stop {
+            "Collection worker checkpoint recorded"
+        } else {
+            "Collection finished"
+        };
+        state.scoped_logs.status = LogStatus::Ready;
+        state.scoped_logs.rows = vec![serde_json::from_value(serde_json::json!({
+            "id": "synthetic-job-event",
+            "ts": "2026-01-01T00:00:00Z",
+            "severity": "info",
+            "app": "atlas",
+            "event_type": "phase",
+            "message": message,
+            "job_id": "synthetic-job",
+            "task_id": "",
+            "attempt_id": "",
+            "run_id": "",
+        }))
+        .expect("synthetic scoped log summary")];
+    }
 }
 
 fn align_selected_row(state: &mut State) {
@@ -49,12 +79,44 @@ fn align_selected_row(state: &mut State) {
     }
 }
 
-pub fn cancel_preview(state: &mut State) {
+pub fn cancel_available(state: &mut State) {
     setup(state, JobAction::Cancel);
+}
+pub fn cancel_preview(state: &mut State) {
+    cancel_available(state);
     state.preview_job_action(JobAction::Cancel);
+}
+pub fn stop_available(state: &mut State) {
+    setup(state, JobAction::Stop);
+}
+pub fn stop_preview(state: &mut State) {
+    stop_available(state);
+    state.preview_job_action(JobAction::Stop);
+}
+pub fn stop_receipt(state: &mut State) {
+    stop_preview(state);
+    state.confirm_job_action();
+}
+pub fn delete_available(state: &mut State) {
+    setup(state, JobAction::Delete);
+}
+pub fn delete_preview(state: &mut State) {
+    delete_available(state);
+    state.preview_job_action(JobAction::Delete);
+}
+pub fn delete_receipt(state: &mut State) {
+    delete_preview(state);
+    state.confirm_job_action();
 }
 pub fn retry_preview(state: &mut State) {
     setup(state, JobAction::Retry);
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.operation = "actor_seed".into();
+        detail.job.title = "Actor seed".into();
+        detail.job.progress_done = Some(12);
+        detail.job.progress_total = Some(20);
+    }
+    align_selected_row(state);
     state.preview_job_action(JobAction::Retry);
 }
 pub fn cancel_receipt(state: &mut State) {
@@ -95,19 +157,20 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
             state.complete_job_action(
                 state.job_actions.revision(),
                 Ok(JobActionResponse {
-                    done: *action == JobAction::Cancel,
+                    done: *action != JobAction::Retry,
                     requeued: u64::from(*action == JobAction::Retry),
                     receipt: JobActionReceipt {
                         action_id: "synthetic-action-receipt".into(),
                         job_id: id,
                         action: *action,
-                        state: if *action == JobAction::Cancel {
-                            "cancelled"
-                        } else {
-                            "queued"
+                        state: match action {
+                            JobAction::Cancel => "cancelled",
+                            JobAction::Retry => "queued",
+                            JobAction::Stop => "cancelled",
+                            JobAction::Delete => "deleted",
                         }
                         .into(),
-                        affected_tasks: 1,
+                        affected_tasks: u64::from(*action != JobAction::Delete),
                     },
                 }),
             );
@@ -122,6 +185,8 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 detail.job.phase = detail.job.state.clone();
                 detail.job.can_cancel = false;
                 detail.job.can_retry = false;
+                detail.job.can_stop = false;
+                detail.job.can_delete = false;
                 detail.job.activity_actions_available = false;
                 detail.activity_actions_available = false;
                 detail.job.action_reason_code = "operation_or_state_not_supported".into();

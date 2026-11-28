@@ -34,6 +34,8 @@ Moving tables cannot preserve the current cross-table transaction guarantees by 
 
 Resolve pending publication proposals before acknowledging conflicting cancellation/takeover or offering replacement execution. After restart, reconcile applied receipts and reject unapplied work without current authority. Keep quota, billing/admission and paid-call interruption safeguards in the domain correctness boundary. The complete scheduler migration must port these rules before removing its SurrealDB guards.
 
+For a completed or failed private job, SurrealDB records the authorized, bounded deletion plan before the Jobs owner erases SQLite log rows. SQLite commits exact job IDs and its late-append fence together. The durable job receipt settles after the log purge is acknowledged. The authorized workstation can resume the same deletion after an interrupted request. Domain outputs such as seeded catalog entries keep their own lifecycle.
+
 ## Rollout scopes
 
 | Scope | Required result | Current boundary |

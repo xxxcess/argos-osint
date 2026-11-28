@@ -1,4 +1,4 @@
-"""Offline contracts for the native Mac candidate package."""
+"""Offline contracts for the native candidate packages."""
 
 import hashlib
 import io
@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import fleetworks_qa_pack as qa_pack
 from fleetworks_candidate import (
     COMPANION_BINARY, COMPANION_PACKAGE, MAX_NATIVE_ARCHIVE_BYTES, MAX_NATIVE_UNPACKED_BYTES,
     DATASET_LIMITS, DATASET_PINS, LEGACY_DATASET_LIMITS, LEGACY_NATIVE_FORMAT, NATIVE_APP, NATIVE_BINARY, NATIVE_FORMAT,
@@ -45,6 +46,38 @@ def fixture_datasets(test):
     configured.start()
     test.addCleanup(configured.stop)
     return root, pins
+
+
+def fixture_inbox_pack(test, target, *, run_attempt=None):
+    model = "gpt2-small"
+    root = test.root / "inbox pack fixture"
+    model_dir = root / "model"
+    generator = model_dir / "generator"
+    generator.mkdir(parents=True)
+    pinned = {}
+    for name in qa_pack.GENERATOR_FILES[model]:
+        payload = name.encode()
+        (generator / Path(name).name).write_bytes(payload)
+        pinned[name] = len(payload), hashlib.sha256(payload).hexdigest()
+    configured = mock.patch.dict(qa_pack.GENERATOR_FILES, {model: pinned})
+    configured.start()
+    test.addCleanup(configured.stop)
+    libraries = []
+    for name in ("libtorch_cpu", "libc10"):
+        library = root / (name + qa_pack.TARGETS[target][2])
+        library.write_bytes(test.binary.read_bytes())
+        libraries.append(library)
+    archive = root / "inbox-pack.tar.gz"
+    receipt = qa_pack.build(SimpleNamespace(
+        model=model_dir, worker=test.binary, listener=None, lib=libraries, license=[],
+        output=archive, target=target, chat_model=model,
+    ))
+    receipt["source_sha"] = "1" * 40
+    if run_attempt is not None:
+        receipt["run_attempt"] = run_attempt
+    digests = root / "digests.json"
+    digests.write_text(json.dumps(receipt), encoding="utf-8")
+    return archive, digests, receipt
 
 
 class NativeDatasetTests(unittest.TestCase):
@@ -308,6 +341,58 @@ class NativeAppTests(unittest.TestCase):
         self.assertEqual(manifest["revision"], "1" * 40)
         self.assertEqual(manifest["verification"]["gui_launch"], "not_run")
         self.assertEqual([cmd[:2] for cmd in self.commands], [["otool", "-L"], ["strip", "-S"], ["otool", "-L"]])
+
+    def test_downloaded_zip_verifies_bundled_inbox_pack_and_exact_worker_mode(self):
+        target = "x86_64-apple-darwin"
+        pack, digests, receipt = fixture_inbox_pack(self, target, run_attempt=3)
+        result = self.pack(archive=True, companion_binary=self.binary,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        relative = "Contents/Resources/inbox-qa-pack"
+        app, manifest = self.verify(result)
+        self.assertEqual(manifest["inbox_qa_pack"], {
+            "relative_path": relative, "model_target": "gpt2-small",
+            "manifest_sha256": receipt["manifest_sha256"], "archive_sha256": receipt["archive_sha256"],
+            "run_attempt": 3,
+        })
+        worker = f"{relative}/{qa_pack.WORKER}"
+        self.assertEqual((app / worker).stat().st_mode & 0o777, 0o755)
+        self.assertEqual(manifest["files"][worker], sha256(self.binary))
+        self.assertEqual(manifest["files"][f"{relative}/{qa_pack.MANIFEST}"], receipt["manifest_sha256"])
+
+        archive = Path(result["archive"])
+        with zipfile.ZipFile(archive) as original:
+            entries = [(entry, original.read(entry)) for entry in original.infolist()]
+        with zipfile.ZipFile(archive, "w") as changed:
+            for entry, payload in entries:
+                if entry.filename == NATIVE_APP + "/" + worker:
+                    entry.external_attr = 0o100644 << 16
+                changed.writestr(entry, payload)
+        result["sha256"] = sha256(archive)
+        archive.with_name(archive.name + ".sha256").write_text(checksum_line(archive, result["sha256"]))
+        with self.assertRaisesRegex(ValueError, "entry type, permissions or encryption"):
+            extract_native(archive, self.root / "invalid pack download", expected_digest=result["sha256"],
+                           version="0.2.1", target=target, revision="1" * 40, rune_revision="2" * 40,
+                           runner=self.command_runner)
+        self.assertFalse((self.root / "invalid pack download").exists())
+
+    def test_bundled_inbox_pack_requires_paired_exact_receipt_and_companion(self):
+        pack, digests, receipt = fixture_inbox_pack(self, "x86_64-apple-darwin")
+        with self.assertRaisesRegex(ValueError, "both --inbox-pack-archive and --inbox-pack-digests"):
+            self.pack(companion_binary=self.binary, inbox_pack_archive=pack)
+        with self.assertRaisesRegex(ValueError, "requires the Embedded companion"):
+            self.pack(inbox_pack_archive=pack, inbox_pack_digests=digests)
+        for changed, error in (
+            ({"source_sha": "0" * 40}, "exact native revision"),
+            ({"target": "aarch64-apple-darwin"}, "exact native revision"),
+            ({"archive_bytes": receipt["archive_bytes"] + 1}, "archive size"),
+            ({"archive_sha256": "0" * 64}, "pack archive SHA-256 mismatch"),
+            ({"manifest_sha256": "0" * 64}, "pack manifest SHA-256 mismatch"),
+        ):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, error):
+                digests.write_text(json.dumps(receipt | changed), encoding="utf-8")
+                self.pack(archive=True, companion_binary=self.binary,
+                          inbox_pack_archive=pack, inbox_pack_digests=digests)
+        self.assertFalse((self.destination / NATIVE_APP).exists())
 
     def test_downloaded_zip_rejects_wrong_digest_pin_and_dirty_release_before_extraction(self):
         result = self.pack(archive=True)
@@ -618,6 +703,26 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         )
         kwargs.update(overrides)
         return package_native(self.destination, self.binary, **kwargs)
+
+    def test_tarball_bundles_the_inbox_worker_without_an_activation_pointer(self):
+        target = "x86_64-unknown-linux-gnu"
+        pack, digests, receipt = fixture_inbox_pack(self, target)
+        result = self.pack(archive=True, companion_binary=self.binary,
+                           inbox_pack_archive=pack, inbox_pack_digests=digests)
+        app, manifest = extract_native(
+            result["archive"], self.root / "extracted pack", expected_digest=result["sha256"],
+            version="0.2.1", target=target, revision="1" * 40, rune_revision="2" * 40,
+            runner=self.runner,
+        )
+        relative = "share/fleetworks/resources/inbox-qa-pack"
+        self.assertEqual(manifest["inbox_qa_pack"], {
+            "relative_path": relative, "model_target": "gpt2-small",
+            "manifest_sha256": receipt["manifest_sha256"], "archive_sha256": receipt["archive_sha256"],
+        })
+        worker = app / relative / qa_pack.WORKER
+        self.assertEqual(worker.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(worker.read_bytes(), self.binary.read_bytes())
+        self.assertFalse(list(app.rglob("qa-pack.json")))
 
     def test_packages_relocatable_linux_tarball_without_xcode_and_verifies_roundtrip(self):
         result = self.pack(archive=True)

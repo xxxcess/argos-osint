@@ -12,6 +12,8 @@ use axum::response::Response;
 use axum::Json;
 use fleetworks_contracts::context::CredentialPurpose;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::JOB_DELETE_PATH;
+use fleetworks_contracts::JOB_STOP_PATH;
 use serde_json::json;
 
 use crate::network::AccessMode;
@@ -81,6 +83,10 @@ fn requirement(request: &Request) -> Option<(Permission, ContextRequirement)> {
         Permission::CancelJob
     } else if path.ends_with("/retry") {
         Permission::RetryJob
+    } else if path == JOB_STOP_PATH {
+        Permission::StopJob
+    } else if path == JOB_DELETE_PATH {
+        Permission::DeleteJob
     } else {
         Permission::SubmitInteractive
     };

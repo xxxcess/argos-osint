@@ -55,14 +55,9 @@ Every [Nightly Performance & Security](../../../.agents/skills/gsd/SKILL.md#nigh
   3. In `scoped_logs.rs:266-277`, skip `SELECT MAX(seq)` when `read.upper_seq.is_some()`, and compute severity/app facets only on initial page (`boundary.is_none()`) or explicit facet flag.
 - **Verification:** Concurrent read/write benchmark & unit tests in `crates/fleetworks-jobs` proving reads proceed while a write holds the writer permit and `EXPLAIN QUERY PLAN` uses the new composite indexes.
 
-#### PERF-H2 — Warm idle-managed worker session in `qa_decision.rs`
-- **Potential file refs:** `services/api-host/src/qa_decision.rs:33,66-136,216-286`.
-- **Root cause:** Every `DecisionRuntime::score` call re-hashes the full model pack (`pack::verify`), cold-spawns `llama-server` with `--threads 1`, polls `/health` (75ms) and SurrealDB (200ms) inside a 3s deadline, sends one request, and immediately kills the worker.
-- **Implementation spec:**
-  1. Maintain a warm `WorkerSession` in `Supervisor` (mirroring `qa_worker.rs`), keyed by `(preference, generation, verified_pack_digest)`, unloaded after an idle TTL (e.g., 60–120s).
-  2. Verify the pack on worker launch (or cache by `(path, mtime, ino, size)`) instead of hashing per turn.
-  3. Replace the 200ms SurrealDB `replaced` poll loop with a `watch::Receiver<i64>` notified on `inbox_qa` settings mutation; honor `FLEETWORKS_QA_CPU_THREADS` (`1..=4`) instead of hardcoding `"1"`.
-- **Verification:** Unit tests with fake decision binary asserting worker reuse across sequential turns, clean respawn on generation/settings change, and idle unload.
+#### PERF-H2 — Resident Embedded Assistant worker session & benchmarked Thinking/Writing passes *(superseded in PR #78)*
+- **Status:** PR #78 removed the cold-spawned `services/api-host/src/qa_decision.rs` worker and replaced it with the resident GPT-2 Thinking + Writing passes in `services/api-host/src/qa_worker.rs` and `tools/assistant-bert/src/dialogue/{gpt2.rs,thinking.rs}`, plus isolated workstation benchmarking in `scripts/fleetworks_workstation_bench.py`.
+- **Remaining follow-up:** Track multi-threaded intra-op defaults and prompt tokenization reuse under **PERF-M3**, and enforce repeatable latency/published-generation thresholds via `fleetworks_workstation_bench.py`.
 
 #### PERF-H3 — Eliminate double-hop Next.js Web relay & per-request token-file reads
 - **Potential file refs:** `apps/web-desktop/app/server-api.ts:68-136`, `apps/web-desktop/connect-session.mjs:132-168,260-396`, `apps/web-desktop/server-origin.mjs:43-97`.
@@ -99,7 +94,7 @@ Every [Nightly Performance & Security](../../../.agents/skills/gsd/SKILL.md#nigh
 | --- | --- | --- | --- |
 | **PERF-M1** | Fake `batch_size = 1` loop in local ONNX embedder | `crates/argos-osint-core/src/embed.rs:159-172` | Use `tokenizer.encode_batch` + length-bucketed `[N, max_len]` tensors in `self.plan.run`. |
 | **PERF-M2** | QuickJS dual-mutex interrupt handler, unused SHA-256 & 4× JSON parsing | `crates/argos-osint-core/src/classifier/engine.rs:206-270,354-399,545-566,739-850` | Lock-free `AtomicBool`/`AtomicU64` deadline, `OnceLock` for `compiled_identity()`, skip SHA-256 without `replay_key`, pass `batch_size` directly. |
-| **PERF-M3** | Single-threaded BERT/FLAN-T5 defaults & $O(P \times H)$ prompt re-tokenization | `services/api-host/src/qa_worker.rs:132-144`, `tools/assistant-bert/src/dialogue.rs:161-194`, `tools/atlas-bert/src/main.rs:135` | Default `2..=4` intra-op CPU threads; tokenize header/history/passages once upfront. |
+| **PERF-M3** | Single-threaded Assistant/BERT defaults & $O(P \times H)$ prompt re-tokenization | `services/api-host/src/qa_worker.rs`, `tools/assistant-bert/src/dialogue.rs`, `tools/assistant-bert/src/dialogue/{gpt2.rs,thinking.rs}`, `tools/atlas-bert/src/main.rs:135` | Default `2..=4` intra-op CPU threads; tokenize header/history/passages once upfront. |
 | **PERF-M4** | Tantivy `Engine::apply` per-doc search/JSON parse + unconditional `delete_term` | `services/search-index/src/engine.rs:314-339,497-537,650-701` | Batch existing-doc lookups with one `BooleanQuery`, skip deletes on fresh shadow rebuild, cache `StatusSnapshot` lock-free. |
 | **PERF-M5** | Unbounded `atlas::articles_for_intel` `SELECT *` + legacy `browse_assoc` | `crates/argos-osint-core/src/storage/atlas.rs:812-845`, `browse.rs:87-188` | Add `LIMIT`/cursor & column projection; drop redundant Rust sort. |
 | **PERF-M6** | Native desktop per-frame `orbit::layers()` tessellation, 1–2s idle wake churn & eager Jobs list | `apps/fleetworks-desktop/src/orbit.rs:207-262`, `app.rs:1264-1388`, `backend_views.rs:1707-1760` | Memoize `orbit::layers()` in `OnceLock`, wake at exact `next_due`, move Jobs list to virtualized `rune_kit::Table`. |
@@ -187,7 +182,7 @@ Every [Nightly Performance & Security](../../../.agents/skills/gsd/SKILL.md#nigh
 
 #### SCALE-H3 — Replace unbounded full-table SurrealDB scans into process RAM
 - **Potential file refs:** `crates/argos-osint-core/src/storage/actor_catalog.rs:120-137,179-191`, `storage/repo.rs:175-232`, `storage/vectors.rs:141-165`, `storage/browse.rs:87-188`, `storage/nlp_cache.rs:98,108-166`.
-- **Root cause:** `vectors::reindex` loads every active memory into one `Vec` and deletes old embeddings in one transaction; `nlp_cache::put` runs full-table `math::sum` + unbounded `SELECT` on every write; `actor_catalog::load_matcher` duplicates the entire actor catalog in every container's RAM with process-local invalidation; `browse.rs` loads all claims/actors with $O(K^2)$ `Vec::contains`.
+- **Root cause:** `vectors::reindex` loads every active memory into one `Vec` and deletes old embeddings in one transaction; `nlp_cache::put` runs full-table `math::sum` + unbounded `SELECT` on every write; `actor_catalog::load_matcher` duplicates the entire actor catalog in every container's RAM with process-local invalidation (note: PR #78 bounded paginated actor catalog reads at the page limit); `browse.rs` loads all claims/actors with $O(K^2)$ `Vec::contains`.
 - **Implementation spec:**
   1. Stream `vectors::reindex` in keyset pages (`LIMIT 256`) and delete stale embeddings in `LIMIT 500` chunks.
   2. Track `nlp_cache` total bytes incrementally (or throttle eviction checks), bound eviction scans (`LIMIT 128`), and batch `gc_features()`.

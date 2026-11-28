@@ -224,6 +224,9 @@ fn should_reconcile_detail_from_row(
         || current.progress_done != candidate.progress_done
         || current.progress_total != candidate.progress_total
         || current.error_summary != candidate.error_summary
+        || current.can_cancel != candidate.can_cancel
+        || current.can_stop != candidate.can_stop
+        || current.can_delete != candidate.can_delete
 }
 
 impl GatewayEffects {

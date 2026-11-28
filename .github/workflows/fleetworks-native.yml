@@ -39,6 +39,7 @@ env:
   FLEETWORKS_HEAD: ${{ inputs.expected-head }}
   NATIVE_TARGET: ${{ inputs.target }}
   RELEASE_VERSION: ${{ inputs.release-version }}
+  BUNDLE_INBOX_QA: ${{ inputs.inbox-qa }}
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: 0
@@ -147,10 +148,15 @@ jobs:
             --scene command-panel --scene command-panel-opaque \
             --scene catalog --scene catalog-opaque \
             --scene workstation-settings --scene workstation-settings-matte \
+            --scene workstation-resources \
             --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
             --scene jobs-related-activity --scene inbox-related-activity-limited \
+            --scene job-cancel-available --scene job-cancel-preview --scene job-cancel-receipt \
+            --scene job-stop-available --scene job-stop-preview --scene job-stop-receipt \
+            --scene job-delete-available --scene job-delete-preview --scene job-delete-receipt \
             --size 1440x860 --size 640x480 --scale 1 \
             --script registration-ready=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-open.json \
             --script-expect-key registration-ready=workstation-settings-body
@@ -167,16 +173,57 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/inbox-qa" \
             --scene inbox-qa-off-embedded --scene inbox-qa-off-distributed --scene inbox-qa-pending \
-            --scene inbox-qa-answered --scene inbox-qa-stopped \
+            --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
+            --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
+            --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
+            --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
+            --scene inbox-qa-sources \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
             --scene inbox-qa-sandbox-unsupported \
             --scene inbox-qa-worker-start-failed \
             --scene gateway-qa-sandbox-unsupported \
+            --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
+            --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
             --size 1280x800 --size 640x480 --scale 1
+      - name: Select the exact Inbox QA pack for this Mac
+        if: inputs.inbox-qa
+        id: inbox_pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FLEETWORKS_HEAD"
+          python3 -B .github/scripts/inbox_qa_artifact.py --family "Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET"
+      - name: Download the Inbox QA pack and verify its Actions digest
+        if: inputs.inbox-qa
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.inbox_pack.outputs.id }}
+          path: ${{ runner.temp }}/inbox-qa-pack
+          digest-mismatch: error
+      - name: Verify the pack receipt matches this run and selected attempt
+        if: inputs.inbox-qa
+        env:
+          PACK_ATTEMPT: ${{ steps.inbox_pack.outputs.attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          archive="$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" ]]
+          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$NATIVE_TARGET" \
+            --arg run "$GITHUB_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
+            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
+            "$pack/digests.json" >/dev/null
       - name: Build, archive, extract-verify and smoke-test the debug app for pull-request review
         if: inputs.release-version == ''
         shell: bash
@@ -186,12 +233,18 @@ jobs:
           extracted="$RUNNER_TEMP/fleetworks-native-debug-extracted"
           evidence="$RUNNER_TEMP/fleetworks-native-evidence"
           mkdir -p "$evidence"
+          set --
+          if [[ "$BUNDLE_INBOX_QA" == true ]]; then
+            pack="$RUNNER_TEMP/inbox-qa-pack"
+            set -- --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz" \
+              --inbox-pack-digests "$pack/digests.json"
+          fi
           python3 scripts/fleetworks_candidate.py build-native --agent \
             --target "$NATIVE_TARGET" --profile debug \
             --output "$dist" \
             --revision "$FLEETWORKS_HEAD" \
             --workflow "${{ github.workflow }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
-            --archive --require-clean | tee "$evidence/build-$NATIVE_TARGET.out"
+            --archive --require-clean "$@" | tee "$evidence/build-$NATIVE_TARGET.out"
           DIST_DIR="$dist" EXTRACT_DIR="$extracted" SIZES_OUT="$evidence/package-sizes-$NATIVE_TARGET.json" python3 - <<'PY'
           import json
           import os
@@ -274,10 +327,16 @@ jobs:
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/fleetworks-native-candidate"
+          set --
+          if [[ "$BUNDLE_INBOX_QA" == true ]]; then
+            pack="$RUNNER_TEMP/inbox-qa-pack"
+            set -- --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz" \
+              --inbox-pack-digests "$pack/digests.json"
+          fi
           python3 scripts/fleetworks_candidate.py build-native --agent \
             --target "$NATIVE_TARGET" --profile release --output "$output" --version "$RELEASE_VERSION" \
             --revision "$FLEETWORKS_HEAD" --run-id "$GITHUB_RUN_ID" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" --archive --require-clean
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --archive --require-clean "$@"
           CANDIDATE_DIRECTORY="$output" python3 - <<'PY'
           import json
           import os

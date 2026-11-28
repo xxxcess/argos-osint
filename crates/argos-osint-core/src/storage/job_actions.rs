@@ -1,6 +1,6 @@
 //! Narrow requester actions with current proof, ownership and mutation in one TX.
 //!
-//! API adapters independently require CancelJob/RetryJob and activity access.
+//! API adapters independently require the specific action and activity access.
 //! Membership alone never grants control. Audit receipts do not replace or
 //! rewrite immutable creator/request provenance.
 
@@ -42,8 +42,30 @@ DEFINE FIELD IF NOT EXISTS configuration_epoch ON job_action TYPE string;
 DEFINE FIELD IF NOT EXISTS access_epoch ON job_action TYPE string;
 DEFINE FIELD IF NOT EXISTS performed_at ON job_action TYPE string;
 DEFINE FIELD IF NOT EXISTS receipt_json ON job_action TYPE string;
+DEFINE FIELD IF NOT EXISTS delete_plan_json ON job_action TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS delete_intent_key ON job_action TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS job_action_identity ON job_action FIELDS action_key UNIQUE;
+DEFINE INDEX IF NOT EXISTS job_action_target ON job_action FIELDS job_id, action;
 ";
+
+const MAX_TREE_JOBS: usize = 200;
+const MAX_TREE_TASKS: usize = 1024;
+const DELETABLE_TREE_STATES: &[&str] = &[
+    "completed",
+    "succeeded",
+    "failed",
+    "partial",
+    "cancelled",
+    "superseded",
+];
+const TERMINAL_TASK_STATES: &[&str] = &[
+    "completed",
+    "failed",
+    "cancelled",
+    "superseded",
+    "stopped",
+    "skipped",
+];
 
 /// Each action has a separate externally granted permission.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,14 +73,18 @@ DEFINE INDEX IF NOT EXISTS job_action_identity ON job_action FIELDS action_key U
 #[non_exhaustive]
 pub enum Action {
     Cancel,
+    Stop,
     Retry,
+    Delete,
 }
 
 impl Action {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cancel => "cancel",
+            Self::Stop => "stop",
             Self::Retry => "retry",
+            Self::Delete => "delete",
         }
     }
 }
@@ -69,7 +95,9 @@ impl Action {
 pub struct ActionAvailability {
     pub job_id: String,
     pub can_cancel: bool,
+    pub can_stop: bool,
     pub can_retry: bool,
+    pub can_delete: bool,
     pub reason_code: String,
 }
 
@@ -84,6 +112,22 @@ pub struct ActionReceipt {
     pub affected_tasks: u64,
 }
 
+/// The durable exact-ID list for the private log owner. Finalization compares
+/// the supplied plan with the saved intent under the same root and caller guard.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct DeletePlan {
+    pub job_id: String,
+    pub action_id: String,
+    pub job_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeletePreparation {
+    Pending(DeletePlan),
+    Complete(ActionReceipt),
+}
+
 #[derive(SurrealValue)]
 struct Head {
     job_id: String,
@@ -95,6 +139,7 @@ struct Head {
     stopped: bool,
     owned: bool,
     children: bool,
+    seed_retry_children_safe: bool,
     task_count: i64,
     task_id: String,
     task_state: String,
@@ -102,13 +147,37 @@ struct Head {
     task_operation: String,
     attempts: i64,
     retry_enabled: bool,
+    delete_pending: bool,
+    pending_registration_id: Option<String>,
+    tree_allowed: bool,
 }
 
 #[derive(SurrealValue)]
 struct SavedAction {
+    action_key: String,
     job_id: String,
     action: String,
+    scope_id: String,
+    deployment_id: String,
+    registration_id: String,
+    workstation_id: String,
     receipt_json: String,
+    delete_plan_json: Option<String>,
+    delete_intent_key: Option<String>,
+}
+
+#[derive(SurrealValue)]
+struct TreeJob {
+    job_id: String,
+    state: String,
+    pending: bool,
+    owned: bool,
+}
+
+#[derive(SurrealValue)]
+struct TreeTask {
+    job_id: String,
+    state: String,
 }
 
 fn abort(code: &str) -> TxError {
@@ -123,6 +192,10 @@ fn valid(value: &str, limit: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_:.".contains(&byte))
 }
 
+fn valid_tree_id(job_id: &str) -> bool {
+    !job_id.is_empty() && job_id.len() <= 512 && !job_id.chars().any(char::is_control)
+}
+
 fn hash(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
@@ -132,26 +205,59 @@ fn hash(parts: &[&str]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn head_query() -> &'static str {
-    "SELECT record::id(id) AS job_id,kind,operation,state,(parent=NONE) AS is_root,cancel_requested,stopped,
-     (type::record('job_origin',record::id(id)).scope_id=$scope
+// On descendants, immutable origin substitutes for a direct request by this
+// workstation. A separate request from another actor still makes it shared.
+const EXCLUSIVE_ORIGIN: &str = "(type::record('job_origin',record::id(id)).scope_id=$scope
        AND type::record('job_origin',record::id(id)).deployment_id=$deployment
        AND type::record('job_origin',record::id(id)).workstation_id=$node
+       AND type::record('job_origin',record::id(id)).root_id=record::id(root)
        AND array::len((SELECT VALUE id FROM job_request WHERE job_id=record::id($parent.id)
-         AND scope_id=$scope AND deployment_id=$deployment AND workstation_id=$node LIMIT 1))>0
+         AND (scope_id!=$scope OR deployment_id!=$deployment OR workstation_id!=$node) LIMIT 1))=0) ?? false";
+
+const SAVED_FIELDS: &str = "action_key, job_id, action, scope_id, deployment_id,
+    registration_id, workstation_id, receipt_json, delete_plan_json, delete_intent_key";
+
+fn head_query() -> String {
+    format!(
+        "SELECT record::id(id) AS job_id,kind,operation,state,(parent=NONE) AS is_root,cancel_requested,stopped,
+     (({EXCLUSIVE_ORIGIN})
        AND array::len((SELECT VALUE id FROM job_request WHERE job_id=record::id($parent.id)
-         AND (scope_id!=$scope OR deployment_id!=$deployment OR workstation_id!=$node) LIMIT 1))=0) ?? false AS owned,
+         AND scope_id=$scope AND deployment_id=$deployment AND workstation_id=$node LIMIT 1))>0) AS owned,
      (array::len((SELECT VALUE id FROM job WHERE parent=$parent.id LIMIT 1))>0
        OR array::len((SELECT VALUE id FROM job_ancestor WHERE ancestor=$parent.id LIMIT 1))>0) AS children,
+     IF operation='actor_seed' AND state='failed' {{
+       array::len((SELECT VALUE id FROM job WHERE parent=$parent.id
+         AND (kind!='maintenance' OR operation!='index_actor_catalog'
+           OR (type::record('actor_search_cause',record::id(id)).parent_job ?? '')!=record::id(parent))
+         LIMIT 1))=0
+       AND array::len((SELECT VALUE id FROM job_ancestor WHERE ancestor=$parent.id
+         AND (job.parent ?? job)!=ancestor LIMIT 1))=0
+     }} ELSE {{ false }} AS seed_retry_children_safe,
      array::len((SELECT VALUE id FROM task WHERE job=$parent.id LIMIT 2)) AS task_count,
      (SELECT VALUE record::id(id) FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_id,
      (SELECT VALUE state FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_state,
      (SELECT VALUE pool FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_pool,
      (SELECT VALUE operation FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_operation,
      (SELECT VALUE attempts FROM task WHERE job=$parent.id LIMIT 1)[0] ?? -1 AS attempts,
-     (SELECT VALUE enabled FROM job_dispatch_pool WHERE id=type::record('job_dispatch_pool', IF $parent.operation='manual_tool' {'manual_tools'} ELSE {$parent.operation}) LIMIT 1)[0] ?? false AS retry_enabled
-     FROM job WHERE id IN $jobs AND kind!='service' AND created_at>=<datetime>$cutoff
-       AND !record::exists(type::record('job_retirement',record::id(id))) LIMIT 200"
+     (SELECT VALUE enabled FROM job_dispatch_pool WHERE id=type::record('job_dispatch_pool', IF $parent.operation='manual_tool' {{'manual_tools'}} ELSE {{$parent.operation}}) LIMIT 1)[0] ?? false AS retry_enabled,
+     (type::record('job_retirement',record::id(id)).reason ?? '')=$pending AS delete_pending,
+     (SELECT VALUE registration_id FROM job_action WHERE job_id=record::id($parent.id)
+       AND action='delete' AND delete_plan_json!=NONE LIMIT 1)[0] AS pending_registration_id,
+     IF parent=NONE AND state IN ['running','completed','failed'] {{
+       array::len((SELECT VALUE id FROM job WHERE root=$parent.id LIMIT $tree_jobs))<$tree_jobs
+       AND array::len((SELECT VALUE id FROM task WHERE root=$parent.id LIMIT $tree_tasks))<$tree_tasks
+       AND array::len((SELECT VALUE id FROM job WHERE root=$parent.id
+         AND (kind='service' OR !({EXCLUSIVE_ORIGIN})) LIMIT 1))=0
+       AND (state='running' OR
+         (array::len((SELECT VALUE id FROM job WHERE root=$parent.id
+           AND state NOT IN $terminal_jobs LIMIT 1))=0
+         AND array::len((SELECT VALUE id FROM task WHERE root=$parent.id
+           AND state NOT IN $terminal_tasks LIMIT 1))=0))
+     }} ELSE {{false}} AS tree_allowed
+     FROM job WHERE id IN $jobs AND kind!='service' AND (
+       (created_at>=<datetime>$cutoff AND !record::exists(type::record('job_retirement',record::id(id))))
+       OR type::record('job_retirement',record::id(id)).reason=$pending) LIMIT 200"
+    )
 }
 
 fn pool_for_operation(operation: &str) -> Option<&'static str> {
@@ -165,16 +271,16 @@ fn pool_for_operation(operation: &str) -> Option<&'static str> {
     }
 }
 
-fn available(head: &Head) -> ActionAvailability {
-    let safe = head.owned
-        && head.is_root
-        && head.kind != "service"
-        && !head.children
+fn available(head: &Head, registration_id: &str) -> ActionAvailability {
+    let exact = head.owned && head.is_root && head.kind != "service";
+    let safe = exact
         && head.task_count == 1
         && !head.cancel_requested
-        && !head.stopped;
+        && !head.stopped
+        && !head.delete_pending;
     let expected_pool = pool_for_operation(&head.operation);
     let can_cancel = safe
+        && !head.children
         && expected_pool.is_some_and(|pool| {
             head.task_pool == pool
                 && head.task_operation == head.operation
@@ -182,20 +288,39 @@ fn available(head: &Head) -> ActionAvailability {
                 && head.task_state == "queued"
                 && head.attempts == 0
         });
-    let can_retry =
-        safe && expected_pool.is_some_and(|pool| {
+    // Each seed attempt can leave a tracked index projection for its committed
+    // batches. Retrying the source task preserves those child jobs.
+    let can_retry = safe
+        && (!head.children || head.seed_retry_children_safe)
+        && head.retry_enabled
+        && expected_pool.is_some_and(|pool| {
             head.task_pool == pool
                 && head.task_operation == head.operation
                 && head.state == "failed"
                 && head.task_state == "failed"
-        }) && head.retry_enabled;
+        });
+    let can_stop = safe
+        && head.tree_allowed
+        && expected_pool.is_some_and(|pool| {
+            head.task_pool == pool
+                && head.task_operation == head.operation
+                && head.state == "running"
+                && head.task_state == "running"
+        });
+    let can_delete = exact
+        && head.tree_allowed
+        && matches!(head.state.as_str(), "completed" | "failed")
+        && (!head.delete_pending
+            || head.pending_registration_id.as_deref() == Some(registration_id));
     ActionAvailability {
         job_id: head.job_id.clone(),
         can_cancel,
+        can_stop,
         can_retry,
+        can_delete,
         reason_code: if !head.owned {
             "shared_or_unowned_work"
-        } else if can_cancel || can_retry {
+        } else if can_cancel || can_stop || can_retry || can_delete {
             "supported"
         } else {
             "operation_or_state_not_supported"
@@ -230,6 +355,11 @@ pub async fn availability(
         .bind(("scope", authority_scope.to_owned()))
         .bind(("deployment", context.deployment_id.clone()))
         .bind(("node", context.workstation_id.clone()))
+        .bind(("pending", jobs::DELETE_PENDING))
+        .bind(("tree_jobs", (MAX_TREE_JOBS + 1) as i64))
+        .bind(("tree_tasks", (MAX_TREE_TASKS + 1) as i64))
+        .bind(("terminal_jobs", DELETABLE_TREE_STATES.to_vec()))
+        .bind(("terminal_tasks", TERMINAL_TASK_STATES.to_vec()))
         .bind((
             "cutoff",
             jobs::ts(Utc::now() - Duration::hours(jobs::EXECUTION_WINDOW_HOURS)),
@@ -239,13 +369,15 @@ pub async fn availability(
     let rows: Vec<Head> = response.take(0)?;
     let mut items = Vec::with_capacity(rows.len());
     for head in &rows {
-        let mut item = available(head);
+        let mut item = available(head, &context.registration_id);
         if item.can_retry
             && setup_jobs::is_setup_operation(&head.operation)
             && !setup_jobs::retry_ready_db(repo.db(), &head.job_id, &head.operation).await?
         {
             item.can_retry = false;
-            item.reason_code = "operation_or_state_not_supported".into();
+            if !item.can_delete {
+                item.reason_code = "operation_or_state_not_supported".into();
+            }
         }
         items.push(item);
     }
@@ -281,6 +413,263 @@ async fn proof_in(tx: &Tx, admission: &InteractiveAdmission) -> Result<(), TxErr
     Ok(())
 }
 
+fn action_key(
+    admission: &InteractiveAdmission,
+    action: Action,
+    job_id: &str,
+) -> Result<String, TxError> {
+    let request_id = &admission.origin().request_id;
+    if !valid(job_id, 512) || !valid(request_id, 128) {
+        return Err(abort("invalid"));
+    }
+    let context = admission.context();
+    Ok(hash(&[
+        admission.authority().scope_id(),
+        &context.deployment_id,
+        &context.registration_id,
+        action.as_str(),
+        request_id,
+    ]))
+}
+
+async fn head_in(tx: &Tx, admission: &InteractiveAdmission, job_id: &str) -> Result<Head, TxError> {
+    let context = admission.context();
+    let mut response = jobs::run(
+        tx,
+        tx.query(head_query())
+            .bind(("jobs", vec![jobs::rid("job", job_id)]))
+            .bind(("scope", admission.authority().scope_id().to_owned()))
+            .bind(("deployment", context.deployment_id.clone()))
+            .bind(("node", context.workstation_id.clone()))
+            .bind(("pending", jobs::DELETE_PENDING))
+            .bind(("tree_jobs", (MAX_TREE_JOBS + 1) as i64))
+            .bind(("tree_tasks", (MAX_TREE_TASKS + 1) as i64))
+            .bind(("terminal_jobs", DELETABLE_TREE_STATES.to_vec()))
+            .bind(("terminal_tasks", TERMINAL_TASK_STATES.to_vec()))
+            .bind((
+                "cutoff",
+                jobs::ts(Utc::now() - Duration::hours(jobs::EXECUTION_WINDOW_HOURS)),
+            )),
+    )
+    .await?;
+    let rows: Vec<Head> = jobs::take(&mut response, 0)?;
+    let head = rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| abort("unavailable"))?;
+    if !head.owned {
+        return Err(abort("forbidden"));
+    }
+    Ok(head)
+}
+
+async fn saved_in(tx: &Tx, key: &str) -> Result<Option<SavedAction>, TxError> {
+    let mut response = jobs::run(
+        tx,
+        tx.query(format!("SELECT {SAVED_FIELDS} FROM ONLY $record"))
+            .bind(("record", jobs::rid("job_action", key))),
+    )
+    .await?;
+    jobs::take(&mut response, 0)
+}
+
+fn check_binding(
+    saved: &SavedAction,
+    admission: &InteractiveAdmission,
+    action: Action,
+    job_id: &str,
+) -> Result<(), TxError> {
+    let context = admission.context();
+    if saved.job_id != job_id || saved.action != action.as_str() {
+        return Err(abort("request_conflict"));
+    }
+    if saved.scope_id != admission.authority().scope_id()
+        || saved.deployment_id != context.deployment_id
+        || saved.registration_id != context.registration_id
+        || saved.workstation_id != context.workstation_id
+    {
+        return Err(abort("forbidden"));
+    }
+    Ok(())
+}
+
+fn read_receipt(saved: &SavedAction) -> Result<ActionReceipt, TxError> {
+    let receipt: ActionReceipt =
+        serde_json::from_str(&saved.receipt_json).map_err(|_| abort("receipt_unavailable"))?;
+    if receipt.job_id != saved.job_id || receipt.action.as_str() != saved.action {
+        return Err(abort("receipt_unavailable"));
+    }
+    Ok(receipt)
+}
+
+fn create_receipt(
+    key: &str,
+    job_id: &str,
+    action: Action,
+    state: &str,
+    affected_tasks: u64,
+) -> ActionReceipt {
+    ActionReceipt {
+        action_id: format!("job-action-{key}"),
+        job_id: job_id.to_owned(),
+        action,
+        state: state.to_owned(),
+        affected_tasks,
+    }
+}
+
+async fn record_in(
+    tx: &Tx,
+    admission: &InteractiveAdmission,
+    key: &str,
+    receipt: &ActionReceipt,
+    plan: Option<&DeletePlan>,
+    intent_key: Option<&str>,
+    at: &str,
+) -> Result<(), TxError> {
+    use fleetworks_contracts::context::OriginSource;
+
+    let context = admission.context();
+    let origin = admission.origin();
+    let source = match origin.source {
+        OriginSource::Native => "native",
+        OriginSource::IntelWeb => "intel_web",
+        _ => return Err(abort("invalid")),
+    };
+    jobs::run(
+        tx,
+        tx.query(
+            "CREATE $record SET action_key=$key,job_id=$job,action=$action,
+             scope_id=$scope,deployment_id=$deployment,registration_id=$registration,
+             workstation_id=$node,request_id=$request,source=$source,context_revision=$revision,
+             configuration_epoch=$configuration,access_epoch=$principal_epoch,performed_at=$at,
+             receipt_json=$receipt,delete_plan_json=$plan,delete_intent_key=$intent RETURN NONE",
+        )
+        .bind(("record", jobs::rid("job_action", key)))
+        .bind(("key", key.to_owned()))
+        .bind(("job", receipt.job_id.clone()))
+        .bind(("action", receipt.action.as_str()))
+        .bind(("scope", admission.authority().scope_id().to_owned()))
+        .bind(("deployment", context.deployment_id.clone()))
+        .bind(("registration", context.registration_id.clone()))
+        .bind(("node", context.workstation_id.clone()))
+        .bind(("request", origin.request_id.clone()))
+        .bind(("source", source))
+        .bind(("revision", context.context_revision as i64))
+        .bind(("configuration", context.configuration_epoch.clone()))
+        .bind(("principal_epoch", context.access_epoch.clone()))
+        .bind(("at", at.to_owned()))
+        .bind((
+            "receipt",
+            serde_json::to_string(receipt).map_err(|_| abort("invalid"))?,
+        ))
+        .bind((
+            "plan",
+            plan.map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| abort("invalid"))?,
+        ))
+        .bind(("intent", intent_key.map(str::to_owned))),
+    )
+    .await?;
+    Ok(())
+}
+
+struct ActionTree {
+    job_ids: Vec<String>,
+    active_job_ids: Vec<String>,
+    affected_tasks: u64,
+}
+
+async fn tree_in(
+    tx: &Tx,
+    admission: &InteractiveAdmission,
+    root_id: &str,
+    action: Action,
+    pending: bool,
+) -> Result<ActionTree, TxError> {
+    let root = jobs::rid("job", root_id);
+    let mut response = jobs::run(
+        tx,
+        tx.query(format!(
+            "SELECT record::id(id) AS job_id,state,
+               (type::record('job_retirement',record::id(id)).reason ?? '')=$pending AS pending,
+               (kind!='service' AND ({EXCLUSIVE_ORIGIN})
+                 AND (record::exists(type::record('job_retirement',record::id(id)))=$expect_pending)
+               ) AS owned
+             FROM job WHERE root=$root LIMIT $job_limit;
+             SELECT record::id(job) AS job_id,state FROM task WHERE root=$root LIMIT $task_limit;",
+        ))
+        .bind(("root", root))
+        .bind(("scope", admission.authority().scope_id().to_owned()))
+        .bind(("deployment", admission.context().deployment_id.clone()))
+        .bind(("node", admission.context().workstation_id.clone()))
+        .bind(("pending", jobs::DELETE_PENDING))
+        .bind(("expect_pending", pending))
+        .bind(("job_limit", (MAX_TREE_JOBS + 1) as i64))
+        .bind(("task_limit", (MAX_TREE_TASKS + 1) as i64)),
+    )
+    .await?;
+    let mut jobs: Vec<TreeJob> = jobs::take(&mut response, 0)?;
+    let tasks: Vec<TreeTask> = jobs::take(&mut response, 1)?;
+    if jobs.len() > MAX_TREE_JOBS || tasks.len() > MAX_TREE_TASKS {
+        return Err(abort("unsupported"));
+    }
+    if !jobs.iter().any(|job| job.job_id == root_id) {
+        return Err(abort("unavailable"));
+    }
+    if jobs.iter().any(|job| !job.owned || job.pending != pending) {
+        return Err(abort("forbidden"));
+    }
+    if jobs.iter().any(|job| !valid_tree_id(&job.job_id)) {
+        return Err(abort("unsupported"));
+    }
+    jobs.sort_unstable_by(|left, right| left.job_id.cmp(&right.job_id));
+    let job_ids = jobs
+        .iter()
+        .map(|job| job.job_id.clone())
+        .collect::<Vec<_>>();
+    let terminal_jobs = if action == Action::Delete {
+        DELETABLE_TREE_STATES
+    } else {
+        jobs::TERMINAL
+    };
+    let active_job_ids = jobs
+        .iter()
+        .filter(|job| !terminal_jobs.contains(&job.state.as_str()))
+        .map(|job| job.job_id.clone())
+        .collect::<Vec<_>>();
+    let mut affected_tasks = 0;
+    for task in tasks {
+        if job_ids.binary_search(&task.job_id).is_err() {
+            return Err(abort("unsupported"));
+        }
+        let terminal = TERMINAL_TASK_STATES.contains(&task.state.as_str());
+        match action {
+            Action::Delete if !terminal => return Err(abort("unsupported")),
+            Action::Stop
+                if !terminal
+                    && (!matches!(task.state.as_str(), "queued" | "running")
+                        || active_job_ids.binary_search(&task.job_id).is_err()) =>
+            {
+                return Err(abort("unsupported"));
+            }
+            _ => {}
+        }
+        if action == Action::Delete || !terminal {
+            affected_tasks += 1;
+        }
+    }
+    if action == Action::Delete && !active_job_ids.is_empty() {
+        return Err(abort("unsupported"));
+    }
+    Ok(ActionTree {
+        job_ids,
+        active_job_ids,
+        affected_tasks,
+    })
+}
+
 /// Perform one supported action under the current native/web proof and job guard.
 /// The trusted adapter must require the action's explicit permission separately
 /// from ReadWorkstationActivity before calling this function.
@@ -290,72 +679,266 @@ pub async fn perform(
     action: Action,
     job_id: &str,
 ) -> Result<ActionReceipt, TxError> {
-    let request_id = &admission.origin().request_id;
-    if !valid(job_id, 512) || !valid(request_id, 128) {
-        return Err(abort("invalid"));
+    if action == Action::Delete {
+        return Err(abort("unsupported"));
     }
-    let context = admission.context();
-    let key = hash(&[
-        admission.authority().scope_id(),
-        &context.deployment_id,
-        &context.registration_id,
-        action.as_str(),
-        request_id,
-    ]);
-    let receipt=run_tx(repo.db(),RetryPolicy::default(),|tx|{
-        let key=&key;
+    let key = action_key(admission, action, job_id)?;
+    let committed = run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let key = &key;
         async move {
-            proof_in(&tx,admission).await?;
-            jobs::bump(&tx,"job_guard",job_id).await?;
-            let mut response=jobs::run(&tx,tx.query(head_query()).bind(("jobs",vec![jobs::rid("job",job_id)]))
-                .bind(("scope",admission.authority().scope_id().to_owned())).bind(("deployment",context.deployment_id.clone()))
-                .bind(("node",context.workstation_id.clone()))
-                .bind(("cutoff",jobs::ts(Utc::now()-Duration::hours(jobs::EXECUTION_WINDOW_HOURS))))).await?;
-            let heads:Vec<Head>=jobs::take(&mut response,0)?;
-            let head=heads.into_iter().next().ok_or_else(||abort("unavailable"))?;
-            if !head.owned {return Err(abort("forbidden"));}
-            let mut response=jobs::run(&tx,tx.query("SELECT job_id,action,receipt_json FROM ONLY $record")
-                .bind(("record",jobs::rid("job_action",key)))).await?;
-            if let Some(saved)=jobs::take::<Option<SavedAction>>(&mut response,0)? {
-                if saved.job_id!=job_id||saved.action!=action.as_str(){return Err(abort("request_conflict"));}
-                return serde_json::from_str(&saved.receipt_json).map_err(|_|abort("receipt_unavailable"));
+            proof_in(&tx, admission).await?;
+            jobs::bump(&tx, "job_guard", job_id).await?;
+            let head = head_in(&tx, admission, job_id).await?;
+            if let Some(saved) = saved_in(&tx, key).await? {
+                check_binding(&saved, admission, action, job_id)?;
+                return read_receipt(&saved);
             }
-            let availability=available(&head);
-            if !(match action {Action::Cancel=>availability.can_cancel,Action::Retry=>availability.can_retry}) {return Err(abort("unsupported"));}
-            let now=Utc::now();
-            let at=jobs::ts(now);
-            let state=match action {
-                Action::Cancel=>{
-                    // Exactly one never-claimed queued task; there is no live
-                    // provider/worker to mislabel as already stopped.
-                    jobs::run(&tx,tx.query("UPDATE $task SET state='cancelled',lease_epoch+=1,finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
-                        UPDATE $job SET state='cancelled',cancel_requested=true,stopped=true,phase='Cancelled before execution',finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;")
-                        .bind(("task",jobs::rid("task",&head.task_id))).bind(("job",jobs::rid("job",job_id))).bind(("now",at.clone()))).await?;
-                    "cancelled"
+            let availability = available(&head, &admission.context().registration_id);
+            let now = Utc::now();
+            let at = jobs::ts(now);
+            let (state, message, affected_tasks) = match action {
+                Action::Cancel if availability.can_cancel => {
+                    jobs::run(
+                        &tx,
+                        tx.query(
+                            "UPDATE $task SET state='cancelled',lease_epoch+=1,
+                             finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
+                             UPDATE $job SET state='cancelled',cancel_requested=true,stopped=true,
+                             phase='Cancelled before execution',finished_at=<datetime>$now,
+                             updated_at=<datetime>$now RETURN NONE;",
+                        )
+                        .bind(("task", jobs::rid("task", &head.task_id)))
+                        .bind(("job", jobs::rid("job", job_id)))
+                        .bind(("now", at.clone())),
+                    )
+                    .await?;
+                    ("cancelled", "Cancelled before first execution", 1)
                 }
-                Action::Retry=>{
-                    let pool=pool_for_operation(&head.operation).ok_or_else(||abort("unsupported"))?;
+                Action::Stop if availability.can_stop => {
+                    let tree = tree_in(&tx, admission, job_id, Action::Stop, false).await?;
+                    jobs::cancel_jobs_in(&tx, &tree.active_job_ids, &at).await?;
+                    ("cancelled", "Stopped by user", tree.affected_tasks)
+                }
+                Action::Retry if availability.can_retry => {
+                    let pool =
+                        pool_for_operation(&head.operation).ok_or_else(|| abort("unsupported"))?;
                     if setup_jobs::is_setup_operation(&head.operation)
-                        && !setup_jobs::claim_retry_resource_in(&tx,job_id,&head.operation).await?
+                        && !setup_jobs::claim_retry_resource_in(&tx, job_id, &head.operation)
+                            .await?
                     {
                         return Err(abort("unsupported"));
                     }
-                    if !job_dispatch::retry_failed_task_in(&tx,job_id,&head.task_id,pool,&head.operation,now).await? {return Err(abort("unsupported"));}
-                    "queued"
+                    if !job_dispatch::retry_failed_task_in(
+                        &tx,
+                        job_id,
+                        &head.task_id,
+                        pool,
+                        &head.operation,
+                        now,
+                    )
+                    .await?
+                    {
+                        return Err(abort("unsupported"));
+                    }
+                    ("queued", "Queued for retry", 1)
                 }
+                _ => return Err(abort("unsupported")),
             };
-            let receipt=ActionReceipt{action_id:format!("job-action-{key}"),job_id:job_id.to_owned(),action,state:state.into(),affected_tasks:1};
-            let source=match admission.origin().source {fleetworks_contracts::context::OriginSource::Native=>"native",fleetworks_contracts::context::OriginSource::IntelWeb=>"intel_web",_=>return Err(abort("invalid"))};
-            jobs::run(&tx,tx.query("CREATE $record SET action_key=$key,job_id=$job,action=$action,scope_id=$scope,deployment_id=$deployment,registration_id=$registration,workstation_id=$node,request_id=$request,source=$source,context_revision=$revision,configuration_epoch=$configuration,access_epoch=$principal_epoch,performed_at=$at,receipt_json=$receipt RETURN NONE")
-                .bind(("record",jobs::rid("job_action",key))).bind(("key",key.clone())).bind(("job",job_id.to_owned())).bind(("action",action.as_str()))
-                .bind(("scope",admission.authority().scope_id().to_owned())).bind(("deployment",context.deployment_id.clone())).bind(("registration",context.registration_id.clone()))
-                .bind(("node",context.workstation_id.clone())).bind(("request",request_id.clone())).bind(("source",source))
-                .bind(("revision",context.context_revision as i64)).bind(("configuration",context.configuration_epoch.clone())).bind(("principal_epoch",context.access_epoch.clone()))
-                .bind(("at",at.clone())).bind(("receipt",serde_json::to_string(&receipt).map_err(|_|abort("invalid"))?))).await?;
-            jobs::log_transition_in(&tx,job_id,&receipt.action_id,&format!("job.{}",action.as_str()),
-                if action==Action::Cancel {"Cancelled before first execution"}else{"Queued for retry"},&at).await?;
+            let receipt = create_receipt(key, job_id, action, state, affected_tasks);
+            record_in(&tx, admission, key, &receipt, None, None, &at).await?;
+            jobs::log_transition_in(
+                &tx,
+                job_id,
+                &receipt.action_id,
+                &format!("job.{}", action.as_str()),
+                message,
+                &at,
+            )
+            .await?;
             Ok(receipt)
         }
-    }).await?;
-    Ok(receipt.value)
+    })
+    .await?;
+    Ok(committed.value)
+}
+
+async fn canonical_delete_in(
+    tx: &Tx,
+    admission: &InteractiveAdmission,
+    job_id: &str,
+    saved: SavedAction,
+) -> Result<SavedAction, TxError> {
+    check_binding(&saved, admission, Action::Delete, job_id)?;
+    if let Some(key) = saved.delete_intent_key {
+        let canonical = saved_in(tx, &key)
+            .await?
+            .ok_or_else(|| abort("receipt_unavailable"))?;
+        check_binding(&canonical, admission, Action::Delete, job_id)?;
+        if canonical.delete_intent_key.is_some() {
+            return Err(abort("receipt_unavailable"));
+        }
+        Ok(canonical)
+    } else {
+        Ok(saved)
+    }
+}
+
+fn read_delete(saved: &SavedAction) -> Result<(DeletePlan, ActionReceipt), TxError> {
+    let plan: DeletePlan = saved
+        .delete_plan_json
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .ok_or_else(|| abort("receipt_unavailable"))?;
+    let receipt = read_receipt(saved)?;
+    if plan.job_id != receipt.job_id
+        || plan.action_id != receipt.action_id
+        || plan.action_id != format!("job-action-{}", saved.action_key)
+        || !matches!(receipt.state.as_str(), "deleting" | "deleted")
+        || plan.job_ids.len() > MAX_TREE_JOBS
+        || plan.job_ids.iter().any(|id| !valid_tree_id(id))
+        || plan.job_ids.binary_search(&plan.job_id).is_err()
+        || plan.job_ids.windows(2).any(|pair| pair[0] >= pair[1])
+    {
+        return Err(abort("receipt_unavailable"));
+    }
+    Ok((plan, receipt))
+}
+
+async fn recheck_delete_in(
+    tx: &Tx,
+    admission: &InteractiveAdmission,
+    plan: &DeletePlan,
+    affected_tasks: u64,
+) -> Result<(), TxError> {
+    let head = head_in(tx, admission, &plan.job_id).await?;
+    if !head.delete_pending || !available(&head, &admission.context().registration_id).can_delete {
+        return Err(abort("unavailable"));
+    }
+    let tree = tree_in(tx, admission, &plan.job_id, Action::Delete, true).await?;
+    if tree.job_ids != plan.job_ids || tree.affected_tasks != affected_tasks {
+        return Err(abort("request_conflict"));
+    }
+    Ok(())
+}
+
+/// Reserve the exact finished tree and leave a durable retryable log purge plan.
+/// The adapter must require Delete's permission and call the private log owner
+/// with the pending IDs before attempting finalization.
+pub async fn prepare_delete(
+    repo: &Repository,
+    admission: &InteractiveAdmission,
+    job_id: &str,
+) -> Result<DeletePreparation, TxError> {
+    let key = action_key(admission, Action::Delete, job_id)?;
+    let committed = run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let key = &key;
+        async move {
+            proof_in(&tx, admission).await?;
+            jobs::bump(&tx, "job_guard", job_id).await?;
+            if let Some(saved) = saved_in(&tx, key).await? {
+                let saved = canonical_delete_in(&tx, admission, job_id, saved).await?;
+                let (plan, receipt) = read_delete(&saved)?;
+                if receipt.state == "deleted" {
+                    return Ok(DeletePreparation::Complete(receipt));
+                }
+                recheck_delete_in(&tx, admission, &plan, receipt.affected_tasks).await?;
+                return Ok(DeletePreparation::Pending(plan));
+            }
+
+            let head = head_in(&tx, admission, job_id).await?;
+            let at = jobs::ts(Utc::now());
+            if head.delete_pending {
+                let mut response = jobs::run(
+                    &tx,
+                    tx.query(format!(
+                        "SELECT {SAVED_FIELDS} FROM job_action WHERE job_id=$job
+                         AND action='delete' AND delete_plan_json!=NONE LIMIT 1",
+                    ))
+                    .bind(("job", job_id.to_owned())),
+                )
+                .await?;
+                let records: Vec<SavedAction> = jobs::take(&mut response, 0)?;
+                let saved = records
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| abort("receipt_unavailable"))?;
+                let saved = canonical_delete_in(&tx, admission, job_id, saved).await?;
+                let (plan, receipt) = read_delete(&saved)?;
+                recheck_delete_in(&tx, admission, &plan, receipt.affected_tasks).await?;
+                record_in(
+                    &tx,
+                    admission,
+                    key,
+                    &receipt,
+                    None,
+                    Some(&saved.action_key),
+                    &at,
+                )
+                .await?;
+                return Ok(DeletePreparation::Pending(plan));
+            }
+            if !available(&head, &admission.context().registration_id).can_delete {
+                return Err(abort("unsupported"));
+            }
+            let tree = tree_in(&tx, admission, job_id, Action::Delete, false).await?;
+            let receipt =
+                create_receipt(key, job_id, Action::Delete, "deleting", tree.affected_tasks);
+            let plan = DeletePlan {
+                job_id: job_id.to_owned(),
+                action_id: receipt.action_id.clone(),
+                job_ids: tree.job_ids,
+            };
+            jobs::reserve_delete_in(&tx, &plan.job_ids, &at).await?;
+            record_in(&tx, admission, key, &receipt, Some(&plan), None, &at).await?;
+            Ok(DeletePreparation::Pending(plan))
+        }
+    })
+    .await?;
+    Ok(committed.value)
+}
+
+/// Commit the domain purge after the adapter has durably purged private logs.
+/// A dropped response is replayable with the same request and exact plan.
+pub async fn finalize_delete(
+    repo: &Repository,
+    admission: &InteractiveAdmission,
+    plan: &DeletePlan,
+) -> Result<ActionReceipt, TxError> {
+    let key = action_key(admission, Action::Delete, &plan.job_id)?;
+    let committed = run_tx(repo.db(), RetryPolicy::default(), |tx| {
+        let key = &key;
+        async move {
+            proof_in(&tx, admission).await?;
+            jobs::bump(&tx, "job_guard", &plan.job_id).await?;
+            let saved = saved_in(&tx, key)
+                .await?
+                .ok_or_else(|| abort("unavailable"))?;
+            let saved = canonical_delete_in(&tx, admission, &plan.job_id, saved).await?;
+            let (expected, mut receipt) = read_delete(&saved)?;
+            if expected != *plan {
+                return Err(abort("request_conflict"));
+            }
+            if receipt.state == "deleted" {
+                return Ok(receipt);
+            }
+            recheck_delete_in(&tx, admission, plan, receipt.affected_tasks).await?;
+            setup_jobs::retain_completed_inputs_in(&tx, &plan.job_ids).await?;
+            jobs::finish_delete_in(&tx, &plan.job_id, &plan.job_ids).await?;
+            receipt.state = "deleted".into();
+            jobs::run(
+                &tx,
+                tx.query("UPDATE $record SET receipt_json=$receipt RETURN NONE")
+                    .bind(("record", jobs::rid("job_action", &saved.action_key)))
+                    .bind((
+                        "receipt",
+                        serde_json::to_string(&receipt)
+                            .map_err(|_| abort("receipt_unavailable"))?,
+                    )),
+            )
+            .await?;
+            Ok(receipt)
+        }
+    })
+    .await?;
+    Ok(committed.value)
 }

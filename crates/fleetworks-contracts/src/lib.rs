@@ -10,6 +10,7 @@ pub mod connect;
 pub mod context;
 pub mod cycle_history;
 pub mod dataset_upload;
+pub mod embedded_resources;
 pub mod ipc;
 pub mod operational_logs;
 pub mod pairing;
@@ -58,8 +59,12 @@ pub const JOBS_PATH: &str = "/api/v1/jobs";
 pub const JOB_DETAIL_PATH: &str = "/api/v1/jobs/detail";
 /// Retry failed job tasks.
 pub const JOB_RETRY_PATH: &str = "/api/v1/jobs/retry";
-/// Cancel a durable job.
+/// Cancel a queued job.
 pub const JOB_CANCEL_PATH: &str = "/api/v1/jobs/cancel";
+/// Request a cooperative stop for a running job.
+pub const JOB_STOP_PATH: &str = "/api/v1/jobs/stop";
+/// Permanently delete a completed or failed job and its stored logs.
+pub const JOB_DELETE_PATH: &str = "/api/v1/jobs/delete";
 /// Start a manual tool call on the authenticated API.
 pub const TOOL_RUN_PATH: &str = "/api/v1/tools/run";
 /// Read a previously accepted manual tool call by ID.

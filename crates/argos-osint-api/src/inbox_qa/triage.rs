@@ -1,15 +1,16 @@
 //! Read-only triage over the same private activity and health observations as Inbox QA.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use argos_osint_core::jobs_view::JobFilter;
 use argos_osint_core::jobs_view::JobRow;
 use argos_osint_core::storage::inbox_qa as store;
+use argos_osint_core::storage::jobs::MAX_WORKER_RECOVERIES;
 use argos_osint_core::storage::jobs_view;
 use chrono::Utc;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
-use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaRelatedActivity;
 use fleetworks_contracts::chat::QaRelatedActivityRequest;
 use fleetworks_contracts::chat::QaRelationshipReason;
@@ -17,8 +18,6 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use tokio::time::Instant;
 
-use super::decision::DecisionChoice;
-use super::decision::DecisionMenu;
 use super::require;
 use super::storage_error;
 use super::QaTarget;
@@ -39,19 +38,44 @@ pub(super) struct ActivityFact {
     pub(super) label: &'static str,
     pub(super) status: &'static str,
     pub(super) check: Option<ReadinessCheckId>,
-    reason: Option<&'static str>,
+    reason: Option<Cow<'static, str>>,
 }
 
 impl ActivityFact {
     pub(super) fn explanation(&self) -> String {
         let mut text = format!("{} is {}.", self.label, self.status);
-        if let Some(reason) = self.reason {
+        if let Some(reason) = &self.reason {
             text.push(' ');
             text.push_str(reason);
         } else if self.status == "failed" {
             text.push_str(" No verified cause was recorded for this job.");
         }
         text
+    }
+
+    pub(super) async fn read_failure_reason(
+        &mut self,
+        state: &ApiState,
+        context: &ResolvedRequest,
+        source: &ChatSourceReference,
+        deadline: Instant,
+    ) {
+        if self.status != "failed" || self.reason.is_some() {
+            return;
+        }
+        let read = crate::operational_logs::qa_job_memory_exhausted(state, context, &source.id);
+        if matches!(
+            tokio::time::timeout_at(
+                deadline.min(Instant::now() + Duration::from_millis(350)),
+                read
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            self.reason = Some(Cow::Borrowed(
+                "The job log recorded worker memory exhaustion.",
+            ));
+        }
     }
 }
 
@@ -80,6 +104,48 @@ pub(super) async fn activity(
         }
     };
     Ok(activity_projection(&row.job, label))
+}
+
+/// Resolve an authorized index job or re-read the exact job from a verified earlier exchange.
+pub(super) async fn indexing_activity(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    previous: Option<&store::Observation>,
+    deadline: Instant,
+) -> Option<(ChatSourceReference, ActivityFact)> {
+    let check = ReadinessCheckId::ActorSearch;
+    let observed = async {
+        let source = if let Some(previous) = previous {
+            previous.source.clone()
+        } else {
+            let Some(QaRelatedActivity::Found { target, .. }) =
+                jobs_for_check(state, context, check.as_str()).await.ok()?
+            else {
+                return None;
+            };
+            target
+        };
+        let mut fact = activity(state, context, &source).await.ok()?;
+        if fact.check != Some(check) || fact.status == "unknown" {
+            return None;
+        }
+        // A historical job of the same operation alone cannot explain a live readiness check.
+        if previous.is_none()
+            && !matches!(
+                fact.status,
+                "queued" | "running" | "waiting to retry" | "reconciling"
+            )
+        {
+            return None;
+        }
+        fact.read_failure_reason(state, context, &source, deadline)
+            .await;
+        Some((source, fact))
+    };
+    tokio::time::timeout_at(deadline, observed)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn activity_projection(job: &JobRow, label: &'static str) -> ActivityFact {
@@ -113,8 +179,13 @@ fn activity_projection(job: &JobRow, label: &'static str) -> ActivityFact {
     }
 }
 
-fn public_reason(code: &str) -> Option<&'static str> {
-    Some(match code {
+fn public_reason(code: &str) -> Option<Cow<'static, str>> {
+    let reason = match code {
+        "lease_expired" | "Task lease expired after maximum worker recoveries" => {
+            return Some(Cow::Owned(format!(
+                "The task lease expired after reaching the worker recovery limit of {MAX_WORKER_RECOVERIES}."
+            )));
+        }
         "setup_worker_memory_pressure" => "The recorded reason was worker memory pressure.",
         "setup_worker_disk_pressure" => "The recorded reason was low workspace disk space.",
         "setup_worker_pressure_unavailable" => "The worker could not verify available resources.",
@@ -122,7 +193,8 @@ fn public_reason(code: &str) -> Option<&'static str> {
         "setup_dataset_resource_budget" => "The dataset exceeded an input resource limit.",
         "setup_interrupted" | "actor_reindex_interrupted" => "The worker recorded an interruption.",
         _ => return None,
-    })
+    };
+    Some(Cow::Borrowed(reason))
 }
 
 /// Resolve only a current observation of the cited check.
@@ -211,9 +283,7 @@ pub(crate) async fn related_activity_request(
                     return Ok(QaRelatedActivity::TriageUnavailable);
                 };
                 if context.permits(Permission::ReadWorkstationActivity) {
-                    if let Some(related) =
-                        jobs_for_check(state, context, target, &setting, &source.id).await?
-                    {
+                    if let Some(related) = jobs_for_check(state, context, &source.id).await? {
                         return Ok(related);
                     }
                 }
@@ -241,20 +311,15 @@ pub(crate) async fn related_activity_request(
         }
     }
     let current = store::setting(&state.repo).await.map_err(storage_error)?;
-    if !current.enabled
-        || current.generation != setting.generation
-        || current.decision_generation != setting.decision_generation
-    {
+    if !current.enabled || current.generation != setting.generation {
         return Ok(QaRelatedActivity::TriageUnavailable);
     }
     Ok(result)
 }
 
-async fn jobs_for_check(
+pub(super) async fn jobs_for_check(
     state: &ApiState,
     context: &ResolvedRequest,
-    target: &QaTarget,
-    setting: &store::Setting,
     id: &str,
 ) -> Result<Option<QaRelatedActivity>, ApiError> {
     let Some((_, operation)) = OPERATIONS
@@ -287,52 +352,7 @@ async fn jobs_for_check(
     let row = match private.as_slice() {
         [] => return Ok(None),
         [row] => *row,
-        candidates => {
-            let Some(runtime) = target
-                .decision
-                .as_ref()
-                .filter(|_| setting.decision_preference != QaDecisionPreference::RulesOnly)
-            else {
-                return Ok(Some(QaRelatedActivity::TriageUnavailable));
-            };
-            let label = crate::workstation::qa_readiness_label(id).ok_or_else(crate::missing)?;
-            let menu = DecisionMenu {
-                state: format!(
-                    "A workstation readiness notice needs relevant recorded activity for {label}."
-                ),
-                candidates: candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        let fact = activity_projection(&row.job, "This job");
-                        format!(
-                            "Job {} in newest-first order. {}",
-                            index + 1,
-                            fact.explanation()
-                        )
-                    })
-                    .collect(),
-            };
-            match runtime
-                .score(
-                    setting.decision_preference,
-                    setting.decision_generation,
-                    menu,
-                )
-                .await
-            {
-                DecisionChoice::Candidate(index) => {
-                    let Some(row) = candidates.get(index) else {
-                        return Ok(Some(QaRelatedActivity::TriageUnavailable));
-                    };
-                    *row
-                }
-                DecisionChoice::Abstain => return Ok(Some(QaRelatedActivity::NoRelatedActivity)),
-                DecisionChoice::Unavailable => {
-                    return Ok(Some(QaRelatedActivity::TriageUnavailable))
-                }
-            }
-        }
+        _ => return Ok(Some(QaRelatedActivity::TriageUnavailable)),
     };
     let target = ChatSourceReference::new(ChatSourceKind::Job, row.job.id.clone())
         .map_err(|_| crate::bad())?;
@@ -346,6 +366,28 @@ async fn jobs_for_check(
 mod tests {
     use super::activity_projection;
     use super::JobRow;
+
+    #[test]
+    fn explains_exhausted_worker_recoveries_from_the_recorded_failure() {
+        let mut job = JobRow {
+            operation: "actor_seed".into(),
+            state: "failed".into(),
+            error_category: "lease_expired".into(),
+            error_summary: "https://private.example/user/secret".into(),
+            ..JobRow::default()
+        };
+        let expected = format!(
+            "Actor catalog seed job is failed. The task lease expired after reaching the worker recovery limit of {}.",
+            super::MAX_WORKER_RECOVERIES,
+        );
+        let explanation =
+            |job: &JobRow| activity_projection(job, "Actor catalog seed job").explanation();
+        assert_eq!(explanation(&job), expected);
+
+        job.error_category.clear();
+        job.error_summary = "Task lease expired after maximum worker recoveries".into();
+        assert_eq!(explanation(&job), expected);
+    }
 
     #[test]
     fn projects_only_allowlisted_stage_evidence() {

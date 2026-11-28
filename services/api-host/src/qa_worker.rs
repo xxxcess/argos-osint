@@ -3,16 +3,6 @@
 #[path = "qa_sandbox.rs"]
 mod sandbox;
 
-#[cfg(feature = "embedded")]
-pub(crate) fn decision_command(
-    runtime_dir: &Path,
-    model: &Path,
-    worker: &Path,
-    socket_dir: &Path,
-) -> Result<Command> {
-    sandbox::decision_command(runtime_dir, model, worker, socket_dir)
-}
-
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -43,17 +33,28 @@ use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::qa_worker::qa_frame_len;
+use fleetworks_contracts::qa_worker::QaInferenceProfile;
 use fleetworks_contracts::qa_worker::QaWorkerCommand;
 use fleetworks_contracts::qa_worker::QaWorkerEvent;
 use fleetworks_contracts::qa_worker::QaWorkerReply;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use fleetworks_contracts::qa_worker::QaWorkerSequence;
+use fleetworks_contracts::qa_worker::QaWorkerThinking;
 use fleetworks_contracts::qa_worker::QA_CONTEXT_USAGE_ENV;
+use fleetworks_contracts::qa_worker::QA_DECODED_CLARIFICATION_ENV;
 use fleetworks_contracts::qa_worker::QA_DIALOGUE_ENV;
+use fleetworks_contracts::qa_worker::QA_GENERAL_DIALOGUE_ENV;
+use fleetworks_contracts::qa_worker::QA_GPT2_POSITIONS;
+use fleetworks_contracts::qa_worker::QA_INFERENCE_PROFILE_ENV;
+use fleetworks_contracts::qa_worker::QA_JOB_LOG_CONTEXT_ENV;
+use fleetworks_contracts::qa_worker::QA_LEGACY_STREAMING_WINDOW_TOKENS;
+use fleetworks_contracts::qa_worker::QA_MODEL_CONTEXT_ENV;
 use fleetworks_contracts::qa_worker::QA_MODEL_FILES;
 use fleetworks_contracts::qa_worker::QA_MODEL_REVISION;
 use fleetworks_contracts::qa_worker::QA_MODEL_TARGET_ENV;
+use fleetworks_contracts::qa_worker::QA_RESPONSE_PLAN_ENV;
 use fleetworks_contracts::qa_worker::QA_STREAMING_ENV;
+use fleetworks_contracts::qa_worker::QA_TWO_PASS_ENV;
 use fleetworks_contracts::qa_worker::QA_WORKER_PROTOCOL;
 use serde::Deserialize;
 use sha2::Digest;
@@ -65,28 +66,43 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Child;
 use tokio::process::Command;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use tokio::time::timeout_at;
 
 const PACK_ROOT_ENV: &str = "FLEETWORKS_QA_PACK_ROOT";
 const PACK_DIGEST_ENV: &str = "FLEETWORKS_QA_MANIFEST_SHA256";
 const MANIFEST: &str = "manifest.json";
 const WORKER_BINARY: &str = "bin/fleetworks-assistant-bert";
 const SOCKET_LISTENER_BINARY: &str = "bin/fleetworks-assistant-bert-listener";
+#[cfg(target_os = "macos")]
+const BUNDLED_COMPANION: &str = "Contents/MacOS/argos-api-host";
+#[cfg(target_os = "macos")]
+const NATIVE_MANIFEST: &str = "Contents/Resources/fleetworks-manifest.json";
+#[cfg(target_os = "macos")]
+const BUNDLED_PACK: &str = "Contents/Resources/inbox-qa-pack";
+#[cfg(target_os = "linux")]
+const BUNDLED_COMPANION: &str = "bin/argos-api-host";
+#[cfg(target_os = "linux")]
+const NATIVE_MANIFEST: &str = "share/fleetworks/fleetworks-manifest.json";
+#[cfg(target_os = "linux")]
+const BUNDLED_PACK: &str = "share/fleetworks/resources/inbox-qa-pack";
 const MAX_POINTER_BYTES: u64 = 4 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_NATIVE_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_PACK_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PACK_FILES: usize = 32;
 const WARM_LIMIT: Duration = Duration::from_secs(45);
-const TURN_LIMIT: Duration = Duration::from_secs(25);
+pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(25);
 const PING_LIMIT: Duration = Duration::from_secs(2);
 const UNLOAD_LIMIT: Duration = Duration::from_secs(3);
 const MIB: u64 = 1024 * 1024;
 pub(crate) const WORKSTATION_RESERVE: u64 = 1024 * MIB;
 const SMALL_RESIDENT_LIMIT: u64 = 1536 * MIB;
 const BASE_RESIDENT_LIMIT: u64 = 3584 * MIB;
+const GPT2_SMALL_RESIDENT_LIMIT: u64 = 2048 * MIB;
+const GPT2_MEDIUM_RESIDENT_LIMIT: u64 = 4608 * MIB;
 
 fn configured_u16(name: &str) -> Option<u16> {
     env::var(name).ok()?.parse().ok()
@@ -100,18 +116,19 @@ fn select_target(
     let limit = available_memory
         .saturating_sub(WORKSTATION_RESERVE)
         .min(operator_limit);
-    match preference {
-        QaGeneratorPreference::Automatic | QaGeneratorPreference::FlanT5Base
-            if limit >= BASE_RESIDENT_LIMIT =>
-        {
-            Some(QaModelTarget::FlanT5Base)
-        }
-        QaGeneratorPreference::Automatic | QaGeneratorPreference::FlanT5Small
-            if limit >= SMALL_RESIDENT_LIMIT =>
-        {
-            Some(QaModelTarget::FlanT5Small)
-        }
-        _ => None,
+    let target = preference
+        .explicit_target()
+        .filter(|target| target.is_gpt2())
+        .unwrap_or(QaModelTarget::Gpt2Small);
+    (limit >= resident_limit(target)).then_some(target)
+}
+
+fn resident_limit(target: QaModelTarget) -> u64 {
+    match target {
+        QaModelTarget::FlanT5Base => BASE_RESIDENT_LIMIT,
+        QaModelTarget::Gpt2Small => GPT2_SMALL_RESIDENT_LIMIT,
+        QaModelTarget::Gpt2Medium => GPT2_MEDIUM_RESIDENT_LIMIT,
+        _ => SMALL_RESIDENT_LIMIT,
     }
 }
 
@@ -135,10 +152,7 @@ impl WorkerLimits {
             threads: configured_u16("FLEETWORKS_QA_CPU_THREADS")
                 .filter(|n| (1..=4).contains(n))
                 .unwrap_or(1),
-            resident_bytes: match target {
-                QaModelTarget::FlanT5Base => BASE_RESIDENT_LIMIT,
-                _ => SMALL_RESIDENT_LIMIT,
-            },
+            resident_bytes: resident_limit(target),
         }
     }
 }
@@ -153,6 +167,12 @@ impl fmt::Display for WarmFailure {
 }
 
 impl std::error::Error for WarmFailure {}
+
+fn two_pass_capability_error(source: PackSource) -> anyhow::Error {
+    anyhow!("QA pack requires GPT-2 Thinking and Writing support")
+        .context(WarmFailure(QaAvailabilityReason::PackInvalid))
+        .context(source)
+}
 
 pub(crate) fn availability_reason(error: &anyhow::Error) -> QaAvailabilityReason {
     error
@@ -212,11 +232,68 @@ impl Drop for WarmStage {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PackPointer {
     root: PathBuf,
     manifest_sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PackSource {
+    Installed,
+    Bundled,
+}
+
+impl fmt::Display for PackSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Installed => "installed QA pack",
+            Self::Bundled => "bundled QA pack",
+        })
+    }
+}
+
+impl PackSource {
+    fn trusts_owner(self, owner: u32) -> bool {
+        owner == uid() || (self == Self::Bundled && owner == 0)
+    }
+}
+
+struct PackCandidate {
+    pointer: PackPointer,
+    source: PackSource,
+    native_pins: Option<BTreeMap<String, String>>,
+}
+
+impl PackCandidate {
+    fn installed(pointer: PackPointer) -> Self {
+        Self {
+            pointer,
+            source: PackSource::Installed,
+            native_pins: None,
+        }
+    }
+}
+
+struct VerifiedPack {
+    root: PathBuf,
+    model_target: Option<QaModelTarget>,
+    candidate: PackCandidate,
+}
+
+#[derive(Deserialize)]
+struct NativeManifest {
+    target: String,
+    files: BTreeMap<String, String>,
+    inbox_qa_pack: Option<BundledPack>,
+}
+
+#[derive(Deserialize)]
+struct BundledPack {
+    relative_path: String,
+    manifest_sha256: String,
+    model_target: QaModelTarget,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +310,7 @@ pub(crate) struct QaWorkerSupervisor {
     state_dir: PathBuf,
     model_admission: Arc<Mutex<()>>,
     session: Mutex<Option<WorkerSession>>,
+    incompatible_packs: Mutex<BTreeMap<PackSource, (QaModelTarget, PackPointer)>>,
     stopping: watch::Sender<()>,
 }
 
@@ -242,6 +320,7 @@ impl QaWorkerSupervisor {
             state_dir,
             model_admission: Arc::new(Mutex::new(())),
             session: Mutex::new(None),
+            incompatible_packs: Mutex::new(BTreeMap::new()),
             stopping: watch::channel(()).0,
         }
     }
@@ -251,94 +330,114 @@ impl QaWorkerSupervisor {
         self
     }
 
-    async fn connect(
+    async fn verify_candidate(
         &self,
-        mut target: QaModelTarget,
-        preference: QaGeneratorPreference,
-        selected_model: &(dyn Fn(QaModelTarget) + Sync),
+        candidate: PackCandidate,
+        target: QaModelTarget,
         progress: &(dyn Fn(QaStartupStage) + Sync),
-    ) -> Result<WorkerSession> {
+    ) -> Result<VerifiedPack> {
+        // This is a negative cache only. Any different pointer must pass the
+        // complete pack verification and readiness check before use.
+        if self
+            .incompatible_packs
+            .lock()
+            .await
+            .get(&candidate.source)
+            .is_some_and(|(model, pack)| *model == target && *pack == candidate.pointer)
+        {
+            return Err(two_pass_capability_error(candidate.source));
+        }
         let state_dir = self.state_dir.clone();
-        let (pointer_loaded, pointer_observed) = oneshot::channel();
+        progress(QaStartupStage::VerifyingPack);
         let mut stage = WarmStage::new("pack_verification");
         let verification = tokio::task::spawn_blocking(move || {
-            let pointer = worker_pack_pointer(&state_dir, target).map_err(pack_pointer_error)?;
-            let _ = pointer_loaded.send(());
             let invalid_pack = || WarmFailure(QaAvailabilityReason::PackInvalid);
-            let (pack, packed_target) = verify_pack(&pointer)
+            if candidate.source == PackSource::Bundled {
+                protect_private_directory(&state_dir).map_err(|error| {
+                    warm_error("pack_state_directory", error.context(invalid_pack()))
+                })?;
+            }
+            let (pack, packed_target) = verify_pack(&candidate)
                 .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
-            ensure!(
-                packed_target.is_some(),
-                "QA pack requires a verified generation runtime"
-            );
             sandbox::protect_state(&state_dir, &pack).map_err(|error| {
                 warm_error("sandbox_state_boundary", error.context(invalid_pack()))
             })?;
-            Ok::<_, anyhow::Error>((pack, packed_target))
+            Ok::<_, anyhow::Error>(VerifiedPack {
+                root: pack,
+                model_target: packed_target,
+                candidate,
+            })
         });
-        if pointer_observed.await.is_ok() {
-            progress(QaStartupStage::VerifyingPack);
-        }
         let verified = timeout(WARM_LIMIT, verification).await;
         stage.finish();
-        let (pack, packed_target) = verified?.map_err(|_| {
+        verified?.map_err(|_| {
             warm_error(
                 "pack_verification",
                 anyhow!("QA pack verification did not finish"),
             )
-        })??;
+        })?
+    }
+
+    async fn connect(
+        &self,
+        candidate: PackCandidate,
+        target: QaModelTarget,
+        progress: &(dyn Fn(QaStartupStage) + Sync),
+    ) -> Result<(WorkerSession, PackCandidate)> {
+        let VerifiedPack {
+            root: pack,
+            model_target: packed_target,
+            candidate,
+        } = self.verify_candidate(candidate, target, progress).await?;
+        if packed_target.is_none() {
+            return Err(warm_error(
+                "pack_generation_target",
+                anyhow!("QA pack requires a verified generation runtime")
+                    .context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+            )
+            .context(candidate.source));
+        }
         let model = if packed_target == Some(target) {
             pack.join("model")
         } else {
-            progress(QaStartupStage::DownloadingPack);
-            match crate::qa_model_assets::provision(&self.state_dir, target).await {
-                Ok(model) => model,
-                Err(error)
-                    if preference == QaGeneratorPreference::Automatic
-                        && target == QaModelTarget::FlanT5Base
-                        && packed_target == Some(QaModelTarget::FlanT5Small) =>
-                {
-                    let _ = warm_error("base_model_provision", error);
-                    target = QaModelTarget::FlanT5Small;
-                    selected_model(target);
-                    pack.join("model")
-                }
-                Err(error) => {
-                    return Err(warm_error(
-                        "model_provision",
-                        error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
-                    ));
-                }
-            }
+            crate::qa_model_assets::provision(&self.state_dir, target, || {
+                progress(QaStartupStage::DownloadingPack);
+            })
+            .await
+            .map_err(|error| {
+                warm_error(
+                    "model_provision",
+                    error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
+                )
+            })?
         };
         let model = tokio::fs::canonicalize(model).await?;
         sandbox::protect_state(&self.state_dir, &model)?;
         progress(QaStartupStage::LoadingModel);
-        WorkerSession::child(&pack, &model, target)
+        let session = WorkerSession::child(&pack, &model, target)?;
+        Ok((session, candidate))
     }
 
     async fn connect_ready(
         &self,
+        slot: &mut Option<WorkerSession>,
+        candidate: PackCandidate,
         target: QaModelTarget,
-        preference: QaGeneratorPreference,
         stopped: &mut watch::Receiver<()>,
-        cancel: &CancellationToken,
-        selected_model: &(dyn Fn(QaModelTarget) + Sync),
         progress: &(dyn Fn(QaStartupStage) + Sync),
-    ) -> Result<WorkerSession> {
-        let mut session = tokio::select! {
+    ) -> Result<()> {
+        let (session, candidate) = tokio::select! {
             biased;
             _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            _ = cancel.cancelled() => return Err(anyhow!("QA request was canceled")),
-            result = self.connect(target, preference, selected_model, progress) => result?,
+            result = self.connect(candidate, target, progress) => result?,
         };
+        let session = slot.insert(session);
         let child_pid = session.child_id();
         let mut stage = WarmStage::new("worker_ready_frame");
         let resident_limit = session.resident_limit;
-        let (ready, failure_stage) = tokio::select! {
+        let (mut ready, mut failure_stage) = tokio::select! {
             biased;
             _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
-            _ = cancel.cancelled() => (Err(anyhow!("QA request was canceled")), None),
             error = guard_resident(child_pid, resident_limit) => (Err(error), Some("worker_memory_limit")),
             result = timeout(WARM_LIMIT, session.ready()) => match result {
                 Ok(result) => (result, Some("worker_ready_frame")),
@@ -346,6 +445,14 @@ impl QaWorkerSupervisor {
             },
         };
         stage.finish();
+        if ready.is_ok() && session.response_plan != ResponsePlanSupport::TwoPass {
+            self.incompatible_packs
+                .lock()
+                .await
+                .insert(candidate.source, (target, candidate.pointer));
+            ready = Err(two_pass_capability_error(candidate.source));
+            failure_stage = Some("worker_two_pass_capability");
+        }
         if let Err(error) = ready {
             if let Some(stage) = failure_stage {
                 let status = session
@@ -360,10 +467,11 @@ impl QaWorkerSupervisor {
                     "Inbox QA worker warmup failed"
                 );
             }
-            let _ = session.stop().await;
+            let _ = stop_worker(slot).await;
             return Err(error);
         }
-        Ok(session)
+        session.lifecycle = WorkerLifecycle::Ready;
+        Ok(())
     }
 
     pub(crate) async fn warm_with_progress(
@@ -375,24 +483,22 @@ impl QaWorkerSupervisor {
         let mut stopped = self.stopping.subscribe();
         let _admission = self.model_admission.lock().await;
         let mut slot = self.session.lock().await;
-        if let Some(old) = slot.take() {
-            old.stop().await?;
-        }
+        stop_worker(&mut slot).await?;
         let target = select_workstation_model(preference).await?;
         selected_model(target);
-        let cancel = CancellationToken::new();
-        *slot = Some(
-            self.connect_ready(
-                target,
-                preference,
-                &mut stopped,
-                &cancel,
-                selected_model,
-                progress,
-            )
-            .await?,
-        );
-        Ok(())
+        let candidate = if let Some(pointer) = override_pack().map_err(pack_pointer_error)? {
+            PackCandidate::installed(pointer)
+        } else {
+            let state_dir = self.state_dir.clone();
+            let load = move || load_pack_candidate(&state_dir, target, env::current_exe);
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
+                result = tokio::task::spawn_blocking(load) => result??,
+            }
+        };
+        self.connect_ready(&mut slot, candidate, target, &mut stopped, progress)
+            .await
     }
 
     pub(crate) async fn active_model(&self) -> Option<QaModelTarget> {
@@ -400,13 +506,80 @@ impl QaWorkerSupervisor {
             .lock()
             .await
             .as_ref()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
             .map(|session| session.model_target)
+    }
+
+    /// The companion captures this once for a turn. The child receives the same
+    /// validated profile for Thinking and Writing.
+    pub(crate) fn inference_profile() -> Result<QaInferenceProfile> {
+        let profile = match env::var(QA_INFERENCE_PROFILE_ENV) {
+            Ok(value) if value.len() <= 512 => serde_json::from_str(&value)
+                .map_err(|_| anyhow!("invalid QA inference profile configuration"))?,
+            Err(env::VarError::NotPresent) => QaInferenceProfile::default(),
+            _ => return Err(anyhow!("invalid QA inference profile configuration")),
+        };
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub(crate) async fn think(
+        &self,
+        request: QaWorkerRequest,
+        profile: QaInferenceProfile,
+        cancel: CancellationToken,
+        budget: Duration,
+    ) -> Result<Option<QaWorkerThinking>> {
+        request.validate()?;
+        profile.validate()?;
+        ensure!(
+            request.thinking.is_none() && request.plan.is_some(),
+            "QA Thinking requires an eligible plan"
+        );
+        let deadline = tokio::time::Instant::now() + budget.min(TURN_LIMIT);
+        let mut stopped = self.stopping.subscribe();
+        let mut slot = tokio::select! {
+            biased;
+            _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
+            _ = cancel.cancelled() => return Err(anyhow!("QA request was canceled")),
+            result = timeout_at(deadline, self.session.lock()) => result?,
+        };
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| anyhow!("QA worker unavailable"))?;
+        ensure!(
+            session.response_plan == ResponsePlanSupport::TwoPass,
+            "QA two-pass support was not negotiated"
+        );
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        // If the caller drops this future mid-frame, the pipe cannot accept
+        // another operation until warmup reaps and replaces the child.
+        session.lifecycle = WorkerLifecycle::Busy;
+        let result = tokio::select! {
+            biased;
+            _ = stopped.changed() => Err(anyhow!("QA worker is stopping")),
+            _ = cancel.cancelled() => Err(anyhow!("QA request was canceled")),
+            error = guard_resident(child_pid, resident_limit) => Err(error),
+            result = timeout_at(deadline, session.think(request, profile)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("QA Thinking exceeded its execution budget")),
+            },
+        };
+        if result.is_ok() {
+            session.lifecycle = WorkerLifecycle::Ready;
+        } else {
+            let _ = stop_worker(&mut slot).await;
+        }
+        result
     }
 
     pub(crate) async fn check_ready(&self) -> Result<()> {
         let mut slot = self.session.lock().await;
         let session = slot
             .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
             .ok_or_else(|| anyhow!("QA worker unavailable"))?;
         let child_pid = session.child_id();
         let resident_limit = session.resident_limit;
@@ -430,9 +603,24 @@ impl QaInference for QaWorkerSupervisor {
             let mut slot = self.session.lock().await;
             let session = slot
                 .as_mut()
+                .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
                 .ok_or_else(|| anyhow!("QA worker unavailable"))?;
+            ensure!(
+                (session.response_plan.supports_general_dialogue()
+                    || !request
+                        .dialogue
+                        .as_ref()
+                        .is_some_and(|dialogue| dialogue.kind.needs_general_support()))
+                    && request.plan.as_ref().is_none_or(|plan| session
+                        .response_plan
+                        .supports(plan.clarification.is_some()))
+                    && (request.thinking.is_some()
+                        == (session.response_plan == ResponsePlanSupport::TwoPass)),
+                "QA response plan support was not negotiated"
+            );
             let child_pid = session.child_id();
             let resident_limit = session.resident_limit;
+            session.lifecycle = WorkerLifecycle::Busy;
             let (result, failure_stage) = tokio::select! {
                 biased;
                 _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
@@ -467,9 +655,9 @@ impl QaInference for QaWorkerSupervisor {
                         "Inbox QA worker could not finish the turn"
                     );
                 }
-                if let Some(session) = slot.take() {
-                    let _ = session.stop().await;
-                }
+                let _ = stop_worker(&mut slot).await;
+            } else {
+                session.lifecycle = WorkerLifecycle::Ready;
             }
             result
         })
@@ -479,19 +667,68 @@ impl QaInference for QaWorkerSupervisor {
         Box::pin(async move {
             self.stopping.send_modify(|_| {});
             let mut slot = self.session.lock().await;
-            if let Some(session) = slot.take() {
-                session.stop().await?;
-            }
-            Ok(())
+            stop_worker(&mut slot).await
         })
     }
 }
 
+async fn stop_worker(slot: &mut Option<WorkerSession>) -> Result<()> {
+    if let Some(session) = slot.as_mut() {
+        session.stop().await?;
+        *slot = None;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum WorkerLifecycle {
+    Starting,
+    Ready,
+    Busy,
+    Stopping,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ResponsePlanSupport {
+    Unavailable,
+    Legacy,
+    DecodedClarification,
+    GeneralDialogue,
+    JobLogContext,
+    TwoPass,
+}
+
+impl ResponsePlanSupport {
+    fn supports(self, needs_decoded_clarification: bool) -> bool {
+        match self {
+            Self::Unavailable => false,
+            Self::Legacy => !needs_decoded_clarification,
+            Self::DecodedClarification
+            | Self::GeneralDialogue
+            | Self::JobLogContext
+            | Self::TwoPass => true,
+        }
+    }
+
+    fn supports_general_dialogue(self) -> bool {
+        matches!(
+            self,
+            Self::GeneralDialogue | Self::JobLogContext | Self::TwoPass
+        )
+    }
+
+    fn supports_job_logs(self) -> bool {
+        matches!(self, Self::JobLogContext | Self::TwoPass)
+    }
+}
+
 struct WorkerSession {
+    lifecycle: WorkerLifecycle,
     input: Box<dyn AsyncWrite + Send + Unpin>,
     output: Box<dyn AsyncRead + Send + Unpin>,
     child: Option<Child>,
-    streaming: bool,
+    streaming_window: Option<u16>,
+    response_plan: ResponsePlanSupport,
     model_target: QaModelTarget,
     resident_limit: u64,
 }
@@ -509,6 +746,12 @@ impl WorkerSession {
             .env(QA_CONTEXT_USAGE_ENV, "1")
             .env(QA_DIALOGUE_ENV, "1")
             .env(QA_STREAMING_ENV, "1")
+            .env(QA_MODEL_CONTEXT_ENV, "1")
+            .env(QA_RESPONSE_PLAN_ENV, "1")
+            .env(QA_DECODED_CLARIFICATION_ENV, "1")
+            .env(QA_GENERAL_DIALOGUE_ENV, "1")
+            .env(QA_JOB_LOG_CONTEXT_ENV, "1")
+            .env(QA_TWO_PASS_ENV, "1")
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -531,10 +774,12 @@ impl WorkerSession {
             .take()
             .ok_or_else(|| warm_error("worker_spawn", anyhow!("missing QA worker output")))?;
         Ok(Self {
+            lifecycle: WorkerLifecycle::Starting,
             input: Box::new(input),
             output: Box::new(output),
             child: Some(child),
-            streaming: false,
+            streaming_window: None,
+            response_plan: ResponsePlanSupport::Unavailable,
             model_target: target,
             resident_limit: limits.resident_bytes,
         })
@@ -573,15 +818,14 @@ impl WorkerSession {
     }
 
     fn validate_ready(&mut self, reply: QaWorkerReply) -> Result<()> {
-        match reply {
+        let (streaming_window, response_plan) = match reply {
             QaWorkerReply::ReadyWithDialogue {
                 protocol,
                 model_revision,
             } if protocol == QA_WORKER_PROTOCOL
                 && model_revision == self.model_target.revision() =>
             {
-                self.streaming = false;
-                Ok(())
+                (None, ResponsePlanSupport::Unavailable)
             }
             QaWorkerReply::ReadyWithStreaming {
                 protocol,
@@ -589,8 +833,80 @@ impl WorkerSession {
             } if protocol == QA_WORKER_PROTOCOL
                 && model_revision == self.model_target.revision() =>
             {
-                self.streaming = true;
-                Ok(())
+                (
+                    Some(QA_LEGACY_STREAMING_WINDOW_TOKENS),
+                    ResponsePlanSupport::Unavailable,
+                )
+            }
+            QaWorkerReply::ReadyWithStreamingContext {
+                protocol,
+                model_revision,
+                window_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && model_revision == self.model_target.revision()
+                && window_tokens == self.model_target.input_tokens()
+                && window_tokens > QA_LEGACY_STREAMING_WINDOW_TOKENS =>
+            {
+                (Some(window_tokens), ResponsePlanSupport::Unavailable)
+            }
+            QaWorkerReply::ReadyWithResponsePlan {
+                protocol,
+                model_revision,
+                window_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && model_revision == self.model_target.revision()
+                && (window_tokens == self.model_target.input_tokens()
+                    || window_tokens == QA_LEGACY_STREAMING_WINDOW_TOKENS) =>
+            {
+                (Some(window_tokens), ResponsePlanSupport::Legacy)
+            }
+            QaWorkerReply::ReadyWithDecodedClarification {
+                protocol,
+                model_revision,
+                window_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && model_revision == self.model_target.revision()
+                && (window_tokens == self.model_target.input_tokens()
+                    || window_tokens == QA_LEGACY_STREAMING_WINDOW_TOKENS) =>
+            {
+                (
+                    Some(window_tokens),
+                    ResponsePlanSupport::DecodedClarification,
+                )
+            }
+            QaWorkerReply::ReadyWithGeneralDialogue {
+                protocol,
+                model_revision,
+                window_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && model_revision == self.model_target.revision()
+                && window_tokens == self.model_target.input_tokens() =>
+            {
+                (Some(window_tokens), ResponsePlanSupport::GeneralDialogue)
+            }
+            QaWorkerReply::ReadyWithJobLogContext {
+                protocol,
+                model_revision,
+                window_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && model_revision == self.model_target.revision()
+                && window_tokens == self.model_target.input_tokens() =>
+            {
+                (Some(window_tokens), ResponsePlanSupport::JobLogContext)
+            }
+            QaWorkerReply::ReadyWithTwoPass {
+                protocol,
+                model_revision,
+                position_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && self.model_target.is_gpt2()
+                && model_revision == self.model_target.revision()
+                && position_tokens == QA_GPT2_POSITIONS =>
+            {
+                (
+                    Some(self.model_target.input_tokens()),
+                    ResponsePlanSupport::TwoPass,
+                )
             }
             QaWorkerReply::StartupFailed {
                 source,
@@ -604,12 +920,23 @@ impl WorkerSession {
                     worker_panic_cause = cause.code(),
                     "Inbox QA worker reported a startup panic"
                 );
-                Err(anyhow!("QA model process panicked during startup"))
+                return Err(anyhow!("QA model process panicked during startup"));
             }
-            _ => Err(anyhow!(
-                "QA worker could not confirm the expected checkpoint"
-            )),
-        }
+            _ => {
+                return Err(anyhow!(
+                    "QA worker could not confirm the expected checkpoint"
+                ))
+            }
+        };
+        ensure!(
+            self.lifecycle != WorkerLifecycle::Ready
+                || (self.streaming_window == streaming_window
+                    && self.response_plan == response_plan),
+            "QA worker changed its negotiated context"
+        );
+        self.streaming_window = streaming_window;
+        self.response_plan = response_plan;
+        Ok(())
     }
 
     async fn ping(&mut self) -> Result<()> {
@@ -617,13 +944,50 @@ impl WorkerSession {
         self.ready().await
     }
 
+    async fn think(
+        &mut self,
+        request: QaWorkerRequest,
+        profile: QaInferenceProfile,
+    ) -> Result<Option<QaWorkerThinking>> {
+        self.send(&QaWorkerCommand::Think {
+            request: Box::new(request.clone()),
+            profile,
+        })
+        .await?;
+        let QaWorkerReply::Thinking {
+            turn_id,
+            snapshot_id,
+            record,
+        } = self.receive().await?
+        else {
+            return Err(anyhow!("QA worker did not return a Thinking result"));
+        };
+        ensure!(
+            turn_id == request.turn_id && snapshot_id == request.snapshot_id,
+            "QA worker changed the Thinking request binding"
+        );
+        if let Some(record) = &record {
+            ensure!(
+                record.profile == profile,
+                "QA worker changed the inference profile"
+            );
+            record.validate_for(&request)?;
+        }
+        Ok(record)
+    }
+
     async fn ask(
         &mut self,
         request: QaWorkerRequest,
         events: mpsc::Sender<QaWorkerEvent>,
     ) -> Result<()> {
+        ensure!(
+            self.response_plan.supports_job_logs()
+                || !request.passages.iter().any(|passage| passage.job_log_tail),
+            "QA job log context support was not negotiated"
+        );
         self.send(&QaWorkerCommand::Ask {
-            request: request.clone(),
+            request: Box::new(request.clone()),
         })
         .await?;
         let mut validation = QaWorkerSequence::default();
@@ -633,15 +997,20 @@ impl WorkerSession {
             };
             let terminal = validation.accept(&request, &event)?;
             match &event {
-                QaWorkerEvent::Delta { .. } => ensure!(self.streaming, "unexpected QA stream"),
+                QaWorkerEvent::Delta { .. } => {
+                    ensure!(self.streaming_window.is_some(), "unexpected QA stream");
+                }
                 QaWorkerEvent::Complete {
                     context: Some(context),
                     ..
-                } if self.streaming => {
-                    ensure!(
-                        context.window_tokens == self.model_target.input_tokens(),
-                        "unexpected QA context window"
-                    );
+                } => {
+                    let window_matches = match (request.thinking.is_some(), self.streaming_window) {
+                        // The shared sequence validates the captured Writing profile.
+                        (true, _) => true,
+                        (false, Some(window)) => context.window_tokens == window,
+                        (false, None) => context.window_tokens <= QA_LEGACY_STREAMING_WINDOW_TOKENS,
+                    };
+                    ensure!(window_matches, "unexpected QA context window");
                 }
                 _ => {}
             }
@@ -655,19 +1024,29 @@ impl WorkerSession {
         }
     }
 
-    async fn stop(mut self) -> Result<()> {
-        if let Some(mut child) = self.child.take() {
-            if matches!(
-                timeout(UNLOAD_LIMIT, async {
-                    self.send(&QaWorkerCommand::Shutdown).await?;
-                    child.wait().await?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await,
-                Ok(Ok(()))
-            ) {
+    async fn stop(&mut self) -> Result<()> {
+        let try_graceful = self.lifecycle != WorkerLifecycle::Stopping;
+        self.lifecycle = WorkerLifecycle::Stopping;
+        if self.child.is_some() {
+            if try_graceful
+                && matches!(
+                    timeout(UNLOAD_LIMIT, async {
+                        self.send(&QaWorkerCommand::Shutdown).await?;
+                        self.child
+                            .as_mut()
+                            .expect("owned worker child")
+                            .wait()
+                            .await?;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await,
+                    Ok(Ok(()))
+                )
+            {
                 return Ok(());
             }
+            // Keep the handle in the supervisor slot if this wait is interrupted.
+            let child = self.child.as_mut().expect("owned worker child");
             if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
                 // SAFETY: An unreaped child owns its PID and was spawned as process group leader.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
@@ -808,11 +1187,119 @@ fn pointer_missing(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
-fn worker_pack_pointer(state_dir: &Path, target: QaModelTarget) -> Result<PackPointer> {
-    if let Some(pointer) = override_pack()? {
-        return Ok(pointer);
+fn load_pack_candidate(
+    state_dir: &Path,
+    target: QaModelTarget,
+    executable: impl FnOnce() -> io::Result<PathBuf>,
+) -> Result<PackCandidate> {
+    if target == QaModelTarget::Gpt2Small {
+        // The installed app upgrades the worker and model together. Retained
+        // profile pointers are used when the companion has no declared bundle.
+        let bundled = executable()
+            .map_err(anyhow::Error::from)
+            .and_then(|path| read_bundled_pack(&path))
+            .map_err(|error| {
+                warm_error(
+                    "bundle_pack",
+                    error.context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+                )
+                .context(PackSource::Bundled)
+            })?;
+        if let Some(candidate) = bundled {
+            return Ok(candidate);
+        }
     }
     load_installed_pointer(state_dir, target)
+        .map(PackCandidate::installed)
+        .map_err(pack_pointer_error)
+}
+
+fn read_bundled_pack(executable: &Path) -> Result<Option<PackCandidate>> {
+    let companion_path = Path::new(BUNDLED_COMPANION);
+    if !executable.is_absolute() || !executable.ends_with(companion_path) {
+        return Ok(None);
+    }
+    let Some(app) = executable
+        .ancestors()
+        .nth(companion_path.components().count())
+    else {
+        return Ok(None);
+    };
+    let native_manifest = app.join(NATIVE_MANIFEST);
+    if let Err(error) = fs::symlink_metadata(&native_manifest) {
+        return if error.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(error.into())
+        };
+    }
+    protect_bundle_ancestors(app, &native_manifest)?;
+    let manifest = open_pack_file(
+        &native_manifest,
+        MAX_NATIVE_MANIFEST_BYTES,
+        PackSource::Bundled,
+    )?;
+    let mut bytes = Vec::new();
+    manifest
+        .take(MAX_NATIVE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_NATIVE_MANIFEST_BYTES,
+        "native manifest exceeds its bound"
+    );
+    let native: NativeManifest =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid native bundle manifest"))?;
+    let Some(bundle) = native.inbox_qa_pack else {
+        return Ok(None);
+    };
+    ensure!(
+        native.target == host_target()
+            && bundle.relative_path == BUNDLED_PACK
+            && bundle.model_target == QaModelTarget::Gpt2Small
+            && valid_sha(&bundle.manifest_sha256),
+        "native bundle declares an incompatible QA pack"
+    );
+    let root = app.join(BUNDLED_PACK);
+    protect_bundle_ancestors(app, &root)?;
+    protect_bundle_ancestors(app, executable)?;
+    let prefix = format!("{BUNDLED_PACK}/");
+    let mut pins: BTreeMap<String, String> = native
+        .files
+        .into_iter()
+        .filter_map(|(path, digest)| {
+            path.strip_prefix(&prefix)
+                .map(|name| (name.to_owned(), digest))
+        })
+        .collect();
+    ensure!(
+        pins.remove(MANIFEST).as_ref() == Some(&bundle.manifest_sha256)
+            && pins.len() <= MAX_PACK_FILES,
+        "native bundle does not pin its QA pack"
+    );
+    Ok(Some(PackCandidate {
+        pointer: PackPointer {
+            root,
+            manifest_sha256: bundle.manifest_sha256,
+        },
+        source: PackSource::Bundled,
+        native_pins: Some(pins),
+    }))
+}
+
+fn protect_bundle_ancestors(app: &Path, path: &Path) -> Result<()> {
+    for directory in path.ancestors().skip(1) {
+        let metadata = fs::symlink_metadata(directory)?;
+        ensure!(
+            metadata.is_dir()
+                && PackSource::Bundled.trusts_owner(metadata.uid())
+                && metadata.mode() & 0o022 == 0,
+            "QA pack bundle directory must be protected"
+        );
+        if directory == app {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn load_installed_pointer(state_dir: &Path, target: QaModelTarget) -> Result<PackPointer> {
@@ -830,16 +1317,24 @@ fn load_installed_pointer(state_dir: &Path, target: QaModelTarget) -> Result<Pac
         }
     }
     match read_pointer(&state_dir.join("qa-pack.json")) {
-        Err(error) if pointer_missing(&error) && named && target == QaModelTarget::FlanT5Base => {
-            // A named Small pack also contains the shared verified generator runtime.
-            read_pointer(&targets.join("flan-t5-small.json"))
+        Err(error) if pointer_missing(&error) && named => {
+            // Named default and legacy packs also contain the shared verified runtime.
+            for fallback in [QaModelTarget::Gpt2Small, QaModelTarget::FlanT5Small] {
+                if fallback != target {
+                    match read_pointer(&targets.join(format!("{}.json", fallback.slug()))) {
+                        Err(error) if pointer_missing(&error) => {}
+                        other => return other,
+                    }
+                }
+            }
+            Err(error)
         }
         other => other,
     }
 }
 
 fn read_pointer(path: &Path) -> Result<PackPointer> {
-    let mut pointer = open_pack_file(path, MAX_POINTER_BYTES)?;
+    let mut pointer = open_pack_file(path, MAX_POINTER_BYTES, PackSource::Installed)?;
     ensure!(
         pointer.metadata()?.mode() & 0o777 == 0o600,
         "QA pack pointer must be private"
@@ -856,7 +1351,7 @@ fn read_pointer(path: &Path) -> Result<PackPointer> {
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid QA pack pointer"))
 }
 
-fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
+fn open_pack_file(path: &Path, max_size: u64, source: PackSource) -> Result<fs::File> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -865,7 +1360,7 @@ fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
     ensure!(
         metadata.is_file()
             && metadata.nlink() == 1
-            && metadata.uid() == uid()
+            && source.trusts_owner(metadata.uid())
             && metadata.mode() & 0o022 == 0
             && (1..=max_size).contains(&metadata.len()),
         "QA pack file must have a protected identity"
@@ -873,7 +1368,12 @@ fn open_pack_file(path: &Path, max_size: u64) -> Result<fs::File> {
     Ok(file)
 }
 
-fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)> {
+fn verify_pack(candidate: &PackCandidate) -> Result<(PathBuf, Option<QaModelTarget>)> {
+    let PackCandidate {
+        pointer,
+        source,
+        native_pins,
+    } = candidate;
     ensure!(
         pointer.root.is_absolute(),
         "QA pack directory must be absolute"
@@ -884,11 +1384,11 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
     );
     let metadata = fs::symlink_metadata(&pointer.root)?;
     ensure!(
-        metadata.is_dir() && metadata.uid() == uid() && metadata.mode() & 0o022 == 0,
+        metadata.is_dir() && source.trusts_owner(metadata.uid()) && metadata.mode() & 0o022 == 0,
         "QA pack directory must be protected"
     );
     let root = pointer.root.canonicalize()?;
-    let manifest = open_pack_file(&root.join(MANIFEST), MAX_MANIFEST_BYTES)?;
+    let manifest = open_pack_file(&root.join(MANIFEST), MAX_MANIFEST_BYTES, *source)?;
     let mut bytes = Vec::new();
     manifest
         .take(MAX_MANIFEST_BYTES + 1)
@@ -913,6 +1413,12 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
         .any(|name| name.starts_with("model/generator/"));
     if legacy_model && has_generator {
         packed_target = Some(QaModelTarget::FlanT5Small);
+    }
+    if let Some(pins) = native_pins {
+        ensure!(
+            packed_target == Some(QaModelTarget::Gpt2Small) && &manifest.files == pins,
+            "QA pack files or model do not match the native bundle"
+        );
     }
     ensure!(
         manifest.protocol == QA_WORKER_PROTOCOL
@@ -989,7 +1495,7 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
             if kind.is_dir() {
                 let metadata = entry.metadata()?;
                 ensure!(
-                    metadata.uid() == uid() && metadata.mode() & 0o022 == 0,
+                    source.trusts_owner(metadata.uid()) && metadata.mode() & 0o022 == 0,
                     "QA pack directory must be protected"
                 );
                 pending.push(path);
@@ -1005,7 +1511,7 @@ fn verify_pack(pointer: &PackPointer) -> Result<(PathBuf, Option<QaModelTarget>)
             } else {
                 (&mut total_bytes, MAX_PACK_BYTES)
             };
-            let file = open_pack_file(&path, limit - *used)?;
+            let file = open_pack_file(&path, limit - *used, *source)?;
             if matches!(relative, WORKER_BINARY | SOCKET_LISTENER_BINARY) {
                 ensure!(
                     file.metadata()?.mode() & 0o100 != 0,
@@ -1073,42 +1579,16 @@ fn host_target() -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn selects_largest_model_with_memory_left_for_the_workstation() {
-        use super::{
-            select_target, BASE_RESIDENT_LIMIT, SMALL_RESIDENT_LIMIT, WORKSTATION_RESERVE,
-        };
-        use fleetworks_contracts::chat::QaModelTarget;
-
-        let base_available = BASE_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        let small_available = SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
+    fn automatic_requires_gpt2_and_reserves_memory_for_the_workstation() {
+        let gpt_available = GPT2_SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
         assert_eq!(
-            select_target(QaGeneratorPreference::Automatic, base_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Base)
+            select_target(QaGeneratorPreference::Automatic, gpt_available, u64::MAX),
+            Some(QaModelTarget::Gpt2Small)
         );
         assert_eq!(
             select_target(
                 QaGeneratorPreference::Automatic,
-                base_available - 1,
-                u64::MAX
-            ),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::Automatic,
-                base_available,
-                SMALL_RESIDENT_LIMIT
-            ),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(QaGeneratorPreference::Automatic, small_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::Automatic,
-                small_available - 1,
+                gpt_available - 1,
                 u64::MAX
             ),
             None
@@ -1116,51 +1596,52 @@ mod tests {
         assert_eq!(
             select_target(
                 QaGeneratorPreference::Automatic,
-                base_available,
-                SMALL_RESIDENT_LIMIT - 1
+                gpt_available,
+                GPT2_SMALL_RESIDENT_LIMIT - 1
             ),
             None
         );
     }
 
     #[test]
-    fn explicit_model_preferences_require_their_own_memory_budget() {
-        let base_available = BASE_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        let small_available = SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        assert_eq!(
-            select_target(QaGeneratorPreference::FlanT5Small, base_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Small),
-            "Explicit Small must remain Small on a Base-capable host"
-        );
-        assert_eq!(
-            select_target(QaGeneratorPreference::FlanT5Base, base_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Base)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Base,
-                base_available,
-                SMALL_RESIDENT_LIMIT
+    fn retained_flan_preferences_upgrade_to_gpt2_small() {
+        let available = GPT2_SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
+        for preference in [
+            QaGeneratorPreference::FlanT5Small,
+            QaGeneratorPreference::FlanT5Base,
+        ] {
+            assert_eq!(
+                select_target(preference, available, GPT2_SMALL_RESIDENT_LIMIT),
+                Some(QaModelTarget::Gpt2Small)
+            );
+            assert_eq!(
+                select_target(preference, available - 1, u64::MAX),
+                None,
+                "an upgrade cannot quietly use the old FLAN pack"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_gpt2_preferences_admit_only_the_requested_target() {
+        for (preference, target, resident) in [
+            (
+                QaGeneratorPreference::Gpt2Small,
+                QaModelTarget::Gpt2Small,
+                GPT2_SMALL_RESIDENT_LIMIT,
             ),
-            None,
-            "An operator cap must not silently substitute Small for explicit Base"
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Base,
-                base_available - 1,
-                u64::MAX
+            (
+                QaGeneratorPreference::Gpt2Medium,
+                QaModelTarget::Gpt2Medium,
+                GPT2_MEDIUM_RESIDENT_LIMIT,
             ),
-            None
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Small,
-                small_available - 1,
-                u64::MAX
-            ),
-            None
-        );
+        ] {
+            let available = resident + WORKSTATION_RESERVE;
+            assert_eq!(select_target(preference, available, resident), Some(target));
+            assert_eq!(select_target(preference, available, resident - 1), None);
+            assert_eq!(select_target(preference, available - 1, resident), None);
+            assert_eq!(WorkerLimits::for_target(target).resident_bytes, resident);
+        }
     }
 
     use std::os::unix::fs::PermissionsExt;
@@ -1203,6 +1684,12 @@ mod tests {
         fs::write(&pointer, b"malformed pointer").unwrap();
         fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(reason(), QaAvailabilityReason::PackInvalid);
+        for source in [PackSource::Installed, PackSource::Bundled] {
+            assert_eq!(
+                availability_reason(&two_pass_capability_error(source)),
+                QaAvailabilityReason::PackInvalid
+            );
+        }
         assert_eq!(
             availability_reason(&anyhow!("private synthetic worker failure")),
             QaAvailabilityReason::WorkerStartFailed
@@ -1210,23 +1697,174 @@ mod tests {
     }
 
     #[test]
-    fn base_admission_finds_named_small_runtime_only_when_preferred_pointers_are_missing() {
+    fn bundled_small_pack_takes_priority_and_requires_matching_manifest_pins() {
+        let app = tempfile::tempdir().unwrap();
+        let executable = app.path().join(BUNDLED_COMPANION);
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(&executable, b"test companion").unwrap();
+
+        let small = QaModelTarget::Gpt2Small;
+        let pack_manifest = |worker_digest: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "protocol": QA_WORKER_PROTOCOL,
+                "model_revision": small.revision(),
+                "target": host_target(),
+                "files": BTreeMap::from([(WORKER_BINARY, worker_digest)]),
+            }))
+            .unwrap()
+        };
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let installed_root = state.path().join("older-pack");
+        fs::create_dir(&installed_root).unwrap();
+        let installed_manifest = pack_manifest(&"d".repeat(64));
+        let installed_digest = format!("{:x}", Sha256::digest(&installed_manifest));
+        fs::write(installed_root.join(MANIFEST), &installed_manifest).unwrap();
+        let pointer = state.path().join("qa-pack.json");
+        fs::write(
+            &pointer,
+            serde_json::to_vec(&serde_json::json!({
+                "root": installed_root,
+                "manifest_sha256": installed_digest,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&pointer, fs::Permissions::from_mode(0o600)).unwrap();
+        let select = |target| load_pack_candidate(state.path(), target, || Ok(executable.clone()));
+        let installed = select(small).unwrap();
+        assert_eq!(installed.pointer.root, installed_root);
+        assert_eq!(installed.pointer.manifest_sha256, installed_digest);
+        assert_eq!(installed.source, PackSource::Installed);
+
+        let pack = app.path().join(BUNDLED_PACK);
+        fs::create_dir_all(&pack).unwrap();
+        let worker_digest = "a".repeat(64);
+        let inner = pack_manifest(&worker_digest);
+        fs::write(pack.join(MANIFEST), &inner).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&inner));
+        let native_path = app.path().join(NATIVE_MANIFEST);
+        let mut native = serde_json::json!({
+            "target": host_target(),
+            "files": BTreeMap::from([
+                (format!("{BUNDLED_PACK}/{MANIFEST}"), &digest),
+                (format!("{BUNDLED_PACK}/{WORKER_BINARY}"), &worker_digest),
+            ]),
+            "inbox_qa_pack": {
+                "relative_path": BUNDLED_PACK,
+                "manifest_sha256": digest,
+                "model_target": "gpt2-small",
+                "archive_sha256": "b".repeat(64),
+                "run_attempt": 1,
+            },
+        });
+        let write_manifest = |native: &serde_json::Value| {
+            fs::write(&native_path, serde_json::to_vec(native).unwrap()).unwrap();
+        };
+        write_manifest(&native);
+        let bundled = select(small).unwrap();
+        assert_eq!(bundled.pointer.root, pack);
+        assert_eq!(bundled.pointer.manifest_sha256, digest);
+        assert_eq!(bundled.source, PackSource::Bundled);
+        let medium = select(QaModelTarget::Gpt2Medium).unwrap();
+        assert_eq!(medium.pointer.root, installed_root);
+        assert_eq!(medium.source, PackSource::Installed);
+        assert!(read_bundled_pack(&pack.join("misplaced-companion"))
+            .unwrap()
+            .is_none());
+
+        native["files"][format!("{BUNDLED_PACK}/{WORKER_BINARY}")] =
+            serde_json::Value::String("c".repeat(64));
+        write_manifest(&native);
+        let conflicting = read_bundled_pack(&executable).unwrap().unwrap();
+        assert_eq!(
+            verify_pack(&conflicting).unwrap_err().to_string(),
+            "QA pack files or model do not match the native bundle"
+        );
+        native["inbox_qa_pack"]["relative_path"] = serde_json::Value::String("../pack".into());
+        write_manifest(&native);
+        let error = select(small)
+            .err()
+            .expect("a malformed declared bundle must be rejected");
+        assert_eq!(
+            availability_reason(&error),
+            QaAvailabilityReason::PackInvalid
+        );
+
+        let linked = native_path.with_extension("linked");
+        fs::rename(&native_path, &linked).unwrap();
+        std::os::unix::fs::symlink(&linked, &native_path).unwrap();
+        assert!(read_bundled_pack(&executable).is_err());
+    }
+
+    #[tokio::test]
+    async fn suppresses_startup_progress_only_for_the_same_incompatible_pack() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let state = tempfile::tempdir().unwrap();
+        fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(state.path().to_owned());
+        let target = QaModelTarget::Gpt2Small;
+        let installed = state.path().join("qa-pack.json");
+        let staged = state.path().join("qa-pack.next");
+        let old_root = state.path().join("old-pack");
+        let new_root = state.path().join("replacement-pack");
+        let old_digest = "a".repeat(64);
+        supervisor.incompatible_packs.lock().await.insert(
+            PackSource::Installed,
+            (
+                target,
+                PackPointer {
+                    root: old_root.clone(),
+                    manifest_sha256: old_digest.clone(),
+                },
+            ),
+        );
+        for (model, root, digest, expected_progress) in [
+            (target, &old_root, old_digest.clone(), 0),
+            (target, &old_root, "b".repeat(64), 1),
+            (QaModelTarget::Gpt2Medium, &old_root, old_digest.clone(), 1),
+            (target, &new_root, old_digest, 1),
+        ] {
+            fs::write(
+                &staged,
+                serde_json::json!({ "root": root, "manifest_sha256": digest }).to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&staged, &installed).unwrap();
+            let pointer = load_installed_pointer(state.path(), model).unwrap();
+            let verification_started = AtomicUsize::new(0);
+            let error = supervisor
+                .verify_candidate(PackCandidate::installed(pointer), model, &|stage| {
+                    assert_eq!(stage, QaStartupStage::VerifyingPack);
+                    verification_started.fetch_add(1, Ordering::Relaxed);
+                })
+                .await
+                .err()
+                .expect("the fixture has no worker files");
+            assert_eq!(
+                availability_reason(&error),
+                QaAvailabilityReason::PackInvalid
+            );
+            assert_eq!(
+                verification_started.load(Ordering::Relaxed),
+                expected_progress
+            );
+        }
+    }
+
+    #[test]
+    fn alternate_models_find_named_small_runtime_when_preferred_pointers_are_missing() {
         let state = tempfile::tempdir().unwrap();
         fs::set_permissions(state.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let targets = state.path().join("qa-model-packs");
         fs::create_dir(&targets).unwrap();
         fs::set_permissions(&targets, fs::Permissions::from_mode(0o700)).unwrap();
-        let target = select_target(
-            QaGeneratorPreference::Automatic,
-            BASE_RESIDENT_LIMIT + WORKSTATION_RESERVE,
-            u64::MAX,
-        )
-        .unwrap();
-        assert_eq!(target, QaModelTarget::FlanT5Base);
         assert!(!state.path().join("qa-model-assets").exists());
 
         let small = targets.join("flan-t5-small.json");
-        let base = targets.join("flan-t5-base.json");
         let generic = state.path().join("qa-pack.json");
         let write = |path: &Path, root: &str| {
             let pointer = serde_json::json!({
@@ -1236,20 +1874,298 @@ mod tests {
             fs::write(path, pointer.to_string()).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
         };
-        let found = || load_installed_pointer(state.path(), target).map(|pointer| pointer.root);
         write(&small, "/named-small");
-        assert_eq!(found().unwrap(), Path::new("/named-small"));
+        for target in [
+            QaModelTarget::FlanT5Base,
+            QaModelTarget::Gpt2Small,
+            QaModelTarget::Gpt2Medium,
+        ] {
+            let named = targets.join(format!("{}.json", target.slug()));
+            let found = || load_installed_pointer(state.path(), target).map(|pointer| pointer.root);
+            assert_eq!(found().unwrap(), Path::new("/named-small"));
 
-        write(&generic, "/default-pack");
-        assert_eq!(found().unwrap(), Path::new("/default-pack"));
-        write(&base, "/named-base");
-        assert_eq!(found().unwrap(), Path::new("/named-base"));
+            write(&generic, "/default-pack");
+            assert_eq!(found().unwrap(), Path::new("/default-pack"));
+            write(&named, "/named-exact");
+            assert_eq!(found().unwrap(), Path::new("/named-exact"));
 
-        fs::write(&base, b"malformed pointer").unwrap();
-        assert!(!pointer_missing(&found().unwrap_err()));
-        fs::remove_file(&base).unwrap();
-        fs::write(&generic, b"malformed pointer").unwrap();
-        assert!(!pointer_missing(&found().unwrap_err()));
+            fs::write(&named, b"malformed pointer").unwrap();
+            assert!(!pointer_missing(&found().unwrap_err()));
+            fs::remove_file(&named).unwrap();
+            fs::write(&generic, b"malformed pointer").unwrap();
+            assert!(!pointer_missing(&found().unwrap_err()));
+            fs::remove_file(&generic).unwrap();
+        }
+        write(&targets.join("gpt2-small.json"), "/named-gpt");
+        assert_eq!(
+            load_installed_pointer(state.path(), QaModelTarget::FlanT5Base)
+                .unwrap()
+                .root,
+            Path::new("/named-gpt")
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_reaps_an_interrupted_shutdown_without_reusing_the_worker() {
+        let (io, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let target = QaModelTarget::FlanT5Small;
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(WorkerSession {
+            lifecycle: WorkerLifecycle::Ready,
+            input: Box::new(writer),
+            output: Box::new(reader),
+            child: Some(child),
+            streaming_window: Some(QA_LEGACY_STREAMING_WINDOW_TOKENS),
+            response_plan: ResponsePlanSupport::Unavailable,
+            model_target: target,
+            resident_limit: WorkerLimits::for_target(target).resident_bytes,
+        });
+        {
+            let shutdown = supervisor.shutdown();
+            tokio::pin!(shutdown);
+            let command = timeout(PING_LIMIT, async {
+                tokio::select! {
+                    result = &mut shutdown => panic!("worker exited before interrupted wait: {result:?}"),
+                    command = read_command(&mut peer) => command,
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(command, QaWorkerCommand::Shutdown));
+        }
+        assert_eq!(
+            supervisor
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .and_then(WorkerSession::child_id),
+            Some(pid)
+        );
+        assert_eq!(supervisor.active_model().await, None);
+        assert!(supervisor.check_ready().await.is_err());
+
+        supervisor.shutdown().await.unwrap();
+        assert!(supervisor.session.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn gpt2_streaming_receipts_use_the_negotiated_window() {
+        let legacy = QA_LEGACY_STREAMING_WINDOW_TOKENS;
+        for target in [QaModelTarget::Gpt2Small, QaModelTarget::Gpt2Medium] {
+            let extended = target.input_tokens();
+            let legacy_ready = || QaWorkerReply::ReadyWithStreaming {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+            };
+            let model_ready = |window_tokens| QaWorkerReply::ReadyWithStreamingContext {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                window_tokens,
+            };
+            for (advertised, received) in [
+                (legacy, legacy),
+                (legacy, extended),
+                (extended, extended),
+                (extended, legacy),
+            ] {
+                let (io, mut peer) = UnixStream::pair().unwrap();
+                let (reader, writer) = io.into_split();
+                let mut session = WorkerSession {
+                    lifecycle: WorkerLifecycle::Starting,
+                    input: Box::new(writer),
+                    output: Box::new(reader),
+                    child: None,
+                    streaming_window: None,
+                    response_plan: ResponsePlanSupport::Unavailable,
+                    model_target: target,
+                    resident_limit: WorkerLimits::for_target(target).resident_bytes,
+                };
+                assert!(session.validate_ready(model_ready(legacy)).is_err());
+
+                let usage = QaContextUsage::new(received, 82, 1);
+                let child = async {
+                    let ready = if advertised == legacy {
+                        legacy_ready()
+                    } else {
+                        model_ready(advertised)
+                    };
+                    write_reply(&mut peer, ready).await;
+                    let QaWorkerCommand::Ask { request } = read_command(&mut peer).await else {
+                        panic!("missing inference request");
+                    };
+                    write_reply(
+                        &mut peer,
+                        QaWorkerReply::Event {
+                            event: QaWorkerEvent::Complete {
+                                turn_id: request.turn_id,
+                                sequence: 1,
+                                outcome: QaWorkerOutcome::Answered,
+                                context: Some(usage),
+                                reply: Some("Hello!".into()),
+                            },
+                        },
+                    )
+                    .await;
+                };
+                let executor = async {
+                    session.ready().await.unwrap();
+                    session.lifecycle = WorkerLifecycle::Ready;
+                    assert_eq!(session.streaming_window, Some(advertised));
+                    let other_ready = if advertised == legacy {
+                        model_ready(extended)
+                    } else {
+                        legacy_ready()
+                    };
+                    assert!(session.validate_ready(other_ready).is_err());
+
+                    let mut request = QaWorkerRequest::new(
+                        "turn-a".into(),
+                        "snapshot-a".into(),
+                        "Hi!".into(),
+                        Vec::new(),
+                    );
+                    request.dialogue = Some(QaWorkerDialogue {
+                        kind: QaDialogueKind::Greeting,
+                        history: Vec::new(),
+                    });
+                    let (events, mut stream) = mpsc::channel(1);
+                    let result = session.ask(request, events).await;
+                    if advertised == received {
+                        result.unwrap();
+                        assert!(matches!(
+                            stream.recv().await,
+                            Some(QaWorkerEvent::Complete { context: Some(context), .. }) if context == usage
+                        ));
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err().to_string(),
+                            "unexpected QA context window"
+                        );
+                        assert!(stream.recv().await.is_none());
+                    }
+                };
+                timeout(PING_LIMIT, async { tokio::join!(child, executor) })
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_plan_negotiation_is_fixed_at_startup() {
+        for target in QaModelTarget::ALL {
+            let (io, _peer) = UnixStream::pair().unwrap();
+            let (reader, writer) = io.into_split();
+            let mut session = WorkerSession {
+                lifecycle: WorkerLifecycle::Starting,
+                input: Box::new(writer),
+                output: Box::new(reader),
+                child: None,
+                streaming_window: None,
+                response_plan: ResponsePlanSupport::Unavailable,
+                model_target: target,
+                resident_limit: WorkerLimits::for_target(target).resident_bytes,
+            };
+            let plan = |window_tokens| QaWorkerReply::ReadyWithResponsePlan {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                window_tokens,
+            };
+            let decoded = |window_tokens| QaWorkerReply::ReadyWithDecodedClarification {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                window_tokens,
+            };
+            let general = |window_tokens| QaWorkerReply::ReadyWithGeneralDialogue {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                window_tokens,
+            };
+            let job_log_context = QaWorkerReply::ReadyWithJobLogContext {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                window_tokens: target.input_tokens(),
+            };
+            assert!(session.validate_ready(plan(256)).is_err());
+            session.validate_ready(plan(target.input_tokens())).unwrap();
+            session.lifecycle = WorkerLifecycle::Ready;
+            session.validate_ready(plan(target.input_tokens())).unwrap();
+            assert!(session.response_plan.supports(false));
+            assert!(!session.response_plan.supports(true));
+            assert!(!session.response_plan.supports_general_dialogue());
+            assert!(session
+                .validate_ready(decoded(target.input_tokens()))
+                .is_err());
+            assert!(session
+                .validate_ready(QaWorkerReply::ReadyWithStreaming {
+                    protocol: QA_WORKER_PROTOCOL,
+                    model_revision: target.revision().into(),
+                })
+                .is_err());
+            session.lifecycle = WorkerLifecycle::Starting;
+            assert!(session.validate_ready(decoded(256)).is_err());
+            session
+                .validate_ready(decoded(target.input_tokens()))
+                .unwrap();
+            session.lifecycle = WorkerLifecycle::Ready;
+            session
+                .validate_ready(decoded(target.input_tokens()))
+                .unwrap();
+            assert!(session.response_plan.supports(true));
+            assert!(!session.response_plan.supports_general_dialogue());
+            assert!(session.validate_ready(plan(target.input_tokens())).is_err());
+            session.lifecycle = WorkerLifecycle::Starting;
+            if target.input_tokens() != QA_LEGACY_STREAMING_WINDOW_TOKENS {
+                assert!(session
+                    .validate_ready(general(QA_LEGACY_STREAMING_WINDOW_TOKENS))
+                    .is_err());
+                session
+                    .validate_ready(decoded(QA_LEGACY_STREAMING_WINDOW_TOKENS))
+                    .unwrap();
+            }
+            session
+                .validate_ready(general(target.input_tokens()))
+                .unwrap();
+            assert_eq!(session.streaming_window, Some(target.input_tokens()));
+            session.lifecycle = WorkerLifecycle::Ready;
+            session
+                .validate_ready(general(target.input_tokens()))
+                .unwrap();
+            assert!(session
+                .validate_ready(decoded(target.input_tokens()))
+                .is_err());
+            assert!(session.response_plan.supports_general_dialogue());
+            session.lifecycle = WorkerLifecycle::Starting;
+            session.validate_ready(job_log_context).unwrap();
+            assert!(session.response_plan.supports_general_dialogue());
+            assert!(session.response_plan != ResponsePlanSupport::TwoPass);
+            let two_pass = |position_tokens| QaWorkerReply::ReadyWithTwoPass {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                position_tokens,
+            };
+            assert!(session.validate_ready(two_pass(512)).is_err());
+            let compatible = session.validate_ready(two_pass(QA_GPT2_POSITIONS));
+            assert_eq!(compatible.is_ok(), target.is_gpt2());
+            if target.is_gpt2() {
+                assert!(session.response_plan == ResponsePlanSupport::TwoPass);
+                session.lifecycle = WorkerLifecycle::Ready;
+                assert!(session.validate_ready(two_pass(QA_GPT2_POSITIONS)).is_ok());
+                assert!(session
+                    .validate_ready(general(target.input_tokens()))
+                    .is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1259,10 +2175,12 @@ mod tests {
         let target = QaModelTarget::FlanT5Small;
         let usage = QaContextUsage::new(target.input_tokens(), 82, 1);
         let mut session = WorkerSession {
+            lifecycle: WorkerLifecycle::Starting,
             input: Box::new(output),
             output: Box::new(input),
             child: None,
-            streaming: false,
+            streaming_window: None,
+            response_plan: ResponsePlanSupport::Unavailable,
             model_target: target,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         };

@@ -2,6 +2,9 @@
 
 use argos_osint_core::storage::job_actions;
 use argos_osint_core::storage::job_actions::Action;
+use argos_osint_core::storage::job_actions::ActionReceipt;
+use argos_osint_core::storage::job_actions::DeletePreparation;
+use argos_osint_core::storage::jobs_client;
 use argos_osint_core::storage::tx::TxError;
 use axum::extract::Extension;
 use axum::extract::State;
@@ -40,18 +43,41 @@ pub(crate) async fn retry(
     perform(state, context, input, Action::Retry).await
 }
 
+pub(crate) async fn stop(
+    State(state): State<ApiState>,
+    context: Option<Extension<ResolvedRequest>>,
+    Json(input): Json<ActionRequest>,
+) -> ApiResult {
+    perform(state, context, input, Action::Stop).await
+}
+
+pub(crate) async fn delete(
+    State(state): State<ApiState>,
+    context: Option<Extension<ResolvedRequest>>,
+    Json(input): Json<ActionRequest>,
+) -> ApiResult {
+    perform(state, context, input, Action::Delete).await
+}
+
+pub(crate) fn permission(action: Action) -> Result<Permission, ContextFailure> {
+    match action {
+        Action::Cancel => Ok(Permission::CancelJob),
+        Action::Retry => Ok(Permission::RetryJob),
+        Action::Stop => Ok(Permission::StopJob),
+        Action::Delete => Ok(Permission::DeleteJob),
+        _ => Err(ContextFailure::forbidden()),
+    }
+}
+
 pub(crate) async fn perform_request(
     state: &ApiState,
     context: &ResolvedRequest,
     input: ActionRequest,
     action: Action,
 ) -> Result<serde_json::Value, ApiError> {
-    let permission = match action {
-        Action::Cancel => Permission::CancelJob,
-        Action::Retry => Permission::RetryJob,
-        _ => return Err(ContextFailure::forbidden().into()),
-    };
-    if !context.permits(permission) || !context.permits(Permission::ReadWorkstationActivity) {
+    if !context.permits(permission(action)?)
+        || !context.permits(Permission::ReadWorkstationActivity)
+    {
         return Err(ContextFailure::forbidden().into());
     }
     if !argos_osint_core::intel_service::valid_id(&input.id)
@@ -65,19 +91,57 @@ pub(crate) async fn perform_request(
         return Err(crate::bad());
     }
     let scope = crate::activity::scope_for_request(&state.repo, context, None).await?;
-    let job = crate::activity::authorized_job(&state.repo, context, &scope, &input.id).await?;
-    if !job.private_details_available {
-        return Err(ContextFailure::forbidden().into());
+    let receipt = if action == Action::Delete {
+        delete_request(state, context, &input).await?
+    } else {
+        let job = crate::activity::authorized_job(&state.repo, context, &scope, &input.id).await?;
+        if !job.private_details_available {
+            return Err(ContextFailure::forbidden().into());
+        }
+        let admission = crate::admission::capture(state, context, &input.request_id).await?;
+        // The storage transaction validates current proof, ownership and
+        // state together with the mutation and durable receipt.
+        job_actions::perform(&state.repo, &admission, action, &input.id)
+            .await
+            .map_err(action_error)?
+    };
+    let retry = action == Action::Retry;
+    Ok(json!({
+        "done": !retry,
+        "requeued": if retry { receipt.affected_tasks } else { 0 },
+        "receipt": receipt,
+    }))
+}
+
+async fn delete_request(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    input: &ActionRequest,
+) -> Result<ActionReceipt, ApiError> {
+    // The durable plan authorizes the exact log cohort and permits replay
+    // after the job row disappears. Release the config lock during log I/O.
+    let prepared = {
+        let admission = crate::admission::capture(state, context, &input.request_id).await?;
+        job_actions::prepare_delete(&state.repo, &admission, &input.id)
+            .await
+            .map_err(action_error)?
+    };
+    let plan = match prepared {
+        DeletePreparation::Complete(receipt) => return Ok(receipt),
+        DeletePreparation::Pending(plan) => plan,
+    };
+    for ids in plan.job_ids.chunks(jobs_client::MAX_JOB_LOG_PURGE) {
+        jobs_client::purge_job_logs(ids).await.map_err(|_| {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Job logs could not be removed; retry the deletion",
+            )
+        })?;
     }
     let admission = crate::admission::capture(state, context, &input.request_id).await?;
-    // This is not a check followed by an unscoped operator call: proof,
-    // ownership/privacy, job state, mutation and action receipt share one TX.
-    let receipt = job_actions::perform(&state.repo, &admission, action, &input.id)
+    job_actions::finalize_delete(&state.repo, &admission, &plan)
         .await
-        .map_err(action_error)?;
-    Ok(
-        json!({"done":action==Action::Cancel,"requeued":if action==Action::Retry {receipt.affected_tasks}else{0},"receipt":receipt}),
-    )
+        .map_err(action_error)
 }
 
 async fn perform(

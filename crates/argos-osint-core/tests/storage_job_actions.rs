@@ -676,9 +676,9 @@ async fn reserved_delete_resumes_from_finished_activity_and_leaves_only_guarded_
     );
     repo.db()
         .query("UPDATE type::record('job','delete-child') SET state='completed',finished_at=time::now() RETURN NONE;
-                CREATE type::record('argos_event','root-log') SET job_id='delete-root',seq=1,ts=<string>time::now() RETURN NONE;
-                CREATE type::record('argos_event','child-log') SET job_id='delete-child',seq=2,ts=<string>time::now() RETURN NONE;
-                CREATE type::record('argos_event','neighbor-log') SET job_id='keep-neighbor',seq=3,ts=<string>time::now() RETURN NONE;")
+                CREATE type::record('argos_event','root-log') SET job_id='delete-root',seq=1,ts=<string>time::now(),severity='info' RETURN NONE;
+                CREATE type::record('argos_event','child-log') SET job_id='delete-child',seq=2,ts=<string>time::now(),severity='info' RETURN NONE;
+                CREATE type::record('argos_event','neighbor-log') SET job_id='keep-neighbor',seq=3,ts=<string>time::now(),severity='info' RETURN NONE;")
         .await.expect("finish child").check().expect("child and logs fixture");
 
     let DeletePreparation::Pending(plan) = job_actions::prepare_delete(&repo, &request, job_id)
@@ -1018,19 +1018,14 @@ async fn atlas_retry_retains_creator_and_browser_revocation_is_checked_at_actual
     );
     let mut result = repo
         .db()
-        .query("SELECT VALUE count() FROM job_action WHERE job_id='web-owned' GROUP ALL;")
+        .query("RETURN array::len((SELECT VALUE id FROM job_action WHERE job_id='web-owned' LIMIT 1));")
         .await
         .expect("denied audit read")
         .check()
         .expect("audit statement");
     assert_eq!(
-        result
-            .take::<Vec<i64>>(0)
-            .expect("denied action count")
-            .first()
-            .copied()
-            .unwrap_or(0),
-        0
+        result.take::<Option<i64>>(0).expect("denied action count"),
+        Some(0)
     );
 }
 

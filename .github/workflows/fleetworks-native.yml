@@ -151,7 +151,8 @@ jobs:
             --scene catalog --scene catalog-opaque \
             --scene workstation-settings --scene workstation-settings-matte \
             --scene workstation-resources \
-            --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant --scene workstation-settings-compute-off \
+            --scene workstation-settings-assistant-provisioning \
             --scene workstation-settings-assistant-pack-error \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
@@ -164,7 +165,9 @@ jobs:
             --scene job-delete-available --scene job-delete-preview --scene job-delete-receipt \
             --size 1440x860 --size 640x480 --scale 1 \
             --script registration-ready=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-open.json \
-            --script-expect-key registration-ready=workstation-settings-body
+            --script-expect-key registration-ready=workstation-settings-body \
+            --script workstation-settings-assistant-pack-error=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-compute-scroll.json \
+            --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details
       - name: Capture synthetic local pairing approval screen
         shell: bash
         run: |

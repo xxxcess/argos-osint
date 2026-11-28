@@ -41,7 +41,7 @@ Turn states are `queued`, `running`, `retrying`, `final` and `failed`. V1 is a s
 
 ## Inbox QA V2
 
-The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) is available through the Embedded companion's inherited Unix socket. Distributed retains Inbox notifications. In Embedded, Workstation Settings → Connection shows Backend inference, startup progress, and problems with the Assistant files. Open the Assistant composer from the toolbar bell. Workstation Status keeps deterministic diagnostics accessible independently. The Inbox prompts the operator to enable inference when it is off. The composer requires a ready generator. The transcript starts empty. Assistant reply text appears when a submitted question reaches the generator.
+The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) is available through the Embedded companion's inherited Unix socket. Distributed retains Inbox notifications. For Embedded, the **Brain** card under **Settings → Connection → Compute** shows Assistant startup progress and problems with its files. Open the Assistant composer from the toolbar bell. Workstation Status keeps deterministic diagnostics accessible independently. The Inbox prompts the operator to enable inference when it is off. The composer requires a ready generator. The transcript starts empty. Assistant reply text appears when a submitted question reaches the generator.
 
 ### Prompt flow
 
@@ -107,7 +107,7 @@ GPT-2 Small is the default Embedded Assistant checkpoint. It loads its weights o
 
 The worker counts each serialized input, including framing, with the active tokenizer. Each pass can expand independently when required content needs more room. The accepted trace occupies only its actual space in Writing. At the example caps, 64 of 512 input tokens is 12.5% and 96 of 800 is 12%. Both inference requests fit GPT-2's 1,024 positions. The centered meter shows Thinking input use and its fitted window while the trace is open. Returning to the transcript restores Writing usage. The brain control shows only Thinking inference time. The footer stopwatch shows total turn time.
 
-Backend inference Off reaps the resident worker and clears retained turns. A model change fences active output and keeps completed exchanges under their existing history lifetime. Legacy Decision settings still decode and have no effect on startup or a running worker. Missing, incompatible and resource-constrained packs expose the corresponding startup state. An expired live observation produces insufficient context. The companion checks the same lease, authorization and deadline for plan acceptance and reply publication. [Worker handshake](../../../crates/fleetworks-contracts/src/qa_worker.rs) · [Turn transport](../../../crates/fleetworks-contracts/src/chat/qa.rs)
+Turning Brain off reaps the resident worker and clears retained turns. A model change fences active output and keeps completed exchanges under their existing history lifetime. Legacy Decision settings still decode and have no effect on startup or a running worker. Missing, incompatible and resource-constrained packs expose the corresponding startup state. An expired live observation produces insufficient context. The companion checks the same lease, authorization and deadline for plan acceptance and reply publication. [Worker handshake](../../../crates/fleetworks-contracts/src/qa_worker.rs) · [Turn transport](../../../crates/fleetworks-contracts/src/chat/qa.rs)
 
 ### Operations
 

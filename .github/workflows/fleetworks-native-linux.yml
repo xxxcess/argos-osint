@@ -318,10 +318,13 @@ jobs:
             --scene inbox-qa-worker-start-failed \
             --scene gateway-qa-sandbox-unsupported \
             --scene workstation-settings-assistant \
+            --scene workstation-settings-compute-off \
             --scene workstation-settings-assistant-provisioning \
             --scene workstation-settings-assistant-pack-error \
             --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
             --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "workstation-settings-assistant-pack-error=$scripts/workstation-settings-compute-scroll.json" \
+            --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details \
             --size 1280x800 --size 640x480 --scale 1
 
       - name: Capture startup motion and reduced-motion transitions (Lavapipe)

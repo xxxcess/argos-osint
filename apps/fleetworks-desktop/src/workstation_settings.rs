@@ -332,12 +332,21 @@ fn embedded_connection_settings(state: &State, preferences: ViewPreferences, kit
         .gap(16.0)
         .child(material::responsive_card(controls, true, preferences))
         .children(connected.then(|| {
-            setting_group(
-                "Backend inference",
-                crate::inbox_qa::settings_content(state, kit, preferences).padding(12.0),
-                preferences,
-                kit,
-            )
+            rune::col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    rune::text("Compute")
+                        .key("settings-compute-heading")
+                        .role("heading")
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_SECONDARY)),
+                )
+                .child(crate::inbox_qa::settings_brain_card(
+                    state,
+                    kit,
+                    preferences,
+                ))
         }))
 }
 

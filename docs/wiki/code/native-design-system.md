@@ -157,7 +157,7 @@ The native glass recipes use 10 pt same-window blur for shell chrome and the Ass
 
 ### Assistant conversation parts (`chat_ui.rs`)
 
-Workstation Settings → Connection shows Backend inference and the active GPT-2 model, startup stage or compatible-pack message.
+The **Compute** section in **Settings → Connection** shows the **Brain** card with its controls, startup stage and any problems with Assistant files. It uses the same card layout as **Embedded backend**.
 
 The Assistant pane has the parts for a conversation but no way to fill one yet. `Assistant::messages` stays empty, sending stays gated, and the dock stays off by default. Nothing in `chat_ui.rs` touches a network, transport or provider. The wire contract is in [assistant-chat-contract.md](assistant-chat-contract.md).
 

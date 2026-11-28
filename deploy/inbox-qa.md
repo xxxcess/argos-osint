@@ -1,14 +1,14 @@
 # Set up Embedded Inbox Assistant
 
-Inbox Assistant starts Off. In an Embedded workstation, turn on **Backend inference**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
+Inbox Assistant starts Off. In an Embedded workstation, turn on **Brain** under **Settings → Connection → Compute**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
 
-GPT-2 Small runs Thinking and Writing on one resident worker. In Workstation Settings → Connection, **Backend inference** controls startup and shows readiness or a pack problem. Existing Decision preferences are accepted for compatibility.
+GPT-2 Small runs Thinking and Writing on one resident worker. Under **Settings → Connection → Compute**, **Brain** controls Assistant startup and shows its status. Existing Decision preferences are accepted for compatibility.
 
 Workstation Status keeps its deterministic warnings and diagnostic checks available during startup and when inference is off.
 
 ## Verified offline packs
 
-Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Backend inference** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
+Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Brain** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
 
 For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 
@@ -45,13 +45,13 @@ The local generator answers general questions. For mixed questions, exact workst
 
 Questions about an attached job use its current status and can cite up to two short excerpts from the newest authorized log entries for that job. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
 
-The Embedded companion writes allowlisted observations to `context/workstation-context.sqlite3` under the selected `--state-dir`. Ordinary authorized readiness and job reads can contribute while Backend inference is off. The journal adds no polling, and entries reflect observed changes. Assistant history can be incomplete due to retention, collection gaps or resource visibility changes.
+The Embedded companion writes allowlisted observations to `context/workstation-context.sqlite3` under the selected `--state-dir`. Ordinary authorized readiness and job reads can contribute while Brain is off. The journal adds no polling, and entries reflect observed changes. Assistant history can be incomplete due to retention, collection gaps or resource visibility changes.
 
-Keep the journal and its sidecars inside the owner-only Embedded state directory. The companion checks its deployment identity and protects it with the existing state lock. Turning Backend inference off stops execution and clears conversations, choices and response plans. The separate observation journal follows its seven-day and 10,000-event retention policy. Distributed deployments keep their existing notification path. [Storage and coverage](../docs/wiki/code/storage.md#embedded-workstation-observation-journal)
+Keep the journal and its sidecars inside the owner-only Embedded state directory. The companion checks its deployment identity and protects it with the existing state lock. Turning Brain off stops execution and clears conversations, choices and response plans. The separate observation journal follows its seven-day and 10,000-event retention policy. Distributed deployments keep their existing notification path. [Storage and coverage](../docs/wiki/code/storage.md#embedded-workstation-observation-journal)
 
 ## Workstation question benchmark
 
-Run the workstation questions through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Backend inference. Use the GPT-2 Small pack directory and manifest SHA-256 from a verified installation or artifact receipt.
+Run the workstation questions through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Assistant inference. Use the GPT-2 Small pack directory and manifest SHA-256 from a verified installation or artifact receipt.
 
 ```sh
 mkdir -p .agent-scratch

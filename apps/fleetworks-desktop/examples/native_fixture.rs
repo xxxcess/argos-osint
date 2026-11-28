@@ -862,6 +862,7 @@ mod native {
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
         let mut settings = gpt2_settings(phase);
+        settings.enabled = phase != QaPhase::Off;
         settings.startup_stage =
             (phase == QaPhase::Starting).then_some(QaStartupStage::VerifyingPack);
         settings.availability_reason =
@@ -1129,6 +1130,9 @@ mod native {
                 }),
                 ("workstation-settings-assistant", |state| {
                     assistant_settings(state, QaPhase::Ready);
+                }),
+                ("workstation-settings-compute-off", |state| {
+                    assistant_settings(state, QaPhase::Off);
                 }),
                 ("workstation-settings-assistant-provisioning", |state| {
                     assistant_settings(state, QaPhase::Starting);

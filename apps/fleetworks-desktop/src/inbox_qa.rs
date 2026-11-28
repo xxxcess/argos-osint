@@ -1558,33 +1558,46 @@ fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
         )
 }
 
-pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
     let phase = phase_label(state);
     let problem = embedded_problem(state);
-    let phase_view = match (problem.is_some(), phase) {
+    let badge = match (problem.is_some(), phase) {
         (false, Some((label, tone))) => Some(
-            rune::row().child(
-                crate::ui_components::status_pill(label, None, tone, kit)
-                    .key(SETTINGS_STATUS)
-                    .live_region(LiveRegion::Polite),
-            ),
+            crate::ui_components::status_pill(label, None, tone, kit)
+                .key(SETTINGS_STATUS)
+                .live_region(LiveRegion::Polite),
         ),
-        (false, None) if state.inbox_qa.status.is_none() => Some(inference_loading(
-            SETTINGS_STATUS,
-            "Checking backend inference",
-            preferences,
-        )),
+        (false, None) if state.inbox_qa.status.is_none() => Some(
+            crate::ui_components::skeleton_text_value(
+                "Checking Brain",
+                52.0,
+                StatusTone::Info,
+                preferences,
+            )
+            .key(SETTINGS_STATUS)
+            .live_region(LiveRegion::Polite)
+            .w(52.0),
+        ),
         _ => None,
     };
     let mut content = rune::col()
         .key(SETTINGS_CARD)
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        // Keep the clipped glass card and its controls in the same layout commit as the status.
+        .gap(12.0)
+        // Apply the status and control layout in the same frame.
         .instant_changes()
         .transition(rune::Transition::none())
-        .children(phase_view);
+        .child(crate::ui_components::section_header(
+            &icons::BRAIN,
+            "Brain",
+            None,
+            badge,
+            None,
+            kit,
+        ));
+    let can_manage = state.can_manage_inbox_qa();
     let mut actions = rune::row()
         .key("inbox-qa-settings-actions")
         .w_full()
@@ -1594,21 +1607,28 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
         .gap(8.0)
         .children(problem.as_ref().map(|_| problem_toggle(state, kit)));
     if let Some(settings) = state.inbox_qa_settings() {
-        if state.can_manage_inbox_qa() {
+        if can_manage {
             let enable = !settings.enabled;
             actions = actions.child(
                 ActionButton::new(if enable { "Turn On" } else { "Turn Off" })
                     .key(SETTINGS_CONTROL)
-                    .finish(MetalFinish::Gunmetal)
+                    .finish(if enable {
+                        MetalFinish::GoldCta
+                    } else {
+                        MetalFinish::Gunmetal
+                    })
                     .disabled(
                         state.inbox_qa.settings_change_pending()
                             || settings.phase == QaPhase::Stopping,
                     )
                     .on_press(move |state: &mut State| state.set_inbox_inference(enable))
-                    .build(kit, preferences, None),
+                    .build(kit, preferences, pointer),
             );
         } else if !settings.enabled && problem.is_none() {
-            content = content.child(hint(OPERATOR_NUDGE, kit));
+            content = content.child(hint(
+                "Ask an authorized workstation manager to turn on Brain.",
+                kit,
+            ));
         }
     } else if !state.supports_inbox_qa() {
         content = content.child(hint(
@@ -1623,12 +1643,15 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
     } else if phase.is_some_and(|(label, _)| label == "Unavailable") && state.supports_inbox_qa() {
         content = content.child(hint(UNAVAILABLE_NUDGE, kit));
     }
-    content.child(actions).children(problem.and_then(|problem| {
-        state
-            .inbox_qa
-            .details_open
-            .then(|| hint(problem.details, kit).key(DETAILS))
-    }))
+    content = content
+        .children((can_manage || problem.is_some()).then_some(actions))
+        .children(problem.and_then(|problem| {
+            state
+                .inbox_qa
+                .details_open
+                .then(|| hint(problem.details, kit).key(DETAILS))
+        }));
+    material::responsive_card(content, true, preferences)
 }
 
 const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable backend inference.";
@@ -3379,7 +3402,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_inference_settings_show_the_model_and_keep_the_enable_control() {
+    fn connection_brain_card_keeps_the_enable_control_and_omits_model_names() {
         let mut runtime = active_drawer((640.0, 480.0));
         runtime.update(|state, tx| {
             state.inbox.close();
@@ -3392,6 +3415,8 @@ mod tests {
         });
         runtime.frame(1.0);
         let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains(r#""name":"Compute""#));
+        assert!(tree.contains(r#""name":"Brain""#));
         assert!(!tree.contains("GPT-2"));
         assert!(runtime.find(SETTINGS_CONTROL).is_some());
         assert!(runtime.find("settings-category-assistant").is_none());
@@ -3405,6 +3430,19 @@ mod tests {
         runtime.frame(2.5);
         assert!(runtime.find(SETTINGS_CONTROL).is_some());
         assert!(runtime.accessibility_json().to_string().contains("Turn On"));
+
+        runtime.update(|state, _| state.inbox_qa.pending_inference = Some(true));
+        runtime.frame(2.75);
+        let elements = runtime.elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some(SETTINGS_STATUS)
+                && element.label.as_deref() == Some("Starting")
+        }));
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some(SETTINGS_CONTROL)
+                && element.label.as_deref() == Some("Turn On")
+                && !element.focusable
+        }));
 
         runtime.update(|state, _| {
             state.backend_kind = BackendKind::Remote;
@@ -4528,6 +4566,33 @@ mod tests {
                 assert!(
                     rect[1] >= card[1] - 0.5 && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
                     "element {rect:?} clipped by inference card {card:?} at {size:?}"
+                );
+            }
+
+            runtime.update(|_, tx| tx.scroll_to_bottom_instant("settings-scroll"));
+            runtime.frame(0.5);
+            let elements = runtime.elements();
+            for key in [
+                "settings-compute-heading",
+                DETAILS_TOGGLE,
+                SETTINGS_CONTROL,
+                DETAILS,
+            ] {
+                let element = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} is missing at {size:?}"));
+                assert!(
+                    element.visible[3] >= element.rect[3] - 0.5,
+                    "{key} is clipped after scrolling at {size:?}"
+                );
+            }
+            let (embedded, _) = runtime.presented("embedded-connection-settings").unwrap();
+            let (brain, _) = runtime.presented(SETTINGS_CARD).unwrap();
+            for edge in [0, 2] {
+                assert!(
+                    (embedded[edge] - brain[edge]).abs() <= 0.5,
+                    "Embedded and Brain card edges are misaligned at {size:?}"
                 );
             }
         }

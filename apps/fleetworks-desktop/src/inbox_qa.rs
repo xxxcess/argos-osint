@@ -1493,12 +1493,12 @@ fn embedded_problem(state: &State) -> Option<EmbeddedProblem> {
 fn problem_for_reason(reason: QaAvailabilityReason) -> Option<EmbeddedProblem> {
     let problem = match reason {
         QaAvailabilityReason::PackMissing => EmbeddedProblem {
-            status: "Embedded QA pack is missing",
-            details: "Install the compatible GPT-2 Inbox QA pack for this Fleetworks release and platform.",
+            status: "Assistant files are missing",
+            details: "Install the Fleetworks package with Assistant support for this device.",
         },
         QaAvailabilityReason::PackInvalid => EmbeddedProblem {
-            status: "Embedded QA pack could not be verified",
-            details: "Install the current GPT-2 Inbox QA pack for this release and platform to enable Thinking and Writing.",
+            status: "Assistant files could not be verified",
+            details: "Update Fleetworks with the package for this device to restore Assistant.",
         },
         QaAvailabilityReason::SandboxUnsupported => EmbeddedProblem {
             status: "Embedded inference isn’t supported on this host",
@@ -1576,14 +1576,6 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
         )),
         _ => None,
     };
-    let device = state
-        .inbox_qa_settings()
-        .filter(|settings| settings.enabled)
-        .and_then(|settings| settings.generator.map(|_| settings.model_target))
-        .map_or_else(
-            || "Runs on this device".to_owned(),
-            |target| format!("{} runs on this device", target.label()),
-        );
     let mut content = rune::col()
         .key(SETTINGS_CARD)
         .w_full()
@@ -1592,7 +1584,6 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
         // Keep the clipped glass card and its controls in the same layout commit as the status.
         .instant_changes()
         .transition(rune::Transition::none())
-        .child(hint(&device, kit))
         .children(phase_view);
     let mut actions = rune::row()
         .key("inbox-qa-settings-actions")
@@ -3382,7 +3373,7 @@ mod tests {
         });
         runtime.frame(1.0);
         let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("GPT-2 Small runs on this device"));
+        assert!(!tree.contains("GPT-2"));
         assert!(runtime.find(SETTINGS_CONTROL).is_some());
         assert!(runtime.find("settings-category-assistant").is_none());
         assert!(!tree.contains("Platform qualification"));
@@ -4350,13 +4341,13 @@ mod tests {
         let cases = [
             (
                 QaAvailabilityReason::PackMissing,
-                "Embedded QA pack is missing",
-                "Install the compatible GPT-2 Inbox QA pack",
+                "Assistant files are missing",
+                "Install the Fleetworks package with Assistant support",
             ),
             (
                 QaAvailabilityReason::PackInvalid,
-                "Embedded QA pack could not be verified",
-                "Install the current GPT-2 Inbox QA pack",
+                "Assistant files could not be verified",
+                "Update Fleetworks with the package for this device",
             ),
             (
                 QaAvailabilityReason::SandboxUnsupported,
@@ -4440,7 +4431,7 @@ mod tests {
     #[test]
     fn connection_pack_failure_replaces_verification_on_the_first_frame() {
         const VERIFYING: &str = "Verifying Assistant files";
-        const PACK_FAILURE: &str = "Embedded QA pack could not be verified";
+        const PACK_FAILURE: &str = "Assistant files could not be verified";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = active_drawer(size);
             runtime.update(|state, _| {

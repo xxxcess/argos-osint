@@ -636,7 +636,7 @@ impl State {
     }
 
     pub(crate) fn open_inbox_from(&mut self, trigger: &'static str) {
-        self.inbox_qa.reset_sources_view();
+        self.inbox_qa.reset_transcript_view();
         self.inbox.open = true;
         self.inbox.focus_return = Some(trigger);
         self.inbox_qa.request_resume();
@@ -649,12 +649,12 @@ impl State {
     pub(crate) fn close_inbox(&mut self, tx: &mut Tx) {
         let trigger = self.inbox_focus_return();
         self.inbox.close();
-        self.inbox_qa.reset_sources_view();
+        self.inbox_qa.reset_transcript_view();
         tx.focus(trigger, tx.focus_visible());
     }
 
     pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
-        if !self.dismiss_inbox_qa_sources(tx) {
+        if !self.dismiss_inbox_qa_trace(tx) && !self.dismiss_inbox_qa_sources(tx) {
             self.close_inbox(tx);
         }
     }
@@ -1117,19 +1117,7 @@ fn body(
                     .a11y_hidden()
             }))
             .children(crate::inbox_qa::transcript_header(state, kit))
-            .child(
-                rune::col()
-                    .key(SCROLL)
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(rune::ScrollSpec { stick_bottom: true })
-                    .scroll_anchor()
-                    .on_at_bottom(|state: &mut State, at_bottom| {
-                        state.inbox.transcript_at_bottom = at_bottom;
-                    })
-                    .child(rune::col().w_full().padding(PADDING).children(chat)),
-            )
+            .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
             .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
     });
     let header = rune::col()

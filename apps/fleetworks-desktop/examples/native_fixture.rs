@@ -18,15 +18,15 @@ mod native {
     use fleetworks_contracts::chat::ChatSourceKind;
     use fleetworks_contracts::chat::ChatSourceReference;
     use fleetworks_contracts::chat::QaAvailabilityReason;
-    use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
-    use fleetworks_contracts::chat::QaDecisionPreference;
-    use fleetworks_contracts::chat::QaDecisionSettings;
     use fleetworks_contracts::chat::QaFinding;
     use fleetworks_contracts::chat::QaGeneratorPreference;
     use fleetworks_contracts::chat::QaGeneratorSettings;
     use fleetworks_contracts::chat::QaModelTarget;
+    use fleetworks_contracts::chat::QaNextRoute;
     use fleetworks_contracts::chat::QaPhase;
     use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::chat::QaStartupStage;
+    use fleetworks_contracts::chat::QaThinkingTrace;
     use fleetworks_contracts::chat::QaTurn;
     use fleetworks_contracts::chat::QaTurnLimitation;
     use fleetworks_contracts::chat::QaTurnStage;
@@ -631,7 +631,7 @@ mod native {
         state.seed_inbox_qa_drawer_fixture();
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
-        let mut settings = QaSettings::new(true, QaPhase::Unavailable, 2, 1, true);
+        let mut settings = gpt2_settings(QaPhase::Unavailable);
         settings.availability_reason = Some(reason);
         state.seed_inbox_qa_fixture(settings, None);
     }
@@ -642,27 +642,28 @@ mod native {
         triage_connection(state, QaPhase::Ready);
     }
 
-    fn inbox_qa_turn(
-        state: &mut State,
-        stage: QaTurnState,
-        work: Option<QaTurnStage>,
-        additional_finding: Option<QaFinding>,
-    ) {
+    fn gpt2_settings(phase: QaPhase) -> QaSettings {
+        let mut settings = QaSettings::new(true, phase, 2, 1, true);
+        settings.model_target = QaModelTarget::Gpt2Small;
+        settings.generator = Some(QaGeneratorSettings::new(
+            QaGeneratorPreference::Gpt2Small,
+            (phase == QaPhase::Ready).then_some(settings.model_target),
+            phase,
+            None,
+        ));
+        settings.supports_next_routes = true;
+        settings
+    }
+
+    fn inbox_qa_turn(state: &mut State, stage: QaTurnState, work: Option<QaTurnStage>) {
         registered(state);
         state.seed_inbox_qa_overflow_fixture();
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
-        let question = if additional_finding.is_some() {
-            "Is actor search ready, and how much memory is in use?"
-        } else if stage == QaTurnState::Answered {
-            "Is actor search ready now, and what is a search index?"
-        } else {
-            "Is actor search ready?"
-        };
         let mut turn = QaTurn::queued(
             "fixture-turn-1".into(),
             "fixture-request-1".into(),
-            question.into(),
+            "Why isn’t actor search ready?".into(),
         );
         turn.state = stage;
         turn.stage = work;
@@ -674,36 +675,70 @@ mod native {
         if stage == QaTurnState::InsufficientContext {
             turn.limitation = Some(QaTurnLimitation::CapabilityUnavailable);
         }
+        if work == Some(QaTurnStage::Writing)
+            || matches!(stage, QaTurnState::Answered | QaTurnState::Canceled)
+        {
+            turn.thinking_trace = Some(QaThinkingTrace::new(
+                "Check actor search readiness and the current indexing job. Search is unavailable and indexing is running. The cause remains open.".into(),
+                1_400,
+                398,
+                29,
+            ));
+        }
+        let readiness = ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+            .expect("fixture search readiness source");
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "fixture-index-job".into())
+            .expect("fixture index job");
         if matches!(stage, QaTurnState::Answered | QaTurnState::Canceled) {
             turn.completed_at = Some(1_767_225_602);
             turn.response_time_ms = Some(2_410);
-            let answer = "Actor search is ready.";
+            let answer = "Actor search isn’t ready.";
             turn.findings.push(QaFinding::new(
-                ChatSourceReference::new(ChatSourceKind::Readiness, "actor-search".into())
-                    .expect("fixture search readiness source"),
+                readiness.clone(),
                 "Actor search".into(),
                 answer.into(),
                 0,
-                answer.len() as u32,
+                answer.chars().count() as u32,
                 "2026-01-01T00:00:00Z".into(),
             ));
             turn.cursor = 3;
         }
         if stage == QaTurnState::Answered {
             state.selected_readiness = Some("actor_search".into());
-            turn.reply = Some(if let Some(finding) = additional_finding {
-                let reply = format!("Actor search is ready. {}", finding.text);
-                turn.findings.push(finding);
-                turn.cursor += 1;
-                reply
-            } else {
-                "A search index organizes data so matching records can be found quickly.".into()
-            });
+            let indexing = "Indexing is running.";
+            turn.findings.push(QaFinding::new(
+                job.clone(),
+                "Actor indexing job".into(),
+                indexing.into(),
+                0,
+                indexing.len() as u32,
+                "2026-01-01T00:00:01Z".into(),
+            ));
+            turn.cursor += 1;
+            turn.reply = Some(
+                "Actor search isn’t ready. Indexing is running. The cause hasn’t been confirmed."
+                    .into(),
+            );
             turn.context = Some(QaContextUsage::new(
-                QaModelTarget::FlanT5Small.input_tokens(),
+                QaModelTarget::Gpt2Small.input_tokens(),
                 448,
                 1,
             ));
+            turn.next_routes = Some([
+                QaNextRoute::new(
+                    "actor-search-fresh".into(),
+                    "Is actor search ready now?".into(),
+                    Some(readiness),
+                )
+                .expect("fixture freshness route"),
+                QaNextRoute::new(
+                    "actor-index-compare".into(),
+                    "What changed in the actor indexing job since the last readiness observation?"
+                        .into(),
+                    Some(job),
+                )
+                .expect("fixture comparison route"),
+            ]);
             let mut prior = QaTurn::queued(
                 "fixture-turn-previous".into(),
                 "fixture-request-previous".into(),
@@ -717,24 +752,25 @@ mod native {
             prior.cursor = 2;
             state.seed_inbox_qa_history_fixture(vec![turn.clone(), prior]);
         }
-        state.seed_inbox_qa_fixture(
-            QaSettings::new(true, QaPhase::Ready, 2, 1, true),
-            Some(turn),
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(turn));
+    }
+
+    fn inbox_qa_writing(state: &mut State) {
+        inbox_qa_turn(
+            state,
+            QaTurnState::Running,
+            Some(QaTurnStage::Writing),
+            None,
         );
     }
 
-    fn inbox_qa_sources(state: &mut State) {
-        let text = "Workstation memory usage is 42%.";
-        let metric = QaFinding::new(
-            ChatSourceReference::new(ChatSourceKind::HostMetric, "memory".into())
-                .expect("fixture memory source"),
-            "Memory usage".into(),
-            text.into(),
-            0,
-            text.len() as u32,
-            "2026-01-01T00:00:01Z".into(),
-        );
-        inbox_qa_turn(state, QaTurnState::Answered, None, Some(metric));
+    fn inbox_qa_answered(state: &mut State) {
+        inbox_qa_turn(state, QaTurnState::Answered, None);
+    }
+
+    fn inbox_qa_answer_trace(state: &mut State) {
+        inbox_qa_answered(state);
+        state.fixture_show_inbox_qa_trace();
     }
 
     fn triage_connection(state: &mut State, phase: QaPhase) {
@@ -784,12 +820,6 @@ mod native {
             phase,
             None,
         ));
-        settings.decision = Some(QaDecisionSettings::new(
-            QaDecisionPreference::RulesOnly,
-            QaDecisionPreference::RulesOnly,
-            QaPhase::Off,
-            None,
-        ));
         state.seed_inbox_qa_fixture(settings, None);
         state.fixture_show_triage_notice();
     }
@@ -812,32 +842,18 @@ mod native {
         state.fixture_show_workstation_settings();
     }
 
-    fn assistant_settings(state: &mut State, qualified: bool) {
+    fn assistant_settings(state: &mut State, provisioning: bool) {
         registered(state);
         state.backend_kind = BackendKind::Local;
         state.connection.origin = TextEdit::new("local://embedded");
-        let mut settings = QaSettings::new(true, QaPhase::Ready, 2, 1, true);
-        if let Some(capabilities) = &mut state.connection.capabilities {
-            capabilities.features.push(QA_MODEL_SETTINGS_FEATURE.into());
-        }
-        settings.generator = Some(QaGeneratorSettings::new(
-            QaGeneratorPreference::Automatic,
-            Some(settings.model_target),
-            settings.phase,
-            None,
-        ));
-        settings.decision = Some(QaDecisionSettings::new(
-            QaDecisionPreference::Julia1Q8,
-            QaDecisionPreference::RulesOnly,
-            if qualified {
-                QaPhase::Starting
-            } else {
-                QaPhase::Unavailable
-            },
-            (!qualified).then_some(QaDecisionAvailabilityReason::AwaitingQualification),
-        ));
+        let mut settings = gpt2_settings(if provisioning {
+            QaPhase::Starting
+        } else {
+            QaPhase::Ready
+        });
+        settings.startup_stage = provisioning.then_some(QaStartupStage::DownloadingPack);
         state.seed_inbox_qa_fixture(settings, None);
-        state.fixture_show_assistant_settings();
+        state.fixture_show_gateway_qa_details();
     }
 
     fn toolbar_telemetry_populated(state: &mut State) {
@@ -1013,41 +1029,40 @@ mod native {
                 }),
                 ("inbox-qa-ready", inbox_qa_ready),
                 ("inbox-qa-pending", |state| {
-                    inbox_qa_turn(state, QaTurnState::Running, None, None);
+                    inbox_qa_turn(state, QaTurnState::Running, None);
+                }),
+                ("inbox-qa-queued", |state| {
+                    inbox_qa_turn(state, QaTurnState::Queued, None);
                 }),
                 ("inbox-qa-working", |state| {
-                    inbox_qa_turn(
-                        state,
-                        QaTurnState::Running,
-                        Some(QaTurnStage::Working),
-                        None,
-                    );
+                    inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Working));
                 }),
                 ("inbox-qa-thinking", |state| {
-                    inbox_qa_turn(
-                        state,
-                        QaTurnState::Running,
-                        Some(QaTurnStage::Thinking),
-                        None,
-                    );
+                    inbox_qa_turn(state, QaTurnState::Running, Some(QaTurnStage::Thinking));
                 }),
-                ("inbox-qa-writing", |state| {
-                    inbox_qa_turn(
+                ("inbox-qa-writing", inbox_qa_writing),
+                ("inbox-qa-trace-writing", |state| {
+                    inbox_qa_writing(state);
+                    state.fixture_show_inbox_qa_trace();
+                }),
+                ("inbox-qa-trace-answered", inbox_qa_answer_trace),
+                ("inbox-qa-trace-matte", |state| {
+                    review_appearance(state, inbox_qa_answer_trace, ReviewAppearance::Matte);
+                }),
+                ("inbox-qa-trace-reduced-motion", |state| {
+                    review_appearance(
                         state,
-                        QaTurnState::Running,
-                        Some(QaTurnStage::Writing),
-                        None,
+                        inbox_qa_answer_trace,
+                        ReviewAppearance::ReducedMotion,
                     );
                 }),
                 ("inbox-qa-history-unavailable", |state| {
-                    inbox_qa_turn(state, QaTurnState::InsufficientContext, None, None);
+                    inbox_qa_turn(state, QaTurnState::InsufficientContext, None);
                 }),
-                ("inbox-qa-answered", |state| {
-                    inbox_qa_turn(state, QaTurnState::Answered, None, None);
-                }),
-                ("inbox-qa-sources", inbox_qa_sources),
+                ("inbox-qa-answered", inbox_qa_answered),
+                ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-stopped", |state| {
-                    inbox_qa_turn(state, QaTurnState::Canceled, None, None);
+                    inbox_qa_turn(state, QaTurnState::Canceled, None);
                 }),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);

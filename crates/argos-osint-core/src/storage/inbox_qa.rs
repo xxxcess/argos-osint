@@ -17,7 +17,10 @@ use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaInboxNotificationGroup;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaNextRoute;
+use fleetworks_contracts::chat::QaNextSelection;
 use fleetworks_contracts::chat::QaRelatedActivity;
+use fleetworks_contracts::chat::QaThinkingTrace;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnNotice;
@@ -39,11 +42,14 @@ use fleetworks_contracts::qa_worker::QaDialogueKind;
 use fleetworks_contracts::qa_worker::QaGuidance;
 use fleetworks_contracts::qa_worker::QaWorkerPlan;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
+use fleetworks_contracts::qa_worker::QaWorkerThinking;
+use fleetworks_contracts::qa_worker::QA_GPT2_POSITIONS;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_HISTORY;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_MESSAGE_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_EVENTS;
 use fleetworks_contracts::qa_worker::QA_REPORTED_INBOX_PREFIX;
+use fleetworks_contracts::qa_worker::QA_WRITING_OUTPUT_TOKENS;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde::Serialize;
@@ -290,14 +296,26 @@ pub struct ConversationState {
     pub history_requested: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_notifications: Option<Vec<QaInboxNotificationGroup>>,
+    /// A distinct related subject may have a comparable observation of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_observation: Option<Observation>,
 }
 
 impl ConversationState {
-    fn private_source_ids(&self) -> impl Iterator<Item = &str> {
+    fn source_references(&self) -> impl Iterator<Item = &ChatSourceReference> {
         self.focus
             .iter()
             .chain(self.pending.iter().flat_map(|pending| &pending.choices))
             .filter_map(|focus| focus.source.as_ref())
+            .chain(
+                self.related_observation
+                    .iter()
+                    .map(|observation| &observation.source),
+            )
+    }
+
+    fn private_source_ids(&self) -> impl Iterator<Item = &str> {
+        self.source_references()
             .filter(|source| private_subject(source))
             .map(|source| source.id.as_str())
     }
@@ -370,6 +388,8 @@ pub struct ResponsePlan {
     pub clarification: Option<PendingClarification>,
     pub ordered_passages: Vec<String>,
     pub worker: Option<QaWorkerPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<QaWorkerThinking>,
     pub requires_worker_support: bool,
     pub negotiated: bool,
     pub note: String,
@@ -383,6 +403,14 @@ impl FrozenEvidence {
             "{:x}",
             Sha256::digest(serde_json::to_vec(self).ok()?)
         ))
+    }
+
+    fn expired_at(&self, now: i64) -> bool {
+        self.request
+            .dialogue
+            .as_ref()
+            .is_some_and(|dialogue| dialogue.kind.uses_evidence())
+            && !(0..=MAX_EVIDENCE_AGE_MS).contains(&now.saturating_sub(self.sampled_at_ms))
     }
 }
 
@@ -418,7 +446,7 @@ impl ResponsePlan {
             }
             return self.request(evidence).is_some();
         }
-        !self.requires_worker_support && self.ordered_passages.is_empty()
+        !self.requires_worker_support && self.ordered_passages.is_empty() && self.thinking.is_none()
     }
 
     /// Reconstruct the negotiated request without changing the frozen snapshot.
@@ -440,8 +468,12 @@ impl ResponsePlan {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 request.plan = Some(worker.clone());
+                request.thinking = self.thinking.clone();
             }
         } else {
+            if self.thinking.is_some() {
+                return None;
+            }
             request.passages.retain(|passage| !passage.job_log_tail);
         }
         request.validate().ok()?;
@@ -466,6 +498,8 @@ struct Exchange {
     source: Option<ChatSourceReference>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     job_notification: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_selection: Option<QaNextSelection>,
     turn: QaTurn,
     #[serde(skip)]
     accepted_at_ms: i64,
@@ -491,9 +525,30 @@ struct Exchange {
     conversation: ConversationState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<ResponsePlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thinking_sources: Vec<ChatSourceReference>,
 }
 
 impl Exchange {
+    fn clear_thinking(&mut self) {
+        self.turn.thinking_trace = None;
+        self.turn.thinking_sources.clear();
+        self.thinking_sources.clear();
+        if let Some(plan) = &mut self.plan {
+            plan.thinking = None;
+        }
+        for event in &mut self.events {
+            event.thinking_trace = None;
+        }
+    }
+
+    fn hide_fenced_additions(&mut self, caller: &Actor) {
+        if !self.actor.context.same_request_context(&caller.context) {
+            self.clear_thinking();
+            self.turn.next_routes = None;
+        }
+    }
+
     fn response_time_ms(&self, completed_at: i64) -> Option<u64> {
         let started_at = self.response_started_at_ms.unwrap_or(self.accepted_at_ms);
         u64::try_from(completed_at.checked_sub(started_at)?).ok()
@@ -515,6 +570,14 @@ impl Exchange {
             .into_iter()
             .chain(frozen)
             .chain(self.turn.findings.iter().map(|finding| &finding.source))
+            .chain(&self.thinking_sources)
+            .chain(
+                self.turn
+                    .next_routes
+                    .iter()
+                    .flatten()
+                    .filter_map(|route| route.source.as_ref()),
+            )
             .filter(|source| private_subject(source))
             .map(|source| source.id.as_str())
     }
@@ -584,7 +647,6 @@ struct SettingsRow {
     epoch: String,
     changed_at: i64,
     generator_preference: Option<String>,
-    decision_preference: Option<String>,
     history_generation: Option<i64>,
     decision_generation: Option<i64>,
 }
@@ -626,12 +688,6 @@ impl SettingsRow {
             Some("gpt2_medium") => QaGeneratorPreference::Gpt2Medium,
             Some(_) => return Err(abort("invalid_store")),
         };
-        let decision_preference = match self.decision_preference.as_deref() {
-            None | Some("rules_only") => QaDecisionPreference::RulesOnly,
-            Some("julia1_q8") => QaDecisionPreference::Julia1Q8,
-            Some("vllm_d3_edge_q8") => QaDecisionPreference::VllmD3EdgeQ8,
-            Some(_) => return Err(abort("invalid_store")),
-        };
         Ok(Setting {
             enabled: self.enabled && self.epoch == epoch,
             generation: self.generation,
@@ -640,7 +696,7 @@ impl SettingsRow {
             revision: self.revision,
             changed_at_ms: self.changed_at,
             generator_preference,
-            decision_preference,
+            decision_preference: QaDecisionPreference::RulesOnly,
         })
     }
 }
@@ -654,9 +710,16 @@ fn now_ms() -> i64 {
 }
 
 impl ExchangeRow {
+    fn retained_at(&self, now: i64) -> bool {
+        self.completed_at == 0 || self.completed_at > now - EXCHANGE_TTL_MS
+    }
+
     fn decode(&self) -> Result<Exchange, TxError> {
         let mut exchange: Exchange =
             serde_json::from_str(&self.payload).map_err(|_| abort("invalid_store"))?;
+        if exchange.turn.thinking_trace.is_some() {
+            exchange.turn.thinking_sources = exchange.thinking_sources.clone();
+        }
         // Use row metadata so transcripts retained from earlier versions have the same times.
         exchange.accepted_at_ms = self.accepted_at;
         exchange.turn.accepted_at = Some(self.accepted_at.div_euclid(1_000));
@@ -677,7 +740,6 @@ async fn settings_row(tx: &Tx) -> Result<SettingsRow, TxError> {
         tx.query(
             "SELECT enabled,revision,generation,epoch,changed_at,
                     (generator_preference ?? 'gpt2_small') AS generator_preference,
-                    (decision_preference ?? 'rules_only') AS decision_preference,
                     (history_generation ?? generation) AS history_generation,
                     (decision_generation ?? generation) AS decision_generation
              FROM ONLY inbox_qa_settings:current",
@@ -776,7 +838,7 @@ pub async fn event_changes(
     }))
 }
 
-/// Toggle backend inference while preserving both saved preferences.
+/// Toggle backend inference while preserving the saved generator preference.
 pub async fn set(
     repo: &Repository,
     actor: &Actor,
@@ -800,6 +862,7 @@ pub async fn set(
 pub struct SettingUpdate {
     pub enabled: Option<bool>,
     pub generator_preference: Option<QaGeneratorPreference>,
+    /// Obsolete preference accepted from older clients.
     pub decision_preference: Option<QaDecisionPreference>,
 }
 
@@ -820,11 +883,9 @@ pub async fn update(
         let current = row.state(&deployment.configuration_epoch)?;
         let enabled = update.enabled.unwrap_or(current.enabled);
         let generator_preference = update.generator_preference.unwrap_or(current.generator_preference);
-        let decision_preference = update.decision_preference.unwrap_or(current.decision_preference);
         let enablement_changed = enabled != current.enabled;
         let generator_changed = generator_preference != current.generator_preference;
-        let decision_changed = decision_preference != current.decision_preference;
-        if !enablement_changed && !generator_changed && !decision_changed {
+        if !enablement_changed && !generator_changed {
             return Ok(current);
         }
         let advance = |value: i64, changed| {
@@ -838,10 +899,10 @@ pub async fn update(
         let next = Setting {
             enabled,
             generator_preference,
-            decision_preference,
+            decision_preference: current.decision_preference,
             revision: advance(current.revision, true)?,
             generation: advance(current.generation, generator_replaced)?,
-            decision_generation: advance(current.decision_generation, enablement_changed || decision_changed)?,
+            decision_generation: advance(current.decision_generation, enablement_changed)?,
             history_generation: advance(current.history_generation, enablement_changed)?,
             changed_at_ms: if generator_replaced { now_ms() } else { current.changed_at_ms },
         };
@@ -853,20 +914,14 @@ pub async fn update(
             QaGeneratorPreference::Gpt2Medium => "gpt2_medium",
             _ => return Err(abort("invalid_store")),
         };
-        let decision_preference = match next.decision_preference {
-            QaDecisionPreference::RulesOnly => "rules_only",
-            QaDecisionPreference::Julia1Q8 => "julia1_q8",
-            QaDecisionPreference::VllmD3EdgeQ8 => "vllm_d3_edge_q8",
-            _ => return Err(abort("invalid_store")),
-        };
         jobs::run(&tx, tx.query(
             "UPSERT inbox_qa_settings:current SET enabled=$enabled, revision=$revision, generation=$generation,
                     decision_generation=$decision_generation, history_generation=$history_generation,
-                    generator_preference=$generator_preference, decision_preference=$decision_preference,
+                    generator_preference=$generator_preference,
                     epoch=$epoch, changed_at=$at RETURN NONE;",
         ).bind(("enabled", next.enabled)).bind(("revision", next.revision)).bind(("generation", next.generation))
           .bind(("decision_generation", next.decision_generation)).bind(("history_generation", next.history_generation))
-          .bind(("generator_preference", generator_preference)).bind(("decision_preference", decision_preference))
+          .bind(("generator_preference", generator_preference))
           .bind(("epoch", deployment.configuration_epoch)).bind(("at", next.changed_at_ms))).await?;
         if enablement_changed {
             // Master Off retires private transcripts and open Jobs leases.
@@ -1072,6 +1127,7 @@ fn matching_request(existing: &Exchange, request: &QaTurnRequest) -> bool {
     existing.turn.question == request.question
         && existing.source == request.source
         && existing.job_notification == request.job_notification
+        && existing.next_selection == request.next_route
         && existing.conversation.inbox_notifications == request.inbox_notifications
 }
 
@@ -1096,14 +1152,15 @@ pub async fn replay(
             };
             if row.owner != *key
                 || row.generation != state.history_generation
-                || (row.completed_at > 0 && row.completed_at + EXCHANGE_TTL_MS <= now_ms())
+                || !row.retained_at(now_ms())
             {
                 return Ok(None);
             }
-            let exchange = row.decode()?;
+            let mut exchange = row.decode()?;
             if !matching_request(&exchange, request) {
                 return Err(abort("id_conflict"));
             }
+            exchange.hide_fenced_additions(actor);
             if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
                 return Err(abort("missing"));
             }
@@ -1112,6 +1169,68 @@ pub async fn replay(
     })
     .await?
     .value)
+}
+
+/// Authorize a new follow-up against the current verified exchange before evidence lookup.
+pub async fn verify_next_route(
+    repo: &Repository,
+    actor: &Actor,
+    request: &QaTurnRequest,
+) -> Result<(), TxError> {
+    if request.next_route.is_none() {
+        return Ok(());
+    }
+    let owner = actor.key()?;
+    write(repo, |tx| {
+        let owner = &owner;
+        async move {
+            actor.validate_in(&tx).await?;
+            let setting = settings_in(&tx).await?;
+            if !setting.enabled {
+                return Err(abort("off"));
+            }
+            verify_next_route_in(&tx, actor, owner, setting.history_generation, request).await
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn verify_next_route_in(
+    tx: &Tx,
+    actor: &Actor,
+    owner: &str,
+    generation: i64,
+    request: &QaTurnRequest,
+) -> Result<(), TxError> {
+    let Some(selection) = &request.next_route else {
+        return Ok(());
+    };
+    if current_turn_in(tx, owner, generation).await?.as_deref() != Some(selection.turn_id.as_str())
+    {
+        return Err(abort("missing"));
+    }
+    let row = exchange_in(tx, &selection.turn_id)
+        .await?
+        .filter(|row| !row.active && row.retained_at(now_ms()))
+        .ok_or_else(|| abort("missing"))?;
+    let exchange = row.decode()?;
+    let route_matches = exchange.turn.next_routes.as_ref().is_some_and(|routes| {
+        routes.iter().any(|route| {
+            route.id == selection.route_id
+                && route.prompt == request.question
+                && route.source == request.source
+        })
+    });
+    if !route_matches
+        || !exchange.actor.context.same_request_context(&actor.context)
+        || exchange.turn.findings.is_empty()
+        || retained_generated_reply(&exchange.turn).is_none()
+        || !private_subjects_visible_in(tx, actor, exchange.private_subject_ids()).await?
+    {
+        return Err(abort("missing"));
+    }
+    Ok(())
 }
 
 /// Timestamp of the last terminal turn in the current generation.
@@ -1175,11 +1294,15 @@ async fn recent_completed_in(
 fn retained_generated_reply(turn: &QaTurn) -> Option<&str> {
     // Earlier verified workers recorded usage before model metadata was added.
     let model_used = turn.context.is_some_and(|usage| {
-        usage.model_windows > 0
-            && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
-            && QaModelTarget::ALL
-                .iter()
-                .any(|target| usage.window_tokens == target.input_tokens())
+        if let Some(output_tokens) = turn.writing_output_tokens {
+            turn.model_target.is_some_and(is_gpt2) && bounded_writing_usage(usage, output_tokens)
+        } else {
+            usage.model_windows > 0
+                && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
+                && QaModelTarget::ALL
+                    .iter()
+                    .any(|target| usage.window_tokens == target.input_tokens())
+        }
     });
     if turn.state != QaTurnState::Answered || !model_used {
         return None;
@@ -1189,8 +1312,20 @@ fn retained_generated_reply(turn: &QaTurn) -> Option<&str> {
         .filter(|reply| valid_dialogue_reply(reply))
 }
 
+fn is_gpt2(target: QaModelTarget) -> bool {
+    matches!(target, QaModelTarget::Gpt2Small | QaModelTarget::Gpt2Medium)
+}
+
+fn bounded_writing_usage(usage: QaContextUsage, output_tokens: u16) -> bool {
+    usage.model_windows == 1
+        && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
+        && (1..=QA_WRITING_OUTPUT_TOKENS).contains(&output_tokens)
+        && usage.window_tokens < QA_GPT2_POSITIONS - QA_WRITING_OUTPUT_TOKENS
+}
+
 async fn recent_dialogue_in(
     tx: &Tx,
+    actor: &Actor,
     owner: &str,
     generation: i64,
     now: i64,
@@ -1200,7 +1335,8 @@ async fn recent_dialogue_in(
     for row in retained {
         let exchange = row.decode()?;
         // Keep private job and cycle observations outside the model history.
-        if exchange.subject().is_some_and(private_subject)
+        if !exchange.actor.context.same_request_context(&actor.context)
+            || exchange.subject().is_some_and(private_subject)
             || exchange.turn.findings.iter().any(|finding| {
                 private_subject(&finding.source) || finding.source.kind == ChatSourceKind::JobCount
             })
@@ -1249,14 +1385,25 @@ pub async fn admit(
                 if row.owner != *key || row.generation != generation {
                     return Err(abort("id_conflict"));
                 }
-                let exchange = row.decode()?;
+                if !row.retained_at(now_ms()) {
+                    return Err(abort("missing"));
+                }
+                let mut exchange = row.decode()?;
                 if !matching_request(&exchange, request) {
                     return Err(abort("id_conflict"));
                 }
+                exchange.hide_fenced_additions(actor);
                 if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
                     return Err(abort("missing"));
                 }
                 return Ok(exchange.turn);
+            }
+            verify_next_route_in(&tx, actor, key, generation, request).await?;
+            if request.next_route.is_some()
+                && request.source.is_some()
+                && request.source != metadata.subject
+            {
+                return Err(abort("missing"));
             }
             let private_sources = metadata
                 .subject
@@ -1312,7 +1459,7 @@ pub async fn admit(
                 // The snapshot already resolves the approved subject and comparison.
                 frozen.request.question = request.question.clone();
             } else if dialogue.kind == QaDialogueKind::Recall {
-                dialogue.history = recent_dialogue_in(&tx, key, generation, timestamp).await?;
+                dialogue.history = recent_dialogue_in(&tx, actor, key, generation, timestamp).await?;
                 if dialogue.history.is_empty() {
                     dialogue.kind = QaDialogueKind::Clarification;
                 }
@@ -1322,6 +1469,7 @@ pub async fn admit(
                 actor: actor.clone(),
                 source: request.source.clone(),
                 job_notification: request.job_notification,
+                next_selection: request.next_route.clone(),
                 turn: QaTurn::queued(id.to_owned(), request.request_id.clone(), request.question.clone()),
                 accepted_at_ms: timestamp,
                 response_started_at_ms: metadata.response_started_at_ms.filter(|started_at| *started_at <= timestamp),
@@ -1339,6 +1487,7 @@ pub async fn admit(
                     ..metadata.conversation.clone()
                 },
                 plan: None,
+                thinking_sources: Vec::new(),
             };
             exchange.turn.accepted_at = Some(timestamp.div_euclid(1_000));
             exchange.turn.used_previous_exchange = metadata.used_previous_exchange;
@@ -1402,7 +1551,11 @@ pub async fn history(repo: &Repository, actor: &Actor) -> Result<Vec<QaTurn>, Tx
             .await?;
             let exchanges: Vec<Exchange> = rows
                 .into_iter()
-                .map(|row| row.decode())
+                .map(|row| -> Result<Exchange, TxError> {
+                    let mut exchange = row.decode()?;
+                    exchange.hide_fenced_additions(actor);
+                    Ok(exchange)
+                })
                 .collect::<Result<_, _>>()?;
             let subjects: BTreeSet<&str> = exchanges
                 .iter()
@@ -1438,8 +1591,10 @@ pub async fn history(repo: &Repository, actor: &Actor) -> Result<Vec<QaTurn>, Tx
 /// The latest answered intent and its typed subject after registration validation.
 pub struct AnsweredPrompt {
     pub question: String,
+    pub reply: String,
     pub subject: Option<ChatSourceReference>,
     pub observation: Option<Observation>,
+    pub related_observation: Option<Observation>,
     /// True when an intervening completed turn did not have an answer with citations.
     pub intervening_turn: bool,
     /// The cited aggregate for an answered status report, when present.
@@ -1474,21 +1629,28 @@ pub async fn last_answered_prompt(
             .enumerate()
             {
                 let exchange = row.decode()?;
-                if exchange.turn.state == QaTurnState::Answered
-                    && !exchange.turn.findings.is_empty()
+                if !exchange.actor.context.same_request_context(&actor.context) {
+                    continue;
+                }
+                if let Some(reply) = retained_generated_reply(&exchange.turn)
+                    .filter(|_| !exchange.turn.findings.is_empty())
                 {
+                    let reply = reply.to_owned();
                     if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids())
                         .await?
                     {
                         return Ok(None);
                     }
                     let subject = exchange.subject().cloned();
-                    let observation = exchange.observation.filter(|observation| {
+                    let was_cited = |observation: &Observation| {
                         exchange.turn.findings.iter().any(|finding| {
                             finding.source == observation.source
                                 && finding.observed_at == observation.observed_at
                         })
-                    });
+                    };
+                    let observation = exchange.observation.filter(&was_cited);
+                    let related_observation =
+                        exchange.conversation.related_observation.filter(was_cited);
                     let status_check_summary = exchange.turn.findings.iter().find_map(|finding| {
                         (finding.source.kind == ChatSourceKind::Readiness
                             && finding.source.id == STATUS_CHECKS_SOURCE_ID)
@@ -1501,7 +1663,9 @@ pub async fn last_answered_prompt(
                         status_check_tally: exchange.status_check_tally,
                         focus: exchange.conversation.focus,
                         observation,
+                        related_observation,
                         question: exchange.resolved_question.unwrap_or(exchange.turn.question),
+                        reply,
                     }));
                 }
             }
@@ -1537,7 +1701,10 @@ pub async fn pending_clarification(
             .await?;
             for row in completed {
                 let exchange = row.decode()?;
-                if exchange.turn.state != QaTurnState::Answered || exchange.turn.reply.is_none() {
+                if !exchange.actor.context.same_request_context(&actor.context)
+                    || exchange.turn.state != QaTurnState::Answered
+                    || exchange.turn.reply.is_none()
+                {
                     continue;
                 }
                 if !private_subjects_visible_in(
@@ -1573,10 +1740,14 @@ async fn latest_exchange(repo: &Repository, actor: &Actor) -> Result<Option<Exch
             let Some(turn_id) = current_turn_in(&tx, key, state.history_generation).await? else {
                 return Ok(None);
             };
-            let Some(row) = exchange_in(&tx, &turn_id).await? else {
+            let Some(row) = exchange_in(&tx, &turn_id)
+                .await?
+                .filter(|row| row.retained_at(now_ms()))
+            else {
                 return Ok(None);
             };
-            let exchange = row.decode()?;
+            let mut exchange = row.decode()?;
+            exchange.hide_fenced_additions(actor);
             if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
                 return Ok(None);
             }
@@ -1635,6 +1806,14 @@ fn record_event(
     exchange.turn.cursor += 1;
     exchange.turn.state = state;
     if state.is_terminal() {
+        if state != QaTurnState::Answered
+            && exchange
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.expired_at(now_ms()))
+        {
+            exchange.clear_thinking();
+        }
         exchange.turn.stage = None;
         if state != QaTurnState::Answered {
             exchange.conversation.focus = None;
@@ -1725,9 +1904,11 @@ pub async fn cancel(repo: &Repository, actor: &Actor, id: &str) -> Result<QaTurn
                     state.enabled
                         && row.generation == state.history_generation
                         && row.owner == *owner
+                        && row.retained_at(now_ms())
                 })
                 .ok_or_else(|| abort("missing"))?;
             let mut exchange = row.decode()?;
+            exchange.hide_fenced_additions(actor);
             if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
                 return Err(abort("missing"));
             }
@@ -1792,6 +1973,7 @@ async fn live_exchange_in(
     {
         exchange.turn.findings.clear();
         exchange.turn.related_activity = None;
+        exchange.clear_thinking();
         exchange.events.clear();
         append_in(
             tx,
@@ -1913,17 +2095,45 @@ pub async fn accept_plan(
         {
             return Err(abort("invalid_part"));
         }
+        if let Some(thinking) = &plan.thinking {
+            if evidence.expired_at(now_ms()) {
+                exchange.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
+                append_in(
+                    &tx,
+                    &row.owner,
+                    row.generation,
+                    &mut exchange,
+                    QaTurnState::InsufficientContext,
+                    None,
+                )
+                .await?;
+                return Ok(false);
+            }
+            let references = evidence
+                .sources
+                .iter()
+                .filter(|source| thinking.source_ids.contains(&source.opaque_id))
+                .map(|source| &source.reference)
+                .chain(exchange.conversation.source_references());
+            for reference in references {
+                if !exchange.thinking_sources.contains(reference) {
+                    exchange.thinking_sources.push(reference.clone());
+                }
+            }
+            exchange.turn.thinking_trace = Some(QaThinkingTrace::new(
+                thinking.text.clone(),
+                thinking.thinking_duration_ms,
+                thinking.input_tokens,
+                thinking.output_tokens,
+            ));
+        }
         exchange.plan = Some(plan.clone());
         exchange.turn.stage = Some(QaTurnStage::Writing);
-        append_in(
-            &tx,
-            &row.owner,
-            row.generation,
-            &mut exchange,
-            QaTurnState::Running,
-            None,
-        )
-        .await?;
+        record_event(&mut exchange, QaTurnState::Running, None, None)?;
+        if let Some(event) = exchange.events.last_mut() {
+            event.thinking_trace = exchange.turn.thinking_trace.clone();
+        }
+        persist_events_in(&tx, &row.owner, row.generation, &mut exchange).await?;
         Ok(true)
     })
     .await?
@@ -2058,6 +2268,31 @@ pub struct ModelResult {
     pub context: Option<QaContextUsage>,
     pub reply: Option<String>,
     pub model_target: Option<QaModelTarget>,
+    /// A pair offered only after the corresponding verified reply commits.
+    pub next_routes: Option<[QaNextRoute; 2]>,
+}
+
+fn next_routes_match(exchange: &Exchange, routes: &[QaNextRoute; 2]) -> bool {
+    let [first, second] = routes;
+    let related = match &exchange.turn.related_activity {
+        Some(QaRelatedActivity::Found { target, .. }) => Some(target),
+        _ => None,
+    };
+    first.id != second.id
+        && first.prompt != second.prompt
+        && routes.iter().all(|route| {
+            route.validate().is_ok()
+                && route.source.as_ref().is_none_or(|source| {
+                    exchange.subject() == Some(source)
+                        || related == Some(source)
+                        || exchange.evidence.as_ref().is_some_and(|evidence| {
+                            evidence
+                                .sources
+                                .iter()
+                                .any(|item| &item.reference == source)
+                        })
+                })
+        })
 }
 
 /// Commit model usage with the same terminal transition and execution lease as the answer.
@@ -2100,6 +2335,7 @@ async fn publish_parts(
             context,
             mut reply,
             model_target,
+            next_routes,
         } = result.clone();
         async move {
             let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
@@ -2107,15 +2343,10 @@ async fn publish_parts(
             };
             let mut state = state;
             if let Some(findings) = terminal_findings {
-                let expired = exchange.evidence.as_ref().is_some_and(|evidence| {
-                    evidence
-                        .request
-                        .dialogue
-                        .as_ref()
-                        .is_some_and(|dialogue| dialogue.kind.uses_evidence())
-                        && !(0..=MAX_EVIDENCE_AGE_MS)
-                            .contains(&now_ms().saturating_sub(evidence.sampled_at_ms))
-                });
+                let expired = exchange
+                    .evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.expired_at(now_ms()));
                 if expired {
                     reply = None;
                     if state == QaTurnState::Answered {
@@ -2169,6 +2400,21 @@ async fn publish_parts(
                     let request = plan
                         .request(evidence)
                         .ok_or_else(|| abort("invalid_part"))?;
+                    if let Some(thinking) = &request.thinking {
+                        let profile = thinking.profile;
+                        let valid_writing = model_target.is_some_and(is_gpt2)
+                            && context.is_some_and(|usage| {
+                                [profile.writing_input_target, profile.writing_input_max]
+                                    .contains(&usage.window_tokens)
+                                    && usage.writing_duration_ms.is_some()
+                                    && usage.output_tokens.is_some_and(|output_tokens| {
+                                        bounded_writing_usage(usage, output_tokens)
+                                    })
+                            });
+                        if !valid_writing {
+                            return Err(abort("invalid_part"));
+                        }
+                    }
                     let valid = reply.as_deref().is_some_and(|reply| {
                         if dialogue.is_some_and(|dialogue| dialogue.kind.uses_evidence()) {
                             let passages = if dialogue
@@ -2236,6 +2482,25 @@ async fn publish_parts(
                         }
                         _ => {}
                     }
+                    if let Some(routes) = next_routes.filter(|routes| {
+                        !exchange.turn.findings.is_empty()
+                            && exchange
+                                .conversation
+                                .focus
+                                .as_ref()
+                                .is_none_or(Focus::allows_suggestions)
+                            && next_routes_match(&exchange, routes)
+                    }) {
+                        let private_routes = routes
+                            .iter()
+                            .filter_map(|route| route.source.as_ref())
+                            .filter(|source| private_subject(source))
+                            .map(|source| source.id.as_str());
+                        if private_subjects_visible_in(&tx, &exchange.actor, private_routes).await?
+                        {
+                            exchange.turn.next_routes = Some(routes);
+                        }
+                    }
                 }
                 if state == QaTurnState::Answered
                     && dialogue.is_some_and(|dialogue| {
@@ -2244,7 +2509,15 @@ async fn publish_parts(
                 {
                     exchange.turn.used_previous_exchange = true;
                 }
-                exchange.turn.context = context;
+                exchange.turn.writing_output_tokens = context.and_then(|usage| usage.output_tokens);
+                exchange.turn.writing_duration_ms =
+                    context.and_then(|usage| usage.writing_duration_ms);
+                exchange.turn.context = context.map(|mut usage| {
+                    // The nested usage object is also decoded by older desktop clients.
+                    usage.output_tokens = None;
+                    usage.writing_duration_ms = None;
+                    usage
+                });
                 exchange.turn.reply = reply;
                 if let Some(target) = model_target.filter(|_| has_model_usage) {
                     exchange.turn.model_target = Some(target);

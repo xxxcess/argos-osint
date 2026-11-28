@@ -32,15 +32,13 @@ pub(crate) enum SettingsSection {
     General,
     Resources,
     Connection,
-    Assistant,
     Models,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 4] = [
         Self::General,
         Self::Connection,
-        Self::Assistant,
         Self::Resources,
         Self::Models,
     ];
@@ -50,7 +48,6 @@ impl SettingsSection {
             Self::General => "General",
             Self::Resources => "Resources",
             Self::Connection => "Connection",
-            Self::Assistant => "Assistant",
             Self::Models => "Models",
         }
     }
@@ -60,7 +57,6 @@ impl SettingsSection {
             Self::General => "About and workstation readiness",
             Self::Resources => "Backend resource limits",
             Self::Connection => "Backend setup and pairing",
-            Self::Assistant => "Decision models",
             Self::Models => "Model routes and provider accounts",
         }
     }
@@ -101,15 +97,6 @@ impl State {
     pub fn fixture_show_workstation_settings(&mut self) {
         if self.fixture {
             self.settings_section = SettingsSection::General;
-            self.settings_open = true;
-        }
-    }
-
-    /// Open the Assistant section in the synthetic review session.
-    #[doc(hidden)]
-    pub fn fixture_show_assistant_settings(&mut self) {
-        if self.fixture {
-            self.settings_section = SettingsSection::Assistant;
             self.settings_open = true;
         }
     }
@@ -477,12 +464,6 @@ fn section_content(
         SettingsSection::Connection => {
             crate::views::setup_gateway_content(state, kit, preferences, connection_size)
         }
-        SettingsSection::Assistant => material::glass_panel(
-            crate::inbox_qa::assistant_settings_content(state, kit)
-                .radius(8.0)
-                .clip_rounded(8.0),
-            preferences,
-        ),
         SettingsSection::Models => rune::col().w_full().gap(22.0).child(setting_group(
             "Routing",
             rune::col().child(setting_row(
@@ -511,13 +492,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
-    let assistant_visible = state.assistant_decision_settings().is_some();
-    let current_section =
-        if state.settings_section == SettingsSection::Assistant && !assistant_visible {
-            SettingsSection::Connection
-        } else {
-            state.settings_section
-        };
+    let current_section = state.settings_section;
     let page_size = cx.layout_size("page-content");
     let compact = page_size.is_none_or(|size| size[0] < 580.0);
     let height = page_size
@@ -539,9 +514,6 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .fill(kit.c.surface_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
     for section in SettingsSection::ALL {
-        if section == SettingsSection::Assistant && !assistant_visible {
-            continue;
-        }
         let selected = current_section == section;
         rail = rail.child(
             rune::row()

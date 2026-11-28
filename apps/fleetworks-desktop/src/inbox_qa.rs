@@ -1,7 +1,9 @@
 //! Runtime-neutral Inbox QA state and views. The selected registered backend owns admission,
 //! model execution, evidence, and the authoritative latest exchange.
 
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::DateTime;
@@ -13,16 +15,15 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::chat::QaCancelRequest;
-use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
-use fleetworks_contracts::chat::QaDecisionPreference;
-use fleetworks_contracts::chat::QaDecisionSettings;
 use fleetworks_contracts::chat::QaEventPage;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaFinding;
+use fleetworks_contracts::chat::QaNextRoute;
 use fleetworks_contracts::chat::QaPhase;
 use fleetworks_contracts::chat::QaSettings;
 use fleetworks_contracts::chat::QaSettingsUpdate;
 use fleetworks_contracts::chat::QaStartupStage;
+use fleetworks_contracts::chat::QaThinkingTrace;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnRequest;
@@ -55,7 +56,6 @@ use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 use rune_kit::ProgressCircle;
-use rune_kit::RadioItem;
 
 use crate::accessibility::ViewPreferences;
 use crate::assistant;
@@ -79,6 +79,9 @@ const COMPOSER: &str = "inbox-qa-composer";
 const SOURCES_TOGGLE: &str = "inbox-qa-sources-toggle";
 const SOURCES_CONTENT: &str = "inbox-qa-sources";
 const SOURCES_BACK: &str = "inbox-qa-sources-back";
+const TRACE_TOGGLE: &str = "inbox-qa-trace-toggle";
+const TRACE_CONTENT: &str = "inbox-qa-trace";
+const TRACE_BACK: &str = "inbox-qa-trace-back";
 const HISTORY_PREVIOUS: &str = "inbox-qa-history-previous";
 const HISTORY_NEXT: &str = "inbox-qa-history-next";
 const HISTORY_ARROW_SIZE: f32 = 28.0;
@@ -116,16 +119,29 @@ impl Binding {
 
 struct Pending {
     request: QaTurnRequest,
+    origin: SubmissionOrigin,
     sent_at: i64,
 }
 
 impl Pending {
-    fn new(request: QaTurnRequest) -> Self {
+    fn new(request: QaTurnRequest, origin: SubmissionOrigin) -> Self {
         Self {
             request,
+            origin,
             sent_at: Utc::now().timestamp(),
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SubmissionOrigin {
+    Composer,
+    NextRoute,
+}
+
+struct TraceView {
+    turn_id: String,
+    reply_offset: f32,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -244,12 +260,11 @@ pub(crate) struct InboxQa {
     settings_loaded: bool,
     details_open: bool,
     sources_open: bool,
+    trace_view: Option<TraceView>,
+    trace_returning: bool,
+    reply_scroll_offset: Rc<Cell<f32>>,
     pending_inference: Option<bool>,
-    pending_decision: bool,
-    decision_save_error: Option<&'static str>,
     settings_refresh_required: bool,
-    #[cfg(test)]
-    captured_update: Option<QaSettingsUpdate>,
     request: Option<InFlight>,
     request_revision: u64,
     resume: bool,
@@ -272,12 +287,11 @@ impl Default for InboxQa {
             settings_loaded: false,
             details_open: false,
             sources_open: false,
+            trace_view: None,
+            trace_returning: false,
+            reply_scroll_offset: Rc::default(),
             pending_inference: None,
-            pending_decision: false,
-            decision_save_error: None,
             settings_refresh_required: false,
-            #[cfg(test)]
-            captured_update: None,
             request: None,
             request_revision: 0,
             resume: true,
@@ -289,14 +303,21 @@ impl Default for InboxQa {
 }
 
 impl InboxQa {
-    fn begin_submission(&mut self, request: QaTurnRequest) {
-        // The pending request retains the attachment for transport retries.
-        // The next question starts without an attachment.
-        self.pending = Some(Pending::new(request));
-        self.source = None;
+    fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
+        // A composer request retains its attachment across transport retries.
+        if origin == SubmissionOrigin::Composer {
+            self.source = None;
+        }
+        self.pending = Some(Pending::new(request, origin));
         self.history.select(None);
-        self.reset_sources_view();
+        self.reset_transcript_view();
         self.status = None;
+    }
+
+    fn composer_submission_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.origin == SubmissionOrigin::Composer)
     }
 
     /// An ordinary disconnect hides the exchange until the same authority is confirmed again.
@@ -305,21 +326,28 @@ impl InboxQa {
         self.request_revision = self.request_revision.wrapping_add(1);
         self.settings_loaded = false;
         self.history = TranscriptHistory::default();
+        self.reset_transcript_view();
         self.request_resume();
     }
 
     fn retire(&mut self) {
         self.latest = None;
         self.history = TranscriptHistory::default();
-        self.sources_open = false;
+        self.reset_transcript_view();
         self.pending = None;
         self.draft = TextEdit::new("");
         self.source = None;
     }
 
-    pub(crate) fn reset_sources_view(&mut self) {
+    fn reset_sources_view(&mut self) {
         self.sources_open = false;
         self.history.sources_open = false;
+    }
+
+    pub(crate) fn reset_transcript_view(&mut self) {
+        self.reset_sources_view();
+        self.trace_view = None;
+        self.trace_returning = false;
     }
 
     pub(crate) fn request_resume(&mut self) {
@@ -342,7 +370,6 @@ impl InboxQa {
 
     fn settings_change_pending(&self) -> bool {
         self.pending_inference.is_some()
-            || self.pending_decision
             || self.settings_refresh_required
             || self
                 .request
@@ -359,6 +386,7 @@ impl InboxQa {
         if self.latest.as_ref().map(|turn| &turn.turn_id) != turn.as_ref().map(|turn| &turn.turn_id)
         {
             self.sources_open = false;
+            self.trace_returning = false;
             self.history.next_refresh_at = 0.0;
         } else if self
             .latest
@@ -405,6 +433,13 @@ impl InboxQa {
         if self.history.selected.is_some() && self.browsed_turn().is_none() {
             self.history.select(None);
         }
+        if self.trace_view.as_ref().is_some_and(|view| {
+            self.browsed_turn()
+                .or_else(|| self.primary_turn())
+                .is_none_or(|turn| turn.turn_id != view.turn_id || turn.thinking_trace.is_none())
+        }) {
+            self.trace_view = None;
+        }
     }
 
     fn replace_history(&mut self, turns: Vec<QaTurn>, now: f64) {
@@ -446,6 +481,8 @@ impl InboxQa {
             HistoryDirection::Next => return false,
         };
         self.history.select(next);
+        self.trace_view = None;
+        self.trace_returning = false;
         true
     }
 
@@ -454,17 +491,17 @@ impl InboxQa {
             .settings
             .as_ref()
             .is_some_and(|old| settings.generation != old.generation);
-        let model_settings = settings.generator.is_some() && settings.decision.is_some();
+        let model_settings = settings.generator.is_some();
         if !settings.enabled || (generation_changed && !model_settings) {
             self.retire();
             self.resume = true;
         } else if generation_changed {
-            // Completed exchanges remain usable across roles. Recover the canonical state of
+            // Completed exchanges remain usable across worker generations. Recover the canonical state of
             // any previously active exchange instead of showing its stale draft.
             self.pending = None;
             if self.active().is_some() {
                 self.latest = None;
-                self.sources_open = false;
+                self.reset_transcript_view();
             }
             self.request_resume();
         }
@@ -474,7 +511,6 @@ impl InboxQa {
         self.settings = Some(settings);
         self.settings_loaded = true;
         self.pending_inference = None;
-        self.pending_decision = false;
         self.settings_refresh_required = false;
         let tracking_startup =
             settings.startup_stage.is_some() || settings.phase == QaPhase::Starting;
@@ -486,20 +522,20 @@ impl InboxQa {
             };
     }
 
-    fn accept_pending(&mut self, turn: &QaTurn) -> bool {
-        if self
+    fn accept_pending(&mut self, turn: &QaTurn) -> Option<SubmissionOrigin> {
+        let origin = self
             .pending
             .as_ref()
-            .is_none_or(|pending| pending.request.request_id != turn.request_id)
-        {
-            return false;
-        }
+            .filter(|pending| pending.request.request_id == turn.request_id)?
+            .origin;
         self.pending = None;
         self.history.select(None);
-        self.draft = TextEdit::new("");
+        if origin == SubmissionOrigin::Composer {
+            self.draft = TextEdit::new("");
+        }
         self.status = None;
         self.resume = false;
-        true
+        Some(origin)
     }
 
     fn retry_after(&mut self, now: f64) -> f64 {
@@ -586,6 +622,22 @@ impl State {
         }
     }
 
+    /// Display the synthetic turn's accepted trace in the production Inbox.
+    #[doc(hidden)]
+    pub fn fixture_show_inbox_qa_trace(&mut self) {
+        if self.fixture {
+            if let Some(turn) = self
+                .displayed_inbox_qa_turn()
+                .filter(|turn| turn.thinking_trace.is_some())
+            {
+                self.inbox_qa.trace_view = Some(TraceView {
+                    turn_id: turn.turn_id.clone(),
+                    reply_offset: 0.0,
+                });
+            }
+        }
+    }
+
     pub(crate) fn supports_inbox_qa(&self) -> bool {
         self.is_local_backend()
             && self.connected()
@@ -647,9 +699,58 @@ impl State {
         }
     }
 
+    fn displayed_thinking_trace(&self) -> Option<&QaThinkingTrace> {
+        if self.inbox_qa.resume {
+            return None;
+        }
+        self.displayed_inbox_qa_turn()?.thinking_trace.as_ref()
+    }
+
+    fn displayed_trace_open(&self) -> bool {
+        self.displayed_thinking_trace().is_some()
+            && self.inbox_qa.trace_view.as_ref().is_some_and(|view| {
+                self.displayed_inbox_qa_turn()
+                    .is_some_and(|turn| turn.turn_id == view.turn_id)
+            })
+    }
+
+    fn show_inbox_qa_trace(&mut self, turn_id: &str, tx: &mut Tx) {
+        if !self.inbox.open
+            || !self.inbox_qa_visible()
+            || self.displayed_sources_open()
+            || self.displayed_thinking_trace().is_none()
+            || self
+                .displayed_inbox_qa_turn()
+                .is_none_or(|turn| turn.turn_id != turn_id)
+        {
+            return;
+        }
+        self.inbox_qa.trace_returning = false;
+        self.inbox_qa.trace_view = Some(TraceView {
+            turn_id: turn_id.to_owned(),
+            reply_offset: self.inbox_qa.reply_scroll_offset.get(),
+        });
+        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
+        tx.focus(TRACE_BACK, tx.focus_visible());
+    }
+
+    pub(crate) fn dismiss_inbox_qa_trace(&mut self, tx: &mut Tx) -> bool {
+        if !self.inbox.open || !self.inbox_qa_visible() || !self.displayed_trace_open() {
+            return false;
+        }
+        let Some(view) = self.inbox_qa.trace_view.take() else {
+            return false;
+        };
+        self.inbox_qa.trace_returning = true;
+        tx.scroll_to_y(crate::inbox::SCROLL, view.reply_offset);
+        tx.focus(TRACE_TOGGLE, tx.focus_visible());
+        true
+    }
+
     fn show_inbox_qa_sources(&mut self, turn_id: &str, tx: &mut Tx) {
         if !self.inbox.open
             || !self.inbox_qa_visible()
+            || self.displayed_trace_open()
             || self
                 .displayed_inbox_qa_turn()
                 .is_none_or(|turn| turn.turn_id != turn_id || turn.findings.is_empty())
@@ -661,6 +762,7 @@ impl State {
         } else {
             self.inbox_qa.sources_open = true;
         }
+        self.inbox_qa.trace_returning = false;
         tx.focus(SOURCES_BACK, tx.focus_visible());
         tx.scroll_into_view(SOURCES_BACK);
     }
@@ -736,13 +838,6 @@ impl State {
                 .is_some_and(|settings| settings.enabled && settings.phase != QaPhase::Stopping)
     }
 
-    pub(crate) fn assistant_decision_settings(&self) -> Option<QaDecisionSettings> {
-        if !self.supports_model_settings() || !self.assistant_settings_visible() {
-            return None;
-        }
-        self.inbox_qa_settings()?.decision
-    }
-
     pub(crate) fn inbox_qa_visible(&self) -> bool {
         self.assistant_settings_visible()
             && (self.supports_workstation_triage()
@@ -761,10 +856,14 @@ impl State {
                         |generator| {
                             generator.phase == QaPhase::Ready
                                 && generator.effective.is_some_and(|effective| {
-                                    generator
-                                        .preference
-                                        .explicit_target()
-                                        .is_none_or(|preferred| preferred == effective)
+                                    if settings.supports_next_routes {
+                                        effective.is_gpt2()
+                                    } else {
+                                        generator
+                                            .preference
+                                            .explicit_target()
+                                            .is_none_or(|preferred| preferred == effective)
+                                    }
                                 })
                         },
                     )
@@ -823,6 +922,24 @@ impl State {
             && self.inbox_qa.active().is_none()
             && !self.inbox_qa.mutation_in_flight()
             && !self.inbox_qa.settings_change_pending()
+    }
+
+    fn next_route_turn(&self) -> Option<&QaTurn> {
+        if self.browsed_inbox_qa_turn().is_some()
+            || self.inbox_qa.pending.is_some()
+            || self.inbox_qa.resume
+            || !self.inbox_qa_settings()?.supports_next_routes
+        {
+            return None;
+        }
+        self.inbox_qa.latest.as_ref().filter(|turn| {
+            turn.state == QaTurnState::Answered
+                && turn
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| !reply.trim().is_empty())
+                && turn.next_routes.is_some()
+        })
     }
 
     fn sync_inbox_qa_binding(&mut self) -> bool {
@@ -961,7 +1078,6 @@ impl State {
             Reply::Update(Ok(settings)) => {
                 qa.apply_settings(settings, now);
                 qa.status = None;
-                qa.decision_save_error = None;
             }
             Reply::Settings(Err(error)) => {
                 qa.status = Some(status_message(error));
@@ -975,15 +1091,11 @@ impl State {
                 let conflict = matches!(error, ClientError::Status(409));
                 let refresh_required = conflict || !admission_rejected(error);
                 let message = if conflict {
-                    "Settings changed. Review the current preference and choose again."
+                    "Settings changed. Review the current inference status and try again."
                 } else {
                     status_message(error)
                 };
-                if std::mem::take(&mut qa.pending_decision) {
-                    qa.decision_save_error = Some(message);
-                } else {
-                    qa.status = Some(message);
-                }
+                qa.status = Some(message);
                 if admission_rejected(error) {
                     qa.pending_inference = None;
                 }
@@ -999,10 +1111,13 @@ impl State {
                 };
             }
             Reply::Submit(Ok(turn)) => {
-                if qa.accept_pending(&turn) {
+                if let Some(origin) = qa.accept_pending(&turn) {
                     qa.adopt(Some(turn));
                     qa.retry_count = 0;
-                    if self.inbox.open && self.inbox.transcript_at_bottom {
+                    if origin == SubmissionOrigin::Composer
+                        && self.inbox.open
+                        && self.inbox.transcript_at_bottom
+                    {
                         tx.focus(COMPOSER, tx.focus_visible());
                     }
                 } else {
@@ -1012,14 +1127,18 @@ impl State {
             }
             Reply::Submit(Err(error)) if admission_rejected(error) => {
                 let unavailable = matches!(error, ClientError::Status(503));
-                qa.pending = None;
+                let origin = qa.pending.take().map(|pending| pending.origin);
                 qa.status = (!unavailable).then(|| status_message(error));
                 qa.settings_refresh_required |= unavailable;
                 qa.next_settings_at = now;
                 if denied(error) {
                     qa.retire();
                     qa.settings_loaded = false;
-                } else if !unavailable && self.inbox.open && self.inbox.transcript_at_bottom {
+                } else if origin == Some(SubmissionOrigin::Composer)
+                    && !unavailable
+                    && self.inbox.open
+                    && self.inbox.transcript_at_bottom
+                {
                     tx.focus(COMPOSER, tx.focus_visible());
                 }
             }
@@ -1032,7 +1151,7 @@ impl State {
                 qa.resume = false;
                 qa.retry_count = 0;
                 let had_exchange = qa.latest.is_some() || qa.pending.is_some();
-                let accepted_pending = turn.as_ref().is_some_and(|turn| qa.accept_pending(turn));
+                let accepted_pending = turn.as_ref().and_then(|turn| qa.accept_pending(turn));
                 if qa.pending.is_none() {
                     qa.adopt(turn);
                 }
@@ -1040,7 +1159,7 @@ impl State {
                     if !had_exchange {
                         tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
                     }
-                    if accepted_pending {
+                    if accepted_pending == Some(SubmissionOrigin::Composer) {
                         tx.focus(COMPOSER, tx.focus_visible());
                     }
                 }
@@ -1077,8 +1196,12 @@ impl State {
             Reply::Cancel(Ok(turn)) => {
                 qa.adopt(Some(turn));
                 qa.status = None;
-                if self.inbox.open && self.inbox.transcript_at_bottom {
-                    tx.focus(COMPOSER, true);
+                if self.inbox.open {
+                    if qa.trace_view.is_some() {
+                        tx.focus(TRACE_BACK, true);
+                    } else if self.inbox.transcript_at_bottom {
+                        tx.focus(COMPOSER, true);
+                    }
                 }
             }
             Reply::Latest(Err(error)) | Reply::Events(Err(error)) | Reply::Cancel(Err(error)) => {
@@ -1116,43 +1239,6 @@ impl State {
         }
     }
 
-    fn set_decision_preference(&mut self, preference: QaDecisionPreference) {
-        if !self.supports_model_settings()
-            || !self.assistant_settings_visible()
-            || !self.can_manage_inbox_qa()
-            || self.inbox_qa.settings_change_pending()
-            || self.inbox_qa.mutation_in_flight()
-        {
-            return;
-        }
-        let (Some(context), Some(settings)) =
-            (&self.registration.context, self.inbox_qa_settings())
-        else {
-            return;
-        };
-        if settings
-            .decision
-            .is_none_or(|decision| decision.preference == preference)
-        {
-            return;
-        }
-        let update =
-            QaSettingsUpdate::preferences(MutationContext::new(context), settings.revision)
-                .with_decision_preference(preference);
-        #[cfg(test)]
-        if self.fixture {
-            self.inbox_qa.request_revision = self.inbox_qa.request_revision.wrapping_add(1);
-            self.inbox_qa.captured_update = Some(update);
-            self.inbox_qa.pending_decision = true;
-            self.inbox_qa.decision_save_error = None;
-            return;
-        }
-        if self.dispatch_inbox_qa(Request::Update(update)) {
-            self.inbox_qa.pending_decision = true;
-            self.inbox_qa.decision_save_error = None;
-        }
-    }
-
     fn send_inbox_question(&mut self, tx: &mut Tx) {
         if !self.can_send_inbox_qa() || self.inbox_qa.draft.is_composing() {
             return;
@@ -1176,10 +1262,58 @@ impl State {
             self.inbox_qa.status = Some("Check the question and selected source, then try again.");
             return;
         };
-        if self.dispatch_inbox_qa(Request::Submit(request.clone())) {
-            self.inbox_qa.begin_submission(request);
-            tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+        self.submit_inbox_request(request, SubmissionOrigin::Composer, tx);
+    }
+
+    fn submit_next_route(&mut self, turn_id: &str, route_id: &str, tx: &mut Tx) {
+        if !self.inbox.open || !self.can_send_inbox_qa() {
+            return;
         }
+        let Some(route) = self
+            .next_route_turn()
+            .filter(|turn| turn.turn_id == turn_id)
+            .and_then(|turn| turn.next_routes.as_ref())
+            .and_then(|routes| routes.iter().find(|route| route.id == route_id))
+        else {
+            return;
+        };
+        let Some(context) = self.registration.context.as_ref() else {
+            return;
+        };
+        let Ok(request_id) = crate::platform::request_id() else {
+            self.inbox_qa.status = Some("Could not prepare the question. Try again.");
+            return;
+        };
+        let request = QaTurnRequest::new(
+            request_id,
+            MutationContext::new(context),
+            route.prompt.clone(),
+            route.source.clone(),
+        )
+        .and_then(|request| request.with_next_route(turn_id.to_owned(), route_id.to_owned()));
+        let Ok(request) = request else {
+            self.inbox_qa.status = Some("Could not prepare the question. Try again.");
+            return;
+        };
+        if self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx) {
+            tx.focus(COMPOSER, tx.focus_visible());
+        }
+    }
+
+    fn submit_inbox_request(
+        &mut self,
+        request: QaTurnRequest,
+        origin: SubmissionOrigin,
+        tx: &mut Tx,
+    ) -> bool {
+        let dispatched = self.dispatch_inbox_qa(Request::Submit(request.clone()));
+        // Runtime tests replace transport with an explicit admission reply.
+        if !dispatched && !(cfg!(test) && self.fixture && origin == SubmissionOrigin::NextRoute) {
+            return false;
+        }
+        self.inbox_qa.begin_submission(request, origin);
+        tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+        true
     }
 
     fn inbox_question_request(
@@ -1357,11 +1491,11 @@ fn problem_for_reason(reason: QaAvailabilityReason) -> Option<EmbeddedProblem> {
     let problem = match reason {
         QaAvailabilityReason::PackMissing => EmbeddedProblem {
             status: "Embedded QA pack is missing",
-            details: "Install the optional Inbox QA pack for this Fleetworks release and platform.",
+            details: "Install the compatible GPT-2 Inbox QA pack for this Fleetworks release and platform.",
         },
         QaAvailabilityReason::PackInvalid => EmbeddedProblem {
             status: "Embedded QA pack could not be verified",
-            details: "Reinstall the Inbox QA pack for this Fleetworks release and platform.",
+            details: "Install the current GPT-2 Inbox QA pack for this release and platform to enable Thinking and Writing.",
         },
         QaAvailabilityReason::SandboxUnsupported => EmbeddedProblem {
             status: "Embedded inference isn’t supported on this host",
@@ -1426,11 +1560,19 @@ pub(crate) fn settings_content(state: &State, kit: &Kit, preferences: ViewPrefer
         )),
         _ => None,
     };
+    let device = state
+        .inbox_qa_settings()
+        .filter(|settings| settings.enabled)
+        .and_then(|settings| settings.generator.map(|_| settings.model_target))
+        .map_or_else(
+            || "Runs on this device".to_owned(),
+            |target| format!("{} runs on this device", target.label()),
+        );
     let mut content = rune::col()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .child(hint("Runs on this device", kit));
+        .child(hint(&device, kit));
     let mut actions = rune::row()
         .w_full()
         .flex_wrap()
@@ -1474,140 +1616,6 @@ const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable ba
 const UNAVAILABLE_NUDGE: &str =
     "Embedded inference is unavailable. Check Connection settings for backend status.";
 
-const DECISION_CHOICES: [(QaDecisionPreference, &str); 3] = [
-    (QaDecisionPreference::RulesOnly, "assistant-decision-rules"),
-    (QaDecisionPreference::Julia1Q8, "assistant-decision-julia"),
-    (
-        QaDecisionPreference::VllmD3EdgeQ8,
-        "assistant-decision-edge",
-    ),
-];
-
-fn decision_label(preference: QaDecisionPreference) -> &'static str {
-    match preference {
-        QaDecisionPreference::RulesOnly => "Rules only",
-        QaDecisionPreference::Julia1Q8 => "Julia-1 Q8",
-        QaDecisionPreference::VllmD3EdgeQ8 => "vLLM d3-edge Q8",
-        _ => "Unknown",
-    }
-}
-
-const QUALIFICATION_RUNS_URL: &str =
-    "https://github.com/xxxcess/argos-osint/actions/workflows/fleetworks.yml";
-const QUALIFICATION_RUNS: &str = "assistant-decision-qualification-runs";
-
-fn qualification_runs_link(state: &State, kit: &Kit) -> El {
-    let link = rune::row()
-        .key(QUALIFICATION_RUNS)
-        .href(QUALIFICATION_RUNS_URL)
-        .label("View qualification runs")
-        .focusable(true)
-        .on_key(|state: &mut State, event, tx| {
-            if event.key != Key::Enter || event.mods != Default::default() {
-                return false;
-            }
-            if !state.fixture && !tx.key_repeat() {
-                let _ = tx.open_url(QUALIFICATION_RUNS_URL);
-            }
-            true
-        })
-        .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
-        .hover(theme::hex(theme::SURFACE_ELEVATED))
-        .radius(6.0)
-        .px(8.0)
-        .py(4.0)
-        .child(
-            rune::text("View qualification runs")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_accent)
-                .a11y_hidden(),
-        );
-    if state.fixture {
-        link.on_press(|_: &mut State| {})
-    } else {
-        link
-    }
-}
-
-fn decision_stage(state: &State, decision: QaDecisionSettings, kit: &Kit) -> Option<El> {
-    use QaDecisionAvailabilityReason as Reason;
-    if decision.preference == QaDecisionPreference::RulesOnly {
-        return None;
-    }
-    let (title, detail, tone) = match decision.reason {
-        Some(Reason::AwaitingQualification) => (
-            "Platform qualification",
-            "Awaiting qualification on this platform. An approved build is required.",
-            StatusTone::Warn,
-        ),
-        Some(Reason::PackMissing) => (
-            "Decision model pack",
-            "The preferred decision model pack is unavailable.",
-            StatusTone::Warn,
-        ),
-        Some(Reason::InsufficientResources) => (
-            "Resource check",
-            "Not enough resources for the preferred decision model.",
-            StatusTone::Warn,
-        ),
-        Some(Reason::WorkerStartFailed) => (
-            "Worker startup",
-            "The preferred decision model could not start.",
-            StatusTone::Warn,
-        ),
-        None if decision.phase == QaPhase::Starting => (
-            "Waiting for a decision request",
-            "The qualified scorer starts when there is an eligible request.",
-            StatusTone::Neutral,
-        ),
-        None if decision.phase == QaPhase::Ready && decision.effective == decision.preference => (
-            "Decision model ready",
-            "The preferred scorer is ready for the current request.",
-            StatusTone::Ok,
-        ),
-        None if decision.phase == QaPhase::Off => (
-            "Decision model off",
-            "The preferred scorer is off.",
-            StatusTone::Neutral,
-        ),
-        None if decision.phase == QaPhase::Stopping => (
-            "Decision model stopping",
-            "The decision worker is stopping.",
-            StatusTone::Neutral,
-        ),
-        _ => (
-            "Decision model unavailable",
-            "The companion cannot use the preferred scorer.",
-            StatusTone::Warn,
-        ),
-    };
-    Some(
-        rune::col()
-            .key("assistant-decision-status")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(
-                rune::col()
-                    .gap(4.0)
-                    .role("status")
-                    .live_region(LiveRegion::Polite)
-                    .child(
-                        rune::text(title)
-                            .role("heading")
-                            .font(kit.ty.small_medium)
-                            .color(tone.fg())
-                            .wrap(),
-                    )
-                    .child(hint(detail, kit)),
-            )
-            .children(
-                (decision.reason == Some(Reason::AwaitingQualification))
-                    .then(|| rune::row().child(qualification_runs_link(state, kit))),
-            ),
-    )
-}
-
 fn model_phase(phase: QaPhase) -> (&'static str, StatusTone) {
     match phase {
         QaPhase::Off => ("Off", StatusTone::Neutral),
@@ -1616,114 +1624,6 @@ fn model_phase(phase: QaPhase) -> (&'static str, StatusTone) {
         QaPhase::Stopping => ("Stopping", StatusTone::Warn),
         _ => ("Unavailable", StatusTone::Warn),
     }
-}
-
-fn decision_preference_status(state: &State, kit: &Kit) -> Option<El> {
-    let qa = &state.inbox_qa;
-    let (message, tone) = if qa.pending_decision {
-        ("Saving preference…", StatusTone::Info)
-    } else {
-        (qa.decision_save_error?, StatusTone::Warn)
-    };
-    Some(
-        hint(message, kit)
-            .color(tone.fg())
-            .key("assistant-preference-save")
-            .role("status")
-            .live_region(LiveRegion::Polite),
-    )
-}
-
-fn role_summary(preferred: &str, effective: &str, kit: &Kit) -> El {
-    rune::col()
-        .w_full()
-        .gap(4.0)
-        .role("status")
-        .live_region(LiveRegion::Polite)
-        .child(hint(&format!("Preferred · {preferred}"), kit))
-        .child(hint(&format!("In use · {effective}"), kit))
-}
-
-fn model_selector(
-    label: &str,
-    key: &str,
-    disabled: bool,
-    options: impl Iterator<Item = El>,
-    kit: &Kit,
-) -> El {
-    rune::col()
-        .key(key.to_owned())
-        .role("radiogroup")
-        .label(label.to_owned())
-        .focus_group()
-        .disabled(disabled)
-        .gap(8.0)
-        .child(
-            rune::text(label)
-                .font(kit.ty.small.lh(11.0))
-                .color(kit.c.text_faint)
-                .a11y_hidden(),
-        )
-        .child(rune::col().key("items").gap(12.0).children(options))
-}
-
-fn decision_settings_content(state: &State, decision: QaDecisionSettings, kit: &Kit) -> El {
-    let disabled = !state.can_manage_inbox_qa();
-    let options = DECISION_CHOICES
-        .into_iter()
-        .enumerate()
-        .map(|(index, (preference, key))| {
-            let label = match preference {
-                QaDecisionPreference::Julia1Q8 => "Julia-1 Q8 · 168 MB",
-                QaDecisionPreference::VllmD3EdgeQ8 => "vLLM d3-edge Q8 · 806 MB",
-                _ => decision_label(preference),
-            };
-            RadioItem::new(label, preference == decision.preference)
-                .disabled(disabled)
-                .on_select(move |state: &mut State| {
-                    state.set_decision_preference(preference);
-                })
-                .build(kit)
-                .key(key)
-                .position_in_set(index + 1, DECISION_CHOICES.len())
-        });
-    rune::col()
-        .key("assistant-decision-section")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(model_selector(
-            "Decision",
-            "assistant-decision-preference",
-            disabled,
-            options,
-            kit,
-        ))
-        .child(role_summary(
-            decision_label(decision.preference),
-            decision_label(decision.effective),
-            kit,
-        ))
-        .children(decision_stage(state, decision, kit))
-        .children(decision_preference_status(state, kit))
-}
-
-pub(crate) fn assistant_settings_content(state: &State, kit: &Kit) -> El {
-    let Some(decision) = state.assistant_decision_settings() else {
-        return rune::el();
-    };
-    rune::col()
-        .w_full()
-        .min_w(0.0)
-        .padding(12.0)
-        .gap(12.0)
-        .children((!state.can_manage_inbox_qa()).then(|| {
-            hint(
-                "Only a workstation manager can change model preferences.",
-                kit,
-            )
-        }))
-        .child(decision_settings_content(state, decision, kit))
 }
 
 fn citation_kind(kind: ChatSourceKind) -> &'static str {
@@ -1744,6 +1644,7 @@ fn answer_state(turn: &QaTurn, has_text: bool) -> chat_ui::TurnState {
         QaTurnState::Queued => TurnState::Queued,
         QaTurnState::Running if has_text => TurnState::Streaming,
         QaTurnState::Running => match turn.stage {
+            Some(QaTurnStage::Working) => TurnState::Queued,
             Some(QaTurnStage::Thinking) => TurnState::Thinking,
             Some(QaTurnStage::Writing) => TurnState::Writing,
             _ => TurnState::Running,
@@ -1912,14 +1813,186 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                 preferences,
             )
         }));
+    transcript_slide(view, 24.0, preferences)
+}
+
+fn transcript_slide(view: El, offset: f32, preferences: ViewPreferences) -> El {
     if preferences.reduced_motion {
         return view;
     }
-    let mut transition = crate::app::surface_transition(false, rune::Transition::offset(24.0, 0.0));
+    let mut transition =
+        crate::app::surface_transition(false, rune::Transition::offset(offset, 0.0));
     transition.springs.exit = rune::Spring::NONE;
     view.animated_changes()
         .motion(rune::Spring::NONE)
         .transition(transition)
+}
+
+fn thinking_trace_button(turn_id: &str, trace: &QaThinkingTrace, kit: &Kit) -> El {
+    let turn_id = turn_id.to_owned();
+    let ms = trace.thinking_duration_ms;
+    let spoken = if ms < 1_000 {
+        format!(
+            "{ms} {}",
+            if ms == 1 {
+                "millisecond"
+            } else {
+                "milliseconds"
+            }
+        )
+    } else {
+        format!("{:.1} seconds", Duration::from_millis(ms).as_secs_f64())
+    };
+    let duration = elapsed_label(ms);
+    rune_kit::Button::new(format!("View thinking trace, {spoken}"))
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .icon(&icons::THINKING)
+        .label_with(move |font, ink| rune::text(duration).font(font).color(ink))
+        .on_press_tx(move |state: &mut State, tx| state.show_inbox_qa_trace(&turn_id, tx))
+        .build(kit)
+        .key(TRACE_TOGGLE)
+        .pin(None, Some(2.0), Some(12.0), None)
+}
+
+fn thinking_trace_view(
+    trace: &QaThinkingTrace,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    min_height: f32,
+) -> El {
+    const HEADER_HEIGHT: f32 = 36.0;
+    const GAP: f32 = 6.0;
+    let back = transcript_icon(&icons::ARROW_LEFT)
+        .label("Back to transcript")
+        .on_press_tx(|state: &mut State, tx| {
+            state.dismiss_inbox_qa_trace(tx);
+        })
+        .build(kit)
+        .key(TRACE_BACK);
+    let header = rune::row()
+        .w_full()
+        .h(HEADER_HEIGHT)
+        .min_h(HEADER_HEIGHT)
+        .center_y()
+        .gap(8.0)
+        .py(4.0)
+        .fill(theme::hex(theme::SURFACE_RAISED))
+        .radius(6.0)
+        .sticky_top(0.0)
+        .child(back)
+        .child(
+            rune::text("Thinking trace")
+                .role("heading")
+                .font(kit.ty.small_medium)
+                .color(kit.c.std_text)
+                .wrap(),
+        );
+    let body = rune::col()
+        .w_full()
+        .min_w(0.0)
+        .min_h((min_height - HEADER_HEIGHT - GAP).max(0.0))
+        .justify_center()
+        .px(8.0)
+        .py(6.0)
+        .child(
+            rune::text(trace.text.as_str())
+                .key("inbox-qa-trace-text")
+                .font(kit.ty.body)
+                .color(kit.c.std_text)
+                .wrap_anywhere(),
+        );
+    transcript_slide(
+        rune::col()
+            .key(TRACE_CONTENT)
+            .role("region")
+            .label("Thinking trace")
+            .w_full()
+            .min_w(0.0)
+            .min_h(min_height)
+            .gap(GAP)
+            .child(header)
+            .child(body),
+        24.0,
+        preferences,
+    )
+}
+
+fn next_route_link(
+    turn_id: &str,
+    route: &QaNextRoute,
+    index: usize,
+    enabled: bool,
+    kit: &Kit,
+) -> El {
+    let turn_id = turn_id.to_owned();
+    let route_id = route.id.clone();
+    let submit = move |state: &mut State, tx: &mut Tx| {
+        state.submit_next_route(&turn_id, &route_id, tx);
+    };
+    rune::row()
+        .key(format!("inbox-qa-next-{index}"))
+        .role("link")
+        .label(route.prompt.clone())
+        .focusable(true)
+        .disabled(!enabled)
+        .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+        .hover(theme::hex(theme::SURFACE_ELEVATED))
+        .radius(6.0)
+        .min_w(0.0)
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .on_press_tx(submit.clone())
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != Default::default() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                submit(state, tx);
+            }
+            true
+        })
+        .child(
+            rune::text(route.prompt.as_str())
+                .font(kit.ty.small_medium)
+                .color(if enabled {
+                    kit.c.text_accent
+                } else {
+                    kit.c.text_muted
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+}
+
+fn next_routes(state: &State, kit: &Kit) -> Option<El> {
+    let turn = state.next_route_turn()?;
+    let routes = turn.next_routes.as_ref()?;
+    let enabled = state.can_send_inbox_qa();
+    Some(
+        rune::row()
+            .key("inbox-qa-next-routes")
+            .role("group")
+            .label("Next questions")
+            .w_full()
+            .min_w(0.0)
+            .items_start()
+            .gap(4.0)
+            .child(
+                rune::text("Next")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted)
+                    .pt(4.0)
+                    .a11y_hidden(),
+            )
+            .child(rune::col().min_w(0.0).grow(1.0).gap(2.0).children(
+                routes.iter().enumerate().map(|(index, route)| {
+                    next_route_link(&turn.turn_id, route, index, enabled, kit)
+                }),
+            )),
+    )
 }
 
 fn context_dial(usage: Option<QaContextUsage>, kit: &Kit) -> El {
@@ -2034,16 +2107,20 @@ fn local_message_time(seconds: Option<i64>) -> Option<String> {
     )
 }
 
-fn response_time(milliseconds: u64, kit: &Kit) -> El {
+fn elapsed_label(milliseconds: u64) -> String {
     let duration = Duration::from_millis(milliseconds);
     let seconds = duration.as_secs();
-    let value = if seconds >= 60 {
+    if seconds >= 60 {
         format!("{}m {}s", seconds / 60, seconds % 60)
     } else if seconds >= 1 {
         format!("{:.1} s", duration.as_secs_f64())
     } else {
         format!("{milliseconds} ms")
-    };
+    }
+}
+
+fn response_time(milliseconds: u64, kit: &Kit) -> El {
+    let value = elapsed_label(milliseconds);
     rune::row()
         .key(RESPONSE_TIME)
         .role("group")
@@ -2076,6 +2153,18 @@ pub(crate) fn exchange(
     let browsing = state.browsed_inbox_qa_turn().is_some();
     let pending = qa.pending.as_ref().filter(|_| !browsing);
     let displayed_turn = state.displayed_inbox_qa_turn();
+    if let Some(trace) = state
+        .displayed_thinking_trace()
+        .filter(|_| state.displayed_trace_open())
+    {
+        return Some(
+            rune::col()
+                .key("inbox-qa-exchange")
+                .w_full()
+                .min_w(0.0)
+                .child(thinking_trace_view(trace, kit, preferences, min_height)),
+        );
+    }
     if let Some(turn) =
         displayed_turn.filter(|turn| state.displayed_sources_open() && !turn.findings.is_empty())
     {
@@ -2153,7 +2242,8 @@ pub(crate) fn exchange(
             )
             .live_region(live_region),
             preferences,
-        ));
+        ))
+        .children(next_routes(state, kit));
     // Admission and streaming keep the same request key as the queued draft.
     let turn = rune::col()
         .key(format!("inbox-qa-turn-{request_id}"))
@@ -2174,6 +2264,11 @@ pub(crate) fn exchange(
         .children(
             show_arrows.then(|| history_arrow_slot(qa, HistoryDirection::Next, kit, preferences)),
         );
+    let transcript = if qa.trace_returning {
+        transcript_slide(transcript, -24.0, preferences)
+    } else {
+        transcript
+    };
     Some(
         rune::col()
             .key("inbox-qa-exchange")
@@ -2185,16 +2280,45 @@ pub(crate) fn exchange(
     )
 }
 
+pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -> El {
+    let tracing = state.displayed_trace_open();
+    let scroll = rune::col()
+        .key(crate::inbox::SCROLL)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: !tracing,
+        })
+        .scroll_anchor()
+        .child(rune::col().w_full().padding(padding).children(chat));
+    if tracing {
+        return scroll;
+    }
+    let scroll = scroll.on_at_bottom(|state: &mut State, at_bottom| {
+        state.inbox.transcript_at_bottom = at_bottom;
+    });
+    if state.displayed_sources_open() {
+        return scroll;
+    }
+    let offset = Rc::clone(&state.inbox_qa.reply_scroll_offset);
+    scroll.on_scroll_offset(move |position| offset.set(position.offset[1]))
+}
+
 pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
     let displayed_turn = state.displayed_inbox_qa_turn();
     if displayed_turn.is_none() && state.inbox_qa.pending.is_none() {
         return None;
     }
+    let trace_control = displayed_turn
+        .zip(state.displayed_thinking_trace())
+        .filter(|_| !state.displayed_trace_open() && !state.displayed_sources_open())
+        .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
     Some(
         rune::row()
             .key(TRANSCRIPT_HEADER)
             .w_full()
-            .h(22.0)
+            .h(28.0)
             .px(12.0)
             .gap(6.0)
             .center()
@@ -2213,7 +2337,8 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
                             .shrink()
                             .truncate()
                     }),
-            ),
+            )
+            .children(trace_control),
     )
 }
 
@@ -2233,7 +2358,11 @@ pub(crate) fn transcript_footer(
         .and_then(|turn| turn.response_time_ms)
         .map(|milliseconds| response_time(milliseconds, kit));
     let sources = displayed_turn
-        .filter(|turn| !turn.findings.is_empty() && !state.displayed_sources_open())
+        .filter(|turn| {
+            !turn.findings.is_empty()
+                && !state.displayed_sources_open()
+                && !state.displayed_trace_open()
+        })
         .map(|turn| sources_button(turn, kit));
     Some(
         rune::row()
@@ -2288,7 +2417,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
             preferences,
         );
     }
-    let editing_disabled = !ready || qa.pending.is_some();
+    let editing_disabled = !ready || qa.composer_submission_pending();
     let input = rune_kit::TextArea::new(&qa.draft)
         .label("Question for the Inbox assistant")
         .placeholder("Ask a question")
@@ -2348,7 +2477,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
     if !state.permission(Permission::SubmitInteractive) || (!ready && qa.active().is_none()) {
         return None;
     }
-    let disabled = !ready || qa.pending.is_some();
+    let disabled = !ready || qa.composer_submission_pending();
     if let Some(source) = &qa.source {
         let label = &source.label;
         let kind = citation_kind(source.reference.kind).to_lowercase();
@@ -2608,7 +2737,7 @@ mod tests {
     fn running_turn_stages_use_existing_inbox_status_chrome() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             for (stage, label) in [
-                (QaTurnStage::Working, "Working"),
+                (QaTurnStage::Working, "Queued"),
                 (QaTurnStage::Thinking, "Thinking"),
                 (QaTurnStage::Writing, "Writing"),
             ] {
@@ -2617,6 +2746,303 @@ mod tests {
                 let runtime = qa_drawer(size, Some(active));
                 assert!(runtime.accessibility_json().to_string().contains(label));
             }
+        }
+    }
+
+    #[test]
+    fn accepted_trace_keeps_writing_and_restores_the_transcript_position() {
+        const TRACE: &str = "Check search again. Compare the same indexing job. The cause is open.";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut thinking = turn(QaTurnState::Running, 1);
+            thinking.stage = Some(QaTurnStage::Thinking);
+            let mut runtime = qa_drawer(size, Some(thinking));
+            assert!(runtime.find(TRACE_TOGGLE).is_none());
+
+            let mut writing = turn(QaTurnState::Running, 2);
+            writing.stage = Some(QaTurnStage::Writing);
+            writing.thinking_trace = Some(QaThinkingTrace::new(TRACE.into(), 1_400, 383, 22));
+            let text = "Search remains unavailable. ".repeat(90);
+            writing.provisional_reply = Some(text.clone());
+            let mut finished = writing.clone();
+            finished.state = QaTurnState::Answered;
+            finished.stage = None;
+            finished.cursor = 3;
+            finished.provisional_reply = None;
+            finished.reply = Some(text);
+            finished.response_time_ms = Some(9_210);
+            runtime.update(move |state, tx| {
+                state.inbox_qa.adopt(Some(writing));
+                state.inbox_qa.draft = TextEdit::new("Unsent question");
+                tx.scroll_to_y(crate::inbox::SCROLL, 22.0);
+            });
+            runtime.frame(0.75);
+            runtime.frame(1.0);
+
+            let (header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
+            let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
+            let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
+            assert!((meter[0] + meter[2] * 0.5 - header[0] - header[2] * 0.5).abs() < 0.5);
+            assert!((brain[0] + brain[2] - header[0] - header[2] + 12.0).abs() < 0.5);
+            assert!(runtime.elements().iter().any(|el| {
+                el.key.as_deref() == Some(TRACE_TOGGLE)
+                    && el.label.as_deref() == Some("View thinking trace, 1.4 seconds")
+                    && el.focusable
+            }));
+            assert!(runtime.find(RESPONSE_TIME).is_none());
+            let saved = runtime.state.inbox_qa.reply_scroll_offset.get();
+            assert!((saved - 22.0).abs() < 1.0, "reply scrolled to {saved}");
+
+            press_disclosure(&mut runtime, TRACE_TOGGLE, 1.25);
+            assert!(runtime.find(REPLY).is_none());
+            assert!(runtime.find("inbox-qa-stop").is_some());
+            assert!(runtime.find(COMPOSER).is_some());
+            assert!(runtime.elements().iter().any(|el| {
+                el.key.as_deref() == Some(TRACE_BACK)
+                    && el.label.as_deref() == Some("Back to transcript")
+                    && el.focused
+                    && el.focus_visible
+                    && el.visible == el.rect
+            }));
+            assert!(runtime.elements().iter().any(|el| {
+                el.key.as_deref() == Some("inbox-qa-trace-text")
+                    && el.text.as_deref() == Some(TRACE)
+            }));
+
+            runtime.update(move |state, _| state.inbox_qa.adopt(Some(finished)));
+            runtime.frame(1.75);
+            assert!(runtime.find(TRACE_CONTENT).is_some());
+            assert!(runtime.find("inbox-qa-stop").is_none());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Response time 9.2 s"));
+            assert!(runtime.state.inbox_qa.pending.is_none());
+
+            press_disclosure(&mut runtime, TRACE_BACK, 2.0);
+            assert!(runtime.find(TRACE_CONTENT).is_none());
+            assert!(runtime.find(REPLY).is_some());
+            assert!(runtime.elements().iter().any(|el| {
+                el.key.as_deref() == Some(TRACE_TOGGLE) && el.focused && el.focus_visible
+            }));
+            assert_eq!(runtime.state.inbox_qa.draft.text, "Unsent question");
+            assert!((runtime.state.inbox_qa.reply_scroll_offset.get() - saved).abs() < 1.0);
+
+            press_disclosure(&mut runtime, TRACE_TOGGLE, 2.5);
+            runtime.update(|state, _| state.inbox_qa.adopt(None));
+            runtime.frame(3.0);
+            assert!(runtime.find(TRACE_TOGGLE).is_none());
+            assert!(runtime.find(TRACE_CONTENT).is_none());
+            assert!(runtime.state.inbox_qa.trace_view.is_none());
+        }
+    }
+
+    const ROUTE_PROMPTS: [&str; 2] = [
+        "Is actor search ready now?",
+        "What changed in the actor indexing job since its last recorded progress and readiness check?",
+    ];
+
+    fn next_route_fixture() -> QaTurn {
+        let mut answered = turn(QaTurnState::Answered, 3);
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "fixture-job".into()).unwrap();
+        answered.next_routes = Some([
+            QaNextRoute::new(
+                "refresh-readiness".into(),
+                ROUTE_PROMPTS[0].into(),
+                Some(answered.findings[0].source.clone()),
+            )
+            .unwrap(),
+            QaNextRoute::new("compare-job".into(), ROUTE_PROMPTS[1].into(), Some(job)).unwrap(),
+        ]);
+        answered
+    }
+
+    fn receive_fixture_qa_reply(runtime: &mut Runtime<State>, reply: Reply) {
+        runtime.update(move |state, tx| {
+            let ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.request_revision,
+            };
+            state.receive_inbox_qa(ticket, reply, tx);
+        });
+    }
+
+    #[test]
+    fn trace_recovery_waits_for_the_authorized_latest_turn() {
+        let mut retained = turn(QaTurnState::Answered, 3);
+        retained.thinking_trace = Some(QaThinkingTrace::new(
+            "Check the current readiness observation.".into(),
+            1_400,
+            210,
+            10,
+        ));
+        let mut runtime = qa_drawer((640.0, 480.0), Some(retained.clone()));
+        runtime.update(|state, _| {
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+        });
+        press_disclosure(&mut runtime, TRACE_TOGGLE, 0.75);
+        assert!(runtime.find(TRACE_CONTENT).is_some());
+
+        runtime.update(|state, _| state.inbox_qa.detach());
+        receive_fixture_qa_reply(
+            &mut runtime,
+            Reply::Settings(Ok(QaSettings::new(true, QaPhase::Ready, 1, 1, true))),
+        );
+        runtime.frame(1.25);
+        assert!(runtime.find(TRACE_TOGGLE).is_none());
+        assert!(runtime.find(TRACE_CONTENT).is_none());
+
+        receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(retained))));
+        runtime.frame(1.5);
+        press_disclosure(&mut runtime, TRACE_TOGGLE, 1.75);
+        assert!(runtime.find(TRACE_CONTENT).is_some());
+
+        receive_fixture_qa_reply(&mut runtime, Reply::Latest(Err(ClientError::Status(403))));
+        runtime.frame(2.25);
+        assert!(runtime.find(TRACE_TOGGLE).is_none());
+        assert!(runtime.find(TRACE_CONTENT).is_none());
+        assert!(runtime.state.inbox_qa.latest.is_none());
+    }
+
+    #[test]
+    fn next_links_submit_distinct_scoped_questions_and_preserve_the_unsent_editor() {
+        const NEXT: [&str; 2] = ["inbox-qa-next-0", "inbox-qa-next-1"];
+        const DRAFT: &str = "An unsent question about the catalog";
+        const EDITED: &str = "Edited while the follow-up is being admitted";
+        for (index, size) in [(640.0, 480.0), (1280.0, 800.0)].into_iter().enumerate() {
+            let mut runtime = qa_drawer(size, Some(next_route_fixture()));
+            runtime.update(|state, _| {
+                state
+                    .inbox_qa
+                    .settings
+                    .as_mut()
+                    .unwrap()
+                    .supports_next_routes = true;
+                state.inbox_qa.draft = TextEdit::new(DRAFT);
+                state.inbox_qa.source = Some(SelectedSource {
+                    reference: ChatSourceReference::new(
+                        ChatSourceKind::Readiness,
+                        "actor_catalog".into(),
+                    )
+                    .unwrap(),
+                    label: "Actor catalog".into(),
+                    origin: SourceOrigin::Selection,
+                });
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+            });
+            runtime.frame(0.75);
+            let nodes = runtime.elements();
+            for (key, prompt) in NEXT.into_iter().zip(ROUTE_PROMPTS) {
+                let link = nodes
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .expect(key);
+                assert_eq!(link.role, "link");
+                assert_eq!(link.label.as_deref(), Some(prompt));
+                assert!(link.focusable);
+            }
+            if index == 0 {
+                assert!(
+                    runtime.presented(NEXT[1]).unwrap().0[3]
+                        > runtime.presented(NEXT[0]).unwrap().0[3]
+                );
+            }
+
+            assert!(runtime.find(SOURCES_TOGGLE).is_some());
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.0);
+            assert!(runtime.find(NEXT[0]).is_none());
+            press_disclosure(&mut runtime, SOURCES_BACK, 1.5);
+            assert!(runtime.find(NEXT[0]).is_some());
+
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(NEXT[0]);
+                tx.focus(NEXT[0], true);
+            });
+            runtime.frame(2.0);
+            runtime.key(KeyEvent {
+                key: Key::Tab,
+                mods: Mods::default(),
+            });
+            runtime.frame(2.25);
+            assert!(runtime.elements().iter().any(|el| {
+                el.key.as_deref() == Some(NEXT[1]) && el.focused && el.focus_visible
+            }));
+            runtime.update(|_, tx| tx.scroll_into_view(NEXT[index]));
+            runtime.frame(2.5);
+
+            if index == 0 {
+                let (x, y) = runtime.find(NEXT[index]).unwrap();
+                let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
+                assert!(y >= viewport[1] && y < viewport[1] + viewport[3]);
+                for _ in 0..2 {
+                    runtime.pointer_down(x, y);
+                    runtime.pointer_up(x, y);
+                }
+            } else {
+                runtime.key(KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                });
+            }
+            runtime.frame(2.75);
+            let request = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .expect("one Next submission")
+                .request
+                .clone();
+            assert_eq!(request.question, ROUTE_PROMPTS[index]);
+            let fixture = next_route_fixture();
+            let route = &fixture.next_routes.as_ref().unwrap()[index];
+            assert_eq!(request.source, route.source);
+            let selection = request.next_route.as_ref().unwrap();
+            assert_eq!(selection.turn_id, fixture.turn_id);
+            assert_eq!(selection.route_id, route.id);
+            assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+            assert!(runtime.find("inbox-qa-attached-source").is_some());
+            assert!(runtime.find(NEXT[0]).is_none());
+            assert!(runtime.elements().iter().any(|el| {
+                el.label.as_deref() == Some("Question for the Inbox assistant") && el.focusable
+            }));
+
+            runtime.update(|state, _| state.inbox_qa.draft = TextEdit::new(EDITED));
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(429))));
+            runtime.frame(3.0);
+            assert!(runtime.state.inbox_qa.pending.is_none());
+            assert_eq!(runtime.state.inbox_qa.draft.text, EDITED);
+            assert!(runtime.find("inbox-qa-attached-source").is_some());
+            assert!(runtime.find(NEXT[index]).is_some());
+
+            press_disclosure(&mut runtime, NEXT[index], 3.25);
+            let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_eq!(request.question, retry.question);
+            assert!(request.next_route == retry.next_route);
+            let accepted = QaTurn::queued(
+                "route-turn".into(),
+                retry.request_id.clone(),
+                retry.question.clone(),
+            );
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Timeout)));
+            runtime.frame(3.75);
+            assert!(runtime.state.inbox_qa.resume);
+            receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(accepted))));
+            runtime.frame(4.0);
+            assert_eq!(
+                runtime.state.inbox_qa.latest.as_ref().unwrap().question,
+                ROUTE_PROMPTS[index]
+            );
+            assert_eq!(runtime.state.inbox_qa.draft.text, EDITED);
+            assert_eq!(
+                runtime.state.inbox_qa.source.as_ref().unwrap().reference.id,
+                "actor_catalog"
+            );
+            assert!(runtime.state.inbox_qa.pending.is_none());
         }
     }
 
@@ -2655,7 +3081,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                state.inbox_qa.pending = Some(Pending::new(request));
+                state.inbox_qa.pending = Some(Pending::new(request, SubmissionOrigin::Composer));
                 tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
             });
             runtime.frame(1.0);
@@ -2785,9 +3211,11 @@ mod tests {
                 request.request_id.clone(),
                 request.question.clone(),
             );
-            state.inbox_qa.begin_submission(request.clone());
+            state
+                .inbox_qa
+                .begin_submission(request.clone(), SubmissionOrigin::Composer);
             assert_eq!(state.inbox_qa.pending.as_ref().unwrap().request, request);
-            assert!(state.inbox_qa.accept_pending(&turn));
+            assert!(state.inbox_qa.accept_pending(&turn).is_some());
 
             let follow_up = state
                 .inbox_question_request(
@@ -2841,7 +3269,9 @@ mod tests {
             let submitted = prepare(state, "fixture-job-notice");
             assert!(submitted.job_notification);
             assert_eq!(submitted.source, legacy.source);
-            state.inbox_qa.begin_submission(submitted.clone());
+            state
+                .inbox_qa
+                .begin_submission(submitted.clone(), SubmissionOrigin::Composer);
             assert_eq!(state.inbox_qa.pending.as_ref().unwrap().request, submitted);
             let follow_up = prepare(state, "fixture-job-follow-up");
             assert!(follow_up.source.is_none());
@@ -2850,49 +3280,32 @@ mod tests {
     }
 
     #[test]
-    fn assistant_settings_require_decision_support_and_embedded_inference() {
-        let mut runtime = active_drawer((1280.0, 800.0));
-        runtime.update(|state, _| {
+    fn embedded_inference_settings_show_the_model_and_keep_the_enable_control() {
+        let mut runtime = active_drawer((640.0, 480.0));
+        runtime.update(|state, tx| {
             state.inbox.close();
-            state.fixture_show_assistant_settings();
-        });
-        runtime.frame(1.0);
-        assert!(runtime.find("settings-category-assistant").is_none());
-
-        runtime.update(|state, _| {
-            state
-                .connection
-                .capabilities
-                .as_mut()
-                .unwrap()
-                .features
-                .push(QA_MODEL_SETTINGS_FEATURE.into());
+            state.open_connection_settings();
             state.seed_inbox_qa_fixture(
-                model_settings(
-                    QaGeneratorPreference::Automatic,
-                    QaDecisionPreference::RulesOnly,
-                    2,
-                    2,
-                ),
+                model_settings(QaGeneratorPreference::Gpt2Small, 2, 2),
                 None,
             );
-            state.fixture_show_assistant_settings();
+            tx.scroll_into_view(SETTINGS_CONTROL);
         });
-        runtime.frame(1.5);
-        assert!(runtime.find("settings-category-assistant").is_some());
-        assert!(runtime.find("assistant-decision-preference").is_some());
-        assert!(runtime.find("assistant-generator-section").is_none());
+        runtime.frame(1.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("GPT-2 Small runs on this device"));
+        assert!(runtime.find(SETTINGS_CONTROL).is_some());
+        assert!(runtime.find("settings-category-assistant").is_none());
+        assert!(!tree.contains("Platform qualification"));
 
         runtime.update(|state, _| {
-            state.inbox.close();
-            state.fixture_show_assistant_settings();
             state
                 .inbox_qa
                 .apply_settings(QaSettings::new(false, QaPhase::Off, 3, 3, true), 2.5);
         });
         runtime.frame(2.5);
-        assert!(runtime.find("settings-category-assistant").is_none());
-        assert!(runtime.find("assistant-decision-preference").is_none());
+        assert!(runtime.find(SETTINGS_CONTROL).is_some());
+        assert!(runtime.accessibility_json().to_string().contains("Turn On"));
 
         runtime.update(|state, _| {
             state.backend_kind = BackendKind::Remote;
@@ -2911,7 +3324,6 @@ mod tests {
 
     fn model_settings(
         generator: QaGeneratorPreference,
-        decision: QaDecisionPreference,
         revision: u64,
         generation: u64,
     ) -> QaSettings {
@@ -2923,112 +3335,27 @@ mod tests {
             QaPhase::Ready,
             None,
         ));
-        settings.decision = Some(QaDecisionSettings::new(
-            decision,
-            QaDecisionPreference::RulesOnly,
-            if decision == QaDecisionPreference::RulesOnly {
-                QaPhase::Ready
-            } else {
-                QaPhase::Unavailable
-            },
-            (decision != QaDecisionPreference::RulesOnly)
-                .then_some(QaDecisionAvailabilityReason::AwaitingQualification),
-        ));
         settings
     }
 
-    fn model_settings_runtime() -> Runtime<State> {
-        let mut runtime = active_drawer((640.0, 480.0));
+    #[test]
+    fn strict_assistant_accepts_the_ready_gpt2_worker_with_a_legacy_flan_preference() {
+        let mut runtime = qa_drawer((640.0, 480.0), None);
         runtime.update(|state, _| {
-            state.inbox.close();
-            let capabilities = state
-                .connection
-                .capabilities
-                .as_mut()
-                .expect("capabilities");
-            capabilities.features.push(QA_MODEL_SETTINGS_FEATURE.into());
-            let settings = model_settings(
-                QaGeneratorPreference::Automatic,
-                QaDecisionPreference::RulesOnly,
-                10,
-                7,
-            );
-            let mut answered = turn(QaTurnState::Answered, 3);
-            answered.context = Some(QaContextUsage::new(512, 128, 1));
-            answered.model_target = Some(settings.model_target);
-            answered.model_generation = Some(settings.generation);
-            state.seed_inbox_qa_fixture(settings, Some(answered));
-            state.fixture = false;
-            assert!(state.sync_inbox_qa_binding());
-            state.fixture = true;
-            state.fixture_show_assistant_settings();
+            let mut settings = model_settings(QaGeneratorPreference::Gpt2Small, 2, 1);
+            settings.generator.as_mut().unwrap().preference = QaGeneratorPreference::FlanT5Small;
+            settings.supports_next_routes = true;
+            state.inbox_qa.apply_settings(settings, 0.75);
         });
-        runtime.frame(1.0);
-        runtime.frame(1.25);
-        runtime
-    }
-
-    fn choose_model_setting(runtime: &mut Runtime<State>, label: &str, now: f64) -> String {
-        let option = runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.role == "radio" && element.label.as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("missing model setting {label}"));
-        let path = option.path;
-        let key = option.key.expect("model setting key");
-        runtime.update(move |_, tx| {
-            tx.scroll_into_view(key.clone());
-            tx.focus(key, true);
-        });
-        runtime.frame(now);
-        let control = runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.path == path)
-            .unwrap_or_else(|| panic!("missing model setting {label} after scrolling"));
-        assert!(
-            control.focused && control.focus_visible,
-            "model choice {label} must have keyboard focus"
-        );
-        // Rune subtracts the clipped edges to report width and height.
-        assert!(
-            control
-                .visible
-                .into_iter()
-                .zip(control.rect)
-                .all(|(visible, actual)| (visible - actual).abs() < 0.001),
-            "model choice {label} must be fully visible: {:?} of {:?}",
-            control.visible,
-            control.rect
-        );
-        runtime.key(KeyEvent {
-            key: Key::Text(" ".into()),
-            mods: Mods::default(),
-        });
-        runtime.frame(now + 0.1);
-        path
-    }
-
-    fn model_settings_reply(runtime: &mut Runtime<State>, reply: Reply) {
-        runtime.update(move |state, tx| {
-            let ticket = Ticket {
-                epoch: state.connection.epoch,
-                origin_revision: state.origin_revision,
-                request_revision: state.inbox_qa.request_revision,
-            };
-            state.receive_inbox_qa(ticket, reply, tx);
-        });
+        runtime.frame(0.75);
+        assert!(runtime.state.can_send_inbox_qa());
+        assert!(runtime.find(COMPOSER).is_some());
     }
 
     #[test]
     fn unavailable_generator_disables_chat_without_hiding_stop_or_retained_exchanges() {
         let mut runtime = active_drawer((640.0, 480.0));
-        let ready_settings = model_settings(
-            QaGeneratorPreference::Gpt2Small,
-            QaDecisionPreference::RulesOnly,
-            3,
-            1,
-        );
+        let ready_settings = model_settings(QaGeneratorPreference::Gpt2Small, 3, 1);
         runtime.update(move |state, tx| {
             let capabilities = state.connection.capabilities.as_mut().unwrap();
             capabilities.features.extend([
@@ -3120,258 +3447,6 @@ mod tests {
             .accessibility_json()
             .to_string()
             .contains("Could not check backend inference."));
-    }
-
-    #[test]
-    fn assistant_decision_preferences_keep_focus_at_minimum_width() {
-        let mut runtime = model_settings_runtime();
-        let choices: Vec<_> = runtime
-            .elements()
-            .into_iter()
-            .filter(|element| element.role == "radio")
-            .filter_map(|element| element.label)
-            .collect();
-        assert_eq!(
-            choices,
-            [
-                "Rules only",
-                "Julia-1 Q8 · 168 MB",
-                "vLLM d3-edge Q8 · 806 MB"
-            ]
-        );
-
-        let decision = choose_model_setting(&mut runtime, "Julia-1 Q8 · 168 MB", 2.0);
-        let update = runtime
-            .state
-            .inbox_qa
-            .captured_update
-            .as_ref()
-            .expect("decision update");
-        assert_eq!(update.expected_revision, 10);
-        assert_eq!(update.enabled, None);
-        assert_eq!(update.generator_preference, None);
-        assert_eq!(
-            update.decision_preference,
-            Some(QaDecisionPreference::Julia1Q8)
-        );
-
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Saving preference"));
-
-        model_settings_reply(
-            &mut runtime,
-            Reply::Update(Ok(model_settings(
-                QaGeneratorPreference::Automatic,
-                QaDecisionPreference::Julia1Q8,
-                11,
-                8,
-            ))),
-        );
-        runtime.frame(2.3);
-        assert!(runtime
-            .elements()
-            .into_iter()
-            .any(|element| { element.path == decision && element.focused }));
-        assert!(runtime
-            .state
-            .inbox_qa
-            .latest
-            .as_ref()
-            .is_some_and(|turn| { turn.state == QaTurnState::Answered && turn.context.is_some() }));
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("Preferred · Julia-1 Q8"));
-        assert!(tree.contains("In use · Rules only"));
-        assert!(tree.contains("Awaiting qualification on this platform"));
-
-        runtime.update(|state, _| {
-            state
-                .inbox_qa
-                .settings
-                .as_mut()
-                .expect("settings")
-                .can_manage = false;
-        });
-        runtime.frame(2.5);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Only a workstation manager can change model preferences."));
-        assert!(runtime
-            .elements()
-            .into_iter()
-            .any(|element| { element.path == decision && !element.focusable }));
-    }
-
-    #[test]
-    fn assistant_settings_report_observed_decision_stages() {
-        use QaDecisionAvailabilityReason as Reason;
-        use QaDecisionPreference::{Julia1Q8, RulesOnly};
-
-        let mut runtime = model_settings_runtime();
-        assert!(runtime.find("assistant-decision-status").is_none());
-
-        for (index, (effective, phase, reason, title)) in [
-            (
-                RulesOnly,
-                QaPhase::Unavailable,
-                Some(Reason::AwaitingQualification),
-                "Platform qualification",
-            ),
-            (
-                RulesOnly,
-                QaPhase::Starting,
-                None,
-                "Waiting for a decision request",
-            ),
-            (
-                RulesOnly,
-                QaPhase::Unavailable,
-                Some(Reason::PackMissing),
-                "Decision model pack",
-            ),
-            (
-                RulesOnly,
-                QaPhase::Unavailable,
-                Some(Reason::InsufficientResources),
-                "Resource check",
-            ),
-            (
-                RulesOnly,
-                QaPhase::Unavailable,
-                Some(Reason::WorkerStartFailed),
-                "Worker startup",
-            ),
-            (Julia1Q8, QaPhase::Ready, None, "Decision model ready"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            runtime.update(move |state, _| {
-                state.inbox_qa.settings.as_mut().unwrap().decision =
-                    Some(QaDecisionSettings::new(Julia1Q8, effective, phase, reason));
-            });
-            runtime.frame(2.0 + index as f64);
-            let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains(title), "{title}");
-            assert!(tree.contains("Preferred · Julia-1 Q8"));
-            assert!(tree.contains(&format!("In use · {}", decision_label(effective))));
-            assert_eq!(
-                runtime.find(QUALIFICATION_RUNS).is_some(),
-                reason == Some(Reason::AwaitingQualification),
-            );
-        }
-    }
-
-    #[test]
-    fn qualification_runs_link_uses_fixed_url_and_keeps_fixtures_inert() {
-        let mut runtime = model_settings_runtime();
-        runtime.update(|state, _| {
-            let settings = state.inbox_qa.settings.as_mut().unwrap();
-            settings.can_manage = false;
-            settings.decision = Some(QaDecisionSettings::new(
-                QaDecisionPreference::Julia1Q8,
-                QaDecisionPreference::RulesOnly,
-                QaPhase::Unavailable,
-                Some(QaDecisionAvailabilityReason::AwaitingQualification),
-            ));
-        });
-        runtime.frame(2.0);
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some(QUALIFICATION_RUNS)
-                && element.role == "link"
-                && element.label.as_deref() == Some("View qualification runs")
-                && element.focusable
-        }));
-        press_disclosure(&mut runtime, QUALIFICATION_RUNS, 2.25);
-        assert!(runtime.take_url_requests().is_empty());
-
-        // Rune's headless runtime captures the production browser request without opening it.
-        runtime.update(|state, tx| {
-            state.fixture = false;
-            tx.scroll_into_view(QUALIFICATION_RUNS);
-            tx.focus(QUALIFICATION_RUNS, true);
-        });
-        runtime.frame(2.75);
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some(QUALIFICATION_RUNS) && element.focused
-        }));
-        runtime.key(KeyEvent {
-            key: Key::Enter,
-            mods: Mods::default(),
-        });
-        runtime.frame(3.0);
-        assert_eq!(runtime.take_url_requests(), [QUALIFICATION_RUNS_URL]);
-    }
-
-    #[test]
-    fn assistant_preference_conflict_refreshes_and_old_backend_replies_are_fenced() {
-        let mut runtime = model_settings_runtime();
-        choose_model_setting(&mut runtime, "Julia-1 Q8 · 168 MB", 1.5);
-        model_settings_reply(&mut runtime, Reply::Update(Err(ClientError::Status(409))));
-        runtime.frame(1.8);
-        assert!(runtime.state.inbox_qa.settings_refresh_required);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Settings changed. Review the current preference"));
-        choose_model_setting(&mut runtime, "vLLM d3-edge Q8 · 806 MB", 2.0);
-        let update = runtime
-            .state
-            .inbox_qa
-            .captured_update
-            .as_ref()
-            .expect("original update");
-        assert_eq!(
-            update.decision_preference,
-            Some(QaDecisionPreference::Julia1Q8)
-        );
-        model_settings_reply(
-            &mut runtime,
-            Reply::Settings(Ok(model_settings(
-                QaGeneratorPreference::Automatic,
-                QaDecisionPreference::RulesOnly,
-                14,
-                7,
-            ))),
-        );
-        runtime.frame(2.3);
-        assert!(!runtime.state.inbox_qa.settings_refresh_required);
-        choose_model_setting(&mut runtime, "vLLM d3-edge Q8 · 806 MB", 2.5);
-        let update = runtime
-            .state
-            .inbox_qa
-            .captured_update
-            .as_ref()
-            .expect("current update");
-        assert_eq!(update.expected_revision, 14);
-        assert_eq!(
-            update.decision_preference,
-            Some(QaDecisionPreference::VllmD3EdgeQ8)
-        );
-        runtime.update(|state, tx| {
-            let old_ticket = Ticket {
-                epoch: state.connection.epoch,
-                origin_revision: state.origin_revision,
-                request_revision: state.inbox_qa.request_revision,
-            };
-            state.backend_kind = BackendKind::Remote;
-            state.inbox_qa.detach();
-            state.receive_inbox_qa(
-                old_ticket,
-                Reply::Update(Ok(model_settings(
-                    QaGeneratorPreference::Automatic,
-                    QaDecisionPreference::VllmD3EdgeQ8,
-                    15,
-                    8,
-                ))),
-                tx,
-            );
-        });
-        runtime.frame(2.8);
-        assert!(runtime.find("settings-category-assistant").is_none());
-        assert_eq!(runtime.state.inbox_qa.settings.unwrap().revision, 14);
     }
 
     #[test]
@@ -4061,7 +4136,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                state.inbox_qa.pending = Some(Pending::new(request));
+                state.inbox_qa.pending = Some(Pending::new(request, SubmissionOrigin::Composer));
                 tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
             });
             runtime.frame(0.0);
@@ -4084,7 +4159,7 @@ mod tests {
                 accepted.turn_id = "fixture-accepted".into();
                 accepted.request_id = "fixture-queued".into();
                 accepted.question = "What is the current memory usage?".into();
-                assert!(state.inbox_qa.accept_pending(&accepted));
+                assert!(state.inbox_qa.accept_pending(&accepted).is_some());
                 state.inbox_qa.adopt(Some(accepted));
             });
             runtime.frame(0.0);
@@ -4187,12 +4262,12 @@ mod tests {
             (
                 QaAvailabilityReason::PackMissing,
                 "Embedded QA pack is missing",
-                "Install the optional Inbox QA pack",
+                "Install the compatible GPT-2 Inbox QA pack",
             ),
             (
                 QaAvailabilityReason::PackInvalid,
                 "Embedded QA pack could not be verified",
-                "Reinstall the Inbox QA pack",
+                "Install the current GPT-2 Inbox QA pack",
             ),
             (
                 QaAvailabilityReason::SandboxUnsupported,
@@ -4398,6 +4473,7 @@ mod tests {
             state.inbox_qa.draft = TextEdit::new(draft);
             state.inbox_qa.pending = Some(Pending::new(
                 QaTurnRequest::new("new-request".into(), context, draft.into(), None).unwrap(),
+                SubmissionOrigin::Composer,
             ));
             tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
         });

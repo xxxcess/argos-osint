@@ -796,6 +796,12 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
             "The index projection is converging on the current checkpoint.",
         ),
         check(
+            ReadinessCheckId::ActorCatalog,
+            ReadinessState::Ready,
+            "catalog_ready",
+            "The actor catalog is seeded and ready.",
+        ),
+        check(
             ReadinessCheckId::Jobs,
             ReadinessState::NotReady,
             "process_not_ready",
@@ -834,7 +840,7 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
 
         let summary = status_check_element(&runtime, disclosure).label.unwrap();
         assert!(summary.contains("Status checks"), "{summary}");
-        assert!(summary.contains("1 passed"), "{summary}");
+        assert!(summary.contains("2 passed"), "{summary}");
         assert!(summary.contains("1 failed"), "{summary}");
         assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
         assert!(runtime.find(FAILED_DETAIL).is_none());

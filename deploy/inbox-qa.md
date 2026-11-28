@@ -2,7 +2,7 @@
 
 Inbox Assistant starts Off. In an Embedded workstation, turn on **Backend inference**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
 
-GPT-2 Small is the default generator. The **Assistant** tab in Workstation Settings controls Decision, with **Rules only**, **Julia-1 Q8** (168 MB) and **vLLM d3-edge Q8** (806 MB). The companion saves either model preference with **Rules only** effective until that exact model and runtime qualify on the current native target. Saving an unqualified choice triggers no downloads. A Decision save keeps the current generator warm.
+GPT-2 Small runs Thinking and Writing on one resident worker. In Workstation Settings → Connection, **Backend inference** controls startup and shows the active model or a pack problem. Existing Decision preferences are accepted for compatibility.
 
 Workstation Status keeps its deterministic warnings and diagnostic checks available during startup and when inference is off.
 
@@ -21,9 +21,9 @@ python3 scripts/fleetworks_qa_pack.py install \
 
 Use the Embedded companion’s state directory for the selected installation. The pack parent and the private state directory must belong to the current user. To replace a pack, turn the Assistant Off, import into a new version directory, then enable it.
 
-The default pack carries the verified worker, its runtime libraries and GPT-2 Small. The companion can also load verified named packs and provision pinned assets into the private profile. Existing Automatic settings prefer GPT-2 Small when memory allows. They can fall back to FLAN-T5 Small under tighter memory limits or when using an available legacy pack. Response generation runs inside the offline worker sandbox. The companion loads one model at a time. The [news classifier](../docs/wiki/code/classifier.md) uses its own model and configuration.
+The default pack contains the verified worker, runtime libraries and GPT-2 Small. A compatible worker negotiates both passes. Update an older pack when the companion reports it is incompatible. Retained Automatic and FLAN preferences select GPT-2 Small, and an explicit GPT-2 Medium preference requires its verified pack. The companion runs one offline worker. The [news classifier](../docs/wiki/code/classifier.md) uses its own model and configuration.
 
-FLAN-T5 accepts 512 input tokens and GPT-2 accepts up to 896. Both allow up to 128 output tokens. The input window includes the question, resolved focus, whole evidence passages and the plan's instruction of up to 64 tokens. Recall uses its own bounded exchange history. The context meter uses the budget reported for each turn.
+Thinking and Writing each start with a 512-token input target and can expand to 800 when required observations need the room. The Thinking record fits 64 tokens ordinarily and up to 96 when expanded. Writing includes the accepted record and has up to 128 output positions, 60 words and 1,024 bytes. The context meter uses the Writing budget reported for each turn.
 
 The companion asks the worker for plan support with `FLEETWORKS_QA_RESPONSE_PLAN=1`. The worker confirms support in its Ready response before it can receive the new fields. Older packs keep their existing request shape and can use their 512-token window. If a request requires plan support, the older worker reports unavailable capability for that turn. [Protocol and tokenizer limits](../docs/wiki/code/assistant-chat-contract.md#models-and-lifecycle)
 
@@ -31,7 +31,7 @@ The companion asks the worker for plan support with `FLEETWORKS_QA_RESPONSE_PLAN
 
 The worker requires Linux Landlock ABI 3 or newer, or macOS Seatbelt. The companion starts it with read access to the verified pack, selected model assets, and system loader. Workstation Settings and Inbox show whether the pack is missing or invalid, the sandbox is unavailable, or the worker has insufficient resources or cannot start.
 
-At startup, the companion reserves 1 GiB of available memory for the workstation and its other workloads. The worker’s resident-memory limits are 3,584 MiB for FLAN-T5 Base, 1,536 MiB for FLAN-T5 Small, 2,048 MiB for GPT-2 Small and 4,608 MiB for GPT-2 Medium. If available memory cannot accommodate the chosen worker and the reserve, the Inbox composer reports insufficient resources. Model asset downloads also leave a 512 MiB reserve on the private profile filesystem. The fixture and operator ceiling `FLEETWORKS_QA_MEMORY_MIB` accepts 512 to 6144 MiB. The worker runs at reduced priority with one CPU thread by default. `FLEETWORKS_QA_CPU_THREADS` accepts 1 to 4.
+At startup, the companion reserves 1 GiB of available memory for the workstation and its other workloads. The resident-memory limits are 2,048 MiB for GPT-2 Small and 4,608 MiB for GPT-2 Medium. If available memory cannot accommodate the chosen worker and the reserve, the Inbox composer reports insufficient resources. Model asset downloads also leave a 512 MiB reserve on the private profile filesystem. The fixture and operator ceiling `FLEETWORKS_QA_MEMORY_MIB` accepts 512 to 6144 MiB. The worker runs at reduced priority with one CPU thread by default. `FLEETWORKS_QA_CPU_THREADS` accepts 1 to 4.
 
 With normal macOS memory pressure, Assistant admission counts free, file-backed and purgeable pages as RAM headroom. Under elevated pressure or if the kernel sample is unavailable, it uses the conservative system estimate.
 
@@ -49,7 +49,7 @@ Keep the journal and its sidecars inside the owner-only Embedded state directory
 
 ## Workstation question benchmark
 
-Run the workstation questions through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks that GPT-2 Small and **Rules only** are the defaults, then enables Backend inference. Use the GPT-2 Small pack directory and manifest SHA-256 from a verified installation or artifact receipt.
+Run the workstation questions through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Backend inference. Use the GPT-2 Small pack directory and manifest SHA-256 from a verified installation or artifact receipt.
 
 ```sh
 mkdir -p .agent-scratch
@@ -58,9 +58,9 @@ python3 -B scripts/fleetworks_workstation_bench.py \
   --manifest-sha256 "$QA_MANIFEST_SHA256" > .agent-scratch/workstation-bench.json
 ```
 
-Add `--base-model-assets "$PINNED_BASE_MODEL_DIR"` to compare the verified FLAN-T5 Base model. The default GPT-2 Small run uses a 2,048 MiB worker cap. Each run creates a synthetic registration, checks that a Rules only lookup resolves the catalog's current status without creating an exchange, and reads readiness and job counts over private IPC. Resource checks use the frozen samples cited in each turn.
+Use `--inference-profile profile.json` to override token budgets for an isolated run. The JSON accepts `thinking_input_target`, `thinking_input_max`, `writing_input_target`, `writing_input_max`, `trace_target` and `trace_max`. Omitted properties use the shipped defaults. The benchmark validates the profile before launch. Use the same revision, pack, host, questions and warmup count for each comparison. Change one setting at a time after the packaged default flow passes CI.
 
-The JSON records answer text, citations, measured model use, and admission, first-draft and terminal latency per question. Post-admission latency includes execution and IPC polling. On Linux the report also records peak resident worker memory observed from the kernel. The benchmark verifies complete cited passages, checks conversational text for repeated sentences, and flags echoed prompt labels.
+The JSON records both passes' actual token counts and timing, first-answer median and p95, terminal latency, citations, correction outcomes and unsupported claims. Post-admission latency includes execution and IPC polling. On Linux the report also records peak resident worker memory observed from the kernel. The benchmark verifies complete cited passages, checks conversational text for repeated sentences, and flags echoed prompt labels.
 
 Use `--warmup-turns` for unmeasured greetings and `--iterations` to repeat the measured cases with a new isolated registration each time. A completed run reports case failures in JSON. Use `--fail-on-error` to also exit nonzero on a fact, route, or reply-style check failure. Launch, setup, and transport errors always exit nonzero.
 

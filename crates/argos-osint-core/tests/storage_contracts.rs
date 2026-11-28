@@ -671,8 +671,14 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     let (request, lease) =
         start_qa_fixture(&repo, &actor, &context, enabled, "generated-batch").await;
     let evidence = qa::start(&repo, &lease).await.unwrap().unwrap();
+    use fleetworks_contracts::chat::QaNextRoute;
+    use fleetworks_contracts::chat::QaThinkingTrace;
+    use fleetworks_contracts::chat::QaTurnRequest;
     use fleetworks_contracts::chat::QaTurnStage;
+    use fleetworks_contracts::context::MutationContext;
+    use fleetworks_contracts::qa_worker::QaInferenceProfile;
     use fleetworks_contracts::qa_worker::QaWorkerPlan;
+    use fleetworks_contracts::qa_worker::QaWorkerThinking;
 
     assert_eq!(
         qa::latest(&repo, &actor).await.unwrap().unwrap().0.stage,
@@ -700,6 +706,7 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         clarification: None,
         ordered_passages: ids.clone(),
         worker: Some(QaWorkerPlan::new(String::new(), note.clone(), ids, None)),
+        thinking: None,
         requires_worker_support: false,
         negotiated: true,
         note,
@@ -709,12 +716,45 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         Err(TxError::Abort(reason)) if reason == "inbox_qa:invalid_part"
     ));
     plan.snapshot = evidence.binding().unwrap();
+    let profile = QaInferenceProfile::default();
+    let planned = plan.request(&evidence).unwrap();
+    let [text, _] = QaWorkerThinking::records_for(&planned, true).unwrap();
+    let expected_trace = QaThinkingTrace::new(text, 1400, 210, 60);
+    let mut thinking: QaWorkerThinking = serde_json::from_value(serde_json::json!({
+        "turn_id": planned.turn_id,
+        "snapshot_id": planned.snapshot_id,
+        "text": expected_trace.text,
+        "source_ids": QaWorkerThinking::sources_for(&planned),
+        "thinking_duration_ms": expected_trace.thinking_duration_ms,
+        "input_tokens": expected_trace.input_tokens,
+        "output_tokens": expected_trace.output_tokens,
+        "profile": profile,
+    }))
+    .unwrap();
+    let text = std::mem::replace(&mut thinking.text, "unsupported model claim".into());
+    plan.thinking = Some(thinking.clone());
+    assert!(matches!(
+        qa::accept_plan(&repo, &lease, &plan).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:invalid_part"
+    ));
+    thinking.text = text;
+    plan.thinking = Some(thinking);
     assert!(qa::accept_plan(&repo, &lease, &plan).await.unwrap());
-    assert!(!qa::accept_plan(&repo, &lease, &plan).await.unwrap());
     assert_eq!(
-        qa::latest(&repo, &actor).await.unwrap().unwrap().0.stage,
-        Some(QaTurnStage::Writing),
+        plan.request(&evidence).unwrap().thinking.unwrap().text,
+        expected_trace.text,
     );
+    plan.thinking.as_mut().unwrap().thinking_duration_ms = 9_999;
+    assert!(!qa::accept_plan(&repo, &lease, &plan).await.unwrap());
+    let (writing, events) = qa::latest(&repo, &actor).await.unwrap().unwrap();
+    assert_eq!(writing.stage, Some(QaTurnStage::Writing));
+    assert_eq!(writing.thinking_trace.as_ref(), Some(&expected_trace));
+    let writing_event = events.last().unwrap();
+    assert_eq!(writing_event.stage, Some(QaTurnStage::Writing));
+    assert_eq!(writing_event.thinking_trace, writing.thinking_trace);
+    assert!(events[..events.len() - 1]
+        .iter()
+        .all(|event| event.thinking_trace.is_none()));
     let findings: Vec<_> = evidence
         .request
         .passages
@@ -729,11 +769,29 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         })
         .collect();
     let before = qa::latest(&repo, &actor).await.unwrap().unwrap().0;
-    let target = QaModelTarget::default();
-    let model_result = || qa::ModelResult {
-        context: Some(QaContextUsage::new(target.input_tokens(), 48, 1)),
-        reply: Some("Gateway is ready. Actor catalog is ready.".into()),
-        model_target: Some(target),
+    let routes = [
+        QaNextRoute::new(
+            "gateway-refresh".into(),
+            "Is the gateway ready now?".into(),
+            Some(findings[0].source.clone()),
+        )
+        .unwrap(),
+        QaNextRoute::new(
+            "catalog-refresh".into(),
+            "Is the actor catalog ready now?".into(),
+            Some(findings[1].source.clone()),
+        )
+        .unwrap(),
+    ];
+    let model_result = || {
+        let usage = QaContextUsage::new(profile.writing_input_target, 48, 1)
+            .with_writing_metrics(11, 2_600);
+        qa::ModelResult {
+            context: Some(usage),
+            reply: Some("Gateway is ready. Actor catalog is ready.".into()),
+            model_target: Some(QaModelTarget::Gpt2Small),
+            next_routes: Some(routes.clone()),
+        }
     };
     assert!(matches!(
         qa::publish_findings_and_complete(
@@ -758,6 +816,8 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     assert!(running.completed_at.is_none());
     assert!(running.response_time_ms.is_none());
     assert!(running.findings.is_empty());
+    assert!(running.next_routes.is_none());
+    assert_eq!(running.thinking_trace.as_ref(), Some(&expected_trace));
     assert!(
         qa::history(&repo, &actor).await.unwrap().is_empty(),
         "History omits the active exchange",
@@ -775,6 +835,12 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     let (answered, events) = qa::latest(&repo, &actor).await.unwrap().unwrap();
     assert_eq!(answered.state, QaTurnState::Answered);
     assert_eq!(answered.findings, findings);
+    assert_eq!(answered.thinking_trace, Some(expected_trace));
+    assert_eq!(answered.writing_output_tokens, Some(11));
+    assert_eq!(answered.writing_duration_ms, Some(2_600));
+    assert_eq!(answered.context.unwrap().output_tokens, None);
+    assert_eq!(answered.context.unwrap().writing_duration_ms, None);
+    assert_eq!(answered.next_routes.as_ref(), Some(&routes));
     assert_eq!(answered.cursor, before.cursor + 3);
     assert_eq!(events.last().unwrap().state, QaTurnState::Answered);
     let other = qa::Actor::new(
@@ -787,6 +853,28 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         qa::history(&repo, &other).await.unwrap().is_empty(),
         "Another registration cannot read the terminal exchange",
     );
+    let follow_up = QaTurnRequest::new(
+        "route-1".into(),
+        MutationContext::new(&context),
+        routes[0].prompt.clone(),
+        routes[0].source.clone(),
+    )
+    .unwrap()
+    .with_next_route(answered.turn_id.clone(), routes[0].id.clone())
+    .unwrap();
+    qa::verify_next_route(&repo, &actor, &follow_up)
+        .await
+        .unwrap();
+    assert!(matches!(
+        qa::verify_next_route(&repo, &other, &follow_up).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let mut forged = follow_up.clone();
+    forged.source = routes[1].source.clone();
+    assert!(matches!(
+        qa::verify_next_route(&repo, &actor, &forged).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
     let turn = surrealdb::types::RecordId::new("inbox_qa_exchange", answered.turn_id.clone());
     let mut stored = repo
         .db()
@@ -858,6 +946,11 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
         .check()
         .unwrap();
     assert!(qa::history(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(matches!(
+        qa::verify_next_route(&repo, &actor, &follow_up).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
 }
 
 #[tokio::test]
@@ -1006,6 +1099,7 @@ async fn qa_verified_clarification_survives_unanswered_attempts_until_superseded
                         clarification: Some(clarification),
                         ordered_passages: Vec::new(),
                         worker: Some(worker),
+                        thinking: None,
                         requires_worker_support: true,
                         negotiated: true,
                         note,
@@ -1027,6 +1121,7 @@ async fn qa_verified_clarification_survives_unanswered_attempts_until_superseded
                         .into(),
                     ),
                     model_target: Some(target),
+                    next_routes: None,
                 }
             } else {
                 qa::ModelResult::default()

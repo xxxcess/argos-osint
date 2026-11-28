@@ -82,6 +82,11 @@ pub(super) fn classify(question: &str) -> Question {
         .collect::<Vec<_>>()
         .join(" ");
     let normalized = trim_sentence_end(&normalized);
+    let normalized = normalized
+        .strip_suffix(" no suggestions")
+        .map_or(normalized, |question| {
+            question.trim_end_matches([' ', ',', '.', '?', ';'])
+        });
     let mut intent = classify_simple(normalized);
     if intent == Question::Unsupported {
         if let Some((first, second)) = normalized.split_once(" and ") {
@@ -362,6 +367,7 @@ fn classify_simple(question: &str) -> Question {
         return Question::ExplainSelected;
     }
     let context = match query {
+        "what changed in the indexing job since the last check" => Some(ChatSourceKind::Job),
         "status of this job"
         | "state of this job"
         | "current job status"
@@ -437,6 +443,7 @@ fn conversational_intent(question: &str) -> Option<Question> {
         | "what can you help me with"
         | "what can you help with" => Question::Help,
         "and now"
+        | "why"
         | "what about now"
         | "how about now"
         | "has that changed"

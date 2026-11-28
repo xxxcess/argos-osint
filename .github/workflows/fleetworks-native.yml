@@ -167,15 +167,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/inbox-qa" \
             --scene inbox-qa-off-embedded --scene inbox-qa-off-distributed --scene inbox-qa-pending \
+            --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
             --scene inbox-qa-answered --scene inbox-qa-stopped \
+            --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
+            --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
+            --scene inbox-qa-sources \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
             --scene inbox-qa-sandbox-unsupported \
             --scene inbox-qa-worker-start-failed \
             --scene gateway-qa-sandbox-unsupported \
+            --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
             --size 1280x800 --size 640x480 --scale 1
       - name: Build, archive, extract-verify and smoke-test the debug app for pull-request review
         if: inputs.release-version == ''

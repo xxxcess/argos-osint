@@ -207,16 +207,6 @@ impl LocalGateway {
         })
     }
 
-    /// Attach the Embedded-only runtime for qualified decision models.
-    #[must_use]
-    pub fn with_qa_decision(
-        mut self,
-        runtime: Arc<dyn crate::inbox_qa::decision::DecisionRuntime>,
-    ) -> Self {
-        self.qa = self.qa.with_decision(runtime);
-        self
-    }
-
     /// Attach the optional Embedded observation journal shared with assistant admission.
     #[must_use]
     pub fn with_workstation_context(mut self, observer: Arc<Observer>) -> Self {
@@ -401,19 +391,13 @@ impl LocalGateway {
             .await?;
         match op {
             IpcOperation::QaSettings => json_payload(
-                inbox_qa::settings_request(
-                    &self.state,
-                    &context,
-                    &self.qa,
-                    Some(&self.qa_availability),
-                )
-                .await?,
+                inbox_qa::settings_request(&self.state, &context, Some(&self.qa_availability))
+                    .await?,
             ),
             IpcOperation::QaSettingsUpdate(request) => {
                 let settings = inbox_qa::update_request(
                     &self.state,
                     &context,
-                    &self.qa,
                     request,
                     Some(&self.qa_availability),
                 )

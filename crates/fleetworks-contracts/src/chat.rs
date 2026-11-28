@@ -65,6 +65,7 @@ pub enum ChatInputError {
     InvalidWait,
     InvalidInboxNotifications,
     InvalidJobNotification,
+    InvalidNextRoute,
 }
 
 impl fmt::Display for ChatInputError {
@@ -84,6 +85,7 @@ impl fmt::Display for ChatInputError {
             Self::InvalidWait => "Invalid chat wait",
             Self::InvalidInboxNotifications => "Invalid Inbox notification summary",
             Self::InvalidJobNotification => "A job notification needs a job source",
+            Self::InvalidNextRoute => "Invalid Inbox follow-up route",
         })
     }
 }

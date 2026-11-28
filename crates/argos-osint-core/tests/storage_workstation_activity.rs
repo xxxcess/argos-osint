@@ -354,6 +354,7 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
             context: Some(QaContextUsage::new(target.input_tokens(), 48, 1)),
             reply: Some(text.into()),
             model_target: Some(target),
+            next_routes: None,
         },
     )
     .await
@@ -448,7 +449,7 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
 }
 
 #[tokio::test]
-async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_independent() {
+async fn qa_generator_replacement_fences_output_and_ignores_retired_decision_preferences() {
     let Some(server) = Server::start() else {
         return;
     };
@@ -478,6 +479,15 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
         migrated.decision_preference,
         QaDecisionPreference::RulesOnly
     );
+    for obsolete in ["julia1_q8", "vllm_d3_edge_q8", "rules_only"] {
+        db.query("UPDATE inbox_qa_settings:current SET decision_preference=$obsolete RETURN NONE")
+            .bind(("obsolete", obsolete))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(qa::setting(&repo).await.unwrap(), migrated);
+    }
     let automatic = qa::update(
         &repo,
         &actor,
@@ -517,7 +527,7 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
     )
     .await
     .unwrap();
-    assert_eq!(decision.generation, enabled.generation);
+    assert_eq!(decision, enabled);
     assert!(
         qa::beat(&repo, QA_PLACEMENT, QA_WORKER, enabled.generation, true)
             .await

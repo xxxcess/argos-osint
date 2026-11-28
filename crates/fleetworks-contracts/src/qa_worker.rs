@@ -2,7 +2,8 @@
 //!
 //! This module is also compiled into the isolated worker, without the application's other
 //! dependencies. Requests carry the question, authorized evidence, and negotiated
-//! response instructions. Retained exchanges are used only for explicit Recall.
+//! response instructions. The companion supplies only the retained context authorized for
+//! the current turn.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -20,6 +21,8 @@ pub const QA_RESPONSE_PLAN_ENV: &str = "FLEETWORKS_QA_RESPONSE_PLAN";
 pub const QA_DECODED_CLARIFICATION_ENV: &str = "FLEETWORKS_QA_DECODED_CLARIFICATION";
 pub const QA_GENERAL_DIALOGUE_ENV: &str = "FLEETWORKS_QA_GENERAL_DIALOGUE";
 pub const QA_JOB_LOG_CONTEXT_ENV: &str = "FLEETWORKS_QA_JOB_LOG_CONTEXT";
+pub const QA_TWO_PASS_ENV: &str = "FLEETWORKS_QA_TWO_PASS";
+pub const QA_INFERENCE_PROFILE_ENV: &str = "FLEETWORKS_QA_INFERENCE_PROFILE";
 pub const QA_REPORTED_INBOX_PREFIX: &str = "Inbox notification groups reported by the desktop.";
 pub const QA_MODEL_PINS: &str = include_str!("qa_models.json");
 pub const QA_MODEL_TARGET_ENV: &str = "FLEETWORKS_QA_MODEL_TARGET";
@@ -123,12 +126,17 @@ impl QaModelTarget {
     pub const fn input_tokens(self) -> u16 {
         match self {
             Self::FlanT5Small | Self::FlanT5Base => QA_LEGACY_STREAMING_WINDOW_TOKENS,
-            Self::Gpt2Small | Self::Gpt2Medium => 1024 - self.output_tokens(),
+            Self::Gpt2Small | Self::Gpt2Medium => QA_GPT2_POSITIONS - self.output_tokens(),
         }
     }
 
     pub const fn output_tokens(self) -> u16 {
-        128
+        QA_WRITING_OUTPUT_TOKENS
+    }
+
+    /// Whether this checkpoint can run both inference passes.
+    pub const fn is_gpt2(self) -> bool {
+        matches!(self, Self::Gpt2Small | Self::Gpt2Medium)
     }
 }
 
@@ -149,11 +157,62 @@ pub const QA_MAX_VISIBLE_WORDS: usize = 60;
 pub const QA_MAX_DIALOGUE_HISTORY: usize = 2;
 pub const QA_MAX_DIALOGUE_MESSAGE_BYTES: usize = 1_024;
 pub const QA_MAX_PLAN_NOTE_TOKENS: usize = 64;
+pub const QA_GPT2_POSITIONS: u16 = 1_024;
+pub const QA_WRITING_OUTPUT_TOKENS: u16 = 128;
+pub const QA_MAX_THINKING_TRACE_BYTES: usize = 1_024;
+const MAX_TWO_PASS_INPUT_TOKENS: u16 = 800;
+const MAX_TRACE_TOKENS: u16 = 96;
+const MAX_OBSERVATION_TIME_BYTES: usize = 40;
 const MAX_PLAN_NOTE_BYTES: usize = 256;
 const MAX_PLAN_FOCUS_BYTES: usize = 512;
 const MAX_ANSWER_BYTES: usize = 32 * 1024;
 const MAX_OPAQUE_ID_BYTES: usize = 128;
 const MAX_WINDOWS_PER_PASSAGE: usize = 3;
+
+/// Independent prompt budgets and complete decision-record limits for one GPT-2 turn.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaInferenceProfile {
+    pub thinking_input_target: u16,
+    pub thinking_input_max: u16,
+    pub writing_input_target: u16,
+    pub writing_input_max: u16,
+    pub trace_target: u16,
+    pub trace_max: u16,
+}
+
+impl Default for QaInferenceProfile {
+    fn default() -> Self {
+        Self {
+            thinking_input_target: 512,
+            thinking_input_max: MAX_TWO_PASS_INPUT_TOKENS,
+            writing_input_target: 512,
+            writing_input_max: MAX_TWO_PASS_INPUT_TOKENS,
+            trace_target: 64,
+            trace_max: MAX_TRACE_TOKENS,
+        }
+    }
+}
+
+impl QaInferenceProfile {
+    /// Reject zero, inverted and oversized profiles before either pass starts.
+    pub fn validate(self) -> io::Result<()> {
+        if !(1..=MAX_TWO_PASS_INPUT_TOKENS).contains(&self.thinking_input_max)
+            || !(1..=self.thinking_input_max).contains(&self.thinking_input_target)
+            || !(1..=MAX_TWO_PASS_INPUT_TOKENS).contains(&self.writing_input_max)
+            || !(1..=self.writing_input_max).contains(&self.writing_input_target)
+            || !(1..=MAX_TRACE_TOKENS).contains(&self.trace_max)
+            || !(1..=self.trace_max).contains(&self.trace_target)
+            || self.trace_max >= self.writing_input_max
+            || self.thinking_input_max + self.trace_max >= QA_GPT2_POSITIONS
+            || self.writing_input_max + QA_WRITING_OUTPUT_TOKENS >= QA_GPT2_POSITIONS
+        {
+            return Err(invalid("invalid two-pass QA inference profile"));
+        }
+        Ok(())
+    }
+}
 
 /// Model input usage for one turn. Peak excludes batch padding.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -163,6 +222,12 @@ pub struct QaContextUsage {
     pub window_tokens: u16,
     pub peak_input_tokens: u16,
     pub model_windows: u16,
+    /// Output positions used by the negotiated Writing pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u16>,
+    /// Monotonic elapsed time for the negotiated Writing inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_duration_ms: Option<u64>,
 }
 
 impl QaContextUsage {
@@ -171,10 +236,40 @@ impl QaContextUsage {
             window_tokens,
             peak_input_tokens,
             model_windows,
+            output_tokens: None,
+            writing_duration_ms: None,
         }
     }
 
+    /// Attach the output positions and elapsed time from a negotiated Writing pass.
+    pub const fn with_writing_metrics(
+        mut self,
+        output_tokens: u16,
+        writing_duration_ms: u64,
+    ) -> Self {
+        self.output_tokens = Some(output_tokens);
+        self.writing_duration_ms = Some(writing_duration_ms);
+        self
+    }
+
     fn is_valid_for(self, request: &QaWorkerRequest) -> bool {
+        if let Some(thinking) = &request.thinking {
+            let profile = thinking.profile;
+            return (self.window_tokens == profile.writing_input_target
+                || self.window_tokens == profile.writing_input_max)
+                && self.peak_input_tokens <= self.window_tokens
+                && (self.model_windows == 0) == (self.peak_input_tokens == 0)
+                && match self.model_windows {
+                    0 => self.output_tokens.is_none() && self.writing_duration_ms.is_none(),
+                    1 => {
+                        self.output_tokens.is_some_and(|tokens| {
+                            tokens <= QA_WRITING_OUTPUT_TOKENS
+                                && self.peak_input_tokens + tokens < QA_GPT2_POSITIONS
+                        }) && self.writing_duration_ms.is_some()
+                    }
+                    _ => false,
+                };
+        }
         let max_windows = if request.dialogue.is_some() && request.passages.is_empty() {
             1
         } else {
@@ -188,6 +283,8 @@ impl QaContextUsage {
             && self.peak_input_tokens <= self.window_tokens
             && (self.model_windows == 0) == (self.peak_input_tokens == 0)
             && usize::from(self.model_windows) <= max_windows
+            && self.output_tokens.is_none()
+            && self.writing_duration_ms.is_none()
     }
 }
 
@@ -201,6 +298,12 @@ pub struct QaPassage {
     /// A supplemental job log excerpt subject to the worker's half-window limit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_log_tail: bool,
+    /// Time of the observation, supplied by the same authorized read as its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<String>,
+    /// Marks the earlier reading in a same-subject comparison.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous_observation: bool,
 }
 
 impl QaPassage {
@@ -209,6 +312,8 @@ impl QaPassage {
             source_id,
             text,
             job_log_tail: false,
+            observed_at: None,
+            previous_observation: false,
         }
     }
 }
@@ -226,6 +331,12 @@ pub struct QaWorkerRequest {
     pub dialogue: Option<QaWorkerDialogue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<QaWorkerPlan>,
+    /// Compact context from the previous verified and relevant exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_exchange: Option<QaDialogueExchange>,
+    /// The accepted Thinking record when starting a fresh Writing inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<QaWorkerThinking>,
 }
 
 impl QaWorkerRequest {
@@ -242,6 +353,8 @@ impl QaWorkerRequest {
             passages,
             dialogue: None,
             plan: None,
+            previous_exchange: None,
+            thinking: None,
         }
     }
 
@@ -271,6 +384,14 @@ impl QaWorkerRequest {
                     })
             })
             || self.plan.as_ref().is_some_and(|plan| !plan.valid_for(self))
+            || self.previous_exchange.as_ref().is_some_and(|exchange| {
+                !self
+                    .dialogue
+                    .as_ref()
+                    .is_some_and(|dialogue| dialogue.kind.uses_evidence())
+                    || !bounded_text(&exchange.question, QA_MAX_DIALOGUE_MESSAGE_BYTES)
+                    || !bounded_text(&exchange.reply, QA_MAX_DIALOGUE_MESSAGE_BYTES)
+            })
         {
             return Err(invalid("invalid QA worker request"));
         }
@@ -300,6 +421,14 @@ impl QaWorkerRequest {
             if !opaque_id(&passage.source_id)
                 || !ids.insert(passage.source_id.as_str())
                 || !bounded_text(&passage.text, QA_MAX_EVIDENCE_BYTES)
+                || (passage.previous_observation && passage.observed_at.is_none())
+                || passage.observed_at.as_deref().is_some_and(|time| {
+                    time.is_empty()
+                        || time.len() > MAX_OBSERVATION_TIME_BYTES
+                        || !time
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || b"-:T.Z+".contains(&byte))
+                })
             {
                 return Err(invalid("invalid QA evidence passage"));
             }
@@ -307,6 +436,109 @@ impl QaWorkerRequest {
             if bytes > QA_MAX_EVIDENCE_BYTES {
                 return Err(invalid("QA evidence exceeds its size limit"));
             }
+        }
+        if let Some(thinking) = &self.thinking {
+            thinking.validate_for(self)?;
+        }
+        Ok(())
+    }
+}
+
+/// A complete generated decision record, tied to the exact turn and frozen evidence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaWorkerThinking {
+    pub turn_id: String,
+    pub snapshot_id: String,
+    pub text: String,
+    pub source_ids: Vec<String>,
+    pub thinking_duration_ms: u64,
+    pub input_tokens: u16,
+    pub output_tokens: u16,
+    pub profile: QaInferenceProfile,
+}
+
+impl QaWorkerThinking {
+    /// Required observations are always a prefix of the companion-approved passages.
+    pub fn sources_for(request: &QaWorkerRequest) -> Vec<String> {
+        request
+            .plan
+            .as_ref()
+            .map_or_else(Vec::new, |plan| plan.required_passages.clone())
+    }
+
+    /// Complete allowable records, with either the exact observations or their references.
+    ///
+    /// The decoder chooses a wording over token sequences for these records. Facts and
+    /// any next check come from the existing approved plan and evidence.
+    pub fn records_for(request: &QaWorkerRequest, detailed: bool) -> Option<[String; 2]> {
+        let plan = request.plan.as_ref()?;
+        let required = request.passages.get(..plan.required_passages.len())?;
+        let evidence = if required.is_empty() {
+            String::new()
+        } else if detailed {
+            let mut facts = String::new();
+            for passage in required {
+                if !valid_dialogue_reply(&passage.text) {
+                    return None;
+                }
+                facts.push(' ');
+                facts.push_str(&passage.text);
+                if let Some(time) = passage.observed_at.as_deref() {
+                    facts.push_str(" Observed ");
+                    facts.push_str(time);
+                    facts.push('.');
+                }
+            }
+            facts
+        } else if required.len() == 1 {
+            " Use the first observation with its recorded scope and time.".to_owned()
+        } else {
+            format!(
+                " Use all {} required observations with their recorded scope and times.",
+                required.len()
+            )
+        };
+        let note = &plan.note;
+        let alternative = plan.guidance.map_or_else(
+            || format!("Plan for this turn. {note}{evidence}"),
+            |guidance| format!("{note}{evidence} Next check. {}", guidance.text()),
+        );
+        Some([format!("{note}{evidence}"), alternative])
+    }
+
+    /// Verify identity, source coverage, text and reported token bounds before publication.
+    pub fn validate_for(&self, request: &QaWorkerRequest) -> io::Result<()> {
+        self.profile.validate()?;
+        if self.turn_id != request.turn_id
+            || self.snapshot_id != request.snapshot_id
+            || self.source_ids != Self::sources_for(request)
+            || !bounded_text(&self.text, QA_MAX_THINKING_TRACE_BYTES)
+            || self.text.chars().any(char::is_control)
+            || self.text.contains('\u{fffd}')
+            || self.text.contains("<|endoftext|>")
+            || contains_prompt_marker(&self.text)
+            || !self.text.ends_with(['.', '!', '?'])
+            || !(1..=self.profile.thinking_input_max).contains(&self.input_tokens)
+            || !(1..=self.profile.trace_max).contains(&self.output_tokens)
+            || self.input_tokens + self.output_tokens >= QA_GPT2_POSITIONS
+        {
+            return Err(invalid("invalid QA thinking record"));
+        }
+        let matches = |detailed| {
+            Self::records_for(request, detailed)
+                .is_some_and(|records| records.iter().any(|text| text == &self.text))
+        };
+        let valid_record = if self.output_tokens > self.profile.trace_target {
+            (self.source_ids.len() > 1 || request.previous_exchange.is_some()) && matches(true)
+        } else {
+            matches(true) || matches(false)
+        };
+        if !valid_record {
+            return Err(invalid(
+                "QA thinking record does not match the authorized plan",
+            ));
         }
         Ok(())
     }
@@ -501,7 +733,7 @@ pub fn valid_dialogue_reply(reply: &str) -> bool {
         && !contains_prompt_marker(reply)
 }
 
-const PROMPT_MARKERS: [&str; 14] = [
+const PROMPT_MARKERS: [&str; 15] = [
     "earlier user",
     "earlier assistant",
     "current user",
@@ -512,6 +744,7 @@ const PROMPT_MARKERS: [&str; 14] = [
     "response instruction:",
     "approved next step:",
     "approved clarification:",
+    "decision record:",
     "new conversation:",
     "question:",
     "options:",
@@ -688,7 +921,13 @@ pub enum QaWorkerCommand {
     OpenWithDialogue,
     OpenWithStreaming,
     Ping,
-    Ask { request: Box<QaWorkerRequest> },
+    Think {
+        request: Box<QaWorkerRequest>,
+        profile: QaInferenceProfile,
+    },
+    Ask {
+        request: Box<QaWorkerRequest>,
+    },
     Shutdown,
 }
 
@@ -733,6 +972,17 @@ pub enum QaWorkerReply {
         protocol: u16,
         model_revision: String,
         window_tokens: u16,
+    },
+    ReadyWithTwoPass {
+        protocol: u16,
+        model_revision: String,
+        position_tokens: u16,
+    },
+    Thinking {
+        turn_id: String,
+        snapshot_id: String,
+        /// Absent when no complete record fits the authorized input and output limits.
+        record: Option<QaWorkerThinking>,
     },
     StartupFailed {
         source: QaWorkerPanicSource,
@@ -897,6 +1147,9 @@ impl QaWorkerSequence {
                 if turn_id != &request.turn_id
                     || *sequence != expected
                     || context.is_some_and(|usage| !usage.is_valid_for(request))
+                    || (request.thinking.is_some()
+                        && *outcome == QaWorkerOutcome::Answered
+                        && context.is_none_or(|usage| usage.output_tokens.is_none_or(|n| n == 0)))
                     || reply.as_deref().is_some_and(|text| {
                         let Some(dialogue) = &request.dialogue else {
                             return true;
@@ -1009,6 +1262,130 @@ fn invalid(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_pass_profile_enforces_independent_caps_and_physical_limits() {
+        let defaults = QaInferenceProfile::default();
+        assert_eq!(defaults.thinking_input_target, 512);
+        assert_eq!(defaults.writing_input_target, 512);
+        assert_eq!(defaults.thinking_input_max, 800);
+        assert_eq!(defaults.writing_input_max, 800);
+        assert_eq!(defaults.trace_target, 64);
+        assert_eq!(defaults.trace_max, 96);
+        assert!(defaults.thinking_input_max + defaults.trace_max < QA_GPT2_POSITIONS);
+        assert!(defaults.writing_input_max + QA_WRITING_OUTPUT_TOKENS < QA_GPT2_POSITIONS);
+        defaults.validate().unwrap();
+
+        let independent: QaInferenceProfile = serde_json::from_value(serde_json::json!({
+            "thinking_input_target": 360,
+            "writing_input_target": 440,
+            "trace_target": 52,
+        }))
+        .unwrap();
+        independent.validate().unwrap();
+        for impossible in [
+            QaInferenceProfile {
+                writing_input_target: 801,
+                ..defaults
+            },
+            QaInferenceProfile {
+                thinking_input_max: 1_024,
+                ..defaults
+            },
+            QaInferenceProfile {
+                trace_target: 97,
+                ..defaults
+            },
+            QaInferenceProfile {
+                trace_max: 0,
+                ..defaults
+            },
+        ] {
+            assert!(
+                impossible.validate().is_err(),
+                "{impossible:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn accepted_thinking_record_binds_scope_time_facts_and_profile() {
+        let current = QaPassage::new("current".into(), "Actor search is unavailable.".into());
+        let mut earlier = QaPassage::new(
+            "earlier".into(),
+            "The previous reading was also unavailable.".into(),
+        );
+        earlier.observed_at = Some("2026-11-28T15:00:00Z".into());
+        earlier.previous_observation = true;
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "And now?".into(),
+            vec![current, earlier],
+        );
+        let old_wire = serde_json::to_value(&request).unwrap();
+        assert!(old_wire.get("thinking").is_none());
+        assert!(old_wire.get("previous_exchange").is_none());
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Operational,
+            history: Vec::new(),
+        });
+        request.plan = Some(QaWorkerPlan::new(
+            "Actor search".into(),
+            "Compare the earlier and current observations.".into(),
+            vec!["current".into(), "earlier".into()],
+            None,
+        ));
+        let [text, _] = QaWorkerThinking::records_for(&request, true).unwrap();
+        assert!(text.contains("previous reading was also unavailable"));
+        assert!(text.contains("2026-11-28T15:00:00Z"));
+        let record = QaWorkerThinking {
+            turn_id: request.turn_id.clone(),
+            snapshot_id: request.snapshot_id.clone(),
+            text,
+            source_ids: QaWorkerThinking::sources_for(&request),
+            thinking_duration_ms: 1_400,
+            input_tokens: 760,
+            output_tokens: 82,
+            profile: QaInferenceProfile::default(),
+        };
+        request.thinking = Some(record.clone());
+        request.validate().unwrap();
+        for invalid in [
+            QaWorkerThinking {
+                snapshot_id: "stale".into(),
+                ..record.clone()
+            },
+            QaWorkerThinking {
+                source_ids: vec!["current".into()],
+                ..record.clone()
+            },
+            QaWorkerThinking {
+                text: "Indexing made actor search unavailable.".into(),
+                ..record.clone()
+            },
+            QaWorkerThinking {
+                output_tokens: 97,
+                ..record.clone()
+            },
+            QaWorkerThinking {
+                input_tokens: 801,
+                ..record.clone()
+            },
+        ] {
+            assert!(invalid.validate_for(&request).is_err());
+        }
+        let compact = QaWorkerThinking::records_for(&request, false).unwrap();
+        assert!(
+            QaWorkerThinking {
+                text: compact[0].clone(),
+                ..record
+            }
+            .validate_for(&request)
+            .is_err(),
+            "a compact reference-only record cannot consume the expanded trace budget"
+        );
+    }
 
     #[test]
     fn planned_reply_preserves_fact_order_and_separates_guidance_from_citations() {

@@ -3,16 +3,6 @@
 #[path = "qa_sandbox.rs"]
 mod sandbox;
 
-#[cfg(feature = "embedded")]
-pub(crate) fn decision_command(
-    runtime_dir: &Path,
-    model: &Path,
-    worker: &Path,
-    socket_dir: &Path,
-) -> Result<Command> {
-    sandbox::decision_command(runtime_dir, model, worker, socket_dir)
-}
-
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
@@ -43,15 +33,19 @@ use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::qa_worker::qa_frame_len;
+use fleetworks_contracts::qa_worker::QaInferenceProfile;
 use fleetworks_contracts::qa_worker::QaWorkerCommand;
 use fleetworks_contracts::qa_worker::QaWorkerEvent;
 use fleetworks_contracts::qa_worker::QaWorkerReply;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use fleetworks_contracts::qa_worker::QaWorkerSequence;
+use fleetworks_contracts::qa_worker::QaWorkerThinking;
 use fleetworks_contracts::qa_worker::QA_CONTEXT_USAGE_ENV;
 use fleetworks_contracts::qa_worker::QA_DECODED_CLARIFICATION_ENV;
 use fleetworks_contracts::qa_worker::QA_DIALOGUE_ENV;
 use fleetworks_contracts::qa_worker::QA_GENERAL_DIALOGUE_ENV;
+use fleetworks_contracts::qa_worker::QA_GPT2_POSITIONS;
+use fleetworks_contracts::qa_worker::QA_INFERENCE_PROFILE_ENV;
 use fleetworks_contracts::qa_worker::QA_JOB_LOG_CONTEXT_ENV;
 use fleetworks_contracts::qa_worker::QA_LEGACY_STREAMING_WINDOW_TOKENS;
 use fleetworks_contracts::qa_worker::QA_MODEL_CONTEXT_ENV;
@@ -60,6 +54,7 @@ use fleetworks_contracts::qa_worker::QA_MODEL_REVISION;
 use fleetworks_contracts::qa_worker::QA_MODEL_TARGET_ENV;
 use fleetworks_contracts::qa_worker::QA_RESPONSE_PLAN_ENV;
 use fleetworks_contracts::qa_worker::QA_STREAMING_ENV;
+use fleetworks_contracts::qa_worker::QA_TWO_PASS_ENV;
 use fleetworks_contracts::qa_worker::QA_WORKER_PROTOCOL;
 use serde::Deserialize;
 use sha2::Digest;
@@ -75,6 +70,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
+use tokio::time::timeout_at;
 
 const PACK_ROOT_ENV: &str = "FLEETWORKS_QA_PACK_ROOT";
 const PACK_DIGEST_ENV: &str = "FLEETWORKS_QA_MANIFEST_SHA256";
@@ -108,12 +104,10 @@ fn select_target(
     let limit = available_memory
         .saturating_sub(WORKSTATION_RESERVE)
         .min(operator_limit);
-    let automatic_target = if limit >= GPT2_SMALL_RESIDENT_LIMIT {
-        QaModelTarget::Gpt2Small
-    } else {
-        QaModelTarget::FlanT5Small
-    };
-    let target = preference.explicit_target().unwrap_or(automatic_target);
+    let target = preference
+        .explicit_target()
+        .filter(|target| target.is_gpt2())
+        .unwrap_or(QaModelTarget::Gpt2Small);
     (limit >= resident_limit(target)).then_some(target)
 }
 
@@ -261,9 +255,7 @@ impl QaWorkerSupervisor {
 
     async fn connect(
         &self,
-        mut target: QaModelTarget,
-        preference: QaGeneratorPreference,
-        selected_model: &(dyn Fn(QaModelTarget) + Sync),
+        target: QaModelTarget,
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<WorkerSession> {
         let state_dir = self.state_dir.clone();
@@ -275,10 +267,13 @@ impl QaWorkerSupervisor {
             let invalid_pack = || WarmFailure(QaAvailabilityReason::PackInvalid);
             let (pack, packed_target) = verify_pack(&pointer)
                 .map_err(|error| warm_error("pack_verification", error.context(invalid_pack())))?;
-            ensure!(
-                packed_target.is_some(),
-                "QA pack requires a verified generation runtime"
-            );
+            if packed_target.is_none() {
+                return Err(warm_error(
+                    "pack_generation_target",
+                    anyhow!("QA pack requires a verified generation runtime")
+                        .context(invalid_pack()),
+                ));
+            }
             sandbox::protect_state(&state_dir, &pack).map_err(|error| {
                 warm_error("sandbox_state_boundary", error.context(invalid_pack()))
             })?;
@@ -298,29 +293,16 @@ impl QaWorkerSupervisor {
         let model = if packed_target == Some(target) {
             pack.join("model")
         } else {
-            match crate::qa_model_assets::provision(&self.state_dir, target, || {
+            crate::qa_model_assets::provision(&self.state_dir, target, || {
                 progress(QaStartupStage::DownloadingPack);
             })
             .await
-            {
-                Ok(model) => model,
-                Err(error)
-                    if preference == QaGeneratorPreference::Automatic
-                        && target == QaModelTarget::Gpt2Small
-                        && packed_target == Some(QaModelTarget::FlanT5Small) =>
-                {
-                    let _ = warm_error("default_model_provision", error);
-                    target = QaModelTarget::FlanT5Small;
-                    selected_model(target);
-                    pack.join("model")
-                }
-                Err(error) => {
-                    return Err(warm_error(
-                        "model_provision",
-                        error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
-                    ));
-                }
-            }
+            .map_err(|error| {
+                warm_error(
+                    "model_provision",
+                    error.context(WarmFailure(QaAvailabilityReason::ModelProvisionFailed)),
+                )
+            })?
         };
         let model = tokio::fs::canonicalize(model).await?;
         sandbox::protect_state(&self.state_dir, &model)?;
@@ -332,20 +314,18 @@ impl QaWorkerSupervisor {
         &self,
         slot: &mut Option<WorkerSession>,
         target: QaModelTarget,
-        preference: QaGeneratorPreference,
         stopped: &mut watch::Receiver<()>,
-        selected_model: &(dyn Fn(QaModelTarget) + Sync),
         progress: &(dyn Fn(QaStartupStage) + Sync),
     ) -> Result<()> {
         let session = slot.insert(tokio::select! {
             biased;
             _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
-            result = self.connect(target, preference, selected_model, progress) => result?,
+            result = self.connect(target, progress) => result?,
         });
         let child_pid = session.child_id();
         let mut stage = WarmStage::new("worker_ready_frame");
         let resident_limit = session.resident_limit;
-        let (ready, failure_stage) = tokio::select! {
+        let (mut ready, mut failure_stage) = tokio::select! {
             biased;
             _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
             error = guard_resident(child_pid, resident_limit) => (Err(error), Some("worker_memory_limit")),
@@ -355,6 +335,13 @@ impl QaWorkerSupervisor {
             },
         };
         stage.finish();
+        if ready.is_ok() && session.response_plan != ResponsePlanSupport::TwoPass {
+            ready = Err(
+                anyhow!("QA pack requires GPT-2 Thinking and Writing support")
+                    .context(WarmFailure(QaAvailabilityReason::PackInvalid)),
+            );
+            failure_stage = Some("worker_two_pass_capability");
+        }
         if let Err(error) = ready {
             if let Some(stage) = failure_stage {
                 let status = session
@@ -388,15 +375,8 @@ impl QaWorkerSupervisor {
         stop_worker(&mut slot).await?;
         let target = select_workstation_model(preference).await?;
         selected_model(target);
-        self.connect_ready(
-            &mut slot,
-            target,
-            preference,
-            &mut stopped,
-            selected_model,
-            progress,
-        )
-        .await
+        self.connect_ready(&mut slot, target, &mut stopped, progress)
+            .await
     }
 
     pub(crate) async fn active_model(&self) -> Option<QaModelTarget> {
@@ -408,24 +388,69 @@ impl QaWorkerSupervisor {
             .map(|session| session.model_target)
     }
 
-    pub(crate) async fn response_plan_support(
-        &self,
-        needs_decoded_clarification: bool,
-        needs_general_dialogue: bool,
-    ) -> (bool, bool) {
-        let session = self.session.lock().await;
-        let Some(session) = session
-            .as_ref()
-            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
-        else {
-            return (false, false);
+    /// The companion captures this once for a turn. The child receives the same
+    /// validated profile for Thinking and Writing.
+    pub(crate) fn inference_profile() -> Result<QaInferenceProfile> {
+        let profile = match env::var(QA_INFERENCE_PROFILE_ENV) {
+            Ok(value) if value.len() <= 512 => serde_json::from_str(&value)
+                .map_err(|_| anyhow!("invalid QA inference profile configuration"))?,
+            Err(env::VarError::NotPresent) => QaInferenceProfile::default(),
+            _ => return Err(anyhow!("invalid QA inference profile configuration")),
         };
-        let support = session.response_plan;
-        (
-            support.supports(needs_decoded_clarification)
-                && (!needs_general_dialogue || support.supports_general_dialogue()),
-            support == ResponsePlanSupport::JobLogContext,
-        )
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub(crate) async fn think(
+        &self,
+        request: QaWorkerRequest,
+        profile: QaInferenceProfile,
+        cancel: CancellationToken,
+        budget: Duration,
+    ) -> Result<Option<QaWorkerThinking>> {
+        request.validate()?;
+        profile.validate()?;
+        ensure!(
+            request.thinking.is_none() && request.plan.is_some(),
+            "QA Thinking requires an eligible plan"
+        );
+        let deadline = tokio::time::Instant::now() + budget.min(TURN_LIMIT);
+        let mut stopped = self.stopping.subscribe();
+        let mut slot = tokio::select! {
+            biased;
+            _ = stopped.changed() => return Err(anyhow!("QA worker is stopping")),
+            _ = cancel.cancelled() => return Err(anyhow!("QA request was canceled")),
+            result = timeout_at(deadline, self.session.lock()) => result?,
+        };
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| anyhow!("QA worker unavailable"))?;
+        ensure!(
+            session.response_plan == ResponsePlanSupport::TwoPass,
+            "QA two-pass support was not negotiated"
+        );
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        // If the caller drops this future mid-frame, the pipe cannot accept
+        // another operation until warmup reaps and replaces the child.
+        session.lifecycle = WorkerLifecycle::Busy;
+        let result = tokio::select! {
+            biased;
+            _ = stopped.changed() => Err(anyhow!("QA worker is stopping")),
+            _ = cancel.cancelled() => Err(anyhow!("QA request was canceled")),
+            error = guard_resident(child_pid, resident_limit) => Err(error),
+            result = timeout_at(deadline, session.think(request, profile)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("QA Thinking exceeded its execution budget")),
+            },
+        };
+        if result.is_ok() {
+            session.lifecycle = WorkerLifecycle::Ready;
+        } else {
+            let _ = stop_worker(&mut slot).await;
+        }
+        result
     }
 
     pub(crate) async fn check_ready(&self) -> Result<()> {
@@ -466,11 +491,14 @@ impl QaInference for QaWorkerSupervisor {
                         .is_some_and(|dialogue| dialogue.kind.needs_general_support()))
                     && request.plan.as_ref().is_none_or(|plan| session
                         .response_plan
-                        .supports(plan.clarification.is_some())),
+                        .supports(plan.clarification.is_some()))
+                    && (request.thinking.is_some()
+                        == (session.response_plan == ResponsePlanSupport::TwoPass)),
                 "QA response plan support was not negotiated"
             );
             let child_pid = session.child_id();
             let resident_limit = session.resident_limit;
+            session.lifecycle = WorkerLifecycle::Busy;
             let (result, failure_stage) = tokio::select! {
                 biased;
                 _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
@@ -506,6 +534,8 @@ impl QaInference for QaWorkerSupervisor {
                     );
                 }
                 let _ = stop_worker(&mut slot).await;
+            } else {
+                session.lifecycle = WorkerLifecycle::Ready;
             }
             result
         })
@@ -532,6 +562,7 @@ async fn stop_worker(slot: &mut Option<WorkerSession>) -> Result<()> {
 enum WorkerLifecycle {
     Starting,
     Ready,
+    Busy,
     Stopping,
 }
 
@@ -542,6 +573,7 @@ enum ResponsePlanSupport {
     DecodedClarification,
     GeneralDialogue,
     JobLogContext,
+    TwoPass,
 }
 
 impl ResponsePlanSupport {
@@ -549,12 +581,22 @@ impl ResponsePlanSupport {
         match self {
             Self::Unavailable => false,
             Self::Legacy => !needs_decoded_clarification,
-            Self::DecodedClarification | Self::GeneralDialogue | Self::JobLogContext => true,
+            Self::DecodedClarification
+            | Self::GeneralDialogue
+            | Self::JobLogContext
+            | Self::TwoPass => true,
         }
     }
 
     fn supports_general_dialogue(self) -> bool {
-        matches!(self, Self::GeneralDialogue | Self::JobLogContext)
+        matches!(
+            self,
+            Self::GeneralDialogue | Self::JobLogContext | Self::TwoPass
+        )
+    }
+
+    fn supports_job_logs(self) -> bool {
+        matches!(self, Self::JobLogContext | Self::TwoPass)
     }
 }
 
@@ -587,6 +629,7 @@ impl WorkerSession {
             .env(QA_DECODED_CLARIFICATION_ENV, "1")
             .env(QA_GENERAL_DIALOGUE_ENV, "1")
             .env(QA_JOB_LOG_CONTEXT_ENV, "1")
+            .env(QA_TWO_PASS_ENV, "1")
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -729,6 +772,20 @@ impl WorkerSession {
             {
                 (Some(window_tokens), ResponsePlanSupport::JobLogContext)
             }
+            QaWorkerReply::ReadyWithTwoPass {
+                protocol,
+                model_revision,
+                position_tokens,
+            } if protocol == QA_WORKER_PROTOCOL
+                && self.model_target.is_gpt2()
+                && model_revision == self.model_target.revision()
+                && position_tokens == QA_GPT2_POSITIONS =>
+            {
+                (
+                    Some(self.model_target.input_tokens()),
+                    ResponsePlanSupport::TwoPass,
+                )
+            }
             QaWorkerReply::StartupFailed {
                 source,
                 line,
@@ -765,13 +822,45 @@ impl WorkerSession {
         self.ready().await
     }
 
+    async fn think(
+        &mut self,
+        request: QaWorkerRequest,
+        profile: QaInferenceProfile,
+    ) -> Result<Option<QaWorkerThinking>> {
+        self.send(&QaWorkerCommand::Think {
+            request: Box::new(request.clone()),
+            profile,
+        })
+        .await?;
+        let QaWorkerReply::Thinking {
+            turn_id,
+            snapshot_id,
+            record,
+        } = self.receive().await?
+        else {
+            return Err(anyhow!("QA worker did not return a Thinking result"));
+        };
+        ensure!(
+            turn_id == request.turn_id && snapshot_id == request.snapshot_id,
+            "QA worker changed the Thinking request binding"
+        );
+        if let Some(record) = &record {
+            ensure!(
+                record.profile == profile,
+                "QA worker changed the inference profile"
+            );
+            record.validate_for(&request)?;
+        }
+        Ok(record)
+    }
+
     async fn ask(
         &mut self,
         request: QaWorkerRequest,
         events: mpsc::Sender<QaWorkerEvent>,
     ) -> Result<()> {
         ensure!(
-            self.response_plan == ResponsePlanSupport::JobLogContext
+            self.response_plan.supports_job_logs()
                 || !request.passages.iter().any(|passage| passage.job_log_tail),
             "QA job log context support was not negotiated"
         );
@@ -793,9 +882,11 @@ impl WorkerSession {
                     context: Some(context),
                     ..
                 } => {
-                    let window_matches = match self.streaming_window {
-                        Some(window) => context.window_tokens == window,
-                        None => context.window_tokens <= QA_LEGACY_STREAMING_WINDOW_TOKENS,
+                    let window_matches = match (request.thinking.is_some(), self.streaming_window) {
+                        // The shared sequence validates the captured Writing profile.
+                        (true, _) => true,
+                        (false, Some(window)) => context.window_tokens == window,
+                        (false, None) => context.window_tokens <= QA_LEGACY_STREAMING_WINDOW_TOKENS,
                     };
                     ensure!(window_matches, "unexpected QA context window");
                 }
@@ -1247,14 +1338,8 @@ fn host_target() -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn automatic_prefers_gpt_with_memory_left_for_the_workstation() {
-        use super::{
-            select_target, GPT2_SMALL_RESIDENT_LIMIT, SMALL_RESIDENT_LIMIT, WORKSTATION_RESERVE,
-        };
-        use fleetworks_contracts::chat::QaModelTarget;
-
+    fn automatic_requires_gpt2_and_reserves_memory_for_the_workstation() {
         let gpt_available = GPT2_SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        let small_available = SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
         assert_eq!(
             select_target(QaGeneratorPreference::Automatic, gpt_available, u64::MAX),
             Some(QaModelTarget::Gpt2Small)
@@ -1265,76 +1350,35 @@ mod tests {
                 gpt_available - 1,
                 u64::MAX
             ),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::Automatic,
-                gpt_available,
-                SMALL_RESIDENT_LIMIT
-            ),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(QaGeneratorPreference::Automatic, small_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Small)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::Automatic,
-                small_available - 1,
-                u64::MAX
-            ),
             None
         );
         assert_eq!(
             select_target(
                 QaGeneratorPreference::Automatic,
                 gpt_available,
-                SMALL_RESIDENT_LIMIT - 1
+                GPT2_SMALL_RESIDENT_LIMIT - 1
             ),
             None
         );
     }
 
     #[test]
-    fn explicit_model_preferences_require_their_own_memory_budget() {
-        let base_available = BASE_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        let small_available = SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
-        assert_eq!(
-            select_target(QaGeneratorPreference::FlanT5Small, base_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Small),
-            "Explicit Small must remain Small on a Base-capable host"
-        );
-        assert_eq!(
-            select_target(QaGeneratorPreference::FlanT5Base, base_available, u64::MAX),
-            Some(QaModelTarget::FlanT5Base)
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Base,
-                base_available,
-                SMALL_RESIDENT_LIMIT
-            ),
-            None,
-            "An operator cap must not silently substitute Small for explicit Base"
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Base,
-                base_available - 1,
-                u64::MAX
-            ),
-            None
-        );
-        assert_eq!(
-            select_target(
-                QaGeneratorPreference::FlanT5Small,
-                small_available - 1,
-                u64::MAX
-            ),
-            None
-        );
+    fn retained_flan_preferences_upgrade_to_gpt2_small() {
+        let available = GPT2_SMALL_RESIDENT_LIMIT + WORKSTATION_RESERVE;
+        for preference in [
+            QaGeneratorPreference::FlanT5Small,
+            QaGeneratorPreference::FlanT5Base,
+        ] {
+            assert_eq!(
+                select_target(preference, available, GPT2_SMALL_RESIDENT_LIMIT),
+                Some(QaModelTarget::Gpt2Small)
+            );
+            assert_eq!(
+                select_target(preference, available - 1, u64::MAX),
+                None,
+                "an upgrade cannot quietly use the old FLAN pack"
+            );
+        }
     }
 
     #[test]
@@ -1698,6 +1742,23 @@ mod tests {
             session.lifecycle = WorkerLifecycle::Starting;
             session.validate_ready(job_log_context).unwrap();
             assert!(session.response_plan.supports_general_dialogue());
+            assert!(session.response_plan != ResponsePlanSupport::TwoPass);
+            let two_pass = |position_tokens| QaWorkerReply::ReadyWithTwoPass {
+                protocol: QA_WORKER_PROTOCOL,
+                model_revision: target.revision().into(),
+                position_tokens,
+            };
+            assert!(session.validate_ready(two_pass(512)).is_err());
+            let compatible = session.validate_ready(two_pass(QA_GPT2_POSITIONS));
+            assert_eq!(compatible.is_ok(), target.is_gpt2());
+            if target.is_gpt2() {
+                assert!(session.response_plan == ResponsePlanSupport::TwoPass);
+                session.lifecycle = WorkerLifecycle::Ready;
+                assert!(session.validate_ready(two_pass(QA_GPT2_POSITIONS)).is_ok());
+                assert!(session
+                    .validate_ready(general(target.input_tokens()))
+                    .is_err());
+            }
         }
     }
 

@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use argos_osint_api::inbox_qa::decision;
-use argos_osint_api::inbox_qa::decision::DecisionRuntime;
 use argos_osint_api::inbox_qa::{
     validated_summary_finding, CancellationToken, QaInference, QaRuntimeAvailability,
 };
@@ -54,9 +53,9 @@ struct Executor {
     owner: String,
     placement: String,
     availability: Option<QaRuntimeAvailability>,
+    history_available: bool,
     replica_lease: ReplicaLease,
     resident_generation: Option<i64>,
-    decision: Arc<dyn DecisionRuntime>,
 }
 
 #[derive(Default)]
@@ -159,7 +158,7 @@ pub(crate) async fn run(
     model: QaWorkerSupervisor,
     placement: String,
     availability: Option<QaRuntimeAvailability>,
-    decision: Arc<dyn DecisionRuntime>,
+    history_available: bool,
     signal: impl Future<Output = ()>,
 ) -> Result<()> {
     let mut executor = Executor {
@@ -169,9 +168,9 @@ pub(crate) async fn run(
         owner: format!("assistant-qa-{}", argos_osint_core::store::new_id()),
         placement,
         availability,
+        history_available,
         replica_lease: ReplicaLease::default(),
         resident_generation: None,
-        decision,
     };
     let stop = CancellationToken::new();
     let result = {
@@ -662,16 +661,25 @@ impl Executor {
                 return Err(error.into());
             }
         };
-        let (result, worker_unused) = match self.prepare(&mut evidence, &lease, stop).await {
+        let deadline = Instant::now() + inference_budget(&evidence, Utc::now().timestamp_millis());
+        let prepared = self
+            .prepare(&mut evidence, &lease, &delivery, permit, stop, deadline)
+            .await;
+        let (result, worker_ready) = match prepared {
             RunResult::More => (
-                self.infer(&evidence, &lease, &delivery, permit, stop).await,
+                self.infer(&evidence, &lease, &delivery, permit, stop, deadline)
+                    .await,
                 false,
             ),
-            result => {
+            mut result => {
+                let worker_ready = self.model.active_model().await.is_some();
+                if let RunResult::EvidenceExpired { keep_warm } = &mut result {
+                    *keep_warm &= worker_ready;
+                }
                 if matches!(result, RunResult::Error | RunResult::Fenced) {
                     permit.require_renewal();
                 }
-                (result, true)
+                (result, worker_ready)
             }
         };
         let (outcome, keep_warm) = match result {
@@ -703,7 +711,7 @@ impl Executor {
                 DeliveryOutcome::Failed {
                     reason: "qa_fenced",
                 },
-                worker_unused,
+                worker_ready,
             ),
             RunResult::More | RunResult::Error => {
                 let terminal = timeout(
@@ -727,7 +735,7 @@ impl Executor {
                     DeliveryOutcome::Failed {
                         reason: "qa_inference_failed",
                     },
-                    worker_unused,
+                    worker_ready,
                 )
             }
         };
@@ -770,6 +778,7 @@ impl Executor {
         delivery: &Received,
         permit: &mut ResidentPermit,
         stop: &CancellationToken,
+        deadline: Instant,
     ) -> RunResult {
         // Only this executor can replace the generator while it owns the delivery lease.
         if stop.is_cancelled() {
@@ -778,16 +787,15 @@ impl Executor {
         let Some(model_target) = self.model.active_model().await else {
             return RunResult::Error;
         };
-        let budget = inference_budget(evidence, Utc::now().timestamp_millis());
-        if budget.is_zero() {
+        if Instant::now() >= deadline {
             return self.finish_expired_evidence(lease).await;
         }
         if evidence.request.dialogue.is_none() {
             return RunResult::Error;
         }
         let mut publication = Publication::new(model_target);
+        publication.history_available = self.history_available;
         let started = Instant::now();
-        let deadline = started + budget;
         let (sender, mut receiver) = mpsc::channel(4);
         let cancel = CancellationToken::new();
         let inference = self
@@ -920,84 +928,145 @@ impl Executor {
         &self,
         evidence: &mut FrozenEvidence,
         lease: &DeliveryLease,
+        delivery: &Received,
+        permit: &mut ResidentPermit,
         stop: &CancellationToken,
+        deadline: Instant,
     ) -> RunResult {
-        let budget = inference_budget(evidence, Utc::now().timestamp_millis());
+        if Instant::now() >= deadline {
+            return self.finish_expired_evidence(lease).await;
+        }
+        let admission_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
+        let context = tokio::select! {
+            biased;
+            () = stop.cancelled() => return RunResult::Stopped,
+            result = timeout_at(admission_deadline, store::begin_planning(&self.repo, lease)) => {
+                match result {
+                    Ok(Ok(Some(context))) => context,
+                    Ok(Ok(None)) => return RunResult::Fenced,
+                    _ if Instant::now() >= deadline && uses_fresh_evidence(evidence) => {
+                        return self.finish_expired_evidence(lease).await;
+                    }
+                    _ => {
+                        tracing::warn!(qa_turn_stage = "plan_admission", "Inbox QA planning could not start");
+                        return RunResult::Error;
+                    }
+                }
+            }
+        };
+        let mut plan = decision::response_plan(evidence, &context);
+        plan.negotiated = true;
+        let Some(request) = plan.request(evidence) else {
+            return RunResult::Error;
+        };
+        let Ok(profile) = QaWorkerSupervisor::inference_profile() else {
+            tracing::warn!(
+                qa_turn_stage = "profile_invalid",
+                "Inbox QA inference profile is invalid"
+            );
+            return RunResult::Error;
+        };
+        let budget = deadline.saturating_duration_since(Instant::now());
         if budget.is_zero() {
             return self.finish_expired_evidence(lease).await;
         }
-        let prepare = async {
-            let Some(context) = store::begin_planning(&self.repo, lease).await? else {
-                return Ok(RunResult::Fenced);
-            };
-            let mut plan =
-                decision::select_response_plan(Some(self.decision.as_ref()), evidence, &context)
-                    .await;
-            let needs_decoded_clarification = plan
-                .worker
-                .as_ref()
-                .is_some_and(|request| request.clarification.is_some());
-            let needs_general_dialogue = evidence
-                .request
-                .dialogue
-                .as_ref()
-                .is_some_and(|dialogue| dialogue.kind.needs_general_support());
-            let (plan_supported, job_logs_supported) = self
-                .model
-                .response_plan_support(needs_decoded_clarification, needs_general_dialogue)
-                .await;
-            plan.negotiated = plan_supported;
-            if !job_logs_supported {
-                plan.ordered_passages.retain(|id| {
-                    evidence
-                        .request
-                        .passages
-                        .iter()
-                        .any(|passage| &passage.source_id == id && !passage.job_log_tail)
-                });
-            }
-            if (plan.requires_worker_support || needs_general_dialogue) && !plan.negotiated {
-                return Ok(
-                    if store::publish_unavailable(
-                        &self.repo,
-                        lease,
-                        QaTurnLimitation::CapabilityUnavailable,
-                    )
-                    .await?
-                    {
-                        RunResult::Completed
+
+        let cancel = CancellationToken::new();
+        let inference = self.model.think(request, profile, cancel.clone(), budget);
+        tokio::pin!(inference);
+        let mut next_check = Instant::now() + CHECK;
+        let mut polled = false;
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break Err(RunResult::Stopped),
+                () = tokio::time::sleep_until(deadline) => {
+                    break Err(if uses_fresh_evidence(evidence) {
+                        self.finish_expired_evidence(lease).await
                     } else {
-                        RunResult::Fenced
-                    },
-                );
-            }
-            let request = plan
-                .request(evidence)
-                .ok_or_else(|| anyhow!("approved plan evidence is unavailable"))?;
-            if !store::accept_plan(&self.repo, lease, &plan).await? {
-                return Ok(RunResult::Fenced);
-            }
-            evidence.request = request;
-            Ok::<_, anyhow::Error>(RunResult::More)
-        };
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => RunResult::Stopped,
-            result = timeout(budget.min(AUTH_TIMEOUT), prepare) => {
-                match result {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => {
-                        tracing::warn!(qa_turn_stage = "plan_error", "Inbox QA response preparation failed");
                         RunResult::Error
-                    }
-                    Err(_) => {
-                        if budget <= AUTH_TIMEOUT {
-                            return self.finish_expired_evidence(lease).await;
-                        }
-                        tracing::warn!(qa_turn_stage = "plan_timeout", "Inbox QA response preparation exceeded its budget");
-                        RunResult::Error
+                    });
+                }
+                () = tokio::time::sleep_until(next_check) => {
+                    next_check = Instant::now() + CHECK;
+                    let renewal_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
+                    if !matches!(
+                        timeout_at(renewal_deadline, self.renew(lease, delivery, permit)).await,
+                        Ok(Ok(true))
+                    ) {
+                        break Err(RunResult::Fenced);
                     }
                 }
+                result = poll_fn(|context| {
+                    polled = true;
+                    inference.as_mut().poll(context)
+                }) => break Ok(result),
+            }
+        };
+        let thinking = match result {
+            Ok(Ok(Some(thinking))) => thinking,
+            Ok(Ok(None)) => {
+                return match timeout(
+                    AUTH_TIMEOUT,
+                    store::publish_unavailable(
+                        &self.repo,
+                        lease,
+                        QaTurnLimitation::QuestionTooLong,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(true)) => RunResult::Completed,
+                    Ok(Ok(false)) => RunResult::Fenced,
+                    _ => RunResult::Error,
+                };
+            }
+            Ok(Err(_)) if Instant::now() >= deadline && uses_fresh_evidence(evidence) => {
+                return self.finish_expired_evidence(lease).await;
+            }
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    qa_turn_stage = "thinking_inference",
+                    "Inbox QA thinking inference failed"
+                );
+                return RunResult::Error;
+            }
+            Err(result) => {
+                if polled {
+                    cancel.cancel();
+                    let _ = timeout(STOP_TIMEOUT, inference).await;
+                }
+                return result;
+            }
+        };
+        if Instant::now() >= deadline {
+            return self.finish_expired_evidence(lease).await;
+        }
+        plan.thinking = Some(thinking);
+        let Some(request) = plan.request(evidence) else {
+            return RunResult::Error;
+        };
+        let commit_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
+        match timeout_at(
+            commit_deadline,
+            store::accept_plan(&self.repo, lease, &plan),
+        )
+        .await
+        {
+            Ok(Ok(true)) => {
+                evidence.request = request;
+                RunResult::More
+            }
+            Ok(Ok(false)) => RunResult::Fenced,
+            _ if Instant::now() >= deadline && uses_fresh_evidence(evidence) => {
+                self.finish_expired_evidence(lease).await
+            }
+            _ => {
+                tracing::warn!(
+                    qa_turn_stage = "plan_commit",
+                    "Inbox QA plan could not be accepted"
+                );
+                RunResult::Error
             }
         }
     }
@@ -1202,6 +1271,7 @@ struct Publication {
     model_target: QaModelTarget,
     sequence: QaWorkerSequence,
     cited: BTreeMap<String, QaFinding>,
+    history_available: bool,
 }
 
 impl Publication {
@@ -1210,6 +1280,7 @@ impl Publication {
             model_target,
             sequence: QaWorkerSequence::default(),
             cited: BTreeMap::new(),
+            history_available: false,
         }
     }
 
@@ -1363,10 +1434,14 @@ impl Publication {
             }
             _ => return Err(anyhow!("unsupported Inbox QA event")),
         };
+        let next_routes = reply
+            .as_deref()
+            .and_then(|reply| decision::next_routes(evidence, reply, self.history_available));
         let result = store::ModelResult {
             context,
             reply,
             model_target: Some(self.model_target),
+            next_routes,
         };
         if !store::publish_findings_and_complete(repo, lease, state, &findings, result).await? {
             return Ok(RunResult::Fenced);

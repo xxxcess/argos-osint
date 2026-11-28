@@ -381,6 +381,34 @@ pub(crate) async fn qa_job_tail(
     Ok(excerpts)
 }
 
+/// Read one allowlisted failure reason from a private, job-scoped error log.
+pub(crate) async fn qa_job_memory_exhausted(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    job_id: &str,
+) -> Result<bool, ApiError> {
+    let query = LogQuery {
+        job_id: Some(job_id.to_owned()),
+        min_rank: Some(3),
+        limit: Some(16),
+        ..LogQuery::default()
+    };
+    let Some(page) = qa_job_page(state, context, query).await? else {
+        return Ok(false);
+    };
+    Ok(safe_rows(&page).iter().any(|row| {
+        row.severity == "error"
+            && matches!(
+                row.message
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "worker memory exhaustion" | "worker memory exhausted" | "worker ran out of memory"
+            )
+    }))
+}
+
 fn qa_job_tail_rows(window_tokens: u16) -> usize {
     usize::from(window_tokens)
         .div_ceil(QA_LOG_TOKENS_PER_ROW)

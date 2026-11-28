@@ -4,6 +4,7 @@
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -26,6 +27,7 @@ CASES = (
     ("running-jobs", "How many jobs are running?", "running"),
     ("memory", "How much memory consumption we are at?", "memory"),
     ("memory-follow-up", "And now?", "follow_up"),
+    ("correction", "I meant the catalog.", "catalog"),
     ("resources", "What is our resource usage?", "resources"),
     ("failed-jobs", "How many jobs failed in the past 24 hours?", "failed_last_24_hours"),
     ("catalog", "Does the catalog need seeding?", "catalog"),
@@ -48,7 +50,7 @@ READINESS_PHRASES = {
 }
 JOB_COUNTS = {"running": "active", "failed_last_24_hours": "failed"}
 RESOURCES = {"cpu", "memory", "disk"}
-REPLY_INTRODUCTIONS = ("Here are the current checks.", "Here is the current status.")
+REPLY_INTRODUCTIONS = ("Here are the current checks.", "Here is the current status.", "Here are the observations.")
 GREETING = re.compile(r"\b(?:hi|hello|hey|welcome|greetings|how (?:can|may) i help)\b", re.IGNORECASE)
 PROMPT_MARKERS = ("earlier user", "earlier assistant", "current user", "approved observations:", "reply:")
 SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)")
@@ -105,7 +107,9 @@ def read_turn(request, context, case, question):
             timings = {"admission_ms": round(1000 * (admitted_at - started), 1),
                        "post_admission_ms": round(1000 * (finished_at - admitted_at), 1),
                        "terminal_ms": round(1000 * (finished_at - started), 1),
-                       "first_draft_ms": first_draft_ms}
+                       "first_draft_ms": first_draft_ms,
+                       "first_answer_text_ms": first_draft_ms if first_draft_ms is not None else (
+                           round(1000 * (finished_at - started), 1) if turn.get("reply") else None)}
             return turn, timings, admitted_to_worker
     raise TimeoutError(f"{case} did not finish through the packaged companion")
 
@@ -208,6 +212,9 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory)
 
     expected_route = "generated_reply"
     errors = factual_errors(turn, kind, oracle, previous_memory)
+    trace = turn.get("thinking_trace") or {}
+    if route == "generated_reply" and not trace.get("text"):
+        errors.append("generated reply omitted its verified Thinking trace")
     answer = reply or " ".join(finding["text"] for finding in findings)
     parts = sentences(reply)
     style_issues = []
@@ -220,6 +227,13 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory)
             "route_passed": route == expected_route, "checks_passed": not errors, "errors": errors,
             "style_issues": style_issues,
             **timings, "model_windows": windows,
+            "thinking_input_tokens": trace.get("input_tokens"),
+            "thinking_output_tokens": trace.get("output_tokens"),
+            "thinking_duration_ms": trace.get("thinking_duration_ms"),
+            "writing_input_tokens": usage.get("peak_input_tokens"),
+            "writing_window_tokens": usage.get("window_tokens"),
+            "writing_output_tokens": turn.get("writing_output_tokens"),
+            "writing_duration_ms": turn.get("writing_duration_ms"),
             "admitted_to_worker": admitted_to_worker,
             "effective_model": turn.get("model_target"), "citations": findings}
 
@@ -228,31 +242,24 @@ def prepare_pack(args, state, target):
     source = args.pack_dir.expanduser().absolute()
     manifest = pack.verify_directory(source, target, args.manifest_sha256)
     bundled = pack.model_for_pack(manifest)
-    qa.require(bundled == pack.DEFAULT_CHAT_MODEL or (args.base_model_assets is not None and bundled is not None),
-               "Use the verified offline pack containing GPT-2 Small")
-    if args.base_model_assets is not None:
-        pack.materialize_model_assets(args.base_model_assets, state, "flan-t5-base")
+    qa.require(bundled == pack.DEFAULT_CHAT_MODEL, "Use the verified offline pack containing GPT-2 Small")
 
-    # The exact verified pack is reused read-only. The registration, state and
-    # any extra model assets are owned solely by this benchmark run.
+    # Each iteration uses the same read-only pack with a fresh isolated registration.
     pointer = state / "qa-pack.json"
     descriptor = os.open(pointer, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, "w") as output:
         json.dump({"root": str(source.resolve()), "manifest_sha256": args.manifest_sha256}, output)
 
 
-def check_rules_only(session, registration, request, settings):
-    decision = settings["decision"]
-    qa.require(decision["preference"] == decision["effective"] == "rules_only",
-               "The benchmark requires Rules only as the saved and effective decision policy")
+def check_related_activity(session, registration, request):
     qa.require(request("latest") is None, "Expected an empty benchmark transcript")
     source = {"kind": "readiness", "id": "actor_catalog"}
     result, _ = session.request_json({"op": "qa_related_activity", "args": {"source": source}},
                                      registration=registration)
     qa.require(result == {"status": "found", "target": source, "reason": "current_status"},
-               "Rules only did not resolve the catalog check to its current status")
-    qa.require(request("latest") is None, "Rules only lookup created an Assistant exchange")
-    return {"settings": decision, "lookup": result}
+               "Related activity did not resolve the catalog check to its current status")
+    qa.require(request("latest") is None, "Related activity created an Assistant exchange")
+    return result
 
 
 def verify_companion(app):
@@ -297,27 +304,25 @@ def peak_worker_rss(pid):
     return int(peak[1]) * 1024 if peak else None
 
 
-def run_iteration(args, binary, target):
+def run_iteration(args, binary, target, profile):
     with tempfile.TemporaryDirectory(prefix="fleetworks-workstation-bench-") as temporary:
         root = Path(temporary).resolve()
         state = root / "state"
         state.mkdir(mode=0o700)
         prepare_pack(args, state, target)
-        memory_limit = None if args.base_model_assets is not None else qa.FIXTURE_MODEL_MEMORY_MIB
+        memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
         with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
-                                    isolated_root=root) as (session, registration, request):
+                                    isolated_root=root,
+                                    inference_profile=profile if args.inference_profile else None
+                                    ) as (session, registration, request):
             context = qa.authorize(registration)
             defaults = request("settings")
-            qa.require(defaults["generator"]["preference"] == "gpt2_small"
-                       and defaults["decision"]["preference"] == "rules_only",
-                       "Fresh settings must default to GPT-2 Small and Rules only")
+            qa.require(defaults["generator"]["preference"] == "gpt2_small" and "decision" not in defaults,
+                       "Fresh Assistant settings must select GPT-2 Small")
             oracle = observe_oracle(session, registration)
             started = time.monotonic()
             update = {"context": context, "expected_revision": defaults["revision"], "enabled": True}
             model = pack.DEFAULT_CHAT_MODEL
-            if args.base_model_assets is not None:
-                model = "flan-t5-base"
-                update["generator_preference"] = "flan_t5_base"
             request("settings", update)
             settings = qa.until(lambda: request("settings"), lambda value: value["phase"] in {"ready", "unavailable"},
                                 "The generator did not settle", timeout=110)
@@ -326,14 +331,14 @@ def run_iteration(args, binary, target):
                        and generator["effective"] == model,
                        f"The selected model did not warm a verified worker ({settings.get('availability_reason')})")
             warm_ms = round(1000 * (time.monotonic() - started), 1)
-            rules = check_rules_only(session, registration, request, settings)
+            related_activity = check_related_activity(session, registration, request)
             for warmup in range(args.warmup_turns):
                 read_turn(request, context, f"warmup-{warmup}", "Hi!")
             previous_memory = None
             rows = []
             peak_rss = None
             for case in CASES:
-                key, question, kind, _ = case
+                key, question, kind = case
                 case_oracle = oracle
                 if kind in {"catalog", "overview"}:
                     case_oracle = {**oracle, "checks": observe_readiness(session, registration)}
@@ -356,7 +361,7 @@ def run_iteration(args, binary, target):
             workers = qa.embedded_tree(session.proc.pid)
             rss = qa.embedded.read_process_rss_bytes(workers[0]) if len(workers) == 1 else None
 
-    return {"transport": transport, "generator": generator, "rules_only": rules,
+    return {"transport": transport, "generator": generator, "related_activity": related_activity,
             "operator_memory_limit_mib": memory_limit,
             "warmup_ms": warm_ms, "worker_rss_bytes": rss, "worker_peak_rss_bytes": peak_rss,
             "oracle": oracle, "cases": rows}
@@ -366,6 +371,8 @@ def summarize(rows):
     generated = [row for row in rows if row["route"] == "generated_reply"]
     verified = [row for row in generated if row["checks_passed"] and not row["style_issues"]]
     expected_generation = [row for row in rows if row["expected_route"] == "generated_reply"]
+    first_text = sorted(row["first_answer_text_ms"] for row in generated
+                        if row["first_answer_text_ms"] is not None)
     return {
         "checks_passed": sum(row["checks_passed"] for row in rows), "cases": len(rows),
         "expected_route_passed": sum(row["route_passed"] for row in rows),
@@ -376,6 +383,14 @@ def summarize(rows):
         "verified_conversational_model_replies": sum(row["subject"] == "greeting" for row in verified),
         "generated_checks_passed": sum(row["checks_passed"] for row in generated),
         "generated_without_style_issues": sum(not row["style_issues"] for row in generated),
+        "missed_corrections": sum(row["case"] == "correction" and not row["checks_passed"] for row in rows),
+        "unsupported_claim_cases": sum(
+            any(error in ("published reply differs from its complete cited passages",
+                          "greeting made a workstation claim without evidence") for error in row["errors"])
+            for row in generated
+        ),
+        "median_first_answer_text_ms": statistics.median(first_text) if first_text else None,
+        "p95_first_answer_text_ms": first_text[math.ceil(0.95 * len(first_text)) - 1] if first_text else None,
         "median_generated_ms": statistics.median(row["terminal_ms"] for row in generated) if generated else None,
     }
 
@@ -383,9 +398,11 @@ def summarize(rows):
 def benchmark(args):
     app = args.app.expanduser().resolve()
     binary, manifest, digest = verify_companion(app)
+    overrides = json.loads(args.inference_profile.read_text()) if args.inference_profile else {}
+    profile = qa.checked_inference_profile(overrides)
     runs = []
     for iteration in range(1, args.iterations + 1):
-        run = run_iteration(args, binary, manifest["target"])
+        run = run_iteration(args, binary, manifest["target"], profile)
         for row in run["cases"]:
             row["iteration"] = iteration
         runs.append(run)
@@ -397,6 +414,7 @@ def benchmark(args):
             "companion_sha256": digest,
             "host": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
             "pack_manifest_sha256": args.manifest_sha256, "warmup_turns": args.warmup_turns,
+            "effective_inference_profile": profile,
             **evidence, "summary": summarize(rows), "cases": rows}
 
 
@@ -405,7 +423,7 @@ def main():
     parser.add_argument("--app", type=Path, required=True, help="Path to the packaged Fleetworks app with companion")
     parser.add_argument("--pack-dir", type=Path, required=True, help="Read-only directory of the verified GPT-2 Small pack")
     parser.add_argument("--manifest-sha256", required=True, help="The manifest SHA-256 from the trusted pack receipt")
-    parser.add_argument("--base-model-assets", type=Path, help="Use the explicit offline FLAN-T5 Base comparison model")
+    parser.add_argument("--inference-profile", type=Path, help="JSON token budget overrides for the isolated GPT-2 companion")
     parser.add_argument("--warmup-turns", type=int, choices=range(MAX_WARMUP_TURNS + 1), default=0,
                         help="Unmeasured greetings before each measured iteration")
     parser.add_argument("--iterations", type=int, choices=range(1, MAX_ITERATIONS + 1), default=1,

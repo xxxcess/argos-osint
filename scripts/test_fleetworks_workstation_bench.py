@@ -78,6 +78,15 @@ class WorkstationBenchTests(unittest.TestCase):
         self.assertEqual(bench.sentences("CPU is 25.5%. What now? Hello!"),
                          ["cpu is 25.5%", "what now", "hello"])
 
+    def test_invalid_profile_fails_before_starting_an_iteration(self):
+        profile = self.root / "profile.json"
+        profile.write_text(json.dumps({"writing_input_max": 400, "writing_input_target": 512}),
+                           encoding="utf-8")
+        with mock.patch.object(bench, "run_iteration") as run:
+            with self.assertRaisesRegex(ValueError, "Invalid GPT-2 writing input budget"):
+                bench.benchmark(SimpleNamespace(app=self.app, inference_profile=profile))
+            run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,8 +37,9 @@ use fleetworks_contracts::chat::{
 };
 use fleetworks_contracts::context::{CredentialPurpose, MutationContext, Permission};
 use fleetworks_contracts::qa_worker::{
-    QaDialogueKind, QaPassage, QaWorkerDialogue, QaWorkerEvent, QaWorkerRequest,
-    QA_MAX_DIALOGUE_MESSAGE_BYTES, QA_MAX_VISIBLE_WORDS, QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION,
+    QaDialogueExchange, QaDialogueKind, QaPassage, QaWorkerDialogue, QaWorkerEvent,
+    QaWorkerRequest, QA_MAX_DIALOGUE_MESSAGE_BYTES, QA_MAX_VISIBLE_WORDS,
+    QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION,
 };
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use futures_util::StreamExt;
@@ -390,7 +391,6 @@ pub(crate) struct QaTarget {
     subscribers: Arc<Semaphore>,
     events: Arc<EventWake>,
     probes: Arc<Semaphore>,
-    decision: Option<Arc<dyn decision::DecisionRuntime>>,
     context: Option<Arc<context::Observer>>,
 }
 
@@ -403,44 +403,13 @@ impl QaTarget {
             subscribers: Arc::new(Semaphore::new(8)),
             events: Arc::new(EventWake::new()),
             probes: Arc::new(Semaphore::new(4)),
-            decision: None,
             context: None,
         }
-    }
-
-    pub(crate) fn with_decision(mut self, runtime: Arc<dyn decision::DecisionRuntime>) -> Self {
-        self.decision = Some(runtime);
-        self
     }
 
     pub(crate) fn with_context(mut self, observer: Arc<context::Observer>) -> Self {
         self.context = Some(observer);
         self
-    }
-
-    fn decision_status(
-        &self,
-        setting: &store::Setting,
-    ) -> fleetworks_contracts::chat::QaDecisionSettings {
-        use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
-        use fleetworks_contracts::chat::QaDecisionPreference;
-        let preference = setting.decision_preference;
-        if !setting.enabled {
-            return fleetworks_contracts::chat::QaDecisionSettings::new(
-                preference,
-                QaDecisionPreference::RulesOnly,
-                fleetworks_contracts::chat::QaPhase::Off,
-                None,
-            );
-        }
-        if let Some(runtime) = &self.decision {
-            return runtime.status(preference, setting.decision_generation);
-        }
-        decision::rules_status(
-            preference,
-            (preference != QaDecisionPreference::RulesOnly)
-                .then_some(QaDecisionAvailabilityReason::AwaitingQualification),
-        )
     }
 
     pub(crate) fn with_metrics(mut self, sampler: SharedSampler) -> Self {
@@ -654,7 +623,6 @@ fn require(
 async fn settings_value(
     state: &ApiState,
     context: &ResolvedRequest,
-    target: &QaTarget,
     setting: store::Setting,
     availability: Option<&QaRuntimeAvailability>,
 ) -> Result<QaSettings, ApiError> {
@@ -713,16 +681,17 @@ async fn settings_value(
     }
     settings.startup_stage = startup_stage;
     let model = availability.and_then(|availability| availability.model(setting.generation));
-    settings.model_target = model
-        .or_else(|| setting.generator_preference.explicit_target())
-        .unwrap_or_default();
+    settings.model_target = model.unwrap_or(match setting.generator_preference.explicit_target() {
+        Some(QaModelTarget::Gpt2Medium) => QaModelTarget::Gpt2Medium,
+        _ => QaModelTarget::Gpt2Small,
+    });
     settings.generator = Some(QaGeneratorSettings::new(
         setting.generator_preference,
         ready_model.filter(|_| phase == QaPhase::Ready),
         phase,
         settings.availability_reason,
     ));
-    settings.decision = Some(target.decision_status(&setting));
+    settings.supports_next_routes = availability.is_some();
     Ok(settings)
 }
 
@@ -792,18 +761,16 @@ fn read_pack_progress(root: &Path) -> Option<QaStartupStage> {
 pub(crate) async fn settings_request(
     state: &ApiState,
     context: &ResolvedRequest,
-    target: &QaTarget,
     availability: Option<&QaRuntimeAvailability>,
 ) -> Result<QaSettings, ApiError> {
     require(context, Permission::ReadBackend, None)?;
     let settings = store::setting(&state.repo).await.map_err(storage_error)?;
-    settings_value(state, context, target, settings, availability).await
+    settings_value(state, context, settings, availability).await
 }
 
 pub(crate) async fn update_request(
     state: &ApiState,
     context: &ResolvedRequest,
-    target: &QaTarget,
     request: QaSettingsUpdate,
     availability: Option<&QaRuntimeAvailability>,
 ) -> Result<QaSettings, ApiError> {
@@ -813,12 +780,12 @@ pub(crate) async fn update_request(
     let update = store::SettingUpdate {
         enabled: request.enabled,
         generator_preference: request.generator_preference,
-        decision_preference: request.decision_preference,
+        decision_preference: None,
     };
     let setting = store::update(&state.repo, &actor, revision, update)
         .await
         .map_err(|error| settings_storage_error("write_setting", error))?;
-    settings_value(state, context, target, setting, availability).await
+    settings_value(state, context, setting, availability).await
 }
 
 pub(crate) async fn submit_request(
@@ -836,7 +803,22 @@ pub(crate) async fn submit_request(
     )?;
     request.validate().map_err(|_| crate::bad())?;
     context.revalidate(&state.repo).await?;
-    let intent = question::classify(&request.question);
+    let compare_job = request
+        .next_route
+        .as_ref()
+        .is_some_and(|route| route.route_id == decision::COMPARE_JOB_ROUTE);
+    let index_history = request
+        .next_route
+        .as_ref()
+        .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
+    let routing_question = if compare_job {
+        "What is the status of this job?"
+    } else if index_history {
+        "Is actor search ready?"
+    } else {
+        &request.question
+    };
+    let intent = question::classify(routing_question);
     let ignores_attachment = request.source.is_some()
         && conversation::ignores_selected_source(&request.question, intent);
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
@@ -848,6 +830,11 @@ pub(crate) async fn submit_request(
         context.revalidate(&state.repo).await?;
         require_turn_evidence_permission(context, &turn)?;
         return Ok(turn);
+    }
+    if request.next_route.is_some() {
+        store::verify_next_route(&state.repo, &actor, &request)
+            .await
+            .map_err(storage_error)?;
     }
     let setting = store::setting(&state.repo).await.map_err(storage_error)?;
     if !setting.enabled {
@@ -865,20 +852,21 @@ pub(crate) async fn submit_request(
     }
     let deadline = Instant::now() + Duration::from_secs(4);
     let features = nlp::Service::parse_conversation(
-        &request.question,
+        routing_question,
         ConversationContext::workstation(response_started_at_ms),
         deadline,
     )
     .await;
-    let may_reuse = !ignores_attachment
-        && matches!(
-            intent,
-            Question::FollowUp
-                | Question::StatusChecksFollowUp(..)
-                | Question::ChooseSubject
-                | Question::ExplainSelected
-                | Question::Unsupported,
-        );
+    let may_reuse = compare_job
+        || !ignores_attachment
+            && matches!(
+                intent,
+                Question::FollowUp
+                    | Question::StatusChecksFollowUp(..)
+                    | Question::ChooseSubject
+                    | Question::ExplainSelected
+                    | Question::Unsupported,
+            );
     let read_previous = async {
         if may_reuse {
             store::last_answered_prompt(&state.repo, &actor).await
@@ -900,7 +888,7 @@ pub(crate) async fn submit_request(
     .map_err(|_| current_health_unavailable())?
     .map_err(storage_error)?;
     let resolved = conversation::resolve(
-        &request.question,
+        routing_question,
         request.source.as_ref(),
         intent,
         &features,
@@ -913,14 +901,40 @@ pub(crate) async fn submit_request(
     if let Some(general_clause) = resolved.general_clause {
         routed_request.question = general_clause;
     }
-    let historical = resolved
-        .focus
-        .as_ref()
-        .and_then(|focus| focus.temporal.as_ref());
-    let (mut intent, mut used_previous, mut observation) =
-        (resolved.intent, resolved.used_previous_exchange, None);
+    let route_history = index_history.then(|| Interval {
+        start_ms: response_started_at_ms - 60 * 60 * 1_000,
+        end_ms: response_started_at_ms + 1,
+        reference_ms: response_started_at_ms,
+        timezone: "UTC".into(),
+    });
+    let historical = route_history.as_ref().or_else(|| {
+        resolved
+            .focus
+            .as_ref()
+            .and_then(|focus| focus.temporal.as_ref())
+    });
+    let (mut intent, mut used_previous, mut observation) = (
+        if route_history.is_some() {
+            routed_request.source.clone_from(&request.source);
+            Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
+        } else {
+            resolved.intent
+        },
+        resolved.used_previous_exchange,
+        None,
+    );
     let mut status_check_follow_up = None;
-    if used_previous && historical.is_none() && resolved.pending.is_none() {
+    if compare_job {
+        observation = previous.as_ref().and_then(|previous| {
+            previous
+                .related_observation
+                .iter()
+                .chain(previous.observation.iter())
+                .find(|observation| routed_request.source.as_ref() == Some(&observation.source))
+                .cloned()
+        });
+        used_previous = observation.is_some();
+    } else if used_previous && historical.is_none() && resolved.pending.is_none() {
         if let Some(previous) = &previous {
             observation = previous.observation.clone();
             if matches!(
@@ -935,7 +949,7 @@ pub(crate) async fn submit_request(
         Question::FollowUp | Question::StatusChecksFollowUp(..)
     ) && resolved.pending.is_none()
     {
-        if let Some(follow_up) = resolve_follow_up(&routed_request, intent, previous) {
+        if let Some(follow_up) = resolve_follow_up(&routed_request, intent, previous.as_ref()) {
             intent = follow_up.intent;
             routed_request = follow_up.request;
             observation = follow_up.observation;
@@ -944,6 +958,7 @@ pub(crate) async fn submit_request(
         }
     }
     require_evidence_permission(context, intent, routed_request.source.as_ref())?;
+    let previous = previous.as_ref().filter(|_| used_previous);
     let runtime = SnapshotRuntime {
         intent,
         contextual,
@@ -961,6 +976,22 @@ pub(crate) async fn submit_request(
         used_previous_exchange: used_previous,
         status_check_follow_up,
         previous_observation: observation.as_ref(),
+        previous_related_observation: previous
+            .and_then(|previous| previous.related_observation.as_ref()),
+        previous_exchange: previous
+            .filter(|previous| {
+                !previous.intervening_turn
+                    && context.permits(Permission::ReadBackend)
+                    && context.permits(Permission::ReadWorkstationActivity)
+                    && previous.question.len() <= QA_MAX_DIALOGUE_MESSAGE_BYTES
+            })
+            .map(|previous| QaDialogueExchange {
+                question: previous.question.clone(),
+                reply: previous.reply.clone(),
+            }),
+        current_question: used_previous
+            .then_some(request.question.as_str())
+            .filter(|_| !contextual),
         historical,
         focus: resolved.focus.as_ref(),
         pending: resolved.pending.as_ref(),
@@ -1047,6 +1078,13 @@ fn require_turn_evidence_permission(
         _ => false,
     };
     if turn.findings.iter().all(|finding| visible(&finding.source))
+        && turn.thinking_sources.iter().all(visible)
+        && turn
+            .next_routes
+            .iter()
+            .flatten()
+            .filter_map(|route| route.source.as_ref())
+            .all(visible)
         && match &turn.related_activity {
             Some(QaRelatedActivity::Found { target, .. }) => visible(target),
             _ => true,
@@ -1061,7 +1099,7 @@ fn require_turn_evidence_permission(
 fn resolve_follow_up(
     request: &QaTurnRequest,
     intent: Question,
-    previous: Option<store::AnsweredPrompt>,
+    previous: Option<&store::AnsweredPrompt>,
 ) -> Option<ResolvedFollowUp> {
     let mut resolved = request.clone();
     if resolved.source.is_some() {
@@ -1081,8 +1119,9 @@ fn resolve_follow_up(
     if let Question::StatusChecksFollowUp(selection, hinted_count) = intent {
         let summary = previous
             .status_check_summary
+            .as_ref()
             .filter(|_| !previous.intervening_turn)?;
-        resolved.question = previous.question;
+        resolved.question.clone_from(&previous.question);
         return Some(ResolvedFollowUp {
             intent: Question::StatusChecks(selection),
             request: resolved,
@@ -1092,7 +1131,7 @@ fn resolve_follow_up(
                 hinted_count,
                 previous_tally: previous
                     .status_check_tally
-                    .or_else(|| readiness::retained_status_check_tally(&summary)),
+                    .or_else(|| readiness::retained_status_check_tally(summary)),
             }),
         });
     }
@@ -1115,12 +1154,12 @@ fn resolve_follow_up(
     if !supported {
         return None;
     }
-    resolved.question = previous.question;
-    resolved.source = previous.subject;
+    resolved.question.clone_from(&previous.question);
+    resolved.source.clone_from(&previous.subject);
     Some(ResolvedFollowUp {
         intent: previous_intent,
         request: resolved,
-        observation: previous.observation,
+        observation: previous.observation.clone(),
         used_previous_exchange: true,
         status_check_follow_up: None,
     })
@@ -1151,6 +1190,9 @@ struct SnapshotRuntime<'a> {
     used_previous_exchange: bool,
     status_check_follow_up: Option<readiness::StatusCheckFollowUp>,
     previous_observation: Option<&'a store::Observation>,
+    previous_related_observation: Option<&'a store::Observation>,
+    previous_exchange: Option<QaDialogueExchange>,
+    current_question: Option<&'a str>,
     historical: Option<&'a Interval>,
     focus: Option<&'a nlp::conversation::Focus>,
     pending: Option<&'a nlp::conversation::PendingClarification>,
@@ -1291,10 +1333,15 @@ async fn snapshot(
         match source.kind {
             ChatSourceKind::Job | ChatSourceKind::Cycle => {
                 let observed_at = observation_start(boundary).await;
-                let activity =
+                let mut activity =
                     tokio::time::timeout_at(deadline, triage::activity(state, context, source))
                         .await
                         .map_err(|_| current_health_unavailable())??;
+                if intent == Question::ExplainSelected || runtime.previous_observation.is_some() {
+                    activity
+                        .read_failure_reason(state, context, source, deadline)
+                        .await;
+                }
                 selected_activity = Some((activity, observed_at));
             }
             ChatSourceKind::Readiness => {}
@@ -1410,6 +1457,7 @@ async fn snapshot(
     let mut observed_state = None;
     let mut guidance = None;
     let mut status_check_tally = None;
+    let mut diagnose_search = false;
     match intent {
         Question::Readiness(check) | Question::ReadinessExplanation(check) => {
             let explanation = matches!(intent, Question::ReadinessExplanation(_));
@@ -1420,6 +1468,7 @@ async fn snapshot(
                     .find(|fact| {
                         fact.id == check.as_str()
                             && (!explanation
+                                || check == ReadinessCheckId::ActorSearch
                                 || readiness::has_explanation(fact)
                                 || runtime.previous_observation.is_some())
                     })
@@ -1432,10 +1481,15 @@ async fn snapshot(
                     .ok_or_else(current_health_unavailable)?;
                 observed_state = readiness::comparison_state(fact);
                 guidance = readiness::guidance(fact);
+                diagnose_search = explanation && check == ReadinessCheckId::ActorSearch;
                 push(
                     reference,
                     readiness::label(fact).to_owned(),
-                    readiness::answer(fact),
+                    if diagnose_search {
+                        readiness::diagnostic_answer(fact)
+                    } else {
+                        readiness::answer(fact)
+                    },
                     at,
                     None,
                     explanation,
@@ -1553,7 +1607,12 @@ async fn snapshot(
                         push(
                             source.clone(),
                             activity.label.into(),
-                            format!("{} is {}.", activity.label, activity.status),
+                            if runtime.previous_observation.is_some() && activity.status == "failed"
+                            {
+                                activity.explanation()
+                            } else {
+                                format!("{} is {}.", activity.label, activity.status)
+                            },
                             *observed_at,
                             None,
                             false,
@@ -1621,10 +1680,11 @@ async fn snapshot(
             if let Some((source, fact, observed_at)) = selected_readiness {
                 observed_state = readiness::comparison_state(fact);
                 guidance = readiness::guidance(fact);
+                diagnose_search = source.id == ReadinessCheckId::ActorSearch.as_str();
                 push(
                     source.clone(),
                     readiness::label(fact).to_owned(),
-                    readiness::answer(fact),
+                    readiness::diagnostic_answer(fact),
                     observed_at,
                     None,
                     true,
@@ -1695,19 +1755,71 @@ async fn snapshot(
         | Question::Recall
         | Question::Unsupported => {}
     }
+    let related_observation =
+        if diagnose_search && context.permits(Permission::ReadWorkstationActivity) {
+            let related = triage::indexing_activity(
+                state,
+                context,
+                runtime.previous_related_observation,
+                deadline,
+            )
+            .await;
+            match related {
+                Some((source, activity)) => {
+                    let at = observation_start(boundary).await;
+                    let observation = store::Observation {
+                        source: source.clone(),
+                        observed_at: at.to_rfc3339(),
+                        value: store::ObservationValue::State(activity.status.into()),
+                    };
+                    push(
+                        source,
+                        activity.label.into(),
+                        activity.explanation(),
+                        at,
+                        None,
+                        false,
+                    );
+                    Some(observation)
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
     if runtime.contextual {
         limit_contextual_evidence(&mut passages, &mut sources);
     }
     let observation = if intent == Question::RunningJobList {
         None
     } else {
-        comparison::single_observation(&sources, observed_state)
+        let primary = if related_observation.is_some() {
+            &sources[..sources.len().min(1)]
+        } else {
+            sources.as_slice()
+        };
+        comparison::single_observation(primary, observed_state)
     };
-    if let Some((previous, current)) = runtime.previous_observation.zip(observation.as_ref()) {
-        comparison::append(previous, current, &mut passages, &mut sources);
-        if runtime.contextual {
-            limit_contextual_evidence(&mut passages, &mut sources);
+    let related_comparison = runtime
+        .previous_related_observation
+        .zip(related_observation.as_ref())
+        .is_some_and(|(previous, current)| {
+            comparison::append_index_job(previous, current, &mut passages, &mut sources)
+        });
+    if !related_comparison {
+        if let Some((previous, current)) = runtime.previous_observation.zip(observation.as_ref()) {
+            if selected_activity
+                .as_ref()
+                .is_some_and(|(activity, _)| activity.check == Some(ReadinessCheckId::ActorSearch))
+            {
+                comparison::append_index_job(previous, current, &mut passages, &mut sources);
+            } else {
+                comparison::append(previous, current, &mut passages, &mut sources);
+            }
         }
+    }
+    if runtime.contextual {
+        limit_contextual_evidence(&mut passages, &mut sources);
     }
     // Keep the lifecycle observation available for follow-ups. The tail is
     // supplemental evidence for the explicitly attached job alone.
@@ -1729,12 +1841,21 @@ async fn snapshot(
         request.inbox_notifications.is_some()
             || !question::refers_to_workstation(&request.question),
     );
-    let mut worker_request =
-        QaWorkerRequest::new(turn_id.clone(), turn_id, request.question.clone(), passages);
+    bind_observation_times(&mut passages, &sources);
+    let question = runtime
+        .current_question
+        .unwrap_or(&request.question)
+        .to_owned();
+    let mut worker_request = QaWorkerRequest::new(turn_id.clone(), turn_id, question, passages);
     worker_request.dialogue = Some(QaWorkerDialogue {
         kind,
         history: Vec::new(),
     });
+    if kind.uses_evidence() {
+        worker_request
+            .previous_exchange
+            .clone_from(&runtime.previous_exchange);
+    }
     Ok(Snapshot {
         evidence: store::FrozenEvidence {
             request: worker_request,
@@ -1755,9 +1876,23 @@ async fn snapshot(
                 guidance,
                 history_requested: false,
                 inbox_notifications: request.inbox_notifications.clone(),
+                related_observation,
             },
         },
     })
+}
+
+fn bind_observation_times(passages: &mut [QaPassage], sources: &[store::Source]) {
+    for (passage, source) in passages.iter_mut().zip(sources) {
+        debug_assert_eq!(passage.source_id, source.opaque_id);
+        passage.observed_at = Some(source.observed_at.clone());
+        passage.previous_observation = matches!(
+            source.provenance,
+            Some(
+                QaEvidenceProvenance::PreviousObservation | QaEvidenceProvenance::Historical { .. }
+            )
+        );
+    }
 }
 
 fn historical_resource(
@@ -1967,6 +2102,7 @@ async fn historical_snapshot(
     );
     let turn_id = store::accepted_turn_id(actor, request, runtime.history_generation)
         .map_err(storage_error)?;
+    bind_observation_times(&mut passages, &sources);
     let mut worker_request =
         QaWorkerRequest::new(turn_id.clone(), turn_id, request.question.clone(), passages);
     worker_request.dialogue = Some(QaWorkerDialogue {
@@ -1997,6 +2133,7 @@ async fn historical_snapshot(
                 guidance,
                 history_requested: true,
                 inbox_notifications: None,
+                related_observation: None,
             },
         },
     })

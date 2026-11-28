@@ -282,7 +282,6 @@ mod embedded {
         worker_config: Option<LocalWorkerConfig>,
         qa_broker: Client,
         model_admission: Arc<tokio::sync::Mutex<()>>,
-        decision: Arc<crate::qa_decision::Supervisor>,
         context_journal: Option<(Arc<workstation_context::Journal>, Arc<context::Observer>)>,
         helpers: Option<HelperChildren>,
         _jobs_store: Store,
@@ -415,13 +414,7 @@ mod embedded {
                 jobs_enabled: true,
             };
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
-            let decision = Arc::new(crate::qa_decision::Supervisor::new(
-                repo.clone(),
-                layout.root.clone(),
-                Arc::clone(&model_admission),
-            ));
-            let mut gateway = LocalGateway::new(state, services, capability_config)?
-                .with_qa_decision(decision.clone());
+            let mut gateway = LocalGateway::new(state, services, capability_config)?;
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(
@@ -480,7 +473,6 @@ mod embedded {
                 worker_config: Some(worker_config),
                 qa_broker,
                 model_admission,
-                decision,
                 context_journal,
                 helpers: Some(helpers),
                 _jobs_store: jobs_store,
@@ -520,7 +512,7 @@ mod embedded {
                 model,
                 "embedded".to_owned(),
                 Some(self.gateway.qa_runtime_availability()),
-                self.decision.clone(),
+                self.context_journal.is_some(),
                 async move {
                     let _ = qa_signal.await;
                 },

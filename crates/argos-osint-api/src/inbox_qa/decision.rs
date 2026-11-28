@@ -1,8 +1,4 @@
-//! Decision scoring boundary for authorized, bounded activity candidates.
-
-use std::future::Future;
-use std::pin::Pin;
-use std::time::Duration;
+//! Evidence selection and publication constraints for Assistant planning.
 
 use argos_osint_core::nlp::conversation::ClarificationReason;
 use argos_osint_core::storage::inbox_qa::FrozenEvidence;
@@ -10,63 +6,86 @@ use argos_osint_core::storage::inbox_qa::PlanContext;
 use argos_osint_core::storage::inbox_qa::ResponseMode;
 use argos_osint_core::storage::inbox_qa::ResponsePlan;
 use argos_osint_core::storage::inbox_qa::ResponseTask;
+use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
+use fleetworks_contracts::chat::QaNextRoute;
 
-use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
-use fleetworks_contracts::chat::QaDecisionPreference;
-use fleetworks_contracts::chat::QaDecisionSettings;
-use fleetworks_contracts::chat::QaPhase;
+use fleetworks_contracts::qa_worker::verified_operational_sources;
 use fleetworks_contracts::qa_worker::QaClarification;
 use fleetworks_contracts::qa_worker::QaDialogueKind;
 use fleetworks_contracts::qa_worker::QaWorkerPlan;
+use fleetworks_contracts::readiness::ReadinessCheckId;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DecisionTask {
-    RelatedActivity,
-    ResponsePlan,
-}
+pub(super) const COMPARE_JOB_ROUTE: &str = "compare-index-job";
+pub(super) const INDEX_HISTORY_ROUTE: &str = "index-history";
 
-/// Only fixed domain descriptions cross the decision worker boundary. The
-/// caller keeps the mapping from menu positions to authorized job references.
-pub struct DecisionMenu {
-    pub task: DecisionTask,
-    pub state: String,
-    pub candidates: Vec<String>,
-}
-
-/// A verified selection or the scorer's explicit abstention.
-pub enum DecisionChoice {
-    Candidate(usize),
-    Abstain,
-    Unavailable,
-}
-
-pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = DecisionChoice> + Send + 'a>>;
-
-/// The Embedded host controls qualification, worker lifetime and resource admission.
-pub trait DecisionRuntime: Send + Sync {
-    fn status(&self, preference: QaDecisionPreference, generation: i64) -> QaDecisionSettings;
-
-    fn score(
-        &self,
-        preference: QaDecisionPreference,
-        generation: i64,
-        menu: DecisionMenu,
-    ) -> DecisionFuture<'_>;
-}
-
-/// Rules stay in effect until an eligible worker reports readiness.
+/// Propose two distinct read paths from a verified operational reply.
 #[must_use]
-pub fn rules_status(
-    preference: QaDecisionPreference,
-    reason: Option<QaDecisionAvailabilityReason>,
-) -> QaDecisionSettings {
-    let phase = if preference == QaDecisionPreference::RulesOnly {
-        QaPhase::Ready
-    } else {
-        QaPhase::Unavailable
+pub fn next_routes(
+    evidence: &FrozenEvidence,
+    reply: &str,
+    history_available: bool,
+) -> Option<[QaNextRoute; 2]> {
+    if suppresses_suggestions(&evidence.request.question)
+        || evidence.sources.iter().any(|source| {
+            matches!(
+                source.provenance,
+                Some(QaEvidenceProvenance::Historical { .. })
+            )
+        })
+    {
+        return None;
+    }
+    let verified = verified_operational_sources(&evidence.request, reply)?;
+    let cited = || {
+        verified.iter().filter_map(|passage| {
+            evidence.sources.iter().find(|source| {
+                source.opaque_id == passage.source_id
+                    && source.provenance == Some(QaEvidenceProvenance::Current)
+            })
+        })
     };
-    QaDecisionSettings::new(preference, QaDecisionPreference::RulesOnly, phase, reason)
+    let readiness = cited().find(|source| {
+        source.reference.kind == ChatSourceKind::Readiness
+            && source.reference.id == ReadinessCheckId::ActorSearch.as_str()
+    })?;
+    let refresh = QaNextRoute::new(
+        "refresh-actor-search".into(),
+        "Is actor search ready now?".into(),
+        Some(readiness.reference.clone()),
+    )
+    .ok()?;
+    let second =
+        if let Some(job) = cited().find(|source| source.reference.kind == ChatSourceKind::Job) {
+            QaNextRoute::new(
+                COMPARE_JOB_ROUTE.into(),
+                "What changed in the indexing job since the last check?".into(),
+                Some(job.reference.clone()),
+            )
+        } else if history_available {
+            QaNextRoute::new(
+                INDEX_HISTORY_ROUTE.into(),
+                "What changed in actor search indexing over the last hour?".into(),
+                Some(readiness.reference.clone()),
+            )
+        } else {
+            return None;
+        }
+        .ok()?;
+    Some([refresh, second])
+}
+
+fn suppresses_suggestions(question: &str) -> bool {
+    let normalized = question
+        .to_ascii_lowercase()
+        .replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let normalized = normalized.trim_end_matches(['?', '!', '.']);
+    normalized.ends_with("no suggestions")
+        || normalized.ends_with("without suggestions")
+        || normalized.ends_with("don't suggest anything")
 }
 
 /// Select from the frozen server-owned facts. The rules plan covers every mode.
@@ -105,6 +124,7 @@ pub fn response_plan(evidence: &FrozenEvidence, context: &PlanContext) -> Respon
             .map(|p| p.text.split_whitespace().count())
             .sum::<usize>();
         operational
+            && !suppresses_suggestions(&evidence.request.question)
             && words + guidance.text().split_whitespace().count()
                 <= fleetworks_contracts::chat::QA_MAX_WORDS
             && context
@@ -216,64 +236,9 @@ pub fn response_plan(evidence: &FrozenEvidence, context: &PlanContext) -> Respon
                 Some(QaDialogueKind::General | QaDialogueKind::Contextual)
             ),
         negotiated: false,
+        thinking: None,
         note,
     }
-}
-
-/// Give a qualified scorer a bounded choice among prevalidated server plans.
-pub async fn select_response_plan(
-    runtime: Option<&dyn DecisionRuntime>,
-    evidence: &FrozenEvidence,
-    context: &PlanContext,
-) -> ResponsePlan {
-    let baseline = response_plan(evidence, context);
-    // Both choices preserve the required facts. The second option only offers
-    // the approved follow-up if the request permits one.
-    let Some((runtime, with_guidance)) = runtime
-        .zip(baseline.worker.as_ref())
-        .filter(|(_, worker)| worker.guidance.is_some())
-    else {
-        return baseline;
-    };
-    if context.decision_preference == QaDecisionPreference::RulesOnly {
-        return baseline;
-    }
-    let menu = DecisionMenu {
-        task: DecisionTask::ResponsePlan,
-        state: "Choose how to present the required observations.".to_owned(),
-        candidates: vec![
-            "Explain the recorded facts and offer the approved check.".to_owned(),
-            "Explain the recorded facts only.".to_owned(),
-        ],
-    };
-    let Ok(DecisionChoice::Candidate(1)) = tokio::time::timeout(
-        Duration::from_millis(75),
-        runtime.score(
-            context.decision_preference,
-            context.decision_generation,
-            menu,
-        ),
-    )
-    .await
-    else {
-        return baseline;
-    };
-    let mut plan = baseline.clone();
-    plan.note = match plan.mode {
-        ResponseMode::Recheck => "Compare the earlier and current observations in order.",
-        ResponseMode::Historical => {
-            "Explain the recorded observations within their stated coverage."
-        }
-        _ => "Answer using the most relevant verified current observations.",
-    }
-    .to_owned();
-    plan.worker = Some(QaWorkerPlan::new(
-        with_guidance.focus.clone(),
-        plan.note.clone(),
-        with_guidance.required_passages.clone(),
-        None,
-    ));
-    plan
 }
 
 #[cfg(test)]
@@ -282,6 +247,7 @@ mod tests {
     use argos_osint_core::storage::inbox_qa::Source;
     use fleetworks_contracts::chat::ChatSourceKind;
     use fleetworks_contracts::chat::ChatSourceReference;
+    use fleetworks_contracts::chat::QaDecisionPreference;
     use fleetworks_contracts::qa_worker::QaPassage;
     use fleetworks_contracts::qa_worker::QaWorkerDialogue;
     use fleetworks_contracts::qa_worker::QaWorkerRequest;
@@ -387,5 +353,55 @@ mod tests {
             plan.worker.unwrap().clarification,
             Some(QaClarification::Subject)
         );
+    }
+
+    #[test]
+    fn only_a_grounded_diagnosis_can_offer_the_readiness_and_index_job_routes() {
+        let readiness =
+            "Actor search is not ready. The cause of search unavailability remains unconfirmed.";
+        let job = "Actor indexing job is failed. The job log recorded worker memory exhaustion.";
+        let source = |opaque: &str, kind, id: &str| Source {
+            opaque_id: opaque.into(),
+            reference: ChatSourceReference::new(kind, id.into()).unwrap(),
+            label: id.into(),
+            observed_at: "2026-11-28T15:00:00Z".into(),
+            provenance: Some(QaEvidenceProvenance::Current),
+            measurement: None,
+            whole_passage: false,
+        };
+        let mut evidence = FrozenEvidence {
+            request: QaWorkerRequest::new(
+                "turn".into(),
+                "snapshot".into(),
+                "Why isn't actor search ready?".into(),
+                vec![
+                    QaPassage::new("status".into(), readiness.into()),
+                    QaPassage::new("job".into(), job.into()),
+                ],
+            ),
+            sources: vec![
+                source("status", ChatSourceKind::Readiness, "actor_search"),
+                source("job", ChatSourceKind::Job, "job-42"),
+            ],
+            sampled_at_ms: 1,
+        };
+        let reply = format!("{readiness} {job}");
+        let [refresh, compare] = next_routes(&evidence, &reply, true).unwrap();
+        assert_eq!(refresh.prompt, "Is actor search ready now?");
+        assert_eq!(compare.id, COMPARE_JOB_ROUTE);
+        assert_eq!(compare.source.unwrap().id, "job-42");
+        assert!(next_routes(&evidence, readiness, false).is_none());
+        assert_eq!(
+            next_routes(&evidence, readiness, true).unwrap()[1].id,
+            INDEX_HISTORY_ROUTE
+        );
+        assert!(next_routes(
+            &evidence,
+            "Search is unavailable because the worker ran out of memory.",
+            true
+        )
+        .is_none());
+        evidence.request.question.push_str(" No suggestions.");
+        assert!(next_routes(&evidence, &reply, true).is_none());
     }
 }

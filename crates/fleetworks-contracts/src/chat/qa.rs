@@ -12,6 +12,7 @@ pub use crate::qa_worker::QaModelTarget;
 use crate::readiness::ReadinessCheckId;
 
 use super::identity;
+use super::label;
 use super::request_id;
 use super::ChatInputError;
 use super::ChatSourceKind;
@@ -29,7 +30,7 @@ pub const QA_EVENTS_PATH: &str = "/api/v2/workstation/chat/events";
 pub const QA_CANCEL_PATH: &str = "/api/v2/workstation/chat/cancel";
 /// Embedded capability for direct Assistant answers and inline triage.
 pub const QA_TRIAGE_FEATURE: &str = "inbox-qa-triage-v1";
-/// Embedded capability for independently revisioned generator and decision preferences.
+/// Legacy Embedded capability for revisioned model preferences.
 pub const QA_MODEL_SETTINGS_FEATURE: &str = "inbox-qa-model-settings-v1";
 pub const QA_GPT2_GENERATORS_FEATURE: &str = "inbox-qa-gpt2-v1";
 /// Embedded capability for browsing a registration's retained Inbox exchanges.
@@ -54,6 +55,7 @@ pub const QA_MAX_RETAINED_TURNS: usize = 16;
 pub const QA_MAX_INBOX_NOTIFICATION_GROUPS: usize = 3;
 /// Maximum notices retained in the native Inbox.
 pub const QA_MAX_INBOX_NOTIFICATION_ITEMS: u8 = 50;
+const QA_MAX_NEXT_PROMPT_BYTES: usize = 256;
 
 /// The selected backend's inference lifecycle.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -125,7 +127,7 @@ impl QaGeneratorPreference {
     }
 }
 
-/// Saved decision policy, as well as the effective rules or local scorer.
+/// Decision policy values still accepted from older clients.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -175,7 +177,7 @@ impl QaGeneratorSettings {
     }
 }
 
-/// The saved decision policy and the currently usable engine.
+/// Legacy observation of a saved decision policy and its effective engine.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub struct QaDecisionSettings {
@@ -222,8 +224,12 @@ pub struct QaSettings {
     pub startup_stage: Option<QaStartupStage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generator: Option<QaGeneratorSettings>,
+    /// Retained for decoding older companions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<QaDecisionSettings>,
+    /// The companion accepts a verified turn's typed follow-up selections.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_next_routes: bool,
 }
 
 impl QaSettings {
@@ -247,6 +253,7 @@ impl QaSettings {
             startup_stage: None,
             generator: None,
             decision: None,
+            supports_next_routes: false,
         }
     }
 }
@@ -295,7 +302,7 @@ impl QaSettingsUpdate {
         self
     }
 
-    /// Set the decision preference on a peer that advertises model settings.
+    /// Include the obsolete decision preference when speaking to older companions.
     #[must_use]
     pub const fn with_decision_preference(mut self, preference: QaDecisionPreference) -> Self {
         self.decision_preference = Some(preference);
@@ -460,6 +467,68 @@ pub fn is_inbox_notification_question(question: &str) -> bool {
     false
 }
 
+/// An authorized read suggested after a verified answer.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct QaNextRoute {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ChatSourceReference>,
+}
+
+impl fmt::Debug for QaNextRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QaNextRoute(..)")
+    }
+}
+
+impl QaNextRoute {
+    /// Construct a route with a bounded display prompt and optional read binding.
+    pub fn new(
+        id: String,
+        prompt: String,
+        source: Option<ChatSourceReference>,
+    ) -> Result<Self, ChatInputError> {
+        let route = Self { id, prompt, source };
+        route.validate()?;
+        Ok(route)
+    }
+
+    /// Check the route's wire shape before retaining it with an answer.
+    pub fn validate(&self) -> Result<(), ChatInputError> {
+        if !request_id(&self.id) || !label(&self.prompt, QA_MAX_NEXT_PROMPT_BYTES) {
+            return Err(ChatInputError::InvalidNextRoute);
+        }
+        if let Some(source) = &self.source {
+            source.validate()?;
+            if !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness) {
+                return Err(ChatInputError::InvalidNextRoute);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The origin of a submitted follow-up. The server verifies the prompt and source.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaNextSelection {
+    pub turn_id: String,
+    pub route_id: String,
+}
+
+impl QaNextSelection {
+    fn validate(&self) -> Result<(), ChatInputError> {
+        if identity(&self.turn_id, MAX_ID_BYTES) && request_id(&self.route_id) {
+            Ok(())
+        } else {
+            Err(ChatInputError::InvalidNextRoute)
+        }
+    }
+}
+
 /// One question. The backend selects evidence and may receive a native Inbox observation.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -476,6 +545,9 @@ pub struct QaTurnRequest {
     /// The operator opened this job source from an Inbox notification.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub job_notification: bool,
+    /// A follow-up selected from a retained verified turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_route: Option<QaNextSelection>,
 }
 
 impl fmt::Debug for QaTurnRequest {
@@ -499,6 +571,7 @@ impl QaTurnRequest {
             source,
             inbox_notifications: None,
             job_notification: false,
+            next_route: None,
         };
         request.validate()?;
         Ok(request)
@@ -521,6 +594,17 @@ impl QaTurnRequest {
         Ok(self)
     }
 
+    /// Bind this exact displayed question and source to the route's originating turn.
+    pub fn with_next_route(
+        mut self,
+        turn_id: String,
+        route_id: String,
+    ) -> Result<Self, ChatInputError> {
+        self.next_route = Some(QaNextSelection { turn_id, route_id });
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Validate the shape and bounds before resolving evidence or reserving worker capacity.
     pub fn validate(&self) -> Result<(), ChatInputError> {
         if !request_id(&self.request_id) {
@@ -528,6 +612,12 @@ impl QaTurnRequest {
         }
         if let Some(source) = &self.source {
             source.validate()?;
+        }
+        if let Some(selection) = &self.next_route {
+            selection.validate()?;
+            if self.job_notification || self.inbox_notifications.is_some() {
+                return Err(ChatInputError::InvalidNextRoute);
+            }
         }
         if self.job_notification
             && self
@@ -794,6 +884,40 @@ pub enum QaTurnStage {
     Unknown,
 }
 
+/// The accepted GPT-2 planning summary and metrics for the same attempt.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct QaThinkingTrace {
+    pub text: String,
+    pub thinking_duration_ms: u64,
+    pub input_tokens: u16,
+    pub output_tokens: u16,
+}
+
+impl fmt::Debug for QaThinkingTrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QaThinkingTrace(..)")
+    }
+}
+
+impl QaThinkingTrace {
+    /// Package the already validated worker record for the Inbox transcript.
+    #[must_use]
+    pub fn new(
+        text: String,
+        thinking_duration_ms: u64,
+        input_tokens: u16,
+        output_tokens: u16,
+    ) -> Self {
+        Self {
+            text,
+            thinking_duration_ms,
+            input_tokens,
+            output_tokens,
+        }
+    }
+}
+
 /// The authoritative exchange and its highest committed event sequence.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
@@ -816,6 +940,12 @@ pub struct QaTurn {
     pub state: QaTurnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<QaTurnStage>,
+    /// Published with Writing once the GPT-2 plan is accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_trace: Option<QaThinkingTrace>,
+    /// Coordinator-only bindings used to recheck evidence permissions before publication.
+    #[serde(skip)]
+    pub thinking_sources: Vec<ChatSourceReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limitation: Option<QaTurnLimitation>,
     pub findings: Vec<QaFinding>,
@@ -825,6 +955,12 @@ pub struct QaTurn {
     pub conversation: Option<QaConversationReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<QaContextUsage>,
+    /// Actual output positions consumed by the negotiated Writing pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_output_tokens: Option<u16>,
+    /// Monotonic inference time for the negotiated Writing pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writing_duration_ms: Option<u64>,
     /// The verified generator that produced a nonzero context usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_target: Option<QaModelTarget>,
@@ -837,6 +973,9 @@ pub struct QaTurn {
     pub provisional_reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub related_activity: Option<QaRelatedActivity>,
+    /// Two distinct follow-up reads offered after an authorized verified reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_routes: Option<[QaNextRoute; 2]>,
     pub cursor: u64,
 }
 
@@ -863,16 +1002,21 @@ impl QaTurn {
             used_previous_exchange: false,
             state: QaTurnState::Queued,
             stage: None,
+            thinking_trace: None,
+            thinking_sources: Vec::new(),
             limitation: None,
             findings: Vec::new(),
             notice: None,
             conversation: None,
             context: None,
+            writing_output_tokens: None,
+            writing_duration_ms: None,
             model_target: None,
             model_generation: None,
             reply: None,
             provisional_reply: None,
             related_activity: None,
+            next_routes: None,
             cursor: 0,
         }
     }
@@ -886,6 +1030,9 @@ pub struct QaEvent {
     pub state: QaTurnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<QaTurnStage>,
+    /// Present only on the stage event that accepted this Thinking attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_trace: Option<QaThinkingTrace>,
     pub finding: Option<QaFinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provisional_delta: Option<String>,
@@ -899,6 +1046,7 @@ impl QaEvent {
             sequence,
             state,
             stage: None,
+            thinking_trace: None,
             finding,
             provisional_delta: None,
         }
@@ -1008,6 +1156,68 @@ mod tests {
             supplied[field] = serde_json::json!([]);
             assert!(serde_json::from_value::<QaTurnRequest>(supplied).is_err());
         }
+    }
+
+    #[test]
+    fn follow_up_selection_binds_only_a_turn_and_route_id() {
+        let ordinary = serde_json::json!({
+            "request_id": "request-1",
+            "context": {
+                "registration_id": "registration-1",
+                "expected_registration_revision": 1,
+                "expected_context_revision": 1,
+            },
+            "question": "What changed in the indexing job since the last check?",
+            "source": {"kind": "job", "id": "index-1"},
+        });
+        let request: QaTurnRequest = serde_json::from_value(ordinary.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&request).unwrap(), ordinary);
+        assert_eq!(
+            request
+                .clone()
+                .with_next_route("..".into(), "job-recheck".into())
+                .unwrap_err(),
+            ChatInputError::InvalidNextRoute
+        );
+        let selected = request
+            .with_next_route("qa-previous".into(), "job-recheck".into())
+            .unwrap();
+        let mut payload = serde_json::to_value(&selected).unwrap();
+        assert_eq!(
+            payload["next_route"],
+            serde_json::json!({"turn_id": "qa-previous", "route_id": "job-recheck"})
+        );
+        assert_eq!(
+            selected.with_job_notification().unwrap_err(),
+            ChatInputError::InvalidNextRoute
+        );
+        payload["next_route"]["evidence"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<QaTurnRequest>(payload).is_err());
+    }
+
+    #[test]
+    fn legacy_turns_and_settings_decode_without_thinking_or_routes() {
+        let legacy = serde_json::json!({
+            "turn_id": "qa-turn",
+            "request_id": "qa-request",
+            "question": "Which checks passed?",
+            "state": "queued",
+            "findings": [],
+            "cursor": 0,
+        });
+        let turn: QaTurn = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(turn.thinking_trace.is_none());
+        assert!(turn.next_routes.is_none());
+        assert_eq!(serde_json::to_value(turn).unwrap(), legacy);
+        let settings: QaSettings = serde_json::from_value(serde_json::json!({
+            "enabled": false,
+            "phase": "off",
+            "revision": 1,
+            "generation": 1,
+            "can_manage": true,
+        }))
+        .unwrap();
+        assert!(!settings.supports_next_routes);
     }
 
     #[test]

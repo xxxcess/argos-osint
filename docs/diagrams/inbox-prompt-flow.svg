@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 848 800" role="img" aria-labelledby="inbox-prompt-flow-title inbox-prompt-flow-desc">
   <title id="inbox-prompt-flow-title">Inbox prompt flow</title>
-  <desc id="inbox-prompt-flow-desc">The native composer submits a question through the Embedded companion's private Unix socket. Admission requires a ready generator, resolves the authorized focus and freezes fresh or recorded observations. A separate local journal supplies bounded historical evidence. The leased executor publishes Working and Thinking, then saves the selected plan and its instruction. During Writing, the negotiated generator uses approved options and can return provisional text. Publication verifies the reply under the active lease and revisions. Inbox recovers stages and replies by event cursor.</desc>
+  <desc id="inbox-prompt-flow-desc">The native composer submits a question through the Embedded companion's private Unix socket. Admission requires a ready generator, resolves the authorized focus and freezes fresh or recorded observations. A separate local journal supplies bounded historical evidence. The leased executor shows Queued and then Thinking on a resident GPT-2 worker. It saves the accepted trace and time with Writing. The same worker writes a verified reply from the accepted input. Publication verifies the reply under the active lease and revisions. Inbox recovers stages and replies by event cursor.</desc>
   <style>
     text{font-family:Geist,Arial,sans-serif;fill:#242424}
     .label{font-size:22px;font-weight:600}
@@ -50,15 +50,15 @@
   <g data-card="true">
     <rect x="288" y="260" width="536" height="104" rx="6" class="focus"/>
     <text x="308" y="288" class="label">Leased response planning</text>
-    <text x="308" y="312" class="note">Working while the executor prepares the turn</text>
-    <text x="308" y="334" class="note">Thinking while rules select evidence and guidance</text>
-    <text x="308" y="356" class="note">Save one accepted plan and its instruction</text>
+    <text x="308" y="312" class="note">Queued while the executor prepares the turn</text>
+    <text x="308" y="334" class="note">GPT-2 Thinking uses authorized evidence</text>
+    <text x="308" y="356" class="note">Commit the accepted trace and its elapsed time</text>
   </g>
   <g data-card="true">
     <rect x="288" y="400" width="536" height="108" rx="6" class="isolated"/>
     <text x="308" y="428" class="label">Writing in the sandboxed generator</text>
-    <text x="308" y="452" class="note">FLAN-T5 or GPT-2 uses approved response options</text>
-    <text x="308" y="474" class="note">Negotiated tokenizer window and plan fields</text>
+    <text x="308" y="452" class="note">The resident GPT-2 worker receives a fresh request</text>
+    <text x="308" y="474" class="note">Fit the accepted trace and whole evidence by token</text>
     <text x="308" y="496" class="note">Provisional text streams as ordered draft events</text>
   </g>
 
@@ -73,6 +73,6 @@
     <rect x="288" y="672" width="536" height="100" rx="6" class="node"/>
     <text x="308" y="700" class="label">Inbox transcript</text>
     <text x="308" y="724" class="note">Recover stage, draft or final turn by event cursor</text>
-    <text x="308" y="748" class="note">Browse retained exchanges and timestamped sources</text>
+    <text x="308" y="748" class="note">Open the timed trace, Sources or a verified Next link</text>
   </g>
 </svg>

@@ -11,7 +11,6 @@ use argos_osint_core::storage::jobs_view;
 use chrono::Utc;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
-use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaRelatedActivity;
 use fleetworks_contracts::chat::QaRelatedActivityRequest;
 use fleetworks_contracts::chat::QaRelationshipReason;
@@ -19,8 +18,6 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use tokio::time::Instant;
 
-use super::decision::DecisionChoice;
-use super::decision::DecisionMenu;
 use super::require;
 use super::storage_error;
 use super::QaTarget;
@@ -55,6 +52,31 @@ impl ActivityFact {
         }
         text
     }
+
+    pub(super) async fn read_failure_reason(
+        &mut self,
+        state: &ApiState,
+        context: &ResolvedRequest,
+        source: &ChatSourceReference,
+        deadline: Instant,
+    ) {
+        if self.status != "failed" || self.reason.is_some() {
+            return;
+        }
+        let read = crate::operational_logs::qa_job_memory_exhausted(state, context, &source.id);
+        if matches!(
+            tokio::time::timeout_at(
+                deadline.min(Instant::now() + Duration::from_millis(350)),
+                read
+            )
+            .await,
+            Ok(Ok(true))
+        ) {
+            self.reason = Some(Cow::Borrowed(
+                "The job log recorded worker memory exhaustion.",
+            ));
+        }
+    }
 }
 
 /// Retain only safe lifecycle and recorded, allowlisted stage reasons.
@@ -82,6 +104,48 @@ pub(super) async fn activity(
         }
     };
     Ok(activity_projection(&row.job, label))
+}
+
+/// Resolve an authorized index job or re-read the exact job from a verified earlier exchange.
+pub(super) async fn indexing_activity(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    previous: Option<&store::Observation>,
+    deadline: Instant,
+) -> Option<(ChatSourceReference, ActivityFact)> {
+    let check = ReadinessCheckId::ActorSearch;
+    let observed = async {
+        let source = if let Some(previous) = previous {
+            previous.source.clone()
+        } else {
+            let Some(QaRelatedActivity::Found { target, .. }) =
+                jobs_for_check(state, context, check.as_str()).await.ok()?
+            else {
+                return None;
+            };
+            target
+        };
+        let mut fact = activity(state, context, &source).await.ok()?;
+        if fact.check != Some(check) || fact.status == "unknown" {
+            return None;
+        }
+        // A historical job of the same operation alone cannot explain a live readiness check.
+        if previous.is_none()
+            && !matches!(
+                fact.status,
+                "queued" | "running" | "waiting to retry" | "reconciling"
+            )
+        {
+            return None;
+        }
+        fact.read_failure_reason(state, context, &source, deadline)
+            .await;
+        Some((source, fact))
+    };
+    tokio::time::timeout_at(deadline, observed)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn activity_projection(job: &JobRow, label: &'static str) -> ActivityFact {
@@ -219,9 +283,7 @@ pub(crate) async fn related_activity_request(
                     return Ok(QaRelatedActivity::TriageUnavailable);
                 };
                 if context.permits(Permission::ReadWorkstationActivity) {
-                    if let Some(related) =
-                        jobs_for_check(state, context, target, &setting, &source.id).await?
-                    {
+                    if let Some(related) = jobs_for_check(state, context, &source.id).await? {
                         return Ok(related);
                     }
                 }
@@ -249,20 +311,15 @@ pub(crate) async fn related_activity_request(
         }
     }
     let current = store::setting(&state.repo).await.map_err(storage_error)?;
-    if !current.enabled
-        || current.generation != setting.generation
-        || current.decision_generation != setting.decision_generation
-    {
+    if !current.enabled || current.generation != setting.generation {
         return Ok(QaRelatedActivity::TriageUnavailable);
     }
     Ok(result)
 }
 
-async fn jobs_for_check(
+pub(super) async fn jobs_for_check(
     state: &ApiState,
     context: &ResolvedRequest,
-    target: &QaTarget,
-    setting: &store::Setting,
     id: &str,
 ) -> Result<Option<QaRelatedActivity>, ApiError> {
     let Some((_, operation)) = OPERATIONS
@@ -295,53 +352,7 @@ async fn jobs_for_check(
     let row = match private.as_slice() {
         [] => return Ok(None),
         [row] => *row,
-        candidates => {
-            let Some(runtime) = target
-                .decision
-                .as_ref()
-                .filter(|_| setting.decision_preference != QaDecisionPreference::RulesOnly)
-            else {
-                return Ok(Some(QaRelatedActivity::TriageUnavailable));
-            };
-            let label = crate::workstation::qa_readiness_label(id).ok_or_else(crate::missing)?;
-            let menu = DecisionMenu {
-                task: super::decision::DecisionTask::RelatedActivity,
-                state: format!(
-                    "A workstation readiness notice needs relevant recorded activity for {label}."
-                ),
-                candidates: candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        let fact = activity_projection(&row.job, "This job");
-                        format!(
-                            "Job {} in newest-first order. {}",
-                            index + 1,
-                            fact.explanation()
-                        )
-                    })
-                    .collect(),
-            };
-            match runtime
-                .score(
-                    setting.decision_preference,
-                    setting.decision_generation,
-                    menu,
-                )
-                .await
-            {
-                DecisionChoice::Candidate(index) => {
-                    let Some(row) = candidates.get(index) else {
-                        return Ok(Some(QaRelatedActivity::TriageUnavailable));
-                    };
-                    *row
-                }
-                DecisionChoice::Abstain => return Ok(Some(QaRelatedActivity::NoRelatedActivity)),
-                DecisionChoice::Unavailable => {
-                    return Ok(Some(QaRelatedActivity::TriageUnavailable))
-                }
-            }
-        }
+        _ => return Ok(Some(QaRelatedActivity::TriageUnavailable)),
     };
     let target = ChatSourceReference::new(ChatSourceKind::Job, row.job.id.clone())
         .map_err(|_| crate::bad())?;

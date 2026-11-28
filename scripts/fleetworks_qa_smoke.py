@@ -27,7 +27,11 @@ import fleetworks_qa_pack as pack
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"answered", "insufficient_context", "canceled", "failed"}
 SUMMARY_QUESTION = "What is the current workstation readiness?"
-CONTEXT_WINDOW_TOKENS = 896
+DEFAULT_INFERENCE_PROFILE = {
+    "thinking_input_target": 512, "thinking_input_max": 800,
+    "writing_input_target": 512, "writing_input_max": 800,
+    "trace_target": 64, "trace_max": 96,
+}
 FIXTURE_MODEL_MEMORY_MIB = 2048
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DIAGNOSTIC = re.compile(r'\b(qa_(?:warm|replica|queue|turn|settings)_stage)="?([a-z0-9_]{1,40})\b')
@@ -171,24 +175,71 @@ def cited_finding(turn, kind, source_id, *, count=1):
     return finding
 
 
-def require_context(turn, *, window=CONTEXT_WINDOW_TOKENS):
+def checked_inference_profile(overrides):
+    require(isinstance(overrides, dict) and overrides.keys() <= DEFAULT_INFERENCE_PROFILE.keys(),
+            "Unknown GPT-2 inference profile setting")
+    require(all(type(value) is int for value in overrides.values()),
+            "GPT-2 inference profile settings must be integers")
+    profile = {**DEFAULT_INFERENCE_PROFILE, **overrides}
+    for stage in ("thinking", "writing"):
+        require(0 < profile[f"{stage}_input_target"] <= profile[f"{stage}_input_max"] <= 800,
+                f"Invalid GPT-2 {stage} input budget")
+    require(0 < profile["trace_target"] <= profile["trace_max"] <= 96
+            and profile["trace_max"] < profile["writing_input_max"]
+            and profile["thinking_input_max"] + profile["trace_max"] < 1024
+            and profile["writing_input_max"] + 128 < 1024,
+            "Invalid GPT-2 trace or position budget")
+    return profile
+
+
+def require_context(turn, *, profile=DEFAULT_INFERENCE_PROFILE):
     usage = turn.get("context")
-    require(isinstance(usage, dict) and usage.get("window_tokens") == window,
+    windows_allowed = {profile["writing_input_target"], profile["writing_input_max"]}
+    require(isinstance(usage, dict) and usage.get("window_tokens") in windows_allowed,
             "terminal turn lacks its model context window")
     peak = usage.get("peak_input_tokens")
     windows = usage.get("model_windows")
     require(type(peak) is int and type(windows) is int
-            and 0 < peak <= window and 0 < windows <= 48,
+            and 0 < peak <= usage["window_tokens"] and 0 < windows <= 48,
             "terminal turn has incorrect model context usage")
     return usage
 
 
-def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational"):
+def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
+    usage = require_context(turn, profile=profile)
+    trace = turn.get("thinking_trace")
+    require(turn.get("model_target") == "gpt2-small" and isinstance(trace, dict)
+            and isinstance(trace.get("text"), str) and trace["text"].strip(),
+            "verified GPT-2 Small turn omitted its accepted trace")
+    thinking_input = trace.get("input_tokens")
+    trace_tokens = trace.get("output_tokens")
+    writing_tokens = turn.get("writing_output_tokens")
+    require(type(thinking_input) is int and 0 < thinking_input <= profile["thinking_input_max"]
+            and type(trace_tokens) is int and 0 < trace_tokens <= profile["trace_max"]
+            and thinking_input + trace_tokens < 1024
+            and type(writing_tokens) is int and 0 < writing_tokens <= 128
+            and usage["peak_input_tokens"] + writing_tokens < 1024,
+            "GPT-2 pass token counts exceed the runtime profile")
+    require(type(trace.get("thinking_duration_ms")) is int and trace["thinking_duration_ms"] >= 0
+            and type(turn.get("writing_duration_ms")) is int and turn["writing_duration_ms"] >= 0
+            and trace["thinking_duration_ms"] <= turn["response_time_ms"],
+            "GPT-2 timing did not identify the accepted planning attempt")
+    trace_events = [event for event in events if event.get("thinking_trace")]
+    require(len(trace_events) == 1 and trace_events[0]["state"] == "running"
+            and trace_events[0]["stage"] == "writing" and trace_events[0]["thinking_trace"] == trace,
+            "the accepted trace and timing did not commit with Writing")
+    return trace
+
+
+def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational",
+                 next_route=None, profile=DEFAULT_INFERENCE_PROFILE):
     payload = {"request_id": f"inbox-qa-smoke-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
     if inbox_notifications is not None:
         payload["inbox_notifications"] = inbox_notifications
+    if next_route is not None:
+        payload["next_route"] = next_route
     accepted = request("turns", payload, expected=(200, 201, 202))
     query = {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
     accepted = until(lambda: request("events", query=query)["turn"],
@@ -200,10 +251,11 @@ def settled_turn(request, context, case, question, *, source=None, inbox_notific
             f"{case} did not match the expected grounding scope")
     require(type(accepted.get("response_time_ms")) is int and accepted["response_time_ms"] >= 0,
             f"{case} terminal turn omitted its response duration")
-    usage = require_context(accepted)
+    usage = require_context(accepted, profile=profile)
     require(usage["model_windows"] == 1 and accepted.get("model_target") and accepted.get("model_generation"),
             f"{case} did not use one input window on its selected generator")
     page = request("events", query=query)
+    require_two_pass(accepted, page["events"], profile=profile)
     require(page["turn"] == accepted and not page["gap"], f"{case} admission differed from its event snapshot")
     require(not accepted.get("provisional_reply") and not any(event.get("provisional_delta") for event in page["events"]),
             f"{case} retained provisional text after the terminal event")
@@ -497,6 +549,10 @@ def exercise(request, registration, model, readiness, running_jobs):
     require(terminal_events == 1 and snapshot["cursor"] == cursor, "terminal delivery was not exactly once")
     require(snapshot["state"] == "answered" and first_finding_ms is not None and not snapshot.get("provisional_reply"),
             "real local checkpoint did not seal a cited answer")
+    first_events = request("events", query={"turn_id": turn_id, "after": 0, "wait_seconds": 0})["events"]
+    first_trace = require_two_pass(snapshot, first_events)
+    require(list(dict.fromkeys(event["stage"] for event in first_events if "stage" in event))
+            == ["working", "thinking", "writing"], "the packaged default turn skipped an execution stage")
     model_context = require_context(snapshot)
     require(model_context["model_windows"] == 1, "operational reply did not use a single model input window")
     require(1 <= len(snapshot["findings"]) <= 3, "QA finding count exceeds its contract")
@@ -513,7 +569,12 @@ def exercise(request, registration, model, readiness, running_jobs):
     require(readiness(), "ordinary readiness failed after QA inference")
     print(json.dumps({"qa_smoke_stage": "first_turn_answered", "model_warm_ms": ready_ms,
                       "admission_ms": admission_ms, "first_cited_finding_ms": first_finding_ms,
-                      "completion_ms": completed_ms, "warm_model_rss_bytes": worker_rss_bytes}),
+                      "completion_ms": completed_ms, "warm_model_rss_bytes": worker_rss_bytes,
+                      "thinking_ms": first_trace["thinking_duration_ms"],
+                      "thinking_input_tokens": first_trace["input_tokens"],
+                      "thinking_output_tokens": first_trace["output_tokens"],
+                      "writing_input_tokens": model_context["peak_input_tokens"],
+                      "writing_output_tokens": snapshot["writing_output_tokens"]}),
           file=sys.stderr)
 
     follow_up = request("turns", {**turn, "request_id": "inbox-qa-smoke-2"}, expected=(200, 201, 202))
@@ -523,7 +584,8 @@ def exercise(request, registration, model, readiness, running_jobs):
         lambda: request("events", query={"turn_id": follow_up_id, "after": 0, "wait_seconds": 0})["turn"],
         lambda value: value["state"] in TERMINAL, "fresh-evidence turn did not finish")
     require(next_turn["state"] == "answered" and next_turn["findings"], "fresh evidence did not support the follow-up")
-    require_context(next_turn)
+    next_events = request("events", query={"turn_id": follow_up_id, "after": 0, "wait_seconds": 0})["events"]
+    require_two_pass(next_turn, next_events)
 
     def observed(finding):
         return datetime.fromisoformat(finding["observed_at"].replace("Z", "+00:00"))
@@ -1434,9 +1496,10 @@ def run_catalog(args):
 
 @contextmanager
 def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
-                        isolated_root=None):
+                        isolated_root=None, inference_profile=None):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
-                                       qa_memory_mib=qa_memory_mib, isolated_root=isolated_root)
+                                       qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
+                                       qa_inference_profile=inference_profile)
     try:
         session.hello()
         ensured, _ = session.request_json({"op": "registration_ensure", "args": {
@@ -1537,23 +1600,63 @@ def exercise_contextual_status(request, context):
             "The generator could not report the previous answer from retained context")
 
 
-def verify_explicit_base_unavailable(request, registration, model, reason, *, enable=False):
-    context = authorize(registration)
-    updated = select_generator(request, context, "flan_t5_base", enable=enable)
-    unavailable = until(lambda: request("settings"),
-                        lambda settings: settings["generation"] == updated["generation"]
-                        and settings["generator"]["phase"] == "unavailable",
-                        "Explicit Base did not settle with its own startup failure", timeout=110)
-    generator = unavailable["generator"]
-    require(generator["preference"] == "flan_t5_base" and generator.get("effective") is None
-            and generator["reason"] == reason and not model(),
-            "Explicit Base was replaced by Small or reported the wrong availability reason")
-    latest = request("latest")
-    request("turns", {"request_id": f"explicit-base-{reason}", "context": context,
-                      "question": "What is the current memory usage?"}, expected=503)
-    require(request("latest") == latest,
-            "An unavailable generator modified history when rejecting a new question")
-    stop_model(request, registration, model, unavailable)
+def exercise_readiness_routes(request, context):
+    def open_routes(case):
+        turn = settled_turn(request, context, case, "Why isn't actor search ready?")
+        require(all(finding["source"] == {"kind": "readiness", "id": "actor_search"}
+                    for finding in turn["findings"])
+                and "the cause of search unavailability remains unconfirmed" in turn["reply"].casefold(),
+                "an empty workstation invented an indexing job or its cause")
+        routes = turn.get("next_routes")
+        require(isinstance(routes, list) and [route["id"] for route in routes]
+                == ["refresh-actor-search", "index-history"],
+                "actor search reply omitted its distinct readiness and journal routes")
+        return turn, routes
+
+    original, routes = open_routes("actor-search-diagnostic")
+    refresh = routes[0]
+    route = {"turn_id": original["turn_id"], "route_id": refresh["id"]}
+    request("turns", {"request_id": "forged-index-route", "context": context,
+                      "question": "Different question", "source": refresh["source"], "next_route": route},
+            expected=404)
+    refreshed = settled_turn(request, context, "actor-search-fresh", refresh["prompt"],
+                             source=refresh["source"], next_route=route)
+    require(datetime.fromisoformat(refreshed["findings"][0]["observed_at"])
+            > datetime.fromisoformat(original["findings"][0]["observed_at"]),
+            "Next readiness reused the previous observation")
+    original, routes = open_routes("actor-search-diagnostic-history")
+    history = routes[1]
+    recorded = settled_turn(request, context, "actor-search-scoped-history", history["prompt"],
+                            source=history["source"],
+                            next_route={"turn_id": original["turn_id"], "route_id": history["id"]})
+    require(any(finding.get("provenance", {}).get("kind") == "historical"
+                for finding in recorded["findings"]),
+            "Next index-history did not use scoped journal evidence")
+    quiet = settled_turn(request, context, "actor-search-no-suggestions",
+                         "Why isn't actor search ready? No suggestions.")
+    require(not quiet.get("next_routes"), "No suggestions retained Next links")
+
+
+def verify_profile_override(binary, state):
+    profile = checked_inference_profile({
+        "thinking_input_target": 416, "thinking_input_max": 416,
+        "writing_input_target": 432, "writing_input_max": 432,
+        "trace_target": 48, "trace_max": 48,
+    })
+    with embedded_qa_session(binary, state, inference_profile=profile) as (session, registration, request):
+        context = authorize(registration)
+        before = request("settings")
+        updated = request("settings", {"context": context, "expected_revision": before["revision"],
+                                       "enabled": True})
+        ready = ready_model(request, "gpt2-small", updated=updated)
+        reply = settled_turn(request, context, "profile-override", "hi", mode="dialogue", profile=profile)
+        require(reply["context"]["window_tokens"] == profile["writing_input_target"],
+                "the actual Writing pass skipped the profile override")
+        stop_model(request, registration, lambda: embedded_tree(session.proc.pid), ready)
+        return {"profile": profile, "thinking": reply["thinking_trace"]["input_tokens"],
+                "trace_tokens": reply["thinking_trace"]["output_tokens"],
+                "writing": reply["context"]["peak_input_tokens"],
+                "writing_output_tokens": reply["writing_output_tokens"]}
 
 
 def named_default_startup(args, binary, digests):
@@ -1604,23 +1707,23 @@ def named_default_startup(args, binary, digests):
                 updated = request("settings", {"context": context, "expected_revision": ready["revision"],
                                                "decision_preference": preference})
                 ready = request("settings")
-                decision = ready["decision"]
-                require(decision["preference"] == preference and decision["effective"] == "rules_only"
-                        and decision.get("reason") == (None if preference == "rules_only" else "awaiting_qualification")
+                require("decision" not in ready and ready.get("supports_next_routes") is True
                         and updated["generation"] == explicit_answer["model_generation"]
                         and ready["generator"]["effective"] == "gpt2-small" and model() == [gpt_worker],
-                        "Changing Decision displaced the generator or activated an unqualified scorer")
+                        "A legacy Decision preference changed the active worker or its settings")
 
-            still_warm = settled_turn(request, context, "decision-changes-kept-generator", "hi", mode="dialogue")
+            still_warm = settled_turn(request, context, "legacy-settings-kept-generator", "hi", mode="dialogue")
             require(still_warm["model_generation"] == explicit_answer["model_generation"]
-                    and model() == [gpt_worker],
-                    "The generator failed to complete a turn on its existing worker after Decision edits")
+                    and model() == [gpt_worker]
+                    and still_warm["thinking_trace"]["input_tokens"] <= 512
+                    and still_warm["thinking_trace"]["output_tokens"] <= 64
+                    and still_warm["context"]["window_tokens"] == 512,
+                    "The ordinary strict turn missed the built-in Thinking and Writing budgets")
 
             exercise_contextual_status(request, context)
-            verify_explicit_base_unavailable(request, registration, model, "model_provision_failed")
-        return {"selected_model": "gpt2-small",
-                "grounded_answer": True, "explicit_gpt_worker": True,
-                "decision_changes_kept_generator": True, "base_provision_error_preserved": True,
+            exercise_readiness_routes(request, context)
+        return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
+                "legacy_settings_kept_generator": True, "typed_next_routes": True,
                 "contextual_status_used_generator": True}
 
 
@@ -1663,11 +1766,9 @@ def run_embedded(args):
                             f"Embedded did not expose the advisory {stage} installer stage")
             require(not request("settings").get("startup_stage"), "Installer progress lingered after its producer exited")
             result = exercise(request, registration, model, readiness, running_jobs)
-            if linux:
-                verify_explicit_base_unavailable(request, registration, model, "insufficient_resources", enable=True)
-                result["explicit_base_memory_admission"] = "insufficient_resources"
             result["installer_stages"] = ["downloading_pack", "verifying_pack"]
             attestation = session.transport_attestation
+        result["profile_override"] = verify_profile_override(binary, state)
 
     if linux:
         result["named_default_startup"] = named_default_startup(args, binary, digests)

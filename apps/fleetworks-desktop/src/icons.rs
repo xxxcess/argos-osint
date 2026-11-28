@@ -156,6 +156,20 @@ pub static SOURCES: Icon = Icon {
     body: r#"<path d="M11 4.6h1.1c.8 0 1.4.6 1.4 1.4v6.1c0 .8-.6 1.4-1.4 1.4H7.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><rect x="2.5" y="2.5" width="8.5" height="9.2" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5 5.5h3.5M5 8.4h2.4" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
 
+/// A completed Assistant planning pass.
+pub static THINKING: Icon = Icon {
+    name: "fw-thinking",
+    view: 16.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4a2.05 2.05 0 0 0-4.1 0v.4a2.35 2.35 0 0 0-1.3 3.85 2.4 2.4 0 0 0 1.65 4.1A1.9 1.9 0 0 0 8 12V4Zm0 0a2.05 2.05 0 0 1 4.1 0v.4a2.35 2.35 0 0 1 1.3 3.85 2.4 2.4 0 0 1-1.65 4.1A1.9 1.9 0 0 1 8 12"/><path d="M3.9 4.4c.65.1 1.12.45 1.38.98m-2.68 2.87c.46-.34.98-.5 1.57-.46M12.1 4.4c-.65.1-1.12.45-1.38.98m2.68 2.87c-.46-.34-.98-.5-1.57-.46"/></g>"#,
+};
+
+/// Return to the previous view.
+pub static ARROW_LEFT: Icon = Icon {
+    name: "fw-arrow-left",
+    view: 16.0,
+    body: r#"<path d="M12.75 8h-9.5m4.25-4.25L3.25 8l4.25 4.25" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Elapsed response time.
 pub static STOPWATCH: Icon = Icon {
     name: "fw-stopwatch",

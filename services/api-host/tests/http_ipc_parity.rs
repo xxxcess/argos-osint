@@ -64,7 +64,6 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::ChatTurnAck;
 use fleetworks_contracts::chat::QaCancelRequest;
-use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
 use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaGeneratorPreference;
@@ -1529,10 +1528,7 @@ async fn run_shared_flow(
             QaGeneratorPreference::Gpt2Small,
             "A fresh Embedded registration uses the default GPT-2 Small preference"
         );
-        assert_eq!(
-            qa_settings.decision.unwrap().preference,
-            QaDecisionPreference::RulesOnly
-        );
+        assert!(qa_settings.decision.is_none() && qa_settings.supports_next_routes);
         assert_eq!(
             client
                 .qa_related_activity(&related)
@@ -1642,38 +1638,25 @@ async fn run_shared_flow(
             .is_none());
         assert!(client.qa_history().await.expect("read history").is_empty());
 
-        let julia_update = QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
-            .with_decision_preference(QaDecisionPreference::Julia1Q8);
-        let julia = client
-            .update_qa_settings(&julia_update)
-            .await
-            .expect("retain Julia preference without an eligible pack");
-        let decision = julia.decision.unwrap();
-        assert_eq!(decision.preference, QaDecisionPreference::Julia1Q8);
-        assert_eq!(decision.effective, QaDecisionPreference::RulesOnly);
-        assert_eq!(
-            decision.reason,
-            Some(QaDecisionAvailabilityReason::AwaitingQualification)
-        );
-        assert_eq!(
-            julia.generation, enabled.generation,
-            "decision save retains the active generator generation"
-        );
-        assert_eq!(
-            client.update_qa_settings(&julia_update).await.unwrap_err(),
-            ClientError::Status(409),
-        );
-        let same = client
-            .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), julia.revision)
-                    .with_decision_preference(QaDecisionPreference::Julia1Q8),
-            )
-            .await
-            .expect("save unchanged authoritative preference");
-        assert_eq!(same.revision, julia.revision);
+        for obsolete in [
+            QaDecisionPreference::Julia1Q8,
+            QaDecisionPreference::VllmD3EdgeQ8,
+            QaDecisionPreference::RulesOnly,
+        ] {
+            let unchanged = client
+                .update_qa_settings(
+                    &QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
+                        .with_decision_preference(obsolete),
+                )
+                .await
+                .expect("accept the obsolete preference shape");
+            assert!(unchanged.decision.is_none());
+            assert_eq!(unchanged.generation, enabled.generation);
+            assert_eq!(unchanged.revision, enabled.revision);
+        }
         let small = client
             .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), same.revision)
+                &QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
                     .with_generator_preference(QaGeneratorPreference::FlanT5Small),
             )
             .await
@@ -1682,11 +1665,8 @@ async fn run_shared_flow(
             small.generator.unwrap().preference,
             QaGeneratorPreference::FlanT5Small
         );
-        assert_eq!(
-            small.decision.unwrap().preference,
-            QaDecisionPreference::Julia1Q8
-        );
-        assert!(small.generation > same.generation);
+        assert!(small.decision.is_none());
+        assert!(small.generation > enabled.generation);
         assert!(client
             .qa_history()
             .await
@@ -1730,25 +1710,10 @@ async fn run_shared_flow(
             QaGeneratorPreference::FlanT5Base
         );
         assert!(base.generation > previous.generation);
-        let edge = client
-            .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), base.revision)
-                    .with_decision_preference(QaDecisionPreference::VllmD3EdgeQ8),
-            )
-            .await
-            .expect("retain d3-edge preference without an eligible pack");
-        let decision = edge.decision.unwrap();
-        assert_eq!(decision.preference, QaDecisionPreference::VllmD3EdgeQ8);
-        assert_eq!(decision.effective, QaDecisionPreference::RulesOnly);
-        assert_eq!(
-            decision.reason,
-            Some(QaDecisionAvailabilityReason::AwaitingQualification)
-        );
-        assert_eq!(edge.generation, base.generation);
         let off = client
             .update_qa_settings(&QaSettingsUpdate::new(
                 qa_context.clone(),
-                edge.revision,
+                base.revision,
                 false,
             ))
             .await
@@ -1758,10 +1723,7 @@ async fn run_shared_flow(
             off.generator.unwrap().preference,
             QaGeneratorPreference::FlanT5Base
         );
-        assert_eq!(
-            off.decision.unwrap().preference,
-            QaDecisionPreference::VllmD3EdgeQ8
-        );
+        assert!(off.decision.is_none());
         assert!(client
             .qa_history()
             .await
@@ -2202,10 +2164,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         restarted_qa.generator.unwrap().preference,
         QaGeneratorPreference::FlanT5Base
     );
-    assert_eq!(
-        restarted_qa.decision.unwrap().preference,
-        QaDecisionPreference::VllmD3EdgeQ8
-    );
+    assert!(restarted_qa.decision.is_none());
 
     let restarted_readiness = ipc_client2
         .workstation_readiness()

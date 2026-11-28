@@ -52,6 +52,19 @@ pub(super) fn has_explanation(fact: &HealthFact) -> bool {
     fact.reason.is_some() || guidance(fact).is_some()
 }
 
+pub(super) fn diagnostic_answer(fact: &HealthFact) -> String {
+    let mut answer = self::answer(fact);
+    if fact.id == ReadinessCheckId::ActorSearch.as_str()
+        && matches!(
+            fact.status.as_str(),
+            "not ready" | "not_ready" | "failed" | "running" | "degraded"
+        )
+    {
+        answer.push_str(" The cause of search unavailability remains unconfirmed.");
+    }
+    answer
+}
+
 /// Only observed readiness states that can be compared across samples.
 pub(super) fn comparison_state(fact: &HealthFact) -> Option<&'static str> {
     Some(match fact.status.as_str() {

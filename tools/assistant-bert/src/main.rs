@@ -61,6 +61,7 @@ use protocol::QA_CONTEXT_WINDOW_TOKENS;
 use protocol::QA_DECODED_CLARIFICATION_ENV;
 use protocol::QA_DIALOGUE_ENV;
 use protocol::QA_GENERAL_DIALOGUE_ENV;
+use protocol::QA_GPT2_POSITIONS;
 use protocol::QA_JOB_LOG_CONTEXT_ENV;
 use protocol::QA_LEGACY_STREAMING_WINDOW_TOKENS;
 use protocol::QA_MAX_FINDINGS;
@@ -72,6 +73,7 @@ use protocol::QA_MODEL_REVISION;
 use protocol::QA_MODEL_TARGET_ENV;
 use protocol::QA_RESPONSE_PLAN_ENV;
 use protocol::QA_STREAMING_ENV;
+use protocol::QA_TWO_PASS_ENV;
 use protocol::QA_WORKER_PROTOCOL;
 
 const MAX_QUERY_TOKENS: usize = 96;
@@ -273,7 +275,13 @@ impl ResidentModel {
         draft: &mut impl FnMut(&str) -> Result<()>,
     ) -> DialogueResult {
         let skipped = DialogueResult {
-            context: Some(QaContextUsage::new(request.window_tokens, 0, 0)),
+            context: Some(QaContextUsage::new(
+                request.writing.map_or(request.window_tokens, |writing| {
+                    writing.thinking.profile.writing_input_max
+                }),
+                0,
+                0,
+            )),
             ..DialogueResult::default()
         };
         let Some(dir) = dir else {
@@ -305,10 +313,17 @@ impl ResidentModel {
             Ok(Ok(Some(dialogue::Generation::Decoded {
                 window_tokens,
                 input_tokens,
+                output_tokens,
+                writing_duration_ms,
                 reply,
             }))) => DialogueResult {
                 reply,
-                context: Some(QaContextUsage::new(window_tokens, input_tokens, 1)),
+                context: Some({
+                    let usage = QaContextUsage::new(window_tokens, input_tokens, 1);
+                    writing_duration_ms.map_or(usage, |duration| {
+                        usage.with_writing_metrics(output_tokens, duration)
+                    })
+                }),
                 input_too_large: false,
             },
             Ok(Ok(None)) => skipped,
@@ -677,6 +692,7 @@ enum GeneralSupport {
     Disabled,
     Dialogue,
     JobLogs,
+    TwoPass,
 }
 
 fn ready(
@@ -691,6 +707,13 @@ fn ready(
     let model_revision = model_revision.into();
     if dialogue && streaming && response_plan {
         match general_support {
+            GeneralSupport::TwoPass => {
+                return QaWorkerReply::ReadyWithTwoPass {
+                    protocol: QA_WORKER_PROTOCOL,
+                    model_revision,
+                    position_tokens: QA_GPT2_POSITIONS,
+                }
+            }
             GeneralSupport::JobLogs => {
                 return QaWorkerReply::ReadyWithJobLogContext {
                     protocol: QA_WORKER_PROTOCOL,
@@ -771,11 +794,6 @@ pub(crate) fn run(
         && env::var_os(QA_GENERAL_DIALOGUE_ENV).as_deref() == Some("1".as_ref());
     let job_log_context =
         general_dialogue && env::var_os(QA_JOB_LOG_CONTEXT_ENV).as_deref() == Some("1".as_ref());
-    let general_support = match (general_dialogue, job_log_context) {
-        (true, true) => GeneralSupport::JobLogs,
-        (true, false) => GeneralSupport::Dialogue,
-        _ => GeneralSupport::Disabled,
-    };
     let target = match env::var_os(QA_MODEL_TARGET_ENV) {
         None => QaModelTarget::default(),
         Some(value) => value
@@ -814,6 +832,19 @@ pub(crate) fn run(
             return Err(anyhow!("QA model process panicked during startup"));
         }
     };
+    let two_pass = job_log_context
+        && target.is_gpt2()
+        && matches!(&model, ResidentModel::Dialogue(_))
+        && env::var_os(QA_TWO_PASS_ENV).as_deref() == Some("1".as_ref());
+    let general_support = if two_pass {
+        GeneralSupport::TwoPass
+    } else if job_log_context {
+        GeneralSupport::JobLogs
+    } else if general_dialogue {
+        GeneralSupport::Dialogue
+    } else {
+        GeneralSupport::Disabled
+    };
     send(
         ready(
             generator_dir.is_some(),
@@ -843,12 +874,39 @@ pub(crate) fn run(
                 ),
                 None,
             )?,
+            QaWorkerCommand::Think { request, profile } => {
+                ensure!(two_pass, "QA two-pass support was not negotiated");
+                request.validate()?;
+                profile.validate()?;
+                ensure!(
+                    request.thinking.is_none() && request.plan.is_some(),
+                    "QA Thinking requires an eligible plan"
+                );
+                let ResidentModel::Dialogue(generator) = &model else {
+                    return Err(anyhow!("QA Thinking requires a resident generator"));
+                };
+                let record = dialogue::think(generator, &request, profile, &stopping)?;
+                if !stopping.load(Ordering::Acquire) {
+                    send(
+                        QaWorkerReply::Thinking {
+                            turn_id: request.turn_id,
+                            snapshot_id: request.snapshot_id,
+                            record,
+                        },
+                        None,
+                    )?;
+                }
+            }
             QaWorkerCommand::Ask { request } => {
                 let request = *request;
                 request.validate()?;
                 ensure!(
                     request.plan.is_none() || response_plan,
                     "QA response plan support was not negotiated"
+                );
+                ensure!(
+                    request.thinking.is_some() == two_pass,
+                    "QA Writing requires an accepted decision record"
                 );
                 let kind = request.dialogue.as_ref().map(|dialogue| dialogue.kind);
                 ensure!(
@@ -873,6 +931,12 @@ pub(crate) fn run(
                             dialogue,
                             passages: &request.passages,
                             plan: request.plan.as_ref(),
+                            writing: request.thinking.as_ref().map(|thinking| {
+                                dialogue::WritingInput {
+                                    thinking,
+                                    previous_exchange: request.previous_exchange.as_ref(),
+                                }
+                            }),
                             decoded_clarification,
                         },
                         report_context,

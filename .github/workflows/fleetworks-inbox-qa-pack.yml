@@ -173,7 +173,7 @@ jobs:
           evidence="$RUNNER_TEMP/inbox-qa-model-proof"
           mkdir -p "$evidence"
           receipt="$RUNNER_TEMP/inbox-qa-pack/digests.json"
-          cp "$receipt" "$evidence/flan-t5-small.json"
+          cp "$receipt" "$evidence/gpt2-small.json"
           manifest="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' "$receipt")"
           python3 -B scripts/fleetworks_qa_ci.py probe --target "$QA_TARGET" --chat-model flan-t5-base \
             --runtime "$output/installed" --manifest-sha256 "$manifest" > "$evidence/flan-t5-base.json"

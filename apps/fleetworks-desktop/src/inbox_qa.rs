@@ -2039,6 +2039,10 @@ fn context_dial(label: &'static str, usage: Option<QaContextUsage>, kit: &Kit) -
         } else {
             format!("{used} of {capacity} tokens, {percentage} peak usage")
         };
+        // The Linux accessibility bridge announces a meter's name and
+        // description even on builds that omit its numeric Value interface.
+        #[cfg(target_os = "linux")]
+        let row = row.description(format!("{used} of {capacity} tokens"));
         (
             row.role("meter")
                 .label(label)
@@ -2782,6 +2786,10 @@ mod tests {
         assert!(tree
             .to_string()
             .contains(&format!("{input} of {window} tokens")));
+        #[cfg(target_os = "linux")]
+        assert!(tree
+            .to_string()
+            .contains(&format!("\"description\":\"{input} of {window} tokens\"")));
         let count = format!("{input}/{window}");
         let elements = runtime.elements();
         assert!(elements.iter().any(|element| {

@@ -164,6 +164,8 @@ def retain_focus_diagnostics(app, registry, atspi, output, error):
                 flags = {name: state.contains(value) for name, value in states.items()}
                 row = {"depth": depth, "id": (node.get_accessible_id() or "")[:96], "role": node.getRoleName(),
                        "name": (node.name or "")[:120], "states": flags, "bounds": screen_bounds(node, atspi)}
+                if row["id"] == CONTEXT_METER:
+                    row["description"] = (node.description or "")[:120]
                 if flags["editable"] and (flags["focused"] or row["name"] == COMPOSER_LABEL):
                     edit = query_text(node)
                     row["text_interface"] = edit is not None
@@ -748,8 +750,14 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     def context_usage(node, label):
         if screen_bounds(node, atspi) is None or node.name != label:
             return None
-        value = node.queryValue()
-        used, window = value.currentValue, value.maximumValue
+        try:
+            value = node.queryValue()
+            used, window = value.currentValue, value.maximumValue
+        except NotImplementedError:
+            count = re.fullmatch(r"(\d+) of (\d+) tokens", node.description or "")
+            if count is None:
+                return None
+            used, window = map(int, count.groups())
         require(window in (512, 800) and 0 < used <= window and int(used) == used,
                 f"{label} has invalid usage {used} of {window} tokens")
         return {"input_tokens": int(used), "window_tokens": int(window)}

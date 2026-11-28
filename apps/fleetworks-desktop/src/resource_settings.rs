@@ -243,10 +243,7 @@ impl State {
         match result {
             Ok(preferences) => settings.preferences = Load::Ready(preferences),
             Err(()) if settings.saving => settings.save_failed = true,
-            Err(()) => {
-                settings.preferences =
-                    Load::Failed("Resource preferences could not be loaded.".into())
-            }
+            Err(()) => settings.preferences = Load::Failed("Could not load limits.".into()),
         }
         settings.saving = false;
     }

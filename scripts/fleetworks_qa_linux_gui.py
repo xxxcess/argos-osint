@@ -392,7 +392,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button("open-workstation-settings")
     button("settings-category-connection", "Connection")
     button("inbox-qa-toggle", "Turn On")
-    button("settings-close", "Close Settings")
+    button("close", "Close")
+    wait_for(lambda: find("workstation-settings-dialog") is None, app, "Settings dismissed", timeout=4)
 
     def shown_drawer():
         drawer = find(DRAWER)

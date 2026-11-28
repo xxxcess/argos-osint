@@ -32,32 +32,24 @@ pub(crate) enum SettingsSection {
     General,
     Resources,
     Connection,
-    Models,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [
-        Self::General,
-        Self::Connection,
-        Self::Resources,
-        Self::Models,
-    ];
+    const ALL: [Self; 3] = [Self::General, Self::Connection, Self::Resources];
 
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Resources => "Resources",
             Self::Connection => "Connection",
-            Self::Models => "Models",
         }
     }
 
-    fn summary(self) -> &'static str {
+    fn summary(self) -> Option<&'static str> {
         match self {
-            Self::General => "About and workstation readiness",
-            Self::Resources => "Backend resource limits",
-            Self::Connection => "Backend setup and pairing",
-            Self::Models => "Model routes and provider accounts",
+            Self::General => Some("About and workstation readiness"),
+            Self::Resources => None,
+            Self::Connection => Some("Backend setup and pairing"),
         }
     }
 }
@@ -165,23 +157,14 @@ fn setting_group(title: &str, body: El, preferences: ViewPreferences, kit: &Kit)
         ))
 }
 
-fn destination_action(
-    label: &'static str,
-    key: &'static str,
-    destination: Page,
-    disabled: bool,
-    state: &State,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
+fn readiness_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
-    ActionButton::new(label)
-        .key(key)
+    ActionButton::new("Open")
+        .key("settings-readiness-open")
         .finish(MetalFinish::ObsidianPill)
-        .disabled(disabled)
-        .on_press(move |state: &mut State| {
+        .on_press(|state: &mut State| {
             state.settings_open = false;
-            state.navigate(destination);
+            state.navigate(Page::Workstation);
         })
         .build(kit, preferences, pointer)
 }
@@ -194,7 +177,7 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
             .wrap()
     };
     if !state.is_local_backend() {
-        return text("Your operator manages resource limits for the Distributed backend.");
+        return text("Your operator manages Distributed limits.");
     }
     let settings = &state.resource_settings;
     let saved = settings.displayed(state.fixture);
@@ -243,22 +226,15 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
     let mut body = rune::col()
         .w_full()
         .gap(12.0)
-        .child(
-            rune::col()
-                .gap(4.0)
-                .child(text("Saved limits take effect the next time Embedded starts."))
-                .child(text(
-                    "CPU sets how many available cores workers can use. Memory and disk apply to available memory and free storage at startup.",
-                )),
-        )
+        .child(text("Changes apply when Embedded next starts."))
         .child(material::glass_panel(
             controls.radius(8.0).clip_rounded(8.0),
             preferences,
         ));
     let pending = if settings.saving {
-        Some("Saving resource preferences…")
+        Some("Saving limits…")
     } else if saved.is_none() && !matches!(settings.preferences, Load::Failed(_)) {
-        Some("Loading saved resource preferences…")
+        Some("Loading limits…")
     } else {
         None
     };
@@ -268,8 +244,7 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
                 .key("settings-resources-progress"),
         );
     } else if settings.save_failed {
-        body =
-            body.child(text("Could not save the change. Select a limit to retry.").role("alert"));
+        body = body.child(text("Could not save. Select a limit to retry.").role("alert"));
     } else if let Load::Failed(error) = &settings.preferences {
         body = body.child(text(error).role("alert")).child(
             ActionButton::new("Retry")
@@ -419,15 +394,7 @@ fn section_content(
                     .child(setting_row(
                         "Readiness checks",
                         "Inspect data, index, classifier, and backend readiness.",
-                        Some(destination_action(
-                            "Open",
-                            "settings-readiness-open",
-                            Page::Workstation,
-                            false,
-                            state,
-                            preferences,
-                            kit,
-                        )),
+                        Some(readiness_action(state, preferences, kit)),
                         kit,
                     )),
                 preferences,
@@ -464,25 +431,6 @@ fn section_content(
         SettingsSection::Connection => {
             crate::views::setup_gateway_content(state, kit, preferences, connection_size)
         }
-        SettingsSection::Models => rune::col().w_full().gap(22.0).child(setting_group(
-            "Routing",
-            rune::col().child(setting_row(
-                "Model assignments and accounts",
-                "Inspect role routes, ordered fallbacks, and saved provider keys.",
-                Some(destination_action(
-                    "Open",
-                    "settings-models-open",
-                    Page::Models,
-                    !state.connected(),
-                    state,
-                    preferences,
-                    kit,
-                )),
-                kit,
-            )),
-            preferences,
-            kit,
-        )),
     }
 }
 
@@ -491,7 +439,6 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
     let current_section = state.settings_section;
     let page_size = cx.layout_size("page-content");
     let compact = page_size.is_none_or(|size| size[0] < 580.0);
@@ -558,13 +505,6 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 .on_press(move |state: &mut State| state.select_settings_section(section)),
         );
     }
-    rail = rail.child(rune::spacer()).child(
-        ActionButton::new("Close Settings")
-            .key("settings-close")
-            .finish(MetalFinish::ObsidianPill)
-            .on_press(|state: &mut State| state.settings_open = false)
-            .build(kit, preferences, pointer),
-    );
 
     let content = rune::col()
         .key("settings-content")
@@ -588,12 +528,12 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                         .font(kit.ty.body_medium)
                         .color(theme::hex(theme::TEXT_PRIMARY)),
                 )
-                .child(
-                    rune::text(current_section.summary())
+                .children(current_section.summary().map(|summary| {
+                    rune::text(summary)
                         .font(kit.ty.small)
                         .color(theme::hex(theme::TEXT_MUTED))
-                        .wrap(),
-                ),
+                        .wrap()
+                })),
         )
         .child(
             rune::col()
@@ -628,6 +568,9 @@ mod tests {
     use fleetworks_contracts::embedded_resources::ResourcePreset;
     use fleetworks_workstation::native::BackendKind;
     use rune::Env;
+    use rune::Key;
+    use rune::KeyEvent;
+    use rune::Mods;
     use rune::Runtime;
 
     use crate::app;
@@ -658,7 +601,7 @@ mod tests {
         assert!(runtime
             .accessibility_json()
             .to_string()
-            .contains("Saved limits take effect the next time Embedded starts."));
+            .contains("Changes apply when Embedded next starts."));
         let scroll = runtime
             .elements()
             .into_iter()
@@ -693,13 +636,14 @@ mod tests {
         assert!(runtime
             .accessibility_json()
             .to_string()
-            .contains("Your operator manages resource limits for the Distributed backend."));
+            .contains("Your operator manages Distributed limits."));
     }
 
     #[test]
-    fn settings_categories_open_the_existing_configuration_destination() {
+    fn settings_keeps_standard_dismissal_and_sidebar_model_assignments() {
         let mut state = crate::tests::registered_fixture();
         state.settings_open = true;
+        let current_page = state.page;
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -711,23 +655,35 @@ mod tests {
         );
         runtime.frame(0.0);
         assert!(runtime.find("settings-category-rail").is_some());
+        assert!(runtime.find("settings-category-general").is_some());
+        assert!(runtime.find("settings-category-connection").is_some());
+        assert!(runtime.find("settings-category-resources").is_some());
+        assert!(runtime.find("settings-category-models").is_none());
+        assert!(runtime.find("settings-close").is_none());
         assert!(runtime.find("settings-readiness-open").is_some());
         assert!(runtime.find("settings-about-app").is_some());
         let about = runtime.accessibility_json().to_string();
         assert!(about.contains(concat!("Version ", env!("CARGO_PKG_VERSION"))));
 
-        let (x, y) = runtime
-            .find("settings-category-models")
-            .expect("Models category in actual Settings dialog");
+        let (x, y) = runtime.find("close").expect("title-bar Close control");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.settings_section, SettingsSection::Models);
-        assert!(runtime.find("settings-models-open").is_some());
+        assert!(!runtime.state.settings_open);
+        assert_eq!(runtime.state.page, current_page);
+
+        runtime.update(|state, _| state.open_workstation_settings());
+        runtime.frame(1.0 / 60.0);
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.settings_open);
 
         let (x, y) = runtime
-            .find("settings-models-open")
-            .expect("Models destination in actual Settings dialog");
+            .find("nav-models")
+            .expect("Model Assignments in the sidebar");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);

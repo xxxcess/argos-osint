@@ -5,7 +5,8 @@ use fleetworks_desktop::job_actions::JobAction;
 use fleetworks_desktop::job_actions::JobActionReceipt;
 use fleetworks_desktop::job_actions::JobActionRequest;
 use fleetworks_desktop::job_actions::JobActionResponse;
-use fleetworks_desktop::logs::LogStatus;
+use fleetworks_desktop::logs::LogReply;
+use fleetworks_desktop::logs::LogTarget;
 use fleetworks_desktop::State;
 
 fn setup(state: &mut State, action: JobAction) {
@@ -51,20 +52,42 @@ fn setup(state: &mut State, action: JobAction) {
         } else {
             "Collection finished"
         };
-        state.scoped_logs.status = LogStatus::Ready;
-        state.scoped_logs.rows = vec![serde_json::from_value(serde_json::json!({
-            "id": "synthetic-job-event",
-            "ts": "2026-01-01T00:00:00Z",
-            "severity": "info",
-            "app": "atlas",
-            "event_type": "phase",
-            "message": message,
-            "job_id": "synthetic-job",
-            "task_id": "",
-            "attempt_id": "",
-            "run_id": "",
+        state.sync_log_binding();
+        state.scoped_logs.select_target(LogTarget::Job {
+            id: "synthetic-job".into(),
+            descendants: false,
+        });
+        let ticket = state.scoped_logs.refresh().expect("synthetic scoped read");
+        let page = serde_json::from_value(serde_json::json!({
+            "rows": [{
+                "id": "synthetic-job-event",
+                "ts": "2026-01-01T00:00:00Z",
+                "severity": "info",
+                "app": "atlas",
+                "event_type": "phase",
+                "message": message,
+                "job_id": "synthetic-job",
+                "task_id": "",
+                "attempt_id": "",
+                "run_id": "",
+            }],
+            "counts": {"total": 1, "info": 1, "warn": 0, "error": 0, "debug": 0},
+            "apps": ["atlas"],
+            "apps_complete": true,
+            "next_cursor": null,
+            "follow_cursor": null,
+            "available": true,
+            "private_logs_only": true,
+            "shared_private_logs_available": false,
+            "reason_code": null,
+            "narrowing_hint": null,
+            "has_more": false,
         }))
-        .expect("synthetic scoped log summary")];
+        .expect("synthetic scoped log page");
+        state
+            .scoped_logs
+            .complete(&ticket, Ok(LogReply::Page(page)));
+        assert_eq!(state.scoped_logs.rows.len(), 1);
     }
 }
 
@@ -174,6 +197,11 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                     },
                 }),
             );
+            match action {
+                JobAction::Stop => assert_eq!(state.scoped_logs.rows.len(), 1),
+                JobAction::Delete => assert!(state.scoped_logs.rows.is_empty()),
+                _ => {}
+            }
         }
         Intent::BackendRead {
             kind: fleetworks_desktop::backend::ReadKind::JobDetail,

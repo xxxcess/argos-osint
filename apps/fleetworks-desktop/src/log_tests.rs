@@ -1600,6 +1600,7 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
                 ("job-failed", "failed"),
                 ("job-queued", "queued"),
                 ("job-retry", "retry_scheduled"),
+                ("job-paused", "paused"),
                 ("job-running", "running"),
                 ("job-cancelled", "cancelled"),
             ]
@@ -1619,16 +1620,18 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
             },
         );
         runtime.frame(0.5);
+        assert!(runtime.find("jobs-group-latest").is_none());
         if !reduced_motion {
             let elements = runtime.elements();
             let sequence = [
-                "jobs-group-latest",
-                "activity-job-fixture-job",
                 "jobs-group-running",
+                "activity-job-fixture-job",
                 "activity-job-job-running",
                 "jobs-group-queued",
                 "activity-job-job-queued",
                 "activity-job-job-retry",
+                "jobs-group-paused",
+                "activity-job-job-paused",
                 "jobs-group-failed",
                 "activity-job-job-failed",
                 "jobs-group-completed",
@@ -1647,7 +1650,7 @@ fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
         }
         let (x, y) = runtime
             .find("activity-job-fixture-job")
-            .expect("latest job");
+            .expect("newest running job");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);

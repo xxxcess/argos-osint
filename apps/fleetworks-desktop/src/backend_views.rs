@@ -997,7 +997,9 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         body = body.child(message);
     }
     if let Load::Ready(jobs) = &state.backend.jobs {
-        if let Some((latest, rest)) = jobs.rows.split_first() {
+        if jobs.rows.is_empty() {
+            body = body.child(quiet("No jobs are associated with this workstation.", kit));
+        } else {
             let mut groups = [
                 ("Running", Vec::new()),
                 ("Queued", Vec::new()),
@@ -1006,7 +1008,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 ("Completed", Vec::new()),
                 ("Other", Vec::new()),
             ];
-            for job in rest {
+            for job in &jobs.rows {
                 let group = match job.state.as_str() {
                     "running" => 0,
                     "queued" | "retry_scheduled" => 1,
@@ -1017,8 +1019,6 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 };
                 groups[group].1.push(job);
             }
-            body = body.child(jobs_group_heading("Latest", kit));
-            body = body.child(job_row(state, latest, preferences, kit));
             // Keep every row under the same parent when refreshed jobs move between groups.
             for (label, rows) in groups.into_iter().filter(|(_, rows)| !rows.is_empty()) {
                 body = body.child(jobs_group_heading(label, kit));
@@ -1026,8 +1026,6 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     body = body.child(job_row(state, job, preferences, kit));
                 }
             }
-        } else {
-            body = body.child(quiet("No jobs are associated with this workstation.", kit));
         }
         body = body.child(jobs_tail(
             state,

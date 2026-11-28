@@ -169,7 +169,7 @@ Richer backend APIs retain independent permissions. Opaque cursors bind proof/sc
 
 The selected native view offers **Stop** for authorized running jobs. Stop on a checkpoint-capable Actor Seed parks the job and keeps committed progress. A paused Actor Seed offers **Resume** from that checkpoint and **Cancel** to release the seed slot. Authorized queued jobs also offer **Cancel**. **Delete** permanently removes the selected completed, failed, or cancelled job and its stored logs after confirmation and settlement of dependent work. The backend checks private job ownership and state. Distributed credentials grant `stop_job`, `resume_job`, `cancel_job`, and `delete_job` separately alongside `read_workstation_activity`.
 
-**Layout.** The newest job appears under **Latest**. The remaining jobs are grouped under **Running**, **Queued**, **Paused**, **Failed**, and **Completed**, followed by **Other** when needed. Jobs stay newest first within each group. Select a job to slide into its details and authorized operational logs. **Back to jobs** returns to the list and restores focus to the selected row when it is still loaded. Reduced Motion swaps the views directly.
+**Layout.** Jobs are grouped under **Running**, **Queued**, **Paused**, **Failed**, and **Completed**, followed by **Other** when needed. Jobs stay newest first within each group. Select a job to slide into its details and authorized operational logs. **Back to jobs** returns to the list and restores focus to the selected row when it is still loaded. Reduced Motion swaps the views directly.
 
 ## Readiness and maintenance
 

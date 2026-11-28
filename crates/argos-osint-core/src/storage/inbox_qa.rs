@@ -2120,12 +2120,15 @@ pub async fn accept_plan(
                     exchange.thinking_sources.push(reference.clone());
                 }
             }
-            exchange.turn.thinking_trace = Some(QaThinkingTrace::new(
-                thinking.text.clone(),
-                thinking.thinking_duration_ms,
-                thinking.input_tokens,
-                thinking.output_tokens,
-            ));
+            exchange.turn.thinking_trace = Some(
+                QaThinkingTrace::new(
+                    thinking.text.clone(),
+                    thinking.thinking_duration_ms,
+                    thinking.input_tokens,
+                    thinking.output_tokens,
+                )
+                .with_input_window_tokens(thinking.input_window_tokens()),
+            );
         }
         exchange.plan = Some(plan.clone());
         exchange.turn.stage = Some(QaTurnStage::Writing);

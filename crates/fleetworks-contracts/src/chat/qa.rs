@@ -891,6 +891,9 @@ pub struct QaThinkingTrace {
     pub text: String,
     pub thinking_duration_ms: u64,
     pub input_tokens: u16,
+    /// Input capacity selected when fitting this Thinking prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_window_tokens: Option<u16>,
     pub output_tokens: u16,
 }
 
@@ -913,8 +916,16 @@ impl QaThinkingTrace {
             text,
             thinking_duration_ms,
             input_tokens,
+            input_window_tokens: None,
             output_tokens,
         }
+    }
+
+    /// Attach the input window used by the accepted planning attempt.
+    #[must_use]
+    pub fn with_input_window_tokens(mut self, window: u16) -> Self {
+        self.input_window_tokens = Some(window);
+        self
     }
 }
 
@@ -1218,6 +1229,19 @@ mod tests {
         }))
         .unwrap();
         assert!(!settings.supports_next_routes);
+    }
+
+    #[test]
+    fn legacy_thinking_trace_leaves_input_capacity_unknown() {
+        let legacy = serde_json::json!({
+            "text": "Check the earlier observation.",
+            "thinking_duration_ms": 1400,
+            "input_tokens": 210,
+            "output_tokens": 60,
+        });
+        let trace: QaThinkingTrace = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(trace.input_window_tokens, None);
+        assert_eq!(serde_json::to_value(trace).unwrap(), legacy);
     }
 
     #[test]

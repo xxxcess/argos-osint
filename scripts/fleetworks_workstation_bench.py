@@ -228,6 +228,7 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory)
             "style_issues": style_issues,
             **timings, "model_windows": windows,
             "thinking_input_tokens": trace.get("input_tokens"),
+            "thinking_window_tokens": trace.get("input_window_tokens"),
             "thinking_output_tokens": trace.get("output_tokens"),
             "thinking_duration_ms": trace.get("thinking_duration_ms"),
             "writing_input_tokens": usage.get("peak_input_tokens"),

@@ -719,7 +719,8 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     let profile = QaInferenceProfile::default();
     let planned = plan.request(&evidence).unwrap();
     let [text, _] = QaWorkerThinking::records_for(&planned, true).unwrap();
-    let expected_trace = QaThinkingTrace::new(text, 1400, 210, 60);
+    let expected_trace = QaThinkingTrace::new(text, 1400, 210, 60)
+        .with_input_window_tokens(profile.thinking_input_target);
     let mut thinking: QaWorkerThinking = serde_json::from_value(serde_json::json!({
         "turn_id": planned.turn_id,
         "snapshot_id": planned.snapshot_id,

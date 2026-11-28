@@ -1995,7 +1995,7 @@ fn next_routes(state: &State, kit: &Kit) -> Option<El> {
     )
 }
 
-fn context_dial(usage: Option<QaContextUsage>, kit: &Kit) -> El {
+fn context_dial(label: &'static str, usage: Option<QaContextUsage>, kit: &Kit) -> El {
     let row = rune::row().key(CONTEXT_DIAL).gap(5.0).center_y();
     let usage = usage.filter(|usage| {
         usage.window_tokens > 0
@@ -2020,7 +2020,7 @@ fn context_dial(usage: Option<QaContextUsage>, kit: &Kit) -> El {
         };
         (
             row.role("meter")
-                .label("Model context window")
+                .label(label)
                 .range_value(f64::from(used), 0.0, f64::from(capacity))
                 .a11y_value(value),
             fraction,
@@ -2031,7 +2031,7 @@ fn context_dial(usage: Option<QaContextUsage>, kit: &Kit) -> El {
     } else {
         (
             row.role("group")
-                .label("Model context window, usage unavailable"),
+                .label(format!("{label}, usage unavailable")),
             0.0,
             StatusTone::Neutral,
             "—".into(),
@@ -2310,9 +2310,23 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
     if displayed_turn.is_none() && state.inbox_qa.pending.is_none() {
         return None;
     }
+    let trace = state.displayed_thinking_trace();
+    let trace_open = state.displayed_trace_open();
+    let (context_label, context_usage) = if trace_open {
+        let usage = trace.and_then(|trace| {
+            let window = trace.input_window_tokens?;
+            Some(QaContextUsage::new(window, trace.input_tokens, 1))
+        });
+        ("Thinking context window", usage)
+    } else {
+        (
+            "Model context window",
+            displayed_turn.and_then(|turn| turn.context),
+        )
+    };
     let trace_control = displayed_turn
-        .zip(state.displayed_thinking_trace())
-        .filter(|_| !state.displayed_trace_open() && !state.displayed_sources_open())
+        .zip(trace)
+        .filter(|_| !trace_open && !state.displayed_sources_open())
         .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
     Some(
         rune::row()
@@ -2322,10 +2336,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
             .px(12.0)
             .gap(6.0)
             .center()
-            .child(context_dial(
-                displayed_turn.and_then(|turn| turn.context),
-                kit,
-            ))
+            .child(context_dial(context_label, context_usage, kit))
             .children(
                 displayed_turn
                     .filter(|turn| turn.state.is_terminal() && turn.used_previous_exchange)
@@ -2749,10 +2760,33 @@ mod tests {
         }
     }
 
+    fn assert_context_meter(runtime: &Runtime<State>, label: &str, input: u16, window: u16) {
+        let tree = runtime.accessibility_json();
+        assert_eq!(accessibility_nodes_with_key(&tree, CONTEXT_DIAL), 1);
+        assert!(tree
+            .to_string()
+            .contains(&format!("{input} of {window} tokens")));
+        let count = format!("{input}/{window}");
+        let elements = runtime.elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some(CONTEXT_DIAL)
+                && element.role == "meter"
+                && element.label.as_deref() == Some(label)
+        }));
+        assert!(elements.iter().any(|element| {
+            !element.exiting && element.text.as_deref() == Some(count.as_str())
+        }));
+        let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
+        let (header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
+        assert!((meter[0] + meter[2] * 0.5 - header[0] - header[2] * 0.5).abs() < 0.5);
+    }
+
     #[test]
     fn accepted_trace_keeps_writing_and_restores_the_transcript_position() {
         const TRACE: &str = "Check search again. Compare the same indexing job. The cause is open.";
-        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        for (size, thinking_input, thinking_window) in
+            [((640.0, 480.0), 383, 512), ((1280.0, 800.0), 634, 800)]
+        {
             let mut thinking = turn(QaTurnState::Running, 1);
             thinking.stage = Some(QaTurnStage::Thinking);
             let mut runtime = qa_drawer(size, Some(thinking));
@@ -2760,7 +2794,11 @@ mod tests {
 
             let mut writing = turn(QaTurnState::Running, 2);
             writing.stage = Some(QaTurnStage::Writing);
-            writing.thinking_trace = Some(QaThinkingTrace::new(TRACE.into(), 1_400, 383, 22));
+            writing.thinking_trace = Some(
+                QaThinkingTrace::new(TRACE.into(), 1_400, thinking_input, 22)
+                    .with_input_window_tokens(thinking_window),
+            );
+            writing.context = Some(QaContextUsage::new(512, 420, 1));
             let text = "Search remains unavailable. ".repeat(90);
             writing.provisional_reply = Some(text.clone());
             let mut finished = writing.clone();
@@ -2770,6 +2808,7 @@ mod tests {
             finished.provisional_reply = None;
             finished.reply = Some(text);
             finished.response_time_ms = Some(9_210);
+            finished.context = Some(QaContextUsage::new(800, 680, 1));
             runtime.update(move |state, tx| {
                 state.inbox_qa.adopt(Some(writing));
                 state.inbox_qa.draft = TextEdit::new("Unsent question");
@@ -2779,9 +2818,8 @@ mod tests {
             runtime.frame(1.0);
 
             let (header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
-            let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
             let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
-            assert!((meter[0] + meter[2] * 0.5 - header[0] - header[2] * 0.5).abs() < 0.5);
+            assert_context_meter(&runtime, "Model context window", 420, 512);
             assert!((brain[0] + brain[2] - header[0] - header[2] + 12.0).abs() < 0.5);
             assert!(runtime.elements().iter().any(|el| {
                 el.key.as_deref() == Some(TRACE_TOGGLE)
@@ -2793,6 +2831,12 @@ mod tests {
             assert!((saved - 22.0).abs() < 1.0, "reply scrolled to {saved}");
 
             press_disclosure(&mut runtime, TRACE_TOGGLE, 1.25);
+            assert_context_meter(
+                &runtime,
+                "Thinking context window",
+                thinking_input,
+                thinking_window,
+            );
             assert!(runtime.find(REPLY).is_none());
             assert!(runtime.find("inbox-qa-stop").is_some());
             assert!(runtime.find(COMPOSER).is_some());
@@ -2810,6 +2854,12 @@ mod tests {
 
             runtime.update(move |state, _| state.inbox_qa.adopt(Some(finished)));
             runtime.frame(1.75);
+            assert_context_meter(
+                &runtime,
+                "Thinking context window",
+                thinking_input,
+                thinking_window,
+            );
             assert!(runtime.find(TRACE_CONTENT).is_some());
             assert!(runtime.find("inbox-qa-stop").is_none());
             assert!(runtime
@@ -2819,6 +2869,7 @@ mod tests {
             assert!(runtime.state.inbox_qa.pending.is_none());
 
             press_disclosure(&mut runtime, TRACE_BACK, 2.0);
+            assert_context_meter(&runtime, "Model context window", 680, 800);
             assert!(runtime.find(TRACE_CONTENT).is_none());
             assert!(runtime.find(REPLY).is_some());
             assert!(runtime.elements().iter().any(|el| {
@@ -2870,6 +2921,7 @@ mod tests {
     #[test]
     fn trace_recovery_waits_for_the_authorized_latest_turn() {
         let mut retained = turn(QaTurnState::Answered, 3);
+        retained.context = Some(QaContextUsage::new(512, 402, 1));
         retained.thinking_trace = Some(QaThinkingTrace::new(
             "Check the current readiness observation.".into(),
             1_400,
@@ -2884,6 +2936,15 @@ mod tests {
         });
         press_disclosure(&mut runtime, TRACE_TOGGLE, 0.75);
         assert!(runtime.find(TRACE_CONTENT).is_some());
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Thinking context window, usage unavailable"));
+        assert!(!tree.contains("402 of 512 tokens"));
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.125);
+        assert_context_meter(&runtime, "Model context window", 402, 512);
 
         runtime.update(|state, _| state.inbox_qa.detach());
         receive_fixture_qa_reply(

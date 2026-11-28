@@ -212,9 +212,12 @@ def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
             and isinstance(trace.get("text"), str) and trace["text"].strip(),
             "verified GPT-2 Small turn omitted its accepted trace")
     thinking_input = trace.get("input_tokens")
+    thinking_window = trace.get("input_window_tokens")
     trace_tokens = trace.get("output_tokens")
     writing_tokens = turn.get("writing_output_tokens")
-    require(type(thinking_input) is int and 0 < thinking_input <= profile["thinking_input_max"]
+    require(type(thinking_window) is int
+            and thinking_window in {profile["thinking_input_target"], profile["thinking_input_max"]}
+            and type(thinking_input) is int and 0 < thinking_input <= thinking_window
             and type(trace_tokens) is int and 0 < trace_tokens <= profile["trace_max"]
             and thinking_input + trace_tokens < 1024
             and type(writing_tokens) is int and 0 < writing_tokens <= 128
@@ -571,6 +574,7 @@ def exercise(request, registration, model, readiness, running_jobs):
                       "admission_ms": admission_ms, "first_cited_finding_ms": first_finding_ms,
                       "completion_ms": completed_ms, "warm_model_rss_bytes": worker_rss_bytes,
                       "thinking_ms": first_trace["thinking_duration_ms"],
+                      "thinking_window_tokens": first_trace["input_window_tokens"],
                       "thinking_input_tokens": first_trace["input_tokens"],
                       "thinking_output_tokens": first_trace["output_tokens"],
                       "writing_input_tokens": model_context["peak_input_tokens"],
@@ -1650,10 +1654,12 @@ def verify_profile_override(binary, state):
                                        "enabled": True})
         ready = ready_model(request, "gpt2-small", updated=updated)
         reply = settled_turn(request, context, "profile-override", "hi", mode="dialogue", profile=profile)
-        require(reply["context"]["window_tokens"] == profile["writing_input_target"],
-                "the actual Writing pass skipped the profile override")
+        require(reply["thinking_trace"]["input_window_tokens"] == profile["thinking_input_target"]
+                and reply["context"]["window_tokens"] == profile["writing_input_target"],
+                "an actual inference pass skipped the profile override")
         stop_model(request, registration, lambda: embedded_tree(session.proc.pid), ready)
         return {"profile": profile, "thinking": reply["thinking_trace"]["input_tokens"],
+                "thinking_window": reply["thinking_trace"]["input_window_tokens"],
                 "trace_tokens": reply["thinking_trace"]["output_tokens"],
                 "writing": reply["context"]["peak_input_tokens"],
                 "writing_output_tokens": reply["writing_output_tokens"]}

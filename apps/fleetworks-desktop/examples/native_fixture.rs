@@ -676,15 +676,21 @@ mod native {
         if stage == QaTurnState::InsufficientContext {
             turn.limitation = Some(QaTurnLimitation::CapabilityUnavailable);
         }
+        let profile = QaInferenceProfile::default();
         if work == Some(QaTurnStage::Writing)
             || matches!(stage, QaTurnState::Answered | QaTurnState::Canceled)
         {
+            let (input_tokens, input_window) = if stage == QaTurnState::Answered {
+                (634, profile.thinking_input_max)
+            } else {
+                (398, profile.thinking_input_target)
+            };
             turn.thinking_trace = Some(QaThinkingTrace::new(
                 "Check actor search readiness and the current indexing job. Search is unavailable and indexing is running. The cause remains open.".into(),
                 1_400,
-                398,
+                input_tokens,
                 29,
-            ));
+            ).with_input_window_tokens(input_window));
         }
         let readiness = ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
             .expect("fixture search readiness source");
@@ -720,11 +726,7 @@ mod native {
                 "Actor search isn’t ready. Indexing is running. The cause hasn’t been confirmed."
                     .into(),
             );
-            turn.context = Some(QaContextUsage::new(
-                QaInferenceProfile::default().writing_input_target,
-                448,
-                1,
-            ));
+            turn.context = Some(QaContextUsage::new(profile.writing_input_target, 448, 1));
             turn.next_routes = Some([
                 QaNextRoute::new(
                     "actor-search-fresh".into(),

@@ -23,7 +23,7 @@ Use the Embedded companion’s state directory for the selected installation. Th
 
 The default pack contains the verified worker, runtime libraries and GPT-2 Small. A compatible worker negotiates both passes. Update an older pack when the companion reports it is incompatible. Retained Automatic and FLAN preferences select GPT-2 Small, and an explicit GPT-2 Medium preference requires its verified pack. The companion runs one offline worker. The [news classifier](../docs/wiki/code/classifier.md) uses its own model and configuration.
 
-Thinking and Writing each start with a 512-token input target and can expand to 800 when required observations need the room. The Thinking record fits 64 tokens ordinarily and up to 96 when expanded. Writing includes the accepted record and has up to 128 output positions, 60 words and 1,024 bytes. The context meter uses the Writing budget reported for each turn.
+Thinking and Writing each start with a 512-token input target and can expand to 800 when required observations need the room. The Thinking record fits 64 tokens ordinarily and up to 96 when expanded. Writing includes the accepted record and has up to 128 output positions, 60 words and 1,024 bytes. The context meter shows the fitted input window and token use for the pass on screen.
 
 The companion asks the worker for plan support with `FLEETWORKS_QA_RESPONSE_PLAN=1`. The worker confirms support in its Ready response before it can receive the new fields. Older packs keep their existing request shape and can use their 512-token window. If a request requires plan support, the older worker reports unavailable capability for that turn. [Protocol and tokenizer limits](../docs/wiki/code/assistant-chat-contract.md#models-and-lifecycle)
 

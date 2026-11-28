@@ -460,6 +460,16 @@ pub struct QaWorkerThinking {
 }
 
 impl QaWorkerThinking {
+    /// Return the fitted input capacity for this validated record.
+    #[must_use]
+    pub fn input_window_tokens(&self) -> u16 {
+        if self.input_tokens <= self.profile.thinking_input_target {
+            self.profile.thinking_input_target
+        } else {
+            self.profile.thinking_input_max
+        }
+    }
+
     /// Required observations are always a prefix of the companion-approved passages.
     pub fn sources_for(request: &QaWorkerRequest) -> Vec<String> {
         request
@@ -1349,6 +1359,21 @@ mod tests {
             output_tokens: 82,
             profile: QaInferenceProfile::default(),
         };
+        assert_eq!(record.input_window_tokens(), 800);
+        let mut custom = QaWorkerThinking {
+            profile: QaInferenceProfile {
+                thinking_input_target: 360,
+                thinking_input_max: 640,
+                ..record.profile
+            },
+            input_tokens: 361,
+            ..record.clone()
+        };
+        custom.validate_for(&request).unwrap();
+        assert_eq!(custom.input_window_tokens(), 640);
+        custom.input_tokens = 360;
+        custom.validate_for(&request).unwrap();
+        assert_eq!(custom.input_window_tokens(), 360);
         request.thinking = Some(record.clone());
         request.validate().unwrap();
         for invalid in [

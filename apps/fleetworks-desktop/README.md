@@ -34,7 +34,7 @@ At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to 
 | `--commit <sha>` | Build a Git commit. Supply the full SHA if the commit is unavailable locally. |
 | `--source-dir .` | Build the current checkout, including uncommitted edits. You can also point to another worktree of the same repository. |
 
-Each flag skips the source prompt. Nightly, PR, and commit selections switch the dedicated `.agent-scratch/worktrees/quick-start-source/` worktree to the selected revision. Cargo checks both the desktop and Embedded companion for changes using the shared `target/agents` cache.
+Each flag skips the source prompt. Nightly, PR, and commit selections switch the dedicated `.agent-scratch/worktrees/quick-start-source/` worktree to the selected revision. For every source selection, Quick Start builds the desktop and Embedded companion using the main repository checkout’s `target/` as the shared Cargo target directory.
 
 Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Embedded data stays in `.agent-scratch/native-quick-start-profile/` across rebuilds.
 

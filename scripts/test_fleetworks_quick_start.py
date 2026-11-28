@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from io import BytesIO, StringIO
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -103,6 +104,87 @@ class SourceQuickStartTest(unittest.TestCase):
                 patch.object(launcher, "git_path", side_effect=lambda checkout, option: (
                     repository / ".git" if option == "--git-common-dir" else checkout)):
             self.assertEqual(launcher.source_checkouts(), (worktree, repository))
+
+    def test_source_build_in_a_worktree_uses_the_main_checkout_target(self):
+        directory = self.output.parent.resolve()
+        repository = directory / "main checkout"
+        worktree = directory / "source worktree"
+        previous_cache = worktree / "target" / "agents"
+        previous_cache.mkdir(parents=True)
+        marker = previous_cache / "retained"
+        marker.write_text("existing worktree cache")
+        repository.mkdir()
+        inherited = {
+            "CARGO_TARGET_DIR": str(worktree / "other-target"),
+            "ARGOS_EMBED": "1",
+            "FLEETWORKS_QUICK_START_TEST_ENV": "preserved",
+        }
+        with patch.dict(os.environ, inherited), \
+                patch.object(launcher, "ROOT", worktree), \
+                patch.object(launcher, "reserve_space"), \
+                patch.object(launcher.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            launcher.build_source(self.output, self.revision, repository, "debug")
+            self.assertEqual(os.environ["CARGO_TARGET_DIR"], inherited["CARGO_TARGET_DIR"])
+            self.assertEqual(os.environ["ARGOS_EMBED"], "1")
+
+        run.assert_called_once()
+        command, = run.call_args.args
+        self.assertEqual(command[:4], [sys.executable, "-B",
+                         str(worktree / "scripts" / "fleetworks_candidate.py"), "build-native"])
+        self.assertNotIn("--agent", command)
+        self.assertIn("--with-companion", command)
+        self.assertEqual(run.call_args.kwargs["cwd"], worktree)
+        environment = run.call_args.kwargs["env"]
+        self.assertEqual(environment["CARGO_TARGET_DIR"], str(repository / "target"))
+        self.assertEqual(environment["FLEETWORKS_QUICK_START_TEST_ENV"], "preserved")
+        self.assertNotIn("ARGOS_EMBED", environment)
+        self.assertFalse(previous_cache.is_symlink())
+        self.assertEqual(marker.read_text(), "existing worktree cache")
+
+    def test_desktop_only_rebuild_uses_the_main_checkout_target(self):
+        directory = self.output.parent.resolve()
+        repository = directory / "main checkout"
+        worktree = directory / "desktop worktree"
+        dataset = worktree / "datasets" / "argos_actors.csv"
+        dataset.parent.mkdir(parents=True)
+        dataset.write_bytes(b"fixture catalog")
+        name = launcher.native.NATIVE_BINARY
+        binary = repository / "target" / "release" / name
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"local desktop")
+        companion = directory / "argos-api-host"
+        companion.write_bytes(b"hosted companion")
+        messages = "\n".join(json.dumps(message) for message in [
+            {"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+             "package_id": f"{name} 0.2.1 (path+file:///fixture)", "executable": str(binary)},
+            {"reason": "build-finished", "success": True},
+        ])
+        info = SimpleNamespace(native_target=self.target)
+        inherited = {"CARGO_TARGET_DIR": str(worktree / "other-target"), "ARGOS_EMBED": "1"}
+        with patch.dict(os.environ, inherited), \
+                patch.object(launcher, "ROOT", worktree), \
+                patch.object(launcher, "reserve_space"), \
+                patch.object(launcher.shutil, "disk_usage", return_value=SimpleNamespace(free=4 * 1024**3)), \
+                patch.object(launcher.native, "validate_toolchain", return_value="fixture toolchain"), \
+                patch.object(launcher.native, "locked_rune_revision", return_value="c" * 40), \
+                patch.object(launcher.native, "_run_cargo", return_value=messages) as cargo, \
+                patch.object(launcher.native, "package_native") as package:
+            launcher.rebuild_desktop(companion, info, self.target, self.output, repository, "release")
+            self.assertEqual(os.environ["ARGOS_EMBED"], "1")
+
+        cargo.assert_called_once()
+        command, = cargo.call_args.args
+        self.assertEqual(command[:5], ["cargo", "build", "--locked", "-p", name])
+        self.assertIn("--release", command)
+        self.assertNotIn("--target", command)
+        self.assertEqual(cargo.call_args.kwargs["root"], worktree)
+        environment = cargo.call_args.kwargs["environment"]
+        self.assertEqual(environment["CARGO_TARGET_DIR"], str(repository / "target"))
+        self.assertNotIn("ARGOS_EMBED", environment)
+        package.assert_called_once()
+        self.assertEqual(package.call_args.args[1], binary)
+        self.assertEqual(package.call_args.kwargs["companion_binary"], companion)
+        self.assertFalse((worktree / "target").exists())
 
 
 class BuildSelectionTest(unittest.TestCase):

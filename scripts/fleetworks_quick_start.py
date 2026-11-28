@@ -417,26 +417,20 @@ def quick_start_lock(shared):
         yield
 
 
-def share_agent_cache(shared):
-    cache = ROOT / "target" / "agents"
-    main_cache = shared / "target" / "agents"
-    if shared == ROOT:
-        return
-    main_cache.mkdir(parents=True, exist_ok=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    if not cache.exists() and not cache.is_symlink():
-        cache.symlink_to(main_cache, target_is_directory=True)
-    require(cache.samefile(main_cache), "This worktree has a separate Cargo cache; use the main checkout")
+def cargo_environment(shared):
+    environment = os.environ.copy()
+    environment.pop("ARGOS_EMBED", None)
+    environment["CARGO_TARGET_DIR"] = str(shared / "target")
+    return environment
 
 
 def rebuild_desktop(companion, info, target, output, shared, profile):
     require(shutil.disk_usage(output.parent).free >= 3 * 1024**3,
             "The local desktop rebuild needs 3 GiB of free disk for linking; use the hosted desktop")
-    share_agent_cache(shared)
     revision, dirty = native.repository_identity()
     toolchain = native.validate_toolchain(info)
-    build = native.cargo_native_command(target, profile, agent=True, implicit_host=True)
-    binary = native.cargo_executable(native._run_cargo(build))
+    build = native.cargo_native_command(target, profile, implicit_host=True)
+    binary = native.cargo_executable(native._run_cargo(build, root=ROOT, environment=cargo_environment(shared)))
     catalog_size = (ROOT / "datasets" / "argos_actors.csv").stat().st_size
     reserve_space(output.parent, binary.stat().st_size + companion.stat().st_size + catalog_size)
     native.package_native(
@@ -449,14 +443,13 @@ def rebuild_desktop(companion, info, target, output, shared, profile):
 
 
 def build_source(output, revision, shared, profile):
-    share_agent_cache(shared)
     reserve_space(output.parent, native.MAX_NATIVE_UNPACKED_BYTES)
     result = subprocess.run(
         [sys.executable, "-B", str(ROOT / "scripts" / "fleetworks_candidate.py"),
-         "build-native", "--agent", "--target", "host", "--profile", profile,
+         "build-native", "--target", "host", "--profile", profile,
          "--with-companion", "--revision", revision, "--workflow", SOURCE_WORKFLOW,
          "--run-id", f"local-{time.time_ns()}", "--run-attempt", "1", "--output", str(output)],
-        cwd=ROOT, stdout=subprocess.DEVNULL,
+        cwd=ROOT, env=cargo_environment(shared), stdout=subprocess.DEVNULL,
     )
     if result.returncode:
         free_mib = shutil.disk_usage(output.parent).free // 1024**2
@@ -928,6 +921,8 @@ def main():
             elif selection is None:
                 selection = prompt_source()
         print(f"Fleetworks {target} ({args.profile}): {output / native.NATIVE_APP}", flush=True)
+        if source_build or args.rebuild_desktop:
+            print(f"Using Cargo target {shared / 'target'}", flush=True)
         with quick_start_lock(shared):
             require_no_other_app(output / native.NATIVE_APP)
             if profile.exists():
@@ -958,13 +953,13 @@ def main():
                 require(running, "The profile's Embedded companion must be running to add Inbox support")
                 if not prelaunch:
                     install_inbox(args.inbox_artifact, target, profile, state, replace_existing=False)
-                print("Offline Inbox pack verified. Enable Backend inference in Settings → Connection.")
+                print("Offline Inbox pack verified. In Settings → Connection, turn on Brain under Compute.")
             elif automatic and not prelaunch and args.start_embedded and running:
                 sync_inbox(target, manifest["revision"], profile, state)
             if running:
                 print(f"Embedded companion launched with state in {state}")
                 if bundled_inbox and args.inbox_artifact is None:
-                    print("Assistant support is included. Enable Backend inference in Settings → Connection.")
+                    print("Assistant support is included. In Settings → Connection, turn on Brain under Compute.")
             else:
                 print("Choose the default workstation folder to start Embedded.")
     except KeyboardInterrupt:

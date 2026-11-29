@@ -18,6 +18,8 @@ DEFINE FIELD IF NOT EXISTS created_at ON job TYPE datetime READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at ON job TYPE datetime;
 -- A retained checkpoint can be resumed after the original execution window.
 DEFINE FIELD IF NOT EXISTS checkpoint_activity_at ON job TYPE option<datetime>;
+-- Explicit persisted marker for a checkpointed job queued to resume (independent of display phase text).
+DEFINE FIELD IF NOT EXISTS resume_queued ON job TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS finished_at ON job TYPE option<datetime>;
 -- Dashboard metadata (jobs_view parity with argos_jobs); '' when unknown.
 DEFINE FIELD IF NOT EXISTS app ON job TYPE string DEFAULT '';

@@ -585,14 +585,7 @@ pub struct RegistrationRetireRequest {
     pub expected_revision: u64,
 }
 
-/// Request payload shared by Retry, Cancel, Stop and Delete job actions.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct JobActionRequest {
-    pub id: String,
-    pub request_id: String,
-}
+pub use crate::job_actions::JobActionRequest;
 
 /// Request payload for `/api/v1/models/defaults/set`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

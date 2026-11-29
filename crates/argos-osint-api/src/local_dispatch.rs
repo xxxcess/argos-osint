@@ -1222,21 +1222,16 @@ impl LocalGateway {
         request: JobActionRequest,
         action: job_actions::Action,
     ) -> Result<IpcPayload, DispatchError> {
-        let permission = activity_actions::permission(action)?;
         let context = self
             .resolve(
                 principal,
                 registration,
-                permission,
+                action.permission(),
                 ContextRequirement::Registered,
             )
             .await?;
-        let input = activity_actions::ActionRequest {
-            id: request.id,
-            request_id: request.request_id,
-        };
         Ok(IpcPayload::Json(
-            activity_actions::perform_request(&self.state, &context, input, action).await?,
+            activity_actions::perform_request(&self.state, &context, request, action).await?,
         ))
     }
 

@@ -107,10 +107,10 @@ fn reply(state: &mut State, intent: &Intent) {
                 .confirmation
                 .clone()
                 .expect("confirmed action");
-            let request = JobActionRequest {
-                id: confirmation.job_id.clone(),
-                request_id: "synthetic-action-request".into(),
-            };
+            let request = JobActionRequest::new(
+                confirmation.job_id.clone(),
+                "synthetic-action-request".into(),
+            );
             state.complete_job_action_preparation(
                 state.job_actions.revision(),
                 Ok((confirmation, request)),
@@ -125,21 +125,18 @@ fn reply(state: &mut State, intent: &Intent) {
                 JobAction::Stop if pauses => "paused",
                 JobAction::Stop => "cancelled",
                 JobAction::Delete => "deleted",
+                _ => "cancelled",
             };
-            let requeues = matches!(action, JobAction::Retry | JobAction::Resume);
+            let receipt = JobActionReceipt::new(
+                "synthetic-action-receipt".into(),
+                "synthetic-job".into(),
+                *action,
+                lifecycle.into(),
+                u64::from(*action != JobAction::Delete),
+            );
             state.complete_job_action(
                 state.job_actions.revision(),
-                Ok(JobActionResponse {
-                    done: !requeues,
-                    requeued: u64::from(requeues),
-                    receipt: JobActionReceipt {
-                        action_id: "synthetic-action-receipt".into(),
-                        job_id: "synthetic-job".into(),
-                        action: *action,
-                        state: lifecycle.into(),
-                        affected_tasks: u64::from(*action != JobAction::Delete),
-                    },
-                }),
+                Ok(JobActionResponse::from_receipt(receipt)),
             );
         }
         _ => {}
@@ -818,4 +815,27 @@ fn closing_ephemeral_requests_never_invokes_a_job_action() {
     state.cancel_requests();
     assert!(state.intents.is_empty());
     assert!(matches!(&state.backend.detail,Load::Ready(detail) if detail.job.state == "queued"));
+}
+
+#[test]
+fn server_advertised_availability_and_stop_pauses_drive_controls_without_operation_sniffing() {
+    let mut state = job_fixture("running");
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.operation = "custom_checkpoint_op".into();
+        detail.job.stop_pauses = true;
+        detail.job.can_stop = true;
+    }
+    assert!(state.job_action_disabled_reason(JobAction::Stop).is_none());
+    state.preview_job_action(JobAction::Stop);
+    let confirmation = state
+        .job_actions
+        .confirmation
+        .as_ref()
+        .expect("stop confirmation");
+    assert_eq!(confirmation.action, JobAction::Stop);
+    state.confirm_job_action();
+    assert!(matches!(
+        &state.job_actions.response,
+        Load::Ready(response) if response.receipt.state == "paused"
+    ));
 }

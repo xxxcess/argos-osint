@@ -69,28 +69,9 @@ const TERMINAL_TASK_STATES: &[&str] = &[
 ];
 
 /// Each action has a separate externally granted permission.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum Action {
-    Cancel,
-    Stop,
-    Resume,
-    Retry,
-    Delete,
-}
-
-impl Action {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Cancel => "cancel",
-            Self::Stop => "stop",
-            Self::Resume => "resume",
-            Self::Retry => "retry",
-            Self::Delete => "delete",
-        }
-    }
-}
+pub use fleetworks_contracts::job_actions::JobAction as Action;
+/// Durable action acknowledgement, separate from an operation's final outcome.
+pub use fleetworks_contracts::job_actions::JobActionReceipt as ActionReceipt;
 
 /// Server-side domain availability; API permission checks further narrow it.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -104,17 +85,6 @@ pub struct ActionAvailability {
     pub can_retry: bool,
     pub can_delete: bool,
     pub reason_code: String,
-}
-
-/// Durable action acknowledgement, separate from an operation's final outcome.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, serde::Deserialize)]
-#[non_exhaustive]
-pub struct ActionReceipt {
-    pub action_id: String,
-    pub job_id: String,
-    pub action: Action,
-    pub state: String,
-    pub affected_tasks: u64,
 }
 
 /// The durable exact-ID list for the private log owner. Finalization compares
@@ -241,7 +211,7 @@ const SAVED_FIELDS: &str = "action_key, job_id, action, scope_id, deployment_id,
     registration_id, workstation_id, receipt_json, delete_plan_json, delete_intent_key";
 
 const QUEUED_RESUME: &str =
-    "state='queued' AND phase='Queued to resume' AND checkpoint_activity_at!=NONE";
+    "state='queued' AND (resume_queued ?? false)=true AND checkpoint_activity_at!=NONE";
 
 const ACTIVE_ACTOR_INDEX_CHILD: &str = "parent=root AND kind='maintenance'
     AND operation='index_actor_catalog'
@@ -436,26 +406,43 @@ pub async fn availability(
         .await?
         .check()?;
     let rows: Vec<Head> = response.take(0)?;
-    let mut items = Vec::with_capacity(rows.len());
-    for head in &rows {
-        let mut item = available(head, &context.registration_id);
+    let mut items: Vec<ActionAvailability> = rows
+        .iter()
+        .map(|head| available(head, &context.registration_id))
+        .collect();
+    let retry_candidates: Vec<(&str, &str)> = rows
+        .iter()
+        .zip(items.iter())
+        .filter(|(head, item)| item.can_retry && setup_jobs::is_setup_operation(&head.operation))
+        .map(|(head, _)| (head.job_id.as_str(), head.operation.as_str()))
+        .collect();
+    let retry_ready = setup_jobs::batch_retry_ready_db(repo.db(), &retry_candidates).await?;
+
+    let seed_candidates: Vec<job_dispatch::SeedAvailabilityCheck<'_>> = rows
+        .iter()
+        .zip(items.iter())
+        .filter(|(_, item)| item.stop_pauses || item.can_resume)
+        .map(|(head, item)| job_dispatch::SeedAvailabilityCheck {
+            job_id: head.job_id.as_str(),
+            task_id: head.task_id.as_str(),
+            check_pause: item.stop_pauses,
+            check_resume: item.can_resume,
+        })
+        .collect();
+    let seed_ready = job_dispatch::refine_seed_availability_db(repo.db(), &seed_candidates).await?;
+
+    for (head, item) in rows.iter().zip(items.iter_mut()) {
         if item.can_retry
             && setup_jobs::is_setup_operation(&head.operation)
-            && !setup_jobs::retry_ready_db(repo.db(), &head.job_id, &head.operation).await?
+            && !retry_ready.contains(&head.job_id)
         {
             item.can_retry = false;
         }
-        if item.stop_pauses
-            && !job_dispatch::actor_seed_pause_ready_db(repo.db(), &head.job_id, &head.task_id)
-                .await?
-        {
+        if item.stop_pauses && !seed_ready.pause_ready.contains(&head.job_id) {
             item.can_stop = false;
             item.stop_pauses = false;
         }
-        if item.can_resume
-            && !job_dispatch::paused_actor_seed_ready_db(repo.db(), &head.job_id, &head.task_id)
-                .await?
-        {
+        if item.can_resume && !seed_ready.resume_ready.contains(&head.job_id) {
             item.can_resume = false;
         }
         if item.reason_code == "supported"
@@ -467,7 +454,6 @@ pub async fn availability(
         {
             item.reason_code = "operation_or_state_not_supported".into();
         }
-        items.push(item);
     }
     Ok(items)
 }
@@ -597,13 +583,13 @@ fn create_receipt(
     state: &str,
     affected_tasks: u64,
 ) -> ActionReceipt {
-    ActionReceipt {
-        action_id: format!("job-action-{key}"),
-        job_id: job_id.to_owned(),
+    ActionReceipt::new(
+        format!("job-action-{key}"),
+        job_id.to_owned(),
         action,
-        state: state.to_owned(),
+        state.to_owned(),
         affected_tasks,
-    }
+    )
 }
 
 async fn record_in(
@@ -1062,4 +1048,47 @@ pub async fn finalize_delete(
     })
     .await?;
     Ok(committed.value)
+}
+
+/// Error returned by [`delete_with_log_purge`], distinguishing storage transaction
+/// failures from private log-owner purge failures.
+#[derive(Debug)]
+pub enum DeleteError<E> {
+    Storage(TxError),
+    LogPurge(E),
+}
+
+/// Execute the two-phase delete saga: prepare the durable plan, purge private logs
+/// in bounded chunks through the supplied adapter, and finalize domain deletion.
+pub async fn delete_with_log_purge<Capture, CaptureFut, Purge, PurgeFut, E>(
+    repo: &Repository,
+    job_id: &str,
+    max_log_purge_chunk: usize,
+    mut capture_admission: Capture,
+    mut purge_logs: Purge,
+) -> Result<ActionReceipt, DeleteError<E>>
+where
+    Capture: FnMut() -> CaptureFut,
+    CaptureFut: std::future::Future<Output = Result<InteractiveAdmission, E>>,
+    Purge: FnMut(&[String]) -> PurgeFut,
+    PurgeFut: std::future::Future<Output = Result<(), E>>,
+{
+    let prepared = {
+        let admission = capture_admission().await.map_err(DeleteError::LogPurge)?;
+        prepare_delete(repo, &admission, job_id)
+            .await
+            .map_err(DeleteError::Storage)?
+    };
+    let plan = match prepared {
+        DeletePreparation::Complete(receipt) => return Ok(receipt),
+        DeletePreparation::Pending(plan) => plan,
+    };
+    let chunk_size = max_log_purge_chunk.max(1);
+    for ids in plan.job_ids.chunks(chunk_size) {
+        purge_logs(ids).await.map_err(DeleteError::LogPurge)?;
+    }
+    let admission = capture_admission().await.map_err(DeleteError::LogPurge)?;
+    finalize_delete(repo, &admission, &plan)
+        .await
+        .map_err(DeleteError::Storage)
 }

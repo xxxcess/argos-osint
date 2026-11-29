@@ -12,6 +12,7 @@ pub mod cycle_history;
 pub mod dataset_upload;
 pub mod embedded_resources;
 pub mod ipc;
+pub mod job_actions;
 mod job_display;
 pub mod operational_logs;
 pub mod pairing;

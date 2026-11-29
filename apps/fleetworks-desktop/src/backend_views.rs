@@ -1222,15 +1222,12 @@ struct LogJobAction {
 }
 
 impl LogJobAction {
-    fn for_state(state: &str) -> &'static [JobAction] {
-        match state {
-            "queued" => &[JobAction::Cancel],
-            "running" => &[JobAction::Stop],
-            "paused" => &[JobAction::Resume, JobAction::Cancel],
-            "completed" | "failed" | "cancelled" => &[JobAction::Delete],
-            _ => &[],
-        }
-    }
+    const ALL: &'static [JobAction] = &[
+        JobAction::Resume,
+        JobAction::Stop,
+        JobAction::Cancel,
+        JobAction::Delete,
+    ];
 
     fn from_action(action: JobAction, job: &crate::backend::ActivityJob) -> Option<Self> {
         let (key, verb, confirm, effect) = match action {
@@ -1254,8 +1251,7 @@ impl LogJobAction {
                 "job-stop-preview",
                 "Stop",
                 "Confirm stop",
-                if job.stop_pauses && matches!(job.operation.as_str(), "actor_seed" | "seed_actors")
-                {
+                if job.stop_pauses {
                     "This pauses Actor seed at its saved checkpoint. Resume continues from that progress."
                 } else {
                     "This stops the job and its running stages. The logs stay available."
@@ -1267,7 +1263,7 @@ impl LogJobAction {
                 "Delete permanently",
                 "This permanently removes the job, its child jobs, and their stored logs.",
             ),
-            JobAction::Retry => return None,
+            _ => return None,
         };
         Some(Self {
             action,
@@ -1628,6 +1624,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         JobAction::Stop if receipt.receipt.state == "paused" => "Job paused",
                         JobAction::Stop => "Job stopped",
                         JobAction::Delete => "Job and logs deleted",
+                        _ => "Job action completed",
                     };
                     details = details.child(
                         ui_components::async_status_strip(
@@ -1670,7 +1667,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 details = details.child(result.view(kit));
             }
             let worker_summary = job_worker_sync_summary(&detail.job);
-            let log_actions = LogJobAction::for_state(&detail.job.state)
+            let log_actions = LogJobAction::ALL
                 .iter()
                 .copied()
                 .filter(|action| {

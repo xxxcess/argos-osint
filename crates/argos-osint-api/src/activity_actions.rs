@@ -3,7 +3,7 @@
 use argos_osint_core::storage::job_actions;
 use argos_osint_core::storage::job_actions::Action;
 use argos_osint_core::storage::job_actions::ActionReceipt;
-use argos_osint_core::storage::job_actions::DeletePreparation;
+use argos_osint_core::storage::job_actions::DeleteError;
 use argos_osint_core::storage::jobs_client;
 use argos_osint_core::storage::tx::TxError;
 use axum::extract::Extension;
@@ -11,8 +11,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use fleetworks_contracts::context::Permission;
-use serde::Deserialize;
-use serde_json::json;
+use fleetworks_contracts::job_actions::JobActionRequest;
+use fleetworks_contracts::job_actions::JobActionResponse;
 
 use crate::request_context::ContextFailure;
 use crate::request_context::ResolvedRequest;
@@ -20,17 +20,10 @@ use crate::ApiError;
 use crate::ApiResult;
 use crate::ApiState;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ActionRequest {
-    pub(crate) id: String,
-    pub(crate) request_id: String,
-}
-
 pub(crate) async fn cancel(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
-    Json(input): Json<ActionRequest>,
+    Json(input): Json<JobActionRequest>,
 ) -> ApiResult {
     perform(state, context, input, Action::Cancel).await
 }
@@ -38,7 +31,7 @@ pub(crate) async fn cancel(
 pub(crate) async fn retry(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
-    Json(input): Json<ActionRequest>,
+    Json(input): Json<JobActionRequest>,
 ) -> ApiResult {
     perform(state, context, input, Action::Retry).await
 }
@@ -46,7 +39,7 @@ pub(crate) async fn retry(
 pub(crate) async fn stop(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
-    Json(input): Json<ActionRequest>,
+    Json(input): Json<JobActionRequest>,
 ) -> ApiResult {
     perform(state, context, input, Action::Stop).await
 }
@@ -54,7 +47,7 @@ pub(crate) async fn stop(
 pub(crate) async fn resume(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
-    Json(input): Json<ActionRequest>,
+    Json(input): Json<JobActionRequest>,
 ) -> ApiResult {
     perform(state, context, input, Action::Resume).await
 }
@@ -62,29 +55,18 @@ pub(crate) async fn resume(
 pub(crate) async fn delete(
     State(state): State<ApiState>,
     context: Option<Extension<ResolvedRequest>>,
-    Json(input): Json<ActionRequest>,
+    Json(input): Json<JobActionRequest>,
 ) -> ApiResult {
     perform(state, context, input, Action::Delete).await
-}
-
-pub(crate) fn permission(action: Action) -> Result<Permission, ContextFailure> {
-    match action {
-        Action::Cancel => Ok(Permission::CancelJob),
-        Action::Retry => Ok(Permission::RetryJob),
-        Action::Stop => Ok(Permission::StopJob),
-        Action::Resume => Ok(Permission::ResumeJob),
-        Action::Delete => Ok(Permission::DeleteJob),
-        _ => Err(ContextFailure::forbidden()),
-    }
 }
 
 pub(crate) async fn perform_request(
     state: &ApiState,
     context: &ResolvedRequest,
-    input: ActionRequest,
+    input: JobActionRequest,
     action: Action,
 ) -> Result<serde_json::Value, ApiError> {
-    if !context.permits(permission(action)?)
+    if !context.permits(action.permission())
         || !context.permits(Permission::ReadWorkstationActivity)
     {
         return Err(ContextFailure::forbidden().into());
@@ -114,49 +96,43 @@ pub(crate) async fn perform_request(
             .await
             .map_err(action_error)?
     };
-    let requeues_work = matches!(action, Action::Retry | Action::Resume);
-    Ok(json!({
-        "done": !requeues_work,
-        "requeued": if requeues_work { receipt.affected_tasks } else { 0 },
-        "receipt": receipt,
-    }))
+    serde_json::to_value(JobActionResponse::from_receipt(receipt))
+        .map_err(|_| ContextFailure::unavailable().into())
 }
 
 async fn delete_request(
     state: &ApiState,
     context: &ResolvedRequest,
-    input: &ActionRequest,
+    input: &JobActionRequest,
 ) -> Result<ActionReceipt, ApiError> {
-    // The durable plan authorizes the exact log cohort and permits replay
-    // after the job row disappears. Release the config lock during log I/O.
-    let prepared = {
-        let admission = crate::admission::capture(state, context, &input.request_id).await?;
-        job_actions::prepare_delete(&state.repo, &admission, &input.id)
-            .await
-            .map_err(action_error)?
-    };
-    let plan = match prepared {
-        DeletePreparation::Complete(receipt) => return Ok(receipt),
-        DeletePreparation::Pending(plan) => plan,
-    };
-    for ids in plan.job_ids.chunks(jobs_client::MAX_JOB_LOG_PURGE) {
-        jobs_client::purge_job_logs(ids).await.map_err(|_| {
-            ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Job logs could not be removed; retry the deletion",
-            )
-        })?;
-    }
-    let admission = crate::admission::capture(state, context, &input.request_id).await?;
-    job_actions::finalize_delete(&state.repo, &admission, &plan)
-        .await
-        .map_err(action_error)
+    job_actions::delete_with_log_purge(
+        &state.repo,
+        &input.id,
+        jobs_client::MAX_JOB_LOG_PURGE,
+        || async { crate::admission::capture(state, context, &input.request_id).await },
+        |ids| {
+            let ids = ids.to_vec();
+            async move {
+                jobs_client::purge_job_logs(&ids).await.map_err(|_| {
+                    ApiError(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Job logs could not be removed; retry the deletion",
+                    )
+                })
+            }
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        DeleteError::Storage(error) => action_error(error),
+        DeleteError::LogPurge(error) => error,
+    })
 }
 
 async fn perform(
     state: ApiState,
     context: Option<Extension<ResolvedRequest>>,
-    input: ActionRequest,
+    input: JobActionRequest,
     action: Action,
 ) -> ApiResult {
     let Some(Extension(context)) = context else {

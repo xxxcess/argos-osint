@@ -409,6 +409,16 @@ struct RetryOperationRow {
     scope_id: String,
 }
 
+const RESOURCE_ACTIVE_STATE_EXPR: &str = "IF job_id != '' {
+    IF type::record('job',job_id).state IN ['queued','running','waiting','reconciling','paused'] {
+        type::record('job',job_id).state
+    } ELSE {
+        IF array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id)
+            AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0
+        { 'running' } ELSE { '' }
+    }
+  } ELSE { '' } AS active_state";
+
 const RESOURCE_ROW_QUERY: &str = "SELECT job_id, payload_hash, scope_id,
   IF job_id != '' {
     IF type::record('job',job_id).state IN ['queued','running','waiting','reconciling','paused'] {
@@ -443,6 +453,20 @@ fn retry_resource_query(operation: &str) -> String {
     )
 }
 
+fn seed_source_busy_for(source: Option<&LiveSeedSource>, operation: &str, job_id: &str) -> bool {
+    if operation != SEED_POOL {
+        return false;
+    }
+    source.is_some_and(|source| {
+        // A new delivery for this exact job may take over its old running
+        // source lease. A direct import or a different job owns its own slot.
+        source.status == "paused"
+            || !source
+                .owner
+                .starts_with(&super::actor_catalog::job_owner_prefix(job_id))
+    })
+}
+
 fn retry_seed_source_busy(
     response: &mut IndexedResults,
     operation: &str,
@@ -452,40 +476,117 @@ fn retry_seed_source_busy(
         return Ok(false);
     }
     let source: Option<LiveSeedSource> = jobs::take(response, 3)?;
-    Ok(source.is_some_and(|source| {
-        // A new delivery for this exact job may take over its old running
-        // source lease. A direct import or a different job owns its own slot.
-        source.status == "paused"
-            || !source
-                .owner
-                .starts_with(&super::actor_catalog::job_owner_prefix(job_id))
-    }))
+    Ok(seed_source_busy_for(source.as_ref(), operation, job_id))
 }
 
-/// Check whether a failed setup job can safely be retried on its resource.
-pub(crate) async fn retry_ready_db(
+#[derive(SurrealValue)]
+struct BatchDispatchRow {
+    id: String,
+    enabled: bool,
+}
+
+#[derive(SurrealValue)]
+struct BatchResourceRow {
+    id: String,
+    job_id: String,
+    active_state: String,
+}
+
+impl BatchResourceRow {
+    fn active(&self) -> bool {
+        !self.job_id.is_empty() && !self.active_state.is_empty()
+    }
+}
+
+#[derive(SurrealValue)]
+struct BatchOperationRow {
+    id: String,
+    operation: String,
+}
+
+/// Batch-check which failed setup jobs can safely be retried on their resources
+/// in one database round trip.
+pub(crate) async fn batch_retry_ready_db(
     db: &Surreal<Any>,
-    job_id: &str,
-    operation: &str,
-) -> Result<bool, TxError> {
-    let Some(resource) = resource_name_for_pool(operation) else {
-        return Ok(false);
-    };
+    candidates: &[(&str, &str)],
+) -> Result<std::collections::HashSet<String>, TxError> {
+    use std::collections::HashMap;
+    use std::collections::HashSet;
+
+    if candidates.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut dispatches = Vec::new();
+    let mut resources = Vec::new();
+    let mut ops = Vec::new();
+    let mut seen_ops = HashSet::new();
+    let mut seen_res = HashSet::new();
+    for &(job_id, operation) in candidates {
+        let Some(resource) = resource_name_for_pool(operation) else {
+            continue;
+        };
+        if seen_ops.insert(operation) {
+            dispatches.push(jobs::rid("setup_dispatch", operation));
+        }
+        if seen_res.insert(resource) {
+            resources.push(jobs::rid("setup_resource", resource));
+        }
+        ops.push(jobs::rid("setup_operation", job_id));
+    }
+    if ops.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let query = format!(
+        "SELECT record::id(id) AS id, (enabled ?? false) AS enabled FROM setup_dispatch WHERE id IN $dispatches;
+         SELECT record::id(id) AS id, job_id, {RESOURCE_ACTIVE_STATE_EXPR} FROM setup_resource WHERE id IN $resources;
+         SELECT record::id(id) AS id, operation FROM setup_operation WHERE id IN $ops;
+         {LIVE_SEED_SOURCE_QUERY}"
+    );
     let mut response = db
-        .query(retry_resource_query(operation))
-        .bind(("dispatch", jobs::rid("setup_dispatch", operation)))
-        .bind(("resource", jobs::rid("setup_resource", resource)))
-        .bind(("op", jobs::rid("setup_operation", job_id)))
+        .query(query)
+        .bind(("dispatches", dispatches))
+        .bind(("resources", resources))
+        .bind(("ops", ops))
         .bind(("now", jobs::ts(Utc::now())))
         .await?
         .check()?;
-    let enabled: Option<bool> = response.take(0)?;
-    let existing: Option<ResourceRow> = response.take(1)?;
-    let stored: Option<RetryOperationRow> = response.take(2)?;
-    Ok(enabled == Some(true)
-        && !existing.is_some_and(|row| row.active() && row.job_id != job_id)
-        && stored.is_some_and(|row| row.operation == operation)
-        && !retry_seed_source_busy(&mut response, operation, job_id)?)
+    let dispatch_rows: Vec<BatchDispatchRow> = response.take(0)?;
+    let resource_rows: Vec<BatchResourceRow> = response.take(1)?;
+    let op_rows: Vec<BatchOperationRow> = response.take(2)?;
+    let seed_source: Option<LiveSeedSource> = response.take(3)?;
+
+    let dispatch_enabled: HashMap<String, bool> = dispatch_rows
+        .into_iter()
+        .map(|row| (row.id, row.enabled))
+        .collect();
+    let resource_by_id: HashMap<String, BatchResourceRow> = resource_rows
+        .into_iter()
+        .map(|row| (row.id.clone(), row))
+        .collect();
+    let stored_op: HashMap<String, String> = op_rows
+        .into_iter()
+        .map(|row| (row.id, row.operation))
+        .collect();
+
+    let mut ready = HashSet::new();
+    for &(job_id, operation) in candidates {
+        let Some(resource) = resource_name_for_pool(operation) else {
+            continue;
+        };
+        let enabled = dispatch_enabled.get(operation).copied() == Some(true);
+        let resource_busy = resource_by_id
+            .get(resource)
+            .is_some_and(|row| row.active() && row.job_id != job_id);
+        let op_matches = stored_op.get(job_id).map(String::as_str) == Some(operation);
+        if enabled
+            && !resource_busy
+            && op_matches
+            && !seed_source_busy_for(seed_source.as_ref(), operation, job_id)
+        {
+            ready.insert(job_id.to_owned());
+        }
+    }
+    Ok(ready)
 }
 
 /// Serialize and re-bind a retried setup job onto its resource slot inside the caller TX.

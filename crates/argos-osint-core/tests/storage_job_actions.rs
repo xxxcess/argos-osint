@@ -546,6 +546,14 @@ async fn seed_checkpoint_lifecycle(repo: Repository, cancel_at: CancelSeedAt) {
         )
         .await
         .expect("resume for queued cancellation");
+        // Renaming display phase text must not disable Cancel or leak the actor_catalog slot.
+        repo.db()
+            .query("UPDATE $job SET phase='Waiting for worker slot' RETURN NONE")
+            .bind(("job", jobs::rid("job", job_id)))
+            .await
+            .expect("rename display phase")
+            .check()
+            .expect("rename display phase statement");
         let actions =
             job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
                 .await

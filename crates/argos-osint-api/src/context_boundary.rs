@@ -12,9 +12,7 @@ use axum::response::Response;
 use axum::Json;
 use fleetworks_contracts::context::CredentialPurpose;
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::JOB_DELETE_PATH;
-use fleetworks_contracts::JOB_RESUME_PATH;
-use fleetworks_contracts::JOB_STOP_PATH;
+use fleetworks_contracts::job_actions::JobAction;
 use serde_json::json;
 
 use crate::network::AccessMode;
@@ -80,16 +78,12 @@ fn requirement(request: &Request) -> Option<(Permission, ContextRequirement)> {
         || path == fleetworks_contracts::search::ACTOR_REINDEX_PATH
     {
         Permission::MaintainBackend
+    } else if let Some(action) = JobAction::from_route(path) {
+        action.permission()
     } else if path.ends_with("/cancel") {
         Permission::CancelJob
     } else if path.ends_with("/retry") {
         Permission::RetryJob
-    } else if path == JOB_STOP_PATH {
-        Permission::StopJob
-    } else if path == JOB_RESUME_PATH {
-        Permission::ResumeJob
-    } else if path == JOB_DELETE_PATH {
-        Permission::DeleteJob
     } else {
         Permission::SubmitInteractive
     };

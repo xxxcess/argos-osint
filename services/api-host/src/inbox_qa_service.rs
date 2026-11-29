@@ -1028,11 +1028,13 @@ impl Executor {
                 }
                 () = tokio::time::sleep_until(next_check) => {
                     next_check = Instant::now() + CHECK;
-                    let renewal_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
-                    if !matches!(
-                        timeout_at(renewal_deadline, self.renew(lease, delivery, permit)).await,
-                        Ok(Ok(true))
-                    ) {
+                    let authority_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
+                    if thinking_renewal_fenced(
+                        self.renew(lease, delivery, permit),
+                        authority_deadline,
+                        deadline,
+                    ).await {
+                        tracing::warn!(qa_turn_stage = "thinking_lease_fenced", "Inbox QA Thinking could not renew its turn lease");
                         break Err(RunResult::Fenced);
                     }
                 }
@@ -1197,6 +1199,20 @@ enum RunResult {
     Stopped,
     Fenced,
     Error,
+}
+
+async fn thinking_renewal_fenced(
+    renewal: impl Future<Output = Result<bool>>,
+    authority_deadline: Instant,
+    inference_deadline: Instant,
+) -> bool {
+    match timeout_at(authority_deadline.min(inference_deadline), renewal).await {
+        Ok(Ok(renewed)) => !renewed,
+        // Return to the biased select so the earlier inference cutoff can seal the turn
+        // under the existing datastore lease and registration checks.
+        Err(_) if inference_deadline < authority_deadline => false,
+        Ok(Err(_)) | Err(_) => true,
+    }
 }
 
 async fn drain_worker_terminal(
@@ -1630,6 +1646,44 @@ mod tests {
             permit.idle_renewal(ReplicaRenewal::Confirmed(late_deadline)),
             IdleHeartbeat::Reap
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn thinking_cutoff_does_not_fence_a_pending_renewal() {
+        let started = Instant::now();
+        let inference_deadline = started + POLL;
+        let authority_deadline = started + AUTH_TIMEOUT;
+        assert!(
+            thinking_renewal_fenced(
+                std::future::ready(Ok(false)),
+                authority_deadline,
+                inference_deadline,
+            )
+            .await,
+            "An explicit denial must still fence the turn"
+        );
+
+        assert!(
+            !thinking_renewal_fenced(
+                std::future::pending(),
+                authority_deadline,
+                inference_deadline
+            )
+            .await,
+            "The earlier inference cutoff must return control to the expiry timer"
+        );
+        assert!(Instant::now() >= inference_deadline && Instant::now() < authority_deadline);
+
+        assert!(
+            thinking_renewal_fenced(
+                std::future::pending(),
+                authority_deadline,
+                authority_deadline
+            )
+            .await,
+            "An unconfirmed authority deadline must still fence the turn"
+        );
+        assert!(Instant::now() >= authority_deadline);
     }
 
     #[tokio::test(start_paused = true)]

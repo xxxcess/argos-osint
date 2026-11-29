@@ -208,6 +208,8 @@ jobs:
             --script-expect-key inbox-qa-job-follow-up=inbox-qa-sources-back \
             --script "inbox-qa-thread-list=$scripts/inbox-qa-switch-thread.json" \
             --script-expect-key inbox-qa-thread-list=inbox-qa-live-answer \
+            --script "inbox-qa-thread-conversation=$scripts/inbox-qa-thread-cited.json" \
+            --script-expect-key inbox-qa-thread-conversation=inbox-qa-sources-back \
             --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
             --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \

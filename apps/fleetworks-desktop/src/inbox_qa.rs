@@ -80,6 +80,7 @@ const QUESTION_ROW: &str = "inbox-qa-question-row";
 const ANSWER_ROW: &str = "inbox-qa-live-answer";
 const COMPOSER: &str = "inbox-qa-composer";
 const SOURCES_TOGGLE: &str = "inbox-qa-sources-toggle";
+const SOURCES_CAPTION: &str = "inbox-qa-sources-caption";
 const SOURCES_CONTENT: &str = "inbox-qa-sources";
 const SOURCES_BACK: &str = "inbox-qa-sources-back";
 const TRACE_TOGGLE: &str = "inbox-qa-trace-toggle";
@@ -2116,8 +2117,16 @@ fn transcript_icon(glyph: &'static Icon) -> IconButton {
 
 fn sources_button(turn: &QaTurn, kit: &Kit) -> El {
     let turn_id = turn.turn_id.clone();
-    transcript_icon(&icons::SOURCES)
-        .label(format!("Sources ({})", turn.findings.len()))
+    rune_kit::Button::new(format!("Sources ({})", turn.findings.len()))
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .control_size(ControlSize::Large)
+        .icon(&icons::SOURCES)
+        .label_with(|font, ink| {
+            rune::text("cited")
+                .key(SOURCES_CAPTION)
+                .font(font)
+                .color(ink)
+        })
         .help("View sources for this reply")
         .on_press_tx(move |state: &mut State, tx| {
             state.show_inbox_qa_sources(&turn_id, tx);
@@ -2855,12 +2864,14 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
         });
     if threaded {
         let list_open = state.inbox_threads_open();
+        let thread = &state.inbox_qa.threads;
         let current_title = if list_open {
-            "Chat threads"
+            "Chat threads".to_owned()
+        } else if let Some(source) = thread.scope.source() {
+            format!("{}: {}", thread.title, source.id)
         } else {
-            state.inbox_qa.threads.title.as_str()
+            thread.title.clone()
         };
-        let side_width = 92.0;
         return Some(
             rune::row()
                 .key(TRANSCRIPT_HEADER)
@@ -2869,32 +2880,28 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
                 .px(12.0)
                 .gap(6.0)
                 .center_y()
-                .child(
-                    rune::row()
-                        .w(side_width)
-                        .child(threads::toggle_button(state, kit)),
-                )
+                .child(threads::toggle_button(state, kit))
                 .child(
                     rune::col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .center()
+                        .items_start()
                         .child(
-                            rune::text(current_title)
+                            rune::text(current_title.clone())
                                 .key(threads::THREAD_TITLE)
                                 .role("heading")
+                                .label(current_title)
                                 .font(kit.ty.small_medium)
                                 .color(kit.c.std_text)
-                                .shrink()
+                                .w_full()
+                                .min_w(0.0)
                                 .truncate(),
                         )
                         .children(used_previous.filter(|_| !list_open)),
                 )
-                .child(
-                    rune::row().w(side_width).justify_end().children(
-                        (!list_open && has_exchange)
-                            .then(|| context_dial(context_label, context_usage, kit)),
-                    ),
+                .children(
+                    (!list_open && has_exchange)
+                        .then(|| context_dial(context_label, context_usage, kit)),
                 ),
         );
     }
@@ -3078,6 +3085,9 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
     }
     let disabled = !ready || qa.composer_submission_pending();
     if let Some(source) = &qa.source {
+        if state.supports_inbox_threads() {
+            return None;
+        }
         let label = &source.title;
         return Some(material::glass_control(
             rune::row()
@@ -4525,6 +4535,19 @@ mod tests {
             assert!((toolbar[0] + toolbar[2] - toggle.rect[0] - toggle.rect[2] - 12.0).abs() < 0.5);
             assert!(toggle.visible == toggle.rect);
             assert!(toggle.rect[1] >= scroll[1] + scroll[3] - 0.5);
+            let glyph_path = format!("{}/icon", toggle.path);
+            let glyph = elements
+                .iter()
+                .find(|el| el.path == glyph_path)
+                .expect("Sources icon");
+            let cited = elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(SOURCES_CAPTION))
+                .expect("visible Sources caption");
+            assert_eq!(cited.text.as_deref(), Some("cited"));
+            assert_eq!(cited.visible, cited.rect);
+            assert!(glyph.rect[0] + glyph.rect[2] <= cited.rect[0]);
+            assert!(cited.rect[0] + cited.rect[2] <= toggle.rect[0] + toggle.rect[2] + 0.5);
             assert!(!runtime.accessibility_json().to_string().contains(FINDING));
             let (exchange, _) = runtime.presented("inbox-qa-exchange").unwrap();
             assert_eq!(
@@ -5687,9 +5710,18 @@ mod tests {
         const ASK: &str = "inbox-item-1-explain";
         const GENERAL: &str = "inbox-qa-thread-general";
         const JOB: &str = "inbox-qa-thread-job-fixture-actor-seed-progress";
+        const READINESS: &str = "inbox-qa-thread-readiness-actor_search";
         const STOP: &str = "inbox-qa-stop";
         const SEND: &str = "inbox-qa-send";
         const REPLY_TEXT: &str = "This Actor Seed thread has its own reply.";
+        let accessible_title = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(threads::THREAD_TITLE))
+                .and_then(|element| element.label)
+                .expect("thread heading")
+        };
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let source =
                 ChatSourceReference::new(ChatSourceKind::Job, "fixture-actor-seed-progress".into())
@@ -5697,8 +5729,13 @@ mod tests {
             let scope = QaThreadScope::Source {
                 source: source.clone(),
             };
+            let readiness = QaThreadScope::Source {
+                source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+                    .unwrap(),
+            };
             let title =
                 fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job");
+            let job_heading = format!("{title}: {}", source.id);
             let mut runtime = qa_drawer(size, None);
             runtime.update(|state, _| {
                 state.fixture = false;
@@ -5717,21 +5754,23 @@ mod tests {
                         QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
                     ]);
                 state.seed_inbox_threads_fixture(
-                    vec![QaThread::new(
-                        scope.clone(),
-                        title.clone(),
-                        1_767_225_630_000,
-                    )],
+                    vec![
+                        QaThread::new(scope.clone(), title.clone(), 1_767_225_630_000),
+                        QaThread::new(readiness, "Actor Search".into(), 1_767_225_600_000),
+                    ],
                     vec![],
                     QaThreadScope::General,
                 );
                 state.inbox_qa.draft = TextEdit::new("A draft from General");
             });
             runtime.frame(0.25);
+            assert_eq!(accessible_title(&runtime), "General");
             press_disclosure(&mut runtime, ASK, 0.25);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(runtime.find(EXPLAIN_SOURCE_ROW).is_some());
+            assert!(runtime.find("inbox-qa-clear-source").is_some());
             assert!(runtime.state.inbox_qa.draft.text.is_empty());
-            assert!(runtime.accessibility_json().to_string().contains(&title));
+            assert_eq!(accessible_title(&runtime), job_heading);
             runtime.key(KeyEvent {
                 key: Key::Text("How far along is this job?".into()),
                 mods: Mods::default(),
@@ -5750,6 +5789,7 @@ mod tests {
             assert_eq!(request.source.as_ref(), Some(&source));
             assert!(request.job_notification);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert!(runtime.find("inbox-qa-attached-source").is_none());
 
             press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
             assert!(runtime.find("inbox-qa-threads").is_some());
@@ -5812,13 +5852,16 @@ mod tests {
                 .accessibility_json()
                 .to_string()
                 .contains(REPLY_TEXT));
+            assert_eq!(accessible_title(&runtime), job_heading);
+            assert!(runtime.find("inbox-qa-attached-source").is_none());
+            assert!(runtime.find("inbox-qa-clear-source").is_none());
             let header = runtime.presented(TRANSCRIPT_HEADER).unwrap().0;
             let toggle = runtime.presented(threads::THREAD_TOGGLE).unwrap().0;
-            let centered = runtime.presented(threads::THREAD_TITLE).unwrap().0;
+            let heading = runtime.presented(threads::THREAD_TITLE).unwrap().0;
             let context = runtime.presented(CONTEXT_DIAL).unwrap().0;
-            let header_midpoint = header[0] + header[2] * 0.5;
-            assert!((centered[0] + centered[2] * 0.5 - header_midpoint).abs() < 1.0);
-            assert!(toggle[0] + toggle[2] < header_midpoint && context[0] > header_midpoint);
+            assert!((heading[0] - toggle[0] - toggle[2] - 6.0).abs() < 0.5);
+            assert!(heading[0] + heading[2] <= context[0] + 0.5);
+            assert!((context[0] + context[2] - header[0] - header[2] + 12.0).abs() < 0.5);
             press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
             runtime.key(KeyEvent {
                 key: Key::Escape,
@@ -5834,6 +5877,7 @@ mod tests {
 
             press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
             press_disclosure(&mut runtime, GENERAL, 0.25);
+            assert_eq!(accessible_title(&runtime), "General");
             assert!(!runtime
                 .accessibility_json()
                 .to_string()
@@ -5850,6 +5894,136 @@ mod tests {
             assert_eq!(general.thread, Some(QaThreadScope::General));
             assert!(general.source.is_none());
             assert!(!general.job_notification);
+            press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
+            press_disclosure(&mut runtime, READINESS, 0.25);
+            assert_eq!(accessible_title(&runtime), "Actor Search: actor_search");
+        }
+    }
+
+    #[test]
+    fn inbox_thread_reply_opens_its_citations_and_returns_to_the_same_reply() {
+        const JOB_ID: &str = "fixture-actor-seed-progress";
+        const TURN_ID: &str = "fixture-cited-thread-turn";
+        const QUESTION: &str = "How far along is this job?";
+        const REPLY_TEXT: &str = "Actor seed is running. 250 of 1,000 actor rows processed.";
+        const OBSERVATION: &str = "250 of 1,000 actor rows processed.";
+        const OBSERVED_AT: &str = "2026-01-01T00:00:28Z";
+        let title = fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job");
+        let heading = format!("{title}: {JOB_ID}");
+        let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap();
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        let heading_is_visible = |runtime: &Runtime<State>| {
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(threads::THREAD_TITLE)
+                    && element.label.as_deref() == Some(heading.as_str())
+                    && element.visible == element.rect
+            })
+        };
+        let focused = |runtime: &Runtime<State>, key: &str| {
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some(key) && element.focused)
+        };
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = qa_drawer(size, None);
+            runtime.update(|state, _| {
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+                state.inbox = crate::inbox::Inbox::default();
+                state.fixture_show_triage_actor_seed_notice();
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .extend([
+                        QA_TRIAGE_FEATURE.into(),
+                        QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
+                    ]);
+                state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+            });
+            runtime.frame(0.25);
+
+            press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
+            assert!(runtime.find(EXPLAIN_SOURCE_ROW).is_some());
+            assert!(heading_is_visible(&runtime));
+            assert!(runtime.state.inbox_qa.draft.text.is_empty());
+            runtime.key(KeyEvent {
+                key: Key::Text(QUESTION.into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, "inbox-qa-send", 0.25);
+            let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_eq!(request.question, QUESTION);
+            assert_eq!(request.thread.as_ref(), Some(&scope));
+            assert_eq!(request.source.as_ref(), Some(&source));
+            assert!(request.job_notification);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+
+            let mut answer =
+                QaTurn::queued(TURN_ID.into(), request.request_id.clone(), QUESTION.into());
+            answer.thread = Some(scope.clone());
+            answer.state = QaTurnState::Answered;
+            answer.cursor = 4;
+            answer.reply = Some(REPLY_TEXT.into());
+            answer.findings.push(QaFinding::new(
+                source.clone(),
+                title.clone(),
+                OBSERVATION.into(),
+                (REPLY_TEXT.len() - OBSERVATION.len()) as u32,
+                REPLY_TEXT.len() as u32,
+                OBSERVED_AT.into(),
+            ));
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(answer)));
+            runtime.frame(0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(REPLY_TEXT));
+            assert!(runtime.find("inbox-qa-attached-source").is_none());
+            assert!(runtime.find("inbox-qa-clear-source").is_none());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(SOURCES_CAPTION)
+                    && element.text.as_deref() == Some("cited")
+                    && element.visible == element.rect
+            }));
+
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 0.25);
+            assert!(runtime.find(SOURCES_CONTENT).is_some());
+            assert!(runtime.find(REPLY).is_none());
+            assert!(focused(&runtime, SOURCES_BACK));
+            let finding_key = format!("inbox-qa-source-finding-{TURN_ID}-0");
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(finding_key.as_str())
+                    && element.text.as_deref() == Some(OBSERVATION)
+                    && element.visible == element.rect
+            }));
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(OBSERVED_AT));
+            assert!(heading_is_visible(&runtime));
+
+            press_disclosure(&mut runtime, SOURCES_BACK, 0.25);
+            assert!(runtime.find(SOURCES_CONTENT).is_none());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(REPLY_TEXT));
+            assert!(focused(&runtime, SOURCES_TOGGLE));
+            assert!(heading_is_visible(&runtime));
+            assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
+            assert_eq!(
+                runtime.state.displayed_inbox_qa_turn().unwrap().turn_id,
+                TURN_ID
+            );
         }
     }
 

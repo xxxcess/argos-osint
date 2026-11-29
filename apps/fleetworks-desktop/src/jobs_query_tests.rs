@@ -1100,7 +1100,7 @@ async fn actor_reindex_is_listed_and_updates_the_jobs_badge_from_workstation() {
         assert!(runtime
             .accessibility_json()
             .to_string()
-            .contains("Rebuild actor index"));
+            .contains("Rebuild Actor Search Index"));
         runtime.update(|state, _| state.page = Page::Workstation);
         runtime.frame((2 * step + 2) as f64 / 60.0);
     }

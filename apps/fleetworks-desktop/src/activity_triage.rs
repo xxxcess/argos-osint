@@ -294,7 +294,7 @@ mod tests {
         press(&mut runtime, JOB_EXPLAIN, 0.5);
         let tree = runtime.accessibility_json().to_string();
         assert!(!tree.contains("What happened with this job?"));
-        assert!(tree.contains("Attached evidence: Job · Actor index"));
+        assert!(tree.contains("Attached evidence: Job · Rebuild Actor Search Index"));
         assert!(runtime.find("inbox-qa-explain-job-icon").is_some());
         assert!(runtime.find("inbox-qa-exchange").is_none());
 

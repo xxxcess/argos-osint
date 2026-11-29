@@ -18,6 +18,7 @@ use surrealdb::Surreal;
 
 use super::jobs::{bump, rid, run, take, ts, EXECUTION_WINDOW_HOURS};
 use super::tx::{run_tx, RetryPolicy, TxError};
+use crate::jobs_view::JobStatusFilter;
 use crate::jobs_view::{task_label, AttemptRow, JobCounts, JobDetail, JobFilter, JobRow, TaskRow};
 
 /// Visible jobs (alias-free; `$cutoff` bound by the caller).
@@ -659,6 +660,73 @@ pub struct RunningActivityJob {
     pub job_id: String,
     pub title: String,
     pub operation: String,
+}
+
+/// A private top-level job's bounded name, status and durable progress.
+#[derive(SurrealValue)]
+#[non_exhaustive]
+pub struct ActiveActivityJob {
+    pub job_id: String,
+    pub title: String,
+    pub operation: String,
+    pub state: String,
+    pub progress_done: Option<i64>,
+    pub progress_total: Option<i64>,
+}
+
+/// Observe the newest private active jobs from one authorized snapshot.
+/// The second result reports whether the full cohort fits without shared rows.
+pub async fn active_activity_jobs(
+    db: &Surreal<Any>,
+    authority_scope: &str,
+    scope: &ActivityScope,
+    limit: usize,
+) -> Result<(Vec<ActiveActivityJob>, bool)> {
+    validate_activity_scope(authority_scope, scope)?;
+    require_activity_schema(db).await?;
+    let limit = limit.clamp(1, 200);
+    let states: Vec<_> = JobStatusFilter::Active
+        .states()
+        .iter()
+        .map(|state| (*state).to_owned())
+        .collect();
+    let matched = format!(
+        "parent = NONE AND kind != 'service' AND state IN $states AND {ELIGIBLE} AND ({})",
+        activity_membership()
+    );
+    let private = activity_private();
+    let query = format!(
+        "SELECT record::id(id) AS job_id,
+           IF string::len(title) <= 256 {{ title }} ELSE {{ '' }} AS title,
+           IF string::len(operation) <= 256 {{ operation }} ELSE {{ '' }} AS operation,
+           state, progress_done, progress_total, updated_at
+         FROM job WHERE {matched} AND ({private}) ORDER BY updated_at DESC, job_id LIMIT $limit;
+         SELECT VALUE true FROM job WHERE {matched} AND !(({private}) ?? false) LIMIT 1;"
+    );
+    let snapshot = run_tx(db, RetryPolicy::default(), |tx| {
+        let query = query.clone();
+        let states = states.clone();
+        async move {
+            let mut response = run(
+                &tx,
+                tx.query(query)
+                    .bind(("activity_scope", authority_scope.to_owned()))
+                    .bind(("activity_deployment", scope.deployment_id.clone()))
+                    .bind(("activity_node", scope.workstation_id.clone()))
+                    .bind(("cutoff", cutoff(Utc::now())))
+                    .bind(("states", states))
+                    .bind(("limit", (limit + 1) as i64)),
+            )
+            .await?;
+            let mut rows: Vec<ActiveActivityJob> = take(&mut response, 0)?;
+            let redacted: Vec<bool> = take(&mut response, 1)?;
+            let complete = rows.len() <= limit && redacted.is_empty();
+            rows.truncate(limit);
+            Ok((rows, complete))
+        }
+    })
+    .await?;
+    Ok(snapshot.value)
 }
 
 /// Read the scoped running total and a bounded page of permitted names from one snapshot.

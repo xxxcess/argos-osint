@@ -247,6 +247,40 @@ async fn node_child_deployment_and_causal_membership_filter_before_limits_and_fa
     assert_eq!(names.len(), 1);
     assert_eq!(names[0].job_id, "owned-a");
     assert_eq!(names[0].title, "private-title-owned-a");
+
+    db.query("UPDATE $running SET state='running', progress_done=3, progress_total=9, updated_at=<datetime>$at RETURN NONE;
+              UPDATE $queued SET state='queued', updated_at=<datetime>$at RETURN NONE;")
+        .bind(("running", RecordId::new("job", "owned-a")))
+        .bind(("queued", RecordId::new("job", "owned-b")))
+        .bind(("at", ordering_epoch.to_rfc3339()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let (page, complete) = view::active_activity_jobs(db, "scope-a", &node, 1)
+        .await
+        .unwrap();
+    assert!(!complete);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].job_id, "owned-a");
+    assert_eq!(page[0].title, "private-title-owned-a");
+    assert_eq!(page[0].state, "running");
+    assert_eq!(
+        (page[0].progress_done, page[0].progress_total),
+        (Some(3), Some(9))
+    );
+    let (page, complete) = view::active_activity_jobs(db, "scope-a", &node, 2)
+        .await
+        .unwrap();
+    assert!(complete);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[1].job_id, "owned-b");
+    assert_eq!(page[1].state, "queued");
+    let (page, complete) = view::active_activity_jobs(db, "different-scope", &node, 2)
+        .await
+        .unwrap();
+    assert!(complete);
+    assert!(page.is_empty());
 }
 
 #[tokio::test]
@@ -410,6 +444,14 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
             .unwrap();
         assert_eq!(running, 1);
         assert!(names.is_empty());
+        let (active, complete) = view::active_activity_jobs(db, "scope-a", &selected, 2)
+            .await
+            .unwrap();
+        assert!(
+            !complete,
+            "shared activity makes the private projection incomplete"
+        );
+        assert!(active.is_empty());
         let json = serde_json::to_string(&row).expect("row wire serialization");
         for private in [
             "private-title",

@@ -572,6 +572,7 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     evidence["started_with_running_seed"] = True
 
     scope = {"kind": "source", "source": source}
+    general = {"kind": "general"}
     opened = request("open_thread", {"source": source})
     require(opened["scope"] == scope and opened["title"] == "Seed Actor Catalog",
             "The notification failed to open its short-named job thread")
@@ -592,7 +593,7 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
                      "The attached question did not settle after Writing was released", timeout=12, interval=0.1)
         turn = page["turn"]
         require(turn["state"] == "answered" and turn.get("reply") and not page["gap"]
-                and turn["thread"] == scope, "The attached question did not answer in its original job thread")
+                and turn["thread"] == payload["thread"], "The question did not answer in its requested thread")
         require_two_pass(turn, page["events"])
         require([event["finding"] for event in page["events"] if event["finding"]] == turn["findings"],
                 "The scoped answer and its event evidence disagree")
@@ -649,6 +650,37 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
                                       "question": "How many rows has this job processed now?"}, release)
         finding, followup_rows = check_progress(followup, before_followup, job())
 
+        before_general = job()
+        require(before_general is not None and before_general["state"] == "running",
+                "The synthetic job finished before the General progress check")
+        general_progress = finish_scoped_turn({
+            "request_id": "qa-general-implicit-job-progress", "context": context,
+            "thread": general, "question": "How far along is the running job?",
+        }, release)
+        _, general_rows = check_progress(general_progress, before_general, job())
+
+        overview = finish_scoped_turn({
+            "request_id": "qa-general-workstation-overview", "context": context,
+            "thread": general, "question": "What is our workstation status right now?",
+        }, release)
+        health = next((entry for entry in overview["findings"] if entry["source"] == {
+            "kind": "readiness", "id": "workstation_status_checks",
+        }), None)
+        active = [entry for entry in overview["findings"] if entry["source"] == source]
+        require(health is not None and health.get("provenance") == {"kind": "current"}
+                and any("running" in entry["text"] for entry in active)
+                and all(entry.get("provenance") == {"kind": "current"} for entry in active),
+                "General did not use current health checks and active job evidence")
+        log = next((entry for entry in active if entry["label"].startswith("Job log recorded ")), None)
+        require(log is not None and datetime.fromisoformat(log["label"].removeprefix("Job log recorded ")).tzinfo,
+                "General omitted the authorized recent job log or its recorded time")
+        general_context = require_context(overview)
+        require(general_context["window_tokens"] == DEFAULT_INFERENCE_PROFILE["writing_input_target"],
+                "A short General overview needed the expanded Writing context")
+        require(not general_progress.get("used_previous_exchange") and not overview.get("used_previous_exchange")
+                and request("thread_history", general) == [overview, general_progress],
+                "General reused a previous exchange or failed to retain each reply's own evidence")
+
     require(datetime.fromisoformat(finding["observed_at"]) > datetime.fromisoformat(retry_finding["observed_at"]),
             "The same job thread reused the preceding turn's observation")
     require(retried["model_generation"] == followup["model_generation"] == ready["generation"] and model() == [worker]
@@ -657,7 +689,9 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     require(retained == [followup, retried, turn], "The saved thread changed the evidence paired with either reply")
     evidence.update(retry_state=retried["state"], retry_rows=retry_rows, total_rows=RUNNING_SEED_ROWS,
                     worker_reused_for_retry=True, late_result_discarded=True,
-                    followup_rows=followup_rows, same_thread_sources_refreshed=True)
+                    followup_rows=followup_rows, same_thread_sources_refreshed=True,
+                    general_progress_rows=general_rows, general_health_and_active_job_log=True,
+                    general_overview_writing_context=general_context)
     stop_model(request, registration, model, ready)
 
 

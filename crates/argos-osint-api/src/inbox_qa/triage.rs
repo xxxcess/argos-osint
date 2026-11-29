@@ -34,8 +34,8 @@ const OPERATIONS: [(ReadinessCheckId, &str); 3] = [
     (ReadinessCheckId::ClassifierTraining, "classifier_train"),
 ];
 
-pub(super) struct ActivityFact {
-    pub(super) label: &'static str,
+pub(super) struct ActivityFact<'a> {
+    pub(super) label: &'a str,
     pub(super) status: &'static str,
     pub(super) check: Option<ReadinessCheckId>,
     reason: Option<Cow<'static, str>>,
@@ -64,7 +64,11 @@ impl JobProgress {
     }
 }
 
-impl ActivityFact {
+impl ActivityFact<'_> {
+    pub(super) fn has_progress(&self) -> bool {
+        self.progress.is_some()
+    }
+
     pub(super) fn explanation(&self) -> String {
         let mut text = format!("{} is {}.", self.label, self.status);
         if let Some(reason) = &self.reason {
@@ -128,7 +132,7 @@ pub(super) async fn activity(
     state: &ApiState,
     context: &ResolvedRequest,
     source: &ChatSourceReference,
-) -> Result<ActivityFact, ApiError> {
+) -> Result<ActivityFact<'static>, ApiError> {
     let scope = activity_api::scope_for_request(&state.repo, context, None).await?;
     let row = activity_api::authorized_job(&state.repo, context, &scope, &source.id).await?;
     if !row.private_details_available {
@@ -156,7 +160,7 @@ pub(super) async fn indexing_activity(
     context: &ResolvedRequest,
     previous: Option<&store::Observation>,
     deadline: Instant,
-) -> Option<(ChatSourceReference, ActivityFact)> {
+) -> Option<(ChatSourceReference, ActivityFact<'static>)> {
     let check = ReadinessCheckId::ActorSearch;
     let observed = async {
         let source = if let Some(previous) = previous {
@@ -192,7 +196,7 @@ pub(super) async fn indexing_activity(
         .flatten()
 }
 
-fn activity_projection(job: &JobRow, label: &'static str) -> ActivityFact {
+pub(super) fn activity_projection<'a>(job: &JobRow, label: &'a str) -> ActivityFact<'a> {
     let status = match job.state.as_str() {
         "queued" => "queued",
         "running" => "running",

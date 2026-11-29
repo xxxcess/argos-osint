@@ -22,11 +22,43 @@ pub(super) enum Question {
     JobsSummary,
     RunningJobList,
     JobProgress,
+    ActiveJob(ActiveJobQuery),
     ContextStatus(ChatSourceKind),
     ContextLogs(ChatSourceKind),
     Configuration,
     Summary,
     Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ActiveJobQuery {
+    pub read: ActiveJobRead,
+    pub operation: Option<ActiveJobOperation>,
+    pub state: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ActiveJobRead {
+    Status,
+    Progress,
+    Logs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ActiveJobOperation {
+    SeedActors,
+    IndexActors,
+    TrainClassifier,
+}
+
+impl ActiveJobOperation {
+    pub(super) fn matches(self, operation: &str) -> bool {
+        match self {
+            Self::SeedActors => matches!(operation, "actor_seed" | "seed_actors"),
+            Self::IndexActors => matches!(operation, "actor_reindex" | "index_actor_catalog"),
+            Self::TrainClassifier => operation == "classifier_train",
+        }
+    }
 }
 
 impl Question {
@@ -204,6 +236,7 @@ pub(super) fn is_operational(intent: Question) -> bool {
             | Question::JobsSummary
             | Question::RunningJobList
             | Question::JobProgress
+            | Question::ActiveJob(_)
             | Question::ContextStatus(_)
             | Question::ContextLogs(_)
             | Question::Configuration
@@ -610,6 +643,158 @@ fn only_supported(words: &[&str], groups: &[&[&str]]) -> bool {
         .all(|word| REQUEST_WORDS.contains(word) || groups.iter().any(|group| group.contains(word)))
 }
 
+/// Resolve the requested read and optional operation for an unattached current job question.
+pub(super) fn active_job_query(question: &str) -> Option<ActiveJobQuery> {
+    let normalized = normalized_question(question);
+    let request =
+        without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
+    let words = terms(request);
+    let job = includes(&words, &["job", "jobs", "task", "tasks"]);
+    let actor = includes(&words, &["actor", "actors", "catalog"]);
+    let mut operations = [
+        (
+            actor && includes(&words, &["seed", "seeding"]),
+            ActiveJobOperation::SeedActors,
+        ),
+        (
+            includes(&words, &["index", "indexing", "reindex", "reindexing"]),
+            ActiveJobOperation::IndexActors,
+        ),
+        (
+            words.contains(&"classifier") && includes(&words, &["train", "training"]),
+            ActiveJobOperation::TrainClassifier,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(matched, operation)| matched.then_some(operation));
+    let operation = operations.next();
+    let active_scope = operation.is_some()
+        || includes(&words, WORKSTATION_WORDS)
+        || includes(
+            &words,
+            &[
+                "my",
+                "our",
+                "this",
+                "current",
+                "currently",
+                "active",
+                "running",
+                "queued",
+                "paused",
+                "recent",
+                "latest",
+                "now",
+            ],
+        )
+        || words
+            .windows(2)
+            .any(|words| matches!(words, ["the", "job" | "task"]));
+    if (!job && operation.is_none())
+        || !active_scope
+        || operations.next().is_some()
+        || words.windows(2).any(|words| {
+            matches!(
+                words,
+                [
+                    "a" | "an" | "completed" | "failed" | "finished",
+                    "job" | "jobs" | "task" | "tasks"
+                ]
+            )
+        })
+        || !only_supported(
+            &words,
+            &[
+                PRESENT_WORDS,
+                STATUS_WORDS,
+                PROGRESS_WORDS,
+                LOG_WORDS,
+                WORKSTATION_WORDS,
+                &[
+                    "actor",
+                    "actors",
+                    "build",
+                    "catalog",
+                    "classifier",
+                    "check",
+                    "index",
+                    "indexing",
+                    "job",
+                    "jobs",
+                    "list",
+                    "rebuild",
+                    "recent",
+                    "reindex",
+                    "reindexing",
+                    "search",
+                    "seed",
+                    "seeding",
+                    "summarise",
+                    "summarize",
+                    "task",
+                    "tasks",
+                    "train",
+                    "training",
+                ],
+            ],
+        )
+    {
+        return None;
+    }
+    let read = if includes(&words, LOG_WORDS) {
+        ActiveJobRead::Logs
+    } else if asks_job_progress(&words) {
+        ActiveJobRead::Progress
+    } else if includes(&words, STATUS_WORDS) {
+        ActiveJobRead::Status
+    } else {
+        return None;
+    };
+    let mut states = words.windows(2).filter_map(|words| match words {
+        ["running", "job" | "jobs" | "task" | "tasks"] => Some("running"),
+        ["queued", "job" | "jobs" | "task" | "tasks"] => Some("queued"),
+        ["paused", "job" | "jobs" | "task" | "tasks"] => Some("paused"),
+        _ => None,
+    });
+    let state = states.next();
+    if states.next().is_some() {
+        return None;
+    }
+    Some(ActiveJobQuery {
+        read,
+        operation,
+        state,
+    })
+}
+
+fn asks_job_progress(words: &[&str]) -> bool {
+    includes(
+        words,
+        &[
+            "progress",
+            "remaining",
+            "remains",
+            "percent",
+            "percentage",
+            "processed",
+            "left",
+        ],
+    ) || words.contains(&"far") && words.contains(&"along")
+        || includes(words, &["much", "many"])
+            && includes(
+                words,
+                &[
+                    "work",
+                    "complete",
+                    "completed",
+                    "done",
+                    "finished",
+                    "records",
+                    "rows",
+                ],
+            )
+}
+
 fn selected_activity(question: &str, source: Option<ChatSourceKind>) -> Option<Question> {
     let words = terms(question);
     if !only_supported(
@@ -633,31 +818,7 @@ fn selected_activity(question: &str, source: Option<ChatSourceKind>) -> Option<Q
     if job && cycle {
         return None;
     }
-    let progress = includes(
-        &words,
-        &[
-            "progress",
-            "remaining",
-            "remains",
-            "percent",
-            "percentage",
-            "processed",
-            "left",
-        ],
-    ) || words.contains(&"far") && words.contains(&"along")
-        || includes(&words, &["much", "many"])
-            && includes(
-                &words,
-                &[
-                    "work",
-                    "complete",
-                    "completed",
-                    "done",
-                    "finished",
-                    "records",
-                    "rows",
-                ],
-            );
+    let progress = asks_job_progress(&words);
     let declared = if job {
         Some(ChatSourceKind::Job)
     } else if cycle {
@@ -1414,6 +1575,62 @@ mod tests {
 
     fn classify(prompt: &str) -> Question {
         super::classify(prompt)
+    }
+
+    #[test]
+    fn general_job_queries_require_active_workstation_intent() {
+        use super::active_job_query;
+        use super::ActiveJobOperation;
+        use super::ActiveJobQuery;
+        use super::ActiveJobRead;
+
+        for (prompt, read, operation, state) in [
+            (
+                "How far along is the running job?",
+                ActiveJobRead::Progress,
+                None,
+                Some("running"),
+            ),
+            (
+                "Show the current actor seed progress.",
+                ActiveJobRead::Progress,
+                Some(ActiveJobOperation::SeedActors),
+                None,
+            ),
+            (
+                "What is the state of the indexing job?",
+                ActiveJobRead::Status,
+                Some(ActiveJobOperation::IndexActors),
+                None,
+            ),
+            (
+                "Could you show the latest log for our running job?",
+                ActiveJobRead::Logs,
+                None,
+                Some("running"),
+            ),
+        ] {
+            assert_eq!(
+                active_job_query(prompt),
+                Some(ActiveJobQuery {
+                    read,
+                    operation,
+                    state
+                }),
+                "{prompt}"
+            );
+        }
+        for prompt in [
+            "What are job logs?",
+            "How far along is it?",
+            "Show the latest logs for the failed job.",
+            "How far along was the actor seed yesterday?",
+            "Stop my running job.",
+            "Show me logs for all jobs.",
+            "What is the capital of Japan?",
+        ] {
+            assert!(active_job_query(prompt).is_none(), "{prompt}");
+        }
     }
 
     #[test]

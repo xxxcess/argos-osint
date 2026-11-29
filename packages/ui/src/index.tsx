@@ -193,7 +193,7 @@ export function LoadingState({
     <View
       accessibilityRole="progressbar"
       accessibilityLabel={label}
-      accessibilityState={{ busy: true }}
+      aria-busy
       style={[s.loading, compact && { paddingVertical: 0 }]}
     >
       <Skeleton

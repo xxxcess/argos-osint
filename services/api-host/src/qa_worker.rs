@@ -1992,13 +1992,15 @@ mod tests {
     async fn retry_reaps_an_interrupted_shutdown_without_reusing_the_worker() {
         let (io, mut peer) = UnixStream::pair().unwrap();
         let (reader, writer) = io.into_split();
-        let child = Command::new("/bin/cat")
+        let mut child = Command::new("/bin/cat")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        // Child::wait closes owned stdin. Keep the fixture alive until the retry kills it.
+        let _stdin_guard = child.stdin.take().unwrap();
         let pid = child.id().unwrap();
         let target = QaModelTarget::FlanT5Small;
         let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());

@@ -30,6 +30,7 @@ use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnRequest;
 use fleetworks_contracts::chat::QaTurnStage;
 use fleetworks_contracts::chat::QaTurnState;
+use fleetworks_contracts::chat::INBOX_QA_V2_FEATURE;
 use fleetworks_contracts::chat::MAX_EVENT_WAIT_SECS;
 use fleetworks_contracts::chat::MAX_INPUT_BYTES;
 use fleetworks_contracts::chat::QA_HISTORY_FEATURE;
@@ -736,10 +737,6 @@ impl InboxQa {
         }
         self.settings_refresh_required |= unavailable;
         self.next_settings_at = now;
-        if denied(error) {
-            self.retire();
-            self.settings_loaded = false;
-        }
         origin
     }
 
@@ -795,9 +792,9 @@ impl State {
             if !capabilities
                 .features
                 .iter()
-                .any(|feature| feature == "inbox-qa-v2")
+                .any(|feature| feature == INBOX_QA_V2_FEATURE)
             {
-                capabilities.features.push("inbox-qa-v2".into());
+                capabilities.features.push(INBOX_QA_V2_FEATURE.into());
             }
         }
         self.inbox_qa.apply_settings(settings, self.clock);
@@ -911,7 +908,7 @@ impl State {
                     capabilities
                         .features
                         .iter()
-                        .any(|feature| feature == "inbox-qa-v2")
+                        .any(|feature| feature == INBOX_QA_V2_FEATURE)
                 })
     }
 
@@ -1423,6 +1420,20 @@ impl State {
         true
     }
 
+    fn retire_inbox_access(&mut self, tx: Option<&mut Tx>) {
+        let qa = &mut self.inbox_qa;
+        // Fence any concurrent answer, thread, or settings reply from the rejected registration.
+        qa.detach();
+        qa.retire();
+        qa.settings_refresh_required = true;
+        if !self.inbox.open {
+            return;
+        }
+        if let Some(tx) = tx {
+            tx.focus("inbox-close", tx.focus_visible());
+        }
+    }
+
     fn receive_inbox_qa(&mut self, ticket: Ticket, reply: Reply, tx: &mut Tx) {
         if self.connection.epoch != ticket.epoch
             || self.origin_revision != ticket.origin_revision
@@ -1440,10 +1451,10 @@ impl State {
         let may_read_history = self.supports_inbox_qa_history() && !self.supports_inbox_threads();
         let global_reload = matches!(&reply, Reply::Latest(_));
         let transcript_visible = self.inbox.open && !self.inbox.transcript_collapsed;
-        let qa = &mut self.inbox_qa;
-        qa.request = None;
+        self.inbox_qa.request = None;
         match reply {
             Reply::Settings(Ok(mut settings)) => {
+                let qa = &mut self.inbox_qa;
                 settings.supports_threads &= allow_threads;
                 if !qa.settings_loaded {
                     qa.status = None;
@@ -1451,17 +1462,19 @@ impl State {
                 qa.apply_settings(settings, now);
             }
             Reply::Update(Ok(mut settings)) => {
+                let qa = &mut self.inbox_qa;
                 settings.supports_threads &= allow_threads;
                 qa.apply_settings(settings, now);
                 qa.status = None;
             }
             Reply::Settings(Err(error)) => {
-                qa.status = Some(QaStatus::Settings(status_message(error)));
+                let retry_count = self.inbox_qa.retry_count;
+                self.inbox_qa.status = Some(QaStatus::Settings(status_message(error)));
                 if denied(error) {
-                    qa.retire();
-                    qa.settings_loaded = false;
+                    self.retire_inbox_access(Some(tx));
+                    self.inbox_qa.retry_count = retry_count;
                 }
-                qa.next_settings_at = qa.retry_after(now);
+                self.inbox_qa.next_settings_at = self.inbox_qa.retry_after(now);
             }
             Reply::Update(Err(error)) => {
                 let conflict = matches!(error, ClientError::Status(409));
@@ -1471,22 +1484,24 @@ impl State {
                 } else {
                     status_message(error)
                 };
-                qa.status = Some(QaStatus::Settings(message));
+                let retry_count = self.inbox_qa.retry_count;
+                self.inbox_qa.status = Some(QaStatus::Settings(message));
                 if admission_rejected(error) {
-                    qa.pending_inference = None;
+                    self.inbox_qa.pending_inference = None;
                 }
-                qa.settings_refresh_required = refresh_required;
+                self.inbox_qa.settings_refresh_required = refresh_required;
                 if denied(error) {
-                    qa.retire();
-                    qa.settings_loaded = false;
+                    self.retire_inbox_access(Some(tx));
+                    self.inbox_qa.retry_count = retry_count;
                 }
-                qa.next_settings_at = if refresh_required {
+                self.inbox_qa.next_settings_at = if refresh_required {
                     now
                 } else {
-                    qa.retry_after(now)
+                    self.inbox_qa.retry_after(now)
                 };
             }
             Reply::Submit(Ok(turn)) => {
+                let qa = &mut self.inbox_qa;
                 let same_thread = qa.matches_thread(turn.thread.as_ref());
                 if let Some(origin) = qa.accept_pending(&turn) {
                     qa.adopt(Some(turn));
@@ -1505,11 +1520,14 @@ impl State {
                 }
             }
             Reply::Submit(Err(error)) if admission_rejected(error) => {
-                let origin = qa.reject_submission(error, now);
-                if origin == Some(SubmissionOrigin::Composer)
-                    && !denied(error)
+                let origin = self.inbox_qa.reject_submission(error, now);
+                if denied(error) {
+                    self.retire_inbox_access(Some(tx));
+                    self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
+                    self.inbox_qa.next_settings_at = now;
+                } else if origin == Some(SubmissionOrigin::Composer)
                     && !matches!(error, ClientError::Status(503))
-                    && !qa.threads.list_open
+                    && !self.inbox_qa.threads.list_open
                     && transcript_visible
                     && self.inbox.transcript_at_bottom
                 {
@@ -1517,6 +1535,7 @@ impl State {
                 }
             }
             Reply::Submit(Err(_)) => {
+                let qa = &mut self.inbox_qa;
                 if qa.displayed_pending().is_some() {
                     qa.status = Some(QaStatus::Composer(
                         "Checking whether the backend accepted this question…",
@@ -1526,6 +1545,7 @@ impl State {
                 qa.next_turn_at = qa.retry_after(now);
             }
             Reply::Latest(Ok(turn)) => {
+                let qa = &mut self.inbox_qa;
                 qa.resume = false;
                 qa.retry_count = 0;
                 let had_exchange = qa.primary_turn().is_some() || qa.displayed_pending().is_some();
@@ -1549,20 +1569,22 @@ impl State {
                     }
                 }
             }
-            Reply::History(Ok(turns)) if may_read_history => qa.replace_history(turns, now),
-            Reply::History(Ok(_)) => qa.history = TranscriptHistory::default(),
+            Reply::History(Ok(turns)) if may_read_history => {
+                self.inbox_qa.replace_history(turns, now);
+            }
+            Reply::History(Ok(_)) => self.inbox_qa.history = TranscriptHistory::default(),
             Reply::History(Err(error)) if denied(error) => {
-                qa.retire();
-                qa.settings_loaded = false;
-                qa.next_settings_at = now;
+                self.retire_inbox_access(Some(tx));
+                self.inbox_qa.next_settings_at = now;
             }
             Reply::History(Err(_)) => {
-                qa.history = TranscriptHistory {
+                self.inbox_qa.history = TranscriptHistory {
                     next_refresh_at: now + HISTORY_REFRESH,
                     ..TranscriptHistory::default()
                 };
             }
             Reply::Events(Ok(page)) => {
+                let qa = &mut self.inbox_qa;
                 if qa
                     .latest
                     .as_ref()
@@ -1582,6 +1604,7 @@ impl State {
                 qa.next_turn_at = now + MIN_EVENT_INTERVAL;
             }
             Reply::Cancel(Ok(turn)) => {
+                let qa = &mut self.inbox_qa;
                 let same_thread = qa.matches_thread(turn.thread.as_ref());
                 qa.adopt(Some(turn));
                 if same_thread {
@@ -1596,14 +1619,17 @@ impl State {
                 }
             }
             Reply::Latest(Err(error)) | Reply::Events(Err(error)) | Reply::Cancel(Err(error)) => {
-                if global_reload || qa.displayed_active().is_some() {
-                    qa.status = Some(QaStatus::Composer(status_message(error)));
+                if global_reload || self.inbox_qa.displayed_active().is_some() {
+                    self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
                 }
-                qa.resume = true;
-                qa.next_turn_at = qa.retry_after(now);
                 if denied(error) {
-                    qa.retire();
-                    qa.settings_loaded = false;
+                    let retry_count = self.inbox_qa.retry_count;
+                    self.retire_inbox_access(Some(tx));
+                    self.inbox_qa.retry_count = retry_count;
+                    self.inbox_qa.next_turn_at = self.inbox_qa.retry_after(now);
+                } else {
+                    self.inbox_qa.resume = true;
+                    self.inbox_qa.next_turn_at = self.inbox_qa.retry_after(now);
                 }
             }
         }

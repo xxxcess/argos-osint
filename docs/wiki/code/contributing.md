@@ -166,17 +166,17 @@ cargo check --manifest-path services/api-host/Cargo.toml
 python3 scripts/fleetworks_candidate.py build-native --target host --profile debug
 ```
 
-**Workspace-wide backend tests.** For an affected embedded contract, keep the workspace's compatibility features `embedded,nlp,classifier`:
+**Workspace-wide backend tests.** `argos-osint-core` has `default = []`, so crate-scoped embedded storage checks require `--features embedded` (running `cargo test -p argos-osint-core` without `--features embedded` compiles zero storage tests — always verify non-zero executed tests). Note that `fleetworks-jobs` unconditionally links C++ RocksDB (`surrealdb-rocksdb`), which is expensive to compile on small/2-vCPU hosts; prefer hosted GitHub CI per [Nightly GSD](../../../.agents/skills/gsd/SKILL.md#github-ci-first) for backend and storage builds when local CPU/RAM is constrained (leaving only the desktop crates RocksDB-free). Before pushing, run `clippy --all-targets -- -D warnings` on affected crates (also scheduled for desktop crates by `python3 scripts/fleetworks_verify.py local`). For an affected embedded contract, keep the workspace's compatibility features `embedded,nlp,classifier`:
 
 ```sh
-python3 scripts/agent_cargo.py check --locked -p argos-osint-core
+python3 scripts/agent_cargo.py check --locked -p argos-osint-core --features embedded
 python3 scripts/agent_cargo.py clippy --workspace --all-targets --locked -- -D warnings
 ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
-  python3 scripts/agent_cargo.py test --locked --workspace \
-  --test storage_jobs <filter> -- --nocapture
+  python3 scripts/agent_cargo.py test --locked -p argos-osint-core \
+  --features embedded --test storage_jobs <filter> -- --nocapture
 ```
 
-Use `--lib`, `--bin <bin>` or `--test <name>` for the relevant target. Preserve activating targets when matching workspace features. Confirm that tests ran. `python3 scripts/test_surreal.py --mode embedded --no-fail-fast` runs required embedded contracts. Native, API and administrative process checks follow the affected contract in [CI](ci.md).
+Use `--lib`, `--bin <bin>` or `--test <name>` for the relevant target (or `--workspace` when matching full compatibility features). Preserve activating targets when matching workspace features and confirm non-zero tests executed. `python3 scripts/test_surreal.py --mode embedded --no-fail-fast` runs required embedded contracts. Native, API and administrative process checks follow the affected contract in [CI](ci.md).
 
 Future smaller gateway test lanes or reduced-debug profiles remain unvalidated follow-ups. Plan profile/feature changes separately, budget a fresh build and rerun affected checks.
 
@@ -209,9 +209,9 @@ Pull requests into `dev`, `nightly` and `main` run affected Linux x86_64 app and
 
 - Fleetworks uses a workspace-specific network datastore. See [direct backend deployment](../../../deploy/README.md).
 - Network service builds use `--no-default-features --features server,nlp,classifier`.
-- The compatibility build and embedded storage contracts use `embedded,nlp,classifier`.
-- Domain storage uses SurrealDB. Only `fleetworks-jobs` may directly depend on SQLite (`rusqlite`); CI enforces that boundary and rejects LanceDB.
-- Storage tests pick their mode from `ARGOS_SURREAL_MODE` and skip without it (and without `ARGOS_SURREAL_BIN`); run them via `test_surreal.py`.
+- The compatibility build and embedded storage contracts use `embedded,nlp,classifier` (crate-scoped `argos-osint-core` storage checks require `--features embedded` because its `default = []`).
+- Domain storage uses SurrealDB. Only `fleetworks-jobs` may directly depend on SQLite (`rusqlite`), and `fleetworks-jobs` unconditionally links `surrealdb-rocksdb` (incurring C++ RocksDB build cost across backend crates on small/2-vCPU hosts); CI enforces the SQLite boundary and rejects LanceDB.
+- Storage tests pick their mode from `ARGOS_SURREAL_MODE` and skip without it (and without `ARGOS_SURREAL_BIN`); run them via `test_surreal.py` or with `ARGOS_SURREAL_REQUIRED=1` and verify non-zero executed tests.
 
 
 ## Classifier dataset resolution order

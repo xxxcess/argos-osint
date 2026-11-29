@@ -29,6 +29,8 @@ pub const QA_LATEST_PATH: &str = "/api/v2/workstation/chat/latest";
 pub const QA_HISTORY_PATH: &str = "/api/v2/workstation/chat/history";
 pub const QA_EVENTS_PATH: &str = "/api/v2/workstation/chat/events";
 pub const QA_CANCEL_PATH: &str = "/api/v2/workstation/chat/cancel";
+/// Embedded capability for V2 Inbox Assistant question answering.
+pub const INBOX_QA_V2_FEATURE: &str = "inbox-qa-v2";
 /// Embedded capability for direct Assistant answers and inline triage.
 pub const QA_TRIAGE_FEATURE: &str = "inbox-qa-triage-v1";
 /// Legacy Embedded capability for revisioned model preferences.

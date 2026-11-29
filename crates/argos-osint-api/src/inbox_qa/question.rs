@@ -1,7 +1,10 @@
+pub(super) use argos_osint_core::nlp::conversation::CheckSelection as StatusChecks;
 use argos_osint_core::nlp::conversation::Features;
 use argos_osint_core::nlp::conversation::HintKind;
+pub(super) use argos_osint_core::nlp::conversation::Metric;
 use argos_osint_core::nlp::Span;
-use fleetworks_contracts::chat::{is_inbox_notification_question, ChatSourceKind};
+use fleetworks_contracts::chat::is_inbox_notification_question;
+use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,26 +76,6 @@ impl Question {
             _ => false,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum StatusChecks {
-    All,
-    Passed,
-    NotPassed,
-    Unresolved,
-    Failed,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Metric {
-    Cpu,
-    Memory,
-    Disk,
-    QueuedJobs,
-    RunningJobs,
-    RetryingJobs,
-    FailedJobs,
 }
 
 const GREETINGS: &[&str] = &[

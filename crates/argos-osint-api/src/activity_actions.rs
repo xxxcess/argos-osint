@@ -125,7 +125,7 @@ async fn delete_request(
     .await
     .map_err(|error| match error {
         DeleteError::Storage(error) => action_error(error),
-        DeleteError::LogPurge(error) => error,
+        DeleteError::Admission(error) | DeleteError::LogPurge(error) => error,
     })
 }
 

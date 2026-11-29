@@ -379,6 +379,44 @@ impl LogState {
         }
     }
 
+    /// Reconcile live follow state with the selected job's latest lifecycle observation.
+    ///
+    /// Returns `true` when the caller should issue a scoped refresh read (for example,
+    /// when no follow cursor is available or transient follow recovery cannot reuse the
+    /// loaded page).
+    #[must_use]
+    pub(crate) fn sync_for_selected_job(
+        &mut self,
+        active: bool,
+        transition_detected: bool,
+    ) -> bool {
+        if !self.visible {
+            return false;
+        }
+        if !active {
+            // Keep the current reply eligible so it can deliver the job's last summaries.
+            self.following = false;
+            return false;
+        }
+        if self.busy() || self.status == LogStatus::DisplayLimit {
+            return false;
+        }
+        if self.status == LogStatus::Unavailable {
+            return !self.resume_follow();
+        }
+        if transition_detected {
+            if !self.following {
+                self.set_following(true);
+            }
+            !self.following || !self.has_follow_cursor()
+        } else if self.available {
+            self.set_following(true);
+            !self.has_follow_cursor()
+        } else {
+            false
+        }
+    }
+
     pub fn select_target(&mut self, target: LogTarget) {
         self.reset();
         match &target {

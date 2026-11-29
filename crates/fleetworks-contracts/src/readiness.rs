@@ -119,6 +119,22 @@ pub enum ReadinessCheckId {
 }
 
 impl ReadinessCheckId {
+    /// All canonical readiness check identifiers in declaration order.
+    pub const ALL: [Self; 12] = [
+        Self::Gateway,
+        Self::Datastore,
+        Self::Jobs,
+        Self::Brain,
+        Self::Control,
+        Self::Nlp,
+        Self::Classifier,
+        Self::Registration,
+        Self::ActorCatalog,
+        Self::ActorSearch,
+        Self::ClassifierInference,
+        Self::ClassifierTraining,
+    ];
+
     /// Whether this check measures a standalone Distributed service.
     #[must_use]
     pub const fn requires_distributed_backend(self) -> bool {
@@ -144,6 +160,26 @@ impl ReadinessCheckId {
             Self::ActorSearch => "actor_search",
             Self::ClassifierInference => "classifier_inference",
             Self::ClassifierTraining => "classifier_training",
+        }
+    }
+
+    /// Parse a stable snake_case check identifier into its typed variant.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "gateway" => Some(Self::Gateway),
+            "datastore" => Some(Self::Datastore),
+            "jobs" => Some(Self::Jobs),
+            "brain" => Some(Self::Brain),
+            "control" => Some(Self::Control),
+            "nlp" => Some(Self::Nlp),
+            "classifier" => Some(Self::Classifier),
+            "registration" => Some(Self::Registration),
+            "actor_catalog" => Some(Self::ActorCatalog),
+            "actor_search" => Some(Self::ActorSearch),
+            "classifier_inference" => Some(Self::ClassifierInference),
+            "classifier_training" => Some(Self::ClassifierTraining),
+            _ => None,
         }
     }
 }
@@ -822,5 +858,20 @@ mod tests {
         let mut forged = value;
         forged["platform_identity"]["hostname"] = serde_json::json!("host.local");
         assert!(serde_json::from_value::<WorkstationReadiness>(forged).is_err());
+    }
+
+    #[test]
+    fn readiness_check_id_all_and_parse_round_trip() {
+        let mut seen = std::collections::BTreeSet::new();
+        assert_eq!(ReadinessCheckId::ALL.len(), 12);
+        for check in ReadinessCheckId::ALL {
+            assert!(
+                seen.insert(check),
+                "duplicate ReadinessCheckId in ALL: {check}"
+            );
+            assert_eq!(ReadinessCheckId::parse(check.as_str()), Some(check));
+        }
+        assert_eq!(ReadinessCheckId::parse("unknown_check"), None);
+        assert_eq!(ReadinessCheckId::parse(""), None);
     }
 }

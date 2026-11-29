@@ -1,7 +1,6 @@
 //! Allowlisted backend operation cards and workstation-scoped activity.
 
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::job_display_name;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use rune::Cx;
@@ -1071,7 +1070,7 @@ fn job_row(
 ) -> El {
     let id = job.id.clone();
     let tone = state_tone(&job.state);
-    let title = job_display_name(&job.operation, &job.title);
+    let title = job.display_name();
     let visibility = if job.status_only {
         " · status only"
     } else {
@@ -1412,7 +1411,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         detail_col = detail_col.child(message);
     }
     if let Load::Ready(detail) = &state.backend.detail {
-        let detail_title = job_display_name(&detail.job.operation, &detail.job.title);
+        let detail_title = detail.job.display_name();
         let tone = state_tone(&detail.job.state);
         let error_summary = job_error_summary(&detail.job);
         let mut details = rune::col().gap(10.0).child(ui_components::section_header(

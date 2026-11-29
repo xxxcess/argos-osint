@@ -268,7 +268,8 @@ impl JobsQueryState {
     pub fn revision(&self) -> u64 {
         self.generation
     }
-    fn row_iter(&self) -> impl Iterator<Item = &ActivityJob> {
+    /// Iterates head rows followed by appended tail rows, without duplicates, at most [`MAX_ROWS`].
+    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = &ActivityJob> {
         let mut seen = std::collections::HashSet::new();
         self.page
             .iter()
@@ -277,13 +278,36 @@ impl JobsQueryState {
             .filter(move |row| seen.insert(row.id.as_str()))
             .take(MAX_ROWS)
     }
+    /// Finds a loaded row by ID across both the head page and appended tail pages.
+    #[must_use]
+    pub(crate) fn find_row(&self, id: &str) -> Option<&ActivityJob> {
+        self.page
+            .as_ref()
+            .and_then(|page| page.rows.iter().find(|row| row.id == id))
+            .or_else(|| self.more.iter().find(|row| row.id == id))
+    }
+    /// Replaces any loaded row matching `job.id` across both the head page and appended tail pages.
+    pub(crate) fn update_row(&mut self, job: &ActivityJob) {
+        if let Some(page) = &mut self.page {
+            for row in &mut page.rows {
+                if row.id == job.id {
+                    *row = job.clone();
+                }
+            }
+        }
+        for row in &mut self.more {
+            if row.id == job.id {
+                *row = job.clone();
+            }
+        }
+    }
     /// Head rows followed by appended rows, without duplicates, at most [`MAX_ROWS`].
     pub fn rows(&self) -> Vec<ActivityJob> {
-        self.row_iter().cloned().collect()
+        self.iter_rows().cloned().collect()
     }
     /// How many rows [`rows`](Self::rows) holds, without copying them.
     pub fn row_count(&self) -> usize {
-        self.row_iter().count()
+        self.iter_rows().count()
     }
     /// Pages loaded for the applied query: the head plus the tail.
     pub fn loaded_pages(&self) -> usize {

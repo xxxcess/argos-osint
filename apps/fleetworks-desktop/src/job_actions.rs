@@ -123,7 +123,7 @@ impl State {
         self.job_actions.confirmation = Some(JobActionConfirmation {
             action,
             job_id: detail.job.id.clone(),
-            title: detail.job.title.clone(),
+            title: detail.job.display_name(),
             context: context.clone(),
             origin_revision: self.origin_revision,
         });

@@ -80,10 +80,6 @@ fn requirement(request: &Request) -> Option<(Permission, ContextRequirement)> {
         Permission::MaintainBackend
     } else if let Some(action) = JobAction::from_route(path) {
         action.permission()
-    } else if path.ends_with("/cancel") {
-        Permission::CancelJob
-    } else if path.ends_with("/retry") {
-        Permission::RetryJob
     } else {
         Permission::SubmitInteractive
     };
@@ -310,4 +306,40 @@ fn reset_denied(error: configuration_reset::ResetError) -> Response {
         )
             .into_response(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Method;
+    use axum::http::Request;
+    use fleetworks_contracts::chat::QA_CANCEL_PATH;
+    use fleetworks_contracts::context::Permission;
+    use fleetworks_contracts::job_actions::JobAction;
+
+    use super::requirement;
+    use crate::request_context::ContextRequirement;
+
+    #[test]
+    fn qa_cancel_is_not_classified_as_cancel_job_while_job_actions_keep_exact_permissions() {
+        let post = |path: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .body(Body::empty())
+                .expect("valid request")
+        };
+        assert_eq!(
+            requirement(&post(QA_CANCEL_PATH)),
+            Some((Permission::SubmitInteractive, ContextRequirement::Registered))
+        );
+        assert_eq!(
+            requirement(&post(JobAction::Cancel.route())),
+            Some((Permission::CancelJob, ContextRequirement::Registered))
+        );
+        assert_eq!(
+            requirement(&post(JobAction::Retry.route())),
+            Some((Permission::RetryJob, ContextRequirement::Registered))
+        );
+    }
 }

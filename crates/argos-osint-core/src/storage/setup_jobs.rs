@@ -71,7 +71,10 @@ pub async fn actor_seed_observation(repo: &Repository) -> Result<Option<SeedObse
 pub async fn active_actor_seed_state(repo: &Repository) -> Result<Option<String>, TxError> {
     let mut response = repo
         .db()
-        .query(format!("{RESOURCE_ROW_QUERY} {LIVE_SEED_SOURCE_QUERY}"))
+        .query(format!(
+            "{} {LIVE_SEED_SOURCE_QUERY}",
+            resource_row_query()
+        ))
         .bind(("resource", jobs::rid("setup_resource", "actor_catalog")))
         .bind(("now", jobs::ts(Utc::now())))
         .await?
@@ -419,16 +422,12 @@ const RESOURCE_ACTIVE_STATE_EXPR: &str = "IF job_id != '' {
     }
   } ELSE { '' } AS active_state";
 
-const RESOURCE_ROW_QUERY: &str = "SELECT job_id, payload_hash, scope_id,
-  IF job_id != '' {
-    IF type::record('job',job_id).state IN ['queued','running','waiting','reconciling','paused'] {
-        type::record('job',job_id).state
-    } ELSE {
-        IF array::len((SELECT VALUE id FROM task WHERE job=type::record('job',$parent.job_id)
-            AND state NOT IN ['completed','failed','cancelled','superseded','stopped','skipped'] LIMIT 1))>0
-        { 'running' } ELSE { '' }
-    }
-  } ELSE { '' } AS active_state FROM ONLY $resource;";
+#[must_use]
+fn resource_row_query() -> String {
+    format!(
+        "SELECT job_id, payload_hash, scope_id, {RESOURCE_ACTIVE_STATE_EXPR} FROM ONLY $resource;"
+    )
+}
 
 const LIVE_SEED_SOURCE_QUERY: &str = "SELECT status,owner FROM ONLY brain_actor_seed:catalog
     WHERE status='paused' OR (status='running' AND lease_until>$now);";
@@ -440,6 +439,7 @@ struct LiveSeedSource {
 }
 
 fn retry_resource_query(operation: &str) -> String {
+    let resource_row = resource_row_query();
     let source = if operation == SEED_POOL {
         LIVE_SEED_SOURCE_QUERY
     } else {
@@ -447,7 +447,7 @@ fn retry_resource_query(operation: &str) -> String {
     };
     format!(
         "SELECT VALUE enabled FROM ONLY $dispatch;
-         {RESOURCE_ROW_QUERY}
+         {resource_row}
          SELECT operation, payload_hash, scope_id FROM ONLY $op;
          {source}"
     )
@@ -1017,7 +1017,8 @@ async fn lock_actor_seed_slot_in(transaction: &Tx) -> Result<ResourceRow, TxErro
         transaction,
         transaction
             .query(format!(
-                "UPSERT $resource SET revision=(revision ?? 0)+1 RETURN NONE; {RESOURCE_ROW_QUERY}"
+                "UPSERT $resource SET revision=(revision ?? 0)+1 RETURN NONE; {}",
+                resource_row_query()
             ))
             .bind(("resource", jobs::rid("setup_resource", "actor_catalog"))),
     )
@@ -1299,7 +1300,7 @@ async fn admit_with_mode(
     // construct a record ID from that initial empty job_id.
     let mut resource_row = jobs::run(
         tx,
-        tx.query(RESOURCE_ROW_QUERY)
+        tx.query(resource_row_query())
             .bind(("resource", resource.clone())),
     )
     .await?;

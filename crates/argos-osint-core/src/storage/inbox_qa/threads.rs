@@ -54,26 +54,11 @@ impl ThreadRow {
     }
 }
 
-const READINESS_ANCHORS: [ReadinessCheckId; 12] = [
-    ReadinessCheckId::Gateway,
-    ReadinessCheckId::Datastore,
-    ReadinessCheckId::Jobs,
-    ReadinessCheckId::Brain,
-    ReadinessCheckId::Control,
-    ReadinessCheckId::Nlp,
-    ReadinessCheckId::Classifier,
-    ReadinessCheckId::Registration,
-    ReadinessCheckId::ActorCatalog,
-    ReadinessCheckId::ActorSearch,
-    ReadinessCheckId::ClassifierInference,
-    ReadinessCheckId::ClassifierTraining,
-];
-
 fn supported_anchor(source: &ChatSourceReference) -> bool {
     source.validate().is_ok()
         && match source.kind {
             ChatSourceKind::Job => true,
-            ChatSourceKind::Readiness => READINESS_ANCHORS
+            ChatSourceKind::Readiness => ReadinessCheckId::ALL
                 .iter()
                 .any(|check| check.as_str() == source.id),
             _ => false,
@@ -210,17 +195,86 @@ pub(super) async fn verify_admission_in(
     Ok(())
 }
 
+async fn prune_invisible_job_threads_in(
+    tx: &Tx,
+    actor: &Actor,
+    owner: &str,
+    generation: i64,
+) -> Result<i64, TxError> {
+    #[derive(SurrealValue)]
+    struct OwnedThreadRow {
+        id: RecordId,
+        scope: String,
+    }
+
+    let mut rows = jobs::run(
+        tx,
+        tx.query(
+            "SELECT id, scope FROM inbox_qa_thread
+             WHERE owner=$owner AND generation=$generation LIMIT $owner_cap;",
+        )
+        .bind(("owner", owner.to_owned()))
+        .bind(("generation", generation))
+        .bind(("owner_cap", QA_MAX_THREADS as i64)),
+    )
+    .await?;
+    let rows: Vec<OwnedThreadRow> = jobs::take(&mut rows, 0)?;
+    let mut job_threads = Vec::new();
+    for row in rows {
+        let scope: QaThreadScope =
+            serde_json::from_str(&row.scope).map_err(|_| abort("invalid_store"))?;
+        if let QaThreadScope::Source { source } = scope {
+            if source.kind == ChatSourceKind::Job {
+                job_threads.push((row.id, source.id));
+            }
+        }
+    }
+    if job_threads.is_empty() {
+        return Ok(0);
+    }
+    let job_ids = job_threads
+        .iter()
+        .map(|(_, job_id)| jobs::rid("job", job_id))
+        .collect();
+    let visible: BTreeSet<String> = visible_private_subjects_in(tx, actor, job_ids)
+        .await?
+        .into_iter()
+        .map(|job| job.job_id)
+        .collect();
+    let stale: Vec<RecordId> = job_threads
+        .into_iter()
+        .filter(|(_, job_id)| !visible.contains(job_id))
+        .map(|(thread_id, _)| thread_id)
+        .collect();
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let pruned = stale.len() as i64;
+    jobs::run(
+        tx,
+        tx.query(
+            "DELETE inbox_qa_thread_turn WHERE thread IN $stale RETURN NONE;
+             DELETE inbox_qa_thread WHERE id IN $stale RETURN NONE;",
+        )
+        .bind(("stale", stale)),
+    )
+    .await?;
+    Ok(pruned)
+}
+
 pub(super) async fn reserve_in(
     tx: &Tx,
+    actor: &Actor,
     owner: &str,
     generation: i64,
     scope: &QaThreadScope,
 ) -> Result<(RecordId, i64), TxError> {
-    reserve(tx, owner, generation, scope, false).await
+    reserve(tx, actor, owner, generation, scope, false).await
 }
 
 async fn reserve(
     tx: &Tx,
+    actor: &Actor,
     owner: &str,
     generation: i64,
     scope: &QaThreadScope,
@@ -251,13 +305,20 @@ async fn reserve(
     )
     .await?;
     // Keep a slot for General when opening named threads before the first send.
-    let owned = jobs::take::<Option<i64>>(&mut rows, 0)?.ok_or_else(|| abort("invalid_store"))?;
-    let total = jobs::take::<Option<i64>>(&mut rows, 1)?.ok_or_else(|| abort("invalid_store"))?;
+    let mut owned =
+        jobs::take::<Option<i64>>(&mut rows, 0)?.ok_or_else(|| abort("invalid_store"))?;
+    let mut total =
+        jobs::take::<Option<i64>>(&mut rows, 1)?.ok_or_else(|| abort("invalid_store"))?;
     let floor = jobs::take::<Option<i64>>(&mut rows, 2)?.unwrap_or_default();
     let general_slot = matches!(scope, QaThreadScope::Source { .. })
         && thread_in(tx, &record_id(owner, generation, &QaThreadScope::General)?)
             .await?
             .is_none();
+    if owned + general_slot as i64 >= QA_MAX_THREADS as i64 {
+        let pruned = prune_invisible_job_threads_in(tx, actor, owner, generation).await?;
+        owned -= pruned;
+        total -= pruned;
+    }
     if owned + general_slot as i64 >= QA_MAX_THREADS as i64 || total >= MAX_TOTAL_THREADS {
         return Err(abort("threads_full"));
     }
@@ -305,7 +366,7 @@ pub async fn open(
                 tx.query("UPDATE inbox_qa_settings:current SET admission += 1 RETURN NONE;"),
             )
             .await?;
-            let (_, at) = reserve(&tx, owner, state.history_generation, scope, true).await?;
+            let (_, at) = reserve(&tx, actor, owner, state.history_generation, scope, true).await?;
             Ok(QaThread::new(scope.clone(), title, at))
         }
     })

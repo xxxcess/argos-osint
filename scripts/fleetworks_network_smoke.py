@@ -72,11 +72,51 @@ def process(command, env, log):
                     child.wait()
 
 
-def wait_for(child, port, path, headers=None):
+BIND_COLLISION_MARKERS = (
+    "address already in use",
+    "os error 98",
+    "os error 48",
+)
+
+
+class BindCollisionError(RuntimeError):
+    """A child service exited before readiness due to a loopback port bind collision."""
+
+
+def is_bind_collision_log(text):
+    lowered = text.lower()
+    return any(marker in lowered for marker in BIND_COLLISION_MARKERS)
+
+
+def run_with_bind_retry(fn, max_attempts=3):
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except BindCollisionError:
+            if attempt >= max_attempts:
+                raise
+
+
+def _raise_child_exit(child, port, log_path):
+    if log_path is not None:
+        try:
+            log_text = Path(log_path).read_text(errors="replace")
+        except OSError:
+            log_text = ""
+        if is_bind_collision_log(log_text):
+            raise BindCollisionError(
+                f"service exited with {child.returncode} due to bind collision on 127.0.0.1:{port}"
+            )
+    raise RuntimeError(f"service exited with {child.returncode}")
+
+
+def wait_for(child, port, path, headers=None, *, log_path=None):
     deadline = time.monotonic() + 35
     while time.monotonic() < deadline:
         if child.poll() is not None:
-            raise RuntimeError(f"service exited with {child.returncode}")
+            _raise_child_exit(child, port, log_path)
         try:
             status, value = request(port, path, headers)
             if status == 200:
@@ -84,6 +124,8 @@ def wait_for(child, port, path, headers=None):
         except (OSError, http.client.HTTPException):
             pass
         time.sleep(0.15)
+    if child.poll() is not None:
+        _raise_child_exit(child, port, log_path)
     raise RuntimeError("service did not become ready")
 
 
@@ -256,27 +298,39 @@ def exercise_control(port, headers):
 @contextlib.contextmanager
 def native_runtime(workspace, binary, env, tag):
     (workspace / "staged-datasets").mkdir(mode=0o700, exist_ok=True)
-    jobs_port, native_port = free_ports(2)
-    jobs_token = secrets.token_hex(32)
-    runtime_env = {
-        **env,
-        "FLEETWORKS_JOBS_TOKEN": jobs_token,
-        "FLEETWORKS_JOBS_ORIGIN": f"http://127.0.0.1:{jobs_port}",
-        "FLEETWORKS_JOBS_ALLOWED_HOSTS": f"127.0.0.1:{jobs_port}",
-    }
-    jobs_auth = {"Authorization": f"Bearer {jobs_token}"}
-    with process(
-        [binary, "--role", "jobs", "--port", str(jobs_port)],
-        runtime_env,
-        workspace / f"jobs-{tag}.log",
-    ) as jobs:
-        assert wait_for(jobs, jobs_port, "/api/v1/health/ready", jobs_auth)["service"] == "fleetworks-jobs"
-        with process(
-            [binary, "--role", "native-worker", "--port", str(native_port)],
-            runtime_env,
-            workspace / f"native-worker-{tag}.log",
-        ):
-            yield runtime_env
+
+    def launch():
+        jobs_port, native_port = free_ports(2)
+        jobs_token = secrets.token_hex(32)
+        runtime_env = {
+            **env,
+            "FLEETWORKS_JOBS_TOKEN": jobs_token,
+            "FLEETWORKS_JOBS_ORIGIN": f"http://127.0.0.1:{jobs_port}",
+            "FLEETWORKS_JOBS_ALLOWED_HOSTS": f"127.0.0.1:{jobs_port}",
+        }
+        jobs_auth = {"Authorization": f"Bearer {jobs_token}"}
+        jobs_log = workspace / f"jobs-{tag}.log"
+        stack = contextlib.ExitStack()
+        try:
+            jobs = stack.enter_context(process(
+                [binary, "--role", "jobs", "--port", str(jobs_port)],
+                runtime_env,
+                jobs_log,
+            ))
+            assert wait_for(jobs, jobs_port, "/api/v1/health/ready", jobs_auth, log_path=jobs_log)["service"] == "fleetworks-jobs"
+            stack.enter_context(process(
+                [binary, "--role", "native-worker", "--port", str(native_port)],
+                runtime_env,
+                workspace / f"native-worker-{tag}.log",
+            ))
+        except BaseException:
+            stack.close()
+            raise
+        return runtime_env, stack
+
+    runtime_env, stack = run_with_bind_retry(launch)
+    with stack:
+        yield runtime_env
 
 
 def wait_tool_pool(api_port, headers):
@@ -293,22 +347,18 @@ def exercise(mode, tmp, binary, surreal):
     workspace = tmp / mode
     workspace.mkdir()
     (workspace / "exports").mkdir(mode=0o700)
-    db_port, api_port, worker_port, brief_port = free_ports(4)
     root_key, runtime_key, token = (secrets.token_hex(32) for _ in range(3))
     manifest_file = create_native_credentials(workspace, token)
     marker = secrets.token_hex(32)
     db_env = {**safe_env, "SURREAL_USER": "root", "SURREAL_PASS": root_key}
     db_path = "memory" if mode == "memory" else f'rocksdb://{workspace / "db"}?versioned=false&sync=every'
-    db = [surreal, "start", "--no-banner", "--log", "warn", "--bind", f"127.0.0.1:{db_port}", db_path]
     origins = "http://127.0.0.1:3000"
-    env = {
+    base_env = {
         **safe_env, "FLEETWORKS_WORKSPACE": str(workspace), "ARGOS_HOME": str(workspace),
-        "FLEETWORKS_STORAGE_URL": f"ws://127.0.0.1:{db_port}",
         "FLEETWORKS_STORAGE_PASSWORD": runtime_key,
         "FLEETWORKS_API_CREDENTIALS_FILE": str(manifest_file),
         "FLEETWORKS_ACCESS_SCOPE_ID": "smoke-scope",
         "FLEETWORKS_ACCESS_EPOCH": "smoke-epoch",
-        "FLEETWORKS_API_ALLOWED_HOSTS": f"127.0.0.1:{api_port}",
         "FLEETWORKS_API_ALLOWED_ORIGINS": origins,
     }
     headers = {"Authorization": "Bearer " + token}
@@ -316,8 +366,22 @@ def exercise(mode, tmp, binary, surreal):
     saved_tool = None
     proof_headers = None
     for attempt in (1, 2):
-        with process(db, db_env, workspace / f"surreal-{attempt}.log") as database:
-            wait_for(database, db_port, "/health")
+        def start_database():
+            port = free_ports(1)[0]
+            log_path = workspace / f"surreal-{attempt}.log"
+            db_cmd = [surreal, "start", "--no-banner", "--log", "warn", "--bind", f"127.0.0.1:{port}", db_path]
+            stack = contextlib.ExitStack()
+            try:
+                database = stack.enter_context(process(db_cmd, db_env, log_path))
+                wait_for(database, port, "/health", log_path=log_path)
+            except BaseException:
+                stack.close()
+                raise
+            return port, stack
+
+        db_port, db_stack = run_with_bind_retry(start_database)
+        with db_stack:
+            env = {**base_env, "FLEETWORKS_STORAGE_URL": f"ws://127.0.0.1:{db_port}"}
             # Bootstrap is privileged and repeatable. Runtime receives only
             # its database editor credential and API token.
             subprocess.run(
@@ -327,8 +391,21 @@ def exercise(mode, tmp, binary, surreal):
             )
             generations.append(instance_identity(db_port, root_key))
             with native_runtime(workspace, binary, env, f"attempt-{attempt}") as runtime_env:
-                with process([binary, "--role", "api", "--port", str(api_port)], runtime_env, workspace / f"api-{attempt}.log") as api:
-                    ready = wait_for(api, api_port, "/api/v1/health/ready", headers)
+                def start_api():
+                    port = free_ports(1)[0]
+                    api_env = {**runtime_env, "FLEETWORKS_API_ALLOWED_HOSTS": f"127.0.0.1:{port}"}
+                    api_log = workspace / f"api-{attempt}.log"
+                    stack = contextlib.ExitStack()
+                    try:
+                        api = stack.enter_context(process([binary, "--role", "api", "--port", str(port)], api_env, api_log))
+                        ready = wait_for(api, port, "/api/v1/health/ready", headers, log_path=api_log)
+                    except BaseException:
+                        stack.close()
+                        raise
+                    return api, port, ready, stack
+
+                api, api_port, ready, api_stack = run_with_bind_retry(start_api)
+                with api_stack:
                     assert ready["ready"] and ready["storage"] and ready["api_version"] == 1
                     assert request(api_port, "/api/v1/health/ready")[0] == 401
                     assert request(api_port, "/api/v1/health/ready", {**headers, "Host": "example.test:8080"})[0] == 403
@@ -346,6 +423,7 @@ def exercise(mode, tmp, binary, surreal):
                         path, value = saved_tool
                         assert request(api_port, path, proof_headers) == (200, value)
                     if attempt == 1:
+                        worker_port, brief_port = free_ports(2)
                         with contextlib.ExitStack() as workers:
                             roles = (("worker", worker_port), ("brief-worker", brief_port))
                             children = [(role, port, workers.enter_context(process(
@@ -367,36 +445,32 @@ def exercise(mode, tmp, binary, surreal):
 
 
 def exercise_execution(workspace, binary, env, public_headers):
-    port = free_ports(1)[0]
-    token = secrets.token_hex(32)
-    execution_env = {
-        **env,
-        "FLEETWORKS_EXECUTION_TOKEN": token,
-        "FLEETWORKS_EXECUTION_ALLOWED_HOSTS": f"127.0.0.1:{port}",
-    }
     ready = "/api/v1/health/ready"
     attempt = "/api/v1/execution/attempt"
-    auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    with process([binary, "--role", "execution", "--port", str(port)], execution_env, workspace / "execution.log") as child:
-        assert wait_for(child, port, ready, auth)["service"] == "fleetworks-execution"
-        assert request(port, ready, public_headers)[0] == 401
-        assert request(port, attempt, public_headers, "{}")[0] == 401
-        assert request(port, attempt, {**auth, "Host": "untrusted.test"}, "{}")[0] == 403
-        assert request(port, attempt, auth, "{}")[0] == 400
-        assert request(port, "/api/v1/jobs", auth)[0] == 404
+
+    def launch():
+        port = free_ports(1)[0]
+        token = secrets.token_hex(32)
+        execution_env = {
+            **env,
+            "FLEETWORKS_EXECUTION_TOKEN": token,
+            "FLEETWORKS_EXECUTION_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+        }
+        auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        log_path = workspace / "execution.log"
+        with process([binary, "--role", "execution", "--port", str(port)], execution_env, log_path) as child:
+            assert wait_for(child, port, ready, auth, log_path=log_path)["service"] == "fleetworks-execution"
+            assert request(port, ready, public_headers)[0] == 401
+            assert request(port, attempt, public_headers, "{}")[0] == 401
+            assert request(port, attempt, {**auth, "Host": "untrusted.test"}, "{}")[0] == 403
+            assert request(port, attempt, auth, "{}")[0] == 400
+            assert request(port, "/api/v1/jobs", auth)[0] == 404
+
+    run_with_bind_retry(launch)
     print("Execution: private readiness, bearer/Host isolation and typed attempt validation passed", flush=True)
 
 
 def exercise_brain(workspace, binary, env, api_port, public_headers):
-    brain_port = free_ports(1)[0]
-    token = secrets.token_hex(32)
-    brain_env = {
-        **env,
-        "FLEETWORKS_INTERNAL_TOKEN": token,
-        "FLEETWORKS_BRAIN_ALLOWED_HOSTS": f"127.0.0.1:{brain_port}",
-    }
-    api_env = {**brain_env, "FLEETWORKS_BRAIN_ORIGIN": f"http://127.0.0.1:{brain_port}"}
-    auth = {"Authorization": "Bearer " + token}
     ready = "/api/v1/health/ready"
     detail = "/api/v1/articles/detail?run=missing-run&id=missing-article"
     datasets = workspace / "datasets"
@@ -417,183 +491,227 @@ def exercise_brain(workspace, binary, env, api_port, public_headers):
         receipt = subprocess.check_output([*command, digest], env=env, timeout=30)
         data = json.loads(receipt)
         assert data["dataset_sha256"] == digest and data["complete"] and data["actors"] == 1, data
-    with process([binary, "--role", "api", "--port", str(api_port)], api_env, workspace / "api-brain.log") as api:
-        wait_for(api, api_port, ready, public_headers)
-        with process([binary, "--role", "brain", "--port", str(brain_port)], brain_env, workspace / "brain.log") as brain:
-            assert wait_for(brain, brain_port, ready, auth)["service"] == "fleetworks-brain"
-            assert request(brain_port, ready, public_headers)[0] == 401
-            assert request(brain_port, detail, auth)[0] == 401
-            assert request(brain_port, "/api/v1/jobs", auth)[0] == 401
-            assert request(api_port, detail, public_headers)[0] == 404
-            path = "/api/v1/actors/search?query=Harbor%20Council"
-            status, names = request(api_port, path, public_headers)
-            assert status == 200 and len(names["rows"]) == 1, names
-            actor = names["rows"][0]
-            assert actor["catalog_id"] == "fixture:harbor", actor
-            status, aliases = request(
-                api_port, "/api/v1/actors/search?query=Port%20Council&mode=alias", public_headers,
-            )
-            assert status == 200 and [row["actor_id"] for row in aliases["rows"]] == [actor["actor_id"]], aliases
-        assert request(api_port, detail, public_headers)[0] == 502
-        assert request(api_port, "/api/v1/tools", public_headers)[0] == 200
+
+    def launch():
+        local_api_port, brain_port = free_ports(2)
+        token = secrets.token_hex(32)
+        brain_env = {
+            **env,
+            "FLEETWORKS_INTERNAL_TOKEN": token,
+            "FLEETWORKS_BRAIN_ALLOWED_HOSTS": f"127.0.0.1:{brain_port}",
+        }
+        api_env = {
+            **brain_env,
+            "FLEETWORKS_API_ALLOWED_HOSTS": f"127.0.0.1:{local_api_port}",
+            "FLEETWORKS_BRAIN_ORIGIN": f"http://127.0.0.1:{brain_port}",
+        }
+        auth = {"Authorization": "Bearer " + token}
+        api_log = workspace / "api-brain.log"
+        brain_log = workspace / "brain.log"
+        with process([binary, "--role", "api", "--port", str(local_api_port)], api_env, api_log) as api:
+            wait_for(api, local_api_port, ready, public_headers, log_path=api_log)
+            with process([binary, "--role", "brain", "--port", str(brain_port)], brain_env, brain_log) as brain:
+                assert wait_for(brain, brain_port, ready, auth, log_path=brain_log)["service"] == "fleetworks-brain"
+                assert request(brain_port, ready, public_headers)[0] == 401
+                assert request(brain_port, detail, auth)[0] == 401
+                assert request(brain_port, "/api/v1/jobs", auth)[0] == 401
+                assert request(local_api_port, detail, public_headers)[0] == 404
+                path = "/api/v1/actors/search?query=Harbor%20Council"
+                status, names = request(local_api_port, path, public_headers)
+                assert status == 200 and len(names["rows"]) == 1, names
+                actor = names["rows"][0]
+                assert actor["catalog_id"] == "fixture:harbor", actor
+                status, aliases = request(
+                    local_api_port, "/api/v1/actors/search?query=Port%20Council&mode=alias", public_headers,
+                )
+                assert status == 200 and [row["actor_id"] for row in aliases["rows"]] == [actor["actor_id"]], aliases
+            assert request(local_api_port, detail, public_headers)[0] == 502
+            assert request(local_api_port, "/api/v1/tools", public_headers)[0] == 200
+
+    run_with_bind_retry(launch)
     print("Brain: pinned actor seed and replay, private search, retained route relay and outage isolation passed", flush=True)
 
 
 def exercise_private_tools(workspace, binary, env, api_port, public_headers):
-    port = free_ports(1)[0]
-    token = secrets.token_hex(32)
-    auth = {"Authorization": "Bearer " + token}
     ready = "/api/v1/health/ready"
     catalog = "/api/v1/tools"
-    with native_runtime(workspace, binary, env, "private-tools") as runtime_env:
-        private_env = {
-            **runtime_env,
-            "FLEETWORKS_TOOLS_TOKEN": token,
-            "FLEETWORKS_TOOLS_ALLOWED_HOSTS": f"127.0.0.1:{port}",
-        }
-        gateway_env = {
-            **private_env,
-            "FLEETWORKS_TOOLS_ORIGIN": f"http://127.0.0.1:{port}",
-        }
-        with process([binary, "--role", "api", "--port", str(api_port)], gateway_env, workspace / "api-tools.log") as api:
-            wait_for(api, api_port, ready, public_headers)
-            wait_tool_pool(api_port, public_headers)
-            with process([binary, "--role", "tools", "--port", str(port)], private_env, workspace / "tools.log") as tools:
-                health = wait_for(tools, port, ready, auth)
-                assert health["service"] == "fleetworks-tools" and health["storage"]
-                assert request(port, catalog, public_headers)[0] == 401
-                assert request(port, catalog, auth)[0] == 401
-                assert request(api_port, catalog, auth)[0] == 401
-                assert request(port, ready, {**auth, "Host": "other.test"})[0] == 403
-                assert request(port, "/api/v1/jobs", auth)[0] == 401
-                status, listed = request(api_port, catalog, public_headers)
-                assert status == 200 and listed["tools"], (status, listed)
-                path, result = exercise_tools(api, api_port, public_headers, "private-dork-fixture")
-                assert request(api_port, path, public_headers) == (200, result)
-            assert request(api_port, catalog, public_headers)[0] == 502
-            assert request(api_port, path, public_headers)[0] == 502
-            assert request(api_port, "/api/v1/jobs", public_headers)[0] == 200
+
+    def launch():
+        local_api_port, port = free_ports(2)
+        token = secrets.token_hex(32)
+        auth = {"Authorization": "Bearer " + token}
+        with native_runtime(workspace, binary, env, "private-tools") as runtime_env:
+            private_env = {
+                **runtime_env,
+                "FLEETWORKS_TOOLS_TOKEN": token,
+                "FLEETWORKS_TOOLS_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+            }
+            gateway_env = {
+                **private_env,
+                "FLEETWORKS_API_ALLOWED_HOSTS": f"127.0.0.1:{local_api_port}",
+                "FLEETWORKS_TOOLS_ORIGIN": f"http://127.0.0.1:{port}",
+            }
+            api_log = workspace / "api-tools.log"
+            tools_log = workspace / "tools.log"
+            with process([binary, "--role", "api", "--port", str(local_api_port)], gateway_env, api_log) as api:
+                wait_for(api, local_api_port, ready, public_headers, log_path=api_log)
+                wait_tool_pool(local_api_port, public_headers)
+                with process([binary, "--role", "tools", "--port", str(port)], private_env, tools_log) as tools:
+                    health = wait_for(tools, port, ready, auth, log_path=tools_log)
+                    assert health["service"] == "fleetworks-tools" and health["storage"]
+                    assert request(port, catalog, public_headers)[0] == 401
+                    assert request(port, catalog, auth)[0] == 401
+                    assert request(local_api_port, catalog, auth)[0] == 401
+                    assert request(port, ready, {**auth, "Host": "other.test"})[0] == 403
+                    assert request(port, "/api/v1/jobs", auth)[0] == 401
+                    status, listed = request(local_api_port, catalog, public_headers)
+                    assert status == 200 and listed["tools"], (status, listed)
+                    path, result = exercise_tools(api, local_api_port, public_headers, "private-dork-fixture")
+                    assert request(local_api_port, path, public_headers) == (200, result)
+                assert request(local_api_port, catalog, public_headers)[0] == 502
+                assert request(local_api_port, path, public_headers)[0] == 502
+                assert request(local_api_port, "/api/v1/jobs", public_headers)[0] == 200
+
+    run_with_bind_retry(launch)
     print("Tools: private readiness, bearer isolation, execution relay and outage isolation passed", flush=True)
 
 
 def exercise_control_jobs(workspace, binary, env, api_port, public_headers):
-    control_port, jobs_port = free_ports(2)
-    control_token, jobs_token = (secrets.token_hex(32) for _ in range(2))
-    control_env = {
-        **env,
-        "FLEETWORKS_CONTROL_TOKEN": control_token,
-        "FLEETWORKS_CONTROL_ALLOWED_HOSTS": f"127.0.0.1:{control_port}",
-    }
-    jobs_env = {
-        **env,
-        "FLEETWORKS_JOBS_TOKEN": jobs_token,
-        "FLEETWORKS_JOBS_ALLOWED_HOSTS": f"127.0.0.1:{jobs_port}",
-    }
-    gateway_env = {
-        **env,
-        "FLEETWORKS_CONTROL_TOKEN": control_token,
-        "FLEETWORKS_CONTROL_ORIGIN": f"http://127.0.0.1:{control_port}",
-        "FLEETWORKS_JOBS_TOKEN": jobs_token,
-        "FLEETWORKS_JOBS_ORIGIN": f"http://127.0.0.1:{jobs_port}",
-    }
-    control_auth = {"Authorization": f"Bearer {control_token}"}
-    jobs_auth = {"Authorization": f"Bearer {jobs_token}"}
     ready = "/api/v1/health/ready"
     profile = "/api/v1/profile"
     defaults = "/api/v1/models/defaults"
     jobs_path = "/api/v1/jobs"
-    with process([binary, "--role", "api", "--port", str(api_port)], gateway_env, workspace / "api-control-jobs.log") as api:
-        wait_for(api, api_port, ready, public_headers)
-        with process([binary, "--role", "jobs", "--port", str(jobs_port)], jobs_env, workspace / "jobs.log") as jobs:
-            assert wait_for(jobs, jobs_port, ready, jobs_auth)["service"] == "fleetworks-jobs"
-            with process([binary, "--role", "control", "--port", str(control_port)], control_env, workspace / "control.log") as control:
-                assert wait_for(control, control_port, ready, control_auth)["service"] == "fleetworks-control"
-                assert request(control_port, profile, public_headers)[0] == 401
-                assert request(jobs_port, jobs_path, public_headers)[0] == 401
-                assert request(control_port, profile, jobs_auth)[0] == 401
-                assert request(jobs_port, jobs_path, control_auth)[0] == 401
-                assert request(control_port, profile, control_auth)[0] == 401
-                assert request(jobs_port, jobs_path, jobs_auth)[0] == 401
-                assert request(api_port, profile, control_auth)[0] == 401
-                assert request(api_port, jobs_path, jobs_auth)[0] == 401
-                assert request(control_port, jobs_path, control_auth)[0] == 401
-                assert request(jobs_port, profile, jobs_auth)[0] == 404
-                assert request(jobs_port, "/api/v1/live", jobs_auth)[0] == 404
-                status, relayed_profile = request(api_port, profile, public_headers)
-                assert status == 200 and isinstance(relayed_profile.get("configuration_revision"), int), (status, relayed_profile)
-                for path in (jobs_path, "/api/v1/logs?limit=1"):
-                    status, rows = request(api_port, path, public_headers)
-                    assert status == 200 and isinstance(rows["rows"], list), (path, status, rows)
-                missing = "/api/v1/jobs/detail?id=missing-control-jobs-fixture"
-                assert request(api_port, missing, public_headers)[0] == 404
-                auth = {**public_headers, "Content-Type": "application/json"}
-                assert request(api_port, "/api/v1/jobs/cancel", auth, '{"id":"missing-control-jobs-fixture","request_id":"cancel-missing-fixture"}')[0] == 404
-                status, current = request(api_port, defaults, public_headers)
-                assert status == 200, (status, current)
-                change = json.dumps({
-                    "expected_revision": current["configuration_revision"],
-                    "role": "atlas_analyst",
-                    "primary": {"provider": "local", "model": "offline-control-fixture"},
-                })
-                status, saved = request(api_port, defaults + "/set", auth, change)
-                assert status == 200 and saved["saved"] is True, (status, saved)
-                observed = request(api_port, defaults, public_headers)
-                assert observed[0] == 200 and "offline-control-fixture" in json.dumps(observed[1])
-                status, export = request(api_port, profile + "/export", auth, json.dumps({
-                    "expected_revision": saved["configuration_revision"],
-                    "include_credentials": True,
-                }))
-                assert status == 200 and export["roles"]["atlas_analyst"]["primary"]["model"] == "offline-control-fixture", (status, export)
-            assert request(api_port, profile, public_headers)[0] == 502
-            assert request(api_port, defaults, public_headers)[0] == 502
-            assert request(api_port, jobs_path, public_headers)[0] == 200
-        assert request(api_port, jobs_path, public_headers)[0] == 502
-        assert request(api_port, "/api/v1/tools", public_headers)[0] == 200
+
+    def launch():
+        local_api_port, control_port, jobs_port = free_ports(3)
+        control_token, jobs_token = (secrets.token_hex(32) for _ in range(2))
+        control_env = {
+            **env,
+            "FLEETWORKS_CONTROL_TOKEN": control_token,
+            "FLEETWORKS_CONTROL_ALLOWED_HOSTS": f"127.0.0.1:{control_port}",
+        }
+        jobs_env = {
+            **env,
+            "FLEETWORKS_JOBS_TOKEN": jobs_token,
+            "FLEETWORKS_JOBS_ALLOWED_HOSTS": f"127.0.0.1:{jobs_port}",
+        }
+        gateway_env = {
+            **env,
+            "FLEETWORKS_API_ALLOWED_HOSTS": f"127.0.0.1:{local_api_port}",
+            "FLEETWORKS_CONTROL_TOKEN": control_token,
+            "FLEETWORKS_CONTROL_ORIGIN": f"http://127.0.0.1:{control_port}",
+            "FLEETWORKS_JOBS_TOKEN": jobs_token,
+            "FLEETWORKS_JOBS_ORIGIN": f"http://127.0.0.1:{jobs_port}",
+        }
+        control_auth = {"Authorization": f"Bearer {control_token}"}
+        jobs_auth = {"Authorization": f"Bearer {jobs_token}"}
+        api_log = workspace / "api-control-jobs.log"
+        jobs_log = workspace / "jobs.log"
+        control_log = workspace / "control.log"
+        with process([binary, "--role", "api", "--port", str(local_api_port)], gateway_env, api_log) as api:
+            wait_for(api, local_api_port, ready, public_headers, log_path=api_log)
+            with process([binary, "--role", "jobs", "--port", str(jobs_port)], jobs_env, jobs_log) as jobs:
+                assert wait_for(jobs, jobs_port, ready, jobs_auth, log_path=jobs_log)["service"] == "fleetworks-jobs"
+                with process([binary, "--role", "control", "--port", str(control_port)], control_env, control_log) as control:
+                    assert wait_for(control, control_port, ready, control_auth, log_path=control_log)["service"] == "fleetworks-control"
+                    assert request(control_port, profile, public_headers)[0] == 401
+                    assert request(jobs_port, jobs_path, public_headers)[0] == 401
+                    assert request(control_port, profile, jobs_auth)[0] == 401
+                    assert request(jobs_port, jobs_path, control_auth)[0] == 401
+                    assert request(control_port, profile, control_auth)[0] == 401
+                    assert request(jobs_port, jobs_path, jobs_auth)[0] == 401
+                    assert request(local_api_port, profile, control_auth)[0] == 401
+                    assert request(local_api_port, jobs_path, jobs_auth)[0] == 401
+                    assert request(control_port, jobs_path, control_auth)[0] == 401
+                    assert request(jobs_port, profile, jobs_auth)[0] == 404
+                    assert request(jobs_port, "/api/v1/live", jobs_auth)[0] == 404
+                    status, relayed_profile = request(local_api_port, profile, public_headers)
+                    assert status == 200 and isinstance(relayed_profile.get("configuration_revision"), int), (status, relayed_profile)
+                    for path in (jobs_path, "/api/v1/logs?limit=1"):
+                        status, rows = request(local_api_port, path, public_headers)
+                        assert status == 200 and isinstance(rows["rows"], list), (path, status, rows)
+                    missing = "/api/v1/jobs/detail?id=missing-control-jobs-fixture"
+                    assert request(local_api_port, missing, public_headers)[0] == 404
+                    auth = {**public_headers, "Content-Type": "application/json"}
+                    assert request(local_api_port, "/api/v1/jobs/cancel", auth, '{"id":"missing-control-jobs-fixture","request_id":"cancel-missing-fixture"}')[0] == 404
+                    status, current = request(local_api_port, defaults, public_headers)
+                    assert status == 200, (status, current)
+                    change = json.dumps({
+                        "expected_revision": current["configuration_revision"],
+                        "role": "atlas_analyst",
+                        "primary": {"provider": "local", "model": "offline-control-fixture"},
+                    })
+                    status, saved = request(local_api_port, defaults + "/set", auth, change)
+                    assert status == 200 and saved["saved"] is True, (status, saved)
+                    observed = request(local_api_port, defaults, public_headers)
+                    assert observed[0] == 200 and "offline-control-fixture" in json.dumps(observed[1])
+                    status, export = request(local_api_port, profile + "/export", auth, json.dumps({
+                        "expected_revision": saved["configuration_revision"],
+                        "include_credentials": True,
+                    }))
+                    assert status == 200 and export["roles"]["atlas_analyst"]["primary"]["model"] == "offline-control-fixture", (status, export)
+                assert request(local_api_port, profile, public_headers)[0] == 502
+                assert request(local_api_port, defaults, public_headers)[0] == 502
+                assert request(local_api_port, jobs_path, public_headers)[0] == 200
+            assert request(local_api_port, jobs_path, public_headers)[0] == 502
+            assert request(local_api_port, "/api/v1/tools", public_headers)[0] == 200
+
+    run_with_bind_retry(launch)
     print("Control and Jobs: dedicated credentials, retained route relay, workspace writes and independent outages passed", flush=True)
 
 
 def exercise_nlp(tmp, binary):
-    port = free_ports(1)[0]
-    token = secrets.token_hex(32)
-    env = {
-        **safe_env,
-        "FLEETWORKS_ACCESS_SCOPE_ID": "smoke-scope",
-        "FLEETWORKS_ACCESS_EPOCH": "smoke-epoch",
-        "FLEETWORKS_INTERNAL_TOKEN": token,
-        "FLEETWORKS_NLP_ALLOWED_HOSTS": f"127.0.0.1:{port}",
-    }
-    with process([binary, "--role", "nlp", "--port", str(port)], env, tmp / "nlp.log") as nlp:
-        path = "/api/v1/health/ready"
-        auth = {"Authorization": f"Bearer {token}"}
-        assert wait_for(nlp, port, path, auth) == {
-            "service": "fleetworks-nlp", "api_version": 1, "ready": True,
+    path = "/api/v1/health/ready"
+
+    def launch():
+        port = free_ports(1)[0]
+        token = secrets.token_hex(32)
+        env = {
+            **safe_env,
+            "FLEETWORKS_ACCESS_SCOPE_ID": "smoke-scope",
+            "FLEETWORKS_ACCESS_EPOCH": "smoke-epoch",
+            "FLEETWORKS_INTERNAL_TOKEN": token,
+            "FLEETWORKS_NLP_ALLOWED_HOSTS": f"127.0.0.1:{port}",
         }
-        assert request(port, path)[0] == 401
-        assert request(port, path, {**auth, "Host": "other.test"})[0] == 403
+        log_path = tmp / "nlp.log"
+        with process([binary, "--role", "nlp", "--port", str(port)], env, log_path) as nlp:
+            auth = {"Authorization": f"Bearer {token}"}
+            assert wait_for(nlp, port, path, auth, log_path=log_path) == {
+                "service": "fleetworks-nlp", "api_version": 1, "ready": True,
+            }
+            assert request(port, path)[0] == 401
+            assert request(port, path, {**auth, "Host": "other.test"})[0] == 403
+
+    run_with_bind_retry(launch)
     print("NLP: warm database-free role and authenticated ingress passed", flush=True)
 
 
 def exercise_classifier(tmp, binary):
-    port = free_ports(1)[0]
-    token = secrets.token_hex(32)
+    path = "/api/v1/health/ready"
     workspace = tmp / "classifier-home"
-    workspace.mkdir()
-    env = {
-        **safe_env, "ARGOS_HOME": str(workspace), "FLEETWORKS_WORKSPACE": str(workspace),
-        "FLEETWORKS_ACCESS_SCOPE_ID": "smoke-scope",
-        "FLEETWORKS_ACCESS_EPOCH": "smoke-epoch",
-        "FLEETWORKS_INTERNAL_TOKEN": token,
-        "FLEETWORKS_CLASSIFIER_ALLOWED_HOSTS": f"127.0.0.1:{port}",
-    }
-    with process([binary, "--role", "classifier", "--port", str(port)], env, tmp / "classifier.log") as worker:
-        path = "/api/v1/health/ready"
-        auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        ready = wait_for(worker, port, path, auth)
-        assert ready["service"] == "fleetworks-classifier" and ready["ready"]
-        assert ready["model_state"] == "unverified" and ready["active_model"] is None
-        assert request(port, path)[0] == 401
-        status, error = request(port, "/api/v1/classifier/pin", auth, '{"version":1,"requested":null}')
-        assert status == 424 and error["error"] == "classifier_model_not_configured", (status, error)
+    workspace.mkdir(exist_ok=True)
+
+    def launch():
+        port = free_ports(1)[0]
+        token = secrets.token_hex(32)
+        env = {
+            **safe_env, "ARGOS_HOME": str(workspace), "FLEETWORKS_WORKSPACE": str(workspace),
+            "FLEETWORKS_ACCESS_SCOPE_ID": "smoke-scope",
+            "FLEETWORKS_ACCESS_EPOCH": "smoke-epoch",
+            "FLEETWORKS_INTERNAL_TOKEN": token,
+            "FLEETWORKS_CLASSIFIER_ALLOWED_HOSTS": f"127.0.0.1:{port}",
+        }
+        log_path = tmp / "classifier.log"
+        with process([binary, "--role", "classifier", "--port", str(port)], env, log_path) as worker:
+            auth = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            ready = wait_for(worker, port, path, auth, log_path=log_path)
+            assert ready["service"] == "fleetworks-classifier" and ready["ready"]
+            assert ready["model_state"] == "unverified" and ready["active_model"] is None
+            assert request(port, path)[0] == 401
+            status, error = request(port, "/api/v1/classifier/pin", auth, '{"version":1,"requested":null}')
+            assert status == 424 and error["error"] == "classifier_model_not_configured", (status, error)
+
+    run_with_bind_retry(launch)
     print("Classifier: database-free authenticated role, distinct transport and model state passed", flush=True)
 
 

@@ -838,6 +838,28 @@ class InboxArtifactTest(unittest.TestCase):
         with patch.object(launcher, "command", side_effect=["services/api-host/src/qa_worker.rs", ""]):
             self.assertFalse(launcher.build_inputs_match(revision, local_desktop=True))
 
+    def test_build_inputs_match_ignores_opencode_and_non_packaged_qa_scripts(self):
+        revision = "a" * 40
+        non_app_paths = [
+            ".opencode/skills/argos-testing/SKILL.md",
+            ".opencode/tests/tools-registry.test.mjs",
+            "scripts/fleetworks_qa_linux_gui.py",
+            "scripts/fleetworks_qa_ipc_observer.py",
+            "scripts/test_fleetworks_qa_linux_gui.py",
+            "scripts/fleetworks_workstation_bench.py",
+            "scripts/test_fleetworks_workstation_bench.py",
+            "scripts/fleetworks_network_smoke.py",
+            "scripts/test_fleetworks_network_smoke.py",
+            "scripts/fleetworks_reset_local_data.py",
+        ]
+        diff_output = "\n".join(non_app_paths)
+        with patch.object(launcher, "command", side_effect=[diff_output, ""]):
+            self.assertTrue(launcher.build_inputs_match(revision))
+        with patch.object(launcher, "command", side_effect=[diff_output, ""]):
+            self.assertTrue(launcher.build_inputs_match(revision, local_desktop=True))
+        with patch.object(launcher, "command", side_effect=[diff_output + "\ncrates/fleetworks-contracts/src/lib.rs", ""]):
+            self.assertFalse(launcher.build_inputs_match(revision))
+
     def exercise_install(self, target, *, smoke_attempt=1, smoke_digest=None, provide_smoke=True):
         gh_json, download, receipt = inbox_artifact_fixture(
             target, smoke_attempt=smoke_attempt, smoke_digest=smoke_digest, provide_smoke=provide_smoke,

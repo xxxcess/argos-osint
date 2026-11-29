@@ -1323,3 +1323,100 @@ fn list_refresh_does_not_regress_a_selected_paused_job_to_running() {
     assert!(matches!(&state.backend.detail, Load::Ready(detail)
         if detail.job.state == "paused" && detail.job.can_resume));
 }
+
+#[test]
+fn tail_page_shared_row_is_found_updated_and_yielded_across_head_and_tail() {
+    use crate::backend::JobDetail;
+    use crate::backend::ReadKind;
+    use crate::backend::ReadResult;
+
+    let mut state = state_with_jobs_head(Some(2));
+    state.request_jobs(JobsEvent::More);
+    let tail = state
+        .scoped_jobs
+        .active_ticket()
+        .expect("tail ticket")
+        .clone();
+    let mut tail_page = page(&tail.binding, 2, None);
+    let shared = &mut tail_page.rows[0];
+    shared.status_only = true;
+    shared.private_details_available = false;
+    shared.title.clear();
+    shared.phase.clear();
+    shared.error_summary.clear();
+    shared.progress_done = None;
+    shared.progress_total = None;
+    shared.activity_actions_available = false;
+    state.complete_scoped_jobs(tail, Ok(tail_page));
+
+    let ids: Vec<&str> = state
+        .scoped_jobs
+        .iter_rows()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["fixture-job-1", "fixture-job-2"]);
+    assert!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .is_some_and(|row| row.status_only && !row.private_details_available),
+        "tail-page shared row must be visible via find_row"
+    );
+    assert!(
+        state.triage_job_is_shared("fixture-job-2"),
+        "tail-page status_only row must be recognized as shared"
+    );
+    assert!(!state.triage_job_is_shared("fixture-job-1"));
+
+    let mut updated = state
+        .scoped_jobs
+        .find_row("fixture-job-2")
+        .expect("tail row")
+        .clone();
+    updated.state = "completed".into();
+    state.scoped_jobs.update_row(&updated);
+    assert_eq!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("completed"),
+    );
+    assert_eq!(
+        state
+            .scoped_jobs
+            .iter_rows()
+            .find(|row| row.id == "fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("completed"),
+    );
+
+    // Detail completion must also sync into the tail row via update_row.
+    updated.state = "failed".into();
+    state.backend.selected_job = Some("fixture-job-2".into());
+    let revision = state
+        .backend
+        .revisions
+        .entry(ReadKind::JobDetail)
+        .or_default();
+    *revision += 1;
+    let revision = *revision;
+    state.complete_backend_read(
+        ReadKind::JobDetail,
+        revision,
+        Ok(ReadResult::JobDetail(Box::new(JobDetail {
+            job: updated,
+            stages: Vec::new(),
+            private_details_available: false,
+            activity_actions_available: false,
+            maintenance_result: None,
+        }))),
+    );
+    assert_eq!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("failed"),
+    );
+}

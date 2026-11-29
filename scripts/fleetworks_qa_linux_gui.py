@@ -2,6 +2,8 @@
 """Verify offline startup and Inbox streaming in the packaged Linux window."""
 
 import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +19,14 @@ import time
 
 from fleetworks_local_backend_smoke import check_zero_bound_sockets, resolve_companion_binary
 from fleetworks_qa_pack import install_gated_fixture
-from fleetworks_qa_smoke import DEFAULT_INFERENCE_PROFILE, FIXTURE_MODEL_MEMORY_MIB, bundled_inbox_worker
+from fleetworks_qa_smoke import (
+    DEFAULT_INFERENCE_PROFILE,
+    FIXTURE_MODEL_MEMORY_MIB,
+    bundled_inbox_worker,
+    report_diagnostics,
+)
+
+MAX_STAGE_DIAGNOSTIC_BYTES = 256 * 1024
 
 GATEWAY_QUESTION = "Is the gateway ready?"
 MEMORY_QUESTION = "What is the current memory usage ?"
@@ -95,16 +104,21 @@ def install_gated_pack(home, args):
 def companion_proxy(home, app, pack_override=None):
     proxy = home / "argos-api-host"
     journal = home / "qa-ipc-journal.jsonl"
+    companion_stderr = home / "qa-companion-stderr.log"
     observer = Path(__file__).resolve().with_name("fleetworks_qa_ipc_observer.py")
     # The real launcher strips ambient settings before starting the fixture proxy.
     command = ["/usr/bin/env", f"FLEETWORKS_QA_MEMORY_MIB={FIXTURE_MODEL_MEMORY_MIB}"]
     if pack_override is not None:
         command += [f"FLEETWORKS_QA_PACK_ROOT={pack_override['root']}",
                     f"FLEETWORKS_QA_MANIFEST_SHA256={pack_override['manifest_sha256']}"]
-    command += ["/usr/bin/python3", "-B", str(observer), str(resolve_companion_binary(app=app)), str(journal)]
+    command += [
+        "/usr/bin/python3", "-B", str(observer),
+        "--stderr-log", str(companion_stderr),
+        str(resolve_companion_binary(app=app)), str(journal),
+    ]
     proxy.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
     proxy.chmod(0o700)
-    return proxy, journal
+    return proxy, journal, companion_stderr
 
 
 def read_journal(journal):
@@ -184,6 +198,40 @@ def retain_focus_diagnostics(app, registry, atspi, output, error):
     except GLib.Error:
         evidence["tree_unavailable"] = True
     (output / "failed-accessibility.json").write_text(json.dumps(evidence, indent=2) + "\n")
+
+
+def read_tail_text(path, *, max_bytes=MAX_STAGE_DIAGNOSTIC_BYTES):
+    if path is None or not path.is_file():
+        return ""
+    with path.open("rb") as source:
+        source.seek(0, os.SEEK_END)
+        size = source.tell()
+        if size > max_bytes:
+            source.seek(size - max_bytes)
+            data = source.read(max_bytes)
+            _, sep, rest = data.partition(b"\n")
+            if sep:
+                data = rest
+        else:
+            source.seek(0)
+            data = source.read()
+    return data.decode("utf-8", errors="replace")
+
+
+def extract_sanitized_stages(logs):
+    captured = io.StringIO()
+    with contextlib.redirect_stderr(captured):
+        report_diagnostics(logs)
+    return json.loads(captured.getvalue())
+
+
+def retain_stage_diagnostics(stderr_paths, output, *, max_bytes=MAX_STAGE_DIAGNOSTIC_BYTES):
+    chunks = [read_tail_text(path, max_bytes=max_bytes) for path in stderr_paths]
+    combined = "\n".join(chunk for chunk in chunks if chunk)
+    summary = extract_sanitized_stages(combined)
+    (output / "failed-qa-stages.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(summary), file=sys.stderr, flush=True)
+    return summary
 
 
 def release_gate(companion, worker, *, initial_thinking=None):
@@ -1079,7 +1127,8 @@ def main():
         runtime.mkdir(mode=0o700)
         worker, pointer, digests = install_gated_pack(home, args)
         has_bundled_pack = bundled_inbox_worker(args.app, digests) is not None
-        proxy, journal = companion_proxy(home, args.app, pointer if has_bundled_pack else None)
+        proxy, journal, companion_stderr = companion_proxy(home, args.app, pointer if has_bundled_pack else None)
+        desktop_stderr = home / "desktop-stderr.log"
         environment = {**os.environ, "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
                        "XDG_DATA_HOME": str(home / "data"), "XDG_STATE_HOME": str(home / "state")}
@@ -1087,29 +1136,42 @@ def main():
         subprocess.run(["gdbus", "call", "--session", "--dest", "org.a11y.Bus",
                         "--object-path", "/org/a11y/bus", "--method", "org.freedesktop.DBus.Properties.Set",
                         "org.a11y.Status", "IsEnabled", "<true>"], env=environment, check=True, timeout=10)
-        with subprocess.Popen([str(args.app.resolve() / "bin/fleetworks-desktop"), "--diagnostic",
-                               "--local-backend-bin", str(proxy)], env=environment) as app:
-            try:
-                test_window(app, pyatspi.Registry, pyatspi, home, worker,
-                            None if has_bundled_pack else pointer, digests, journal, output)
-            except Exception as error:
+        stderr_fd = os.open(desktop_stderr, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(stderr_fd, "wb") as stderr_file:
+            with subprocess.Popen(
+                [str(args.app.resolve() / "bin/fleetworks-desktop"), "--diagnostic",
+                 "--local-backend-bin", str(proxy)],
+                env=environment,
+                stderr=stderr_file,
+            ) as app:
                 try:
-                    retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)
-                except Exception as diagnostics:
-                    print(f"Could not retain AT-SPI diagnostics: {type(diagnostics).__name__}", file=sys.stderr)
-                if app.poll() is None:
+                    test_window(app, pyatspi.Registry, pyatspi, home, worker,
+                                None if has_bundled_pack else pointer, digests, journal, output)
+                except Exception as error:
                     try:
-                        subprocess.run(["scrot", "--overwrite", str(output / "failed-stage.png")], timeout=3)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                raise
-            finally:
-                if app.poll() is None:
-                    app.terminate()
+                        retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)
+                    except Exception as diagnostics:
+                        print(f"Could not retain AT-SPI diagnostics: {type(diagnostics).__name__}", file=sys.stderr)
+                    if app.poll() is None:
+                        try:
+                            subprocess.run(["scrot", "--overwrite", str(output / "failed-stage.png")], timeout=3)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
                     try:
-                        app.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        app.kill()
+                        retain_stage_diagnostics(
+                            [companion_stderr.with_suffix(".prev"), companion_stderr, desktop_stderr],
+                            output,
+                        )
+                    except Exception as diagnostics:
+                        print(f"Could not retain QA stage diagnostics: {type(diagnostics).__name__}", file=sys.stderr)
+                    raise
+                finally:
+                    if app.poll() is None:
+                        app.terminate()
+                        try:
+                            app.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            app.kill()
 
 
 if __name__ == "__main__":

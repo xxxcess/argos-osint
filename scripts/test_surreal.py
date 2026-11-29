@@ -142,42 +142,79 @@ def free_port():
         return s.getsockname()[1]
 
 
-def smoke(binary, expected_version):
+BIND_COLLISION_MARKERS = (
+    "address already in use",
+    "os error 98",
+    "os error 48",
+)
+
+
+def is_bind_collision_log(text):
+    lowered = text.lower()
+    return any(marker in lowered for marker in BIND_COLLISION_MARKERS)
+
+
+def smoke(binary, expected_version, max_attempts=3):
     """Start the server on loopback with RocksDB in a temp dir, then stop it."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be at least 1")
     version = subprocess.run([str(binary), "version"], capture_output=True, text=True, check=True).stdout
     if not version.startswith(expected_version):
         sys.exit(f"test-surreal: expected {expected_version}, got {version!r}")
-    with tempfile.TemporaryDirectory() as tmp:
-        port = free_port()
-        env = {**os.environ, **PROFILE, "SURREAL_USER": "root", "SURREAL_PASS": secrets.token_hex(16)}
-        url = f"rocksdb://{tmp}/surreal?versioned=false&sync=every"
-        log_path = Path(tmp) / "server.log"
-        with open(log_path, "w") as log:
-            server = subprocess.Popen(
-                [str(binary), "start", "--no-banner", "--log", "info", "--bind", f"127.0.0.1:{port}", url],
-                env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            )
-            try:
-                deadline = time.time() + 30
-                while True:
-                    try:
-                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                        break
-                    except OSError:
-                        if server.poll() is not None or time.time() > deadline:
-                            sys.exit("test-surreal: server failed to start:\n" + log_path.read_text())
-                        time.sleep(0.1)
-            finally:
-                server.terminate()
+    for attempt in range(1, max_attempts + 1):
+        with tempfile.TemporaryDirectory() as tmp:
+            port = free_port()
+            env = {**os.environ, **PROFILE, "SURREAL_USER": "root", "SURREAL_PASS": secrets.token_hex(16)}
+            url = f"rocksdb://{tmp}/surreal?versioned=false&sync=every"
+            log_path = Path(tmp) / "server.log"
+            needles = ("Started rocksdb kvs store", "Sync mode: every transaction commit", f"127.0.0.1:{port}")
+            exited_early = False
+            timed_out = False
+            with open(log_path, "w") as log:
+                server = subprocess.Popen(
+                    [str(binary), "start", "--no-banner", "--log", "info", "--bind", f"127.0.0.1:{port}", url],
+                    env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                )
                 try:
-                    server.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
-        text = log_path.read_text()
-        for needle in ("Started rocksdb kvs store", "Sync mode: every transaction commit", f"127.0.0.1:{port}"):
-            if needle not in text:
-                sys.exit(f"test-surreal: server log lacks {needle!r}:\n{text}")
+                    deadline = time.time() + 30
+                    while True:
+                        if server.poll() is not None:
+                            exited_early = True
+                            break
+                        current_log = log_path.read_text(errors="replace")
+                        if all(needle in current_log for needle in needles):
+                            try:
+                                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                                break
+                            except OSError:
+                                pass
+                        if time.time() > deadline:
+                            timed_out = True
+                            break
+                        time.sleep(0.1)
+                finally:
+                    if server.poll() is None:
+                        server.terminate()
+                    try:
+                        server.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait()
+            text = log_path.read_text(errors="replace")
+            if exited_early:
+                if is_bind_collision_log(text) and attempt < max_attempts:
+                    continue
+                sys.exit("test-surreal: server failed to start:\n" + text)
+            if timed_out:
+                sys.exit("test-surreal: server failed to start:\n" + text)
+            missing = next((needle for needle in needles if needle not in text), None)
+            if missing is not None:
+                if is_bind_collision_log(text) and attempt < max_attempts:
+                    continue
+                if is_bind_collision_log(text):
+                    sys.exit("test-surreal: server failed to start:\n" + text)
+                sys.exit(f"test-surreal: server log lacks {missing!r}:\n{text}")
+            break
     print(f"test-surreal: {version.strip()} started on loopback with RocksDB (sync every commit) and stopped", flush=True)
 
 

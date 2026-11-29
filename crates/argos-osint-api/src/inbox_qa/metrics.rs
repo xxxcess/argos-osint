@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use argos_osint_core::jobs_view::task_label;
+use argos_osint_core::nlp::conversation::Metric;
 use argos_osint_core::provider_diag;
 use argos_osint_core::storage::inbox_qa::MAX_EVIDENCE_AGE_MS;
 use argos_osint_core::storage::jobs_view;
@@ -14,9 +14,9 @@ use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::QA_MAX_FINDINGS;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use tokio::time::Instant;
 
-use super::question::Metric;
 use super::question::Question;
 use crate::activity;
 use crate::host_metrics;
@@ -83,11 +83,7 @@ pub(super) async fn running_jobs(
 }
 
 fn running_job_name(row: &jobs_view::RunningActivityJob) -> String {
-    let label = if row.title.trim().is_empty() {
-        task_label(&row.operation).replace('_', " ")
-    } else {
-        row.title.clone()
-    };
+    let label = job_display_name(&row.operation, &provider_diag::sanitize(&row.title));
     let sanitized = provider_diag::sanitize(&label);
     let name = sanitized
         .split(|character: char| character.is_whitespace() || character.is_control())
@@ -655,5 +651,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn running_job_name_delegates_to_canonical_display_names_with_bounds() {
+        let seed = jobs_view::RunningActivityJob {
+            job_id: "job-seed-1".into(),
+            title: String::new(),
+            operation: "actor_seed".into(),
+        };
+        assert_eq!(running_job_name(&seed), "Seed Actor Catalog");
+
+        let reindex = jobs_view::RunningActivityJob {
+            job_id: "job-reindex-1".into(),
+            title: "Custom internal label".into(),
+            operation: "actor_reindex".into(),
+        };
+        assert_eq!(running_job_name(&reindex), "Rebuild Actor Search Index");
+
+        let long_title = jobs_view::RunningActivityJob {
+            job_id: "job-long-1".into(),
+            title: "日本語".repeat(100),
+            operation: "custom_op".into(),
+        };
+        assert!(running_job_name(&long_title).len() <= 100);
     }
 }

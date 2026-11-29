@@ -39,10 +39,12 @@ scraper.workspace = true
 webpki-roots = { version = "1", optional = true }
 
 [features]
-# A local build runs Argos on embedded SurrealDB (RocksDB on disk, no network).
-# Defaults are empty so that workspace-wide builds (e.g. `cargo test argos-osint` in
-# RustRover) skip heavy dependencies like RocksDB, tract-core and tokenizers.
-# The companion (`argos-api-host`) enables the features it needs via its own defaults.
+# Defaults are empty (`default = []`) so `argos-osint-core` stays opt-in for
+# `surrealdb`, `rquickjs`, `tract-onnx` and `tokenizers`; storage tests need
+# `--features embedded` (or `--features server`). Note that `fleetworks-jobs`
+# unconditionally links `surrealdb-rocksdb`, so only the desktop crates remain
+# RocksDB-free. The companion (`argos-api-host`) enables `embedded,nlp,classifier`
+# via its own defaults.
 default = []
 nlp = ["dep:rquickjs"]
 # Process-backed Atlas BERT and local Brain sentence embeddings.
@@ -51,7 +53,7 @@ classifier = ["dep:tokenizers", "dep:tract-onnx"]
 legacy-natural-fixtures = ["dep:rquickjs"]
 # SurrealDB storage API without an engine; pick `embedded` and/or `server`.
 surreal = ["dep:surrealdb"]
-# Embedded RocksDB engine in-process (single owner per Argos home). Default.
+# Embedded RocksDB engine in-process (single owner per Argos home); opt-in here (`default = []`), enabled by default in `argos-api-host`.
 embedded = ["surreal", "surrealdb/kv-rocksdb"]
 # WebSocket client for per-home loopback and authenticated Fleetworks storage.
 server = ["surreal", "surrealdb/protocol-ws", "surrealdb/rustls", "dep:rustls", "dep:webpki-roots"]

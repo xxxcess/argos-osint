@@ -1050,10 +1050,11 @@ pub async fn finalize_delete(
     Ok(committed.value)
 }
 
-/// Error returned by [`delete_with_log_purge`], distinguishing storage transaction
-/// failures from private log-owner purge failures.
+/// Error returned by [`delete_with_log_purge`], distinguishing admission capture,
+/// storage transaction, and private log-owner purge failures.
 #[derive(Debug)]
 pub enum DeleteError<E> {
+    Admission(E),
     Storage(TxError),
     LogPurge(E),
 }
@@ -1074,7 +1075,7 @@ where
     PurgeFut: std::future::Future<Output = Result<(), E>>,
 {
     let prepared = {
-        let admission = capture_admission().await.map_err(DeleteError::LogPurge)?;
+        let admission = capture_admission().await.map_err(DeleteError::Admission)?;
         prepare_delete(repo, &admission, job_id)
             .await
             .map_err(DeleteError::Storage)?
@@ -1087,7 +1088,7 @@ where
     for ids in plan.job_ids.chunks(chunk_size) {
         purge_logs(ids).await.map_err(DeleteError::LogPurge)?;
     }
-    let admission = capture_admission().await.map_err(DeleteError::LogPurge)?;
+    let admission = capture_admission().await.map_err(DeleteError::Admission)?;
     finalize_delete(repo, &admission, &plan)
         .await
         .map_err(DeleteError::Storage)

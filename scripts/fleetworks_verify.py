@@ -304,16 +304,15 @@ def run_local(scopes, comparison=None):
     if "desktop" in scopes:
         host_system = platform.system()
         host_machine = platform.machine().lower()
+        desktop_checks = [
+            ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
+            [sys.executable, "scripts/agent_cargo.py", "clippy", "--locked", *DESKTOP_PACKAGES, "--all-targets", "--", "-D", "warnings"],
+            [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
+        ]
         if host_system == "Darwin":
-            checks.extend([
-                ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
-                [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
-            ])
+            checks.extend(desktop_checks)
         elif host_system == "Linux" and host_machine in ("x86_64", "amd64"):
-            checks.extend([
-                ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
-                [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
-            ])
+            checks.extend(desktop_checks)
             print("Desktop checks are running for Linux x86_64; macOS desktop lanes remain pending on this host.", flush=True)
         else:
             print("Desktop checks are pending on the selected macOS and Linux x86_64 lanes; this host cannot provide desktop evidence.", flush=True)

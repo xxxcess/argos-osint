@@ -289,11 +289,7 @@ pub(crate) async fn related_activity_request(
 ) -> Result<QaRelatedActivity, ApiError> {
     request.validate().map_err(|_| crate::bad())?;
     let source = &request.source;
-    let permission = match source.kind {
-        ChatSourceKind::Job => Permission::ReadWorkstationActivity,
-        ChatSourceKind::Readiness => Permission::ReadBackend,
-        _ => return Err(crate::bad()),
-    };
+    let permission = super::source_kind_permission(source.kind).ok_or_else(crate::bad)?;
     require(context, permission, None)?;
     context.revalidate(&state.repo).await?;
     let setting = store::setting(&state.repo).await.map_err(storage_error)?;

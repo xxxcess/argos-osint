@@ -98,12 +98,17 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::context::WorkstationRequestDetailQuery;
 use fleetworks_contracts::cycle_history::DeleteCycleRequest;
+use fleetworks_contracts::dataset_upload::DatasetUploadRequest;
+use fleetworks_contracts::dataset_upload::DatasetUploadTicket;
+use fleetworks_contracts::dataset_upload::DATASET_UPLOADS_PATH;
 use fleetworks_contracts::ipc::read_frame;
 use fleetworks_contracts::ipc::write_frame;
 use fleetworks_contracts::ipc::IpcEnvelope;
 use fleetworks_contracts::ipc::IpcHello;
 use fleetworks_contracts::ipc::IpcMethod;
 use fleetworks_contracts::ipc::IpcOperation;
+use fleetworks_contracts::ipc::IpcOutcome;
+use fleetworks_contracts::ipc::IpcPayload;
 use fleetworks_contracts::ipc::LocalIpcClient;
 use fleetworks_contracts::operational_logs::LogQuery;
 use fleetworks_contracts::readiness::DatasetKind;
@@ -1579,6 +1584,8 @@ async fn run_shared_flow(
         )
         .expect("valid source thread deletion")
     };
+    let open_thread = QaOpenThreadRequest::new(related.source.clone())
+        .expect("valid readiness thread open request");
     assert_eq!(
         caps.features
             .iter()
@@ -1601,7 +1608,11 @@ async fn run_shared_flow(
             QaGeneratorPreference::Gpt2Small,
             "A fresh Embedded registration uses the default GPT-2 Small preference"
         );
-        assert!(qa_settings.decision.is_none() && qa_settings.supports_next_routes);
+        assert!(
+            qa_settings.decision.is_none()
+                && qa_settings.supports_next_routes
+                && qa_settings.supports_threads
+        );
         assert_eq!(
             client
                 .qa_related_activity(&related)
@@ -1622,6 +1633,20 @@ async fn run_shared_flow(
             .await
             .expect("history while Off")
             .is_empty());
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("threads while Off")
+            .is_empty());
+        assert!(client
+            .qa_thread_history(&QaThreadScope::General)
+            .await
+            .expect("general thread history while Off")
+            .is_empty());
+        assert_eq!(
+            client.open_qa_thread(&open_thread).await.unwrap_err(),
+            ClientError::Status(503),
+        );
         assert_eq!(
             client
                 .update_qa_settings(&QaSettingsUpdate::new(
@@ -1654,12 +1679,28 @@ async fn run_shared_flow(
             .await
             .expect("enable Embedded Assistant without a pack");
         assert_ne!(enabled.phase, QaPhase::Ready);
-        let source_thread = client
-            .open_qa_thread(&QaOpenThreadRequest::new(related.source.clone()).unwrap())
+        let opened_thread = client
+            .open_qa_thread(&open_thread)
             .await
-            .expect("open an empty source thread without a model");
+            .expect("open readiness thread while enabled");
+        assert_eq!(opened_thread.scope.source(), Some(&related.source));
+        let threads = client
+            .qa_threads()
+            .await
+            .expect("list saved threads after open");
+        assert!(
+            threads
+                .iter()
+                .any(|thread| thread.scope == opened_thread.scope),
+            "opened readiness thread must be listed by qa_threads"
+        );
+        assert!(client
+            .qa_thread_history(&opened_thread.scope)
+            .await
+            .expect("thread history for newly opened thread")
+            .is_empty());
         client
-            .delete_qa_thread(&delete_thread(source_thread.updated_at))
+            .delete_qa_thread(&delete_thread(opened_thread.updated_at))
             .await
             .expect("delete the confirmed source thread without a model");
         assert!(client
@@ -1667,7 +1708,7 @@ async fn run_shared_flow(
             .await
             .expect("list source threads after deletion")
             .iter()
-            .all(|thread| thread.scope != source_thread.scope));
+            .all(|thread| thread.scope != opened_thread.scope));
         let lookup = client
             .qa_related_activity(&related)
             .await
@@ -1824,6 +1865,16 @@ async fn run_shared_flow(
             .await
             .expect("history after Off")
             .is_empty());
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("threads after Off")
+            .is_empty());
+        assert!(client
+            .qa_thread_history(&QaThreadScope::General)
+            .await
+            .expect("general thread history after Off")
+            .is_empty());
     } else {
         let missing = ClientError::Status(404);
         assert_eq!(client.qa_settings().await.unwrap_err(), missing);
@@ -1833,6 +1884,18 @@ async fn run_shared_flow(
         );
         assert_eq!(client.latest_qa_turn().await.unwrap_err(), missing);
         assert_eq!(client.qa_history().await.unwrap_err(), missing);
+        assert_eq!(client.qa_threads().await.unwrap_err(), missing);
+        assert_eq!(
+            client.open_qa_thread(&open_thread).await.unwrap_err(),
+            missing
+        );
+        assert_eq!(
+            client
+                .qa_thread_history(&QaThreadScope::General)
+                .await
+                .unwrap_err(),
+            missing
+        );
         assert_eq!(
             client
                 .update_qa_settings(&QaSettingsUpdate::new(qa_context.clone(), 0, true))
@@ -1874,6 +1937,9 @@ async fn run_shared_flow(
         "qa_related_activity",
         "qa_latest",
         "qa_history",
+        "qa_threads",
+        "qa_open_thread",
+        "qa_thread_history",
         "qa_delete_thread",
         "qa_events",
         "qa_cancel",

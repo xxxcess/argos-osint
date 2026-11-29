@@ -25,8 +25,6 @@ use anyhow::anyhow;
 use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_api::inbox_qa::CancellationToken;
-use argos_osint_api::inbox_qa::QaInference;
-use argos_osint_api::inbox_qa::QaInferenceFuture;
 use argos_osint_core::hardware;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::chat::QaGeneratorPreference;
@@ -638,97 +636,90 @@ impl QaWorkerSupervisor {
             result = timeout(PING_LIMIT, session.ping()) => result?,
         }
     }
-}
-
-impl QaInference for QaWorkerSupervisor {
-    fn ask(
+    pub(crate) async fn ask(
         &self,
         request: QaWorkerRequest,
         events: mpsc::Sender<QaWorkerEvent>,
         cancel: CancellationToken,
-    ) -> QaInferenceFuture<'_> {
-        Box::pin(async move {
-            request.validate()?;
-            let mut stopped = self.stopping.subscribe();
-            let mut slot = self.session.lock().await;
-            let session = slot
-                .as_mut()
-                .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
-                .ok_or_else(|| anyhow!("QA worker unavailable"))?;
-            ensure!(
-                (session.response_plan.supports_general_dialogue()
-                    || !request
-                        .dialogue
-                        .as_ref()
-                        .is_some_and(|dialogue| dialogue.kind.needs_general_support()))
-                    && request.plan.as_ref().is_none_or(|plan| session
-                        .response_plan
-                        .supports(plan.clarification.is_some()))
-                    && (request.thinking.is_some() == session.response_plan.is_two_pass()),
-                "QA response plan support was not negotiated"
-            );
-            if let Some(thinking) = &request.thinking {
-                thinking.profile.validate_for_model(session.model_target)?;
-                if matches!(
-                    session.response_plan,
-                    ResponsePlanSupport::TwoPass {
-                        model_position_budgets: false,
-                    }
-                ) {
-                    thinking.profile.validate_legacy()?;
+    ) -> Result<()> {
+        request.validate()?;
+        let mut stopped = self.stopping.subscribe();
+        let mut slot = self.session.lock().await;
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| anyhow!("QA worker unavailable"))?;
+        ensure!(
+            (session.response_plan.supports_general_dialogue()
+                || !request
+                    .dialogue
+                    .as_ref()
+                    .is_some_and(|dialogue| dialogue.kind.needs_general_support()))
+                && request.plan.as_ref().is_none_or(|plan| session
+                    .response_plan
+                    .supports(plan.clarification.is_some()))
+                && (request.thinking.is_some() == session.response_plan.is_two_pass()),
+            "QA response plan support was not negotiated"
+        );
+        if let Some(thinking) = &request.thinking {
+            thinking.profile.validate_for_model(session.model_target)?;
+            if matches!(
+                session.response_plan,
+                ResponsePlanSupport::TwoPass {
+                    model_position_budgets: false,
                 }
+            ) {
+                thinking.profile.validate_legacy()?;
             }
-            let child_pid = session.child_id();
-            let resident_limit = session.resident_limit;
-            session.lifecycle = WorkerLifecycle::Busy;
-            let (result, failure_stage) = tokio::select! {
-                biased;
-                _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
-                _ = cancel.cancelled() => (Err(anyhow!("QA request was canceled")), None),
-                error = guard_resident(child_pid, resident_limit) => (Err(error), Some("worker_memory_limit")),
-                result = timeout(TURN_LIMIT, session.ask(request, events)) => match result {
-                    Ok(Ok(())) => (Ok(()), None),
-                    Ok(Err(error)) => {
-                        let stage = if error.downcast_ref::<io::Error>().is_some_and(|error| {
-                            matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
-                        }) {
-                            "worker_eof"
-                        } else {
-                            "worker_frame"
-                        };
-                        (Err(error), Some(stage))
-                    }
-                    Err(_) => (Err(anyhow!("QA request exceeded its execution budget")), Some("worker_turn_timeout")),
-                },
-            };
-            if let Err(error) = &result {
-                if let Some(stage) = failure_stage {
-                    let status = session
-                        .child
-                        .as_mut()
-                        .and_then(|child| child.try_wait().ok().flatten());
-                    tracing::warn!(
-                        qa_turn_stage = stage,
-                        sanitized_os_error = ?error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error),
-                        worker_exit_code = ?status.and_then(|status| status.code()),
-                        worker_signal = ?status.and_then(|status| status.signal()),
-                        "Inbox QA worker could not finish the turn"
-                    );
+        }
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        session.lifecycle = WorkerLifecycle::Busy;
+        let (result, failure_stage) = tokio::select! {
+            biased;
+            _ = stopped.changed() => (Err(anyhow!("QA worker is stopping")), None),
+            _ = cancel.cancelled() => (Err(anyhow!("QA request was canceled")), None),
+            error = guard_resident(child_pid, resident_limit) => (Err(error), Some("worker_memory_limit")),
+            result = timeout(TURN_LIMIT, session.ask(request, events)) => match result {
+                Ok(Ok(())) => (Ok(()), None),
+                Ok(Err(error)) => {
+                    let stage = if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                        matches!(error.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)
+                    }) {
+                        "worker_eof"
+                    } else {
+                        "worker_frame"
+                    };
+                    (Err(error), Some(stage))
                 }
-                let _ = stop_worker(&mut slot).await;
-            } else {
-                session.lifecycle = WorkerLifecycle::Ready;
+                Err(_) => (Err(anyhow!("QA request exceeded its execution budget")), Some("worker_turn_timeout")),
+            },
+        };
+        if let Err(error) = &result {
+            if let Some(stage) = failure_stage {
+                let status = session
+                    .child
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten());
+                tracing::warn!(
+                    qa_turn_stage = stage,
+                    sanitized_os_error = ?error.downcast_ref::<io::Error>().and_then(io::Error::raw_os_error),
+                    worker_exit_code = ?status.and_then(|status| status.code()),
+                    worker_signal = ?status.and_then(|status| status.signal()),
+                    "Inbox QA worker could not finish the turn"
+                );
             }
-            result
-        })
+            let _ = stop_worker(&mut slot).await;
+        } else {
+            session.lifecycle = WorkerLifecycle::Ready;
+        }
+        result
     }
 
-    fn shutdown(&self) -> QaInferenceFuture<'_> {
-        Box::pin(async move {
-            self.stopping.send_modify(|_| {});
-            let mut slot = self.session.lock().await;
-            stop_worker(&mut slot).await
-        })
+    pub(crate) async fn shutdown(&self) -> Result<()> {
+        self.stopping.send_modify(|_| {});
+        let mut slot = self.session.lock().await;
+        stop_worker(&mut slot).await
     }
 }
 

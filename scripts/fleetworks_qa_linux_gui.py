@@ -181,9 +181,10 @@ def retain_focus_diagnostics(app, registry, atspi, output, error):
     (output / "failed-accessibility.json").write_text(json.dumps(evidence, indent=2) + "\n")
 
 
-def release_gate(companion, worker):
+def release_gate(companion, worker, *, initial_thinking=None):
+    """Release Writing, or pre-arm Thinking once per newly ready worker."""
     # Look up the exact pack binary and direct companion parent before signaling
-    # its Linux pidfd. A recycled PID must not redirect the release signal.
+    # its Linux pidfd. The start time distinguishes two workers that reused a PID.
     matches = []
     for process in Path("/proc").iterdir():
         if not process.name.isdigit():
@@ -193,21 +194,46 @@ def release_gate(companion, worker):
         except OSError:
             continue
         try:
-            parent = int((process / "stat").read_text().rpartition(") ")[2].split()[1])
+            fields = (process / "stat").read_text().rpartition(") ")[2].split()
+            parent = int(fields[1])
             if parent == companion and (process / "exe").readlink() == worker:
-                matches.append((os.dup(fd), int(process.name)))
+                identity = (int(process.name), int(fields[19]))
+                matches.append((os.dup(fd), identity, process))
         except (OSError, IndexError, ValueError):
             continue
         finally:
             os.close(fd)
     try:
-        require(len(matches) == 1, "expected one live isolated gated worker")
-        fd, pid = matches[0]
+        if initial_thinking is not None and not matches:
+            return None
+        require(len(matches) == 1, f"expected one live isolated gated worker, found {len(matches)}")
+        fd, identity, process = matches[0]
+        pid, started_at = identity
+        if initial_thinking is not None:
+            if identity in initial_thinking:
+                return None
+            try:
+                blocked = next((line.split()[1] for line in (process / "status").read_text().splitlines()
+                                if line.startswith("SigBlk:")), "0")
+                if not int(blocked, 16) & (1 << (signal.SIGUSR1 - 1)):
+                    return None
+            except (OSError, ValueError, IndexError):
+                return None
         check_zero_bound_sockets(companion)
         check_zero_bound_sockets(pid)
-        signal.pidfd_send_signal(fd, signal.SIGUSR1)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGUSR1)
+        except ProcessLookupError:
+            if initial_thinking is None:
+                raise
+            return None
+        if initial_thinking is not None:
+            initial_thinking.add(identity)
+            print(f"Released the isolated worker's initial Thinking gate (PID {pid}, start ticks {started_at})",
+                  file=sys.stderr, flush=True)
+        return identity
     finally:
-        for fd, _ in matches:
+        for fd, _, _ in matches:
             os.close(fd)
 
 
@@ -441,8 +467,20 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         require(field.queryComponent().grabFocus(), "Fleetworks composer rejected accessible focus")
         return None
 
-    def enter_draft(text, *, timeout=20):
-        wait_for(focus_composer, app, "focused editable QA composer", timeout=timeout)
+    initial_thinking = set()
+
+    def enter_draft(text, *, timeout=20, thinking_companion=None):
+        def ready_composer():
+            field = focus_composer()
+            if field is not None and thinking_companion is not None:
+                # The previous Ready state can outlast the worker Stop is reaping.
+                if release_gate(thinking_companion, worker, initial_thinking=initial_thinking) is None:
+                    return None
+            return field
+
+        description = ("focused QA composer and a new isolated worker with Thinking released"
+                       if thinking_companion is not None else "focused editable QA composer")
+        wait_for(ready_composer, app, description, timeout=timeout)
         subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True, timeout=5)
         subprocess.run(["xdotool", "type", "--clearmodifiers", text], check=True, timeout=5)
 
@@ -459,8 +497,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         wait_for(lambda: True if read_x11_clipboard() == text.encode() else None, app,
                  "exact draft copied from the focused QA composer", timeout=5)
 
-    def submit(question, *, timeout=20):
-        enter_draft(question, timeout=timeout)
+    def submit(question, *, timeout=20, thinking_companion=None):
+        enter_draft(question, timeout=timeout, thinking_companion=thinking_companion)
         wait_for(lambda: find("inbox-qa-send", button=True), app, "enabled Inbox Send action", timeout=8)
         verify_draft(question)
         submitted_at = time.monotonic()
@@ -527,8 +565,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(focus_composer, app, "focused editable QA composer", timeout=110)
     companions = [row["companion_pid"] for row in read_journal(journal) if "companion_pid" in row]
     require(len(companions) == 1, "expected one IPC companion before the first Thinking pass")
-    release_gate(companions[0], worker)
-    started = submit(GATEWAY_QUESTION, timeout=110)
+    started = submit(GATEWAY_QUESTION, timeout=110, thinking_companion=companions[0])
     _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
                                "collapsed Sources for the first finding and enabled Stop", timeout=16, interval=0.03)
     first_ms = round((time.monotonic() - started) * 1000, 1)
@@ -729,11 +766,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
 
-    # A greeting has the 30-second conversational deadline and holds on its first draft
-    # delta. Stop may have unloaded the held worker. Allow its normal startup
-    # window before timing the interactions on a running conversational turn.
+    # Stop retires the worker held during Writing. Release the replacement's
+    # initial Thinking gate while it is ready, then hold its first draft delta.
     trace_admissions = 4
-    trace_started = submit(TRACE_QUESTION, timeout=110)
+    trace_started = submit(TRACE_QUESTION, timeout=110, thinking_companion=cancel_companion)
     wait_for(lambda: held_turn(trace_admissions, trace_started, "conversational startup"),
              app, "the conversational turn to start after Stop", timeout=110)
 

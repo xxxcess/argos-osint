@@ -107,10 +107,10 @@ fn reply(state: &mut State, intent: &Intent) {
                 .confirmation
                 .clone()
                 .expect("confirmed action");
-            let request = JobActionRequest {
-                id: confirmation.job_id.clone(),
-                request_id: "synthetic-action-request".into(),
-            };
+            let request = JobActionRequest::new(
+                confirmation.job_id.clone(),
+                "synthetic-action-request".into(),
+            );
             state.complete_job_action_preparation(
                 state.job_actions.revision(),
                 Ok((confirmation, request)),
@@ -125,21 +125,18 @@ fn reply(state: &mut State, intent: &Intent) {
                 JobAction::Stop if pauses => "paused",
                 JobAction::Stop => "cancelled",
                 JobAction::Delete => "deleted",
+                _ => "cancelled",
             };
-            let requeues = matches!(action, JobAction::Retry | JobAction::Resume);
+            let receipt = JobActionReceipt::new(
+                "synthetic-action-receipt".into(),
+                "synthetic-job".into(),
+                *action,
+                lifecycle.into(),
+                u64::from(*action != JobAction::Delete),
+            );
             state.complete_job_action(
                 state.job_actions.revision(),
-                Ok(JobActionResponse {
-                    done: !requeues,
-                    requeued: u64::from(requeues),
-                    receipt: JobActionReceipt {
-                        action_id: "synthetic-action-receipt".into(),
-                        job_id: "synthetic-job".into(),
-                        action: *action,
-                        state: lifecycle.into(),
-                        affected_tasks: u64::from(*action != JobAction::Delete),
-                    },
-                }),
+                Ok(JobActionResponse::from_receipt(receipt)),
             );
         }
         _ => {}
@@ -818,4 +815,113 @@ fn closing_ephemeral_requests_never_invokes_a_job_action() {
     state.cancel_requests();
     assert!(state.intents.is_empty());
     assert!(matches!(&state.backend.detail,Load::Ready(detail) if detail.job.state == "queued"));
+}
+
+#[test]
+fn server_advertised_availability_and_stop_pauses_drive_controls_without_operation_sniffing() {
+    let mut state = job_fixture("running");
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.operation = "custom_checkpoint_op".into();
+        detail.job.stop_pauses = true;
+        detail.job.can_stop = true;
+    }
+    assert!(state.job_action_disabled_reason(JobAction::Stop).is_none());
+    state.preview_job_action(JobAction::Stop);
+    let confirmation = state
+        .job_actions
+        .confirmation
+        .as_ref()
+        .expect("stop confirmation");
+    assert_eq!(confirmation.action, JobAction::Stop);
+    state.confirm_job_action();
+    assert!(matches!(
+        &state.job_actions.response,
+        Load::Ready(response) if response.receipt.state == "paused"
+    ));
+}
+
+#[test]
+fn confirmation_card_heading_uses_canonical_job_display_name() {
+    for (operation, title, job_state, preview_key, expected_name, expected_heading) in [
+        (
+            "actor_seed",
+            "Actor seed",
+            "running",
+            "job-stop-preview",
+            "Seed Actor Catalog",
+            "Stop Seed Actor Catalog?",
+        ),
+        (
+            "actor_seed",
+            "Actor seed",
+            "failed",
+            "job-retry-preview",
+            "Seed Actor Catalog",
+            "Confirm retry for Seed Actor Catalog",
+        ),
+        (
+            "actor_reindex",
+            "",
+            "running",
+            "job-stop-preview",
+            "Rebuild Actor Search Index",
+            "Stop Rebuild Actor Search Index?",
+        ),
+        (
+            "actor_reindex",
+            "",
+            "failed",
+            "job-retry-preview",
+            "Rebuild Actor Search Index",
+            "Confirm retry for Rebuild Actor Search Index",
+        ),
+    ] {
+        let mut state = job_fixture(job_state);
+        if let Load::Ready(detail) = &mut state.backend.detail {
+            detail.job.operation = operation.into();
+            detail.job.title = title.into();
+            detail.job.stop_pauses = operation == "actor_seed" && job_state == "running";
+            detail.job.can_retry = job_state == "failed";
+        }
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (1180.0, 780.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        runtime.frame(clock);
+        click(&mut runtime, preview_key, &mut clock);
+
+        let confirmation = runtime
+            .state
+            .job_actions
+            .confirmation
+            .as_ref()
+            .expect("confirmation preview");
+        assert_eq!(confirmation.title, expected_name);
+        let card = runtime
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some("job-action-confirmation") && !element.exiting
+            })
+            .expect("confirmation card");
+        assert!(
+            runtime.elements().iter().any(|element| {
+                !element.exiting
+                    && element.path.starts_with(&card.path)
+                    && element.text.as_deref() == Some(expected_heading)
+            }),
+            "confirmation card should display heading `{expected_heading}` for ({operation}, {title:?})"
+        );
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains(expected_heading));
+    }
 }

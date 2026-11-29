@@ -1,24 +1,28 @@
 //! Private Jobs REST routes. Live subscriptions stay at the gateway.
 
-use axum::extract::{Request, State};
+use axum::extract::Request;
+use axum::extract::State;
 use axum::http::Method;
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::routing::get;
+use axum::routing::post;
 use axum::Router;
-use fleetworks_contracts::{
-    JOBS_PATH, JOB_CANCEL_PATH, JOB_DELETE_PATH, JOB_DETAIL_PATH, JOB_RESUME_PATH, JOB_RETRY_PATH,
-    JOB_STOP_PATH,
-};
+use fleetworks_contracts::job_actions::JobAction;
+use fleetworks_contracts::JOBS_PATH;
+use fleetworks_contracts::JOB_DETAIL_PATH;
 
-use crate::private_relay::{PrivateClient, Service};
-use crate::{ApiResult, ApiState};
+use crate::private_relay::PrivateClient;
+use crate::private_relay::Service;
+use crate::ApiResult;
+use crate::ApiState;
 
 pub(crate) fn read_and_retry_routes() -> Router<ApiState> {
     Router::new()
         .route(JOBS_PATH, get(crate::jobs))
         .route(JOB_DETAIL_PATH, get(crate::job))
-        .route(JOB_RETRY_PATH, post(crate::retry))
+        .route(JobAction::Retry.route(), post(crate::retry))
         .route("/api/v1/logs", get(crate::operations::logs))
 }
 
@@ -26,11 +30,23 @@ pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .merge(crate::activity_paging::routes())
         .route(JOB_DETAIL_PATH, get(crate::activity::job))
-        .route(JOB_RETRY_PATH, post(crate::activity_actions::retry))
-        .route(JOB_CANCEL_PATH, post(crate::activity_actions::cancel))
-        .route(JOB_STOP_PATH, post(crate::activity_actions::stop))
-        .route(JOB_RESUME_PATH, post(crate::activity_actions::resume))
-        .route(JOB_DELETE_PATH, post(crate::activity_actions::delete))
+        .route(
+            JobAction::Retry.route(),
+            post(crate::activity_actions::retry),
+        )
+        .route(
+            JobAction::Cancel.route(),
+            post(crate::activity_actions::cancel),
+        )
+        .route(JobAction::Stop.route(), post(crate::activity_actions::stop))
+        .route(
+            JobAction::Resume.route(),
+            post(crate::activity_actions::resume),
+        )
+        .route(
+            JobAction::Delete.route(),
+            post(crate::activity_actions::delete),
+        )
         .merge(crate::operational_logs::routes())
 }
 

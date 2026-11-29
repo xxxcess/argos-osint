@@ -43,6 +43,7 @@ use fleetworks_contracts::readiness::MaintenanceReceipt;
 use fleetworks_contracts::readiness::MaintenanceRequest;
 use futures_util::StreamExt;
 use surrealdb::types::RecordId;
+use surrealdb::types::SurrealValue;
 use tokio::sync::Notify;
 
 async fn claim_seed(repo: &Repository) -> ClaimedTask {
@@ -995,6 +996,51 @@ async fn cancelled_seed_retention_does_not_strand_prepared_index_receipts() {
         result = &mut work => panic!("seed ended before committing the first batch: {result:?}"),
     }
 
+    let mut persisted_causes = repo
+        .db()
+        .query("SELECT VALUE cause_job FROM actor_search_event ORDER BY sequence;")
+        .await
+        .expect("read persisted outbox causes")
+        .check()
+        .expect("outbox cause query");
+    let event_causes: Vec<Option<String>> = persisted_causes.take(0).expect("event causes");
+    assert_eq!(event_causes.len(), 1);
+    let persisted_index_job = event_causes[0]
+        .as_deref()
+        .expect("committed batch must persist an actor_search_event.cause_job")
+        .to_owned();
+    #[derive(SurrealValue)]
+    struct IndexChildRow {
+        operation: String,
+        root_id: String,
+    }
+    let mut child_check = repo
+        .db()
+        .query(
+            "SELECT operation, record::id(root) AS root_id FROM ONLY $job;
+             RETURN record::exists($cause);",
+        )
+        .bind(("job", RecordId::new("job", persisted_index_job.clone())))
+        .bind((
+            "cause",
+            RecordId::new("actor_search_cause", persisted_index_job.clone()),
+        ))
+        .await
+        .expect("read index child job and cause")
+        .check()
+        .expect("index child check statements");
+    let child_row: IndexChildRow = child_check
+        .take::<Option<IndexChildRow>>(0)
+        .expect("index child row")
+        .expect("persisted cause_job must resolve to a job row");
+    assert_eq!(child_row.operation, "index_actor_catalog");
+    assert_eq!(child_row.root_id, *job_id);
+    assert_eq!(
+        child_check.take::<Option<bool>>(1).expect("cause exists"),
+        Some(true),
+        "persisted cause_job must have an existing actor_search_cause row"
+    );
+
     // Position the index poll just before the synthetic sweep so the reader
     // can acknowledge after retention with the same valid index lease.
     let sweep_at = Utc::now() + Duration::hours(jobs::EXECUTION_WINDOW_HOURS + 1);
@@ -1003,6 +1049,7 @@ async fn cancelled_seed_retention_does_not_strand_prepared_index_receipts() {
     let first_receipt = reader_receipt(&prepared.batch);
     assert_eq!(prepared.cause_counts.len(), 1);
     let index_job = prepared.cause_counts.keys().next().expect("index child");
+    assert_eq!(index_job, &persisted_index_job);
 
     release_second.notify_one();
     tokio::select! {
@@ -1181,5 +1228,102 @@ async fn manual_retry_after_lease_expiry_preserves_seed_and_index_progress() {
         support::count(repo.db(), "actor_search_event").await,
         2,
         "the index still has one source event per committed actor"
+    );
+}
+
+#[tokio::test]
+async fn missing_parent_job_and_missing_search_cause_fail_strictly() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("seed_execution", "missing_cause_strict").await;
+    let delivery = claim_seed_dataset(&repo, "missing-cause", 'c').await;
+    let cancel = AtomicBool::new(false);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &delivery.task, &cancel)
+        .await
+        .expect("actual seed claim");
+    actor_catalog::seed_actors_pinned_claimed(&repo, actors(1), &execution, &cancel, |_| {})
+        .await
+        .expect("commit one actor and its index cause");
+
+    let missing_parent = actor_search_outbox::SourceCause {
+        parent_job: "nonexistent-parent-job".into(),
+        operation_id: "missing-parent-op".into(),
+    };
+    let enqueue_err = tx::run_tx(repo.db(), tx::RetryPolicy::default(), |transaction| {
+        let cause = &missing_parent;
+        let actor_ids = vec!["seed-fence-0000".to_owned()];
+        async move {
+            actor_search_outbox::enqueue_actors_in(
+                &transaction,
+                &actor_ids,
+                Some(cause),
+                Utc::now(),
+            )
+            .await
+        }
+    })
+    .await
+    .expect_err("enqueueing with a nonexistent parent job must fail");
+    assert!(
+        matches!(&enqueue_err, tx::TxError::Abort(code) if code == "actor_index_job_missing"),
+        "expected actor_index_job_missing, got {enqueue_err:?}"
+    );
+
+    let mut causes_response = repo
+        .db()
+        .query("SELECT VALUE cause_job FROM actor_search_event ORDER BY sequence;")
+        .await
+        .expect("read seeded outbox cause")
+        .check()
+        .expect("outbox cause query");
+    let causes: Vec<Option<String>> = causes_response.take(0).expect("cause list");
+    assert_eq!(causes.len(), 1);
+    let cause_id = causes[0]
+        .as_deref()
+        .expect("seeded event must persist a cause_job")
+        .to_owned();
+
+    // Remove the actor_search_cause row while job history still exists.
+    repo.db()
+        .query("DELETE $cause RETURN NONE;")
+        .bind((
+            "cause",
+            RecordId::new("actor_search_cause", cause_id.clone()),
+        ))
+        .await
+        .expect("delete actor_search_cause row")
+        .check()
+        .expect("delete cause statement");
+
+    let status = index_status(&repo).await;
+    let at = Utc::now();
+    actor_search_outbox::claim(&repo, "fixture-index", at)
+        .await
+        .expect("claim index lease")
+        .expect("index lease");
+    let missing_with_job = actor_search_outbox::prepare(&repo, "fixture-index", &status, at)
+        .await
+        .expect_err("prepare must reject outbox event with missing actor_search_cause");
+    assert!(
+        matches!(&missing_with_job, tx::TxError::Abort(code) if code == "actor_index_cause_missing"),
+        "expected actor_index_cause_missing with job present, got {missing_with_job:?}"
+    );
+
+    // Also remove the child job row so !guard_job_history_in takes the retired-history branch.
+    repo.db()
+        .query("DELETE $job RETURN NONE;")
+        .bind(("job", RecordId::new("job", cause_id)))
+        .await
+        .expect("delete child job row")
+        .check()
+        .expect("delete child job statement");
+
+    let missing_without_job = actor_search_outbox::prepare(&repo, "fixture-index", &status, at)
+        .await
+        .expect_err("prepare must reject missing actor_search_cause when job history is absent");
+    assert!(
+        matches!(&missing_without_job, tx::TxError::Abort(code) if code == "actor_index_cause_missing"),
+        "expected actor_index_cause_missing with job absent, got {missing_without_job:?}"
     );
 }

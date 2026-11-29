@@ -2064,3 +2064,60 @@ fn unread_resets_on_a_scope_or_backend_switch() {
     logs.bind(None, false);
     assert_eq!(logs.unread(), 0, "a backend switch keeps nothing");
 }
+
+#[test]
+fn sync_for_selected_job_at_display_limit_keeps_following_paused() {
+    let mut logs = LogState::default();
+    logs.bind(Some(binding("a")), true);
+    logs.set_visible(true);
+    let first = logs.refresh().expect("first page");
+    assert!(logs.complete(
+        &first,
+        Ok(LogReply::Page(page(
+            0,
+            100,
+            1000,
+            Some(cursor(1)),
+            Some(cursor(100)),
+        ))),
+    ));
+    for n in 1..=4 {
+        let ticket = logs.older().expect("bounded older page");
+        assert!(logs.complete(
+            &ticket,
+            Ok(LogReply::Page(page(
+                n * 100,
+                if n == 4 { 50 } else { 100 },
+                1000,
+                Some(cursor(n + 1)),
+                None,
+            ))),
+        ));
+    }
+    logs.set_following(true);
+    let follow = logs.follow().expect("follow before display limit");
+    assert!(logs.complete(
+        &follow,
+        Ok(LogReply::Page(page(
+            500,
+            100,
+            1100,
+            Some(cursor(101)),
+            None,
+        ))),
+    ));
+    assert_eq!(logs.status, LogStatus::DisplayLimit);
+    assert!(!logs.following);
+
+    assert!(
+        !logs.sync_for_selected_job(true, true),
+        "sync at DisplayLimit must not request a refresh or re-arm follow"
+    );
+    assert!(!logs.following);
+    assert_eq!(logs.status, LogStatus::DisplayLimit);
+    assert!(logs.follow().is_none());
+
+    assert!(!logs.sync_for_selected_job(true, false));
+    assert!(!logs.following);
+    assert!(logs.follow().is_none());
+}

@@ -693,7 +693,7 @@ pub(crate) fn setup_gateway_content(
             .on_change(|state: &mut State, _| state.profile_editor_changed(true))
             .on_submit(move |state: &mut State, tx| {
                 state.connect();
-                reveal_compact_pairing(compact, tx);
+                reveal_compact_pairing(compact, state, tx);
             })
             .build(kit)
             .key("gateway-origin");
@@ -744,9 +744,11 @@ pub(crate) fn setup_gateway_content(
     body
 }
 
-fn reveal_compact_pairing(compact: bool, tx: &mut rune::Tx) {
+fn reveal_compact_pairing(compact: bool, state: &mut State, tx: &mut rune::Tx) {
     if compact {
-        tx.scroll_into_view("pairing-status-card");
+        // Reveal on the next poll, after the pairing card moves to its compact position.
+        state.reveal_control("pairing-status-card");
+        tx.wake_after(Duration::ZERO);
     }
 }
 
@@ -828,7 +830,7 @@ fn pairing_status(
                         )
                         .on_press_tx(move |state: &mut State, tx| {
                             state.connect();
-                            reveal_compact_pairing(compact, tx);
+                            reveal_compact_pairing(compact, state, tx);
                         })
                         .build(kit, preferences, pointer_ref),
                 ),
@@ -882,7 +884,7 @@ fn pairing_status(
                             .finish(MetalFinish::ObsidianPill)
                             .on_press_tx(move |state: &mut State, tx| {
                                 state.restart_pairing();
-                                reveal_compact_pairing(compact, tx);
+                                reveal_compact_pairing(compact, state, tx);
                             })
                             .build(kit, preferences, pointer_ref),
                     ),
@@ -923,7 +925,7 @@ fn pairing_status(
                             } else {
                                 state.connect();
                             }
-                            reveal_compact_pairing(compact, tx);
+                            reveal_compact_pairing(compact, state, tx);
                         })
                         .build(kit, preferences, pointer_ref),
                 );
@@ -936,7 +938,7 @@ fn pairing_status(
                             .disabled(state.connection.origin.text.trim().is_empty())
                             .on_press_tx(move |state: &mut State, tx| {
                                 state.use_session_only_pairing();
-                                reveal_compact_pairing(compact, tx);
+                                reveal_compact_pairing(compact, state, tx);
                             })
                             .build(kit, preferences, pointer_ref),
                     );
@@ -2352,6 +2354,7 @@ mod tests {
     fn pairing_connect_uses_real_control_without_network_keychain_or_duplicate_start() {
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
             let mut runtime = pairing_runtime(PairingStage::Idle, size);
+            runtime.poll = app::spec().poll;
             assert_pre_auth_is_private(&runtime);
             assert!(runtime.state.intents.is_empty());
             let mut clock = 0.0;
@@ -2367,6 +2370,8 @@ mod tests {
             ));
             assert!(runtime.find("pairing-progress").is_some());
             if size.1 == 480.0 {
+                clock += 1.0 / 60.0;
+                runtime.frame(clock);
                 assert_setup_visible(&runtime, "pairing-progress");
                 assert_setup_visible(&runtime, "pairing-current-origin");
             }

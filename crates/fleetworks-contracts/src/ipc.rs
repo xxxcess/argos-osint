@@ -76,6 +76,7 @@ use crate::cycle_history::CYCLE_HISTORY_DELETE_PATH;
 use crate::cycle_history::CYCLE_HISTORY_PATH;
 use crate::dataset_upload::DatasetUploadRequest;
 use crate::dataset_upload::DATASET_UPLOADS_PATH;
+use crate::job_actions::JobAction;
 use crate::operational_logs::LogQuery;
 use crate::readiness::MaintenanceRequest;
 use crate::readiness::ACTOR_SEED_PATH;
@@ -93,12 +94,7 @@ use crate::ToolRunRequest;
 use crate::ATLAS_CYCLES_PATH;
 use crate::CAPABILITIES_PATH;
 use crate::JOBS_PATH;
-use crate::JOB_CANCEL_PATH;
-use crate::JOB_DELETE_PATH;
 use crate::JOB_DETAIL_PATH;
-use crate::JOB_RESUME_PATH;
-use crate::JOB_RETRY_PATH;
-use crate::JOB_STOP_PATH;
 use crate::READY_PATH;
 use crate::TOOL_RESULT_PATH;
 use crate::TOOL_RUN_PATH;
@@ -585,14 +581,7 @@ pub struct RegistrationRetireRequest {
     pub expected_revision: u64,
 }
 
-/// Request payload shared by Retry, Cancel, Stop and Delete job actions.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct JobActionRequest {
-    pub id: String,
-    pub request_id: String,
-}
+pub use crate::job_actions::JobActionRequest;
 
 /// Request payload for `/api/v1/models/defaults/set`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -913,6 +902,7 @@ impl IpcOperation {
         "dataset_upload_start",
         "dataset_upload_chunk",
         "dataset_upload_finish",
+        "dataset_upload_cancel",
         "seed_actors",
         "train_classifier",
         "reindex_actors",
@@ -924,6 +914,9 @@ impl IpcOperation {
         "qa_related_activity",
         "qa_latest",
         "qa_history",
+        "qa_threads",
+        "qa_open_thread",
+        "qa_thread_history",
         "qa_delete_thread",
         "qa_events",
         "qa_cancel",
@@ -935,9 +928,49 @@ impl IpcOperation {
         "configuration_import",
     ];
 
+    /// If this operation is one of the guarded job lifecycle actions, return its
+    /// canonical action and request payload.
+    #[must_use]
+    pub const fn job_action(&self) -> Option<(JobAction, &JobActionRequest)> {
+        match self {
+            Self::JobCancel(request) => Some((JobAction::Cancel, request)),
+            Self::JobStop(request) => Some((JobAction::Stop, request)),
+            Self::JobResume(request) => Some((JobAction::Resume, request)),
+            Self::JobRetry(request) => Some((JobAction::Retry, request)),
+            Self::JobDelete(request) => Some((JobAction::Delete, request)),
+            _ => None,
+        }
+    }
+
+    /// Consume this operation as a guarded job lifecycle action if applicable.
+    #[allow(clippy::result_large_err)]
+    pub fn into_job_action(self) -> Result<(JobAction, JobActionRequest), Self> {
+        match self {
+            Self::JobCancel(request) => Ok((JobAction::Cancel, request)),
+            Self::JobStop(request) => Ok((JobAction::Stop, request)),
+            Self::JobResume(request) => Ok((JobAction::Resume, request)),
+            Self::JobRetry(request) => Ok((JobAction::Retry, request)),
+            Self::JobDelete(request) => Ok((JobAction::Delete, request)),
+            other => Err(other),
+        }
+    }
+
+    fn from_job_action(action: JobAction, request: JobActionRequest) -> Self {
+        match action {
+            JobAction::Cancel => Self::JobCancel(request),
+            JobAction::Stop => Self::JobStop(request),
+            JobAction::Resume => Self::JobResume(request),
+            JobAction::Retry => Self::JobRetry(request),
+            JobAction::Delete => Self::JobDelete(request),
+        }
+    }
+
     /// Return the stable canonical snake_case operation name for this [`IpcOperation`].
     #[must_use]
     pub const fn operation_name(&self) -> &'static str {
+        if let Some((action, _)) = self.job_action() {
+            return action.ipc_operation_name();
+        }
         match self {
             Self::Ready => "ready",
             Self::Capabilities => "capabilities",
@@ -971,11 +1004,11 @@ impl IpcOperation {
             Self::AtlasCycleSubmit(_) => "atlas_cycle_submit",
             Self::CycleDelete(_) => "cycle_delete",
             Self::ToolRun(_) => "tool_run",
-            Self::JobRetry(_) => "job_retry",
-            Self::JobCancel(_) => "job_cancel",
-            Self::JobStop(_) => "job_stop",
-            Self::JobResume(_) => "job_resume",
-            Self::JobDelete(_) => "job_delete",
+            Self::JobRetry(_)
+            | Self::JobCancel(_)
+            | Self::JobStop(_)
+            | Self::JobResume(_)
+            | Self::JobDelete(_) => unreachable!(),
             Self::DatasetUploadStart(_) => "dataset_upload_start",
             Self::DatasetUploadChunk { .. } => "dataset_upload_chunk",
             Self::DatasetUploadFinish { .. } => "dataset_upload_finish",
@@ -1009,6 +1042,9 @@ impl IpcOperation {
     /// Map this typed IPC operation to its corresponding logical API method and route.
     #[must_use]
     pub fn into_typed_route(&self) -> (IpcMethod, &'static str) {
+        if let Some((action, _)) = self.job_action() {
+            return (IpcMethod::Post, action.route());
+        }
         match self {
             Self::Ready => (IpcMethod::Get, READY_PATH),
             Self::Capabilities => (IpcMethod::Get, CAPABILITIES_PATH),
@@ -1041,11 +1077,11 @@ impl IpcOperation {
             Self::AtlasCycleSubmit(_) => (IpcMethod::Post, ATLAS_CYCLES_PATH),
             Self::CycleDelete(_) => (IpcMethod::Post, CYCLE_HISTORY_DELETE_PATH),
             Self::ToolRun(_) => (IpcMethod::Post, TOOL_RUN_PATH),
-            Self::JobRetry(_) => (IpcMethod::Post, JOB_RETRY_PATH),
-            Self::JobCancel(_) => (IpcMethod::Post, JOB_CANCEL_PATH),
-            Self::JobStop(_) => (IpcMethod::Post, JOB_STOP_PATH),
-            Self::JobResume(_) => (IpcMethod::Post, JOB_RESUME_PATH),
-            Self::JobDelete(_) => (IpcMethod::Post, JOB_DELETE_PATH),
+            Self::JobRetry(_)
+            | Self::JobCancel(_)
+            | Self::JobStop(_)
+            | Self::JobResume(_)
+            | Self::JobDelete(_) => unreachable!(),
             Self::DatasetUploadStart(_) => (IpcMethod::Post, DATASET_UPLOADS_PATH),
             Self::DatasetUploadChunk { .. } => (IpcMethod::Post, DATASET_UPLOAD_CHUNK_PATH),
             Self::DatasetUploadFinish { .. } => (IpcMethod::Post, DATASET_UPLOAD_FINISH_PATH),
@@ -1141,6 +1177,9 @@ impl IpcOperation {
         if body_bytes.len() > MAX_REQUEST_BYTES {
             return Err(ClientError::RequestTooLarge);
         }
+        if let Some(action) = JobAction::from_route(route) {
+            return decode_body(body_bytes).map(|req| Self::from_job_action(action, req));
+        }
         match route {
             REGISTRATION_ENSURE_PATH => decode_body(body_bytes).map(Self::RegistrationEnsure),
             REGISTRATION_CONTEXT_PATH => decode_body(body_bytes).map(Self::RegistrationContext),
@@ -1150,11 +1189,6 @@ impl IpcOperation {
             ATLAS_CYCLES_PATH => decode_body(body_bytes).map(Self::AtlasCycleSubmit),
             CYCLE_HISTORY_DELETE_PATH => decode_body(body_bytes).map(Self::CycleDelete),
             TOOL_RUN_PATH => decode_body(body_bytes).map(Self::ToolRun),
-            JOB_RETRY_PATH => decode_body(body_bytes).map(Self::JobRetry),
-            JOB_CANCEL_PATH => decode_body(body_bytes).map(Self::JobCancel),
-            JOB_STOP_PATH => decode_body(body_bytes).map(Self::JobStop),
-            JOB_RESUME_PATH => decode_body(body_bytes).map(Self::JobResume),
-            JOB_DELETE_PATH => decode_body(body_bytes).map(Self::JobDelete),
             DATASET_UPLOADS_PATH => decode_body(body_bytes).map(Self::DatasetUploadStart),
             ACTOR_SEED_PATH => decode_body(body_bytes).map(Self::SeedActors),
             CLASSIFIER_TRAIN_PATH => decode_body(body_bytes).map(Self::TrainClassifier),
@@ -2966,6 +3000,42 @@ mod tests {
             "operation_name must stay aligned with ALL_OPERATION_NAMES"
         );
         assert!(seen.contains(&IpcOperation::Ready.operation_name()));
+    }
+
+    #[test]
+    fn job_action_operations_round_trip_and_all_operation_names_include_recent_ops() {
+        let request = JobActionRequest::new("job-1".into(), "req-job-action-1".into());
+        let body = serde_json::to_vec(&request).expect("serialize job action request");
+        for action in [
+            JobAction::Cancel,
+            JobAction::Stop,
+            JobAction::Resume,
+            JobAction::Retry,
+            JobAction::Delete,
+        ] {
+            let op = IpcOperation::from_post_bytes(action.route(), &body)
+                .expect("decode job action route");
+            assert_eq!(op.operation_name(), action.ipc_operation_name());
+            assert_eq!(op.into_typed_route(), (IpcMethod::Post, action.route()));
+            assert_eq!(op.job_action(), Some((action, &request)));
+            assert_eq!(op.into_job_action(), Ok((action, request.clone())));
+        }
+        assert!(IpcOperation::Ready.job_action().is_none());
+        assert_eq!(
+            IpcOperation::Ready.into_job_action(),
+            Err(IpcOperation::Ready)
+        );
+        for expected in [
+            "qa_threads",
+            "qa_open_thread",
+            "qa_thread_history",
+            "dataset_upload_cancel",
+        ] {
+            assert!(
+                IpcOperation::ALL_OPERATION_NAMES.contains(&expected),
+                "ALL_OPERATION_NAMES must include {expected}"
+            );
+        }
     }
 
     #[tokio::test]

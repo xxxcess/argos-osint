@@ -54,7 +54,7 @@ Exercise opt-in fixtures before using them as evidence. Preserve meaningful asse
 
 Use the designated combined integration tree and one build owner. Worktrees are edit/format-only. Follow the [stable graph/resource policy](../../../docs/wiki/code/agent-workflow.md#keep-one-reusable-build-graph) and [cache hygiene](../../../docs/wiki/code/contributing.md#build-cache-hygiene); never bypass locks or clean active/user/global caches.
 
-All agent Rust build/check/clippy/test commands use `python3 scripts/agent_cargo.py … --locked`; `cargo fmt` is the direct exception. Preserve the chosen feature graph, including activating fixture targets. Target storage tests explicitly require `ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1`; inspect each harness for skips.
+All agent Rust build/check/clippy/test commands use `python3 scripts/agent_cargo.py … --locked`; `cargo fmt` is the direct exception. Run pre-push `clippy --all-targets -- -D warnings` on affected crates (included for desktop crates in `fleetworks_verify.py local`). Preserve the chosen feature graph, including activating fixture targets. Because `argos-osint-core` has `default = []`, crate-scoped embedded storage checks require `-p argos-osint-core --features embedded` with `ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1`; always verify non-zero executed tests (inspect each harness for skips or zero-test runs). Note that `fleetworks-jobs` unconditionally compiles C++ RocksDB (`surrealdb-rocksdb`), so prefer hosted GitHub CI per [Nightly GSD](../../../.agents/skills/gsd/SKILL.md#github-ci-first) over building backend crates on small/2-vCPU hosts.
 
 For the required full native embedded gate, leave parent storage-mode variables unset:
 

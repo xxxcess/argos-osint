@@ -4,6 +4,7 @@
 mod support;
 
 use argos_osint_core::evidence::content_hash;
+use argos_osint_core::storage::bootstrap;
 use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::connect_registry::RegistryAuthority;
 use argos_osint_core::storage::job_actions;
@@ -546,6 +547,17 @@ async fn seed_checkpoint_lifecycle(repo: Repository, cancel_at: CancelSeedAt) {
         )
         .await
         .expect("resume for queued cancellation");
+        // Renaming display phase text must not disable Cancel or leak the actor_catalog slot.
+        repo.db()
+            .query("UPDATE $job SET phase='Waiting for worker slot' RETURN NONE")
+            .bind((
+                "job",
+                surrealdb::types::RecordId::new("job", job_id.to_owned()),
+            ))
+            .await
+            .expect("rename display phase")
+            .check()
+            .expect("rename display phase statement");
         let actions =
             job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
                 .await
@@ -1270,5 +1282,188 @@ async fn failed_actor_seed_retries_and_respects_active_resource_owner() {
     assert_eq!(
         obs.take::<Option<String>>(2).unwrap().as_deref(),
         Some("seed-failed")
+    );
+}
+
+#[tokio::test]
+async fn v12_to_v13_upgrade_backfills_resume_queued_for_resumed_actor_seed_cancel() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "v12_v13_resume_queued_backfill").await;
+    initialize(&repo).await;
+    job_dispatch::enable_pool(repo.db(), setup_jobs::SEED_POOL)
+        .await
+        .expect("explicit seed pool");
+    setup_jobs::enable_operation(repo.db(), MaintenanceOperation::SeedActors, true)
+        .await
+        .expect("explicit seed operation");
+    let creator = context(
+        &repo,
+        &register(&repo, "node-a", "v13-backfill-registration").await,
+    )
+    .await;
+    let dataset = DatasetRef::new(
+        "v13-backfill-fixture".into(),
+        DatasetKind::ActorCatalog,
+        "d".repeat(64),
+        128,
+    )
+    .expect("validated fixture dataset");
+    let fingerprint = dataset.sha256.clone();
+    let admission = native(&creator, "seed-v12-backfill");
+    setup_jobs::register_dataset(
+        &repo,
+        admission.authority(),
+        &dataset,
+        setup_jobs::DATASET_TTL,
+    )
+    .await
+    .expect("register fixture dataset");
+    let request = MaintenanceRequest::for_seed(
+        admission.origin().request_id.clone(),
+        MutationContext::new(&creator).with_configuration_revision(1),
+        dataset,
+    )
+    .expect("seed maintenance request");
+    let admission = &admission;
+    let request = &request;
+    let receipt = tx::run_tx(
+        repo.db(),
+        tx::RetryPolicy::default(),
+        |transaction| async move {
+            setup_jobs::admit_in(
+                &transaction,
+                admission.authority(),
+                admission.context(),
+                admission.origin(),
+                MaintenanceOperation::SeedActors,
+                request,
+            )
+            .await
+        },
+    )
+    .await
+    .expect("admit fixture seed")
+    .value;
+    let job_id = receipt.job_id.as_str();
+    let now = Utc::now();
+    let first = job_dispatch::claim_ready(repo.db(), setup_jobs::SEED_POOL, "relay", now)
+        .await
+        .expect("poll seed outbox")
+        .expect("admitted seed envelope");
+    let claim =
+        job_dispatch::claim_delivery(repo.db(), &first.envelope, "worker", 60, now, "v13-claim")
+            .await
+            .expect("claim seed delivery");
+    let job_dispatch::DeliveryClaim::Claimed(lease) = claim else {
+        panic!("expected active seed lease");
+    };
+    let checkpoint_owner = format!(
+        "setup:{}:{}:fixture",
+        content_hash(job_id),
+        lease.task.lease_epoch,
+    );
+    repo.db()
+        .query(
+            "UPSERT brain_actor_seed:catalog SET status='failed',fingerprint=$fingerprint,
+             owner=$owner,processed=4,total=10,aliases=2,lease_until='',updated_at=$now RETURN NONE;",
+        )
+        .bind(("fingerprint", fingerprint))
+        .bind(("owner", checkpoint_owner))
+        .bind(("now", now.to_rfc3339()))
+        .await
+        .expect("record fixture checkpoint")
+        .check()
+        .expect("checkpoint statement");
+
+    let stopped = job_actions::perform(&repo, &native(&creator, "v12-pause"), Action::Stop, job_id)
+        .await
+        .expect("pause seed");
+    assert_eq!(stopped.state, "paused");
+    let resumed = job_actions::perform(
+        &repo,
+        &native(&creator, "v12-resume"),
+        Action::Resume,
+        job_id,
+    )
+    .await
+    .expect("resume seed");
+    assert_eq!(resumed.state, "queued");
+
+    // Simulate a pre-v13 database whose resumed-queued Actor Seed lacks resume_queued = true.
+    repo.db()
+        .query(
+            "UPSERT storage_meta:schema SET version = 12 RETURN NONE;
+             UPDATE $job SET resume_queued = false, phase = 'Queued to resume' RETURN NONE;",
+        )
+        .bind((
+            "job",
+            surrealdb::types::RecordId::new("job", job_id.to_owned()),
+        ))
+        .await
+        .expect("simulate v12 resumed-queued job")
+        .check()
+        .expect("v12 simulation statements");
+
+    let upgraded = bootstrap::ensure_schema(repo.db())
+        .await
+        .expect("upgrade schema from v12 to v13");
+    assert_eq!(upgraded.previous, 12);
+    assert_eq!(upgraded.version, bootstrap::SCHEMA_VERSION);
+
+    // Renaming display phase text after upgrade must preserve Cancel via backfilled resume_queued.
+    repo.db()
+        .query("UPDATE $job SET phase = 'Waiting for worker slot' RETURN NONE")
+        .bind((
+            "job",
+            surrealdb::types::RecordId::new("job", job_id.to_owned()),
+        ))
+        .await
+        .expect("rename display phase")
+        .check()
+        .expect("rename phase statement");
+
+    let actions = job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+        .await
+        .expect("availability after v13 upgrade");
+    assert_eq!(actions.len(), 1);
+    assert!(
+        actions[0].can_cancel,
+        "v12->v13 backfill must keep resumed-queued Actor Seed cancellable after phase rename"
+    );
+
+    let cancelled = job_actions::perform(
+        &repo,
+        &native(&creator, "v13-cancel-upgraded"),
+        Action::Cancel,
+        job_id,
+    )
+    .await
+    .expect("cancel upgraded resumed-queued Actor Seed");
+    assert_eq!(cancelled.state, "cancelled");
+
+    let mut resource = repo
+        .db()
+        .query(
+            "RETURN setup_resource:actor_catalog.job_id;
+             RETURN setup_resource:actor_catalog.payload_hash;
+             RETURN setup_resource:actor_catalog.scope_id;",
+        )
+        .await
+        .expect("read setup_resource:actor_catalog after cancel")
+        .check()
+        .expect("resource read statements");
+    assert_eq!(
+        resource.take::<Option<String>>(0).unwrap().as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        resource.take::<Option<String>>(1).unwrap().as_deref(),
+        Some("")
+    );
+    assert_eq!(
+        resource.take::<Option<String>>(2).unwrap().as_deref(),
+        Some("")
     );
 }

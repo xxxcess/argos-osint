@@ -15,10 +15,9 @@ pub(crate) use triage::related_activity_request;
 pub use readiness::validated_summary_finding;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::Path;
-use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use argos_osint_core::nlp;
@@ -28,35 +27,60 @@ use argos_osint_core::storage::inbox_qa as store;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use axum::http::StatusCode;
+use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
+use fleetworks_contracts::chat::QaAvailabilityReason;
+use fleetworks_contracts::chat::QaCancelRequest;
+use fleetworks_contracts::chat::QaDeleteThreadRequest;
+use fleetworks_contracts::chat::QaEventPage;
+use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
+use fleetworks_contracts::chat::QaGeneratorSettings;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
-use fleetworks_contracts::chat::{
-    ChatSourceKind, ChatSourceReference, QaAvailabilityReason, QaCancelRequest,
-    QaDeleteThreadRequest, QaEventPage, QaEventQuery, QaGeneratorSettings, QaModelTarget,
-    QaOpenThreadRequest, QaPhase, QaRelatedActivity, QaSettings, QaSettingsUpdate, QaStartupStage,
-    QaThread, QaThreadScope, QaTurn, QaTurnRequest, QA_MAX_FINDINGS, QA_MAX_WORDS,
-};
-use fleetworks_contracts::context::{CredentialPurpose, MutationContext, Permission};
-use fleetworks_contracts::qa_worker::{
-    QaDialogueExchange, QaDialogueKind, QaPassage, QaWorkerDialogue, QaWorkerEvent,
-    QaWorkerRequest, QA_MAX_DIALOGUE_MESSAGE_BYTES, QA_MAX_VISIBLE_WORDS,
-    QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION,
-};
+use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaOpenThreadRequest;
+use fleetworks_contracts::chat::QaPhase;
+use fleetworks_contracts::chat::QaRelatedActivity;
+use fleetworks_contracts::chat::QaSettings;
+use fleetworks_contracts::chat::QaSettingsUpdate;
+use fleetworks_contracts::chat::QaStartupStage;
+use fleetworks_contracts::chat::QaThread;
+use fleetworks_contracts::chat::QaThreadScope;
+use fleetworks_contracts::chat::QaTurn;
+use fleetworks_contracts::chat::QaTurnRequest;
+use fleetworks_contracts::chat::INBOX_QA_V2_FEATURE;
+use fleetworks_contracts::chat::QA_MAX_FINDINGS;
+use fleetworks_contracts::chat::QA_MAX_WORDS;
+use fleetworks_contracts::context::CredentialPurpose;
+use fleetworks_contracts::context::MutationContext;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::qa_worker::QaDialogueExchange;
+use fleetworks_contracts::qa_worker::QaDialogueKind;
+use fleetworks_contracts::qa_worker::QaPassage;
+use fleetworks_contracts::qa_worker::QaWorkerDialogue;
+use fleetworks_contracts::qa_worker::QaWorkerRequest;
+use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_MESSAGE_BYTES;
+use fleetworks_contracts::qa_worker::QA_MAX_VISIBLE_WORDS;
+use fleetworks_contracts::qa_worker::QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::watch;
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use self::question::Question;
 use crate::actor_search::SearchClient;
 use crate::host_metrics::SharedSampler;
 use crate::operational_logs::QaJobLogExcerpt;
-use crate::request_context::{ContextFailure, ResolvedRequest};
-use crate::workstation::{self, ReadinessOwners};
-use crate::{ApiError, ApiState};
+use crate::request_context::ContextFailure;
+use crate::request_context::ResolvedRequest;
+use crate::workstation;
+use crate::workstation::ReadinessOwners;
+use crate::ApiError;
+use crate::ApiState;
 
-pub(crate) const FEATURE: &str = "inbox-qa-v2";
+pub(crate) const FEATURE: &str = INBOX_QA_V2_FEATURE;
 
 const MAX_ADMISSION_FRESHNESS_RETRIES: usize = 4;
 const ADMISSION_FRESHNESS_BACKOFF: Duration = Duration::from_millis(50);
@@ -190,6 +214,15 @@ impl QaRuntimeAvailability {
         self.update(generation, |state| state.model = Some(model));
     }
 
+    /// Return the recorded startup failure diagnosis for `generation`, if any.
+    #[must_use]
+    pub fn failure_reason(&self, generation: i64) -> Option<QaAvailabilityReason> {
+        match self.observe(generation) {
+            Some(StartupObservation::Failure(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+
     fn model(&self, generation: i64) -> Option<QaModelTarget> {
         self.0
             .borrow()
@@ -232,20 +265,6 @@ impl QaRuntimeAvailability {
             .filter(|current| current.generation == generation)
             .and_then(|current| current.observation)
     }
-}
-
-/// Model process operations used by the Embedded executor.
-pub type QaInferenceFuture<'a> = Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>;
-
-/// An executor owns an isolated implementation of this stream.
-pub trait QaInference: Send + Sync {
-    fn ask(
-        &self,
-        request: QaWorkerRequest,
-        events: mpsc::Sender<QaWorkerEvent>,
-        cancel: CancellationToken,
-    ) -> QaInferenceFuture<'_>;
-    fn shutdown(&self) -> QaInferenceFuture<'_>;
 }
 
 /// Every active long poll on a target shares a single backend subscription.
@@ -1087,15 +1106,24 @@ pub(crate) async fn submit_request(
     }
 }
 
+/// Permission governing visibility of an Assistant evidence or thread source kind.
+#[must_use]
+pub(crate) const fn source_kind_permission(kind: ChatSourceKind) -> Option<Permission> {
+    match kind {
+        ChatSourceKind::Job | ChatSourceKind::Cycle | ChatSourceKind::JobCount => {
+            Some(Permission::ReadWorkstationActivity)
+        }
+        ChatSourceKind::Readiness | ChatSourceKind::HostMetric => Some(Permission::ReadBackend),
+        _ => None,
+    }
+}
+
 fn require_evidence_permission(
     context: &ResolvedRequest,
     intent: Question,
     source: Option<&ChatSourceReference>,
     general: bool,
 ) -> Result<(), ApiError> {
-    let selected_job = source
-        .is_some_and(|source| matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Cycle));
-    let selected_readiness = source.is_some_and(|source| source.kind == ChatSourceKind::Readiness);
     let activity = context.permits(Permission::ReadWorkstationActivity);
     let backend = context.permits(Permission::ReadBackend);
     let allowed = match intent {
@@ -1119,7 +1147,10 @@ fn require_evidence_permission(
         | Question::Summary => backend,
         _ => backend || activity,
     };
-    if allowed && (!selected_job || activity) && (!selected_readiness || backend) {
+    let source_allowed = source.is_none_or(|source| {
+        source_kind_permission(source.kind).is_none_or(|permission| context.permits(permission))
+    });
+    if allowed && source_allowed {
         Ok(())
     } else {
         Err(ContextFailure::forbidden().into())
@@ -1127,15 +1158,7 @@ fn require_evidence_permission(
 }
 
 fn source_permission(context: &ResolvedRequest, source: &ChatSourceReference) -> bool {
-    match source.kind {
-        ChatSourceKind::Job | ChatSourceKind::Cycle | ChatSourceKind::JobCount => {
-            context.permits(Permission::ReadWorkstationActivity)
-        }
-        ChatSourceKind::Readiness | ChatSourceKind::HostMetric => {
-            context.permits(Permission::ReadBackend)
-        }
-        _ => false,
-    }
+    source_kind_permission(source.kind).is_some_and(|permission| context.permits(permission))
 }
 
 fn require_turn_evidence_permission(
@@ -2227,22 +2250,9 @@ fn historical_resource(
             return Some(Resource::Job(source.id.clone()));
         }
         if source.kind == ChatSourceKind::Readiness {
-            return [
-                ReadinessCheckId::Gateway,
-                ReadinessCheckId::Datastore,
-                ReadinessCheckId::Jobs,
-                ReadinessCheckId::Brain,
-                ReadinessCheckId::Control,
-                ReadinessCheckId::Nlp,
-                ReadinessCheckId::Classifier,
-                ReadinessCheckId::ActorCatalog,
-                ReadinessCheckId::ActorSearch,
-                ReadinessCheckId::ClassifierInference,
-                ReadinessCheckId::ClassifierTraining,
-            ]
-            .into_iter()
-            .find(|check| check.as_str() == source.id)
-            .map(Resource::Readiness);
+            return ReadinessCheckId::parse(&source.id)
+                .filter(|&check| check != ReadinessCheckId::Registration)
+                .map(Resource::Readiness);
         }
         return None;
     }
@@ -2504,12 +2514,13 @@ pub(crate) fn thread_permission(
     source: Option<&ChatSourceReference>,
     can_read_activity: bool,
 ) -> Permission {
-    match source.map(|source| source.kind) {
-        Some(ChatSourceKind::Job) => Permission::ReadWorkstationActivity,
-        Some(ChatSourceKind::Readiness) => Permission::ReadBackend,
-        _ if can_read_activity => Permission::ReadWorkstationActivity,
-        _ => Permission::ReadBackend,
-    }
+    source
+        .and_then(|source| source_kind_permission(source.kind))
+        .unwrap_or(if can_read_activity {
+            Permission::ReadWorkstationActivity
+        } else {
+            Permission::ReadBackend
+        })
 }
 
 fn thread_readiness_title(mut thread: QaThread) -> QaThread {

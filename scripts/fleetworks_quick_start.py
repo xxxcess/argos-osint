@@ -73,7 +73,7 @@ QUICK_START_POLL_SECONDS = 0.2
 BUILD_TERMINATION_GRACE_SECONDS = 5
 INBOX_PACK_FAMILY = "Fleetworks-Inbox-QA-Pack"
 INBOX_SYNC_CANDIDATES_PER_SEARCH = 4
-NON_APP_DIRECTORIES = (".agents/", ".planning/", "docs/")
+NON_APP_DIRECTORIES = (".agents/", ".opencode/", ".planning/", "docs/")
 CI_ROUTING_INPUTS = {
     ".gitignore",
     "README.md",
@@ -84,9 +84,17 @@ CI_ROUTING_INPUTS = {
     ".github/workflows/fleetworks.yml",
     ".github/workflows/fleetworks-inbox-qa-smoke.yml",
     ".github/workflows/fleetworks-native-linux-route.yml",
-    "scripts/fleetworks_quick_start.py",
+    "scripts/fleetworks_network_smoke.py",
+    "scripts/fleetworks_qa_ipc_observer.py",
+    "scripts/fleetworks_qa_linux_gui.py",
     "scripts/fleetworks_qa_smoke.py",
+    "scripts/fleetworks_quick_start.py",
+    "scripts/fleetworks_reset_local_data.py",
+    "scripts/fleetworks_workstation_bench.py",
+    "scripts/test_fleetworks_network_smoke.py",
+    "scripts/test_fleetworks_qa_linux_gui.py",
     "scripts/test_fleetworks_quick_start.py",
+    "scripts/test_fleetworks_workstation_bench.py",
 }
 QUIT_APP = r"""
 use framework "AppKit"

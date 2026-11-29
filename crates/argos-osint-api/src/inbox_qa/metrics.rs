@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use argos_osint_core::jobs_view::task_label;
+use argos_osint_core::nlp::conversation::Metric;
 use argos_osint_core::provider_diag;
 use argos_osint_core::storage::inbox_qa::MAX_EVIDENCE_AGE_MS;
 use argos_osint_core::storage::jobs_view;
@@ -14,9 +14,9 @@ use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::QA_MAX_FINDINGS;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use tokio::time::Instant;
 
-use super::question::Metric;
 use super::question::Question;
 use crate::activity;
 use crate::host_metrics;
@@ -83,11 +83,11 @@ pub(super) async fn running_jobs(
 }
 
 fn running_job_name(row: &jobs_view::RunningActivityJob) -> String {
-    let label = if row.title.trim().is_empty() {
-        task_label(&row.operation).replace('_', " ")
-    } else {
-        row.title.clone()
-    };
+    format_running_job_name(&row.job_id, &row.operation, &row.title)
+}
+
+fn format_running_job_name(job_id: &str, operation: &str, title: &str) -> String {
+    let label = job_display_name(operation, &provider_diag::sanitize(title));
     let sanitized = provider_diag::sanitize(&label);
     let name = sanitized
         .split(|character: char| character.is_whitespace() || character.is_control())
@@ -96,7 +96,7 @@ fn running_job_name(row: &jobs_view::RunningActivityJob) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let name = if name.is_empty() {
-        format!("Job {}", row.job_id)
+        format!("Job {job_id}")
     } else {
         name
     };
@@ -655,5 +655,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn running_job_name_delegates_to_canonical_display_names_with_bounds() {
+        assert_eq!(
+            format_running_job_name("job-seed-1", "actor_seed", ""),
+            "Seed Actor Catalog"
+        );
+        assert_eq!(
+            format_running_job_name("job-reindex-1", "actor_reindex", "Custom internal label"),
+            "Rebuild Actor Search Index"
+        );
+        let long_title = "日本語".repeat(100);
+        assert!(format_running_job_name("job-long-1", "custom_op", &long_title).len() <= 100);
     }
 }

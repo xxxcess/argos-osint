@@ -22,7 +22,6 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use fleetworks_contracts::capabilities::Capabilities;
 use fleetworks_contracts::capabilities::CONNECT_REGISTRY_FEATURE;
-use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::QA_GPT2_GENERATORS_FEATURE;
 use fleetworks_contracts::chat::QA_HISTORY_FEATURE;
 use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
@@ -373,10 +372,8 @@ impl LocalGateway {
                 request
                     .validate()
                     .map_err(|_| DispatchError::bad_request("Invalid Assistant source"))?;
-                match request.source.kind {
-                    ChatSourceKind::Job => Permission::ReadWorkstationActivity,
-                    _ => Permission::ReadBackend,
-                }
+                inbox_qa::source_kind_permission(request.source.kind)
+                    .ok_or_else(|| DispatchError::bad_request("Invalid Assistant source"))?
             }
             IpcOperation::QaLatest | IpcOperation::QaHistory | IpcOperation::QaEvents(_) => {
                 Permission::ReadWorkstationActivity
@@ -850,6 +847,14 @@ impl LocalGateway {
         registration: Option<&RegisteredContext>,
         op: IpcOperation,
     ) -> Result<IpcPayload, DispatchError> {
+        let op = match op.into_job_action() {
+            Ok((action, request)) => {
+                return self
+                    .handle_job_action(principal, registration, request, action)
+                    .await;
+            }
+            Err(op) => op,
+        };
         match op {
             IpcOperation::RegistrationEnsure(input) => {
                 let (_status, value) =
@@ -939,41 +944,6 @@ impl LocalGateway {
                 let receipt =
                     tools::submit_request(&self.state, &self.tools, &context, request).await?;
                 json_payload(receipt)
-            }
-            IpcOperation::JobRetry(request) => {
-                self.handle_job_action(principal, registration, request, job_actions::Action::Retry)
-                    .await
-            }
-            IpcOperation::JobCancel(request) => {
-                self.handle_job_action(
-                    principal,
-                    registration,
-                    request,
-                    job_actions::Action::Cancel,
-                )
-                .await
-            }
-            IpcOperation::JobStop(request) => {
-                self.handle_job_action(principal, registration, request, job_actions::Action::Stop)
-                    .await
-            }
-            IpcOperation::JobResume(request) => {
-                self.handle_job_action(
-                    principal,
-                    registration,
-                    request,
-                    job_actions::Action::Resume,
-                )
-                .await
-            }
-            IpcOperation::JobDelete(request) => {
-                self.handle_job_action(
-                    principal,
-                    registration,
-                    request,
-                    job_actions::Action::Delete,
-                )
-                .await
             }
             IpcOperation::DatasetUploadStart(request) => {
                 self.handle_dataset_upload_start(principal, registration, request)
@@ -1222,21 +1192,16 @@ impl LocalGateway {
         request: JobActionRequest,
         action: job_actions::Action,
     ) -> Result<IpcPayload, DispatchError> {
-        let permission = activity_actions::permission(action)?;
         let context = self
             .resolve(
                 principal,
                 registration,
-                permission,
+                action.permission(),
                 ContextRequirement::Registered,
             )
             .await?;
-        let input = activity_actions::ActionRequest {
-            id: request.id,
-            request_id: request.request_id,
-        };
         Ok(IpcPayload::Json(
-            activity_actions::perform_request(&self.state, &context, input, action).await?,
+            activity_actions::perform_request(&self.state, &context, request, action).await?,
         ))
     }
 
@@ -1813,6 +1778,7 @@ mod tests {
     use fleetworks_contracts::actor_index::ActorIndexQueryResponse;
     use fleetworks_contracts::actor_index::ActorIndexStatus;
     use fleetworks_contracts::actor_index::ActorProjection;
+    use fleetworks_contracts::chat::ChatSourceKind;
     use fleetworks_contracts::connect::RegistrationEnsureRequest;
     use fleetworks_contracts::dataset_upload::DatasetUploadRequest;
     use fleetworks_contracts::readiness::MaintenanceRequest;

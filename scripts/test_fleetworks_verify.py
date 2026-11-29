@@ -291,15 +291,27 @@ class GitScopeTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
 
     def test_run_local_schedules_desktop_checks_on_linux_x86_64_but_not_aarch64(self):
-        ran = []
-        with mock.patch("fleetworks_verify.platform.system", return_value="Linux"), \
-             mock.patch("fleetworks_verify.platform.machine", return_value="x86_64"), \
-             mock.patch("fleetworks_verify.run", side_effect=lambda cmd, **_kw: ran.append(cmd) or 0), \
-             mock.patch("sys.stdout", io.StringIO()):
-            self.assertEqual(fleetworks_verify.run_local({"desktop"}), 0)
-        self.assertTrue(any("agent_cargo.py" in " ".join(cmd) for cmd in ran))
+        expected_clippy = [
+            sys.executable, "scripts/agent_cargo.py", "clippy", "--locked",
+            *fleetworks_verify.DESKTOP_PACKAGES, "--all-targets", "--", "-D", "warnings",
+        ]
+        expected_test = [
+            sys.executable, "scripts/agent_cargo.py", "test", "--locked",
+            *fleetworks_verify.DESKTOP_PACKAGES, "--", "--test-threads=1",
+        ]
+        for system, machine in (("Linux", "x86_64"), ("Darwin", "arm64")):
+            with self.subTest(system=system, machine=machine):
+                ran = []
+                with mock.patch("fleetworks_verify.platform.system", return_value=system), \
+                     mock.patch("fleetworks_verify.platform.machine", return_value=machine), \
+                     mock.patch("fleetworks_verify.run", side_effect=lambda cmd, **_kw: ran.append(cmd) or 0), \
+                     mock.patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(fleetworks_verify.run_local({"desktop"}), 0)
+                self.assertIn(expected_clippy, ran)
+                self.assertIn(expected_test, ran)
+                self.assertLess(ran.index(expected_clippy), ran.index(expected_test))
 
-        ran.clear()
+        ran = []
         with mock.patch("fleetworks_verify.platform.system", return_value="Linux"), \
              mock.patch("fleetworks_verify.platform.machine", return_value="aarch64"), \
              mock.patch("fleetworks_verify.run", side_effect=lambda cmd, **_kw: ran.append(cmd) or 0), \

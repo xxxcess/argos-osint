@@ -165,6 +165,13 @@ pub struct ActivityJob {
     pub action_reason_code: String,
 }
 
+impl ActivityJob {
+    #[must_use]
+    pub(crate) fn display_name(&self) -> String {
+        fleetworks_contracts::job_display_name(&self.operation, &self.title)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ActivityJobs {
     pub rows: Vec<ActivityJob>,
@@ -647,12 +654,7 @@ impl State {
                             *row = detail.job.clone();
                         }
                     }
-                    if let Some(page) = &mut self.scoped_jobs.page {
-                        if let Some(row) = page.rows.iter_mut().find(|row| row.id == detail.job.id)
-                        {
-                            *row = detail.job.clone();
-                        }
-                    }
+                    self.scoped_jobs.update_row(&detail.job);
                     self.backend.detail = Load::Ready(*detail);
                     self.reconcile_job_action_on_detail();
                     self.sync_operational_logs_with_selected_job(transitioned);

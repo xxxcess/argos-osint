@@ -739,7 +739,8 @@ impl State {
                 }
             }
             Reply::List(Err(error)) if denied(error) => {
-                self.retire_inbox_thread_access(error, tx);
+                self.retire_inbox_access(Some(tx));
+                self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
             }
             Reply::List(Err(_)) => qa.threads.list_read = ReadState::Failed,
             Reply::Open(scope, result) if scope == qa.threads.scope => match result {
@@ -759,22 +760,13 @@ impl State {
                 Err(error) if scope != QaThreadScope::General && unavailable(error) => {
                     self.drop_unavailable_thread(&scope, tx);
                 }
-                Err(error) if denied(error) => self.retire_inbox_thread_access(error, tx),
+                Err(error) if denied(error) => {
+                    self.retire_inbox_access(Some(tx));
+                    self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
+                }
                 Err(_) => qa.threads.history_read = ReadState::Failed,
             },
             _ => {}
-        }
-    }
-
-    fn retire_inbox_thread_access(&mut self, error: ClientError, tx: &mut Tx) {
-        let qa = &mut self.inbox_qa;
-        // Fence any concurrent answer or settings reply from the rejected registration.
-        qa.detach();
-        qa.retire();
-        qa.settings_refresh_required = true;
-        qa.status = Some(QaStatus::Composer(status_message(error)));
-        if self.inbox.open {
-            tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
         }
     }
 
@@ -1501,5 +1493,94 @@ mod tests {
             .accessibility_json()
             .to_string()
             .contains("Late reply"));
+    }
+
+    #[test]
+    fn latest_turn_denial_while_threads_are_active_fences_both_slots_and_clears_cached_threads() {
+        const JOB_TITLE: &str = "Saved private job";
+        const JOB_ID: &str = "fixture-private-job";
+        const REPLY_TEXT: &str = "Retained private answer";
+        const LATE_TITLE: &str = "Stale thread title";
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        let scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap(),
+        };
+        let mut turn = QaTurn::queued("saved-turn".into(), "saved-query".into(), "Status?".into());
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.reply = Some(REPLY_TEXT.into());
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(scope.clone(), JOB_TITLE.into(), 1)],
+            vec![turn.clone()],
+            scope.clone(),
+        );
+        state.inbox_qa.adopt(Some(turn.clone()));
+        state.fixture_show_inbox_threads();
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        assert!(runtime.accessibility_json().to_string().contains(JOB_TITLE));
+
+        runtime.update(move |state, tx| {
+            let qa_ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.request_revision,
+            };
+            let thread_ticket = Ticket {
+                request_revision: state.inbox_qa.threads.revision,
+                ..qa_ticket
+            };
+            state.receive_inbox_qa(
+                qa_ticket,
+                super::super::Reply::Latest(Err(ClientError::Status(403))),
+                tx,
+            );
+            assert_ne!(state.inbox_qa.request_revision, qa_ticket.request_revision);
+            assert_ne!(
+                state.inbox_qa.threads.revision,
+                thread_ticket.request_revision
+            );
+            state.receive_inbox_qa(
+                qa_ticket,
+                super::super::Reply::Latest(Ok(Some(turn.clone()))),
+                tx,
+            );
+            state.receive_inbox_threads(
+                thread_ticket,
+                Reply::List(Ok(vec![QaThread::new(scope.clone(), LATE_TITLE.into(), 2)])),
+                tx,
+            );
+            state.receive_inbox_threads(thread_ticket, Reply::History(scope, Ok(vec![turn])), tx);
+        });
+        runtime.frame(0.25);
+        let qa = &runtime.state.inbox_qa;
+        assert!(qa.threads.entries.is_empty() && qa.history.turns.is_empty());
+        assert_eq!(qa.threads.scope, QaThreadScope::General);
+        assert_eq!(qa.threads.title, GENERAL_TITLE);
+        assert!(!qa.threads.list_open);
+        assert!(qa.source.is_none() && qa.latest.is_none());
+        assert!(qa.settings_refresh_required && !qa.settings_loaded);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(
+            !tree.contains(JOB_TITLE)
+                && !tree.contains(LATE_TITLE)
+                && !tree.contains(JOB_ID)
+                && !tree.contains(REPLY_TEXT)
+        );
     }
 }

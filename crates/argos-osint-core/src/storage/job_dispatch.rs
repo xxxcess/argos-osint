@@ -594,7 +594,7 @@ pub async fn claim_delivery(
                 jobs::run(
                     &tx,
                     tx.query(
-                        "UPDATE $job SET state='running', phase='Running', updated_at=<datetime>$now
+                        "UPDATE $job SET state='running', phase='Running', resume_queued=false, updated_at=<datetime>$now
                          WHERE state='queued' RETURN NONE",
                     )
                     .bind(("job", jobs::rid("job", &task.job_id)))
@@ -916,7 +916,7 @@ async fn seed_action_head_in(
                AND job.state=$state AND job.operation=$seed AND !job.stopped AND !job.cancel_requested
                AND ($state='running' OR (lease_owner='' AND process_owner='' AND lease_until=NONE
                     AND job.checkpoint_activity_at!=NONE))
-               AND ($state!='queued' OR (job.phase='Queued to resume' AND attempts>0))
+               AND ($state!='queued' OR ((job.resume_queued ?? false)=true AND attempts>0))
                AND $setup.operation=$seed AND $setup.payload_hash=input_hash
                AND $slot.job_id=$job_id AND $slot.payload_hash=input_hash AND $slot.scope_id=$setup.scope_id
                AND !record::exists($retired)",
@@ -981,38 +981,72 @@ async fn seed_cursor_in(
     Ok(Some(cursor))
 }
 
-async fn seed_cursor_ready_db(
+/// Readiness check target for checkpointable Actor Seed jobs in one availability batch.
+#[derive(Clone, Copy)]
+pub(super) struct SeedAvailabilityCheck<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) task_id: &'a str,
+    pub(super) check_pause: bool,
+    pub(super) check_resume: bool,
+}
+
+/// Batched readiness result for checkpointable Actor Seed pause/resume eligibility.
+#[derive(Default)]
+pub(super) struct SeedAvailabilityReady {
+    pub(super) pause_ready: std::collections::HashSet<String>,
+    pub(super) resume_ready: std::collections::HashSet<String>,
+}
+
+/// Evaluate pause/resume checkpoint readiness for all candidate Actor Seed rows in one transaction.
+pub(super) async fn refine_seed_availability_db(
     db: &Surreal<Any>,
-    job_id: &str,
-    task_id: &str,
-    state: SeedTaskState,
-) -> Result<bool, TxError> {
+    candidates: &[SeedAvailabilityCheck<'_>],
+) -> Result<SeedAvailabilityReady, TxError> {
+    if candidates.is_empty() {
+        return Ok(SeedAvailabilityReady::default());
+    }
     Ok(run_tx(db, RetryPolicy::default(), |tx| async move {
-        let Some(head) = seed_action_head_in(&tx, job_id, task_id, state).await? else {
-            return Ok(false);
-        };
-        Ok(seed_cursor_in(&tx, job_id, &head, state).await?.is_some())
+        let mut ready = SeedAvailabilityReady::default();
+        for candidate in candidates {
+            if candidate.check_pause {
+                if let Some(head) = seed_action_head_in(
+                    &tx,
+                    candidate.job_id,
+                    candidate.task_id,
+                    SeedTaskState::Running,
+                )
+                .await?
+                {
+                    if seed_cursor_in(&tx, candidate.job_id, &head, SeedTaskState::Running)
+                        .await?
+                        .is_some()
+                    {
+                        ready.pause_ready.insert(candidate.job_id.to_owned());
+                    }
+                }
+            }
+            if candidate.check_resume {
+                if let Some(head) = seed_action_head_in(
+                    &tx,
+                    candidate.job_id,
+                    candidate.task_id,
+                    SeedTaskState::Paused,
+                )
+                .await?
+                {
+                    if seed_cursor_in(&tx, candidate.job_id, &head, SeedTaskState::Paused)
+                        .await?
+                        .is_some()
+                    {
+                        ready.resume_ready.insert(candidate.job_id.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(ready)
     })
     .await?
     .value)
-}
-
-/// A running Actor Seed can stop with a restartable, immutable input.
-pub(super) async fn actor_seed_pause_ready_db(
-    db: &Surreal<Any>,
-    job_id: &str,
-    task_id: &str,
-) -> Result<bool, TxError> {
-    seed_cursor_ready_db(db, job_id, task_id, SeedTaskState::Running).await
-}
-
-/// Check the paused task's input pin, cursor and dispatch availability.
-pub(super) async fn paused_actor_seed_ready_db(
-    db: &Surreal<Any>,
-    job_id: &str,
-    task_id: &str,
-) -> Result<bool, TxError> {
-    seed_cursor_ready_db(db, job_id, task_id, SeedTaskState::Paused).await
 }
 
 /// Join Stop to the caller's authorized job-guard transaction. The guard also
@@ -1045,7 +1079,7 @@ pub(super) async fn pause_actor_seed_in(
                lease_until=NONE,heartbeat_at=NONE,finished_at=NONE,updated_at=<datetime>$now,
                active_ms=math::sum((SELECT VALUE duration_ms ?? 0 FROM attempt WHERE task=$task))
                RETURN NONE;
-             UPDATE $job SET state='paused',phase='Paused by user',worker_owner='',
+             UPDATE $job SET state='paused',phase='Paused by user',resume_queued=false,worker_owner='',
                active_since=NONE,heartbeat_at=NONE,finished_at=NONE,updated_at=<datetime>$now,
                checkpoint_activity_at=<datetime>$now,progress_done=$done,progress_total=$total RETURN NONE;",
         )
@@ -1084,7 +1118,7 @@ pub(super) async fn resume_paused_actor_seed_in(
              UPDATE $task SET state='queued',lease_epoch+=1,max_attempts+=1,finished_at=NONE,
                next_eligible_at=<datetime>$now,updated_at=<datetime>$now,
                error_category='',error_message='' RETURN NONE;
-             UPDATE $job SET state='queued',phase='Queued to resume',finished_at=NONE,
+             UPDATE $job SET state='queued',phase='Queued to resume',resume_queued=true,finished_at=NONE,
                checkpoint_activity_at=<datetime>$now,updated_at=<datetime>$now,
                error_category='',error_summary='' RETURN NONE;",
         )
@@ -1131,7 +1165,7 @@ pub(super) async fn cancel_checkpointed_actor_seed_in(
                job_id='',payload_hash='',scope_id='' RETURN NONE;
              UPDATE $task SET state='cancelled',lease_epoch+=1,
                finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
-             UPDATE $job SET state='cancelled',phase=$phase,cancel_requested=true,
+             UPDATE $job SET state='cancelled',phase=$phase,resume_queued=false,cancel_requested=true,
                stopped=true,finished_at=<datetime>$now,checkpoint_activity_at=<datetime>$now,
                updated_at=<datetime>$now RETURN NONE;",
         )

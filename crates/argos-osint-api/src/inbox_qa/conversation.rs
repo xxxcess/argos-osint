@@ -6,7 +6,7 @@ use argos_osint_core::nlp::conversation::Focus;
 use argos_osint_core::nlp::conversation::Goal;
 use argos_osint_core::nlp::conversation::Intent;
 use argos_osint_core::nlp::conversation::Interval;
-use argos_osint_core::nlp::conversation::Metric as FocusMetric;
+use argos_osint_core::nlp::conversation::Metric;
 use argos_osint_core::nlp::conversation::PendingClarification;
 use argos_osint_core::nlp::conversation::TemporalScope;
 use argos_osint_core::nlp::Span;
@@ -15,7 +15,8 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 
-use super::question::{self, Metric, Question, StatusChecks};
+use super::question;
+use super::question::Question;
 
 const MAX_CHOICES: usize = 3;
 
@@ -678,7 +679,7 @@ fn subject_question(text: &str) -> Option<Question> {
             "jobs" | "job activity" => return Some(Question::JobsSummary),
             "running jobs" => return Some(Question::RunningJobList),
             "workstation" | "backend" | "readiness" => return Some(Question::Summary),
-            "status checks" => return Some(Question::StatusChecks(StatusChecks::All)),
+            "status checks" => return Some(Question::StatusChecks(CheckSelection::All)),
             _ => {}
         }
     }
@@ -716,10 +717,8 @@ fn make_focus(
         Question::ReadinessExplanation(check) => {
             (Intent::ReadinessExplanation(check), Goal::Explanation)
         }
-        Question::StatusChecks(selection) => {
-            (Intent::StatusChecks(focus_check(selection)), Goal::Listing)
-        }
-        Question::Metric(metric) => (Intent::Metric(focus_metric(metric)), Goal::Measurement),
+        Question::StatusChecks(selection) => (Intent::StatusChecks(selection), Goal::Listing),
+        Question::Metric(metric) => (Intent::Metric(metric), Goal::Measurement),
         Question::HostResources => (Intent::HostResources, Goal::Measurement),
         Question::JobsSummary => (Intent::JobsSummary, Goal::Summary),
         Question::RunningJobList => (Intent::RunningJobList, Goal::Listing),
@@ -747,22 +746,8 @@ fn question_for(focus: &Focus) -> Question {
         Intent::ExplainSelected => Question::ExplainSelected,
         Intent::Readiness(check) => Question::Readiness(check),
         Intent::ReadinessExplanation(check) => Question::ReadinessExplanation(check),
-        Intent::StatusChecks(selection) => Question::StatusChecks(match selection {
-            CheckSelection::All => StatusChecks::All,
-            CheckSelection::Passed => StatusChecks::Passed,
-            CheckSelection::NotPassed => StatusChecks::NotPassed,
-            CheckSelection::Unresolved => StatusChecks::Unresolved,
-            CheckSelection::Failed => StatusChecks::Failed,
-        }),
-        Intent::Metric(metric) => Question::Metric(match metric {
-            FocusMetric::Cpu => Metric::Cpu,
-            FocusMetric::Memory => Metric::Memory,
-            FocusMetric::Disk => Metric::Disk,
-            FocusMetric::QueuedJobs => Metric::QueuedJobs,
-            FocusMetric::RunningJobs => Metric::RunningJobs,
-            FocusMetric::RetryingJobs => Metric::RetryingJobs,
-            FocusMetric::FailedJobs => Metric::FailedJobs,
-        }),
+        Intent::StatusChecks(selection) => Question::StatusChecks(selection),
+        Intent::Metric(metric) => Question::Metric(metric),
         Intent::HostResources => Question::HostResources,
         Intent::JobsSummary => Question::JobsSummary,
         Intent::RunningJobList => Question::RunningJobList,
@@ -773,28 +758,6 @@ fn question_for(focus: &Focus) -> Question {
         Intent::ContextLogs(kind) => Question::ContextLogs(kind),
         Intent::Configuration => Question::Configuration,
         Intent::Summary => Question::Summary,
-    }
-}
-
-fn focus_check(selection: StatusChecks) -> CheckSelection {
-    match selection {
-        StatusChecks::All => CheckSelection::All,
-        StatusChecks::Passed => CheckSelection::Passed,
-        StatusChecks::NotPassed => CheckSelection::NotPassed,
-        StatusChecks::Unresolved => CheckSelection::Unresolved,
-        StatusChecks::Failed => CheckSelection::Failed,
-    }
-}
-
-fn focus_metric(metric: Metric) -> FocusMetric {
-    match metric {
-        Metric::Cpu => FocusMetric::Cpu,
-        Metric::Memory => FocusMetric::Memory,
-        Metric::Disk => FocusMetric::Disk,
-        Metric::QueuedJobs => FocusMetric::QueuedJobs,
-        Metric::RunningJobs => FocusMetric::RunningJobs,
-        Metric::RetryingJobs => FocusMetric::RetryingJobs,
-        Metric::FailedJobs => FocusMetric::FailedJobs,
     }
 }
 

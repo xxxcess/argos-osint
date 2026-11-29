@@ -33,6 +33,7 @@ fn setup(state: &mut State, action: JobAction) {
             JobAction::Retry => "failed",
             JobAction::Stop => "running",
             JobAction::Delete => "completed",
+            _ => "queued",
         }
         .into();
         detail.job.phase = detail.job.state.clone();
@@ -213,10 +214,8 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 .confirmation
                 .clone()
                 .expect("same-handler confirmation");
-            let request = JobActionRequest {
-                id: confirmation.job_id.clone(),
-                request_id: "synthetic-job-action".into(),
-            };
+            let request =
+                JobActionRequest::new(confirmation.job_id.clone(), "synthetic-job-action".into());
             state.complete_job_action_preparation(
                 state.job_actions.revision(),
                 Ok((confirmation, request)),
@@ -231,29 +230,26 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 .1
                 .id
                 .clone();
-            let requeues = matches!(action, JobAction::Retry | JobAction::Resume);
             let pauses =
                 matches!(&state.backend.detail, Load::Ready(detail) if detail.job.stop_pauses);
+            let receipt = JobActionReceipt::new(
+                "synthetic-action-receipt".into(),
+                id,
+                *action,
+                match action {
+                    JobAction::Cancel => "cancelled",
+                    JobAction::Retry | JobAction::Resume => "queued",
+                    JobAction::Stop if pauses => "paused",
+                    JobAction::Stop => "cancelled",
+                    JobAction::Delete => "deleted",
+                    _ => "cancelled",
+                }
+                .into(),
+                u64::from(*action != JobAction::Delete),
+            );
             state.complete_job_action(
                 state.job_actions.revision(),
-                Ok(JobActionResponse {
-                    done: !requeues,
-                    requeued: u64::from(requeues),
-                    receipt: JobActionReceipt {
-                        action_id: "synthetic-action-receipt".into(),
-                        job_id: id,
-                        action: *action,
-                        state: match action {
-                            JobAction::Cancel => "cancelled",
-                            JobAction::Retry | JobAction::Resume => "queued",
-                            JobAction::Stop if pauses => "paused",
-                            JobAction::Stop => "cancelled",
-                            JobAction::Delete => "deleted",
-                        }
-                        .into(),
-                        affected_tasks: u64::from(*action != JobAction::Delete),
-                    },
-                }),
+                Ok(JobActionResponse::from_receipt(receipt)),
             );
             match action {
                 JobAction::Stop | JobAction::Resume => assert_eq!(state.scoped_logs.rows.len(), 1),

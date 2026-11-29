@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use argos_osint_api::inbox_qa::decision;
-use argos_osint_api::inbox_qa::{
-    validated_summary_finding, CancellationToken, QaInference, QaRuntimeAvailability,
-};
+use argos_osint_api::inbox_qa::validated_summary_finding;
+use argos_osint_api::inbox_qa::CancellationToken;
+use argos_osint_api::inbox_qa::QaRuntimeAvailability;
 use argos_osint_core::storage::inbox_qa::{self as store, FrozenEvidence, POOL};
 use argos_osint_core::storage::job_dispatch::{
     self, DeliveryClaim, DeliveryFinish, DeliveryLease, DeliveryOutcome, Envelope,
@@ -391,10 +391,9 @@ impl Executor {
                         }
                     };
                     if !keep_warm {
-                        self.record_availability(
-                            permit.generation,
-                            Some(QaAvailabilityReason::WorkerStartFailed),
-                        );
+                        // The worker had already started; unloading for a post-turn restart is not
+                        // a startup failure. Replacement startup failures are recorded in warm().
+                        record_post_turn_restart(self.availability.as_ref(), permit.generation);
                         self.unload().await;
                         loaded = None;
                         next_warm = Instant::now() + WARM_RETRY;
@@ -1250,6 +1249,12 @@ async fn drain_worker_result<T>(
     }
 }
 
+fn record_post_turn_restart(availability: Option<&QaRuntimeAvailability>, generation: i64) {
+    if let Some(availability) = availability {
+        availability.record(generation, None);
+    }
+}
+
 fn cited_finding(
     evidence: &FrozenEvidence,
     source_id: &str,
@@ -1263,7 +1268,7 @@ fn cited_finding(
         .iter()
         .find(|source| source.opaque_id == source_id)
         .ok_or_else(|| anyhow!("unknown Inbox QA source"))?;
-    if !observation_is_fresh(evidence.sampled_at_ms, now_ms)
+    if !observation_is_fresh(evidence, now_ms)
         || !source.observation_is_valid(evidence.sampled_at_ms, now_ms)
     {
         return Ok(None);
@@ -1285,8 +1290,8 @@ fn cited_finding(
     Ok(Some(source.finding(complete.to_owned(), 0, end)))
 }
 
-fn observation_is_fresh(observed_ms: i64, now_ms: i64) -> bool {
-    (0..=store::MAX_EVIDENCE_AGE_MS).contains(&now_ms.saturating_sub(observed_ms))
+fn observation_is_fresh(evidence: &FrozenEvidence, now_ms: i64) -> bool {
+    !evidence.expired_at(now_ms)
 }
 
 fn is_operational(evidence: &FrozenEvidence) -> bool {
@@ -1306,21 +1311,13 @@ fn is_contextual(evidence: &FrozenEvidence) -> bool {
 }
 
 fn uses_fresh_evidence(evidence: &FrozenEvidence) -> bool {
-    evidence
-        .request
-        .dialogue
-        .as_ref()
-        .is_some_and(|dialogue| dialogue.kind.uses_evidence())
+    evidence.uses_evidence()
 }
 
 fn inference_budget(evidence: &FrozenEvidence, now_ms: i64) -> Duration {
-    if !uses_fresh_evidence(evidence) {
-        return TURN_TIMEOUT;
-    }
-    let deadline = evidence
-        .sampled_at_ms
-        .saturating_add(store::MAX_EVIDENCE_AGE_MS - OPERATIONAL_COMMIT_RESERVE_MS);
-    Duration::from_millis(deadline.saturating_sub(now_ms).max(0) as u64)
+    evidence
+        .remaining_freshness_ms(now_ms, OPERATIONAL_COMMIT_RESERVE_MS)
+        .map_or(TURN_TIMEOUT, Duration::from_millis)
 }
 
 fn requires_complete_snapshot(evidence: &FrozenEvidence) -> bool {
@@ -1383,7 +1380,7 @@ impl Publication {
         if !is_operational(evidence) && !contextual {
             return Some((reply, Vec::new()));
         }
-        if !observation_is_fresh(evidence.sampled_at_ms, now_ms) {
+        if !observation_is_fresh(evidence, now_ms) {
             return None;
         }
         let selected = if contextual {
@@ -1450,10 +1447,7 @@ impl Publication {
                     || evidence.request.calculated_reply().is_some()
                     || (is_operational(evidence) || is_contextual(evidence))
                         && (defer_findings(evidence)
-                            || !observation_is_fresh(
-                                evidence.sampled_at_ms,
-                                Utc::now().timestamp_millis(),
-                            ))
+                            || !observation_is_fresh(evidence, Utc::now().timestamp_millis()))
                 {
                     return Ok(RunResult::More);
                 }
@@ -1509,7 +1503,7 @@ impl Publication {
                     match outcome {
                         QaWorkerOutcome::Answered
                             if uses_fresh_evidence(evidence)
-                                && !observation_is_fresh(evidence.sampled_at_ms, now_ms) =>
+                                && !observation_is_fresh(evidence, now_ms) =>
                         {
                             return Ok(if store::publish_expired_evidence(repo, lease).await? {
                                 RunResult::Completed

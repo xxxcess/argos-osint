@@ -850,22 +850,15 @@ impl State {
             && self.permission(Permission::ReadWorkstationActivity)
         {
             let mut seen_ids = BTreeSet::new();
-            if let Some(page) = &self.scoped_jobs.page {
-                for row in page.rows.iter().take(MAX_TRACKED_JOBS) {
-                    if seen_ids.insert(row.id.clone()) {
-                        jobs.push((
-                            row.id.clone(),
-                            job_display_name(&row.operation, &row.title),
-                            row.state.clone(),
-                        ));
-                        if retain_jobs {
-                            job_notice_keys.extend(
-                                job_history::event_key(row).map(|key| (row.id.clone(), key)),
-                            );
-                        }
-                        if row.private_details_available && !row.status_only {
-                            private_jobs.insert(row.id.clone());
-                        }
+            for row in self.scoped_jobs.iter_rows().take(MAX_TRACKED_JOBS) {
+                if seen_ids.insert(row.id.clone()) {
+                    jobs.push((row.id.clone(), row.display_name(), row.state.clone()));
+                    if retain_jobs {
+                        job_notice_keys
+                            .extend(job_history::event_key(row).map(|key| (row.id.clone(), key)));
+                    }
+                    if row.private_details_available && !row.status_only {
+                        private_jobs.insert(row.id.clone());
                     }
                 }
             }
@@ -881,7 +874,7 @@ impl State {
                 if jobs.len() < MAX_TRACKED_JOBS && seen_ids.insert(detail.job.id.clone()) {
                     jobs.push((
                         detail.job.id.clone(),
-                        job_display_name(&detail.job.operation, &detail.job.title),
+                        detail.job.display_name(),
                         detail.job.state.clone(),
                     ));
                     if retain_jobs {

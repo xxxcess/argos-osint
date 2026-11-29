@@ -424,16 +424,20 @@ impl FrozenEvidence {
         ))
     }
 
-    fn uses_evidence(&self) -> bool {
+    /// Whether this frozen snapshot carries live evidence governed by freshness bounds.
+    #[must_use]
+    pub fn uses_evidence(&self) -> bool {
         self.request
             .dialogue
             .as_ref()
             .is_some_and(|dialogue| dialogue.kind.uses_evidence())
     }
 
-    fn expired_at(&self, now: i64) -> bool {
+    /// Whether the snapshot or any live (`Current`) source has exceeded the freshness window.
+    #[must_use]
+    pub fn expired_at(&self, now_ms: i64) -> bool {
         let stale =
-            |sampled_at| !(0..=MAX_EVIDENCE_AGE_MS).contains(&now.saturating_sub(sampled_at));
+            |sampled_at| !(0..=MAX_EVIDENCE_AGE_MS).contains(&now_ms.saturating_sub(sampled_at));
         self.uses_evidence()
             && (stale(self.sampled_at_ms)
                 || self.sources.iter().any(|source| {
@@ -443,6 +447,38 @@ impl FrozenEvidence {
                     ) && DateTime::parse_from_rfc3339(&source.observed_at)
                         .is_ok_and(|reading| stale(reading.timestamp_millis()))
                 }))
+    }
+
+    /// Minimum remaining freshness budget in milliseconds across `sampled_at_ms`
+    /// and every live (`None` or `Current`) source after subtracting `reserve_ms`.
+    ///
+    /// Returns `None` when this turn does not use live evidence, and `Some(0)`
+    /// once any live timestamp is past the reserved budget or ahead of `now_ms`.
+    #[must_use]
+    pub fn remaining_freshness_ms(&self, now_ms: i64, reserve_ms: i64) -> Option<u64> {
+        if !self.uses_evidence() {
+            return None;
+        }
+        let window = MAX_EVIDENCE_AGE_MS.saturating_sub(reserve_ms.max(0));
+        let remaining_for = |observed_ms: i64| -> u64 {
+            let age = now_ms.saturating_sub(observed_ms);
+            if age < 0 {
+                return 0;
+            }
+            u64::try_from(window.saturating_sub(age)).unwrap_or(0)
+        };
+        let mut remaining = remaining_for(self.sampled_at_ms);
+        for source in &self.sources {
+            if matches!(
+                source.provenance,
+                None | Some(QaEvidenceProvenance::Current)
+            ) {
+                if let Ok(reading) = DateTime::parse_from_rfc3339(&source.observed_at) {
+                    remaining = remaining.min(remaining_for(reading.timestamp_millis()));
+                }
+            }
+        }
+        Some(remaining)
     }
 }
 
@@ -1566,7 +1602,9 @@ pub async fn admit_fenced(
             }
             frozen.request.validate().map_err(|_| abort("invalid_part"))?;
             let thread = match request.thread.as_ref() {
-                Some(scope) => Some(threads::reserve_in(&tx, key, generation, scope).await?.0),
+                Some(scope) => {
+                    Some(threads::reserve_in(&tx, actor, key, generation, scope).await?.0)
+                }
                 None => None,
             };
             if owner_retained >= MAX_PER_REGISTRATION {
@@ -2985,6 +3023,58 @@ mod tests {
         evidence.sources[0].provenance = Some(QaEvidenceProvenance::PreviousObservation);
         assert!(!evidence.expired_at(14_001));
         assert!(evidence.expired_at(15_001));
+    }
+
+    #[test]
+    fn remaining_freshness_and_expiry_honor_oldest_current_source_over_newer_snapshot() {
+        let now = 20_000;
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Is the gateway ready?".into(),
+            vec![QaPassage::new("current".into(), "Gateway is ready.".into())],
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Operational,
+            history: Vec::new(),
+        });
+        let mut evidence = FrozenEvidence {
+            request,
+            sampled_at_ms: now - 4_900,
+            sources: vec![Source {
+                opaque_id: "current".into(),
+                reference: ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into())
+                    .unwrap(),
+                label: "Gateway".into(),
+                observed_at: DateTime::from_timestamp_millis(now - 5_050)
+                    .unwrap()
+                    .to_rfc3339(),
+                provenance: Some(QaEvidenceProvenance::Current),
+                measurement: None,
+                whole_passage: false,
+            }],
+        };
+        assert!(evidence.uses_evidence());
+        assert!(evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 0), Some(0));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), Some(0));
+
+        // A fresher live source still constrains budget below sampled_at_ms when older.
+        evidence.sampled_at_ms = now - 1_000;
+        evidence.sources[0].observed_at = DateTime::from_timestamp_millis(now - 3_000)
+            .unwrap()
+            .to_rfc3339();
+        assert!(!evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), Some(1_500));
+
+        // Non-evidence turns do not have a live freshness budget.
+        evidence.request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::General,
+            history: Vec::new(),
+        });
+        assert!(!evidence.uses_evidence());
+        assert!(!evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), None);
     }
 
     #[test]

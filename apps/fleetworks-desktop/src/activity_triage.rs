@@ -3,7 +3,6 @@
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::context::Permission;
-use fleetworks_contracts::job_display_name;
 use rune::El;
 use rune_kit::ControlSize;
 use rune_kit::IconButton;
@@ -76,9 +75,7 @@ impl State {
                 || detail.job.status_only))
             || self
                 .scoped_jobs
-                .page
-                .as_ref()
-                .and_then(|page| page.rows.iter().find(|job| job.id == id))
+                .find_row(id)
                 .is_some_and(|job| !job.private_details_available || job.status_only)
     }
 }
@@ -111,7 +108,7 @@ pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
                     return;
                 };
                 if state.triage_job_source().as_ref() == Some(&source) {
-                    let title = job_display_name(&detail.job.operation, &detail.job.title);
+                    let title = detail.job.display_name();
                     state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
                 }
             })

@@ -18,6 +18,7 @@ use rune_kit::Kit;
 
 use super::denied;
 use super::hint;
+use super::status_message;
 use super::transcript_slide;
 use super::QaStatus;
 use super::SelectedSource;
@@ -412,6 +413,9 @@ impl State {
                 qa.threads.entries = entries;
                 qa.threads.list_read = ReadState::Ready;
             }
+            Reply::List(Err(error)) if denied(error) => {
+                self.retire_inbox_thread_access(error, tx);
+            }
             Reply::List(Err(_)) => qa.threads.list_read = ReadState::Failed,
             Reply::Open(scope, result) if scope == qa.threads.scope => match result {
                 Ok(thread) if scope == thread.scope => {
@@ -430,9 +434,22 @@ impl State {
                 Err(error) if scope != QaThreadScope::General && unavailable(error) => {
                     self.drop_unavailable_thread(&scope, tx);
                 }
+                Err(error) if denied(error) => self.retire_inbox_thread_access(error, tx),
                 Err(_) => qa.threads.history_read = ReadState::Failed,
             },
             _ => {}
+        }
+    }
+
+    fn retire_inbox_thread_access(&mut self, error: ClientError, tx: &mut Tx) {
+        let qa = &mut self.inbox_qa;
+        // Fence any concurrent answer or settings reply from the rejected registration.
+        qa.detach();
+        qa.retire();
+        qa.settings_refresh_required = true;
+        qa.status = Some(QaStatus::Composer(status_message(error)));
+        if self.inbox.open {
+            tx.focus("inbox-close", tx.focus_visible());
         }
     }
 
@@ -651,6 +668,189 @@ mod tests {
     use rune::TextEdit;
 
     use super::*;
+
+    #[test]
+    fn thread_inventory_denial_removes_saved_metadata_and_fences_an_inflight_reply() {
+        const JOB_TITLE: &str = "Saved private job";
+        const JOB_ID: &str = "fixture-private-job";
+        const REPLY: &str = "Retained private answer";
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        let scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap(),
+        };
+        let mut turn = QaTurn::queued("saved-turn".into(), "saved-query".into(), "Status?".into());
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.reply = Some(REPLY.into());
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(scope.clone(), JOB_TITLE.into(), 1)],
+            vec![turn.clone()],
+            scope,
+        );
+        state.fixture_show_inbox_threads();
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        assert!(runtime.accessibility_json().to_string().contains(JOB_TITLE));
+
+        runtime.update(move |state, tx| {
+            let threads = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.threads.revision,
+            };
+            let latest = Ticket {
+                request_revision: state.inbox_qa.request_revision,
+                ..threads
+            };
+            state.receive_inbox_threads(threads, Reply::List(Err(ClientError::Status(403))), tx);
+            state.receive_inbox_qa(latest, super::super::Reply::Latest(Ok(Some(turn))), tx);
+        });
+        runtime.frame(0.25);
+        let qa = &runtime.state.inbox_qa;
+        assert!(qa.threads.entries.is_empty() && qa.history.turns.is_empty());
+        assert_eq!(qa.threads.scope, QaThreadScope::General);
+        assert!(qa.source.is_none() && qa.latest.is_none());
+        assert!(qa.settings_refresh_required && !qa.settings_loaded);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(!tree.contains(JOB_TITLE) && !tree.contains(JOB_ID) && !tree.contains(REPLY));
+    }
+
+    #[test]
+    fn thread_history_retry_recovers_and_revoked_source_disappears() {
+        const JOB_ID: &str = "fixture-thread-job";
+        const TITLE: &str = "Index Job";
+        const SAVED_REPLY: &str = "The job was waiting for an indexing worker.";
+        const RECOVERED_REPLY: &str = "The job is now running.";
+        const RETRY: &str = "inbox-qa-thread-retry";
+        let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap();
+        let scope = QaThreadScope::Source { source };
+        let history = |turn_id: &str, reply: &str| {
+            let mut turn = QaTurn::queued(
+                turn_id.into(),
+                format!("{turn_id}-request"),
+                "Job status?".into(),
+            );
+            turn.thread = Some(scope.clone());
+            turn.state = QaTurnState::Answered;
+            turn.reply = Some(reply.into());
+            turn
+        };
+        let receive = |runtime: &mut Runtime<State>, reply| {
+            runtime.update(move |state, tx| {
+                let ticket = Ticket {
+                    epoch: state.connection.epoch,
+                    origin_revision: state.origin_revision,
+                    request_revision: state.inbox_qa.threads.revision,
+                };
+                state.receive_inbox_threads(ticket, reply, tx);
+            });
+            runtime.frame(0.25);
+        };
+        let press = |runtime: &mut Runtime<State>, key: &'static str| {
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(key);
+                tx.focus(key, true);
+            });
+            runtime.frame(0.25);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key)
+                    && element.focused
+                    && element.visible == element.rect
+            }));
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.25);
+        };
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.backend_kind = BackendKind::Local;
+            state.connection.origin = TextEdit::new("local://embedded");
+            state.accessibility.fixture_override =
+                Some(crate::accessibility::FixtureAccessibility {
+                    reduced_motion: true,
+                    ..Default::default()
+                });
+            state.seed_inbox_qa_drawer_fixture();
+            state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+            state.seed_inbox_threads_fixture(
+                vec![QaThread::new(scope.clone(), TITLE.into(), 1)],
+                vec![history("fixture-saved-turn", SAVED_REPLY)],
+                scope.clone(),
+            );
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            let mut runtime = Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.frame(0.25);
+
+            receive(
+                &mut runtime,
+                Reply::History(scope.clone(), Err(ClientError::Timeout)),
+            );
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Could not load this conversation."));
+            assert!(tree.contains(SAVED_REPLY));
+            press(&mut runtime, RETRY);
+            assert!(runtime.state.inbox_qa.threads.history_read == ReadState::Needed);
+            assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
+            assert!(runtime.find(RETRY).is_none());
+
+            receive(
+                &mut runtime,
+                Reply::History(
+                    scope.clone(),
+                    Ok(vec![history("fixture-recovered-turn", RECOVERED_REPLY)]),
+                ),
+            );
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(RECOVERED_REPLY));
+            assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
+
+            receive(
+                &mut runtime,
+                Reply::History(scope.clone(), Err(ClientError::Status(403))),
+            );
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("This chat thread is no longer available."));
+            assert!(!tree.contains(TITLE));
+            assert!(!tree.contains(RECOVERED_REPLY));
+            assert_eq!(runtime.state.inbox_qa.threads.scope, QaThreadScope::General);
+            assert!(runtime.state.inbox_qa.source.is_none());
+            press(&mut runtime, THREAD_TOGGLE);
+            assert!(runtime.find("inbox-qa-threads").is_some());
+            assert!(runtime
+                .find("inbox-qa-thread-job-fixture-thread-job")
+                .is_none());
+        }
+    }
 
     #[test]
     fn stale_history_reply_cannot_replace_a_reopened_thread() {

@@ -133,6 +133,7 @@ For private worker protocol changes, compile the contracts crate and both standa
 | `qa_latest`, `qa_events`, `qa_history` | Registered Native workstation activity read |
 | `qa_threads`, `qa_thread_history` | Registered Native backend or workstation activity read, with current grants for returned sources |
 | `qa_open_thread` | Registered Native interactive submit and the selected source’s read grant |
+| `qa_delete_thread` | Registered Native interactive submit, the source thread’s current revision, and its source read grant |
 | `qa_cancel` | Registered Native interactive submit |
 
 Settings can include the current provision, verification, model load, or activation stage. An unavailable reason is a fixed code such as `pack_missing`, `pack_invalid`, `sandbox_unsupported`, `worker_start_failed`, `insufficient_resources`, or `model_provision_failed`. The notification feed remains available during setup and inference changes.

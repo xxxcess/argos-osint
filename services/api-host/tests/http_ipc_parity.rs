@@ -65,13 +65,16 @@ use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::ChatTurnAck;
 use fleetworks_contracts::chat::QaCancelRequest;
 use fleetworks_contracts::chat::QaDecisionPreference;
+use fleetworks_contracts::chat::QaDeleteThreadRequest;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaOpenThreadRequest;
 use fleetworks_contracts::chat::QaPhase;
 use fleetworks_contracts::chat::QaRelatedActivity;
 use fleetworks_contracts::chat::QaRelatedActivityRequest;
 use fleetworks_contracts::chat::QaRelationshipReason;
 use fleetworks_contracts::chat::QaSettingsUpdate;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurnRequest;
 use fleetworks_contracts::chat::CHAT_TURNS_PATH;
 use fleetworks_contracts::chat::QA_GPT2_GENERATORS_FEATURE;
@@ -1566,6 +1569,16 @@ async fn run_shared_flow(
             .expect("valid readiness source"),
     )
     .expect("valid triage lookup");
+    let delete_thread = |expected_updated_at| {
+        QaDeleteThreadRequest::new(
+            qa_context.clone(),
+            QaThreadScope::Source {
+                source: related.source.clone(),
+            },
+            expected_updated_at,
+        )
+        .expect("valid source thread deletion")
+    };
     assert_eq!(
         caps.features
             .iter()
@@ -1624,6 +1637,14 @@ async fn run_shared_flow(
             client.submit_qa_turn(&qa_turn).await.unwrap_err(),
             ClientError::Status(503),
         );
+        assert_eq!(
+            client
+                .delete_qa_thread(&delete_thread(1))
+                .await
+                .unwrap_err(),
+            ClientError::Status(503),
+            "Embedded Assistant is Off",
+        );
         let enabled = client
             .update_qa_settings(&QaSettingsUpdate::new(
                 qa_context.clone(),
@@ -1633,6 +1654,20 @@ async fn run_shared_flow(
             .await
             .expect("enable Embedded Assistant without a pack");
         assert_ne!(enabled.phase, QaPhase::Ready);
+        let source_thread = client
+            .open_qa_thread(&QaOpenThreadRequest::new(related.source.clone()).unwrap())
+            .await
+            .expect("open an empty source thread without a model");
+        client
+            .delete_qa_thread(&delete_thread(source_thread.updated_at))
+            .await
+            .expect("delete the confirmed source thread without a model");
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("list source threads after deletion")
+            .iter()
+            .all(|thread| thread.scope != source_thread.scope));
         let lookup = client
             .qa_related_activity(&related)
             .await
@@ -1806,6 +1841,13 @@ async fn run_shared_flow(
             missing,
         );
         assert_eq!(client.submit_qa_turn(&qa_turn).await.unwrap_err(), missing);
+        assert_eq!(
+            client
+                .delete_qa_thread(&delete_thread(1))
+                .await
+                .unwrap_err(),
+            missing,
+        );
     }
     let missing_turn_id = "missing-parity-turn";
     assert_eq!(
@@ -1832,6 +1874,7 @@ async fn run_shared_flow(
         "qa_related_activity",
         "qa_latest",
         "qa_history",
+        "qa_delete_thread",
         "qa_events",
         "qa_cancel",
     ] {
@@ -2170,6 +2213,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
             "qa_related_activity",
             "qa_latest",
             "qa_history",
+            "qa_delete_thread",
             "qa_events",
             "qa_cancel",
         ]

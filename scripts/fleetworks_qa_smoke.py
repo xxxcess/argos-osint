@@ -1927,7 +1927,10 @@ def exercise_threads(request, context):
         request, context, "delete-saved-search-thread", "Is actor search ready?",
         source=search, thread=empty_scope,
     )
-    require(request("thread_history", empty_scope) == [removed], "The delete fixture lacks a saved reply")
+    # Saved transcripts retain the completed reply and evidence. Follow-up controls and drafts are live only.
+    archived_reply = {key: value for key, value in removed.items() if key not in ("next_routes", "provisional_reply")}
+    require(request("thread_history", empty_scope) == [archived_reply],
+            "The saved reply or its citations differ from the completed exchange")
     entry = next(thread for thread in request("threads") if thread["scope"] == empty_scope)
     deletion = {"context": context, "scope": empty_scope, "expected_updated_at": entry["updated_at"]}
     request("delete_thread", deletion)

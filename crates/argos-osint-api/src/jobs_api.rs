@@ -30,11 +30,23 @@ pub(crate) fn routes() -> Router<ApiState> {
     Router::new()
         .merge(crate::activity_paging::routes())
         .route(JOB_DETAIL_PATH, get(crate::activity::job))
-        .route(JobAction::Retry.route(), post(crate::activity_actions::retry))
-        .route(JobAction::Cancel.route(), post(crate::activity_actions::cancel))
+        .route(
+            JobAction::Retry.route(),
+            post(crate::activity_actions::retry),
+        )
+        .route(
+            JobAction::Cancel.route(),
+            post(crate::activity_actions::cancel),
+        )
         .route(JobAction::Stop.route(), post(crate::activity_actions::stop))
-        .route(JobAction::Resume.route(), post(crate::activity_actions::resume))
-        .route(JobAction::Delete.route(), post(crate::activity_actions::delete))
+        .route(
+            JobAction::Resume.route(),
+            post(crate::activity_actions::resume),
+        )
+        .route(
+            JobAction::Delete.route(),
+            post(crate::activity_actions::delete),
+        )
         .merge(crate::operational_logs::routes())
 }
 

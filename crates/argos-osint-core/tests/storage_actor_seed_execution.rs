@@ -1254,8 +1254,13 @@ async fn missing_parent_job_and_missing_search_cause_fail_strictly() {
         let cause = &missing_parent;
         let actor_ids = vec!["seed-fence-0000".to_owned()];
         async move {
-            actor_search_outbox::enqueue_actors_in(&transaction, &actor_ids, Some(cause), Utc::now())
-                .await
+            actor_search_outbox::enqueue_actors_in(
+                &transaction,
+                &actor_ids,
+                Some(cause),
+                Utc::now(),
+            )
+            .await
         }
     })
     .await
@@ -1282,7 +1287,10 @@ async fn missing_parent_job_and_missing_search_cause_fail_strictly() {
     // Remove the actor_search_cause row while job history still exists.
     repo.db()
         .query("DELETE $cause RETURN NONE;")
-        .bind(("cause", RecordId::new("actor_search_cause", cause_id.clone())))
+        .bind((
+            "cause",
+            RecordId::new("actor_search_cause", cause_id.clone()),
+        ))
         .await
         .expect("delete actor_search_cause row")
         .check()

@@ -1378,10 +1378,14 @@ async fn v12_to_v13_upgrade_backfills_resume_queued_for_resumed_actor_seed_cance
         .await
         .expect("pause seed");
     assert_eq!(stopped.state, "paused");
-    let resumed =
-        job_actions::perform(&repo, &native(&creator, "v12-resume"), Action::Resume, job_id)
-            .await
-            .expect("resume seed");
+    let resumed = job_actions::perform(
+        &repo,
+        &native(&creator, "v12-resume"),
+        Action::Resume,
+        job_id,
+    )
+    .await
+    .expect("resume seed");
     assert_eq!(resumed.state, "queued");
 
     // Simulate a pre-v13 database whose resumed-queued Actor Seed lacks resume_queued = true.
@@ -1411,10 +1415,9 @@ async fn v12_to_v13_upgrade_backfills_resume_queued_for_resumed_actor_seed_cance
         .check()
         .expect("rename phase statement");
 
-    let actions =
-        job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
-            .await
-            .expect("availability after v13 upgrade");
+    let actions = job_actions::availability(&repo, "fixture-scope", &creator, &[job_id.to_owned()])
+        .await
+        .expect("availability after v13 upgrade");
     assert_eq!(actions.len(), 1);
     assert!(
         actions[0].can_cancel,

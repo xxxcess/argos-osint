@@ -71,10 +71,7 @@ pub async fn actor_seed_observation(repo: &Repository) -> Result<Option<SeedObse
 pub async fn active_actor_seed_state(repo: &Repository) -> Result<Option<String>, TxError> {
     let mut response = repo
         .db()
-        .query(format!(
-            "{} {LIVE_SEED_SOURCE_QUERY}",
-            resource_row_query()
-        ))
+        .query(format!("{} {LIVE_SEED_SOURCE_QUERY}", resource_row_query()))
         .bind(("resource", jobs::rid("setup_resource", "actor_catalog")))
         .bind(("now", jobs::ts(Utc::now())))
         .await?

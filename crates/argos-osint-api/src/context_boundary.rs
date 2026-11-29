@@ -331,7 +331,10 @@ mod tests {
         };
         assert_eq!(
             requirement(&post(QA_CANCEL_PATH)),
-            Some((Permission::SubmitInteractive, ContextRequirement::Registered))
+            Some((
+                Permission::SubmitInteractive,
+                ContextRequirement::Registered
+            ))
         );
         assert_eq!(
             requirement(&post(JobAction::Cancel.route())),

@@ -88,7 +88,7 @@ fn deletion_is_event_scoped_and_blocks_replay_even_before_snapshot_compaction() 
     let after = container
         .update_job_notice_history(&authority, &[JobNoticeChange::Delete(first.key.clone())])
         .expect("delete one event");
-    assert_eq!(after.retained(), [started.clone()]);
+    assert_eq!(after.retained(), std::slice::from_ref(&started));
     let tombstone = container
         .root()
         .join(deletions_name(&authority, &first.key));

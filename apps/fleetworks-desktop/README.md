@@ -36,6 +36,8 @@ At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to 
 
 Each flag skips the source prompt. Nightly, PR, and commit selections switch the dedicated `.agent-scratch/worktrees/quick-start-source/` worktree to the selected revision. For every source selection, Quick Start builds the desktop and Embedded companion using the main repository checkout’s `target/` as the shared Cargo target directory.
 
+To replace an ongoing build, run Quick Start again for the same workstation profile and choose your source. Quick Start stops the old build and waits for its processes to exit before using the worktree and cache. If installation or launch has begun, the new run waits for that handoff to finish. A request for a different `--profile-dir` reports that Quick Start is busy. If an older launcher holds the lock, stop it from its original RustRover run or terminal and retry.
+
 Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Embedded data stays in `.agent-scratch/native-quick-start-profile/` across rebuilds.
 
 The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to open a compatible installed bundle or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.

@@ -25,7 +25,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
 
 Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks (Embedded)** runs the same script.
 
-Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Once the build succeeds, it quits a matching running app, waits for its companion to stop, and opens the replacement in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
+Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Run it again for the same profile to replace a build in progress. A successful build replaces the installed bundle and opens it in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
 
 **Enable Assistant on a new Mac.** Sign in with `gh auth login`, then add `--inbox-artifact "$QA_ARTIFACT_ID"` to the command above. Use the numeric **Fleetworks-Inbox-QA-Pack** artifact ID from a verified Embedded smoke run with compatible worker inputs for the selected build source. Choose `x86_64-apple-darwin` on Intel or `aarch64-apple-darwin` on Apple Silicon. After installation, turn on **Brain** under **Settings → Connection → Compute**. [Set up the Assistant pack](apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 

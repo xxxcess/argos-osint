@@ -6,12 +6,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 import fleetworks_quick_start as launcher
@@ -26,6 +29,7 @@ class SourceQuickStartTest(unittest.TestCase):
         self.profile = directory / "profile"
         self.revision = "a" * 40
         self.target = "x86_64-apple-darwin"
+        self.run = Mock(spec=launcher.QuickStartRun)
         self.receipt = {
             "workflow": launcher.SOURCE_WORKFLOW,
             "revision": self.revision,
@@ -52,10 +56,11 @@ class SourceQuickStartTest(unittest.TestCase):
 
     def prepare_source(self):
         return launcher.prepare_source(self.target, self.output, self.app, self.receipt,
-                                       launcher.REPOSITORY, "debug", self.profile)
+                                       launcher.REPOSITORY, "debug", self.profile, self.run)
 
-    def stage_bundle(self, staged, revision, shared, profile):
+    def stage_bundle(self, staged, revision, shared, profile, run):
         self.assertEqual((revision, shared, profile), (self.revision, launcher.REPOSITORY, "debug"))
+        self.assertIs(run, self.run)
         self.assertEqual((self.app / "fixture").read_text(), "old")
         self.write_bundle(staged, "new")
 
@@ -121,20 +126,20 @@ class SourceQuickStartTest(unittest.TestCase):
         }
         with patch.dict(os.environ, inherited), \
                 patch.object(launcher, "ROOT", worktree), \
-                patch.object(launcher, "reserve_space"), \
-                patch.object(launcher.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
-            launcher.build_source(self.output, self.revision, repository, "debug")
+                patch.object(launcher, "reserve_space"):
+            self.run.build.return_value = 0
+            launcher.build_source(self.output, self.revision, repository, "debug", self.run)
             self.assertEqual(os.environ["CARGO_TARGET_DIR"], inherited["CARGO_TARGET_DIR"])
             self.assertEqual(os.environ["ARGOS_EMBED"], "1")
 
-        run.assert_called_once()
-        command, = run.call_args.args
+        self.run.build.assert_called_once()
+        command, = self.run.build.call_args.args
         self.assertEqual(command[:4], [sys.executable, "-B",
                          str(worktree / "scripts" / "fleetworks_candidate.py"), "build-native"])
         self.assertNotIn("--agent", command)
         self.assertIn("--with-companion", command)
-        self.assertEqual(run.call_args.kwargs["cwd"], worktree)
-        environment = run.call_args.kwargs["env"]
+        self.assertEqual(self.run.build.call_args.kwargs["cwd"], worktree)
+        environment = self.run.build.call_args.kwargs["env"]
         self.assertEqual(environment["CARGO_TARGET_DIR"], str(repository / "target"))
         self.assertEqual(environment["FLEETWORKS_QUICK_START_TEST_ENV"], "preserved")
         self.assertNotIn("ARGOS_EMBED", environment)
@@ -161,30 +166,318 @@ class SourceQuickStartTest(unittest.TestCase):
         ])
         info = SimpleNamespace(native_target=self.target)
         inherited = {"CARGO_TARGET_DIR": str(worktree / "other-target"), "ARGOS_EMBED": "1"}
+
+        def cargo_build(_command, *, stdout, **_options):
+            stdout.write(messages)
+            return 0
+
+        self.run.build.side_effect = cargo_build
         with patch.dict(os.environ, inherited), \
                 patch.object(launcher, "ROOT", worktree), \
                 patch.object(launcher, "reserve_space"), \
                 patch.object(launcher.shutil, "disk_usage", return_value=SimpleNamespace(free=4 * 1024**3)), \
                 patch.object(launcher.native, "validate_toolchain", return_value="fixture toolchain"), \
                 patch.object(launcher.native, "locked_rune_revision", return_value="c" * 40), \
-                patch.object(launcher.native, "_run_cargo", return_value=messages) as cargo, \
                 patch.object(launcher.native, "package_native") as package:
-            launcher.rebuild_desktop(companion, info, self.target, self.output, repository, "release")
+            launcher.rebuild_desktop(companion, info, self.target, self.output, repository, "release", self.run)
             self.assertEqual(os.environ["ARGOS_EMBED"], "1")
 
-        cargo.assert_called_once()
-        command, = cargo.call_args.args
+        self.run.build.assert_called_once()
+        command, = self.run.build.call_args.args
         self.assertEqual(command[:5], ["cargo", "build", "--locked", "-p", name])
         self.assertIn("--release", command)
         self.assertNotIn("--target", command)
-        self.assertEqual(cargo.call_args.kwargs["root"], worktree)
-        environment = cargo.call_args.kwargs["environment"]
+        self.assertEqual(self.run.build.call_args.kwargs["cwd"], worktree)
+        environment = self.run.build.call_args.kwargs["env"]
         self.assertEqual(environment["CARGO_TARGET_DIR"], str(repository / "target"))
         self.assertNotIn("ARGOS_EMBED", environment)
         package.assert_called_once()
         self.assertEqual(package.call_args.args[1], binary)
         self.assertEqual(package.call_args.kwargs["companion_binary"], companion)
         self.assertFalse((worktree / "target").exists())
+
+
+class ConcurrentQuickStartTest(unittest.TestCase):
+    CANDIDATE = dedent("""
+        import argparse
+        import json
+        import os
+        from pathlib import Path
+        import shutil
+        import signal
+        import subprocess
+        import sys
+        import time
+        from types import SimpleNamespace
+
+        DARWIN_NATIVE_TARGETS = ("x86_64-apple-darwin",)
+        NATIVE_APP = "Fleetworks.app"
+        NATIVE_MANIFEST = "Fleetworks.app.manifest.json"
+        MAX_NATIVE_UNPACKED_BYTES = 1024
+        EVENTS = Path(os.environ["FLEETWORKS_FIXTURE_EVENTS"])
+
+        def wait_for(marker):
+            expiry = time.monotonic() + 20
+            while not (EVENTS / marker).exists():
+                if time.monotonic() > expiry:
+                    raise RuntimeError(f"Timed out waiting for {marker}")
+                time.sleep(0.02)
+
+        def detect():
+            return SimpleNamespace(native_target=DARWIN_NATIVE_TARGETS[0])
+
+        def native_output(path, target, profile):
+            return path.resolve()
+
+        def repository_identity(root, *, revision=None):
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            if revision is not None and head != revision:
+                raise ValueError("The selected checkout changed")
+            return head, False
+
+        def _atomic_install_stage(destination, stage, outputs, *_names):
+            for name in outputs:
+                current = destination / name
+                if current.is_dir():
+                    shutil.rmtree(current)
+                (stage / name).replace(current)
+
+        def fake_cargo(case):
+            def stop(_signal, _frame):
+                (EVENTS / f"{case}.stopping").touch()
+                if case == "slow":
+                    wait_for("slow.release")
+                (EVENTS / f"{case}.exited").touch()
+                raise SystemExit(0)
+
+            signal.signal(signal.SIGTERM, stop)
+            (EVENTS / f"{case}.build").touch()
+            wait_for("unexpected-normal-exit")
+
+        def stage():
+            parser = argparse.ArgumentParser()
+            parser.add_argument("--output", type=Path, required=True)
+            parser.add_argument("--revision", required=True)
+            parser.add_argument("--profile", required=True)
+            args, _ = parser.parse_known_args()
+            case = Path("case.txt").read_text()
+            if Path(os.environ["CARGO_TARGET_DIR"]) != Path(os.environ["FLEETWORKS_FIXTURE_TARGET"]):
+                raise ValueError("The fake build did not use the shared target")
+            repository_identity(Path.cwd(), revision=args.revision)
+            if case in ("slow", "orphan"):
+                child = subprocess.Popen([sys.executable, "-B", __file__, "fake-cargo", case])
+                wait_for(f"{case}.build")
+                if case == "slow":
+                    child.wait()
+            else:
+                (EVENTS / f"{case}.build").touch()
+            bundle = args.output / NATIVE_APP
+            bundle.mkdir(parents=True)
+            (bundle / "fixture").write_text(case)
+            (args.output / NATIVE_MANIFEST).write_text(json.dumps({
+                "fixture": case, "revision": args.revision, "profile": args.profile,
+            }))
+
+        if __name__ == "__main__":
+            if sys.argv[1] == "fake-cargo":
+                fake_cargo(sys.argv[2])
+            else:
+                stage()
+    """)
+    CLI = dedent("""
+        import sys
+        from pathlib import Path
+
+        checkout = Path(sys.argv.pop(1))
+        sys.path.insert(0, str(checkout / "scripts"))
+        import fleetworks_quick_start as launcher
+
+        candidate = launcher.native
+        events = candidate.EVENTS
+        launcher.BUILD_TERMINATION_GRACE_SECONDS = 15
+        launcher.require_no_other_app = lambda _app: None
+        launcher.bundle_pid = lambda _app: None
+        launcher.embedded_running = lambda *_args: False
+
+        def check_bundle(app, manifest, _target, **_kwargs):
+            if (app / "fixture").read_text() != manifest["fixture"]:
+                raise ValueError("Fake package failed validation")
+
+        def close_app(app, _profile):
+            case = (launcher.ROOT / "case.txt").read_text()
+            (events / f"{case}.quitting").write_text((app / "fixture").read_text())
+            if case == "publishing":
+                candidate.wait_for("publishing.release")
+
+        def open_app(app, profile, **_kwargs):
+            case = (launcher.ROOT / "case.txt").read_text()
+            (events / f"{case}.opened").write_text((app / "fixture").read_text())
+            return 12, profile / "embedded"
+
+        probe = launcher.build_group_activity
+
+        def build_group_activity(pid):
+            if (launcher.ROOT / "case.txt").read_text() == "slow" and (
+                (events / "slow.stopping").exists() and not (events / "probe.release").exists()
+            ):
+                (events / "probe.failed").touch()
+                raise OSError("synthetic process list failure")
+            return probe(pid)
+
+        launcher.check_bundle = check_bundle
+        launcher.close_app = close_app
+        launcher.open_app = open_app
+        launcher.build_group_activity = build_group_activity
+        launcher.main()
+    """)
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.parent = Path(directory.name).resolve()
+        self.repository = self.parent / "repository"
+        self.linked = self.parent / "linked"
+        self.events = self.parent / "events"
+        self.events.mkdir()
+        self.profile = self.parent / "private-profile"
+        self.output = self.parent / "installed"
+        self.app = self.output / launcher.native.NATIVE_APP
+        self.app.mkdir(parents=True)
+        self.installed = self.app / "fixture"
+        self.installed.write_text("previous")
+        (self.output / launcher.native.NATIVE_MANIFEST).write_text(json.dumps({
+            "fixture": "previous", "revision": "a" * 40, "profile": "debug",
+        }))
+        self.cli = self.parent / "quick-start-fixture.py"
+        self.cli.write_text(self.CLI)
+        scripts = self.repository / "scripts"
+        scripts.mkdir(parents=True)
+        shutil.copyfile(launcher.__file__, scripts / "fleetworks_quick_start.py")
+        (scripts / "fleetworks_candidate.py").write_text(self.CANDIDATE)
+        (scripts / "fleetworks_qa_pack.py").touch()
+        git = launcher.git_at
+        git(self.repository, "init", "--quiet", "-b", "editing")
+        git(self.repository, "config", "user.name", "Quick Start Fixture")
+        git(self.repository, "config", "user.email", "fixture@example.invalid")
+        git(self.repository, "config", "commit.gpgsign", "false")
+        git(self.repository, "config", "core.hooksPath", "/dev/null")
+        self.revisions = {}
+        for case in ("slow", "middle", "newest", "publishing", "orphan"):
+            (self.repository / "case.txt").write_text(case)
+            git(self.repository, "add", "case.txt", "scripts")
+            git(self.repository, "commit", "--quiet", "-m", case)
+            self.revisions[case] = git(self.repository, "rev-parse", "HEAD")
+        git(self.repository, "worktree", "add", "--quiet", "--detach", str(self.linked), "HEAD")
+        self.processes = []
+        self.addCleanup(self.finish_processes)
+
+    def finish_processes(self):
+        for marker in ("slow.release", "probe.release", "publishing.release"):
+            (self.events / marker).touch()
+        for process in self.processes:
+            try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.send_signal(launcher.signal.SIGINT)
+                process.wait(timeout=8)
+
+    def launch(self, case, *, checkout=None, profile=None, label=None):
+        checkout = checkout or self.repository
+        env = {
+            "PATH": os.environ["PATH"],
+            "FLEETWORKS_FIXTURE_EVENTS": str(self.events),
+            "FLEETWORKS_FIXTURE_TARGET": str(self.repository / "target"),
+        }
+        logfile = self.events / f"{label or case}.log"
+        with logfile.open("w") as log:
+            process = subprocess.Popen([
+                sys.executable, "-B", str(self.cli), str(checkout), "--commit", self.revisions[case],
+                "--profile-dir", str(profile or self.profile), "--output", str(self.output), "--no-inbox-sync",
+            ], cwd=checkout, env=env, stdout=log, stderr=subprocess.STDOUT)
+        self.processes.append(process)
+        return process, logfile
+
+    def wait_for(self, *markers):
+        expiry = time.monotonic() + 8
+        while not all((self.events / marker).exists() for marker in markers):
+            if time.monotonic() > expiry:
+                logs = {path.name: path.read_text()[-1500:] for path in self.events.glob("*.log")}
+                self.fail(f"Timed out waiting for {markers}: {logs}")
+            time.sleep(0.02)
+
+    def wait_until_queued(self, logfile):
+        expiry = time.monotonic() + 8
+        while "Waiting for the earlier Quick Start" not in logfile.read_text():
+            if time.monotonic() > expiry:
+                self.fail(f"Quick Start did not wait: {logfile.read_text()[-1500:]}")
+            time.sleep(0.02)
+
+    def assert_exit(self, child, status, phrase=None):
+        process, log = child
+        actual = process.wait(timeout=8)
+        output = log.read_text()
+        self.assertEqual(actual, status, output)
+        if phrase:
+            self.assertIn(phrase, output)
+
+    def test_newest_same_profile_waits_for_the_owned_build_group(self):
+        first = self.launch("slow", checkout=self.linked)
+        self.wait_for("slow.build")
+        other_profile = self.launch("newest", profile=self.parent / "other-profile", label="busy")
+        self.assert_exit(other_profile, 1, "different profile")
+        self.assertFalse((self.events / "slow.stopping").exists())
+
+        middle = self.launch("middle")
+        self.wait_for("slow.stopping", "probe.failed")
+        newest = self.launch("newest")
+        self.wait_until_queued(newest[1])
+        self.assert_exit(middle, os.EX_TEMPFAIL, "superseded")
+        self.assertFalse((self.events / "middle.build").exists())
+        self.assertFalse((self.events / "newest.build").exists())
+        self.assertEqual(self.installed.read_text(), "previous")
+
+        (self.events / "slow.release").touch()
+        self.wait_for("slow.exited")
+        self.assertFalse((self.events / "newest.build").exists(), "the failed probe released the work lock")
+        (self.events / "probe.release").touch()
+        self.assert_exit(first, os.EX_TEMPFAIL, "superseded")
+        self.assert_exit(newest, 0)
+        self.assertFalse((self.events / "slow.quitting").exists())
+        self.assertEqual((self.events / "newest.opened").read_text(), "newest")
+
+    def test_open_in_progress_finishes_before_the_next_run_builds(self):
+        publishing = self.launch("publishing")
+        self.wait_for("publishing.quitting")
+        newest = self.launch("newest", checkout=self.linked)
+        self.wait_until_queued(newest[1])
+        self.assertFalse((self.events / "newest.build").exists())
+        self.assertEqual(self.installed.read_text(), "previous")
+        (self.events / "publishing.release").touch()
+        self.assert_exit(publishing, 0)
+        self.assert_exit(newest, 0)
+        self.assertEqual((self.events / "publishing.opened").read_text(), "publishing")
+        self.assertEqual((self.events / "newest.quitting").read_text(), "publishing")
+
+    def test_lingering_process_is_drained_before_rejecting_the_build(self):
+        orphan = self.launch("orphan")
+        self.assert_exit(orphan, 1, "child processes were still running")
+        self.wait_for("orphan.stopping", "orphan.exited")
+        self.assertEqual(self.installed.read_text(), "previous")
+        self.assertFalse((self.events / "orphan.quitting").exists())
+
+    def test_stale_request_metadata_does_not_take_over_a_legacy_lock(self):
+        self.assert_exit(self.launch("newest"), 0)
+        scratch = self.repository / ".agent-scratch"
+        lock = scratch / "native-quick-start.lock"
+        metadata = scratch / "native-quick-start-request.json"
+        previous = metadata.read_bytes()
+        inode = lock.stat().st_ino
+        with launcher.quick_start_lock_file(lock) as legacy:
+            self.assertTrue(launcher.try_quick_start_lock(legacy))
+            self.assert_exit(self.launch("middle"), 1, "without restart support")
+            self.assertEqual(metadata.read_bytes(), previous)
+            self.assertEqual(lock.stat().st_ino, inode)
+        self.assertFalse((self.events / "middle.build").exists())
 
 
 class BuildSelectionTest(unittest.TestCase):
@@ -624,7 +917,7 @@ class AutomaticInboxTest(unittest.TestCase):
             "--profile-dir", str(self.profile), *flags,
         ]), patch.object(launcher.native, "detect", return_value=info), \
                 patch.object(launcher.native, "native_output", return_value=self.output), \
-                patch.object(launcher, "quick_start_lock", return_value=nullcontext()), \
+                patch.object(launcher, "quick_start_lock", return_value=nullcontext(Mock(spec=launcher.QuickStartRun))), \
                 patch.object(launcher, "require_no_other_app"), \
                 patch.object(launcher, "prepare_app", return_value=self.app), \
                 patch.object(launcher, "app_pid", return_value=pid), \

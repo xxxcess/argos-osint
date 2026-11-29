@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -66,6 +68,9 @@ DESKTOP = "Contents/MacOS/fleetworks-desktop"
 SOURCE_WORKFLOW = "Fleetworks quick start (source)"
 DESKTOP_WORKFLOW = "Fleetworks quick start (hosted companion)"
 MANIFEST_LIMIT = 1024**2
+QUICK_START_REQUEST_LIMIT = 16 * 1024
+QUICK_START_POLL_SECONDS = 0.2
+BUILD_TERMINATION_GRACE_SECONDS = 5
 INBOX_PACK_FAMILY = "Fleetworks-Inbox-QA-Pack"
 INBOX_SYNC_CANDIDATES_PER_SEARCH = 4
 NON_APP_DIRECTORIES = (".agents/", ".planning/", "docs/")
@@ -399,22 +404,218 @@ def read_receipt(path):
     return value
 
 
+def require_private_quick_start_file(handle):
+    metadata = os.fstat(handle.fileno())
+    require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+            and stat.S_IMODE(metadata.st_mode) == 0o600 and metadata.st_nlink == 1,
+            "Quick Start coordination requires private regular files")
+
+
 @contextmanager
-def quick_start_lock(shared):
+def quick_start_lock_file(path):
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(descriptor, "r+b") as handle:
+        require_private_quick_start_file(handle)
+        yield handle
+
+
+def try_quick_start_lock(handle):
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+class QuickStartSuperseded(Exception):
+    """A newer Quick Start run was selected for the active profile."""
+
+
+class QuickStartRun:
+    def __init__(self, work, mutex, managed, state_path, profile):
+        self.work = work
+        self.mutex = mutex
+        self.managed = managed
+        self.state_path = state_path
+        self.profile = str(profile)
+        self.request = secrets.token_hex(16)
+
+    @contextmanager
+    def coordinate(self):
+        fcntl.flock(self.mutex, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(self.mutex, fcntl.LOCK_UN)
+
+    def read_state(self):
+        try:
+            descriptor = os.open(self.state_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, "rb") as handle:
+            require_private_quick_start_file(handle)
+            data = handle.read(QUICK_START_REQUEST_LIMIT + 1)
+        if len(data) > QUICK_START_REQUEST_LIMIT:
+            return None
+        try:
+            state = json.loads(data)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if (isinstance(state, dict) and state.get("version") == 1
+                and state.get("phase") in ("preparing", "publishing")
+                and all(isinstance(state.get(key), str) and state[key]
+                        for key in ("owner", "latest", "profile"))):
+            return state
+        return None
+
+    def write_state(self, state):
+        with tempfile.NamedTemporaryFile(mode="w", dir=self.state_path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(state, handle)
+                handle.close()
+                os.replace(temporary, self.state_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def acquire(self):
+        waiting = False
+        while True:
+            with self.coordinate():
+                state = self.read_state() if waiting else None
+                if waiting and (state is None or state["latest"] != self.request):
+                    raise QuickStartSuperseded
+                if try_quick_start_lock(self.work):
+                    require(try_quick_start_lock(self.managed),
+                            "Quick Start could not claim its build owner lock")
+                    self.write_state({"version": 1, "owner": self.request, "latest": self.request,
+                                      "profile": self.profile, "phase": "preparing"})
+                    return
+                if try_quick_start_lock(self.managed):
+                    fcntl.flock(self.managed, fcntl.LOCK_UN)
+                    raise ValueError("A Quick Start without restart support is already running for this checkout family")
+                if not waiting:
+                    state = self.read_state()
+                    require(state is not None, "Quick Start is busy and its active request could not be verified")
+                    require(state["profile"] == self.profile,
+                            "Quick Start is already running for a different profile in this checkout family")
+                    state["latest"] = self.request
+                    self.write_state(state)
+                    waiting = True
+                    print("Waiting for the earlier Quick Start to release this checkout family.", flush=True)
+            time.sleep(QUICK_START_POLL_SECONDS)
+
+    def current_state(self):
+        state = self.read_state()
+        require(state is not None and state["owner"] == self.request and state["profile"] == self.profile,
+                "Quick Start lost its active build ownership")
+        if state["phase"] == "preparing" and state["latest"] != self.request:
+            raise QuickStartSuperseded
+        return state
+
+    def check_current(self):
+        with self.coordinate():
+            self.current_state()
+
+    def begin_publication(self):
+        with self.coordinate():
+            state = self.current_state()
+            if state["phase"] == "preparing":
+                state["phase"] = "publishing"
+                self.write_state(state)
+
+    def build(self, command, *, cwd, env, stdout, timeout=None):
+        self.check_current()
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, start_new_session=True,
+                                   pass_fds=(self.work.fileno(),))
+        deadline = None if timeout is None else time.monotonic() + timeout
+        try:
+            while True:
+                self.check_current()
+                leader, children = build_group_activity(process.pid)
+                if not leader:
+                    require(not children, "The build exited while its child processes were still running")
+                    status = process.wait()
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                time.sleep(QUICK_START_POLL_SECONDS)
+        except BaseException:
+            drain_build_group(process)
+            raise
+        self.check_current()
+        return status
+
+
+def build_group_activity(leader):
+    output = subprocess.check_output(["/bin/ps", "-axo", "pid=,pgid=,stat="], text=True, timeout=10)
+    members = [pid for pid, group, status in (line.split() for line in output.splitlines() if line.strip())
+               if group == str(leader) and not status.startswith("Z")]
+    return str(leader) in members, any(pid != str(leader) for pid in members)
+
+
+def drain_build_group(process):
+    def send_signal(value):
+        try:
+            os.killpg(process.pid, value)
+        except ProcessLookupError:
+            pass
+
+    # Reserve our child's group ID until the entire group is done.
+    if process.returncode is not None:
+        return
+    deadline = time.monotonic() + BUILD_TERMINATION_GRACE_SECONDS
+    sent_term = False
+    warned = False
+    while True:
+        try:
+            if not sent_term:
+                send_signal(signal.SIGTERM)
+                sent_term = True
+            if deadline is not None and time.monotonic() >= deadline:
+                send_signal(signal.SIGKILL)
+                deadline = None
+            if not any(build_group_activity(process.pid)):
+                break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            if not warned:
+                warned = True
+                try:
+                    print("Waiting to verify that the canceled build’s processes have exited.",
+                          file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass
+        except KeyboardInterrupt:
+            if deadline is not None:
+                deadline = 0
+        try:
+            time.sleep(QUICK_START_POLL_SECONDS)
+        except KeyboardInterrupt:
+            if deadline is not None:
+                deadline = 0
+    process.wait()
+
+
+@contextmanager
+def quick_start_lock(shared, profile):
     scratch = shared / ".agent-scratch"
     scratch.mkdir(exist_ok=True)
-    lock_path = scratch / "native-quick-start.lock"
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "r+b") as lock:
-        metadata = os.fstat(lock.fileno())
-        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
-                and stat.S_IMODE(metadata.st_mode) == 0o600,
-                "The quick-start lock must be a private regular file")
+    metadata = scratch.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid()
+            and not metadata.st_mode & 0o022,
+            "Quick Start needs a scratch directory writable only by its owner")
+    with quick_start_lock_file(scratch / "native-quick-start.lock") as work, \
+            quick_start_lock_file(scratch / "native-quick-start-request.lock") as mutex, \
+            quick_start_lock_file(scratch / "native-quick-start-managed.lock") as managed:
+        run = QuickStartRun(work, mutex, managed, scratch / "native-quick-start-request.json", profile)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise ValueError("A quick-start command is already in progress for this checkout family") from error
-        yield
+            run.acquire()
+            yield run
+        finally:
+            with run.coordinate():
+                fcntl.flock(managed, fcntl.LOCK_UN)
+                fcntl.flock(work, fcntl.LOCK_UN)
 
 
 def cargo_environment(shared):
@@ -424,13 +625,17 @@ def cargo_environment(shared):
     return environment
 
 
-def rebuild_desktop(companion, info, target, output, shared, profile):
+def rebuild_desktop(companion, info, target, output, shared, profile, run):
     require(shutil.disk_usage(output.parent).free >= 3 * 1024**3,
             "The local desktop rebuild needs 3 GiB of free disk for linking; use the hosted desktop")
     revision, dirty = native.repository_identity()
     toolchain = native.validate_toolchain(info)
     build = native.cargo_native_command(target, profile, implicit_host=True)
-    binary = native.cargo_executable(native._run_cargo(build, root=ROOT, environment=cargo_environment(shared)))
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output_messages:
+        status = run.build(build, cwd=ROOT, env=cargo_environment(shared), stdout=output_messages, timeout=3600)
+        require(status == 0, f"The local desktop build failed (exit {status}). See Cargo's diagnostics above.")
+        output_messages.seek(0)
+        binary = native.cargo_executable(output_messages.read())
     catalog_size = (ROOT / "datasets" / "argos_actors.csv").stat().st_size
     reserve_space(output.parent, binary.stat().st_size + companion.stat().st_size + catalog_size)
     native.package_native(
@@ -442,19 +647,19 @@ def rebuild_desktop(companion, info, target, output, shared, profile):
     )
 
 
-def build_source(output, revision, shared, profile):
+def build_source(output, revision, shared, profile, run):
     reserve_space(output.parent, native.MAX_NATIVE_UNPACKED_BYTES)
-    result = subprocess.run(
+    status = run.build(
         [sys.executable, "-B", str(ROOT / "scripts" / "fleetworks_candidate.py"),
          "build-native", "--target", "host", "--profile", profile,
          "--with-companion", "--revision", revision, "--workflow", SOURCE_WORKFLOW,
          "--run-id", f"local-{time.time_ns()}", "--run-attempt", "1", "--output", str(output)],
         cwd=ROOT, env=cargo_environment(shared), stdout=subprocess.DEVNULL,
     )
-    if result.returncode:
+    if status:
         free_mib = shutil.disk_usage(output.parent).free // 1024**2
         raise ValueError(
-            f"The {profile} desktop and companion build failed (exit {result.returncode}). "
+            f"The {profile} desktop and companion build failed (exit {status}). "
             f"{free_mib:,} MiB remains on the build volume. See the build diagnostics above."
         )
 
@@ -484,10 +689,16 @@ def ensure_replaceable(output, app, current, target):
     validate_installed_output(output, app, current, target)
 
 
-def publish_app(staged, output, app, current, target, *, restart_profile=None):
+def publish_app(staged, output, app, current, target, run, *, profile, revision=None, restart_profile=None):
+    prepared, manifest = existing_app(staged)
+    require(manifest is not None and manifest.get("profile") == profile
+            and (revision is None or manifest.get("revision") == revision),
+            "The replacement Fleetworks bundle does not match the selected build")
+    validate_installed_output(staged, prepared, manifest, target)
     _, installed = existing_app(output)
     require(installed == current, "The output bundle changed while the candidate was prepared")
     validate_installed_output(output, app, current, target)
+    run.begin_publication()
     if restart_profile is not None:
         require_no_other_app(app)
         close_app(app, restart_profile)
@@ -498,35 +709,37 @@ def publish_app(staged, output, app, current, target, *, restart_profile=None):
     return app
 
 
-def prepare_source(target, output, app, current, shared, profile, profile_dir):
+def prepare_source(target, output, app, current, shared, profile, profile_dir, run):
     revision, _ = native.repository_identity(root=ROOT)
     with tempfile.TemporaryDirectory(prefix=".native-quick-start-", dir=output.parent) as temp:
         staged = Path(temp) / "bundle"
-        build_source(staged, revision, shared, profile)
+        build_source(staged, revision, shared, profile, run)
         native.repository_identity(root=ROOT, revision=revision)
-        return publish_app(staged, output, app, current, target, restart_profile=profile_dir)
+        return publish_app(staged, output, app, current, target, run,
+                           profile=profile, revision=revision, restart_profile=profile_dir)
 
 
-def prepare_artifact(args, info, target, output, app, current, shared):
+def prepare_artifact(args, info, target, output, app, current, shared, run):
     if args.rebuild_desktop:
         ensure_replaceable(output, app, current, target)
     profile = args.profile
-    artifact, run, attempt = artifact_metadata(args.app_artifact, target, APP_ARTIFACT_FAMILIES[profile])
-    require(build_inputs_match(run["head_sha"], local_desktop=args.rebuild_desktop),
+    artifact, workflow_run, attempt = artifact_metadata(args.app_artifact, target, APP_ARTIFACT_FAMILIES[profile])
+    require(build_inputs_match(workflow_run["head_sha"], local_desktop=args.rebuild_desktop),
             "The selected artifact's build inputs differ from this checkout. Use a compatible Actions artifact")
     largest_archive = native.MAX_NATIVE_ARCHIVE_BYTES + native.MAX_INBOX_PACK_ARCHIVE_BYTES
     with tempfile.TemporaryDirectory(prefix=".native-quick-start-", dir=output.parent) as temp:
         temporary = Path(temp)
         with download_artifact(artifact, temporary, largest_archive + 1024**2) as outer:
             manifest = read_json_member(outer, native.NATIVE_MANIFEST)
-            require(manifest["revision"] == run["head_sha"] and manifest["run_id"] == str(run["id"])
+            require(manifest["revision"] == workflow_run["head_sha"] and manifest["run_id"] == str(workflow_run["id"])
                     and manifest["run_attempt"] == attempt and manifest["target"] == target
                     and manifest["profile"] == profile and manifest["dirty"] is False
                     and manifest["rune_revision"] == native.locked_rune_revision()
                     and manifest["dependency_provenance"]["cargo_lock_sha256"] == native.sha256(ROOT / "Cargo.lock")
                     and manifest.get("companion", {}).get("relative_path") == COMPANION,
                     "The artifact must contain a clean, complete app matching the run and checkout")
-            name = native.native_archive_name(manifest["version"], target, run["head_sha"], run["id"], attempt)
+            name = native.native_archive_name(manifest["version"], target, workflow_run["head_sha"],
+                                              workflow_run["id"], attempt)
             require(sorted(outer.namelist()) == sorted([name, name + ".sha256", native.NATIVE_MANIFEST]),
                     "The Actions app artifact contains unexpected files")
             archive_limit = largest_archive if "inbox_qa_pack" in manifest else native.MAX_NATIVE_ARCHIVE_BYTES
@@ -552,7 +765,7 @@ def prepare_artifact(args, info, target, output, app, current, shared):
                 copy_member(outer, name + ".sha256", archive.with_name(name + ".sha256"), 1024)
         staged = temporary / "bundle"
         if args.rebuild_desktop:
-            rebuild_desktop(companion, info, target, staged, shared, profile)
+            rebuild_desktop(companion, info, target, staged, shared, profile, run)
         else:
             with ZipFile(archive) as inner_zip:
                 reserve_space(temporary, sum(entry.file_size for entry in inner_zip.infolist()))
@@ -561,16 +774,17 @@ def prepare_artifact(args, info, target, output, app, current, shared):
                     "The app archive checksum entry is invalid")
             _, inner = native.extract_native(
                 archive, staged, expected_digest=checksum[0], version=manifest["version"], target=target,
-                revision=run["head_sha"], rune_revision=native.locked_rune_revision(),
+                revision=workflow_run["head_sha"], rune_revision=native.locked_rune_revision(),
                 profile=profile, require_clean=True,
             )
             require(inner == manifest and "actor_catalog" in manifest["default_datasets"]["datasets"],
                     "The extracted app is missing required manifest data")
             (staged / native.NATIVE_MANIFEST).write_text(json.dumps(inner) + "\n")
-        return publish_app(staged, output, app, current, target)
+        return publish_app(staged, output, app, current, target, run, profile=profile,
+                           revision=None if args.rebuild_desktop else workflow_run["head_sha"])
 
 
-def prepare_app(args, info, target, output, shared, profile_dir):
+def prepare_app(args, info, target, output, shared, profile_dir, run):
     app, current = existing_app(output)
     if args.reuse_bundle:
         require(current is not None and current.get("dirty") is False
@@ -579,8 +793,8 @@ def prepare_app(args, info, target, output, shared, profile_dir):
         check_bundle(app, current, target, profile=args.profile)
         return app
     if args.app_artifact is not None:
-        return prepare_artifact(args, info, target, output, app, current, shared)
-    return prepare_source(target, output, app, current, shared, args.profile, profile_dir)
+        return prepare_artifact(args, info, target, output, app, current, shared, run)
+    return prepare_source(target, output, app, current, shared, args.profile, profile_dir, run)
 
 
 def process_table():
@@ -912,6 +1126,8 @@ def main():
                 and not profile.is_relative_to(output)
                 and not output.is_relative_to(profile),
                 "Select a dedicated profile directory outside the app output")
+        if profile.exists():
+            require_private_profile(profile)
         selection = args.commit
         if source_build and args.source_dir is None:
             if args.nightly:
@@ -923,14 +1139,16 @@ def main():
         print(f"Fleetworks {target} ({args.profile}): {output / native.NATIVE_APP}", flush=True)
         if source_build or args.rebuild_desktop:
             print(f"Using Cargo target {shared / 'target'}", flush=True)
-        with quick_start_lock(shared):
+        with quick_start_lock(shared, profile) as run:
             require_no_other_app(output / native.NATIVE_APP)
             if profile.exists():
                 require_private_profile(profile)
             if selection is not None:
                 ROOT = checkout_build_source(shared, selection)
+            run.check_current()
             output.parent.mkdir(parents=True, exist_ok=True)
-            app = prepare_app(args, info, target, output, shared, profile)
+            app = prepare_app(args, info, target, output, shared, profile, run)
+            run.begin_publication()
             profile.mkdir(parents=True, mode=0o700, exist_ok=True)
             require_private_profile(profile)
             state = profile / ".fleetworks" / "local-backend" / "embedded"
@@ -962,6 +1180,8 @@ def main():
                     print("Assistant support is included. In Settings → Connection, turn on Brain under Compute.")
             else:
                 print("Choose the default workstation folder to start Embedded.")
+    except QuickStartSuperseded:
+        parser.exit(os.EX_TEMPFAIL, "Quick Start was superseded by a newer request for this profile.\n")
     except KeyboardInterrupt:
         parser.exit(130, "\nQuick Start cancelled.\n")
     except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError) as error:

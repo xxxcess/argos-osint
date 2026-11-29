@@ -8,6 +8,7 @@ use super::{Span, Status};
 
 pub(super) const MAX_INPUT: usize = fleetworks_contracts::chat::MAX_INPUT_BYTES;
 const MAX_FEATURES: usize = 12;
+const MAX_TERMS: usize = 128;
 
 /// Time and optional language supplied by the calling workstation context.
 #[derive(Clone, Debug)]
@@ -58,6 +59,8 @@ impl Context {
 pub struct Features {
     pub status: Status,
     pub hints: Vec<Hint>,
+    /// Complete ordered tokenizer spans when available within the term budget.
+    pub terms: Option<Vec<Span>>,
     pub subjects: Vec<Span>,
     pub question_words: Vec<Span>,
     pub references: Vec<Span>,
@@ -74,6 +77,7 @@ impl Features {
         Self {
             status,
             hints: Vec::new(),
+            terms: None,
             subjects: Vec::new(),
             question_words: Vec::new(),
             references: Vec::new(),
@@ -96,6 +100,13 @@ impl Features {
                 .hints
                 .iter()
                 .all(|hint| hint.span.slice(question).is_some())
+            && self.terms.as_ref().is_none_or(|terms| {
+                terms.len() <= MAX_TERMS
+                    && terms.iter().all(|span| span.slice(question).is_some())
+                    && terms
+                        .windows(2)
+                        .all(|terms| terms[0].end_byte <= terms[1].start_byte)
+            })
             && self.temporal.len() <= MAX_FEATURES
             && self
                 .temporal
@@ -320,7 +331,7 @@ mod decode {
 
     use super::{
         Context, Features, Hint, HintKind, Interval, Span, Status, TemporalCandidate,
-        TemporalScope, MAX_FEATURES,
+        TemporalScope, MAX_FEATURES, MAX_TERMS,
     };
     use serde::Deserialize;
 
@@ -350,6 +361,7 @@ mod decode {
     #[derive(Deserialize)]
     pub(super) struct JsFeatures {
         hints: Vec<JsHint>,
+        terms: Option<Vec<JsSpan>>,
         subjects: Vec<JsSpan>,
         question_words: Vec<JsSpan>,
         references: Vec<JsSpan>,
@@ -389,9 +401,20 @@ mod decode {
                     }
                 })
                 .collect();
+            let terms = match self.terms {
+                Some(terms) if terms.len() <= MAX_TERMS => Some(
+                    terms
+                        .into_iter()
+                        .map(|span| span.convert(text))
+                        .collect::<Option<Vec<_>>>()?,
+                ),
+                None => None,
+                Some(_) => return None,
+            };
             Some(Features {
                 status: Status::Complete,
                 hints,
+                terms,
                 subjects: convert_spans(self.subjects, text)?,
                 question_words: convert_spans(self.question_words, text)?,
                 references: convert_spans(self.references, text)?,

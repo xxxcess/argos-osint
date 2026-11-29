@@ -269,13 +269,7 @@ fn knowledge_prompt(request: &DecodeRequest<'_>, causal: bool) -> Result<String>
         text.push_str("Use the desktop's Inbox groups to answer the question. Groups are supplied in priority order.\n");
     }
     if causal && !inbox {
-        // Demonstrate the shape of an answer for the base completion model.
-        text.push_str(concat!(
-            "Question: \"What is the capital of France?\"\n",
-            "Reply: The capital of France is Paris.\n",
-            "Question: \"Who is Einstein?\"\n",
-            "Reply: Albert Einstein was a German-born physicist who developed the theory of relativity.\n\n",
-        ));
+        text.push_str("Use your general knowledge. Answer the question in one brief sentence.\n");
     }
     if let Some(writing) = request.writing {
         write_response_context(&mut text, request.plan, Some(writing))?;
@@ -290,7 +284,7 @@ fn knowledge_prompt(request: &DecodeRequest<'_>, causal: bool) -> Result<String>
     } else if !contextual && !focus.is_empty() && causal != inbox {
         writeln!(text, "Resolved focus: {}", serde_json::to_string(focus)?)?;
     }
-    let question = serde_json::to_string(&normalize_knowledge_question(request.question))?;
+    let question = serde_json::to_string(request.question.trim())?;
     if let Some(groups) = focus
         .strip_prefix(QA_REPORTED_INBOX_PREFIX)
         .filter(|_| causal)
@@ -301,27 +295,6 @@ fn knowledge_prompt(request: &DecodeRequest<'_>, causal: bool) -> Result<String>
         write!(text, "Question: {question}\nReply:")?;
     }
     Ok(text)
-}
-
-fn normalize_knowledge_question(question: &str) -> String {
-    let question = question.trim();
-    let mut words = question.split_whitespace();
-    let first = words.next().unwrap_or_default();
-    let next = words.next();
-    let subject = words.next();
-    if first.eq_ignore_ascii_case("who")
-        && next.is_some_and(|word| word.eq_ignore_ascii_case("is"))
-        && words.next().is_none()
-    {
-        if let Some(subject) = subject {
-            let subject = subject.trim_end_matches(['?', '.', '!']);
-            let mut letters = subject.chars();
-            if let Some(initial) = letters.next() {
-                return format!("Who is {}{}?", initial.to_uppercase(), letters.as_str());
-            }
-        }
-    }
-    question.to_owned()
 }
 
 fn input_ids(
@@ -785,19 +758,34 @@ pub(super) fn think(
     thinking::generate(model, request, profile, stopping)
 }
 
-fn asks_for_last_answer(request: &DecodeRequest<'_>) -> bool {
+fn recalls_latest_assistant_reply(request: &DecodeRequest<'_>) -> bool {
     if request.dialogue.kind != QaDialogueKind::Recall {
         return false;
     }
-    let question = request
-        .question
-        .trim()
-        .trim_end_matches(['?', '.', '!'])
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    question.eq_ignore_ascii_case("what was your last answer")
-        || question.eq_ignore_ascii_case("what did you just say")
+    let question = request.question.to_ascii_lowercase();
+    let words = question.split(|character: char| !character.is_alphanumeric());
+    let has_word = |terms: &[&str]| words.clone().any(|word| terms.contains(&word));
+    // Possession or a second-person subject identifies the retained reply.
+    // User questions and broader recaps still use the conversation history.
+    let assistant =
+        has_word(&["your", "assistant"]) || (has_word(&["you"]) && !has_word(&["i", "my"]));
+    assistant
+        && has_word(&["last", "latest", "recent", "previous", "just", "repeat"])
+        && has_word(&[
+            "answer", "reply", "response", "say", "said", "answered", "replied",
+        ])
+        && !has_word(&[
+            "ask",
+            "asked",
+            "question",
+            "exchange",
+            "conversation",
+            "chat",
+            "first",
+            "second",
+            "third",
+            "older",
+        ])
 }
 
 fn retained_answer_prompt(
@@ -900,7 +888,7 @@ fn prepare_input(
             None if tried && request.plan.is_some() => PreparedInput::TooLarge,
             None => PreparedInput::Unavailable,
         })
-    } else if asks_for_last_answer(request) {
+    } else if recalls_latest_assistant_reply(request) {
         let Some(label) = labels.first() else {
             return Ok(PreparedInput::Unavailable);
         };
@@ -1547,7 +1535,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_last_answer_scores_only_the_latest_retained_reply() {
+    fn latest_reply_queries_score_only_the_latest_retained_reply() {
         let dialogue = QaWorkerDialogue {
             kind: QaDialogueKind::Recall,
             history: vec![
@@ -1582,7 +1570,19 @@ mod tests {
             plan: Some(&plan),
             writing: None,
         };
-        assert!(asks_for_last_answer(&request));
+        for question in [
+            request.question,
+            "Could you repeat your latest response?",
+            "What did you just say to me?",
+        ] {
+            assert!(
+                recalls_latest_assistant_reply(&DecodeRequest {
+                    question,
+                    ..request
+                }),
+                "a latest-Assistant-reply request should select only that reply: {question}"
+            );
+        }
         let (prompt, option) = retained_answer_prompt(&request, &label).unwrap().unwrap();
         assert!(prompt.contains(&plan.note));
         assert!(prompt.contains(dialogue.history[1].reply.as_str()));
@@ -1592,11 +1592,20 @@ mod tests {
             score_options(&logits, &[label], vec![option]).unwrap(),
             Some(dialogue.history[1].reply.clone())
         );
-        let recap = DecodeRequest {
-            question: "Recap the last exchange.",
-            ..request
-        };
-        assert!(!asks_for_last_answer(&recap));
+        for question in [
+            "Recap the last exchange.",
+            "What was my last question?",
+            "What did I just say to you?",
+            "Could you repeat your second most recent reply?",
+        ] {
+            assert!(
+                !recalls_latest_assistant_reply(&DecodeRequest {
+                    question,
+                    ..request
+                }),
+                "a request for other history should use the bounded conversation: {question}"
+            );
+        }
     }
 
     #[test]
@@ -1624,7 +1633,7 @@ mod tests {
                 plan: None,
                 writing: None,
             };
-            assert!(asks_for_last_answer(&request));
+            assert!(recalls_latest_assistant_reply(&request));
             assert!(retained_answer_prompt(&request, &test_labels()[0])
                 .unwrap()
                 .is_none());
@@ -1983,6 +1992,13 @@ mod tests {
         let prompt = knowledge_prompt(&request, true).unwrap();
         assert!(prompt.ends_with("Question: \"How does a paused index affect search?\"\nReply:"));
         assert!(!prompt.contains("Approved observations:"));
+        let verbatim = DecodeRequest {
+            question: "who is eBay?",
+            ..request
+        };
+        let prompt = knowledge_prompt(&verbatim, true).unwrap();
+        assert!(prompt.ends_with("Question: \"who is eBay?\"\nReply:"));
+        assert_eq!(prompt.matches("Question:").count(), 1);
 
         let request = DecodeRequest {
             dialogue: &contextual,

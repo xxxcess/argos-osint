@@ -748,19 +748,28 @@ impl State {
     /// Open a synthetic private job notification with an authorized human-facing job name.
     #[doc(hidden)]
     pub fn fixture_show_triage_job_notice(&mut self) {
+        self.fixture_triage_job_notice("fixture-failed-job", "Fixture job", "failed");
+    }
+
+    /// Open the earlier pause notification for a synthetic Actor Seed job that has resumed.
+    #[doc(hidden)]
+    pub fn fixture_show_triage_actor_seed_notice(&mut self) {
         if !self.fixture {
             return;
         }
-        let id = "fixture-failed-job".to_owned();
+        let id = "fixture-actor-seed-progress";
+        self.fixture_triage_job_notice(id, "Actor catalog seed job", "paused");
+        self.inbox.record_known_job(id.to_owned(), "running".into());
+    }
+
+    fn fixture_triage_job_notice(&mut self, id: &str, title: &str, state: &str) {
+        if !self.fixture {
+            return;
+        }
+        let id = id.to_owned();
         self.inbox.record_known_job(id.clone(), "running".into());
-        self.inbox.observe_job_update(
-            self.clock,
-            id.clone(),
-            "Fixture job",
-            "failed".into(),
-            None,
-            true,
-        );
+        self.inbox
+            .observe_job_update(self.clock, id.clone(), title, state.into(), None, true);
         self.inbox.expanded.insert(Topic::Job(id));
         self.inbox.open = true;
     }

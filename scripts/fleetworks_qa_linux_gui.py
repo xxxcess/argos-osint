@@ -524,6 +524,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     # Gateway readiness binds to one short live observation. The operational
     # freshness window must cover Sources and release, with screenshots after it.
+    wait_for(focus_composer, app, "focused editable QA composer", timeout=110)
+    companions = [row["companion_pid"] for row in read_journal(journal) if "companion_pid" in row]
+    require(len(companions) == 1, "expected one IPC companion before the first Thinking pass")
+    release_gate(companions[0], worker)
     started = submit(GATEWAY_QUESTION, timeout=110)
     _, _, toggle, _ = wait_for(lambda: first_frame(1, started, expanded=False), app,
                                "collapsed Sources for the first finding and enabled Stop", timeout=16, interval=0.03)

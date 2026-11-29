@@ -812,17 +812,20 @@ pub(crate) async fn submit_request(
         .next_route
         .as_ref()
         .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
-    let routing_question = if compare_job {
-        "What is the status of this job?"
+    let routing_question = &request.question;
+    let intent = if compare_job {
+        Question::ContextStatus(ChatSourceKind::Job)
     } else if index_history {
-        "Is actor search ready?"
+        Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
     } else {
-        &request.question
+        question::classify_with_source(
+            routing_question,
+            request.source.as_ref().map(|source| source.kind),
+        )
     };
-    let intent = question::classify(routing_question);
-    let compare_previous = compare_job || question::requests_comparison(routing_question);
-    let ignores_attachment = request.source.is_some()
-        && conversation::ignores_selected_source(&request.question, intent);
+    let ignores_attachment = request.source.as_ref().is_some_and(|source| {
+        conversation::ignores_selected_source(&request.question, intent, source)
+    });
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
     require_evidence_permission(context, intent, selected)?;
     if let Some(turn) = store::replay(&state.repo, &actor, &request)
@@ -859,12 +862,18 @@ pub(crate) async fn submit_request(
         deadline,
     )
     .await;
+    let parsed_question = question::parsed_text(routing_question, &features, &features.exclusions);
+    let compare_previous = compare_job
+        || question::requests_comparison(parsed_question.as_deref().unwrap_or(routing_question));
     let may_reuse = compare_previous
-        || intent == Question::JobProgress && selected.is_none()
-        || !ignores_attachment
+        || selected.is_none()
+            && (intent != Question::Unsupported || !ignores_attachment)
             && matches!(
                 intent,
-                Question::FollowUp
+                Question::JobProgress
+                    | Question::ContextStatus(_)
+                    | Question::ContextLogs(_)
+                    | Question::FollowUp
                     | Question::StatusChecksFollowUp(..)
                     | Question::ChooseSubject
                     | Question::ExplainSelected
@@ -1109,9 +1118,8 @@ fn resolve_follow_up(
         if intent != Question::FollowUp {
             return None;
         }
-        resolved.question = "What happened?".into();
         return Some(ResolvedFollowUp {
-            intent: question::classify(&resolved.question),
+            intent: Question::ExplainSelected,
             request: resolved,
             used_previous_exchange: false,
             status_check_follow_up: None,
@@ -1136,7 +1144,10 @@ fn resolve_follow_up(
             }),
         });
     }
-    let previous_intent = question::classify(&previous.question);
+    let previous_intent = question::classify_with_source(
+        &previous.question,
+        previous.subject.as_ref().map(|subject| subject.kind),
+    );
     let supported = match previous_intent {
         Question::ContextStatus(_)
         | Question::ContextLogs(_)
@@ -1230,9 +1241,7 @@ fn attached_job_log_source<'a>(
             && Some(*source) == resolved
             && matches!(
                 intent,
-                Question::ExplainSelected
-                    | Question::ContextStatus(ChatSourceKind::Job)
-                    | Question::ContextLogs(ChatSourceKind::Job)
+                Question::ExplainSelected | Question::ContextLogs(ChatSourceKind::Job)
             )
     })
 }
@@ -1633,7 +1642,7 @@ async fn snapshot(
                     if asks_for_prior_reason && activity.status == "failed" {
                         activity.explanation()
                     } else {
-                        activity.progress_explanation()
+                        activity.progress_explanation(true)
                     },
                     *at,
                     None,
@@ -1655,6 +1664,8 @@ async fn snapshot(
                             activity.label.into(),
                             if explain_job_status && activity.status == "failed" {
                                 activity.explanation()
+                            } else if kind == ChatSourceKind::Job {
+                                activity.progress_explanation(false)
                             } else {
                                 format!("{} is {}.", activity.label, activity.status)
                             },
@@ -1949,8 +1960,8 @@ fn historical_resource(
     source: Option<&ChatSourceReference>,
 ) -> Option<context::Resource> {
     use context::Resource;
-    // The job journal records lifecycle state, so it cannot establish past progress.
-    if intent == Question::JobProgress {
+    // The job journal records lifecycle state, without past progress or log excerpts.
+    if matches!(intent, Question::JobProgress | Question::ContextLogs(_)) {
         return None;
     }
     if let Some(source) = source {
@@ -2309,16 +2320,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_explicit_job_used_by_a_job_question_selects_log_tail() {
+    fn only_job_logs_and_diagnostics_use_the_selected_job_log_tail() {
         let job = ChatSourceReference::new(ChatSourceKind::Job, "active-seed".into()).unwrap();
         let unrelated =
             ChatSourceReference::new(ChatSourceKind::Job, "another-job".into()).unwrap();
         for prompt in [
             "What happened with this job?",
-            "How's this job doing?",
-            "Summarize the logs for this job",
+            "Why did the attached job fail?",
+            "Show any warnings in the selected job's logs",
         ] {
-            let intent = question::classify(prompt);
+            let intent = question::classify_with_source(prompt, Some(ChatSourceKind::Job));
             assert_eq!(
                 attached_job_log_source(intent, Some(&job), Some(&job), false),
                 Some(&job),
@@ -2332,8 +2343,23 @@ mod tests {
             attached_job_log_source(question::classify("hi"), Some(&job), Some(&job), false)
                 .is_none()
         );
-        let progress = question::classify("How far along is it?");
-        assert!(attached_job_log_source(progress, Some(&job), Some(&job), false).is_none());
+        for prompt in [
+            "Status?",
+            "Could you give me a current status update?",
+            "Has the attached job already finished?",
+            "What percentage of the work is done?",
+            "How far along is it?",
+        ] {
+            let intent = question::classify_with_source(prompt, Some(ChatSourceKind::Job));
+            assert!(
+                matches!(
+                    intent,
+                    Question::ContextStatus(ChatSourceKind::Job) | Question::JobProgress
+                ),
+                "{prompt}"
+            );
+            assert!(attached_job_log_source(intent, Some(&job), Some(&job), false).is_none());
+        }
     }
 
     #[test]

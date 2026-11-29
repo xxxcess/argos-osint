@@ -89,6 +89,7 @@ const CONTEXT_DIAL: &str = "inbox-qa-context";
 const TRANSCRIPT_HEADER: &str = "inbox-qa-transcript-header";
 const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
+const RETRY_QUESTION: &str = "inbox-qa-retry-question";
 const PREVIOUS_EXCHANGE_USED: &str = "inbox-qa-previous-exchange-used";
 const EXPLAIN_PREVIEW: &str = "inbox-qa-explain-preview";
 const EXPLAIN_SOURCE_ROW: &str = "inbox-qa-explain-source-row";
@@ -126,12 +127,18 @@ struct Pending {
     request: QaTurnRequest,
     origin: SubmissionOrigin,
     sent_at: i64,
-    attachment: Option<PendingAttachment>,
+    attachment: Option<SubmittedAttachment>,
 }
 
-struct PendingAttachment {
+struct SubmittedAttachment {
     source: SelectedSource,
     draft_text: String,
+}
+
+// The turn reply does not echo the attachment. Keep it only for this admission.
+struct AdmittedAttachment {
+    turn_id: String,
+    attachment: SubmittedAttachment,
 }
 
 impl Pending {
@@ -287,6 +294,7 @@ pub(crate) struct InboxQa {
     latest: Option<QaTurn>,
     history: TranscriptHistory,
     pending: Option<Pending>,
+    admitted_attachment: Option<AdmittedAttachment>,
     draft: TextEdit,
     source: Option<SelectedSource>,
     status: Option<QaStatus>,
@@ -314,6 +322,7 @@ impl Default for InboxQa {
             latest: None,
             history: TranscriptHistory::default(),
             pending: None,
+            admitted_attachment: None,
             draft: TextEdit::new(""),
             source: None,
             status: None,
@@ -347,7 +356,7 @@ impl InboxQa {
     fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
         let mut pending = Pending::new(request, origin);
         if origin == SubmissionOrigin::Composer {
-            pending.attachment = self.source.take().map(|source| PendingAttachment {
+            pending.attachment = self.source.take().map(|source| SubmittedAttachment {
                 source,
                 draft_text: self.draft.text.clone(),
             });
@@ -379,6 +388,7 @@ impl InboxQa {
         self.history = TranscriptHistory::default();
         self.reset_transcript_view();
         self.pending = None;
+        self.admitted_attachment = None;
         self.draft = TextEdit::new("");
         self.source = None;
     }
@@ -426,6 +436,14 @@ impl InboxQa {
             if old.turn_id == next.turn_id && next.cursor < old.cursor {
                 return;
             }
+        }
+        if self.admitted_attachment.as_ref().is_some_and(|admitted| {
+            turn.as_ref().is_none_or(|turn| {
+                turn.turn_id != admitted.turn_id
+                    || (turn.state.is_terminal() && !observation_expired(turn))
+            })
+        }) {
+            self.admitted_attachment = None;
         }
         if self.latest.as_ref().map(|turn| &turn.turn_id) != turn.as_ref().map(|turn| &turn.turn_id)
         {
@@ -567,11 +585,18 @@ impl InboxQa {
     }
 
     fn accept_pending(&mut self, turn: &QaTurn) -> Option<SubmissionOrigin> {
-        let origin = self
+        let pending = self
             .pending
-            .as_ref()
-            .filter(|pending| pending.request.request_id == turn.request_id)?
-            .origin;
+            .as_mut()
+            .filter(|pending| pending.request.request_id == turn.request_id)?;
+        let origin = pending.origin;
+        self.admitted_attachment = pending
+            .attachment
+            .take()
+            .map(|attachment| AdmittedAttachment {
+                turn_id: turn.turn_id.clone(),
+                attachment,
+            });
         self.pending = None;
         self.history.select(None);
         if origin == SubmissionOrigin::Composer {
@@ -612,6 +637,11 @@ impl InboxQa {
 
 fn active(state: QaTurnState) -> bool {
     matches!(state, QaTurnState::Queued | QaTurnState::Running)
+}
+
+fn observation_expired(turn: &QaTurn) -> bool {
+    turn.state == QaTurnState::InsufficientContext
+        && turn.limitation == Some(QaTurnLimitation::ObservationExpired)
 }
 
 fn denied(error: ClientError) -> bool {
@@ -692,6 +722,29 @@ impl State {
         if !self.fixture {
             return;
         }
+        self.fixture_submit_inbox_notification(notice_id, "fixture-busy-request", question);
+        let _ = self
+            .inbox_qa
+            .reject_submission(ClientError::Status(429), self.clock);
+    }
+
+    /// Show a synthetic accepted notification question after its observation expired.
+    #[doc(hidden)]
+    pub fn fixture_show_inbox_qa_expired(&mut self, notice_id: u64, turn: QaTurn) {
+        if !self.fixture {
+            return;
+        }
+        self.fixture_submit_inbox_notification(notice_id, &turn.request_id, &turn.question);
+        let _ = self.inbox_qa.accept_pending(&turn);
+        self.inbox_qa.adopt(Some(turn));
+    }
+
+    fn fixture_submit_inbox_notification(
+        &mut self,
+        notice_id: u64,
+        request_id: &str,
+        question: &str,
+    ) {
         let (reference, title) = self
             .notification_source(notice_id)
             .expect("fixture notification source");
@@ -707,13 +760,10 @@ impl State {
             .as_ref()
             .expect("fixture registration");
         let request = self
-            .inbox_question_request("fixture-busy-request".into(), context, question)
+            .inbox_question_request(request_id.to_owned(), context, question)
             .expect("fixture attached question");
         self.inbox_qa
             .begin_submission(request, SubmissionOrigin::Composer);
-        let _ = self
-            .inbox_qa
-            .reject_submission(ClientError::Status(429), self.clock);
     }
 
     /// Display the synthetic turn's accepted trace in the production Inbox.
@@ -1027,6 +1077,39 @@ impl State {
             && self.inbox_qa.active().is_none()
             && !self.inbox_qa.mutation_in_flight()
             && !self.inbox_qa.settings_change_pending()
+    }
+
+    fn can_retry_inbox_question(&self) -> bool {
+        let qa = &self.inbox_qa;
+        self.inbox.open
+            && self.can_send_inbox_qa()
+            && self.browsed_inbox_qa_turn().is_none()
+            && qa.source.is_none()
+            && qa.draft.text.is_empty()
+            && !qa.draft.is_composing()
+            && qa
+                .latest
+                .as_ref()
+                .zip(qa.admitted_attachment.as_ref())
+                .is_some_and(|(turn, admitted)| {
+                    turn.turn_id == admitted.turn_id && observation_expired(turn)
+                })
+    }
+
+    fn restore_inbox_question(&mut self, tx: &mut Tx) {
+        if !self.can_retry_inbox_question() {
+            return;
+        }
+        let Some(admitted) = self.inbox_qa.admitted_attachment.take() else {
+            return;
+        };
+        let attachment = admitted.attachment;
+        self.inbox_qa.draft = TextEdit::new(attachment.draft_text);
+        self.inbox_qa.source = Some(attachment.source);
+        self.inbox_qa.status = None;
+        self.inbox_qa.reset_transcript_view();
+        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
+        tx.focus(COMPOSER, true);
     }
 
     fn next_route_turn(&self) -> Option<&QaTurn> {
@@ -2619,6 +2702,13 @@ pub(crate) fn transcript_footer(
         .and_then(|turn| turn.response_time_ms)
         .map(|milliseconds| response_time(milliseconds, kit));
     let transcript_actions = !state.displayed_sources_open() && !state.displayed_trace_open();
+    let retry = (transcript_actions && state.can_retry_inbox_question()).then(|| {
+        rune_kit::Button::new("Retry question")
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .on_press_tx(State::restore_inbox_question)
+            .build(kit)
+            .key(RETRY_QUESTION)
+    });
     let sources = displayed_turn
         .filter(|turn| transcript_actions && !turn.findings.is_empty())
         .map(|turn| sources_button(turn, kit));
@@ -2636,6 +2726,7 @@ pub(crate) fn transcript_footer(
             .center_y()
             .children(timing)
             .child(rune::spacer())
+            .children(retry)
             .children(attachment)
             .children(sources)
             .children(trace),
@@ -5076,6 +5167,140 @@ mod tests {
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert!(runtime.accessibility_json().to_string().contains(FINDING));
         assert!(runtime.find("inbox-qa-send").is_some());
+    }
+
+    #[test]
+    fn expired_job_question_can_be_restored_after_worker_recovery() {
+        const DRAFT: &str = "status? ";
+        const VERIFYING: &str = "Verifying Assistant files";
+        const EXPIRED: &str = "Workstation data expired. Ask again.";
+        const WORKER_FAILED: &str = "Embedded inference worker could not start";
+        const SEND: &str = "inbox-qa-send";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = qa_drawer(size, Some(turn(QaTurnState::Answered, 3)));
+            let ready = model_settings(QaGeneratorPreference::Gpt2Small, 2, 1);
+            runtime.update(|state, _| {
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+                state.inbox = crate::inbox::Inbox::default();
+                state.fixture_show_triage_actor_seed_notice();
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .extend([
+                        QA_TRIAGE_FEATURE.into(),
+                        QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
+                    ]);
+            });
+            receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(ready)));
+            runtime.frame(0.75);
+            press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
+            runtime.key(KeyEvent {
+                key: Key::Text(DRAFT.into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, SEND, 0.25);
+            let submitted = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .expect("submitted notification question")
+                .request
+                .clone();
+            let mut writing = QaTurn::queued(
+                "fixture-expiring-turn".into(),
+                submitted.request_id.clone(),
+                submitted.question.clone(),
+            );
+            writing.cursor = 2;
+            writing.state = QaTurnState::Running;
+            writing.stage = Some(QaTurnStage::Writing);
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(writing.clone())));
+            runtime.frame(0.25);
+            assert!(runtime.accessibility_json().to_string().contains("Writing"));
+            assert!(runtime.state.inbox_qa.draft.text.is_empty());
+            assert!(runtime.find(RETRY_QUESTION).is_none());
+
+            let mut verifying = ready;
+            verifying.revision += 1;
+            verifying.phase = QaPhase::Starting;
+            verifying.startup_stage = Some(QaStartupStage::VerifyingPack);
+            receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(verifying)));
+            runtime.frame(0.25);
+            assert!(runtime.accessibility_json().to_string().contains(VERIFYING));
+            let mut expired = writing;
+            expired.cursor = 3;
+            expired.state = QaTurnState::InsufficientContext;
+            expired.stage = None;
+            expired.limitation = Some(QaTurnLimitation::ObservationExpired);
+            expired.response_time_ms = Some(5_000);
+            receive_fixture_qa_reply(
+                &mut runtime,
+                Reply::Events(Ok(QaEventPage::new(expired.clone(), vec![], false))),
+            );
+            runtime.frame(0.25);
+            let mut failed = verifying;
+            failed.revision += 1;
+            failed.generation += 1;
+            failed.phase = QaPhase::Unavailable;
+            failed.startup_stage = None;
+            failed.availability_reason = Some(QaAvailabilityReason::WorkerStartFailed);
+            receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(failed)));
+            receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(expired.clone()))));
+            runtime.frame(0.25);
+            let tree = runtime.accessibility_json();
+            let text = tree.to_string();
+            assert!(text.contains(EXPIRED));
+            assert!(text.contains(WORKER_FAILED));
+            assert!(!text.contains(VERIFYING));
+            assert_eq!(accessibility_nodes_with_key(&tree, DETAILS_TOGGLE), 1);
+            assert!(runtime.find(RETRY_QUESTION).is_none());
+            assert!(runtime.find(SOURCES_TOGGLE).is_none());
+
+            let mut recovered = ready;
+            recovered.revision = failed.revision + 1;
+            recovered.generation = failed.generation + 1;
+            receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(recovered)));
+            receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(expired))));
+            runtime.frame(0.25);
+            assert!(runtime.accessibility_json().to_string().contains(EXPIRED));
+            assert!(runtime.find(RETRY_QUESTION).is_some());
+
+            runtime.update(|_, tx| tx.focus(COMPOSER, true));
+            runtime.frame(0.25);
+            runtime.key(KeyEvent {
+                key: Key::Text("A new question".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            assert_eq!(runtime.state.inbox_qa.draft.text, "A new question");
+            assert!(runtime.find(RETRY_QUESTION).is_none());
+            runtime.update(|state, _| state.inbox_qa.draft = TextEdit::new(""));
+            runtime.frame(0.25);
+
+            press_disclosure(&mut runtime, RETRY_QUESTION, 0.25);
+            assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+            assert!(runtime.state.inbox_qa.draft.focused);
+            assert!(runtime.state.inbox_qa.pending.is_none());
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Attached evidence: Job · Actor catalog seed job"));
+            press_disclosure(&mut runtime, SEND, 0.25);
+            let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_ne!(retry.request_id, submitted.request_id);
+            assert_eq!(retry.question, submitted.question);
+            assert_eq!(retry.source, submitted.source);
+            assert!(retry.job_notification && submitted.job_notification);
+            assert!(retry.next_route.is_none());
+        }
     }
 
     #[test]

@@ -449,22 +449,77 @@ impl fmt::Display for QaInboxNotificationGroup {
 /// Whether the question asks about the operator's visible Inbox notices.
 #[must_use]
 pub fn is_inbox_notification_question(question: &str) -> bool {
-    let mut names_inbox = false;
-    let mut refers_to_local_items = false;
-    for word in question.split(|ch: char| !ch.is_ascii_alphabetic()) {
-        names_inbox |= ["inbox", "notification", "notifications"]
-            .iter()
-            .any(|candidate| word.eq_ignore_ascii_case(candidate));
-        refers_to_local_items |= [
-            "my", "our", "these", "unread", "current", "recent", "latest", "today", "here",
-        ]
-        .iter()
-        .any(|candidate| word.eq_ignore_ascii_case(candidate));
-        if names_inbox && refers_to_local_items {
-            return true;
-        }
+    let lowered = question.to_ascii_lowercase();
+    let words: Vec<_> = lowered
+        .split(|ch: char| !ch.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let request = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let request = match request {
+        ["can" | "could" | "would" | "will", "you", rest @ ..] => rest,
+        _ => request,
+    };
+    if !matches!(
+        request,
+        [
+            "what"
+                | "which"
+                | "any"
+                | "show"
+                | "read"
+                | "list"
+                | "check"
+                | "summarize"
+                | "summarise"
+                | "review",
+            ..
+        ] | ["how", "many", ..]
+            | ["tell", "me", ..]
+            | ["do", "i" | "we", "have", ..]
+    ) || request.iter().any(|word| {
+        matches!(
+            *word,
+            "not" | "except" | "without" | "ignore" | "send" | "export" | "delete" | "clear"
+        )
+    }) {
+        return false;
     }
-    false
+
+    request.iter().enumerate().any(|(index, word)| {
+        let prefix = &request[..index];
+        match *word {
+            "inbox"
+                if matches!(
+                    prefix,
+                    [.., "in" | "inside" | "from"] | [.., "in" | "inside" | "from", "the" | "this"]
+                ) =>
+            {
+                true
+            }
+            "inbox" | "notification" | "notifications" | "notice" | "notices" => prefix
+                .iter()
+                .rev()
+                .find(|word| {
+                    !matches!(
+                        **word,
+                        "most"
+                            | "important"
+                            | "critical"
+                            | "urgent"
+                            | "top"
+                            | "visible"
+                            | "workstation"
+                    )
+                })
+                .is_some_and(|word| {
+                    matches!(
+                        *word,
+                        "my" | "our" | "these" | "unread" | "current" | "recent" | "latest" | "new"
+                    )
+                }),
+            _ => false,
+        }
+    })
 }
 
 /// An authorized read suggested after a verified answer.
@@ -1320,6 +1375,30 @@ mod tests {
         let mut injected = valid;
         injected["inbox_notifications"][0]["title"] = serde_json::json!("untrusted text");
         assert!(serde_json::from_value::<QaTurnRequest>(injected).is_err());
+    }
+
+    #[test]
+    fn inbox_summary_recognizes_a_local_read_intent_and_subject() {
+        for question in [
+            "Would you list the latest notices?",
+            "How many unread workstation notifications are here?",
+            "What's in the Inbox?",
+            "Summarize my most urgent notifications.",
+            "Could you tell me about the activity in my Inbox?",
+        ] {
+            assert!(is_inbox_notification_question(question), "{question}");
+        }
+
+        for question in [
+            "How do my browser notifications work?",
+            "Show my browser notifications.",
+            "What is an inbox?",
+            "Show everything except my unread notices.",
+            "Can you clear my current notifications?",
+            "Which notices should I send outside the workstation?",
+        ] {
+            assert!(!is_inbox_notification_question(question), "{question}");
+        }
     }
 
     #[test]

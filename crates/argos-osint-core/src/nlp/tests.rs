@@ -292,7 +292,7 @@ async fn auto_complete_policy_preserves_prose_in_every_mode_and_fallback() {
 #[cfg(feature = "nlp")]
 #[tokio::test]
 async fn conversation_worker_preserves_original_spans_and_local_calendar_interval() {
-    use crate::nlp::conversation::{Context, TemporalScope};
+    use crate::nlp::conversation::{Context, HintKind, TemporalScope};
 
     let parse_instant = chrono::DateTime::parse_from_rfc3339("2026-11-26T16:30:00Z").unwrap();
     let mut context = Context::utc(parse_instant.timestamp_millis());
@@ -314,6 +314,15 @@ async fn conversation_worker_preserves_original_spans_and_local_calendar_interva
     assert_eq!(parsed.question_words[0].slice(text), Some("what"));
     assert_eq!(parsed.exclusions[0].slice(text), Some(", no suggestions"));
     assert_eq!(parsed.temporal[0].span.slice(text), Some("since yesterday"));
+    let terms = parsed.terms.as_ref().expect("conversation term coverage");
+    let terms: Vec<_> = terms.iter().filter_map(|span| span.slice(text)).collect();
+    assert!(
+        terms.contains(&"Actually") && terms.contains(&"index") && terms.contains(&"yesterday")
+    );
+    assert!(parsed
+        .hints
+        .iter()
+        .any(|hint| hint.kind == HintKind::Verb && hint.span.slice(text) == Some("happened")));
 
     let TemporalScope::Historical(interval) = &parsed.temporal[0].scope else {
         panic!("since yesterday should produce a historical interval");

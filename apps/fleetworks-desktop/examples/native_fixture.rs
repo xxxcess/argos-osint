@@ -31,6 +31,7 @@ mod native {
     use fleetworks_contracts::chat::QaTurnLimitation;
     use fleetworks_contracts::chat::QaTurnStage;
     use fleetworks_contracts::chat::QaTurnState;
+    use fleetworks_contracts::chat::QA_JOB_NOTIFICATION_LOGS_FEATURE;
     use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
     use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
     use fleetworks_contracts::connect::RegistrationReceipt;
@@ -883,6 +884,40 @@ mod native {
         state.fixture_show_inbox_qa_busy(1, "What is the current status of this job?");
     }
 
+    fn inbox_qa_job_expired(state: &mut State, worker_failed: bool) {
+        registered(state);
+        let phase = if worker_failed {
+            QaPhase::Unavailable
+        } else {
+            QaPhase::Ready
+        };
+        triage_connection(state, phase);
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .expect("synthetic capabilities")
+            .features
+            .push(QA_JOB_NOTIFICATION_LOGS_FEATURE.into());
+        let mut settings = gpt2_settings(phase);
+        settings.availability_reason =
+            worker_failed.then_some(QaAvailabilityReason::WorkerStartFailed);
+        state.seed_inbox_qa_fixture(settings, None);
+        state.fixture_show_triage_actor_seed_notice();
+        let mut turn = QaTurn::queued(
+            "fixture-job-expiry-turn".into(),
+            "fixture-job-expiry-request".into(),
+            "status?".into(),
+        );
+        turn.state = QaTurnState::InsufficientContext;
+        turn.limitation = Some(QaTurnLimitation::ObservationExpired);
+        turn.cursor = 3;
+        turn.accepted_at = Some(1_767_225_600);
+        turn.completed_at = Some(1_767_225_605);
+        turn.response_time_ms = Some(5_000);
+        state.fixture_show_inbox_qa_expired(1, turn);
+    }
+
     fn inbox_qa_job_follow_up(state: &mut State) {
         registered(state);
         state.seed_inbox_qa_drawer_fixture();
@@ -1207,6 +1242,12 @@ mod native {
                     );
                 }),
                 ("inbox-qa-busy-retry", inbox_qa_busy_retry),
+                ("inbox-qa-job-expired-worker-failed", |state| {
+                    inbox_qa_job_expired(state, true);
+                }),
+                ("inbox-qa-job-expired-retry", |state| {
+                    inbox_qa_job_expired(state, false);
+                }),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);
                 }),

@@ -1,3 +1,6 @@
+use argos_osint_core::nlp::conversation::Features;
+use argos_osint_core::nlp::conversation::HintKind;
+use argos_osint_core::nlp::Span;
 use fleetworks_contracts::chat::{is_inbox_notification_question, ChatSourceKind};
 use fleetworks_contracts::readiness::ReadinessCheckId;
 
@@ -73,8 +76,13 @@ const GREETINGS: &[&str] = &[
 ];
 const CURRENT_TIME: &[&str] = &[" right now", " currently", " at the moment", " now"];
 
-/// Match the whole question so additional subjects or qualifiers cannot silently change its scope.
 pub(super) fn classify(question: &str) -> Question {
+    classify_with_source(question, None)
+}
+
+/// Recognize supported reads using an explicit or selected subject. Unrecognized
+/// subjects and qualifiers stay outside the operational grammar.
+pub(super) fn classify_with_source(question: &str, source: Option<ChatSourceKind>) -> Question {
     let normalized = normalized_question(question);
     let normalized = trim_sentence_end(&normalized);
     let normalized = normalized
@@ -82,11 +90,14 @@ pub(super) fn classify(question: &str) -> Question {
         .map_or(normalized, |question| {
             question.trim_end_matches([' ', ',', '.', '?', ';'])
         });
-    let mut intent = classify_simple(normalized);
+    let mut intent = classify_simple(normalized, source);
     if intent == Question::Unsupported {
         if let Some((first, second)) = normalized.split_once(" and ") {
-            let first = classify_simple(trim_sentence_end(first.trim_end_matches([',', ' '])));
-            let second = classify_simple(second);
+            let first = classify_simple(
+                trim_sentence_end(first.trim_end_matches([',', ' '])),
+                source,
+            );
+            let second = classify_simple(trim_sentence_end(second), source);
             if first != second && is_operational(first) && is_operational(second) {
                 intent = Question::ChooseSubject;
             }
@@ -99,13 +110,76 @@ pub(super) fn requests_comparison(question: &str) -> bool {
     let normalized = normalized_question(question);
     let request =
         without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
-    comparison_follow_up(request)
-        || request == "what changed in the indexing job since the last check"
+    follow_up(request) == Some(FollowUp::Compare)
 }
 
 pub(super) fn asks_for_prior_reason(question: &str) -> bool {
     let normalized = normalized_question(question);
-    without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized))) == "why"
+    let request =
+        without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
+    follow_up(request) == Some(FollowUp::Reason)
+}
+
+/// Use the conversation worker's ordered terms after removing already-resolved
+/// constraints or time. A tokenizer may omit punctuation but must not hide a
+/// meaningful word from the scope checks in the intent grammar.
+pub(super) fn parsed_text(question: &str, features: &Features, ignored: &[Span]) -> Option<String> {
+    let mut parsed = String::with_capacity(question.len());
+    let mut end = 0;
+    for term in features.terms.as_ref()? {
+        let gap = question.get(end..term.start_byte)?;
+        if gap.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        if !ignored
+            .iter()
+            .any(|span| span.start_byte < term.end_byte && term.start_byte < span.end_byte)
+        {
+            parsed.push_str(gap);
+            parsed.push_str(term.slice(question)?);
+        }
+        end = term.end_byte;
+    }
+    let tail = question.get(end..)?;
+    if tail.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    parsed.push_str(tail);
+    Some(parsed)
+}
+
+/// A parser can identify a question about a retained job's subject without
+/// supplying either the job identity or permission to observe it.
+pub(super) fn may_inherit_activity(
+    question: &str,
+    features: &Features,
+    explicit_reference: bool,
+) -> bool {
+    let has_other_entity = features.hints.iter().any(|hint| {
+        hint.kind == HintKind::Entity
+            && !features.subjects.iter().any(|subject| {
+                subject.start_byte <= hint.span.start_byte && subject.end_byte >= hint.span.end_byte
+            })
+    });
+    if has_other_entity {
+        return false;
+    }
+    let activity_subject = features.subjects.iter().any(|span| {
+        span.slice(question).is_some_and(|name| {
+            matches!(
+                name.to_ascii_lowercase().as_str(),
+                "job" | "task" | "cycle" | "notification"
+            )
+        })
+    });
+    let intent_word = features.hints.iter().any(|hint| {
+        matches!(hint.kind, HintKind::Noun | HintKind::Verb)
+            && hint.span.slice(question).is_some_and(|word| {
+                let word = word.to_ascii_lowercase();
+                STATUS_WORDS.contains(&word.as_str()) || PROGRESS_WORDS.contains(&word.as_str())
+            })
+    });
+    activity_subject || explicit_reference && (intent_word || !features.question_words.is_empty())
 }
 
 fn normalized_question(question: &str) -> String {
@@ -198,7 +272,10 @@ const MIXED_SEPARATORS: &[&str] = &[
 
 /// Find a recognized workstation clause and an independent general question.
 /// The renderer can still answer the workstation clause if the rest depends on local state.
-pub(super) fn contextual_subject(question: &str) -> Option<(Question, Option<&str>)> {
+pub(super) fn contextual_subject(
+    question: &str,
+    source: Option<ChatSourceKind>,
+) -> Option<(Question, Option<&str>)> {
     let folded = question.to_ascii_lowercase();
     let mut grounded_only = None;
     for &separator in MIXED_SEPARATORS {
@@ -207,7 +284,7 @@ pub(super) fn contextual_subject(question: &str) -> Option<(Question, Option<&st
             let left = question[..offset + punctuation].trim();
             let right = question[offset + separator.len()..].trim();
             for (local, other) in [(left, right), (right, left)] {
-                let local = classify(local);
+                let local = classify_with_source(local, source);
                 if is_operational(local) && classify(other) == Question::Unsupported {
                     if general_clause(other) {
                         return Some((local, Some(other)));
@@ -272,16 +349,16 @@ pub(super) fn general_clause(text: &str) -> bool {
         )
 }
 
-fn classify_simple(question: &str) -> Question {
+fn classify_simple(question: &str, source: Option<ChatSourceKind>) -> Question {
     if GREETINGS.contains(&question) {
         return Question::Greeting;
     }
     let question = without_opening_courtesy(question);
-    if let Some(intent) = conversational_intent(question) {
+    if let Some(intent) = conversational_intent(question, source) {
         return intent;
     }
     let question = without_closing_courtesy(question);
-    if let Some(intent) = conversational_intent(question) {
+    if let Some(intent) = conversational_intent(question, source) {
         return intent;
     }
     let question = strip_any_suffix(question, CURRENT_TIME).unwrap_or(question);
@@ -349,61 +426,11 @@ fn classify_simple(question: &str) -> Question {
     {
         return Question::ReadinessExplanation(check);
     }
-    if matches!(
-        query,
-        "what happened with this job"
-            | "what happened with this indexing job"
-            | "what happened with this readiness check"
-            | "what happened to this job"
-            | "why did this job fail"
-            | "why did this indexing job fail"
-            | "explain this job"
-    ) {
+    if query == "what happened with this readiness check" {
         return Question::ExplainSelected;
     }
-    if matches!(
-        request,
-        "how far along is it"
-            | "how far along is this job"
-            | "how far along is the job"
-            | "how far along is the attached job"
-            | "how far along is the selected job"
-            | "how much progress has this job made"
-            | "what is the progress of this job"
-            | "what's the progress of this job"
-    ) {
-        return Question::JobProgress;
-    }
-    let context = match query {
-        "what changed in the indexing job since the last check" => Some(ChatSourceKind::Job),
-        "status of this job"
-        | "state of this job"
-        | "current job status"
-        | "how's this job doing"
-        | "is this job still running" => Some(ChatSourceKind::Job),
-        "status of this cycle"
-        | "state of this cycle"
-        | "current cycle status"
-        | "how's this cycle doing"
-        | "has this cycle finished" => Some(ChatSourceKind::Cycle),
-        _ => None,
-    };
-    if let Some(context) = context {
-        return Question::ContextStatus(context);
-    }
-    let log_source = match current_query {
-        "logs for this job"
-        | "job log summary"
-        | "summarize the logs for this job"
-        | "any errors or warnings for this job" => Some(ChatSourceKind::Job),
-        "logs for this cycle"
-        | "cycle log summary"
-        | "summarize the logs for this cycle"
-        | "any errors or warnings for this cycle" => Some(ChatSourceKind::Cycle),
-        _ => None,
-    };
-    if let Some(source) = log_source {
-        return Question::ContextLogs(source);
+    if let Some(intent) = selected_activity(request, source) {
+        return intent;
     }
     if matches!(
         current_query,
@@ -427,9 +454,18 @@ fn classify_simple(question: &str) -> Question {
     Question::Unsupported
 }
 
-fn conversational_intent(question: &str) -> Option<Question> {
-    if comparison_follow_up(question) {
-        return Some(Question::FollowUp);
+fn conversational_intent(question: &str, source: Option<ChatSourceKind>) -> Option<Question> {
+    if let Some(follow_up) = follow_up(question) {
+        return Some(match source {
+            Some(kind @ (ChatSourceKind::Job | ChatSourceKind::Cycle)) => match follow_up {
+                FollowUp::Reason => Question::ExplainSelected,
+                FollowUp::Refresh | FollowUp::Compare => Question::ContextStatus(kind),
+            },
+            _ => Question::FollowUp,
+        });
+    }
+    if asks_to_recall(question) {
+        return Some(Question::Recall);
     }
     let intent = match question {
         "how are you" | "how are you doing" | "how's it going" => Question::Greeting,
@@ -453,23 +489,6 @@ fn conversational_intent(question: &str) -> Option<Question> {
         | "what should i ask"
         | "what can you help me with"
         | "what can you help with" => Question::Help,
-        "and now"
-        | "what about now"
-        | "how about now"
-        | "why"
-        | "check again"
-        | "can you check again"
-        | "could you check again" => Question::FollowUp,
-        "what did i just ask"
-        | "what did i ask you"
-        | "what did i just say"
-        | "what was my last question"
-        | "what did you just say"
-        | "what was your last answer"
-        | "recap the last exchange"
-        | "what were we talking about"
-        | "what were we just talking about"
-        | "recap our conversation" => Question::Recall,
         "what happened"
         | "what does this mean"
         | "what does this status mean"
@@ -488,20 +507,327 @@ fn conversational_intent(question: &str) -> Option<Question> {
     Some(intent)
 }
 
-fn comparison_follow_up(question: &str) -> bool {
-    matches!(
-        question,
-        "compare with the previous reading"
-            | "compare with the last reading"
-            | "has that changed"
-            | "has it changed"
-            | "any change"
-            | "any changes"
-            | "is that still true"
-            | "is it still the same"
-            | "what changed"
-            | "what changed with it"
-    )
+const REQUEST_WORDS: &[&str] = &[
+    "a", "about", "am", "an", "and", "any", "are", "at", "be", "been", "being", "can", "could",
+    "did", "do", "does", "for", "from", "get", "give", "had", "has", "have", "how", "how's", "i",
+    "in", "is", "it", "it's", "its", "know", "let", "me", "my", "of", "on", "or", "our", "please",
+    "report", "show", "some", "tell", "than", "that", "that's", "the", "there", "this", "to", "us",
+    "was", "we", "were", "what", "what's", "whether", "which", "with", "would", "you", "your",
+];
+const PRESENT_WORDS: &[&str] = &[
+    "already",
+    "current",
+    "currently",
+    "latest",
+    "live",
+    "now",
+    "right",
+    "so",
+    "still",
+    "yet",
+];
+const WORKSTATION_WORDS: &[&str] = &["backend", "local", "workstation"];
+const STATUS_WORDS: &[&str] = &[
+    "active",
+    "complete",
+    "completed",
+    "doing",
+    "done",
+    "failed",
+    "finished",
+    "going",
+    "looking",
+    "paused",
+    "phase",
+    "queued",
+    "running",
+    "stage",
+    "started",
+    "state",
+    "status",
+    "update",
+    "waiting",
+];
+const PROGRESS_WORDS: &[&str] = &[
+    "along",
+    "far",
+    "left",
+    "many",
+    "made",
+    "much",
+    "percent",
+    "percentage",
+    "processed",
+    "progress",
+    "records",
+    "remaining",
+    "remains",
+    "rows",
+    "total",
+    "work",
+];
+const LOG_WORDS: &[&str] = &["error", "errors", "log", "logs", "warning", "warnings"];
+const CAUSE_WORDS: &[&str] = &[
+    "cause", "failure", "happened", "indicate", "mean", "reason", "why", "wrong",
+];
+const ACTIVITY_WORDS: &[&str] = &[
+    "attached",
+    "check",
+    "cycle",
+    "explain",
+    "fail",
+    "indexing",
+    "job",
+    "not",
+    "notification",
+    "recent",
+    "selected",
+    "summarise",
+    "summarize",
+    "summary",
+    "task",
+    "went",
+];
+
+fn terms(question: &str) -> Vec<&str> {
+    question
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '\'')
+        .filter(|word| !word.is_empty())
+        .map(|word| match word {
+            "how's" | "it's" | "that's" | "what's" => word,
+            _ => word.strip_suffix("'s").unwrap_or(word),
+        })
+        .collect()
+}
+
+fn includes(words: &[&str], choices: &[&str]) -> bool {
+    words.iter().any(|word| choices.contains(word))
+}
+
+fn only_supported(words: &[&str], groups: &[&[&str]]) -> bool {
+    words
+        .iter()
+        .all(|word| REQUEST_WORDS.contains(word) || groups.iter().any(|group| group.contains(word)))
+}
+
+fn selected_activity(question: &str, source: Option<ChatSourceKind>) -> Option<Question> {
+    let words = terms(question);
+    if !only_supported(
+        &words,
+        &[
+            PRESENT_WORDS,
+            STATUS_WORDS,
+            PROGRESS_WORDS,
+            LOG_WORDS,
+            CAUSE_WORDS,
+            ACTIVITY_WORDS,
+        ],
+    ) || words
+        .windows(2)
+        .any(|words| matches!(words, ["a" | "an", "job" | "task" | "cycle"]))
+    {
+        return None;
+    }
+    let job = includes(&words, &["job", "task"]);
+    let cycle = words.contains(&"cycle");
+    if job && cycle {
+        return None;
+    }
+    let progress = includes(
+        &words,
+        &[
+            "progress",
+            "remaining",
+            "remains",
+            "percent",
+            "percentage",
+            "processed",
+            "left",
+        ],
+    ) || words.contains(&"far") && words.contains(&"along")
+        || includes(&words, &["much", "many"])
+            && includes(
+                &words,
+                &[
+                    "work",
+                    "complete",
+                    "completed",
+                    "done",
+                    "finished",
+                    "records",
+                    "rows",
+                ],
+            );
+    let declared = if job {
+        Some(ChatSourceKind::Job)
+    } else if cycle {
+        Some(ChatSourceKind::Cycle)
+    } else if progress && includes(&words, &["it", "its", "this", "that"]) {
+        Some(ChatSourceKind::Job)
+    } else {
+        None
+    };
+    let kind = declared
+        .or(source)
+        .filter(|kind| matches!(kind, ChatSourceKind::Job | ChatSourceKind::Cycle))?;
+    if includes(&words, CAUSE_WORDS) || words.contains(&"explain") {
+        Some(Question::ExplainSelected)
+    } else if includes(&words, LOG_WORDS) {
+        Some(Question::ContextLogs(kind))
+    } else if progress && kind == ChatSourceKind::Job {
+        Some(Question::JobProgress)
+    } else if includes(&words, STATUS_WORDS) {
+        Some(Question::ContextStatus(kind))
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FollowUp {
+    Compare,
+    Refresh,
+    Reason,
+}
+
+fn follow_up(question: &str) -> Option<FollowUp> {
+    let words = terms(question);
+    if !only_supported(
+        &words,
+        &[
+            PRESENT_WORDS,
+            &[
+                "again",
+                "ago",
+                "another",
+                "answer",
+                "anything",
+                "before",
+                "change",
+                "changed",
+                "changes",
+                "check",
+                "compare",
+                "comparison",
+                "difference",
+                "different",
+                "earlier",
+                "explain",
+                "fresh",
+                "indexing",
+                "job",
+                "last",
+                "latest",
+                "measurement",
+                "new",
+                "observation",
+                "previous",
+                "reading",
+                "reason",
+                "recheck",
+                "refresh",
+                "same",
+                "since",
+                "true",
+                "update",
+                "updated",
+                "value",
+                "went",
+                "why",
+                "wrong",
+            ],
+        ],
+    ) {
+        return None;
+    }
+    let earlier = includes(&words, &["earlier", "last", "previous", "before"]);
+    let change = includes(&words, &["change", "changes", "changed"]);
+    let comparison = includes(
+        &words,
+        &["compare", "comparison", "difference", "different"],
+    );
+    if earlier && comparison
+        || change && (earlier || !words.contains(&"job"))
+        || words.contains(&"still") && includes(&words, &["same", "true"])
+    {
+        return Some(FollowUp::Compare);
+    }
+    if includes(&words, &["why", "reason", "wrong"]) && !words.contains(&"job") {
+        return Some(FollowUp::Reason);
+    }
+    let reread = includes(&words, &["fresh", "new", "another", "updated"])
+        && includes(&words, &["reading", "measurement", "observation", "check"]);
+    let refresh = includes(&words, &["again", "refresh", "recheck", "now"]) || reread;
+    (refresh && !comparison && !earlier && !words.contains(&"job")).then_some(FollowUp::Refresh)
+}
+
+fn asks_to_recall(question: &str) -> bool {
+    let words = terms(question);
+    if !only_supported(
+        &words,
+        &[&[
+            "answer",
+            "ask",
+            "asked",
+            "conversation",
+            "discuss",
+            "discussed",
+            "discussion",
+            "earlier",
+            "exchange",
+            "gave",
+            "just",
+            "last",
+            "previous",
+            "question",
+            "recall",
+            "recap",
+            "remind",
+            "reply",
+            "said",
+            "say",
+            "summarise",
+            "summarize",
+            "talk",
+            "talked",
+            "talking",
+        ]],
+    ) {
+        return false;
+    }
+    let subject = includes(
+        &words,
+        &[
+            "answer",
+            "conversation",
+            "discussion",
+            "exchange",
+            "question",
+            "reply",
+        ],
+    );
+    let recall = includes(
+        &words,
+        &["recall", "recap", "remind", "summarise", "summarize"],
+    );
+    let earlier = includes(&words, &["earlier", "just", "last", "previous"]);
+    let spoken = includes(
+        &words,
+        &[
+            "ask",
+            "asked",
+            "say",
+            "said",
+            "discuss",
+            "discussed",
+            "talk",
+            "talked",
+            "talking",
+        ],
+    );
+    let speaker = includes(&words, &["i", "you", "we"]);
+    (recall || earlier) && subject
+        || spoken && speaker && (earlier || includes(&words, &["did", "were"]))
 }
 
 fn without_opening_courtesy(question: &str) -> &str {
@@ -582,7 +908,47 @@ fn status_checks(query: &str) -> Option<StatusChecks> {
             return Some(group);
         }
     }
-    None
+    let words = terms(query);
+    const CHECK_WORDS: &[&str] = &[
+        "attention",
+        "block",
+        "blocked",
+        "blockers",
+        "check",
+        "checks",
+        "failed",
+        "failing",
+        "green",
+        "health",
+        "many",
+        "need",
+        "needs",
+        "not",
+        "pass",
+        "passed",
+        "passing",
+        "readiness",
+        "ready",
+        "red",
+        "status",
+        "unresolved",
+    ];
+    if !includes(&words, &["check", "checks"])
+        || !only_supported(&words, &[PRESENT_WORDS, WORKSTATION_WORDS, CHECK_WORDS])
+    {
+        return None;
+    }
+    let passed = includes(&words, &["green", "pass", "passed", "passing", "ready"]);
+    let failed = includes(&words, &["failed", "failing", "red"]);
+    let unresolved = includes(&words, &["attention", "blocked", "blockers", "unresolved"]);
+    match (passed, failed, unresolved) {
+        (true, false, false) if words.contains(&"not") => Some(StatusChecks::NotPassed),
+        (true, false, false) => Some(StatusChecks::Passed),
+        (false, true, false) if !words.contains(&"not") => Some(StatusChecks::Failed),
+        (false, false, true) if !words.contains(&"not") => Some(StatusChecks::Unresolved),
+        (false, false, false) if words.contains(&"status") => Some(StatusChecks::All),
+        _ => None,
+    }
 }
 
 fn status_check_group(group: &str) -> Option<StatusChecks> {
@@ -628,90 +994,93 @@ fn status_checks_follow_up(query: &str) -> Option<Question> {
 }
 
 fn metric(query: &str) -> Option<Metric> {
-    if let Some(metric) = host_usage(query) {
-        return Some(metric);
-    }
+    host_usage(query).or_else(|| job_count(query))
+}
 
-    let jobs_query = workstation_jobs_query(query);
-    let presence_query =
-        strip_any_prefix(jobs_query, &["are there ", "are ", "do we have "]).unwrap_or(jobs_query);
-    if let Some(metric) = short_job_count(presence_query) {
-        return Some(metric);
+fn job_count(query: &str) -> Option<Metric> {
+    let words = terms(query);
+    const JOB_COUNT_WORDS: &[&str] = &[
+        "24",
+        "count",
+        "depth",
+        "ended",
+        "enqueued",
+        "failed",
+        "failure",
+        "failures",
+        "hour",
+        "hours",
+        "job",
+        "jobs",
+        "last",
+        "many",
+        "number",
+        "past",
+        "previous",
+        "progress",
+        "queue",
+        "queued",
+        "retry",
+        "retrying",
+        "retries",
+        "running",
+        "scheduled",
+        "waiting",
+        "within",
+    ];
+    if !includes(&words, &["job", "jobs"])
+        || !only_supported(&words, &[PRESENT_WORDS, WORKSTATION_WORDS, JOB_COUNT_WORDS])
+    {
+        return None;
     }
-    let failed_query = strip_any_suffix(
-        jobs_query,
-        &[" in the last 24 hours", " in the past 24 hours"],
-    )
-    .unwrap_or(jobs_query);
-    if matches!(
-        failed_query,
-        "how many jobs failed"
-            | "how many failed jobs"
-            | "failed job count"
-            | "number of failed jobs"
-    ) {
-        return Some(Metric::FailedJobs);
+    let count =
+        includes(&words, &["any", "count", "depth", "many", "number"]) || query.starts_with("are ");
+    if !count {
+        return None;
     }
-    let count_subject = strip_any_prefix(jobs_query, &["how many ", "number of ", "count of "]);
-    let jobs_query = count_subject.unwrap_or(jobs_query);
-    let jobs_query = jobs_query.strip_suffix(" are there").unwrap_or(jobs_query);
-    let jobs_query = jobs_query
-        .strip_prefix("workstation ")
-        .unwrap_or(jobs_query);
-    match (jobs_query, count_subject.is_some()) {
-        ("queued job count" | "job queue depth", _)
-        | (
-            "queued jobs"
-            | "jobs are queued"
-            | "jobs are currently queued"
-            | "jobs are in the queue"
-            | "jobs in the queue"
-            | "jobs are waiting in the queue",
-            true,
-        ) => Some(Metric::QueuedJobs),
-        ("running job count" | "are jobs running", _)
-        | (
-            "running jobs"
-            | "jobs are running"
-            | "jobs are currently running"
-            | "jobs are in progress",
-            true,
-        ) => Some(Metric::RunningJobs),
-        ("retrying job count", _)
-        | (
-            "retrying jobs"
-            | "jobs are retrying"
-            | "jobs are currently retrying"
-            | "jobs scheduled to retry"
-            | "jobs are scheduled to retry"
-            | "jobs are waiting to retry",
-            true,
-        ) => Some(Metric::RetryingJobs),
-        _ => None,
+    let states = [
+        (
+            Metric::QueuedJobs,
+            includes(&words, &["queued", "queue", "enqueued"]),
+        ),
+        (
+            Metric::RunningJobs,
+            includes(&words, &["running", "progress"]),
+        ),
+        (
+            Metric::RetryingJobs,
+            includes(&words, &["retry", "retrying", "retries"]),
+        ),
+        (
+            Metric::FailedJobs,
+            includes(&words, &["failed", "failure", "failures"]),
+        ),
+    ];
+    let mut requested = states
+        .into_iter()
+        .filter_map(|(metric, wanted)| wanted.then_some(metric));
+    let metric = requested.next()?;
+    if requested.next().is_some() {
+        return None;
     }
+    let window = includes(
+        &words,
+        &["24", "hour", "hours", "last", "past", "previous", "within"],
+    );
+    if window
+        && (metric != Metric::FailedJobs
+            || !words
+                .windows(2)
+                .any(|window| matches!(window, ["24", "hour" | "hours"]))
+            || !includes(&words, &["last", "past", "previous", "within"]))
+    {
+        return None;
+    }
+    Some(metric)
 }
 
 fn workstation_jobs_query(query: &str) -> &str {
     strip_any_suffix(query, &[" on this workstation", " for this workstation"]).unwrap_or(query)
-}
-
-fn short_job_count(query: &str) -> Option<Metric> {
-    let query = strip_any_suffix(query, CURRENT_TIME).unwrap_or(query);
-    Some(match query {
-        "any queued jobs" | "any jobs queued" | "any jobs in the queue" => Metric::QueuedJobs,
-        "any running jobs"
-        | "any jobs running"
-        | "any jobs currently running"
-        | "any jobs still running"
-        | "any jobs in progress" => Metric::RunningJobs,
-        "any retrying jobs" | "any jobs retrying" | "any jobs waiting to retry" => {
-            Metric::RetryingJobs
-        }
-        "any failed jobs in the last 24 hours" | "any failed jobs in the past 24 hours" => {
-            Metric::FailedJobs
-        }
-        _ => return None,
-    })
 }
 
 fn host_resource_query(query: &str) -> &str {
@@ -789,67 +1158,51 @@ fn host_resources(query: &str) -> bool {
 }
 
 fn host_usage(query: &str) -> Option<Metric> {
-    let host_query = host_resource_query(query);
-    if let Some(metric) = strip_any_suffix(
-        host_query,
-        &[
-            " usage",
-            " use",
-            " utilization",
-            " utilisation",
-            " consumption",
-            " usage percentage",
-            " in use",
-            " used",
-        ],
-    )
-    .and_then(host_resource)
+    let words = terms(query);
+    const RESOURCES: &[&str] = &["cpu", "disk", "memory", "processor", "ram"];
+    const USAGE: &[&str] = &[
+        "consumption",
+        "usage",
+        "use",
+        "used",
+        "using",
+        "utilisation",
+        "utilization",
+    ];
+    if !includes(&words, USAGE)
+        || !only_supported(
+            &words,
+            &[
+                PRESENT_WORDS,
+                WORKSTATION_WORDS,
+                RESOURCES,
+                USAGE,
+                &[
+                    "api",
+                    "host",
+                    "much",
+                    "occupancy",
+                    "percent",
+                    "percentage",
+                    "space",
+                    "system",
+                    "we're",
+                ],
+            ],
+        )
     {
-        return Some(metric);
+        return None;
     }
-
-    let usage = strip_any_prefix(
-        host_query,
-        &[
-            "how much of ",
-            "how much ",
-            "what percent of ",
-            "what percentage of ",
-        ],
-    )?;
-    if let Some(usage) = strip_any_suffix(
-        usage,
-        &[
-            " is in use",
-            " is being used",
-            " is currently in use",
-            " is currently being used",
-            " is used",
-            " are we using",
-            " we are using",
-            " we're using",
-            " is the api host using",
-            " is the backend host using",
-        ],
-    ) {
-        return host_resource(strip_any_prefix(usage, &["the ", "our "]).unwrap_or(usage));
-    }
-    let usage = strip_any_suffix(usage, &[" are we at", " we are at", " we're at"])?;
-    let resource = strip_any_suffix(
-        usage,
-        &[" usage", " consumption", " utilization", " utilisation"],
-    )
-    .unwrap_or(usage);
-    host_resource(resource)
-}
-
-fn host_resource(resource: &str) -> Option<Metric> {
-    match resource {
-        "cpu" | "processor" | "system cpu" => Some(Metric::Cpu),
-        "memory" | "ram" | "system memory" => Some(Metric::Memory),
-        "disk" | "disk space" => Some(Metric::Disk),
-        _ => None,
-    }
+    let used = [
+        (Metric::Cpu, includes(&words, &["cpu", "processor"])),
+        (Metric::Memory, includes(&words, &["memory", "ram"])),
+        (Metric::Disk, words.contains(&"disk")),
+    ];
+    let mut requested = used
+        .into_iter()
+        .filter_map(|(metric, wanted)| wanted.then_some(metric));
+    let metric = requested.next()?;
+    requested.next().is_none().then_some(metric)
 }
 
 fn jobs_summary(query: &str) -> bool {
@@ -1092,6 +1445,160 @@ mod tests {
             ("Tell me about this.", Question::ExplainSelected),
         ] {
             assert_eq!(classify(question), intent, "{question}");
+        }
+    }
+
+    #[test]
+    fn composes_selected_activity_intent_from_subject_and_requested_information() {
+        for (prompt, kind, expected) in [
+            (
+                "Status?",
+                ChatSourceKind::Job,
+                Question::ContextStatus(ChatSourceKind::Job),
+            ),
+            (
+                "Could you give me the attached task's current stage?",
+                ChatSourceKind::Job,
+                Question::ContextStatus(ChatSourceKind::Job),
+            ),
+            (
+                "Is that job still running?",
+                ChatSourceKind::Job,
+                Question::ContextStatus(ChatSourceKind::Job),
+            ),
+            (
+                "What percentage of it is already complete?",
+                ChatSourceKind::Job,
+                Question::JobProgress,
+            ),
+            (
+                "How much work remains for the selected task?",
+                ChatSourceKind::Job,
+                Question::JobProgress,
+            ),
+            (
+                "Could you explain why the attached job failed?",
+                ChatSourceKind::Job,
+                Question::ExplainSelected,
+            ),
+            (
+                "Can you show me warnings from its logs?",
+                ChatSourceKind::Job,
+                Question::ContextLogs(ChatSourceKind::Job),
+            ),
+            (
+                "Has it already finished?",
+                ChatSourceKind::Cycle,
+                Question::ContextStatus(ChatSourceKind::Cycle),
+            ),
+            (
+                "What is the status of Project Gemini?",
+                ChatSourceKind::Job,
+                Question::Unsupported,
+            ),
+            (
+                "How far along is the James Webb telescope project?",
+                ChatSourceKind::Job,
+                Question::Unsupported,
+            ),
+            (
+                "What is a job status?",
+                ChatSourceKind::Job,
+                Question::Unsupported,
+            ),
+            (
+                "Stop this job and show the status.",
+                ChatSourceKind::Job,
+                Question::Unsupported,
+            ),
+            (
+                "Show all workstation jobs' logs.",
+                ChatSourceKind::Job,
+                Question::Unsupported,
+            ),
+        ] {
+            assert_eq!(
+                super::classify_with_source(prompt, Some(kind)),
+                expected,
+                "{prompt}"
+            );
+        }
+        assert_eq!(classify("Status?"), Question::Unsupported);
+    }
+
+    #[test]
+    fn distinguishes_fresh_followups_comparisons_and_recall() {
+        for prompt in [
+            "Give me a fresh reading.",
+            "Could you recheck it?",
+            "And now?",
+        ] {
+            assert_eq!(classify(prompt), Question::FollowUp, "{prompt}");
+            assert!(!super::requests_comparison(prompt), "{prompt}");
+        }
+        for prompt in [
+            "How does this compare to your earlier measurement?",
+            "Could you compare it with the previous observation?",
+            "Was it different than before?",
+            "What changed in the indexing job since the last check?",
+        ] {
+            assert_eq!(classify(prompt), Question::FollowUp, "{prompt}");
+            assert!(super::requests_comparison(prompt), "{prompt}");
+        }
+        for prompt in [
+            "Can you remind me of your previous reply?",
+            "What was the last answer you gave me?",
+            "Recap our earlier discussion.",
+        ] {
+            assert_eq!(classify(prompt), Question::Recall, "{prompt}");
+        }
+        for prompt in [
+            "Compare RAM with disk.",
+            "Could you check the index again last week?",
+            "What did you say about yesterday's weather?",
+        ] {
+            assert_eq!(classify(prompt), Question::Unsupported, "{prompt}");
+            assert!(!super::requests_comparison(prompt), "{prompt}");
+        }
+    }
+
+    #[test]
+    fn composes_scoped_live_metrics_and_check_groups() {
+        for (prompt, expected) in [
+            (
+                "How much memory does this workstation use?",
+                Question::Metric(Metric::Memory),
+            ),
+            (
+                "What percentage of the backend host's disk space is currently used?",
+                Question::Metric(Metric::Disk),
+            ),
+            (
+                "How many jobs ended in failure within the past 24 hours?",
+                Question::Metric(Metric::FailedJobs),
+            ),
+            (
+                "Can you give me the number of enqueued local jobs?",
+                Question::Metric(Metric::QueuedJobs),
+            ),
+            (
+                "Which of our current backend readiness checks need attention?",
+                Question::StatusChecks(StatusChecks::Unresolved),
+            ),
+            (
+                "How much memory does another host use?",
+                Question::Unsupported,
+            ),
+            (
+                "How many jobs ended in failure within the past 12 hours?",
+                Question::Unsupported,
+            ),
+            (
+                "Which status checks on the other workstation failed?",
+                Question::Unsupported,
+            ),
+        ] {
+            assert_eq!(classify(prompt), expected, "{prompt}");
         }
     }
 

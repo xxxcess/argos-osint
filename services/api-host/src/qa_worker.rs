@@ -528,7 +528,6 @@ impl QaWorkerSupervisor {
         request: QaWorkerRequest,
         profile: QaInferenceProfile,
         cancel: CancellationToken,
-        budget: Duration,
     ) -> Result<Option<QaWorkerThinking>> {
         request.validate()?;
         profile.validate()?;
@@ -536,7 +535,7 @@ impl QaWorkerSupervisor {
             request.thinking.is_none() && request.plan.is_some(),
             "QA Thinking requires an eligible plan"
         );
-        let deadline = tokio::time::Instant::now() + budget.min(TURN_LIMIT);
+        let deadline = tokio::time::Instant::now() + TURN_LIMIT;
         let mut stopped = self.stopping.subscribe();
         let mut slot = tokio::select! {
             biased;

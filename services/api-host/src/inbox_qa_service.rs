@@ -1007,21 +1007,26 @@ impl Executor {
             );
             return RunResult::Error;
         };
-        let budget = deadline.saturating_duration_since(Instant::now());
-        if budget.is_zero() {
+        let started = Instant::now();
+        if started >= deadline {
             return self.finish_inference_deadline(evidence, lease).await;
         }
 
         let cancel = CancellationToken::new();
-        let inference = self.model.think(request, profile, cancel.clone(), budget);
+        let inference = self.model.think(request, profile, cancel.clone());
         tokio::pin!(inference);
-        let mut next_check = Instant::now() + CHECK;
+        let mut next_check = started + CHECK;
         let mut polled = false;
         let result = loop {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break Err(RunResult::Stopped),
                 () = tokio::time::sleep_until(deadline) => {
+                    tracing::info!(
+                        qa_turn_stage = "thinking_deadline",
+                        thinking_elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Inbox QA Thinking used the remaining inference budget"
+                    );
                     break Err(if uses_fresh_evidence(evidence) {
                         self.finish_expired_evidence(lease).await
                     } else {
@@ -1072,10 +1077,28 @@ impl Executor {
                 );
                 return RunResult::Error;
             }
-            Err(result) => {
+            Err(mut result) => {
                 if polled {
-                    cancel.cancel();
-                    let _ = timeout(STOP_TIMEOUT, inference).await;
+                    if let RunResult::EvidenceExpired { keep_warm } = &mut result {
+                        // The stored turn is terminal. Discard the late Thinking record
+                        // after the supervisor validates it and restores the ready pipe.
+                        *keep_warm = drain_worker_result(
+                            inference.as_mut(),
+                            stop,
+                            started + WORKER_TURN_LIMIT,
+                            self.wait_for_drain_fence(lease, delivery, permit),
+                        )
+                        .await;
+                        if !*keep_warm {
+                            tracing::warn!(
+                                qa_turn_stage = "thinking_terminal_drain",
+                                "Inbox QA Thinking did not settle after the turn expired"
+                            );
+                        }
+                    } else {
+                        cancel.cancel();
+                        let _ = timeout(STOP_TIMEOUT, inference).await;
+                    }
                 }
                 return result;
             }
@@ -1195,17 +1218,26 @@ async fn drain_worker_terminal(
         loop {
             tokio::select! {
                 biased;
-                result = &mut inference => return result.is_ok(),
+                result = &mut inference => return result,
                 Some(_) = receiver.recv() => {}
             }
         }
     };
+    drain_worker_result(drain, stop, deadline, authority_lost).await
+}
+
+async fn drain_worker_result<T>(
+    inference: impl Future<Output = Result<T>>,
+    stop: &CancellationToken,
+    deadline: Instant,
+    authority_lost: impl Future<Output = ()>,
+) -> bool {
     tokio::select! {
         biased;
         () = stop.cancelled() => false,
         () = tokio::time::sleep_until(deadline) => false,
         () = authority_lost => false,
-        result = drain => result,
+        result = inference => result.is_ok(),
     }
 }
 
@@ -1605,6 +1637,33 @@ mod tests {
             permit.idle_renewal(ReplicaRenewal::Confirmed(late_deadline)),
             IdleHeartbeat::Reap
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn evidence_expiry_does_not_cancel_a_late_thinking_result() {
+        let started = Instant::now();
+        let expiry = started + Duration::from_millis(store::MAX_EVIDENCE_AGE_MS as u64);
+        let terminal = expiry + CHECK;
+        let inference = async {
+            tokio::time::sleep_until(terminal).await;
+            Ok(Some("Validated Thinking record."))
+        };
+        tokio::pin!(inference);
+        tokio::select! {
+            () = tokio::time::sleep_until(expiry) => {}
+            _ = inference.as_mut() => panic!("Thinking must still be running at expiry"),
+        }
+
+        assert!(
+            drain_worker_result(
+                inference.as_mut(),
+                &CancellationToken::new(),
+                started + WORKER_TURN_LIMIT,
+                std::future::pending(),
+            )
+            .await
+        );
+        assert_eq!(Instant::now(), terminal);
     }
 
     #[tokio::test(start_paused = true)]

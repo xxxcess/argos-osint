@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import hashlib
+import io
 from itertools import islice
 import json
 import os
@@ -33,6 +34,7 @@ DEFAULT_INFERENCE_PROFILE = {
     "trace_target": 64, "trace_max": 96,
 }
 FIXTURE_MODEL_MEMORY_MIB = 2048
+RUNNING_SEED_ROWS = 16_384
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DIAGNOSTIC = re.compile(r'\b(qa_(?:warm|replica|queue|turn|settings)_stage)="?([a-z0-9_]{1,40})\b')
 CONTEXT_DIAGNOSTIC = re.compile(r'\bcode="?(embedded_workstation_context_(?:path_)?unavailable)\b')
@@ -133,6 +135,34 @@ def authorize(registration):
         "expected_registration_revision": registration["registration_revision"],
         "expected_context_revision": registration["context_revision"],
     }
+
+
+def start_actor_seed(session, registration, csv, rows, request_id):
+    def call(operation, args):
+        value, _ = session.request_json({"op": operation, "args": args}, registration=registration)
+        return value
+
+    ticket = call("dataset_upload_start", {"kind": "actor_catalog", "size_bytes": len(csv),
+                                           "sha256": hashlib.sha256(csv).hexdigest()})
+    upload_id = ticket["upload_path"].rstrip("/").rsplit("/", 1)[-1]
+    uploaded, _ = session.upload_dataset_bytes(io.BytesIO(csv), upload_id, registration)
+    require(uploaded == len(csv), "The synthetic Actor Seed upload was incomplete")
+    staged = call("dataset_upload_finish", {"upload_id": upload_id})
+    require(staged["row_count"] == rows, "The synthetic Actor Seed upload changed row count")
+    receipt = call("seed_actors", {
+        "request_id": request_id,
+        "context": {**authorize(registration), "expected_configuration_revision": 0},
+        "dataset": staged["dataset"],
+    })
+    job_id = receipt["job_id"]
+    require(job_id and not receipt["already_completed"], "The synthetic Actor Seed was not accepted as a new job")
+    return job_id
+
+
+def observe_job(session, registration, job_id):
+    jobs, _ = session.request_json({"op": "jobs_list", "args": {"sort": "newest"}},
+                                   registration=registration)
+    return next((row for row in jobs["rows"] if row["id"] == job_id), None)
 
 
 def until(probe, ready, description, *, timeout=90, interval=0.25):
@@ -326,6 +356,8 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
     active = model()
     require(len(active) == 1, "Expected one isolated gated worker")
     worker, = active
+    with release_isolated_gate(model, worker) as release:
+        release()
     case = "draft" if draft else "finding"
     turn = request("turns", {"request_id": f"inbox-qa-smoke-cancel-{case}", "context": context,
                              "question": "hi" if draft else SUMMARY_QUESTION}, expected=(200, 201, 202))
@@ -374,28 +406,38 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
 
 
 @contextmanager
-def release_isolated_gate(model, worker):
+def isolated_worker_signals(model, worker):
     # Linux pins the original process across both turns. The fixture callback also
     # checks executable path and companion ancestry before signaling on either OS.
     pidfd = os.pidfd_open(worker) if sys.platform == "linux" else None
 
-    def release():
-        require(model() == [worker], "The original isolated gated worker is no longer resident")
+    def send(value):
+        require(model() == [worker], "The original isolated fixture worker is no longer resident")
         if pidfd is not None:
-            signal.pidfd_send_signal(pidfd, signal.SIGUSR1)
+            signal.pidfd_send_signal(pidfd, value)
         else:
-            os.kill(worker, signal.SIGUSR1)
+            os.kill(worker, value)
 
     try:
-        yield release
-    except Exception:
-        # Unblock the verified fixture before companion teardown, preserving the test failure.
-        with suppress(OSError, ValueError, subprocess.SubprocessError):
-            release()
-        raise
+        yield send
     finally:
         if pidfd is not None:
             os.close(pidfd)
+
+
+@contextmanager
+def release_isolated_gate(model, worker):
+    with isolated_worker_signals(model, worker) as send:
+        def release():
+            send(signal.SIGUSR1)
+
+        try:
+            yield release
+        except Exception:
+            # Unblock the verified fixture before companion teardown, preserving the test failure.
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                release()
+            raise
 
 
 def expired_operational_turn_keeps_generator(request, registration, model):
@@ -414,6 +456,7 @@ def expired_operational_turn_keeps_generator(request, registration, model):
         return {"turn_id": turn["turn_id"], "after": 0, "wait_seconds": 0}
 
     with release_isolated_gate(model, worker) as release:
+        release()
         started = time.monotonic()
         query = submit("expired-operational-turn", SUMMARY_QUESTION)
         held = until(lambda: request("events", query=query),
@@ -463,6 +506,100 @@ def expired_operational_turn_keeps_generator(request, registration, model):
     return {"expired_operational_terminal_state": turn["state"], "expired_operational_replay_stable": True,
             "expired_operational_worker_reused": True, "expired_operational_held_after_terminal_ms": held_ms,
             "post_expiry_greeting_state": follow_up["state"]}
+
+
+def attached_job_expiry_keeps_generator(session, registration, request, model, evidence):
+    context = authorize(registration)
+    before = request("settings")
+    require(before["phase"] == "off", "The attached-job fixture must start with inference off")
+    updated = request("settings", {"context": context, "expected_revision": before["revision"], "enabled": True})
+    ready = ready_model(request, "gpt2-small", updated=updated)
+    workers = model()
+    require(len(workers) == 1, "Expected one verified worker for the attached-job fixture")
+    worker, = workers
+
+    header = embedded.DEFAULT_CSV.splitlines(keepends=True)[0]
+    rows = "".join(f"qa-running-{row},Fixture Actor {row},organization,[],fixture actor {row}\n"
+                   for row in range(RUNNING_SEED_ROWS))
+    job_id = start_actor_seed(session, registration, header + rows.encode(), RUNNING_SEED_ROWS,
+                              "qa-live-seed-with-notification")
+    source = {"kind": "job", "id": job_id}
+
+    def job():
+        row = observe_job(session, registration, job_id)
+        if row:
+            evidence["observed_seed_state"] = row["state"]
+            evidence["observed_seed_rows"] = row.get("progress_done")
+            if row.get("error_summary") in SAFE_CATALOG_FAILURES:
+                evidence["seed_failure"] = row["error_summary"]
+        return row
+
+    running = until(job, lambda row: row and row["state"] in (TERMINAL_JOB_STATES | {"running"}),
+                    "The synthetic seed did not start", timeout=40)
+    require(running["state"] == "running", "The synthetic seed stopped before the notification turn")
+    evidence["started_with_running_seed"] = True
+
+    payload = {"request_id": "qa-attached-job-expired-thinking", "context": context,
+               "source": source, "job_notification": True, "question": "status?"}
+    def submit(payload):
+        accepted = request("turns", payload, expected=(200, 201, 202))
+        return {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
+
+    with release_isolated_gate(model, worker) as release:
+        started = time.monotonic()
+        query = submit(payload)
+        expired = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
+                        "The held Thinking turn never expired", timeout=12, interval=0.1)
+        turn = expired["turn"]
+        availability = request("settings")
+        same_worker = model() == [worker]
+        evidence.update(expired_state=turn["state"], limitation=turn.get("limitation"),
+                        expired_ms=round((time.monotonic() - started) * 1000),
+                        phase_after_expiry=availability["phase"],
+                        availability_reason=availability.get("availability_reason"),
+                        same_worker_after_expiry=same_worker)
+        terminal = [event["sequence"] for event in expired["events"] if event["state"] in TERMINAL]
+        require(not expired["gap"] and any(event.get("stage") == "thinking" for event in expired["events"])
+                and turn["state"] == "insufficient_context" and turn.get("limitation") == "observation_expired"
+                and terminal == [turn["cursor"]] and not turn.get("reply") and not turn.get("thinking_trace")
+                and not any(event.get("thinking_trace") or event.get("provisional_delta") for event in expired["events"]),
+                "The attached-job turn did not expire during Thinking with its result withheld")
+        require(same_worker and availability["phase"] == "ready",
+                "A Thinking evidence expiry interrupted the verified worker")
+        release()
+
+        before_retry = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                             or row["state"] == "running" and row.get("progress_done") is not None),
+                             "The running seed did not expose progress for the attached reply", timeout=40)
+        require(before_retry["state"] == "running" and before_retry["progress_total"] == RUNNING_SEED_ROWS,
+                "The seed did not report active progress and its expected total for the attached retry")
+        fresh = submit({**payload, "request_id": "qa-attached-job-fresh-after-expiry",
+                        "question": "Can you show the current progress of this task?"})
+        page = until(lambda: request("events", query=fresh), lambda page: page["turn"].get("stage") == "writing"
+                     or page["turn"]["state"] in TERMINAL, "The attached retry did not reach Writing", timeout=10,
+                     interval=0.1)
+        require(page["turn"].get("stage") == "writing", "The attached retry terminated before Writing")
+        release()
+        retry = until(lambda: request("events", query=fresh), lambda page: page["turn"]["state"] in TERMINAL,
+                      "The retry did not settle after Writing was released", timeout=12, interval=0.1)
+
+    retried = retry["turn"]
+    require(retried["state"] == "answered" and retried.get("reply") and not retry["gap"],
+            "The fresh attached question did not produce a generated answer")
+    require_two_pass(retried, retry["events"])
+    after_retry = job()
+    finding = cited_finding(retried, "job", job_id)
+    progress = re.search(r"\b([0-9]+) of ([0-9]+) actor rows processed\b", finding["text"])
+    require(progress is not None and int(progress[2]) == RUNNING_SEED_ROWS and after_retry is not None
+            and before_retry["progress_done"] <= int(progress[1]) <= after_retry["progress_done"]
+            and finding.get("provenance") == {"kind": "current"}, "Retry missed current scoped seed progress")
+    require(retried["model_generation"] == ready["generation"] and model() == [worker]
+            and request("settings")["phase"] == "ready", "Retry required a different worker")
+    retained = next((saved for saved in request("history") if saved["turn_id"] == turn["turn_id"]), None)
+    require(retained == turn, "The late Thinking response changed the expired history entry")
+    evidence.update(retry_state=retried["state"], retry_rows=int(progress[1]), total_rows=RUNNING_SEED_ROWS,
+                    worker_reused_for_retry=True, late_result_discarded=True)
+    stop_model(request, registration, model, ready)
 
 
 def ready_model(request, target, *, updated=None, stages=None):
@@ -1852,6 +1989,12 @@ def run_embedded(args):
             stop_model(request, registration, gated_model, request("settings"))
             expiry = expired_operational_turn_keeps_generator(request, registration, gated_model)
             stop_model(request, registration, gated_model, request("settings"))
+            result["attached_job_thinking_expiry"] = attached_expiry = {}
+            try:
+                attached_job_expiry_keeps_generator(session, registration, request, gated_model, attached_expiry)
+            except (KeyError, OSError, ValueError):
+                print(json.dumps({"attached_job_thinking_expiry": attached_expiry}), file=sys.stderr)
+                raise
 
     return {"runtime": attestation["transport"], "transport_attestation": attestation, "target": digests["target"],
             "source_sha": digests["source_sha"], "manual_model_target_rejected": True,

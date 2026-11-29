@@ -3,8 +3,6 @@
 
 import argparse
 from datetime import datetime
-import hashlib
-import io
 import json
 import math
 import os
@@ -88,36 +86,15 @@ def observe_oracle(session, registration):
     return {"checks": checks, "jobs": jobs["counts"]}
 
 
-def seed_actor_fixture(session, registration, context, *, second=False):
+def seed_actor_fixture(session, registration, *, second=False):
     csv = qa.embedded.DEFAULT_CSV
     if second:
         csv += b"actor-smoke-3,West Market Association,organization,[],west market association\n"
     expected_rows = 3 if second else 2
 
-    def call(operation, args):
-        value, _ = session.request_json({"op": operation, "args": args}, registration=registration)
-        return value
-
-    ticket = call("dataset_upload_start", {"kind": "actor_catalog", "size_bytes": len(csv),
-                                           "sha256": hashlib.sha256(csv).hexdigest()})
-    upload_id = ticket["upload_path"].rstrip("/").rsplit("/", 1)[-1]
-    uploaded, _ = session.upload_dataset_bytes(io.BytesIO(csv), upload_id, registration)
-    qa.require(uploaded == len(csv), "The benchmark actor upload was incomplete")
-    staged = call("dataset_upload_finish", {"upload_id": upload_id})
-    qa.require(staged["row_count"] == expected_rows, "The benchmark actor upload changed row count")
-    receipt = call("seed_actors", {
-        "request_id": f"workstation-bench-seed-{expected_rows}",
-        "context": {**context, "expected_configuration_revision": 0},
-        "dataset": staged["dataset"],
-    })
-    job_id = receipt["job_id"]
-    qa.require(job_id and not receipt["already_completed"], "The benchmark seed was not accepted as a new job")
-
-    def observe_job():
-        jobs = call("jobs_list", {"sort": "newest"})
-        return next((row for row in jobs["rows"] if row["id"] == job_id), None)
-
-    job = qa.until(observe_job, lambda row: row and row["state"] in qa.TERMINAL_JOB_STATES,
+    job_id = qa.start_actor_seed(session, registration, csv, expected_rows, f"workstation-bench-seed-{expected_rows}")
+    job = qa.until(lambda: qa.observe_job(session, registration, job_id),
+                   lambda row: row and row["state"] in qa.TERMINAL_JOB_STATES,
                    "The benchmark actor seed did not settle", timeout=45)
     qa.require(job["operation"] == "actor_seed" and job["state"] == "completed"
                and job.get("progress_done") == job.get("progress_total") == expected_rows,
@@ -429,7 +406,7 @@ def run_iteration(args, binary, target, profile):
                 previous_reading = previous_memory
                 if kind == "job_progress":
                     if key != "job-progress-follow-up":
-                        job = seed_actor_fixture(session, registration, context, second=job is not None)
+                        job = seed_actor_fixture(session, registration, second=job is not None)
                         source = {"kind": "job", "id": job["id"]}
                     case_oracle = {**oracle, "job": job}
                     previous_reading = previous_job_reading

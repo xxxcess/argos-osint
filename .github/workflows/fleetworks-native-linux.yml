@@ -316,6 +316,8 @@ jobs:
             --scene inbox-qa-explain-notification \
             --scene inbox-qa-stopped \
             --scene inbox-qa-evidence-expired \
+            --scene inbox-qa-job-expired-worker-failed \
+            --scene inbox-qa-job-expired-retry \
             --scene inbox-qa-busy-retry \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
@@ -332,6 +334,8 @@ jobs:
             --script-expect-key inbox-qa-job-follow-up=inbox-qa-sources-back \
             --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
             --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
+            --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
+            --script-expect-key inbox-qa-job-expired-retry=inbox-qa-explain-preview \
             --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
             --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
             --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \

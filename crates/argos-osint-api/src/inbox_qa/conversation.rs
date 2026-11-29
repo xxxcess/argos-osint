@@ -80,20 +80,23 @@ impl Resolution {
         source: Option<&ChatSourceReference>,
         constraints: Vec<Constraint>,
     ) -> Option<Self> {
-        let clauses = question::contextual_subject(question);
+        let clauses = question::contextual_subject(question, source.map(|source| source.kind));
         let (intent, general) = match source {
-            Some(source) => clauses
-                .filter(|(intent, _)| match *intent {
-                    Question::ExplainSelected => true,
-                    Question::ContextStatus(kind) | Question::ContextLogs(kind) => {
-                        kind == source.kind
-                    }
-                    Question::Readiness(check) | Question::ReadinessExplanation(check) => {
-                        source.kind == ChatSourceKind::Readiness && source.id == check.as_str()
-                    }
-                    _ => false,
-                })
-                .unwrap_or((Question::ExplainSelected, None)),
+            Some(source) => match clauses.filter(|(intent, _)| match *intent {
+                Question::ExplainSelected => true,
+                Question::JobProgress => source.kind == ChatSourceKind::Job,
+                Question::ContextStatus(kind) | Question::ContextLogs(kind) => kind == source.kind,
+                Question::Readiness(check) | Question::ReadinessExplanation(check) => {
+                    source.kind == ChatSourceKind::Readiness && source.id == check.as_str()
+                }
+                _ => false,
+            }) {
+                Some(clauses) => clauses,
+                None if matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Cycle) => {
+                    return Some(Self::original(Question::ChooseSubject, None));
+                }
+                None => (Question::ExplainSelected, None),
+            },
             None => clauses?,
         };
         let mut resolution = Self::original(intent, source);
@@ -105,12 +108,30 @@ impl Resolution {
 
 /// An attachment from an earlier composer action can survive a new question.
 /// Ignore it only when the question can stand on its own without the source.
-pub(super) fn ignores_selected_source(question: &str, intent: Question) -> bool {
+pub(super) fn ignores_selected_source(
+    question: &str,
+    intent: Question,
+    source: &ChatSourceReference,
+) -> bool {
     if matches!(
         intent,
-        Question::Greeting | Question::Acknowledgement | Question::Help
+        Question::Greeting
+            | Question::Acknowledgement
+            | Question::Help
+            | Question::Recall
+            | Question::Metric(_)
+            | Question::HostResources
+            | Question::JobsSummary
+            | Question::RunningJobList
+            | Question::StatusChecks(_)
+            | Question::StatusChecksFollowUp(..)
+            | Question::Configuration
+            | Question::Summary
     ) {
         return true;
+    }
+    if let Question::Readiness(check) | Question::ReadinessExplanation(check) = intent {
+        return source.kind != ChatSourceKind::Readiness || source.id != check.as_str();
     }
     if intent != Question::Unsupported || !question::general_clause(question) {
         return false;
@@ -165,10 +186,16 @@ pub(super) fn resolve(
     previous: Option<&Focus>,
     pending: Option<&PendingClarification>,
 ) -> Resolution {
-    let selected = selected.filter(|_| !ignores_selected_source(question, original));
+    let selected = selected.filter(|source| !ignores_selected_source(question, original, source));
     if features.status != Status::Complete {
-        if original == Question::JobProgress {
-            return resolve_job_progress(selected, previous, Vec::new(), &TimeRequest::Current);
+        if let Some(activity) = resolve_activity(
+            original,
+            selected,
+            previous,
+            Vec::new(),
+            &TimeRequest::Current,
+        ) {
+            return activity;
         }
         if original == Question::Unsupported {
             if let Some(contextual) = Resolution::with_context(question, selected, Vec::new()) {
@@ -185,23 +212,45 @@ pub(super) fn resolve(
             .expect("the failed jobs count has an operational focus");
         return apply_time(focus, &TimeRequest::Current, false);
     }
-    let (temporal, time) = extract_time(question, features);
+    let requested = question::parsed_text(question, features, &ignored);
+    let (temporal, time) =
+        if question::requests_comparison(requested.as_deref().unwrap_or(question)) {
+            (None, TimeRequest::Current)
+        } else {
+            extract_time(question, features)
+        };
     ignored.extend(temporal);
     let has_reference = features.references.iter().any(|reference| {
         !ignored.iter().any(|span| {
             span.start_byte <= reference.start_byte && reference.end_byte <= span.end_byte
         })
     });
-    let normalized = normalize(&remove_phrases(question, ignored));
+    let parsed = question::parsed_text(question, features, &ignored);
+    let text = parsed.unwrap_or_else(|| remove_phrases(question, ignored));
+    let normalized = normalize(&text);
     let corrected = !features.corrections.is_empty();
     let base = if corrected {
         correct_subject(&normalized)
     } else {
         &normalized
     };
-    let routed = question::classify(base);
-    if routed == Question::JobProgress {
-        return resolve_job_progress(selected, previous, constraints, &time);
+    let prior_activity = previous
+        .and_then(|focus| focus.source.as_ref())
+        .filter(|source| matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Cycle))
+        .filter(|_| question::may_inherit_activity(question, features, has_reference));
+    let routed =
+        question::classify_with_source(base, selected.or(prior_activity).map(|source| source.kind));
+    let selected = selected.filter(|source| !ignores_selected_source(base, routed, source));
+    let previous_activity =
+        previous.filter(|_| features.terms.is_none() || prior_activity.is_some());
+    if let Some(activity) = resolve_activity(
+        routed,
+        selected,
+        previous_activity,
+        constraints.clone(),
+        &time,
+    ) {
+        return activity;
     }
     let standalone = if features.subjects.is_empty() {
         None
@@ -292,18 +341,26 @@ pub(super) fn resolve(
     Resolution::original(original, selected)
 }
 
-fn resolve_job_progress(
+fn resolve_activity(
+    intent: Question,
     selected: Option<&ChatSourceReference>,
     previous: Option<&Focus>,
     constraints: Vec<Constraint>,
     time: &TimeRequest,
-) -> Resolution {
+) -> Option<Resolution> {
+    let kind = match intent {
+        Question::JobProgress => ChatSourceKind::Job,
+        Question::ContextStatus(kind) | Question::ContextLogs(kind) => kind,
+        _ => return None,
+    };
     let source = selected.or_else(|| previous.and_then(|focus| focus.source.as_ref()));
-    let source = source.filter(|source| source.kind == ChatSourceKind::Job);
-    match source.and_then(|source| make_focus(Question::JobProgress, Some(source), constraints)) {
-        Some(focus) => apply_time(focus, time, selected.is_none()),
-        None => Resolution::original(Question::JobProgress, None),
-    }
+    let source = source.filter(|source| source.kind == kind);
+    Some(
+        match source.and_then(|source| make_focus(intent, Some(source), constraints)) {
+            Some(focus) => apply_time(focus, time, selected.is_none()),
+            None => Resolution::original(intent, None),
+        },
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -743,6 +800,8 @@ fn focus_metric(metric: Metric) -> FocusMetric {
 
 #[cfg(test)]
 mod tests {
+    use argos_osint_core::nlp::conversation::Hint;
+    use argos_osint_core::nlp::conversation::HintKind;
     use argos_osint_core::nlp::conversation::TemporalCandidate;
     use argos_osint_core::nlp::Span;
     use fleetworks_contracts::chat::{ChatSourceKind, ChatSourceReference};
@@ -843,6 +902,94 @@ mod tests {
             );
             assert_eq!(standalone.intent, Question::Unsupported);
             assert!(standalone.source.is_none());
+        }
+    }
+
+    #[test]
+    fn parsed_subject_and_verb_keep_status_on_an_exact_job_and_allow_redirects() {
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "active-seed".into()).unwrap();
+        let prompt = "Can you tell me the stage of the attached task?";
+        let mut parsed = complete();
+        parsed.terms = Some(
+            [
+                "Can",
+                "you",
+                "tell",
+                "me",
+                "the",
+                "stage",
+                "of",
+                "the attached",
+                "task",
+            ]
+            .into_iter()
+            .map(|word| span(prompt, word))
+            .collect(),
+        );
+        parsed.subjects.push(span(prompt, "task"));
+        parsed.hints.push(Hint {
+            span: span(prompt, "tell"),
+            kind: HintKind::Verb,
+        });
+        parsed.hints.push(Hint {
+            span: span(prompt, "stage"),
+            kind: HintKind::Noun,
+        });
+        assert_eq!(
+            question::parsed_text(prompt, &parsed, &[]).as_deref(),
+            Some(prompt)
+        );
+        let attached = resolve(
+            prompt,
+            Some(&job),
+            question::classify_with_source(prompt, Some(job.kind)),
+            &parsed,
+            None,
+            None,
+        );
+        assert_eq!(
+            attached.intent,
+            Question::ContextStatus(ChatSourceKind::Job)
+        );
+        assert_eq!(attached.source.as_ref(), Some(&job));
+
+        let prompt = "What is the status of Project Gemini?";
+        let standalone = resolve(
+            prompt,
+            Some(&job),
+            question::classify_with_source(prompt, Some(job.kind)),
+            &complete(),
+            attached.focus.as_ref(),
+            None,
+        );
+        assert_eq!(standalone.intent, Question::Unsupported);
+        assert!(standalone.source.is_none());
+
+        let prompt = "How much memory is this workstation using?";
+        let metric = resolve(
+            prompt,
+            Some(&job),
+            question::classify_with_source(prompt, Some(job.kind)),
+            &complete(),
+            attached.focus.as_ref(),
+            None,
+        );
+        assert_eq!(metric.intent, Question::Metric(Metric::Memory));
+        assert!(metric.source.is_none());
+
+        for features in [complete(), Features::terminal(Status::Disabled)] {
+            for prompt in ["Show all workstation jobs' logs.", "Stop this job."] {
+                let result = resolve(
+                    prompt,
+                    Some(&job),
+                    question::classify_with_source(prompt, Some(job.kind)),
+                    &features,
+                    attached.focus.as_ref(),
+                    None,
+                );
+                assert_eq!(result.intent, Question::ChooseSubject, "{prompt}");
+                assert!(result.source.is_none(), "{prompt}");
+            }
         }
     }
 

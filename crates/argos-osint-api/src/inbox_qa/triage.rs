@@ -76,10 +76,14 @@ impl ActivityFact {
         text
     }
 
-    pub(super) fn progress_explanation(&self) -> String {
+    pub(super) fn progress_explanation(&self, report_missing_progress: bool) -> String {
         let status = format!("{} is {}.", self.label, self.status);
         let Some(JobProgress { done, total }) = self.progress.as_ref() else {
-            return format!("{status} No verified progress has been recorded for this job.");
+            return if report_missing_progress {
+                format!("{status} No verified progress has been recorded for this job.")
+            } else {
+                status
+            };
         };
         match (self.check, total) {
             (Some(ReadinessCheckId::ActorCatalog), Some(total)) => {
@@ -459,7 +463,7 @@ mod tests {
             ..JobRow::default()
         };
         let progress = |job: &JobRow| {
-            activity_projection(job, "Actor catalog seed job").progress_explanation()
+            activity_projection(job, "Actor catalog seed job").progress_explanation(true)
         };
         assert_eq!(
             progress(&job),

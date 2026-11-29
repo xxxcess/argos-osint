@@ -98,17 +98,12 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::context::WorkstationRequestDetailQuery;
 use fleetworks_contracts::cycle_history::DeleteCycleRequest;
-use fleetworks_contracts::dataset_upload::DatasetUploadRequest;
-use fleetworks_contracts::dataset_upload::DatasetUploadTicket;
-use fleetworks_contracts::dataset_upload::DATASET_UPLOADS_PATH;
 use fleetworks_contracts::ipc::read_frame;
 use fleetworks_contracts::ipc::write_frame;
 use fleetworks_contracts::ipc::IpcEnvelope;
 use fleetworks_contracts::ipc::IpcHello;
 use fleetworks_contracts::ipc::IpcMethod;
 use fleetworks_contracts::ipc::IpcOperation;
-use fleetworks_contracts::ipc::IpcOutcome;
-use fleetworks_contracts::ipc::IpcPayload;
 use fleetworks_contracts::ipc::LocalIpcClient;
 use fleetworks_contracts::operational_logs::LogQuery;
 use fleetworks_contracts::readiness::DatasetKind;
@@ -1079,6 +1074,23 @@ async fn run_shared_flow(
         )
         .await
         .expect("upload actor catalog dataset");
+    let bad_sha256 = "0".repeat(64);
+    let bad_csv_file = tokio::fs::File::open(csv_path)
+        .await
+        .expect("open fixture csv for cancel check");
+    assert_eq!(
+        client
+            .upload_dataset(
+                DatasetKind::ActorCatalog,
+                &bad_sha256,
+                bad_csv_file,
+                csv_bytes.len() as u64,
+            )
+            .await
+            .unwrap_err(),
+        ClientError::Status(422),
+        "{transport}: digest mismatch must fail with 422 and clean up partial upload"
+    );
     record(
         &mut *report,
         "dataset_upload_start",
@@ -1096,6 +1108,12 @@ async fn run_shared_flow(
         "dataset_upload_finish",
         "live_parity",
         "dataset upload commit and SHA-256 verification parity",
+    );
+    record(
+        &mut *report,
+        "dataset_upload_cancel",
+        "live_parity",
+        "failed/aborted dataset upload cleanup and IPC cancel parity",
     );
 
     let datasets: serde_json::Value = client

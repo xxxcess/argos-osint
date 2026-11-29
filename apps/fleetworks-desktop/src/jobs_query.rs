@@ -289,6 +289,10 @@ impl JobsQueryState {
     pub fn loaded_pages(&self) -> usize {
         usize::from(self.page.is_some()) + self.tail_pages
     }
+    /// A rejected cursor can be replaced with a fresh head read under the same registration.
+    pub(crate) fn can_restart(&self) -> bool {
+        self.status == JobsLoad::RestartRequired && self.connected() && !self.busy()
+    }
     /// Whether the user can ask for more rows right now.
     pub fn can_load_more(&self) -> bool {
         self.status == JobsLoad::Ready
@@ -413,7 +417,7 @@ impl JobsQueryState {
                     clear_selection: false,
                 }
             }
-            JobsEvent::Poll => {
+            JobsEvent::Poll if self.status != JobsLoad::RestartRequired => {
                 if self.loading_more() {
                     // Wait for an active tail continuation rather than cancelling it.
                     JobsEffect::default()
@@ -595,10 +599,7 @@ impl JobsQueryState {
                     self.message =
                         Some("Jobs access changed. Reconnect with current credentials.".into());
                 } else if self.status == JobsLoad::RestartRequired {
-                    self.message = Some(
-                        "This page expired or its scope changed. Apply filters to restart Jobs."
-                            .into(),
-                    );
+                    self.message = Some("This Jobs page expired or its scope changed.".into());
                 } else {
                     self.message = Some(error.to_string());
                 }

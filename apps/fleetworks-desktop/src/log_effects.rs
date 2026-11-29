@@ -58,7 +58,7 @@ impl State {
             self.scoped_logs.following = false;
             return;
         }
-        if self.scoped_logs.busy() {
+        if self.scoped_logs.busy() || self.scoped_logs.status == logs::LogStatus::DisplayLimit {
             return;
         }
         if self.scoped_logs.status == logs::LogStatus::Unavailable {

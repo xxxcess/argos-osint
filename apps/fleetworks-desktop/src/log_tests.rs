@@ -186,10 +186,10 @@ fn follow_only_runs_when_visible_and_late_hidden_reply_cannot_repopulate_rows() 
 }
 
 #[test]
-fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_export() {
-    let mut logs = LogState::default();
-    logs.bind(Some(binding("a")), true);
-    logs.set_visible(true);
+fn display_limit_keeps_loaded_summaries_and_pauses_live_log_updates() {
+    let mut state = shell();
+    state.reveal_operational_logs();
+    let logs = &mut state.scoped_logs;
     let first = logs.refresh().expect("first page");
     logs.complete(
         &first,
@@ -215,11 +215,12 @@ fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_e
         );
     }
     assert_eq!(logs.rows.len(), 450);
-    let old_cursor = logs.follow_cursor.clone();
+    let old_follow_cursor = logs.follow_cursor.clone();
+    let old_older_cursor = logs.next_cursor.clone();
     logs.set_following(true);
     let ticket = logs.follow().expect("last permitted follow");
-    logs.complete(
-        &ticket,
+    state.complete_scoped_logs(
+        ticket,
         Ok(LogReply::Page(page(
             500,
             100,
@@ -228,18 +229,44 @@ fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_e
             None,
         ))),
     );
+    state.sync_operational_logs_with_selected_job(true);
+    let logs = &state.scoped_logs;
     assert_eq!(logs.status, LogStatus::DisplayLimit);
     assert_eq!(
         logs.rows.len(),
         450,
         "the client never silently drops a suffix and advances past it"
     );
-    assert_eq!(logs.follow_cursor, old_cursor);
+    assert_eq!(logs.follow_cursor, old_follow_cursor);
+    assert_eq!(logs.next_cursor, old_older_cursor);
     assert!(!logs.following && !logs.can_load_older() && !logs.can_follow());
+    assert!(
+        logs.active_ticket().is_none(),
+        "job progress must not restart a capped log"
+    );
     assert!(logs.can_export());
     let copied = logs.copy_loaded().expect("explicit loaded-subset copy");
     assert!(!copied.complete_eligible_scope);
     assert_eq!(copied.rows, 450);
+
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains("Live log updates are paused."));
+    assert!(tree.contains("Scroll to review the loaded summaries."));
+    assert!(runtime.find("jobs-back-to-list").is_some());
+    assert!(!runtime
+        .elements()
+        .iter()
+        .any(|element| element.text.as_deref() == Some("Live")));
 }
 
 #[test]

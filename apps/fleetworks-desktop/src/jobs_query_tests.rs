@@ -872,6 +872,7 @@ fn near_end_loads_one_tail_only_when_the_sentinel_comes_on_screen() {
 #[test]
 fn near_end_pauses_after_a_failed_tail_until_the_explicit_retry() {
     let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
     state.jobs_near_end(true);
     let tail = state.scoped_jobs.active_ticket().expect("tail").clone();
     state.complete_scoped_jobs(tail, Err(ClientError::Transport));
@@ -881,8 +882,139 @@ fn near_end_pauses_after_a_failed_tail_until_the_explicit_retry() {
         state.scoped_jobs.active_ticket().is_none(),
         "a failed tail is not retried by scrolling"
     );
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view("jobs-load-more"));
+    runtime.frame(0.02);
+    let (x, y) = runtime.find("jobs-load-more").expect("visible tail retry");
+    assert!(runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some("jobs-load-more")
+            && element.label.as_deref() == Some("Retry")
+    }));
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.04);
+    assert!(runtime.state.scoped_jobs.loading_more());
+    let retry = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("tail retry");
+    assert_eq!(retry.query.cursor.as_deref(), Some(cursor(2).as_str()));
+    assert!(runtime.find("activity-job-fixture-job-1").is_some());
+}
+
+#[test]
+fn expired_continuation_reloads_jobs_only_after_a_click_and_uses_a_fresh_head() {
+    use crate::app::Intent;
+    use crate::backend::ReadKind;
+
+    let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
     state.request_jobs(JobsEvent::More);
-    assert!(state.scoped_jobs.loading_more(), "Retry still works");
+    let tail = state.scoped_jobs.active_ticket().expect("tail").clone();
+    state.complete_scoped_jobs(tail.clone(), Err(ClientError::Status(409)));
+    state.intents.clear();
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.scoped_jobs.status, JobsLoad::RestartRequired);
+    assert!(runtime.find("activity-job-fixture-job-1").is_none());
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("This Jobs page expired or its scope changed."));
+    runtime.update(|state, _| state.request_jobs(JobsEvent::Poll));
+    runtime.frame(0.02);
+    assert!(runtime.state.scoped_jobs.active_ticket().is_none());
+    assert!(runtime.state.intents.is_empty());
+
+    let (x, y) = runtime.find("jobs-restart").expect("visible Jobs reload");
+    let ([left, top, width, height], _) = runtime.presented("jobs-body").expect("Jobs viewport");
+    assert!((left..left + width).contains(&x) && (top..top + height).contains(&y));
+    for _ in 0..2 {
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+    }
+    runtime.frame(0.04);
+    let head = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("fresh head read")
+        .clone();
+    assert_eq!(head.binding, tail.binding);
+    assert_eq!(head.query.limit, Some(PAGE_SIZE));
+    assert!(head.query.cursor.is_none());
+    assert!(matches!(runtime.state.backend.jobs, Load::Loading));
+    assert_eq!(
+        runtime.state.intents,
+        vec![Intent::BackendRead {
+            kind: ReadKind::Jobs
+        }],
+        "reload starts one scoped read and no backend job",
+    );
+    runtime.update(move |state, _| {
+        let stale = page(&tail.binding, 2, None);
+        state.complete_scoped_jobs(tail, Ok(stale));
+        assert!(matches!(state.backend.jobs, Load::Loading));
+        let current = page(&head.binding, 3, None);
+        state.complete_scoped_jobs(head, Ok(current));
+    });
+    runtime.frame(0.06);
+    assert!(runtime.find("activity-job-fixture-job-3").is_some());
+    assert!(runtime.find("activity-job-fixture-job-2").is_none());
+    assert!(runtime.find("jobs-restart").is_none());
+}
+
+#[test]
+fn bounded_jobs_list_explains_the_retained_window() {
+    let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
+    for number in 2..=HISTORY_LIMIT {
+        state.request_jobs(JobsEvent::More);
+        let ticket = state
+            .scoped_jobs
+            .active_ticket()
+            .expect("tail read")
+            .clone();
+        let reply = page(&ticket.binding, number, Some(number + 1));
+        state.complete_scoped_jobs(ticket, Ok(reply));
+    }
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view("jobs-tail"));
+    runtime.frame(1.0 / 60.0);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Older jobs may be outside this view."));
+    assert!(runtime.find("jobs-load-more").is_none());
 }
 
 #[test]

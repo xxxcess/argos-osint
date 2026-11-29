@@ -997,6 +997,20 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     ) {
         body = body.child(message);
     }
+    if state.scoped_jobs.can_restart() && state.permission(Permission::ReadWorkstationActivity) {
+        body = body.child(
+            ActionButton::new("Reload Jobs")
+                .key("jobs-restart")
+                .icon(&icons::REFRESH)
+                .finish(MetalFinish::ObsidianPill)
+                .on_press(|state: &mut State| {
+                    if state.scoped_jobs.can_restart() {
+                        state.request_jobs(crate::jobs_query::JobsEvent::Apply);
+                    }
+                })
+                .build(kit, preferences, pointer_ref),
+        );
+    }
     if let Load::Ready(jobs) = &state.backend.jobs {
         if jobs.rows.is_empty() {
             body = body.child(quiet("No jobs are associated with this workstation.", kit));
@@ -3022,7 +3036,7 @@ fn jobs_tail(
             );
     } else if jobs.at_bound() {
         footer = footer.child(quiet(
-            "Showing the newest jobs. Narrow the filters to see others.",
+            "Showing the newest jobs. Older jobs may be outside this view.",
             kit,
         ));
     }

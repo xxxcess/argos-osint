@@ -59,6 +59,8 @@ cases for their selected scene at every chosen size/scale. Baseline virtual time
 defaults to zero; `--script-at` defaults to one second and must cover the script's
 event times. Optional expected keys verify the scripted final state structurally,
 not its visual appearance. Script files must be bounded JSON inside the repository.
+For reads that depend on window focus, send a focus event before selecting the
+row. The Jobs replay requires the scoped log table after opening the selected job.
 
 The capture limit is 128 cases, with 64–4096-point viewports, integer scales 1–3
 and a 16-megapixel per-image limit. The default profile is 1280×800 points at 2×.
@@ -125,7 +127,7 @@ Inbox QA batches alongside its startup, accessibility and settings captures.
 | Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
 | Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
 | Tool Box and Model Assignments | Catalog and provider-key editor, masked drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
-| Jobs & Logs | Filtered paging, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |
+| Jobs & Logs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |
 | Inbox and Assistant | Notification and job Ask entry, attachment preview and removal, isolated General turns, saved thread restore, scoped history recovery, Thinking and context meter, cited sources, and return to the reply. [Activity actions](../../../apps/fleetworks-desktop/src/activity_triage.rs) · [Assistant Runtime tests](../../../apps/fleetworks-desktop/src/inbox_qa.rs) · [Saved thread tests](../../../apps/fleetworks-desktop/src/inbox_qa/threads.rs) |
 
 Record the run and commit with each result. Use the real packaged Assistant

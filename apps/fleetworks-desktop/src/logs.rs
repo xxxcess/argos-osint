@@ -343,8 +343,13 @@ impl LogState {
     }
 
     pub fn set_following(&mut self, following: bool) {
-        self.following =
-            following && self.visible && self.available && self.status != LogStatus::Unavailable;
+        self.following = following
+            && self.visible
+            && self.available
+            && !matches!(
+                self.status,
+                LogStatus::Unavailable | LogStatus::DisplayLimit
+            );
         if !self.following
             && self
                 .active
@@ -637,7 +642,9 @@ impl LogState {
         if action != LogAction::Refresh && self.rows.len() + fresh.len() > DISPLAY_LIMIT {
             self.following = false;
             self.status = LogStatus::DisplayLimit;
-            self.message = Some("The received page exceeds the 500-summary display bound. Narrow filters or prepare a separate export; its cursor was not advanced.".into());
+            self.message = Some(format!(
+                "The next page would exceed the {DISPLAY_LIMIT}-summary limit. Live log updates are paused. Scroll to review the loaded summaries."
+            ));
             return Ok(());
         }
         match action {
@@ -676,7 +683,9 @@ impl LogState {
         if self.rows.len() >= DISPLAY_LIMIT {
             self.following = false;
             self.status = LogStatus::DisplayLimit;
-            self.message = Some("The display reached 500 safe summaries. Follow is paused; narrow filters or prepare a separate export.".into());
+            self.message = Some(format!(
+                "Showing {DISPLAY_LIMIT} safe summaries. Live log updates are paused. Use Back to jobs to select another job."
+            ));
         } else {
             self.status = LogStatus::Ready;
             self.message = None;

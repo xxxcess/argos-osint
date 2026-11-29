@@ -581,6 +581,34 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
         accepted = request("turns", payload, expected=(200, 201, 202))
         return {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
 
+    def finish_scoped_turn(payload, release):
+        query = submit(payload)
+        page = until(lambda: request("events", query=query), lambda page: page["turn"].get("stage") == "writing"
+                     or page["turn"]["state"] in TERMINAL, "The attached question did not reach Writing", timeout=10,
+                     interval=0.1)
+        require(page["turn"].get("stage") == "writing", "The attached question terminated before Writing")
+        release()
+        page = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
+                     "The attached question did not settle after Writing was released", timeout=12, interval=0.1)
+        turn = page["turn"]
+        require(turn["state"] == "answered" and turn.get("reply") and not page["gap"]
+                and turn["thread"] == scope, "The attached question did not answer in its original job thread")
+        require_two_pass(turn, page["events"])
+        require([event["finding"] for event in page["events"] if event["finding"]] == turn["findings"],
+                "The scoped answer and its event evidence disagree")
+        return turn
+
+    def check_progress(turn, before, after):
+        finding = cited_finding(turn, "job", job_id)
+        progress = re.search(r"\bis (running|completed)\. Recorded progress: ([0-9]+) of ([0-9]+) actor rows processed\.",
+                             finding["text"])
+        require(progress is not None and int(progress[3]) == RUNNING_SEED_ROWS and after is not None
+                and before["progress_done"] <= int(progress[2]) <= after["progress_done"]
+                and progress[1] in {before["state"], after["state"]}
+                and finding.get("provenance") == {"kind": "current"} and finding["text"] in turn["reply"],
+                "The current reply did not use the exact recorded job status and counters in its source")
+        return finding, int(progress[2])
+
     with release_isolated_gate(model, worker) as release:
         started = time.monotonic()
         query = submit(payload)
@@ -610,33 +638,26 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
         require(before_retry["state"] in {"running", "completed"}
                 and before_retry["progress_total"] == RUNNING_SEED_ROWS,
                 "The seed did not report progress and its expected total for the attached retry")
-        fresh = submit({**payload, "request_id": "qa-attached-job-fresh-after-expiry",
-                        "question": "Can you show the current progress of this task?"})
-        page = until(lambda: request("events", query=fresh), lambda page: page["turn"].get("stage") == "writing"
-                     or page["turn"]["state"] in TERMINAL, "The attached retry did not reach Writing", timeout=10,
-                     interval=0.1)
-        require(page["turn"].get("stage") == "writing", "The attached retry terminated before Writing")
-        release()
-        retry = until(lambda: request("events", query=fresh), lambda page: page["turn"]["state"] in TERMINAL,
-                      "The retry did not settle after Writing was released", timeout=12, interval=0.1)
+        retried = finish_scoped_turn({**payload, "request_id": "qa-attached-job-fresh-after-expiry",
+                                     "question": "Can you show the current progress of this task?"}, release)
+        retry_finding, retry_rows = check_progress(retried, before_retry, job())
 
-    retried = retry["turn"]
-    require(retried["state"] == "answered" and retried.get("reply") and not retry["gap"],
-            "The fresh attached question did not produce a generated answer")
-    require_two_pass(retried, retry["events"])
-    after_retry = job()
-    finding = cited_finding(retried, "job", job_id)
-    progress = re.search(r"\b([0-9]+) of ([0-9]+) actor rows processed\b", finding["text"])
-    require(progress is not None and int(progress[2]) == RUNNING_SEED_ROWS and after_retry is not None
-            and before_retry["progress_done"] <= int(progress[1]) <= after_retry["progress_done"]
-            and finding.get("provenance") == {"kind": "current"}, "Retry missed current scoped seed progress")
-    require(retried["model_generation"] == ready["generation"] and model() == [worker]
-            and request("settings")["phase"] == "ready", "Retry required a different worker")
+        before_followup = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                                or (row.get("progress_done") or 0) > retry_rows),
+                                "The seed did not advance before the same-thread follow-up", timeout=20)
+        followup = finish_scoped_turn({**payload, "request_id": "qa-attached-job-progress-followup",
+                                      "question": "How many rows has this job processed now?"}, release)
+        finding, followup_rows = check_progress(followup, before_followup, job())
+
+    require(datetime.fromisoformat(finding["observed_at"]) > datetime.fromisoformat(retry_finding["observed_at"]),
+            "The same job thread reused the preceding turn's observation")
+    require(retried["model_generation"] == followup["model_generation"] == ready["generation"] and model() == [worker]
+            and request("settings")["phase"] == "ready", "The fresh scoped questions required a different worker")
     retained = request("thread_history", scope)
-    require([saved["turn_id"] for saved in retained] == [retried["turn_id"], turn["turn_id"]]
-            and retained[1] == turn, "The late Thinking response changed the saved job transcript")
-    evidence.update(retry_state=retried["state"], retry_rows=int(progress[1]), total_rows=RUNNING_SEED_ROWS,
-                    worker_reused_for_retry=True, late_result_discarded=True)
+    require(retained == [followup, retried, turn], "The saved thread changed the evidence paired with either reply")
+    evidence.update(retry_state=retried["state"], retry_rows=retry_rows, total_rows=RUNNING_SEED_ROWS,
+                    worker_reused_for_retry=True, late_result_discarded=True,
+                    followup_rows=followup_rows, same_thread_sources_refreshed=True)
     stop_model(request, registration, model, ready)
 
 

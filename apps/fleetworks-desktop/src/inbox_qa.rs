@@ -71,6 +71,8 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 mod threads;
+#[cfg(test)]
+mod transcript_layout_tests;
 
 const SETTINGS_REFRESH: f64 = 5.0;
 const HISTORY_REFRESH: f64 = 15.0;
@@ -91,7 +93,10 @@ const HISTORY_NEXT: &str = "inbox-qa-history-next";
 const HISTORY_ARROW_SIZE: f32 = 28.0;
 const CONTEXT_DIAL: &str = "inbox-qa-context";
 const TRANSCRIPT_HEADER: &str = "inbox-qa-transcript-header";
+const TRANSCRIPT_TOGGLE: &str = "inbox-qa-transcript-toggle";
+const TRANSCRIPT_COLLAPSED: &str = "inbox-qa-transcript-collapsed";
 const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
+const TRANSCRIPT_METRICS: &str = "inbox-qa-transcript-metrics";
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
 const RETRY_QUESTION: &str = "inbox-qa-retry-question";
 const PREVIOUS_EXCHANGE_USED: &str = "inbox-qa-previous-exchange-used";
@@ -234,14 +239,12 @@ struct Ticket {
 struct TranscriptHistory {
     turns: Vec<QaTurn>,
     selected: Option<String>,
-    sources_open: bool,
     next_refresh_at: f64,
 }
 
 impl TranscriptHistory {
     fn select(&mut self, turn: Option<String>) {
         self.selected = turn;
-        self.sources_open = false;
     }
 }
 
@@ -306,10 +309,11 @@ pub(crate) struct InboxQa {
     status: Option<QaStatus>,
     settings_loaded: bool,
     details_open: bool,
-    sources_open: bool,
+    sources_turn_id: Option<String>,
     trace_view: Option<TraceView>,
     trace_returning: bool,
     reply_scroll_offset: Rc<Cell<f32>>,
+    disclosure_scroll_offset: Rc<Cell<f32>>,
     pending_inference: Option<bool>,
     settings_refresh_required: bool,
     request: Option<InFlight>,
@@ -335,10 +339,11 @@ impl Default for InboxQa {
             status: None,
             settings_loaded: false,
             details_open: false,
-            sources_open: false,
+            sources_turn_id: None,
             trace_view: None,
             trace_returning: false,
             reply_scroll_offset: Rc::default(),
+            disclosure_scroll_offset: Rc::default(),
             pending_inference: None,
             settings_refresh_required: false,
             request: None,
@@ -441,8 +446,7 @@ impl InboxQa {
     }
 
     fn reset_sources_view(&mut self) {
-        self.sources_open = false;
-        self.history.sources_open = false;
+        self.sources_turn_id = None;
     }
 
     pub(crate) fn reset_transcript_view(&mut self) {
@@ -504,7 +508,6 @@ impl InboxQa {
             .as_ref()
             .filter(|turn| self.matches_thread(turn.thread.as_ref()));
         if previous.map(|turn| &turn.turn_id) != updated.map(|turn| &turn.turn_id) {
-            self.sources_open = false;
             self.trace_returning = false;
             self.history.next_refresh_at = 0.0;
         } else if previous.is_some_and(|turn| !turn.state.is_terminal())
@@ -520,15 +523,33 @@ impl InboxQa {
     }
 
     fn primary_turn(&self) -> Option<&QaTurn> {
-        self.latest
+        let latest = self
+            .latest
             .as_ref()
-            .filter(|turn| self.matches_thread(turn.thread.as_ref()))
-            .or_else(|| {
-                self.history
-                    .turns
-                    .iter()
-                    .find(|turn| self.matches_thread(turn.thread.as_ref()))
-            })
+            .filter(|turn| self.matches_thread(turn.thread.as_ref()));
+        let archived = self
+            .history
+            .turns
+            .iter()
+            .find(|turn| self.matches_thread(turn.thread.as_ref()));
+        let (Some(latest), Some(archived)) = (latest, archived) else {
+            return latest.or(archived);
+        };
+        if self.selected_thread().is_none()
+            || !latest.state.is_terminal()
+            || latest.turn_id == archived.turn_id
+        {
+            return Some(latest);
+        }
+        let archived_is_newer = match archived.completed_at.zip(latest.completed_at) {
+            Some((archived_at, latest_at)) if archived_at != latest_at => archived_at > latest_at,
+            // When the public timestamps cannot order the turns, rely on their order in the
+            // newest-first scoped response only if that response also includes the cached turn.
+            _ => self.history.turns.iter().any(|turn| {
+                turn.turn_id == latest.turn_id && self.matches_thread(turn.thread.as_ref())
+            }),
+        };
+        Some(if archived_is_newer { archived } else { latest })
     }
 
     fn earlier_turns(&self) -> impl Iterator<Item = &QaTurn> {
@@ -559,6 +580,13 @@ impl InboxQa {
     fn reconcile_history_selection(&mut self) {
         if self.history.selected.is_some() && self.browsed_turn().is_none() {
             self.history.select(None);
+        }
+        if self.sources_turn_id.as_ref().is_some_and(|turn_id| {
+            self.browsed_turn()
+                .or_else(|| self.primary_turn())
+                .is_none_or(|turn| &turn.turn_id != turn_id || turn.findings.is_empty())
+        }) {
+            self.reset_sources_view();
         }
         if self.trace_view.as_ref().is_some_and(|view| {
             self.browsed_turn()
@@ -608,8 +636,7 @@ impl InboxQa {
             HistoryDirection::Next => return false,
         };
         self.history.select(next);
-        self.trace_view = None;
-        self.trace_returning = false;
+        self.reset_transcript_view();
         true
     }
 
@@ -935,12 +962,37 @@ impl State {
                 || self.inbox_qa.displayed_pending().is_some())
     }
 
-    fn displayed_sources_open(&self) -> bool {
-        if self.browsed_inbox_qa_turn().is_some() {
-            self.inbox_qa.history.sources_open
-        } else {
-            self.inbox_qa.sources_open
+    fn toggle_inbox_transcript(&mut self, tx: &mut Tx) {
+        if !self.inbox.open || !self.inbox_qa_visible() {
+            return;
         }
+        self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
+        if !self.inbox.transcript_collapsed {
+            let qa = &self.inbox_qa;
+            if self.inbox_threads_open() {
+                tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
+            } else if self.displayed_trace_open()
+                || self.displayed_sources_open()
+                || qa.explanation().is_some()
+            {
+                tx.scroll_to_y(crate::inbox::SCROLL, qa.disclosure_scroll_offset.get());
+            } else if self.inbox.transcript_at_bottom {
+                tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+            } else {
+                tx.scroll_to_y(crate::inbox::SCROLL, qa.reply_scroll_offset.get());
+            }
+        }
+        tx.focus(TRANSCRIPT_TOGGLE, tx.focus_visible());
+    }
+
+    fn displayed_sources_open(&self) -> bool {
+        self.inbox_qa
+            .sources_turn_id
+            .as_ref()
+            .is_some_and(|turn_id| {
+                self.displayed_inbox_qa_turn()
+                    .is_some_and(|turn| &turn.turn_id == turn_id && !turn.findings.is_empty())
+            })
     }
 
     fn displayed_thinking_trace(&self) -> Option<&QaThinkingTrace> {
@@ -1001,11 +1053,7 @@ impl State {
         {
             return;
         }
-        if self.browsed_inbox_qa_turn().is_some() {
-            self.inbox_qa.history.sources_open = true;
-        } else {
-            self.inbox_qa.sources_open = true;
-        }
+        self.inbox_qa.sources_turn_id = Some(turn_id.to_owned());
         self.inbox_qa.trace_returning = false;
         tx.focus(SOURCES_BACK, tx.focus_visible());
         tx.scroll_into_view(SOURCES_BACK);
@@ -1155,6 +1203,7 @@ impl State {
             self.open_inbox_source_thread(source, tx);
             return;
         }
+        self.inbox.transcript_collapsed = false;
         self.inbox_qa.draft = TextEdit::new("");
         self.inbox_qa.source = Some(source);
         self.inbox_qa.status = None;
@@ -1182,6 +1231,7 @@ impl State {
 
     fn can_send_inbox_qa(&self) -> bool {
         self.inbox_qa_visible()
+            && !self.inbox.transcript_collapsed
             && self.permission(Permission::SubmitInteractive)
             && self.inbox_generator_ready()
             && !self.inbox_qa.resume
@@ -1244,6 +1294,9 @@ impl State {
         }
         self.inbox_qa.latest.as_ref().filter(|turn| {
             self.inbox_qa.matches_thread(turn.thread.as_ref())
+                && self
+                    .displayed_inbox_qa_turn()
+                    .is_some_and(|displayed| displayed.turn_id == turn.turn_id)
                 && turn.state == QaTurnState::Answered
                 && turn
                     .reply
@@ -1384,6 +1437,7 @@ impl State {
         let allow_threads = self.permission(Permission::ReadWorkstationActivity);
         let may_read_history = self.supports_inbox_qa_history() && !self.supports_inbox_threads();
         let global_reload = matches!(&reply, Reply::Latest(_));
+        let transcript_visible = self.inbox.open && !self.inbox.transcript_collapsed;
         let qa = &mut self.inbox_qa;
         qa.request = None;
         match reply {
@@ -1438,7 +1492,7 @@ impl State {
                     if origin == SubmissionOrigin::Composer
                         && same_thread
                         && !qa.threads.list_open
-                        && self.inbox.open
+                        && transcript_visible
                         && self.inbox.transcript_at_bottom
                     {
                         tx.focus(COMPOSER, tx.focus_visible());
@@ -1454,7 +1508,7 @@ impl State {
                     && !denied(error)
                     && !matches!(error, ClientError::Status(503))
                     && !qa.threads.list_open
-                    && self.inbox.open
+                    && transcript_visible
                     && self.inbox.transcript_at_bottom
                 {
                     tx.focus(COMPOSER, tx.focus_visible());
@@ -1480,7 +1534,7 @@ impl State {
                 if qa.pending.is_none() {
                     qa.adopt(turn);
                 }
-                if self.inbox.open
+                if transcript_visible
                     && self.inbox.transcript_at_bottom
                     && same_thread
                     && !qa.threads.list_open
@@ -1531,7 +1585,7 @@ impl State {
                 if same_thread {
                     qa.status = None;
                 }
-                if self.inbox.open && same_thread && !qa.threads.list_open {
+                if transcript_visible && same_thread && !qa.threads.list_open {
                     if qa.trace_view.is_some() {
                         tx.focus(TRACE_BACK, true);
                     } else if self.inbox.transcript_at_bottom {
@@ -2122,7 +2176,7 @@ fn sources_button(turn: &QaTurn, kit: &Kit) -> El {
         .control_size(ControlSize::Large)
         .icon(&icons::SOURCES)
         .label_with(|font, ink| {
-            rune::text("cited")
+            rune::text("Sources")
                 .key(SOURCES_CAPTION)
                 .font(font)
                 .color(ink)
@@ -2798,6 +2852,7 @@ pub(crate) fn exchange(
 }
 
 pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -> El {
+    let disclosure_offset = Rc::clone(&state.inbox_qa.disclosure_scroll_offset);
     if state.inbox_threads_open() {
         return rune::col()
             .key(threads::THREADS_SCROLL)
@@ -2807,6 +2862,7 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
+            .on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]))
             .children(chat.map(|content| content.padding(padding)));
     }
     let separate_view = state.displayed_trace_open() || state.inbox_qa.explanation().is_some();
@@ -2821,39 +2877,41 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
         .scroll_anchor()
         .child(rune::col().w_full().padding(padding).children(chat));
     if separate_view {
-        return scroll;
+        return scroll.on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]));
     }
     let scroll = scroll.on_at_bottom(|state: &mut State, at_bottom| {
         state.inbox.transcript_at_bottom = at_bottom;
     });
     if state.displayed_sources_open() {
-        return scroll;
+        return scroll.on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]));
     }
     let offset = Rc::clone(&state.inbox_qa.reply_scroll_offset);
     scroll.on_scroll_offset(move |position| offset.set(position.offset[1]))
 }
 
-pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
-    let displayed_turn = state.displayed_inbox_qa_turn();
-    let has_exchange = displayed_turn.is_some() || state.inbox_qa.displayed_pending().is_some();
+pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
+    let collapsed = state.inbox.transcript_collapsed;
     let threaded = state.supports_inbox_threads();
-    if !threaded && (state.inbox_qa.explanation().is_some() || !has_exchange) {
-        return None;
-    }
-    let (context_label, context_usage) = if state.displayed_trace_open() {
-        let usage = state.displayed_thinking_trace().and_then(|trace| {
-            let window = trace.input_window_tokens?;
-            Some(QaContextUsage::new(window, trace.input_tokens, 1))
-        });
-        ("Thinking context window", usage)
+    let list_open = !collapsed && state.inbox_threads_open();
+    let thread = &state.inbox_qa.threads;
+    let current_title = if list_open {
+        "Chat threads".to_owned()
+    } else if !threaded {
+        "Assistant".to_owned()
+    } else if let Some(source) = thread.scope.source() {
+        format!("{}: {}", thread.title, source.id)
     } else {
-        (
-            "Model context window",
-            displayed_turn.and_then(|turn| turn.context),
-        )
+        thread.title.clone()
     };
-    let used_previous = displayed_turn
-        .filter(|turn| turn.state.is_terminal() && turn.used_previous_exchange)
+    let used_previous = state
+        .displayed_inbox_qa_turn()
+        .filter(|turn| {
+            !collapsed
+                && !list_open
+                && state.inbox_qa.explanation().is_none()
+                && turn.state.is_terminal()
+                && turn.used_previous_exchange
+        })
         .map(|_| {
             rune::text("Used previous exchange")
                 .key(PREVIOUS_EXCHANGE_USED)
@@ -2862,60 +2920,62 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
                 .shrink()
                 .truncate()
         });
-    if threaded {
-        let list_open = state.inbox_threads_open();
-        let thread = &state.inbox_qa.threads;
-        let current_title = if list_open {
-            "Chat threads".to_owned()
-        } else if let Some(source) = thread.scope.source() {
-            format!("{}: {}", thread.title, source.id)
-        } else {
-            thread.title.clone()
-        };
-        return Some(
-            rune::row()
-                .key(TRANSCRIPT_HEADER)
-                .w_full()
-                .min_h(32.0)
-                .px(12.0)
-                .gap(6.0)
-                .center_y()
-                .child(threads::toggle_button(state, kit))
+    let (key, glyph, label) = if collapsed {
+        (
+            TRANSCRIPT_COLLAPSED,
+            kit.glyph.chevron_up,
+            "Expand transcript",
+        )
+    } else {
+        (
+            TRANSCRIPT_HEADER,
+            kit.glyph.chevron_down,
+            "Collapse transcript",
+        )
+    };
+    let header = rune::row()
+        .key(key)
+        .w_full()
+        .min_h(32.0)
+        .px(12.0)
+        .gap(6.0)
+        .center_y()
+        .children((threaded && !collapsed).then(|| threads::toggle_button(state, kit)))
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_start()
                 .child(
-                    rune::col()
-                        .grow(1.0)
+                    rune::text(current_title.clone())
+                        .key(threads::THREAD_TITLE)
+                        .role("heading")
+                        .label(current_title)
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.std_text)
+                        .w_full()
                         .min_w(0.0)
-                        .items_start()
-                        .child(
-                            rune::text(current_title.clone())
-                                .key(threads::THREAD_TITLE)
-                                .role("heading")
-                                .label(current_title)
-                                .font(kit.ty.small_medium)
-                                .color(kit.c.std_text)
-                                .w_full()
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .children(used_previous.filter(|_| !list_open)),
+                        .truncate(),
                 )
-                .children(
-                    (!list_open && has_exchange)
-                        .then(|| context_dial(context_label, context_usage, kit)),
-                ),
+                .children(used_previous),
+        )
+        .child(
+            IconButton::new(glyph)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .expanded(!collapsed)
+                .label(label)
+                .on_press_tx(State::toggle_inbox_transcript)
+                .build(kit)
+                .key(TRANSCRIPT_TOGGLE),
         );
+    if collapsed {
+        header
+            .role("region")
+            .label("Collapsed Assistant transcript")
+    } else {
+        header
     }
-    Some(
-        rune::row()
-            .key(TRANSCRIPT_HEADER)
-            .w_full()
-            .h(28.0)
-            .px(12.0)
-            .gap(6.0)
-            .center()
-            .child(context_dial(context_label, context_usage, kit))
-            .children(used_previous),
-    )
 }
 
 pub(crate) fn transcript_footer(
@@ -2951,20 +3011,50 @@ pub(crate) fn transcript_footer(
         .filter(|_| transcript_actions)
         .zip(state.displayed_thinking_trace())
         .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
+    let metrics = has_exchange.then(|| {
+        let (label, usage) = if state.displayed_trace_open() {
+            let usage = state.displayed_thinking_trace().and_then(|trace| {
+                let window = trace.input_window_tokens?;
+                Some(QaContextUsage::new(window, trace.input_tokens, 1))
+            });
+            ("Thinking context window", usage)
+        } else {
+            (
+                "Model context window",
+                displayed_turn.and_then(|turn| turn.context),
+            )
+        };
+        rune::row()
+            .key(TRANSCRIPT_METRICS)
+            .shrink()
+            .gap(6.0)
+            .center_y()
+            .justify_end()
+            .flex_wrap()
+            .children((timing.is_some() || trace.is_some()).then(|| {
+                rune::row()
+                    .gap(6.0)
+                    .center_y()
+                    .children(timing)
+                    .children(trace)
+            }))
+            .child(context_dial(label, usage, kit))
+    });
     Some(
         rune::row()
             .key(TRANSCRIPT_FOOTER)
             .w_full()
-            .h(36.0)
+            .min_h(36.0)
             .px(12.0)
             .gap(6.0)
             .center_y()
-            .children(timing)
-            .child(rune::spacer())
+            .justify_end()
+            .flex_wrap()
+            .children(sources)
             .children(retry)
             .children(attachment)
-            .children(sources)
-            .children(trace),
+            .child(rune::spacer())
+            .children(metrics),
     )
 }
 
@@ -3378,8 +3468,9 @@ mod tests {
             !element.exiting && element.text.as_deref() == Some(count.as_str())
         }));
         let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
-        let (header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
-        assert!((meter[0] + meter[2] * 0.5 - header[0] - header[2] * 0.5).abs() < 0.5);
+        let (footer, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
+        assert!((meter[0] + meter[2] - footer[0] - footer[2] + 12.0).abs() < 0.5);
+        assert!(meter[1] >= footer[1] && meter[1] + meter[3] <= footer[1] + footer[3]);
     }
 
     #[test]
@@ -3422,8 +3513,9 @@ mod tests {
             let (scroll, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
             let (composer, _) = runtime.presented("inbox-qa-footer").unwrap();
             let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
+            let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
             assert_context_meter(&runtime, "Model context window", 420, 512);
-            assert!((brain[0] + brain[2] - footer[0] - footer[2] + 12.0).abs() < 0.5);
+            assert!(brain[0] + brain[2] <= meter[0] + 0.5);
             assert!(brain[1] >= footer[1] && brain[1] + brain[3] <= footer[1] + footer[3]);
             assert!(footer[1] >= scroll[1] + scroll[3] - 0.5);
             assert!(footer[1] + footer[3] <= composer[1] + 0.5);
@@ -3830,13 +3922,13 @@ mod tests {
             assert!(scroll[1] + scroll[3] <= toolbar[1] + 0.5);
             assert!(toolbar[1] + toolbar[3] <= composer[1] + 0.5);
             let (attach, _) = runtime.presented(ATTACH).unwrap();
-            assert!(attach[0] + attach[2] <= sources[0]);
+            assert!(sources[0] + sources[2] <= attach[0]);
             assert!((attach[1] - sources[1]).abs() < 0.5);
-            assert!((sources[0] + sources[2] - toolbar[0] - toolbar[2] + 12.0).abs() < 0.5);
+            assert!((sources[0] - toolbar[0] - 12.0).abs() < 0.5);
 
             press_disclosure(&mut runtime, ATTACH, 1.25);
             let (attached, _) = runtime.presented(ATTACHED).unwrap();
-            assert!(attached[0] + attached[2] <= sources[0]);
+            assert!(sources[0] + sources[2] <= attached[0]);
             assert_eq!(runtime.presented(TRANSCRIPT_FOOTER).unwrap().0, toolbar);
             assert!(runtime
                 .accessibility_json()
@@ -3970,9 +4062,10 @@ mod tests {
             assert!(runtime.state.inbox_qa.draft.focused);
             assert!(runtime.state.inbox_qa.pending.is_none());
             assert!(runtime.find(glyph).is_some());
+            assert!(runtime.find(TRANSCRIPT_TOGGLE).is_some());
             for key in [
                 REPLY,
-                TRANSCRIPT_HEADER,
+                CONTEXT_DIAL,
                 TRANSCRIPT_FOOTER,
                 "inbox-qa-attached-source",
             ] {
@@ -4424,22 +4517,16 @@ mod tests {
             .find(|element| !element.exiting && element.text.as_deref() == Some("88%"))
             .expect("context percentage is visible");
         assert!((percentage.rect[0] - context[0]).abs() < 1.0);
-        let header_center = transcript_header[0] + transcript_header[2] * 0.5;
-        let context_center = (context[0] + previous[0] + previous[2]) * 0.5;
-        assert!((context_center - header_center).abs() < 1.0);
-        assert!(previous[0] >= context[0] + context[2]);
         assert!(transcript_header[1] >= divider[1] + divider[3] - 0.5);
         assert!(transcript_header[1] + transcript_header[3] <= scroll[1] + 0.5);
-        for rect in [context, previous] {
-            assert!(
-                rect[1] >= transcript_header[1]
-                    && rect[1] + rect[3] <= transcript_header[1] + transcript_header[3]
-            );
-        }
+        assert!(previous[1] >= transcript_header[1]);
+        assert!(previous[1] + previous[3] <= transcript_header[1] + transcript_header[3]);
         let (toolbar, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
         let (composer, _) = runtime.presented("inbox-qa-footer").unwrap();
-        assert!((duration[0] - toolbar[0] - 12.0).abs() < 0.5);
+        assert!((context[0] + context[2] - toolbar[0] - toolbar[2] + 12.0).abs() < 0.5);
+        assert!(duration[0] + duration[2] <= context[0]);
         assert!(duration[1] >= toolbar[1] && duration[1] + duration[3] <= toolbar[1] + toolbar[3]);
+        assert!(context[1] >= toolbar[1] && context[1] + context[3] <= toolbar[1] + toolbar[3]);
         assert!(toolbar[1] >= scroll[1] + scroll[3] - 0.5);
         assert!(toolbar[1] + toolbar[3] <= composer[1] + 0.5);
 
@@ -4530,7 +4617,7 @@ mod tests {
             assert_eq!(toggle.label.as_deref(), Some("Sources (2)"));
             assert_eq!(toggle.expanded, None);
             let (toolbar, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
-            assert!((toolbar[0] + toolbar[2] - toggle.rect[0] - toggle.rect[2] - 12.0).abs() < 0.5);
+            assert!((toggle.rect[0] - toolbar[0] - 12.0).abs() < 0.5);
             assert!(toggle.visible == toggle.rect);
             assert!(toggle.rect[1] >= scroll[1] + scroll[3] - 0.5);
             let glyph_path = format!("{}/icon", toggle.path);
@@ -4538,14 +4625,14 @@ mod tests {
                 .iter()
                 .find(|el| el.path == glyph_path)
                 .expect("Sources icon");
-            let cited = elements
+            let caption = elements
                 .iter()
                 .find(|el| el.key.as_deref() == Some(SOURCES_CAPTION))
                 .expect("visible Sources caption");
-            assert_eq!(cited.text.as_deref(), Some("cited"));
-            assert_eq!(cited.visible, cited.rect);
-            assert!(glyph.rect[0] + glyph.rect[2] <= cited.rect[0]);
-            assert!(cited.rect[0] + cited.rect[2] <= toggle.rect[0] + toggle.rect[2] + 0.5);
+            assert_eq!(caption.text.as_deref(), Some("Sources"));
+            assert_eq!(caption.visible, caption.rect);
+            assert!(glyph.rect[0] + glyph.rect[2] <= caption.rect[0]);
+            assert!(caption.rect[0] + caption.rect[2] <= toggle.rect[0] + toggle.rect[2] + 0.5);
             assert!(!runtime.accessibility_json().to_string().contains(FINDING));
             let (exchange, _) = runtime.presented("inbox-qa-exchange").unwrap();
             assert_eq!(
@@ -5018,8 +5105,8 @@ mod tests {
         completed.cursor = 3;
         completed.state = QaTurnState::Canceled;
         runtime.update(move |state, _| {
+            state.inbox_qa.sources_turn_id = Some(running.turn_id.clone());
             state.inbox_qa.adopt(Some(running));
-            state.inbox_qa.sources_open = true;
             state.inbox_qa.draft = TextEdit::new("An unsent follow-up");
         });
         runtime.frame(0.75);
@@ -5857,10 +5944,13 @@ mod tests {
             let header = runtime.presented(TRANSCRIPT_HEADER).unwrap().0;
             let toggle = runtime.presented(threads::THREAD_TOGGLE).unwrap().0;
             let heading = runtime.presented(threads::THREAD_TITLE).unwrap().0;
+            let collapse = runtime.presented(TRANSCRIPT_TOGGLE).unwrap().0;
+            let footer = runtime.presented(TRANSCRIPT_FOOTER).unwrap().0;
             let context = runtime.presented(CONTEXT_DIAL).unwrap().0;
             assert!((heading[0] - toggle[0] - toggle[2] - 6.0).abs() < 0.5);
-            assert!(heading[0] + heading[2] <= context[0] + 0.5);
-            assert!((context[0] + context[2] - header[0] - header[2] + 12.0).abs() < 0.5);
+            assert!(heading[0] + heading[2] <= collapse[0] + 0.5);
+            assert!((collapse[0] + collapse[2] - header[0] - header[2] + 12.0).abs() < 0.5);
+            assert!((context[0] + context[2] - footer[0] - footer[2] + 12.0).abs() < 0.5);
             press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
             runtime.key(KeyEvent {
                 key: Key::Escape,
@@ -5990,7 +6080,7 @@ mod tests {
             assert!(runtime.find("inbox-qa-clear-source").is_none());
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some(SOURCES_CAPTION)
-                    && element.text.as_deref() == Some("cited")
+                    && element.text.as_deref() == Some("Sources")
                     && element.visible == element.rect
             }));
 
@@ -6023,6 +6113,100 @@ mod tests {
                 runtime.state.displayed_inbox_qa_turn().unwrap().turn_id,
                 TURN_ID
             );
+        }
+    }
+
+    #[test]
+    fn scoped_archive_refresh_keeps_sources_bound_to_the_selected_turn() {
+        const BEFORE: &str = "Actor seed was queued at 100 of 1,000 rows.";
+        const AFTER: &str = "Actor seed is running with 450 of 1,000 rows processed.";
+        const FIRST: &str = "fixture-saved-seed-before";
+        const SECOND: &str = "fixture-saved-seed-after";
+        const COMPLETED_AT: i64 = 1_767_225_600;
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-seed".into()).unwrap();
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        let answered = |turn_id: &str, finding: &str, completed_at| {
+            let mut turn = QaTurn::queued(
+                turn_id.into(),
+                format!("{turn_id}-request"),
+                "How far along is the seed?".into(),
+            );
+            turn.thread = Some(scope.clone());
+            turn.state = QaTurnState::Answered;
+            turn.completed_at = Some(completed_at);
+            turn.reply = Some(finding.into());
+            turn.findings.push(QaFinding::new(
+                source.clone(),
+                "Seed Actor Catalog".into(),
+                finding.into(),
+                0,
+                finding.len() as u32,
+                "2026-01-01T00:00:00Z".into(),
+            ));
+            turn
+        };
+        let assert_source = |runtime: &Runtime<State>, turn_id, expected, excluded| {
+            assert!(runtime.find(SOURCES_CONTENT).is_some());
+            let key = format!("inbox-qa-source-finding-{turn_id}-0");
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key.as_str())
+                    && element.text.as_deref() == Some(expected)
+            }));
+            assert!(!runtime.accessibility_json().to_string().contains(excluded));
+        };
+        for (size, recent_at) in [
+            ((640.0, 480.0), COMPLETED_AT),
+            ((1280.0, 800.0), COMPLETED_AT + 1),
+        ] {
+            let older = answered(FIRST, BEFORE, COMPLETED_AT);
+            let newer = answered(SECOND, AFTER, recent_at);
+            let mut runtime = qa_drawer(size, Some(older.clone()));
+            runtime.update(|state, _| {
+                state.seed_inbox_threads_fixture(
+                    vec![fleetworks_contracts::chat::QaThread::new(
+                        scope.clone(),
+                        "Seed Actor Catalog".into(),
+                        COMPLETED_AT * 1_000,
+                    )],
+                    vec![older.clone()],
+                    scope.clone(),
+                );
+            });
+            runtime.frame(0.75);
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.0);
+            assert_source(&runtime, FIRST, BEFORE, AFTER);
+
+            runtime.update(|state, _| state.seed_inbox_qa_history_fixture(vec![newer.clone()]));
+            runtime.frame(1.25);
+            if recent_at == COMPLETED_AT {
+                assert_source(&runtime, FIRST, BEFORE, AFTER);
+            } else {
+                assert!(runtime.find(SOURCES_CONTENT).is_none());
+                assert_eq!(
+                    runtime.state.displayed_inbox_qa_turn().unwrap().turn_id,
+                    SECOND
+                );
+            }
+            runtime.update(|state, _| state.seed_inbox_qa_history_fixture(vec![newer, older]));
+            runtime.frame(1.5);
+            assert!(runtime.find(SOURCES_CONTENT).is_none());
+            assert_eq!(
+                runtime.state.displayed_inbox_qa_turn().unwrap().turn_id,
+                SECOND
+            );
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.75);
+            assert_source(&runtime, SECOND, AFTER, BEFORE);
+
+            press_disclosure(&mut runtime, SOURCES_BACK, 2.0);
+            press_disclosure(&mut runtime, HISTORY_PREVIOUS, 2.25);
+            assert_eq!(
+                runtime.state.displayed_inbox_qa_turn().unwrap().turn_id,
+                FIRST
+            );
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 2.5);
+            assert_source(&runtime, FIRST, BEFORE, AFTER);
         }
     }
 

@@ -50,6 +50,7 @@ use tokio::time::Instant;
 use self::question::Question;
 use crate::actor_search::SearchClient;
 use crate::host_metrics::SharedSampler;
+use crate::operational_logs::QaJobLogExcerpt;
 use crate::request_context::{ContextFailure, ResolvedRequest};
 use crate::workstation::{self, ReadinessOwners};
 use crate::{ApiError, ApiState};
@@ -1318,7 +1319,7 @@ fn append_job_log_tail(
     sources: &mut Vec<store::Source>,
     source: &ChatSourceReference,
     observed_at: chrono::DateTime<chrono::Utc>,
-    excerpts: Vec<String>,
+    excerpts: Vec<QaJobLogExcerpt>,
 ) {
     let introduction = QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION;
     let mut words = introduction.split_whitespace().count();
@@ -1331,19 +1332,27 @@ fn append_job_log_tail(
         .into_iter()
         .take(QA_MAX_FINDINGS.saturating_sub(passages.len()))
     {
-        words += excerpt.split_whitespace().count();
-        bytes += excerpt.len() + 1;
+        words += excerpt.text.split_whitespace().count();
+        bytes += excerpt.text.len() + 1;
         if words > QA_MAX_VISIBLE_WORDS || bytes > QA_MAX_DIALOGUE_MESSAGE_BYTES {
             break;
         }
         let opaque_id = format!("passage-{}", passages.len());
-        let mut passage = QaPassage::new(opaque_id.clone(), excerpt);
+        let mut passage = QaPassage::new(opaque_id.clone(), excerpt.text);
         passage.job_log_tail = true;
         passages.push(passage);
         sources.push(store::Source {
             opaque_id,
             reference: source.clone(),
-            label: "Recent job log".into(),
+            label: excerpt.recorded_at.map_or_else(
+                || "Job log (recorded time unavailable)".into(),
+                |at| {
+                    format!(
+                        "Job log recorded {}",
+                        at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                    )
+                },
+            ),
             observed_at: observed_at.to_rfc3339(),
             provenance: Some(QaEvidenceProvenance::Current),
             measurement: None,
@@ -2443,6 +2452,41 @@ pub(crate) async fn cancel_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn job_log_citation_keeps_the_recorded_time_separate_from_the_authorized_read() {
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "active-seed".into()).unwrap();
+        let recorded_at = "2026-11-27T16:59:45-05:00";
+        let read_at: chrono::DateTime<chrono::Utc> = "2026-11-27T22:09:45Z".parse().unwrap();
+        let mut passages = Vec::new();
+        let mut sources = Vec::new();
+        append_job_log_tail(
+            &mut passages,
+            &mut sources,
+            &job,
+            read_at,
+            vec![QaJobLogExcerpt {
+                text: "Job log entry (info): Worker started.".into(),
+                recorded_at: Some(chrono::DateTime::parse_from_rfc3339(recorded_at).unwrap()),
+            }],
+        );
+        bind_observation_times(&mut passages, &sources);
+
+        let passage = &passages[0];
+        let source = &sources[0];
+        let finding = source.finding(passage.text.clone(), 0, passage.text.len() as u32);
+        assert!(passage.job_log_tail);
+        assert_eq!(passage.source_id, source.opaque_id);
+        assert_eq!(finding.source, job);
+        assert_eq!(finding.label, format!("Job log recorded {recorded_at}"));
+        assert_eq!(finding.observed_at, read_at.to_rfc3339());
+        assert_eq!(
+            passage.observed_at.as_deref(),
+            Some(finding.observed_at.as_str())
+        );
+        assert_eq!(finding.provenance, Some(QaEvidenceProvenance::Current));
+        assert!(source.observation_is_valid(read_at.timestamp_millis(), read_at.timestamp_millis()));
+    }
 
     #[test]
     fn only_job_logs_and_diagnostics_use_the_selected_job_log_tail() {

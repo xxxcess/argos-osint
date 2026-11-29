@@ -221,6 +221,7 @@ jobs:
             --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
             --scene inbox-qa-job-follow-up \
             --scene inbox-qa-thread-preview --scene inbox-qa-thread-conversation --scene inbox-qa-thread-list \
+            --scene inbox-qa-thread-collapsed --scene inbox-qa-thread-reopened \
             --scene inbox-qa-sources --scene jobs-assistant-explain --scene inbox-qa-explain-notification \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
@@ -237,6 +238,10 @@ jobs:
             --script-expect-key inbox-qa-thread-list=inbox-qa-live-answer \
             --script "inbox-qa-thread-conversation=$scripts/inbox-qa-thread-cited.json" \
             --script-expect-key inbox-qa-thread-conversation=inbox-qa-sources-back \
+            --script "inbox-qa-thread-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-thread-collapsed=inbox-qa-transcript-collapsed \
+            --script "inbox-qa-thread-reopened=$scripts/inbox-qa-thread-reopen.json" \
+            --script-expect-key inbox-qa-thread-reopened=inbox-qa-context \
             --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
             --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \

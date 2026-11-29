@@ -31,6 +31,10 @@ TRACE_TOGGLE = "inbox-qa-trace-toggle"
 TRACE_CONTENT = "inbox-qa-trace"
 TRACE_BACK = "inbox-qa-trace-back"
 CONTEXT_METER = "inbox-qa-context"
+RESPONSE_TIME = "inbox-qa-response-time"
+TRANSCRIPT_TOGGLE = "inbox-qa-transcript-toggle"
+COLLAPSED_TRANSCRIPT = "inbox-qa-transcript-collapsed"
+THREAD_TITLE = "inbox-qa-thread-title"
 PREVIOUS_EXCHANGE = "inbox-qa-history-previous"
 NEXT_EXCHANGE = "inbox-qa-history-next"
 DRAWER = "inbox-layer"
@@ -608,13 +612,17 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button(SOURCES_BACK, "Back to reply", timeout=4)
 
     def completed_reply():
-        if sources_ready(final["turn_id"], expanded=False) is None or not all(
+        sources = sources_ready(final["turn_id"], expanded=False)
+        if sources is None or not all(
             message_time(message) for message in ("question", "answer")
         ):
             return None
-        if any(screen_bounds(find(key), atspi) is None
-               for key in ("inbox-qa-response-time", CONTEXT_METER)):
+        sources_bounds = screen_bounds(sources, atspi)
+        metrics = [screen_bounds(find(key), atspi) for key in (RESPONSE_TIME, TRACE_TOGGLE, CONTEXT_METER)]
+        if sources_bounds is None or any(bounds is None for bounds in metrics):
             return None
+        require(all(sources_bounds[0] + sources_bounds[2] <= x for x, _, _, _ in metrics),
+                "Sources is not the leading control beside the right-aligned transcript metrics")
         return True
 
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
@@ -863,6 +871,33 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     subprocess.run(["scrot", "--overwrite", str(output / "writing-context-after-trace.png")],
                    check=True, timeout=5)
 
+    unsent = "Keep this draft when reopening the transcript."
+    enter_draft(unsent)
+    button(TRANSCRIPT_TOGGLE, "Collapse transcript", timeout=4)
+
+    def collapsed_transcript():
+        strip = screen_bounds(find(COLLAPSED_TRANSCRIPT), atspi)
+        title = screen_bounds(find(THREAD_TITLE, label="General"), atspi)
+        expand = screen_bounds(find(TRANSCRIPT_TOGGLE, button=True, label="Expand transcript"), atspi)
+        if strip is None or title is None or expand is None:
+            return None
+        if any(screen_bounds(find(key), atspi) is not None for key in (COMPOSER, CONTEXT_METER)):
+            return None
+        require(title[0] < expand[0] and expand[0] + expand[2] <= strip[0] + strip[2],
+                "the collapsed thread title and Expand control do not fit the bottom strip")
+        return True
+
+    wait_for(collapsed_transcript, app, "collapsed General thread and hidden composer", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "transcript-collapsed.png")], check=True, timeout=5)
+    button(TRANSCRIPT_TOGGLE, "Expand transcript", timeout=4)
+    wait_for(lambda: transcript_shows(TRACE_QUESTION), app, "the same question after reopening", timeout=4)
+    require(wait_for(lambda: context_usage(find(CONTEXT_METER), "Model context window"), app,
+                     "reopened Writing meter", timeout=4) == writing_usage,
+            "reopening the transcript changed the current context meter")
+    verify_draft(unsent)
+    require(sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal)) == trace_admissions,
+            "collapsing and reopening submitted the draft")
+
     def settle_followup(question, expected_admissions):
         def turn_page(*, terminal=False):
             records = read_journal(journal)
@@ -962,6 +997,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "response_duration_and_context_visible": True,
         "thinking_trace_while_writing": thinking_label,
         "thinking_context": thinking_usage, "writing_context": writing_usage,
+        "transcript_collapse_preserved_draft": True,
         "next_route_journeys": next_evidence,
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],

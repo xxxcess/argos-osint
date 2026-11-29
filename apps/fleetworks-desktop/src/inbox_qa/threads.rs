@@ -191,6 +191,7 @@ impl State {
         let scope = QaThreadScope::Source {
             source: source.reference.clone(),
         };
+        self.inbox.transcript_collapsed = false;
         self.select_inbox_thread(scope, Some(source), Some(request), tx);
         true
     }
@@ -237,14 +238,16 @@ impl State {
         tx: &mut Tx,
     ) {
         self.set_inbox_thread(scope, source, opening, tx.clock());
-        tx.scroll_to_y(inbox::SCROLL, 0.0);
-        let focus =
-            if self.permission(Permission::SubmitInteractive) && self.inbox_generator_ready() {
-                COMPOSER
-            } else {
-                THREAD_TOGGLE
-            };
-        tx.focus(focus, tx.focus_visible());
+        if !self.inbox.transcript_collapsed {
+            tx.scroll_to_y(inbox::SCROLL, 0.0);
+            let focus =
+                if self.permission(Permission::SubmitInteractive) && self.inbox_generator_ready() {
+                    COMPOSER
+                } else {
+                    THREAD_TOGGLE
+                };
+            tx.focus(focus, tx.focus_visible());
+        }
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
@@ -462,7 +465,9 @@ impl State {
         self.select_general_inbox_thread(tx);
         if keep_list {
             self.inbox_qa.threads.list_open = true;
-            tx.focus(THREAD_TOGGLE, tx.focus_visible());
+            if !self.inbox.transcript_collapsed {
+                tx.focus(THREAD_TOGGLE, tx.focus_visible());
+            }
         }
         self.inbox_qa.status = Some(QaStatus::Composer(
             "This chat thread is no longer available.",

@@ -162,6 +162,7 @@ pub struct Inbox {
     checks: Vec<(ReadinessCheckId, ReadinessState)>,
     seen_job_events: VecDeque<String>,
     pub(crate) open: bool,
+    pub(crate) transcript_collapsed: bool,
     pub(crate) transcript_at_bottom: bool,
     focus_return: Option<&'static str>,
     query: TextEdit,
@@ -662,9 +663,10 @@ impl State {
     }
 
     pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
-        if !self.dismiss_inbox_threads(tx)
-            && !self.dismiss_inbox_qa_trace(tx)
-            && !self.dismiss_inbox_qa_sources(tx)
+        if self.inbox.transcript_collapsed
+            || (!self.dismiss_inbox_threads(tx)
+                && !self.dismiss_inbox_qa_trace(tx)
+                && !self.dismiss_inbox_qa_sources(tx))
         {
             self.close_inbox(tx);
         }
@@ -1005,17 +1007,22 @@ pub(crate) fn drawer(
     let drawer_height = cx
         .layout_with("inbox-body", |rect| rect[3])
         .unwrap_or(window_height - top_inset - edge_inset);
-    let mut max_notifications_height = drawer_height * 0.5;
-    if drawer_height <= SHORT_DRAWER_HEIGHT && state.has_inbox_qa_exchange() {
+    let transcript_collapsed = state.inbox.transcript_collapsed && state.inbox_qa_visible();
+    let max_notifications_height = if transcript_collapsed {
+        drawer_height
+    } else if drawer_height <= SHORT_DRAWER_HEIGHT && state.has_inbox_qa_exchange() {
         // Leave room for the question and answer above the composer or worker status.
-        max_notifications_height = max_notifications_height.min(SHORT_DRAWER_NOTIFICATION_LIMIT);
-    }
+        (drawer_height * 0.5).min(SHORT_DRAWER_NOTIFICATION_LIMIT)
+    } else {
+        drawer_height * 0.5
+    };
     let mut panel = body(
         state,
         cx,
         kit,
         preferences,
         max_notifications_height,
+        transcript_collapsed,
         corner_radius,
     )
     .w(DRAWER_WIDTH)
@@ -1101,6 +1108,7 @@ fn body(
     kit: &Kit,
     preferences: ViewPreferences,
     max_notifications_height: f32,
+    transcript_collapsed: bool,
     corner_radius: f32,
 ) -> El {
     let inbox = &state.inbox;
@@ -1174,7 +1182,7 @@ fn body(
         })
         .scroll_anchor()
         .child(rows.padding(12.0));
-    let transcript = state.inbox_qa_visible().then(|| {
+    let transcript = (state.inbox_qa_visible() && !transcript_collapsed).then(|| {
         const PADDING: f32 = 12.0;
         let reply_min_height = cx
             .layout_with(SCROLL, |rect| (rect[3] - 2.0 * PADDING).max(0.0))
@@ -1190,7 +1198,7 @@ fn body(
                     .w_full()
                     .a11y_hidden()
             }))
-            .children(crate::inbox_qa::transcript_header(state, kit))
+            .child(crate::inbox_qa::transcript_header(state, kit))
             .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
             .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
     });
@@ -1223,6 +1231,15 @@ fn body(
                 .wrap(),
         )
         .child(material::glass_control(filter, preferences));
+    let bottom = if transcript_collapsed {
+        Some(material::glass(
+            crate::inbox_qa::transcript_header(state, kit),
+            GlassSurface::Composer,
+            preferences,
+        ))
+    } else {
+        crate::inbox_qa::footer(state, kit, preferences)
+    };
     rune::col()
         .key("inbox-body")
         .child(
@@ -1234,10 +1251,7 @@ fn body(
                 .child(notifications)
                 .children(transcript),
         )
-        .children(
-            crate::inbox_qa::footer(state, kit, preferences)
-                .map(|footer| footer.corners([0.0, 0.0, corner_radius, corner_radius])),
-        )
+        .children(bottom.map(|footer| footer.corners([0.0, 0.0, corner_radius, corner_radius])))
 }
 
 fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {

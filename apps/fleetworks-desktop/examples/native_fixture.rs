@@ -1319,6 +1319,12 @@ mod native {
                 ("inbox-qa-thread-conversation", |state| {
                     inbox_qa_thread_scene(state, false, false);
                 }),
+                ("inbox-qa-thread-collapsed", |state| {
+                    inbox_qa_thread_scene(state, false, false);
+                }),
+                ("inbox-qa-thread-reopened", |state| {
+                    inbox_qa_thread_scene(state, false, false);
+                }),
                 ("inbox-qa-thread-list", |state| {
                     inbox_qa_thread_scene(state, false, true);
                 }),

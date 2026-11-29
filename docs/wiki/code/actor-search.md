@@ -97,6 +97,8 @@ completion recheck current owner/epoch/live lease/cancellation under the parent
 job guard alongside the existing source seed lease. Client origin fields do not
 construct this execution identity.
 
+Reader acknowledgement settles the durable index cause and advances the catalog cursor even after automatic Jobs retention expires its history. A retained Jobs row receives progress and completion under the parent guard. An expired row stays absent. Manual Delete still waits for the active indexing child to settle.
+
 ## Rebuild and recovery
 
 An authorized registered maintenance request to

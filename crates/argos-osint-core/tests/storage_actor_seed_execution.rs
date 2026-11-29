@@ -18,13 +18,16 @@ use argos_osint_core::storage::job_actions;
 use argos_osint_core::storage::job_actions::Action;
 use argos_osint_core::storage::job_context::InteractiveAdmission;
 use argos_osint_core::storage::job_dispatch;
+use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::jobs::ClaimedTask;
 use argos_osint_core::storage::jobs::MAX_WORKER_RECOVERIES;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use argos_osint_core::storage::tx;
+use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
+use fleetworks_contracts::actor_index::ActorIndexBatch;
 use fleetworks_contracts::actor_index::ActorIndexGeneration;
 use fleetworks_contracts::actor_index::ActorIndexReceipt;
 use fleetworks_contracts::actor_index::ActorIndexStatus;
@@ -272,13 +275,12 @@ async fn seed_action(repo: &Repository, job_id: &str, action: Action, request_id
         .state
 }
 
-async fn acknowledge_seed_projection(repo: &Repository) {
+async fn index_status(repo: &Repository) -> ActorIndexStatus {
     let source = actor_search_outbox::observe(repo)
         .await
         .expect("source status")
         .expect("seed source");
-    let at = Utc::now();
-    let status = ActorIndexStatus {
+    ActorIndexStatus {
         protocol: 1,
         deployment_id: source.deployment_id,
         source_epoch: "fixture-source".into(),
@@ -302,27 +304,40 @@ async fn acknowledge_seed_projection(repo: &Repository) {
         pressure: None,
         state: "not_built".into(),
         reason_code: None,
-    };
-    actor_search_outbox::claim(repo, "fixture-index", at)
+    }
+}
+
+async fn prepare_partial_seed_projection(
+    repo: &Repository,
+    status: &ActorIndexStatus,
+    at: DateTime<Utc>,
+) -> (
+    actor_search_outbox::Lease,
+    Box<actor_search_outbox::PreparedBatch>,
+) {
+    let first_poll = at - Duration::milliseconds(i64::from(status.limits.partial_tail_ms));
+    actor_search_outbox::claim(repo, "fixture-index", first_poll)
         .await
         .expect("index claim")
         .expect("index lease");
     assert!(matches!(
-        actor_search_outbox::prepare(repo, "fixture-index", &status, at)
+        actor_search_outbox::prepare(repo, "fixture-index", status, first_poll)
             .await
             .expect("observe the partial seed's index tail"),
         actor_search_outbox::Preparation::Waiting
     ));
-    let at = at + Duration::milliseconds(i64::from(status.limits.partial_tail_ms));
     let actor_search_outbox::Preparation::Batch { lease, prepared } =
-        actor_search_outbox::prepare(repo, "fixture-index", &status, at)
+        actor_search_outbox::prepare(repo, "fixture-index", status, at)
             .await
             .expect("prepare committed seed projections")
     else {
-        panic!("paused seed has a committed index batch");
+        panic!("partial seed has a committed index batch");
     };
-    let batch = &prepared.batch;
-    let receipt = ActorIndexReceipt {
+    (lease, prepared)
+}
+
+fn reader_receipt(batch: &ActorIndexBatch) -> ActorIndexReceipt {
+    ActorIndexReceipt {
         batch_id: batch.batch_id.clone(),
         checksum: batch.content_checksum().expect("batch checksum"),
         index_generation: batch.index_generation.clone(),
@@ -330,8 +345,14 @@ async fn acknowledge_seed_projection(repo: &Repository) {
         visible_checkpoint: batch.through_checkpoint,
         writer_epoch: batch.writer_epoch,
         replayed: false,
-    };
-    actor_search_outbox::acknowledge(repo, &lease, &receipt, at)
+    }
+}
+
+async fn acknowledge_seed_projection(repo: &Repository) {
+    let status = index_status(repo).await;
+    let at = Utc::now() + Duration::milliseconds(i64::from(status.limits.partial_tail_ms));
+    let (lease, prepared) = prepare_partial_seed_projection(repo, &status, at).await;
+    actor_search_outbox::acknowledge(repo, &lease, &reader_receipt(&prepared.batch), at)
         .await
         .expect("record exact reader-visible receipt");
 }
@@ -935,6 +956,126 @@ async fn stop_fences_live_seed_and_resume_after_restart_skips_its_committed_pref
             .expect("output actor revisions"),
         [1, 1]
     );
+}
+
+#[tokio::test]
+async fn cancelled_seed_retention_does_not_strand_prepared_index_receipts() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("seed_execution", "index_job_retention").await;
+    let delivery = claim_seed_dataset(&repo, "retention", 'b').await;
+    let job_id = &delivery.task.job_id;
+    let cancel = AtomicBool::new(false);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &delivery.task, &cancel)
+        .await
+        .expect("seed claim");
+    let committed = Notify::new();
+    let release_second = Notify::new();
+    let batches = futures_util::stream::iter([Ok(actors(1))])
+        .chain(futures_util::stream::once(async {
+            release_second.notified().await;
+            Ok(actors(2).split_off(1))
+        }))
+        .chain(futures_util::stream::pending());
+    let mut work = Box::pin(actor_catalog::seed_actors_stream_claimed(
+        &repo,
+        3,
+        batches,
+        &execution,
+        &cancel,
+        |progress| {
+            if progress.processed > 0 {
+                committed.notify_one();
+            }
+        },
+    ));
+    tokio::select! {
+        _ = committed.notified() => {}
+        result = &mut work => panic!("seed ended before committing the first batch: {result:?}"),
+    }
+
+    // Position the index poll just before the synthetic sweep so the reader
+    // can acknowledge after retention with the same valid index lease.
+    let sweep_at = Utc::now() + Duration::hours(jobs::EXECUTION_WINDOW_HOURS + 1);
+    let mut status = index_status(&repo).await;
+    let (lease, prepared) = prepare_partial_seed_projection(&repo, &status, sweep_at).await;
+    let first_receipt = reader_receipt(&prepared.batch);
+    assert_eq!(prepared.cause_counts.len(), 1);
+    let index_job = prepared.cause_counts.keys().next().expect("index child");
+
+    release_second.notify_one();
+    tokio::select! {
+        _ = committed.notified() => {}
+        result = &mut work => panic!("seed ended before committing the later batch: {result:?}"),
+    }
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Stop, "retention-stop").await,
+        "paused"
+    );
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Cancel, "retention-cancel").await,
+        "cancelled"
+    );
+    drop(work);
+    assert_eq!(
+        jobs::cleanup_batch(repo.db(), sweep_at)
+            .await
+            .expect("sweep the expired job tree")
+            .value
+            .jobs,
+        1
+    );
+
+    let assert_history_absent = || async {
+        let mut response = repo
+            .db()
+            .query(
+                "RETURN record::exists($seed) OR record::exists($index);
+                 RETURN count(SELECT VALUE id FROM job_event WHERE job_id IN $jobs);",
+            )
+            .bind(("seed", RecordId::new("job", job_id.to_owned())))
+            .bind(("index", RecordId::new("job", index_job.to_owned())))
+            .bind(("jobs", vec![job_id.to_owned(), index_job.to_owned()]))
+            .await
+            .expect("read retired seed history")
+            .check()
+            .expect("history query");
+        assert_eq!(response.take::<Option<bool>>(0).unwrap(), Some(false));
+        assert_eq!(response.take::<Option<i64>>(1).unwrap(), Some(0));
+    };
+    assert_history_absent().await;
+    actor_search_outbox::acknowledge(&repo, &lease, &first_receipt, sweep_at)
+        .await
+        .expect("the prepared receipt survives source history retention");
+    let source = actor_search_outbox::observe(&repo).await.unwrap().unwrap();
+    assert_eq!(
+        source.acknowledged_sequence as u64,
+        first_receipt.visible_checkpoint
+    );
+    assert!(source.next_sequence > source.acknowledged_sequence);
+
+    let active = status.active.as_mut().expect("serving index generation");
+    active.committed_checkpoint = first_receipt.committed_checkpoint;
+    active.visible_checkpoint = first_receipt.visible_checkpoint;
+    active.writer_epoch = first_receipt.writer_epoch;
+    let later = sweep_at
+        + Duration::milliseconds(i64::from(status.limits.min_start_ms))
+        + Duration::milliseconds(i64::from(status.limits.partial_tail_ms));
+    let (lease, next) = prepare_partial_seed_projection(&repo, &status, later).await;
+    assert_eq!(next.batch.from_checkpoint, first_receipt.visible_checkpoint);
+    assert_eq!(next.batch.mutations.len(), 1);
+    assert_eq!(next.batch.mutations[0].actor_id, "seed-fence-0001");
+    actor_search_outbox::acknowledge(&repo, &lease, &reader_receipt(&next.batch), later)
+        .await
+        .expect("acknowledge the later actor from the same cancelled seed");
+    let source = actor_search_outbox::observe(&repo).await.unwrap().unwrap();
+    assert_eq!(
+        source.acknowledged_sequence as u64,
+        next.batch.through_checkpoint
+    );
+    assert_eq!(source.acknowledged_sequence, source.next_sequence);
+    assert_history_absent().await;
 }
 
 #[tokio::test]

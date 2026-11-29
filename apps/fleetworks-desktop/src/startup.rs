@@ -121,6 +121,7 @@ impl Wiring {
 #[derive(Default)]
 pub struct Startup {
     active: bool,
+    start_default_embedded: bool,
     wiring: Option<Wiring>,
     started_at: Option<f64>,
     settled: bool,
@@ -141,6 +142,10 @@ impl Startup {
         }
     }
 
+    pub(crate) fn request_default_embedded(&mut self) {
+        self.start_default_embedded = true;
+    }
+
     /// Whether startup still owns the window.
     pub fn active(&self) -> bool {
         self.active
@@ -152,6 +157,7 @@ impl Startup {
     }
 
     fn reset_setup(&mut self) {
+        self.start_default_embedded = false;
         self.awaiting_intro = false;
         self.wiring = None;
     }
@@ -1036,6 +1042,9 @@ impl State {
             return false;
         }
         self.startup.begin(now);
+        if self.startup.start_default_embedded && self.workspaces.container.is_some() {
+            self.open_startup_target(None, tx);
+        }
         if let Some(wait) = self.startup.next_wake(now) {
             tx.wake_after(Duration::from_secs_f64(wait));
         } else if self.startup.awaiting_intro {
@@ -1191,6 +1200,7 @@ impl State {
         }
         // An outstanding profile read can populate the catalog but must respect the explicit choice.
         self.connection_profiles.initial_selection_applied = true;
+        self.startup.start_default_embedded = false;
         self.startup.awaiting_intro =
             kind == BackendKind::Local && self.startup.next_wake(self.clock).is_some();
         if !self.startup.awaiting_intro {
@@ -1443,6 +1453,50 @@ mod tests {
             }
         });
         runtime.frame(0.02);
+    }
+
+    #[test]
+    fn requested_default_start_waits_for_protected_folders_and_connects_once() {
+        use std::sync::Arc;
+
+        use fleetworks_workstation::native::NativeContainer;
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.state.startup.request_default_embedded();
+        runtime.state.connection_profiles.selected_id = Some("last-saved-folder".into());
+        runtime.state.local_backend.state_dir = Some("/fixture/saved-folder".into());
+        tick(&mut runtime, 1.0);
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        let directory = tempfile::tempdir().expect("isolated fixture home");
+        let home = directory.path().canonicalize().expect("real fixture home");
+        let container = NativeContainer::open_settings(&home).expect("protected fixture folders");
+        runtime.state.workspaces.container = Some(Arc::new(container));
+        tick(&mut runtime, 1.1);
+        assert_eq!(
+            runtime.state.connection.status,
+            ConnectionStatus::Connecting
+        );
+        assert_eq!(runtime.state.connection.origin.text, DEFAULT_LOCAL_ORIGIN);
+        assert!(runtime.state.connection_profiles.selected_id.is_none());
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert!(runtime.state.setup_gateway);
+        assert!(runtime.state.startup.wiring.is_some());
+        assert!(runtime.find(ENTER_WORKSTATION).is_none());
+
+        runtime.update(State::return_to_startup_choice);
+        tick(&mut runtime, 1.2);
+        assert!(!runtime.state.setup_gateway);
+        assert_eq!(
+            runtime
+                .state
+                .intents
+                .iter()
+                .filter(|intent| matches!(intent, Intent::Connect))
+                .count(),
+            1
+        );
     }
 
     #[test]

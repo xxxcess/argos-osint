@@ -566,6 +566,11 @@ class BuildSelectionTest(unittest.TestCase):
             selected = git(repository, "rev-parse", "HEAD")
             content.write_text("in-progress edits")
 
+            with patch.object(launcher, "ROOT", repository):
+                self.assertFalse(launcher.build_inputs_match(nightly, checkout_revision=selected))
+                self.assertTrue(launcher.build_inputs_match(selected, checkout_revision=selected))
+                self.assertFalse(launcher.build_inputs_match(selected))
+
             with redirect_stdout(StringIO()):
                 checkout = launcher.checkout_build_source(repository, selected[:12])
                 self.assertEqual(git(checkout, "rev-parse", "HEAD"), selected)
@@ -660,12 +665,30 @@ class CachedBundleLaunchTest(unittest.TestCase):
 
     def test_default_launch_opens_the_verified_main_checkout_bundle(self):
         self.write_cached_bundle()
-        self.launch()
+        self.inputs.return_value = True
+        with patch.object(launcher, "git_at", return_value=self.revision):
+            self.launch()
         self.prompt.assert_not_called()
         self.source.assert_not_called()
         self.artifact.assert_not_called()
-        self.inputs.assert_not_called()
+        self.inputs.assert_called_once_with(self.revision, checkout_revision=self.revision)
         self.open_app.assert_called_once_with(self.app, self.profile, start_embedded=True)
+
+    def test_stale_cache_builds_the_committed_invoking_worktree_head(self):
+        class BuildSelected(Exception):
+            pass
+
+        self.write_cached_bundle()
+        current = "c" * 40
+        with patch.object(launcher, "git_at", return_value=current) as git, \
+                patch.object(launcher, "checkout_build_source", side_effect=BuildSelected) as checkout:
+            with self.assertRaises(BuildSelected):
+                self.launch()
+        git.assert_called_once_with(self.worktree, "rev-parse", "--verify", "HEAD^{commit}")
+        self.inputs.assert_called_once_with(self.revision, checkout_revision=current)
+        checkout.assert_called_once_with(self.repository, current)
+        self.prompt.assert_not_called()
+        self.open_app.assert_not_called()
 
     def test_default_launch_prompts_for_missing_or_incompatible_bundle(self):
         class SourcePrompt(Exception):
@@ -687,7 +710,9 @@ class CachedBundleLaunchTest(unittest.TestCase):
     def test_default_launch_checks_bundle_file_digests(self):
         self.write_cached_bundle()
         (self.app / launcher.COMPANION).write_text("changed executable")
-        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as exit_error:
+        self.inputs.return_value = True
+        with patch.object(launcher, "git_at", return_value=self.revision), \
+                redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as exit_error:
             self.launch()
         self.assertEqual(exit_error.exception.code, 1)
         self.assertIn("does not match its manifest", errors.getvalue())
@@ -760,6 +785,49 @@ def inbox_artifact_fixture(target, *, smoke_attempt=1, smoke_digest=None, provid
                 yield outer
 
     return gh_json, download, receipt
+
+
+class EmbeddedLaunchTest(unittest.TestCase):
+    app = Path("/fixture checkout/target/Fleetworks.app")
+    profile = Path("/fixture checkout/isolated profile")
+    state = profile / ".fleetworks" / "local-backend" / "embedded"
+
+    def test_fresh_launch_passes_the_native_startup_argument(self):
+        with patch.object(launcher, "app_pid", side_effect=[None, 42]), \
+                patch.object(launcher, "require_no_other_app"), \
+                patch.object(launcher, "bundle_pid", return_value=None), \
+                patch.object(launcher, "embedded_running", return_value=True) as running, \
+                patch.object(launcher.subprocess, "run") as run, redirect_stdout(StringIO()):
+            self.assertEqual(launcher.open_app(self.app, self.profile, start_embedded=True), (42, self.state))
+        run.assert_called_once_with(
+            ["open", "--env", f"CFFIXED_USER_HOME={self.profile}", "--env", f"HOME={self.profile}",
+             str(self.app), "--args", "--local-backend-bin", str(self.app / launcher.COMPANION),
+             "--start-embedded"],
+            check=True, timeout=30,
+        )
+        running.assert_called_once_with(self.app, 42, self.state)
+
+    def test_running_embedded_profile_is_reused(self):
+        with patch.object(launcher, "app_pid", return_value=42), \
+                patch.object(launcher, "executable_pid", return_value=43), \
+                patch.object(launcher, "embedded_running", return_value=True), \
+                patch.object(launcher, "close_app") as close, \
+                patch.object(launcher.subprocess, "run") as run, redirect_stdout(StringIO()):
+            self.assertEqual(launcher.open_app(self.app, self.profile, start_embedded=True), (42, self.state))
+        close.assert_not_called()
+        run.assert_not_called()
+
+    def test_running_without_embedded_restarts_the_selected_profile(self):
+        with patch.object(launcher, "app_pid", side_effect=[42, 44]), \
+                patch.object(launcher, "executable_pid", return_value=None), \
+                patch.object(launcher, "close_app") as close, \
+                patch.object(launcher, "require_no_other_app"), \
+                patch.object(launcher, "bundle_pid", return_value=None), \
+                patch.object(launcher, "embedded_running", return_value=True), \
+                patch.object(launcher.subprocess, "run") as run, redirect_stdout(StringIO()):
+            self.assertEqual(launcher.open_app(self.app, self.profile, start_embedded=True), (44, self.state))
+        close.assert_called_once_with(self.app, self.profile)
+        self.assertEqual(run.call_args.args[0][-1], "--start-embedded")
 
 
 class InboxArtifactTest(unittest.TestCase):

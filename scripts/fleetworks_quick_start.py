@@ -87,41 +87,6 @@ CI_ROUTING_INPUTS = {
     "scripts/fleetworks_quick_start.py",
     "scripts/test_fleetworks_quick_start.py",
 }
-EMBEDDED_BUTTONS = r"""
-on run arguments
-    set targetPid to item 1 of arguments as integer
-    set deadline to (current date) + 20
-    tell application "System Events"
-        set targetApp to first application process whose unix id is targetPid
-        set frontmost of targetApp to true
-        repeat while (current date) < deadline
-            if (count windows of targetApp) > 0 then
-                set contentsList to entire contents of window 1 of targetApp
-                repeat with controlRef in contentsList
-                    set labelText to missing value
-                    try
-                        set controlItem to contents of controlRef
-                        if (value of attribute "AXRole" of controlItem) is "AXButton" and (value of attribute "AXEnabled" of controlItem) is true then
-                            set labelText to value of attribute "AXTitle" of controlItem
-                        end if
-                    end try
-                    if labelText is not missing value then
-                        if labelText starts with "Open Default folder. " or labelText is "Start Embedded Backend" then
-                            perform action "AXPress" of controlItem
-                            return
-                        else if labelText is "Embedded. Run on this PC" then
-                            perform action "AXPress" of controlItem
-                            exit repeat
-                        end if
-                    end if
-                end repeat
-            end if
-            delay 0.35
-        end repeat
-    end tell
-    error "Could not find the Embedded startup controls"
-end run
-"""
 QUIT_APP = r"""
 use framework "AppKit"
 on run arguments
@@ -280,10 +245,15 @@ def require_clean_build_source(checkout):
             "The Quick Start worktree has local changes. Use --source-dir to build those changes")
 
 
-def build_inputs_match(revision, *, local_desktop=False):
+def build_inputs_match(revision, *, local_desktop=False, checkout_revision=None):
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "A full source revision is required")
-    paths = command("git", "diff", "--name-only", "--no-renames", revision, "--", quiet=True).splitlines()
-    paths += command("git", "ls-files", "--others", "--exclude-standard").splitlines()
+    if checkout_revision is None:
+        paths = command("git", "diff", "--name-only", "--no-renames", revision, "--", quiet=True).splitlines()
+        paths += command("git", "ls-files", "--others", "--exclude-standard").splitlines()
+    else:
+        require(re.fullmatch(r"[0-9a-f]{40}", checkout_revision), "A full checkout revision is required")
+        paths = command("git", "diff", "--name-only", "--no-renames", revision, checkout_revision, "--",
+                        quiet=True).splitlines()
     if local_desktop:
         paths = [path for path in paths if not path.startswith("apps/fleetworks-desktop/")]
     return all(path.startswith(NON_APP_DIRECTORIES) or path in CI_ROUTING_INPUTS for path in paths)
@@ -677,12 +647,14 @@ def existing_app(output):
     return app, read_receipt(receipt)
 
 
-def cached_app_available(output, target, profile):
+def compatible_cached_manifest(output, target, profile):
     _, manifest = existing_app(output)
-    return (manifest is not None and manifest.get("dirty") is False
+    if (manifest is not None and manifest.get("dirty") is False
             and manifest.get("format") in native.SUPPORTED_NATIVE_FORMATS
             and manifest.get("target") == target and manifest.get("profile") == profile
-            and manifest.get("rune_revision") == native.locked_rune_revision())
+            and manifest.get("rune_revision") == native.locked_rune_revision()):
+        return manifest
+    return None
 
 
 def validate_installed_output(output, app, current, target):
@@ -799,6 +771,7 @@ def prepare_app(args, info, target, output, shared, profile_dir, run, *, use_cac
                 and (use_cached_app or build_inputs_match(current["revision"])),
                 "The installed clean bundle does not match this checkout. Run the source quick start to update it")
         check_bundle(app, current, target, profile=args.profile)
+        print(f"Using shared bundle at {current['revision']}", flush=True)
         return app
     if args.app_artifact is not None:
         return prepare_artifact(args, info, target, output, app, current, shared, run)
@@ -876,15 +849,6 @@ def close_app(app, profile):
              "Fleetworks or its Embedded companion did not quit. The installed bundle is still available")
 
 
-def start_companion(app, pid, state):
-    try:
-        subprocess.run(["osascript", "-", str(pid)], input=EMBEDDED_BUTTONS, text=True, check=True, timeout=30)
-    except subprocess.SubprocessError as error:
-        raise ValueError("Could not start Embedded through macOS Accessibility. "
-                         "Select the default workstation folder in Fleetworks, then rerun Quick Start.") from error
-    wait_for(lambda: embedded_running(app, pid, state), "The Embedded companion did not start for this profile")
-
-
 def open_app(app, profile, *, start_embedded):
     pid = app_pid(app)
     state = profile / ".fleetworks" / "local-backend" / "embedded"
@@ -892,18 +856,23 @@ def open_app(app, profile, *, start_embedded):
         if executable_pid(app / COMPANION) is not None:
             require(embedded_running(app, pid, state), "This app already uses a different Embedded profile")
         elif start_embedded:
-            require(app_profile_matches(pid, profile), "Close this app before opening with the requested profile")
-            start_companion(app, pid, state)
-        print(f"Using running app {app}")
-        return pid, state
+            close_app(app, profile)
+            pid = None
+        if pid is not None:
+            print(f"Using running app {app}")
+            return pid, state
     require_no_other_app(app)
     require(bundle_pid(app) is None, "The previous Embedded companion is still running")
+    launch_args = ["--local-backend-bin", str(app / COMPANION)]
+    if start_embedded:
+        launch_args.append("--start-embedded")
     subprocess.run(["open", "--env", f"CFFIXED_USER_HOME={profile}", "--env", f"HOME={profile}",
-                    str(app), "--args", "--local-backend-bin", str(app / COMPANION)],
+                    str(app), "--args", *launch_args],
                    check=True, timeout=30)
     pid = wait_for(lambda: app_pid(app), "Fleetworks did not appear after launching")
-    if start_embedded and not embedded_running(app, pid, state):
-        start_companion(app, pid, state)
+    if start_embedded:
+        wait_for(lambda: embedded_running(app, pid, state),
+                 "The Embedded companion did not start for this profile. Check the Fleetworks startup screen.")
     print(f"Opened {app}")
     return pid, state
 
@@ -1107,7 +1076,7 @@ def main():
     parser.add_argument("--rebuild-desktop", action="store_true",
                         help="Build only the desktop in the shared Cargo cache and reuse the verified companion")
     parser.add_argument("--start-embedded", action="store_true",
-                        help="Select and start Embedded through the app's macOS accessibility controls")
+                        help="Start the Default folder's Embedded companion on launch")
     parser.add_argument("--inbox-artifact", type=int, help="Install a verified Assistant pack for an app without bundled support")
     parser.add_argument("--no-inbox-sync", action="store_true", help="Skip automatic Inbox pack synchronization")
     parser.add_argument("--output", type=Path,
@@ -1136,24 +1105,35 @@ def main():
                 "Select a dedicated profile directory outside the app output")
         if profile.exists():
             require_private_profile(profile)
-        use_cached_app = (source_build and not any((args.source_dir, args.nightly, args.pr, args.commit))
-                          and cached_app_available(output, target, args.profile))
-        source_build = source_build and not use_cached_app
-        selection = args.commit
-        if source_build and args.source_dir is None:
-            if args.nightly:
-                selection = NIGHTLY
-            elif args.pr is not None:
-                selection = f"#{args.pr}"
-            elif selection is None:
-                selection = prompt_source()
         print(f"Fleetworks {target} ({args.profile}): {output / native.NATIVE_APP}", flush=True)
-        if source_build or args.rebuild_desktop:
-            print(f"Using Cargo target {shared / 'target'}", flush=True)
         with quick_start_lock(shared, profile) as run:
             require_no_other_app(output / native.NATIVE_APP)
             if profile.exists():
                 require_private_profile(profile)
+            use_cached_app = False
+            selection = args.commit
+            if source_build and args.source_dir is None:
+                if args.nightly:
+                    selection = NIGHTLY
+                elif args.pr is not None:
+                    selection = f"#{args.pr}"
+                elif selection is None:
+                    cached = compatible_cached_manifest(output, target, args.profile)
+                    if cached is None:
+                        selection = prompt_source()
+                    else:
+                        checkout_revision = git_at(ROOT, "rev-parse", "--verify", "HEAD^{commit}")
+                        try:
+                            use_cached_app = build_inputs_match(
+                                cached["revision"], checkout_revision=checkout_revision,
+                            )
+                        except subprocess.CalledProcessError:
+                            # A bundle from a previous checkout can cite a commit missing locally.
+                            use_cached_app = False
+                        if not use_cached_app:
+                            selection = checkout_revision
+            if (source_build and not use_cached_app) or args.rebuild_desktop:
+                print(f"Using Cargo target {shared / 'target'}", flush=True)
             if selection is not None:
                 ROOT = checkout_build_source(shared, selection)
             run.check_current()

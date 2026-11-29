@@ -33,6 +33,9 @@ struct Options {
     provision_gateway_credential: bool,
     #[arg(long)]
     local_backend_bin: Option<PathBuf>,
+    /// Start the internal Default Embedded folder through native startup.
+    #[arg(long, conflicts_with_all = ["api_origin", "api_token_file"])]
+    start_embedded: bool,
     #[arg(long)]
     diagnostic: bool,
 }
@@ -66,6 +69,7 @@ fn parse_options(
             || argument.starts_with("--workspace=")
             || argument.starts_with("--local-backend-bin=")
             || argument == "--provision-gateway-credential"
+            || argument == "--start-embedded"
             || argument == "--diagnostic"
             || matches!(argument.as_str(), "--help" | "-h" | "--version" | "-V")
         {
@@ -120,7 +124,7 @@ fn diagnostic_preflight(options: &Options) -> anyhow::Result<DiagnosticReport> {
     })
 }
 
-/// Start the protected native shell without starting or configuring a backend.
+/// Open the protected native shell and honor explicit startup arguments.
 pub fn run() -> anyhow::Result<()> {
     let (options, tooling) = match arguments() {
         Ok(parsed) => parsed,
@@ -181,11 +185,13 @@ pub fn run() -> anyhow::Result<()> {
                 state.connection.origin = TextEdit::new(DEFAULT_LOCAL_ORIGIN);
                 state.connection_profiles.initial_selection_applied = true;
                 state.startup = crate::startup::Startup::cold_launch();
+                if options.start_embedded {
+                    state.startup.request_default_embedded();
+                }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();
             state.local_backend.refresh_binary_status();
-            // Load local workstation metadata and preload any saved origin only;
-            // neither Embedded nor Distributed starts or connects until explicit user action.
+            // Load the protected container before the chooser or requested Default start.
             state.initialize_workspaces(options.workspace.clone());
             state
         })
@@ -238,6 +244,33 @@ mod tests {
             Some("https://gateway.example.test")
         );
         assert_eq!(tooling, vec!["--custom-rune-flag"]);
+    }
+
+    #[test]
+    fn parses_start_embedded_as_an_explicit_native_choice() {
+        let (default, _) = parse_options([]).expect("ordinary launch");
+        assert!(!default.start_embedded);
+        let (embedded, tooling) = parse_options([
+            "--start-embedded".to_owned(),
+            "--local-backend-bin=/fixture/argos-api-host".to_owned(),
+            "--custom-rune-flag".to_owned(),
+        ])
+        .expect("parse Embedded launch");
+        assert!(embedded.start_embedded);
+        assert_eq!(
+            embedded.local_backend_bin.as_deref(),
+            Some(std::path::Path::new("/fixture/argos-api-host"))
+        );
+        assert_eq!(tooling, vec!["--custom-rune-flag"]);
+
+        for override_arg in [
+            "--api-origin=https://gateway.example.test",
+            "--api-token-file=/fixture/gateway-token",
+        ] {
+            let error = parse_options(["--start-embedded".to_owned(), override_arg.to_owned()])
+                .expect_err("Embedded and gateway launch choices conflict");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

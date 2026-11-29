@@ -22,9 +22,9 @@ Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** 
 python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
 ```
 
-Quick Start verifies and opens the latest installed clean debug bundle in the main checkout’s `target/` cache when it matches the Mac architecture, build profile, and workspace Rune revision. If there is no compatible cached bundle, Quick Start prompts for a source to build.
+Quick Start checks the shared `target/` bundle against the invoking checkout's committed app inputs, Mac architecture, build profile, and Rune revision. It opens a matching bundle immediately. If the cached bundle's source is stale, it builds the invoking checkout's committed revision with the same shared Cargo cache, then installs and opens the new bundle. Quick Start prompts for a source on first use or when the cached package is incompatible with the requested platform or profile.
 
-The command starts the bundled Embedded companion through macOS Accessibility. If macOS asks for permission, allow RustRover or Terminal under **System Settings → Privacy & Security → Accessibility**. To start the companion manually, omit `--start-embedded` and select **Default folder** in Fleetworks.
+With `--start-embedded`, Fleetworks selects **Default folder** on launch and starts the bundled companion through its normal protected startup path. A running companion for the same profile is reused. To choose the folder in Fleetworks, omit `--start-embedded`.
 
 At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly. Sign in with `gh auth login` for PR selection.
 

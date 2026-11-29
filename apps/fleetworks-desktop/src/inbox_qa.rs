@@ -967,7 +967,9 @@ impl State {
             return;
         }
         self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
-        if !self.inbox.transcript_collapsed {
+        if self.inbox.transcript_collapsed {
+            self.refresh_collapsed_inbox_threads(tx);
+        } else {
             let qa = &self.inbox_qa;
             if self.inbox_threads_open() {
                 tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
@@ -2939,7 +2941,8 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
         .gap(6.0)
         .center_y()
         .children((threaded && !collapsed).then(|| threads::toggle_button(state, kit)))
-        .child(
+        .children((threaded && collapsed).then(|| threads::collapsed_button(state, kit)))
+        .children((!threaded || !collapsed).then(|| {
             rune::col()
                 .grow(1.0)
                 .min_w(0.0)
@@ -2955,8 +2958,9 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
                         .min_w(0.0)
                         .truncate(),
                 )
-                .children(used_previous),
-        )
+                .children(used_previous)
+        }))
+        .children((threaded && collapsed).then(rune::spacer))
         .child(
             IconButton::new(glyph)
                 .variant(IconButtonVariant::Ghost)
@@ -3213,10 +3217,15 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
     }
     let current = assistant::current_context(state);
     let source = assistant::source_for(&current)?;
+    let help = if state.supports_inbox_threads() {
+        crate::activity_triage::THREAD_TOOLTIP.to_owned()
+    } else {
+        format!("Attach evidence: {}", current.label)
+    };
     Some(
         transcript_icon(&icons::PAPERCLIP)
             .label(format!("Include {}", current.kind.to_lowercase()))
-            .help(format!("Attach evidence: {}", current.label))
+            .help(help)
             .disabled(disabled)
             .on_press_tx(move |state: &mut State, tx| {
                 let selected = SelectedSource {
@@ -6049,6 +6058,10 @@ mod tests {
                 state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
             });
             runtime.frame(0.25);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("inbox-item-1-explain")
+                    && element.help.as_deref() == Some("goto thread")
+            }));
 
             press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
             assert!(runtime.find(EXPLAIN_SOURCE_ROW).is_some());
@@ -6305,7 +6318,7 @@ mod tests {
             accepted.reply = Some(NOTICE_REPLY.into());
             receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted.clone())));
             runtime.frame(0.25);
-            press_disclosure(&mut runtime, "inbox-close", 0.25);
+            press_disclosure(&mut runtime, crate::inbox::CLOSE_TOGGLE, 0.25);
             assert!(!runtime.state.inbox.open);
 
             press_disclosure(&mut runtime, JOB_EXPLAIN, 0.25);

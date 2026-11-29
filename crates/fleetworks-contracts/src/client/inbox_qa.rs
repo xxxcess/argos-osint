@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use super::Client;
 use super::ClientError;
 use crate::chat::QaCancelRequest;
+use crate::chat::QaDeleteThreadRequest;
 use crate::chat::QaEventPage;
 use crate::chat::QaEventQuery;
 use crate::chat::QaOpenThreadRequest;
@@ -25,6 +26,7 @@ use crate::chat::QA_MAX_THREADS;
 use crate::chat::QA_RELATED_ACTIVITY_PATH;
 use crate::chat::QA_SETTINGS_PATH;
 use crate::chat::QA_THREADS_PATH;
+use crate::chat::QA_THREAD_DELETE_PATH;
 use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
 
@@ -36,6 +38,7 @@ pub(super) fn is_qa_route(route: &str) -> bool {
             | QA_LATEST_PATH
             | QA_HISTORY_PATH
             | QA_THREADS_PATH
+            | QA_THREAD_DELETE_PATH
             | QA_THREAD_HISTORY_PATH
             | QA_EVENTS_PATH
             | QA_CANCEL_PATH
@@ -137,6 +140,18 @@ impl Client {
         self.require_qa_registration()?;
         scope.validate().map_err(|_| ClientError::InvalidRequest)?;
         checked_history(self.post(QA_THREAD_HISTORY_PATH, scope).await?, Some(scope))
+    }
+
+    /// Delete a saved source conversation using the observed list entry.
+    pub async fn delete_qa_thread(
+        &self,
+        request: &QaDeleteThreadRequest,
+    ) -> Result<(), ClientError> {
+        self.require_qa_registration()?;
+        request
+            .validate()
+            .map_err(|_| ClientError::InvalidRequest)?;
+        self.post(QA_THREAD_DELETE_PATH, request).await
     }
 
     /// Resume the selected turn from a cursor, waiting briefly for new events when requested.

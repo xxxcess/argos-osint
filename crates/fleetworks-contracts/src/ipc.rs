@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 use crate::capabilities::Capabilities;
 use crate::chat::ChatTurnRequest;
 use crate::chat::QaCancelRequest;
+use crate::chat::QaDeleteThreadRequest;
 use crate::chat::QaEventQuery;
 use crate::chat::QaOpenThreadRequest;
 use crate::chat::QaRelatedActivityRequest;
@@ -51,6 +52,7 @@ use crate::chat::QA_LATEST_PATH;
 use crate::chat::QA_RELATED_ACTIVITY_PATH;
 use crate::chat::QA_SETTINGS_PATH;
 use crate::chat::QA_THREADS_PATH;
+use crate::chat::QA_THREAD_DELETE_PATH;
 use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
 use crate::classifier_activation::ActivationRequest;
@@ -744,6 +746,7 @@ pub enum IpcOperation {
     QaThreads,
     QaOpenThread(QaOpenThreadRequest),
     QaThreadHistory(QaThreadScope),
+    QaDeleteThread(QaDeleteThreadRequest),
     QaEvents(QaEventQuery),
     QaCancel(QaCancelRequest),
     ModelRoleSet(ModelRoleSetRequest),
@@ -840,6 +843,7 @@ impl fmt::Debug for IpcOperation {
             Self::QaThreads => f.write_str("QaThreads"),
             Self::QaOpenThread(_) => f.write_str("QaOpenThread(..)"),
             Self::QaThreadHistory(_) => f.write_str("QaThreadHistory(..)"),
+            Self::QaDeleteThread(_) => f.write_str("QaDeleteThread(..)"),
             Self::QaEvents(_) => f.write_str("QaEvents(..)"),
             Self::QaCancel(_) => f.write_str("QaCancel(..)"),
             Self::ModelRoleSet(r) => f.debug_tuple("ModelRoleSet").field(r).finish(),
@@ -920,6 +924,7 @@ impl IpcOperation {
         "qa_related_activity",
         "qa_latest",
         "qa_history",
+        "qa_delete_thread",
         "qa_events",
         "qa_cancel",
         "model_role_set",
@@ -989,6 +994,7 @@ impl IpcOperation {
             Self::QaThreads => "qa_threads",
             Self::QaOpenThread(_) => "qa_open_thread",
             Self::QaThreadHistory(_) => "qa_thread_history",
+            Self::QaDeleteThread(_) => "qa_delete_thread",
             Self::QaEvents(_) => "qa_events",
             Self::QaCancel(_) => "qa_cancel",
             Self::ModelRoleSet(_) => "model_role_set",
@@ -1058,6 +1064,7 @@ impl IpcOperation {
             Self::QaThreads => (IpcMethod::Get, QA_THREADS_PATH),
             Self::QaOpenThread(_) => (IpcMethod::Post, QA_THREADS_PATH),
             Self::QaThreadHistory(_) => (IpcMethod::Post, QA_THREAD_HISTORY_PATH),
+            Self::QaDeleteThread(_) => (IpcMethod::Post, QA_THREAD_DELETE_PATH),
             Self::QaEvents(_) => (IpcMethod::Get, QA_EVENTS_PATH),
             Self::QaCancel(_) => (IpcMethod::Post, QA_CANCEL_PATH),
             Self::ModelRoleSet(_) => (IpcMethod::Post, MODELS_DEFAULTS_SET_PATH),
@@ -1159,6 +1166,7 @@ impl IpcOperation {
             QA_RELATED_ACTIVITY_PATH => decode_body(body_bytes).map(Self::QaRelatedActivity),
             QA_THREADS_PATH => decode_body(body_bytes).map(Self::QaOpenThread),
             QA_THREAD_HISTORY_PATH => decode_body(body_bytes).map(Self::QaThreadHistory),
+            QA_THREAD_DELETE_PATH => decode_body(body_bytes).map(Self::QaDeleteThread),
             QA_CANCEL_PATH => decode_body(body_bytes).map(Self::QaCancel),
             MODELS_DEFAULTS_SET_PATH => decode_body(body_bytes).map(Self::ModelRoleSet),
             PROFILE_ACCOUNTS_UPSERT_PATH => decode_body(body_bytes).map(Self::ProfileAccountUpsert),
@@ -2863,6 +2871,14 @@ mod tests {
         .unwrap();
         let open = QaOpenThreadRequest::new(source.clone()).unwrap();
         let scope = QaThreadScope::Source { source };
+        let receipt =
+            RegistrationReceipt::new("dep-1".into(), "node-1".into(), "reg-1".into(), None, 7);
+        let registration =
+            RegisteredContext::new(receipt, 11, 12, "cfg-1".into(), "acc-1".into()).unwrap();
+        let context = crate::context::MutationContext::new(&registration);
+        let delete = QaDeleteThreadRequest::new(context.clone(), scope.clone(), 1).unwrap();
+        assert!(QaDeleteThreadRequest::new(context.clone(), QaThreadScope::General, 1).is_err());
+        assert!(QaDeleteThreadRequest::new(context, scope.clone(), 0).is_err());
         for (route, body, expected) in [
             (
                 QA_THREADS_PATH,
@@ -2873,6 +2889,11 @@ mod tests {
                 QA_THREAD_HISTORY_PATH,
                 serde_json::to_vec(&scope).unwrap(),
                 IpcOperation::QaThreadHistory(scope),
+            ),
+            (
+                QA_THREAD_DELETE_PATH,
+                serde_json::to_vec(&delete).unwrap(),
+                IpcOperation::QaDeleteThread(delete),
             ),
         ] {
             let op = IpcOperation::from_post_bytes(route, &body).unwrap();
@@ -3048,6 +3069,12 @@ mod tests {
                                     .unwrap(),
                                 ))
                             }
+                            IpcOperation::QaDeleteThread(req) => {
+                                assert_eq!(req.scope.source().unwrap().id, "job-1");
+                                assert_eq!(req.context.registration_id, "reg-1");
+                                assert_eq!(req.expected_updated_at, 1);
+                                IpcOutcome::Ok(IpcPayload::Empty)
+                            }
                             IpcOperation::ReindexActors(req) => {
                                 assert_eq!(req.request_id, "req-reindex-1");
                                 let receipt = crate::readiness::MaintenanceReceipt::new(
@@ -3144,6 +3171,13 @@ mod tests {
             .await
             .unwrap();
         assert!(del.hidden);
+        let source =
+            crate::chat::ChatSourceReference::new(crate::chat::ChatSourceKind::Job, "job-1".into())
+                .unwrap();
+        let delete_thread =
+            QaDeleteThreadRequest::new(mutation.clone(), QaThreadScope::Source { source }, 1)
+                .unwrap();
+        client.delete_qa_thread(&delete_thread).await.unwrap();
         let maint = client
             .reindex_actors(
                 &MaintenanceRequest::for_reindex("req-reindex-1".into(), mutation).unwrap(),

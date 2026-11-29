@@ -59,6 +59,7 @@ const SHORT_DRAWER_HEIGHT: f32 = 520.0;
 const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 100.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
+pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
 const BELL: Icon = Icon {
     name: "fw-inbox-bell",
     view: 16.0,
@@ -664,7 +665,8 @@ impl State {
 
     pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
         if self.inbox.transcript_collapsed
-            || (!self.dismiss_inbox_threads(tx)
+            || (!self.dismiss_inbox_thread_delete_confirmation(tx)
+                && !self.dismiss_inbox_threads(tx)
                 && !self.dismiss_inbox_qa_trace(tx)
                 && !self.dismiss_inbox_qa_sources(tx))
         {
@@ -929,10 +931,15 @@ pub(crate) fn toolbar_item(state: &State, kit: &Kit, preferences: ViewPreference
 
 fn tray(state: &State, kit: &Kit, key: &'static str, preferences: ViewPreferences) -> El {
     let unread = state.inbox.unread();
-    let label = if unread == 0 {
-        "Inbox".to_owned()
+    let action = if key == CLOSE_TOGGLE {
+        "Close Inbox"
     } else {
-        format!("Inbox, {unread} unread")
+        "Inbox"
+    };
+    let label = if unread == 0 {
+        action.to_owned()
+    } else {
+        format!("{action}, {unread} unread")
     };
     let bell = rune_kit::Button::new(label.clone())
         .variant(rune_kit::ButtonVariant::Ghost)
@@ -1112,12 +1119,6 @@ fn body(
     corner_radius: f32,
 ) -> El {
     let inbox = &state.inbox;
-    let close = rune_kit::Button::new("Close")
-        .variant(rune_kit::ButtonVariant::Ghost)
-        .on_press_tx(State::close_inbox)
-        .build(kit)
-        .key("inbox-close")
-        .autofocus();
     let filter = rune_kit::TextInput::new(&inbox.query)
         .label("Filter notifications")
         .placeholder("Search Inbox")
@@ -1220,8 +1221,7 @@ fn body(
                         .grow(1.0)
                         .wrap(),
                 )
-                .child(material::glass_control(close, preferences))
-                .child(tray(state, kit, "inbox-toggle-close", preferences).tab_index(-1)),
+                .child(tray(state, kit, CLOSE_TOGGLE, preferences).autofocus()),
         )
         .child(
             rune::text("Only changes observed by this workstation.")
@@ -2114,7 +2114,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_drawer_has_four_close_paths_and_preserves_the_workspace_at_minimum_size() {
+    fn modal_drawer_dismisses_with_the_bell_escape_or_backdrop_at_minimum_size() {
         let mut state = crate::tests::registered_fixture();
         state.page = crate::app::Page::Workstation;
         state.assistant.enabled = true;
@@ -2128,20 +2128,23 @@ mod tests {
             .expect("Inbox bell geometry");
         assert!(bell[0] >= toolbar[0] && bell[0] + bell[2] <= toolbar[0] + toolbar[2]);
 
-        for (step, close) in [
-            "inbox-toggle-close",
-            "inbox-close",
-            "Escape",
-            "inbox-backdrop-left",
-        ]
-        .into_iter()
-        .enumerate()
+        for (step, close) in [CLOSE_TOGGLE, "Escape", "inbox-backdrop-left"]
+            .into_iter()
+            .enumerate()
         {
             let now = 1.0 + step as f64 * 2.0;
             click(&mut runtime, "inbox-toggle", now);
             runtime.frame(now + 0.3);
             assert_eq!(runtime.state.inbox.unread(), 1);
-            assert!(focused(&runtime, "inbox-close"));
+            assert!(focused(&runtime, CLOSE_TOGGLE));
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(CLOSE_TOGGLE)
+                    && element.label.as_deref() == Some("Close Inbox, 1 unread")
+                    && element.focusable
+            }));
+            assert!(!runtime.elements().iter().any(|element| {
+                element.path.contains("inbox-header") && element.text.as_deref() == Some("Close")
+            }));
             assert!(runtime.find("assistant-dock").is_some());
             assert!(runtime.find("screen-workstation").is_some());
             let (panel, _) = runtime.presented("inbox-body").expect("drawer geometry");
@@ -2153,8 +2156,7 @@ mod tests {
                 assert!((coordinate - expected).abs() < 0.5, "{panel:?}");
             }
             for key in [
-                "inbox-close",
-                "inbox-toggle-close",
+                CLOSE_TOGGLE,
                 "inbox-group-connection-mark-read",
                 "inbox-helper",
                 "inbox-filter",
@@ -2259,7 +2261,7 @@ mod tests {
                 for (actual, expected) in panel.into_iter().zip(expected) {
                     assert!((actual - expected).abs() < 0.5, "{panel:?} at {size:?}");
                 }
-                assert!(focused(&runtime, "inbox-close"), "{size:?}");
+                assert!(focused(&runtime, CLOSE_TOGGLE), "{size:?}");
                 click(&mut runtime, "inbox-filter", now + 0.4);
                 assert!(
                     runtime.state.inbox.open,
@@ -2408,7 +2410,7 @@ mod tests {
         assert!(runtime.find("inbox-group-connection").is_none());
         assert_eq!(runtime.state.inbox.unread(), 3);
 
-        click(&mut runtime, "inbox-close", 1.5);
+        click(&mut runtime, CLOSE_TOGGLE, 1.5);
         click(&mut runtime, "inbox-toggle", 1.75);
         assert!(runtime.find("inbox-group-job-fixture-index-job").is_some());
         assert_eq!(runtime.state.inbox.unread(), 3);
@@ -2553,7 +2555,7 @@ mod tests {
                 .and_then(|element| element.label)
                 .unwrap_or_else(|| panic!("accessible {key}"))
         };
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox, 3 unread");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox, 3 unread");
         assert_eq!(label(&runtime, status), "View status");
         assert!(label(&runtime, group).contains("1 unread"));
         assert!(label(&runtime, row).starts_with("Unread, "));
@@ -2562,7 +2564,7 @@ mod tests {
 
         click_notification(&mut runtime, row, 1.0);
         runtime.frame(1.3);
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox, 2 unread");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox, 2 unread");
         assert_eq!(
             runtime.state.inbox.groups()[0].topic,
             &Topic::Readiness(ReadinessCheckId::ActorSearch)
@@ -2584,7 +2586,7 @@ mod tests {
             );
         });
         runtime.frame(1.5);
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox, 3 unread");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox, 3 unread");
         assert_eq!(runtime.state.inbox.groups()[0].topic, &Topic::Connection);
         assert!(focused(&runtime, row));
         assert!(runtime.find(later_unread).is_some());
@@ -2598,13 +2600,13 @@ mod tests {
             1.7,
         );
         assert!(runtime.find(later_row).is_none());
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox, 2 unread");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox, 2 unread");
         assert_eq!(
             label(&runtime, mark_connection),
             "Mark Connection notifications as read"
         );
         click_notification(&mut runtime, mark_job, 1.8);
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox, 1 unread");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox, 1 unread");
         assert!(label(&runtime, "inbox-group-connection-toggle").contains("1 unread"));
         assert!(label(&runtime, group).contains("0 unread"));
         assert!(focused(&runtime, group));
@@ -2614,7 +2616,7 @@ mod tests {
             .expanded
             .contains(&Topic::Job("fixture-index-job".into())));
         click_notification(&mut runtime, mark_connection, 1.9);
-        assert_eq!(label(&runtime, "inbox-toggle-close"), "Inbox");
+        assert_eq!(label(&runtime, CLOSE_TOGGLE), "Close Inbox");
         assert_eq!(runtime.state.inbox.unread(), 0);
     }
 

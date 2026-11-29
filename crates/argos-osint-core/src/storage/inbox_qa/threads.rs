@@ -22,10 +22,12 @@ use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
 use super::abort;
+use super::bump_event_revision;
 use super::jobs;
 use super::now_ms;
 use super::private_subject;
 use super::private_subjects_visible_in;
+use super::retire_in;
 use super::settings_in;
 use super::visible_private_subjects_in;
 use super::write;
@@ -34,8 +36,11 @@ use super::Exchange;
 use super::Repository;
 use super::Tx;
 use super::TxError;
+use super::EXCHANGE_TTL_MS;
+use super::MAX_RETAINED;
 
 const MAX_TOTAL_THREADS: i64 = 512;
+const MAX_RECENT_ERASURES: i64 = 2 * MAX_TOTAL_THREADS;
 
 #[derive(SurrealValue)]
 struct ThreadRow {
@@ -133,11 +138,93 @@ async fn thread_in(tx: &Tx, id: &RecordId) -> Result<Option<ThreadRow>, TxError>
     jobs::take(&mut rows, 0)
 }
 
+fn erasure_id(thread: &RecordId) -> RecordId {
+    RecordId::new("inbox_qa_thread_erasure", thread.key.clone())
+}
+
+async fn erasure_version_in(tx: &Tx, thread: &RecordId) -> Result<Option<i64>, TxError> {
+    let mut rows = jobs::run(
+        tx,
+        tx.query("SELECT VALUE version FROM ONLY $erasure")
+            .bind(("erasure", erasure_id(thread))),
+    )
+    .await?;
+    jobs::take(&mut rows, 0)
+}
+
+/// The exact scope and deletion version observed before resolving a source turn.
+pub struct AdmissionFence {
+    thread: RecordId,
+    erased_version: Option<i64>,
+}
+
+/// Fence the time between checking replay and resolving current or prior evidence.
+pub async fn prepare_admission(
+    repo: &Repository,
+    actor: &Actor,
+    scope: Option<&QaThreadScope>,
+) -> Result<Option<AdmissionFence>, TxError> {
+    let Some(scope @ QaThreadScope::Source { .. }) = scope else {
+        return Ok(None);
+    };
+    let owner = actor.key()?;
+    Ok(write(repo, |tx| {
+        let owner = &owner;
+        async move {
+            actor.validate_in(&tx).await?;
+            let state = settings_in(&tx).await?;
+            if !state.enabled {
+                return Err(abort("off"));
+            }
+            authorize_anchor_in(&tx, actor, scope).await?;
+            let thread = record_id(owner, state.history_generation, scope)?;
+            let erased_version = erasure_version_in(&tx, &thread).await?;
+            if erased_version.is_some() && thread_in(&tx, &thread).await?.is_none() {
+                return Err(abort("missing"));
+            }
+            Ok(Some(AdmissionFence {
+                thread,
+                erased_version,
+            }))
+        }
+    })
+    .await?
+    .value)
+}
+
+pub(super) async fn verify_admission_in(
+    tx: &Tx,
+    owner: &str,
+    generation: i64,
+    scope: Option<&QaThreadScope>,
+    fence: Option<&AdmissionFence>,
+) -> Result<(), TxError> {
+    if let Some(fence) = fence {
+        let scope = scope.ok_or_else(|| abort("revision"))?;
+        let thread = record_id(owner, generation, scope)?;
+        if thread != fence.thread || erasure_version_in(tx, &thread).await? != fence.erased_version
+        {
+            return Err(abort("revision"));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn reserve_in(
     tx: &Tx,
     owner: &str,
     generation: i64,
     scope: &QaThreadScope,
+) -> Result<(RecordId, i64), TxError> {
+    reserve(tx, owner, generation, scope, false).await
+}
+
+async fn reserve(
+    tx: &Tx,
+    owner: &str,
+    generation: i64,
+    scope: &QaThreadScope,
+    explicit_open: bool,
 ) -> Result<(RecordId, i64), TxError> {
     let id = record_id(owner, generation, scope)?;
     if let Some(row) = thread_in(tx, &id).await? {
@@ -146,12 +233,16 @@ pub(super) async fn reserve_in(
         }
         return Ok((id, row.updated_at));
     }
+    if !explicit_open && erasure_version_in(tx, &id).await?.is_some() {
+        return Err(abort("missing"));
+    }
     let mut rows = jobs::run(
         tx,
         tx.query(
             "RETURN array::len((SELECT VALUE id FROM inbox_qa_thread
                  WHERE owner=$owner AND generation=$generation LIMIT $owner_cap));
-             RETURN array::len((SELECT VALUE id FROM inbox_qa_thread LIMIT $global_cap));",
+             RETURN array::len((SELECT VALUE id FROM inbox_qa_thread LIMIT $global_cap));
+             SELECT VALUE (thread_floor ?? 0) FROM ONLY inbox_qa_settings:current;",
         )
         .bind(("owner", owner.to_owned()))
         .bind(("generation", generation))
@@ -162,6 +253,7 @@ pub(super) async fn reserve_in(
     // Keep a slot for General when opening named threads before the first send.
     let owned = jobs::take::<Option<i64>>(&mut rows, 0)?.ok_or_else(|| abort("invalid_store"))?;
     let total = jobs::take::<Option<i64>>(&mut rows, 1)?.ok_or_else(|| abort("invalid_store"))?;
+    let floor = jobs::take::<Option<i64>>(&mut rows, 2)?.unwrap_or_default();
     let general_slot = matches!(scope, QaThreadScope::Source { .. })
         && thread_in(tx, &record_id(owner, generation, &QaThreadScope::General)?)
             .await?
@@ -170,11 +262,13 @@ pub(super) async fn reserve_in(
         return Err(abort("threads_full"));
     }
     let scope = serde_json::to_string(scope).map_err(|_| abort("invalid_store"))?;
-    let now = now_ms();
+    // A reopened source must have a version newer than its deleted predecessor.
+    let now = now_ms().max(floor.checked_add(1).ok_or_else(|| abort("invalid_store"))?);
     jobs::run(
         tx,
         tx.query(
-            "CREATE $thread SET owner=$owner, generation=$generation, scope=$scope, updated_at=$at RETURN NONE;",
+            "CREATE $thread SET owner=$owner, generation=$generation, scope=$scope, updated_at=$at RETURN NONE;
+             UPDATE inbox_qa_settings:current SET thread_floor=$at RETURN NONE;",
         )
         .bind(("thread", id.clone()))
         .bind(("owner", owner.to_owned()))
@@ -211,12 +305,124 @@ pub async fn open(
                 tx.query("UPDATE inbox_qa_settings:current SET admission += 1 RETURN NONE;"),
             )
             .await?;
-            let (_, at) = reserve_in(&tx, owner, state.history_generation, scope).await?;
+            let (_, at) = reserve(&tx, owner, state.history_generation, scope, true).await?;
             Ok(QaThread::new(scope.clone(), title, at))
         }
     })
     .await?
     .value)
+}
+
+/// Permanently erase one owned source conversation at the confirmed activity timestamp.
+pub async fn delete_thread(
+    repo: &Repository,
+    actor: &Actor,
+    scope: &QaThreadScope,
+    expected_updated_at: i64,
+) -> Result<(), TxError> {
+    if scope.source().is_none() || expected_updated_at <= 0 {
+        return Err(abort("missing"));
+    }
+    let owner = actor.key()?;
+    write(repo, |tx| {
+        let owner = &owner;
+        async move {
+            actor.validate_in(&tx).await?;
+            let state = settings_in(&tx).await?;
+            if !state.enabled {
+                return Err(abort("off"));
+            }
+            authorize_anchor_in(&tx, actor, scope).await?;
+            let generation = state.history_generation;
+            let thread = record_id(owner, generation, scope)?;
+            let Some(row) = thread_in(&tx, &thread).await? else {
+                return Ok(());
+            };
+            if row.scope()? != *scope {
+                return Err(abort("invalid_store"));
+            }
+            if row.updated_at != expected_updated_at {
+                return Err(abort("revision"));
+            }
+            let erasure = erasure_id(&thread);
+            let now = now_ms();
+            cleanup_erasures_in(&tx).await?;
+            let mut rows = jobs::run(
+                &tx,
+                tx.query(
+                    "SELECT VALUE true FROM inbox_qa_exchange
+                       WHERE owner=$owner AND generation=$gen AND thread=$thread AND active=true LIMIT 1;
+                     SELECT VALUE record::id(id) FROM inbox_qa_exchange
+                       WHERE owner=$owner AND generation=$gen AND thread=$thread AND active=false LIMIT $limit;
+                     RETURN array::len((SELECT VALUE id FROM inbox_qa_thread_erasure
+                       WHERE id!=$erasure AND expires_at > $now LIMIT $cap));",
+                )
+                .bind(("thread", thread.clone()))
+                .bind(("owner", owner.clone()))
+                .bind(("gen", generation))
+                .bind(("limit", MAX_RETAINED + 1))
+                .bind(("erasure", erasure.clone()))
+                .bind(("now", now))
+                .bind(("cap", MAX_RECENT_ERASURES)),
+            )
+            .await?;
+            if !jobs::take::<Vec<bool>>(&mut rows, 0)?.is_empty() {
+                return Err(abort("active"));
+            }
+            let ids = jobs::take::<Vec<String>>(&mut rows, 1)?;
+            if ids.len() > MAX_RETAINED as usize {
+                return Err(abort("invalid_store"));
+            }
+            let erasures = jobs::take::<Option<i64>>(&mut rows, 2)?
+                .ok_or_else(|| abort("invalid_store"))?;
+            if erasures >= MAX_RECENT_ERASURES {
+                return Err(abort("busy"));
+            }
+            let version = now.max(row.updated_at.checked_add(1).ok_or_else(|| abort("invalid_store"))?);
+            let turns: Vec<_> = ids.iter().map(|id| jobs::rid("inbox_qa_exchange", id)).collect();
+            jobs::run(
+                &tx,
+                tx.query(
+                    "UPDATE inbox_qa_settings:current SET admission += 1,
+                       thread_floor=math::max([thread_floor ?? 0,$version]) RETURN NONE;
+                     UPSERT $erasure SET version=$version, expires_at=$expiry RETURN NONE;
+                     DELETE inbox_qa_thread_turn WHERE thread=$thread RETURN NONE;
+                     DELETE $thread RETURN NONE;
+                     DELETE $latest WHERE generation=$gen AND turn IN $turns RETURN NONE;
+                     UPDATE inbox_qa_exchange SET payload='', thread=NONE,
+                       completed_at=math::max([completed_at,$now]) WHERE id IN $turns RETURN NONE;",
+                )
+                .bind(("thread", thread))
+                .bind(("erasure", erasure))
+                .bind(("version", version))
+                .bind(("expiry", now + EXCHANGE_TTL_MS))
+                .bind(("now", now))
+                .bind(("latest", jobs::rid("inbox_qa_latest", owner)))
+                .bind(("gen", generation))
+                .bind(("turns", turns)),
+            )
+            .await?;
+            retire_in(&tx, ids).await?;
+            bump_event_revision(&tx).await?;
+            Ok(())
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn cleanup_erasures_in(tx: &Tx) -> Result<(), TxError> {
+    jobs::run(
+        tx,
+        tx.query(
+            "LET $expired = (SELECT VALUE id FROM inbox_qa_thread_erasure
+               WHERE expires_at <= $now ORDER BY expires_at LIMIT 16);
+             DELETE inbox_qa_thread_erasure WHERE id IN $expired RETURN NONE;",
+        )
+        .bind(("now", now_ms())),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn visible_title_in(
@@ -403,9 +609,14 @@ pub(super) async fn archive_in(
         return Ok(());
     };
     let thread = record_id(owner, generation, scope)?;
-    if thread_in(tx, &thread).await?.is_none() {
+    let Some(row) = thread_in(tx, &thread).await? else {
         return Ok(());
-    }
+    };
+    let thread_at = completed_at_ms.max(
+        row.updated_at
+            .checked_add(1)
+            .ok_or_else(|| abort("invalid_store"))?,
+    );
     let mut archived = ArchivedTurn {
         turn: turn.clone(),
         subject: exchange.subject().cloned(),
@@ -422,7 +633,8 @@ pub(super) async fn archive_in(
         tx,
         tx.query(
             "UPSERT $reply SET thread=$thread, completed_at=$at, payload=$payload RETURN NONE;
-             UPDATE $thread SET updated_at=math::max([updated_at,$at]) RETURN NONE;
+             UPDATE $thread SET updated_at=$thread_at RETURN NONE;
+             UPDATE inbox_qa_settings:current SET thread_floor=math::max([thread_floor ?? 0,$thread_at]) RETURN NONE;
              LET $old = (SELECT VALUE id FROM inbox_qa_thread_turn WHERE thread=$thread
                  ORDER BY completed_at DESC, id DESC LIMIT 1 START $retained);
              DELETE inbox_qa_thread_turn WHERE id IN $old RETURN NONE;",
@@ -430,6 +642,7 @@ pub(super) async fn archive_in(
         .bind(("reply", reply))
         .bind(("thread", thread))
         .bind(("at", completed_at_ms))
+        .bind(("thread_at", thread_at))
         .bind(("payload", payload))
         .bind(("retained", QA_MAX_RETAINED_TURNS as i64)),
     )

@@ -924,7 +924,9 @@ mod native {
     fn inbox_qa_thread_scene(state: &mut State, preview: bool, list: bool) {
         registered(state);
         triage_connection(state, QaPhase::Ready);
-        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        let mut settings = gpt2_settings(QaPhase::Ready);
+        settings.supports_thread_deletion = true;
+        state.seed_inbox_qa_fixture(settings, None);
         state.fixture_show_triage_actor_seed_notice();
         let job =
             ChatSourceReference::new(ChatSourceKind::Job, "fixture-actor-seed-progress".into())
@@ -977,6 +979,14 @@ mod native {
         if list {
             state.fixture_show_inbox_threads();
         }
+    }
+
+    fn inbox_qa_general_thread_scene(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
     }
 
     fn inbox_qa_job_follow_up(state: &mut State) {
@@ -1326,6 +1336,13 @@ mod native {
                     inbox_qa_thread_scene(state, false, false);
                 }),
                 ("inbox-qa-thread-list", |state| {
+                    inbox_qa_thread_scene(state, false, true);
+                }),
+                ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
+                ("inbox-qa-threads-open-from-strip", |state| {
+                    inbox_qa_thread_scene(state, false, false);
+                }),
+                ("inbox-qa-thread-delete-confirm", |state| {
                     inbox_qa_thread_scene(state, false, true);
                 }),
                 ("inbox-qa-pack-missing", |state| {

@@ -32,10 +32,10 @@ use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::{
-    ChatSourceKind, ChatSourceReference, QaAvailabilityReason, QaCancelRequest, QaEventPage,
-    QaEventQuery, QaGeneratorSettings, QaModelTarget, QaOpenThreadRequest, QaPhase,
-    QaRelatedActivity, QaSettings, QaSettingsUpdate, QaStartupStage, QaThread, QaThreadScope,
-    QaTurn, QaTurnRequest, QA_MAX_FINDINGS, QA_MAX_WORDS,
+    ChatSourceKind, ChatSourceReference, QaAvailabilityReason, QaCancelRequest,
+    QaDeleteThreadRequest, QaEventPage, QaEventQuery, QaGeneratorSettings, QaModelTarget,
+    QaOpenThreadRequest, QaPhase, QaRelatedActivity, QaSettings, QaSettingsUpdate, QaStartupStage,
+    QaThread, QaThreadScope, QaTurn, QaTurnRequest, QA_MAX_FINDINGS, QA_MAX_WORDS,
 };
 use fleetworks_contracts::context::{CredentialPurpose, MutationContext, Permission};
 use fleetworks_contracts::qa_worker::{
@@ -701,6 +701,7 @@ async fn settings_value(
     ));
     settings.supports_next_routes = availability.is_some();
     settings.supports_threads = availability.is_some();
+    settings.supports_thread_deletion = availability.is_some();
     Ok(settings)
 }
 
@@ -846,6 +847,10 @@ pub(crate) async fn submit_request(
     });
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
     require_evidence_permission(context, intent, selected, general)?;
+    let thread_fence =
+        store::threads::prepare_admission(&state.repo, &actor, request.thread.as_ref())
+            .await
+            .map_err(storage_error)?;
     if let Some(turn) = store::replay(&state.repo, &actor, &request)
         .await
         .map_err(storage_error)?
@@ -1053,13 +1058,14 @@ pub(crate) async fn submit_request(
     loop {
         let snapshot = snapshot(state, context, target, &actor, &routed_request, &runtime).await?;
         context.revalidate(&state.repo).await?;
-        match store::admit(
+        match store::admit_fenced(
             &state.repo,
             &actor,
             &request,
             snapshot.evidence,
             snapshot.metadata,
             setting.generation,
+            thread_fence.as_ref(),
         )
         .await
         {
@@ -1365,14 +1371,21 @@ fn matched_active_job(
     matching.next().is_none().then_some(job)
 }
 
-fn append_job_log_tail(
+enum JobLogEvidence {
+    Supplemental,
+    Required,
+}
+
+fn append_job_log_evidence(
     passages: &mut Vec<QaPassage>,
     sources: &mut Vec<store::Source>,
     source: &ChatSourceReference,
     observed_at: chrono::DateTime<chrono::Utc>,
     excerpts: Vec<QaJobLogExcerpt>,
+    evidence: JobLogEvidence,
 ) {
     let introduction = QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION;
+    let supplemental = matches!(evidence, JobLogEvidence::Supplemental);
     let mut words = introduction.split_whitespace().count();
     let mut bytes = introduction.len();
     for passage in passages.iter() {
@@ -1391,7 +1404,7 @@ fn append_job_log_tail(
         let label = job_log_label(&excerpt);
         let opaque_id = format!("passage-{}", passages.len());
         let mut passage = QaPassage::new(opaque_id.clone(), excerpt.text);
-        passage.job_log_tail = true;
+        passage.job_log_tail = supplemental;
         passages.push(passage);
         sources.push(store::Source {
             opaque_id,
@@ -2105,10 +2118,17 @@ async fn snapshot(
     // Keep the lifecycle observation available for follow-ups. The tail is
     // supplemental evidence for the explicitly attached job alone.
     if let Some((source, observed_at, excerpts)) = job_log_tail {
-        append_job_log_tail(&mut passages, &mut sources, source, observed_at, excerpts);
+        append_job_log_evidence(
+            &mut passages,
+            &mut sources,
+            source,
+            observed_at,
+            excerpts,
+            JobLogEvidence::Supplemental,
+        );
     }
     if let Some(log) = overview_log {
-        append_job_log_tail(
+        append_job_log_evidence(
             &mut passages,
             &mut sources,
             &log.source,
@@ -2117,6 +2137,7 @@ async fn snapshot(
                 text: log.excerpt.text.clone(),
                 recorded_at: log.excerpt.recorded_at,
             }],
+            JobLogEvidence::Required,
         );
     }
     let sampled_at_ms = match earliest {
@@ -2574,6 +2595,37 @@ pub(crate) async fn thread_history_request(
         .collect())
 }
 
+pub(crate) async fn delete_thread_request(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    request: QaDeleteThreadRequest,
+) -> Result<(), ApiError> {
+    request.validate().map_err(|_| crate::bad())?;
+    let actor = require(
+        context,
+        Permission::SubmitInteractive,
+        Some(&request.context),
+    )?;
+    let permission = thread_permission(
+        request.scope.source(),
+        context.permits(Permission::ReadWorkstationActivity),
+    );
+    if !context.permits(permission) {
+        return Err(ContextFailure::forbidden().into());
+    }
+    context.revalidate(&state.repo).await?;
+    store::threads::delete_thread(
+        &state.repo,
+        &actor,
+        &request.scope,
+        request.expected_updated_at,
+    )
+    .await
+    .map_err(storage_error)?;
+    context.revalidate(&state.repo).await?;
+    Ok(())
+}
+
 pub(crate) async fn events_request(
     state: &ApiState,
     context: &ResolvedRequest,
@@ -2700,7 +2752,7 @@ mod tests {
         let read_at: chrono::DateTime<chrono::Utc> = "2026-11-27T22:09:45Z".parse().unwrap();
         let mut passages = Vec::new();
         let mut sources = Vec::new();
-        append_job_log_tail(
+        append_job_log_evidence(
             &mut passages,
             &mut sources,
             &job,
@@ -2709,6 +2761,7 @@ mod tests {
                 text: "Job log entry (info): Worker started.".into(),
                 recorded_at: Some(chrono::DateTime::parse_from_rfc3339(recorded_at).unwrap()),
             }],
+            JobLogEvidence::Supplemental,
         );
         bind_observation_times(&mut passages, &sources);
 

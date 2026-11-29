@@ -507,7 +507,7 @@ impl State {
         {
             format!("{}-toggle", topic.key())
         } else {
-            "inbox-close".into()
+            super::CLOSE_TOGGLE.into()
         };
         tx.return_focus(key.clone(), tx.focus_visible());
         tx.keep_on_screen(key);

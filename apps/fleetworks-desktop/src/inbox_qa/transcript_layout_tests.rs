@@ -22,6 +22,7 @@ use rune::Runtime;
 use rune::TextEdit;
 
 use super::local_message_time;
+use super::threads::COLLAPSED_THREADS;
 use super::threads::THREAD_TITLE;
 use super::COMPOSER;
 use super::CONTEXT_DIAL;
@@ -183,8 +184,9 @@ fn transcript_collapse_preserves_draft_thread_and_trace_and_expands_notification
         );
         let strip = visible(&runtime, TRANSCRIPT_COLLAPSED).rect;
         let drawer = visible(&runtime, DRAWER).rect;
-        let title = visible(&runtime, THREAD_TITLE);
-        assert_eq!(title.label.as_deref(), Some(heading.as_str()));
+        let shortcut = visible(&runtime, COLLAPSED_THREADS);
+        assert_eq!(shortcut.label.as_deref(), Some("Threads: 1"));
+        assert!(runtime.find(THREAD_TITLE).is_none());
         let toggle = visible(&runtime, TRANSCRIPT_TOGGLE);
         assert_eq!(toggle.label.as_deref(), Some("Expand transcript"));
         assert!(toggle.focusable && toggle.focused);
@@ -194,8 +196,8 @@ fn transcript_collapse_preserves_draft_thread_and_trace_and_expands_notification
             "toggle belongs at the right edge"
         );
         assert!(
-            title.rect[0] < toggle.rect[0],
-            "thread title precedes the toggle"
+            shortcut.rect[0] + shortcut.rect[2] < toggle.rect[0],
+            "the Threads shortcut precedes the chevron"
         );
         assert!((strip[1] + strip[3] - drawer[1] - drawer[3]).abs() < 1.0);
         for key in [SCROLL, COMPOSER, TRACE_CONTENT, CONTEXT_DIAL, RESPONSE_TIME] {
@@ -226,6 +228,64 @@ fn transcript_collapse_preserves_draft_thread_and_trace_and_expands_notification
             (visible(&runtime, NOTIFICATIONS_SCROLL).rect[3] - expanded_notifications[3]).abs()
                 < 1.0
         );
+    }
+}
+
+#[test]
+fn collapsed_threads_shortcut_opens_general_or_the_saved_thread_list() {
+    const DRAFT: &str = "Keep my unsent General question";
+    for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        let mut state = ready_workstation();
+        state.seed_inbox_qa_drawer_fixture();
+        let general = QaThread::new(QaThreadScope::General, "General".into(), 1);
+        state.seed_inbox_threads_fixture(vec![general.clone()], vec![], QaThreadScope::General);
+        state.inbox_qa.draft = TextEdit::new(DRAFT);
+        let mut runtime = opened_drawer(state, size);
+        press(&mut runtime, TRANSCRIPT_TOGGLE);
+        assert_eq!(
+            visible(&runtime, COLLAPSED_THREADS).label.as_deref(),
+            Some("General Chat")
+        );
+        press(&mut runtime, COLLAPSED_THREADS);
+        assert_eq!(
+            visible(&runtime, THREAD_TITLE).label.as_deref(),
+            Some("General")
+        );
+        assert!(runtime.find(COMPOSER).is_some());
+        assert!(runtime.find("inbox-qa-threads").is_none());
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.update(|state, _| {
+            let job = QaThreadScope::Source {
+                source: actor_seed_source(),
+            };
+            let readiness = QaThreadScope::Source {
+                source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+                    .unwrap(),
+            };
+            state.seed_inbox_threads_fixture(
+                vec![
+                    general,
+                    QaThread::new(job, actor_seed_title(), 2),
+                    QaThread::new(readiness, "Actor Search".into(), 3),
+                ],
+                vec![],
+                QaThreadScope::General,
+            );
+        });
+        runtime.frame(0.25);
+        press(&mut runtime, TRANSCRIPT_TOGGLE);
+        assert_eq!(
+            visible(&runtime, COLLAPSED_THREADS).label.as_deref(),
+            Some("Threads: 2")
+        );
+        press(&mut runtime, COLLAPSED_THREADS);
+        assert!(!runtime.state.inbox.transcript_collapsed);
+        assert!(runtime.find("inbox-qa-threads").is_some());
+        assert!(runtime
+            .find("inbox-qa-thread-general-current-arrow")
+            .is_some());
+        assert!(runtime.find(COMPOSER).is_none());
     }
 }
 

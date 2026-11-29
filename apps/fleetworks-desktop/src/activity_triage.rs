@@ -18,6 +18,7 @@ use crate::logs::ActivityTab;
 use crate::State;
 
 pub(crate) const JOB_EXPLAIN: &str = "triage-explain";
+pub(crate) const THREAD_TOOLTIP: &str = "goto thread";
 
 impl State {
     fn can_explain_activity(&self) -> bool {
@@ -85,7 +86,7 @@ impl State {
 pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) -> Option<El> {
     let (source, _) = state.explain_notice_source(notice_id)?;
     Some(
-        explain_icon(state, "Ask Assistant about this notification")
+        explain_icon(state)
             .on_press_tx(move |state: &mut State, tx| {
                 let Some((current, title)) = state
                     .explain_notice_source(notice_id)
@@ -104,7 +105,7 @@ pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) ->
 pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
     let source = state.triage_job_source()?;
     Some(
-        explain_icon(state, "Ask Assistant about this job")
+        explain_icon(state)
             .on_press_tx(move |state: &mut State, tx| {
                 let Load::Ready(detail) = &state.backend.detail else {
                     return;
@@ -119,12 +120,12 @@ pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
     )
 }
 
-fn explain_icon(state: &State, help: &str) -> IconButton {
+fn explain_icon(state: &State) -> IconButton {
     IconButton::new(&icons::ASSISTANT_EXPLAIN)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Large)
         .label("Ask Assistant")
-        .help(help)
+        .help(THREAD_TOOLTIP)
         .disabled(!state.can_start_inbox_explanation())
 }
 
@@ -215,6 +216,10 @@ mod tests {
             state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
         });
         runtime.frame(0.9);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(EXPLAIN)
+                && element.help.as_deref() == Some("goto thread")
+        }));
         press(&mut runtime, EXPLAIN, 1.0);
         let tree = runtime.accessibility_json().to_string();
         assert!(!tree.contains("What happened with this readiness check?"));
@@ -287,6 +292,7 @@ mod tests {
         assert_eq!(buttons.len(), 1);
         let button = &buttons[0];
         assert_eq!(button.key.as_deref(), Some(JOB_EXPLAIN));
+        assert_eq!(button.help.as_deref(), Some("goto thread"));
         assert_eq!(button.role, "button");
         assert!(button.text.is_none());
         assert!((button.rect[2] - button.rect[3]).abs() < 0.5);

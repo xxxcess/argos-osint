@@ -5,6 +5,8 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::context::MutationContext;
+
 use super::label;
 use super::ChatInputError;
 use super::ChatSourceKind;
@@ -15,6 +17,8 @@ use super::MAX_LABEL_BYTES;
 pub const QA_THREADS_PATH: &str = "/api/v2/workstation/chat/threads";
 /// Read the bounded transcript of a selected thread over private Embedded IPC.
 pub const QA_THREAD_HISTORY_PATH: &str = "/api/v2/workstation/chat/thread-history";
+/// Delete the selected source conversation over private Embedded IPC.
+pub const QA_THREAD_DELETE_PATH: &str = "/api/v2/workstation/chat/thread-delete";
 /// Maximum saved threads per workstation registration, including General.
 pub const QA_MAX_THREADS: usize = 16;
 
@@ -84,6 +88,47 @@ impl QaOpenThreadRequest {
     /// Validate the typed source before dispatch.
     pub fn validate(&self) -> Result<(), ChatInputError> {
         validate_source(&self.source)
+    }
+}
+
+/// Delete the observed revision of a saved source conversation.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaDeleteThreadRequest {
+    pub context: MutationContext,
+    pub scope: QaThreadScope,
+    pub expected_updated_at: i64,
+}
+
+impl fmt::Debug for QaDeleteThreadRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("QaDeleteThreadRequest(..)")
+    }
+}
+
+impl QaDeleteThreadRequest {
+    /// Pin deletion to the registration and observed source thread.
+    pub fn new(
+        context: MutationContext,
+        scope: QaThreadScope,
+        expected_updated_at: i64,
+    ) -> Result<Self, ChatInputError> {
+        let request = Self {
+            context,
+            scope,
+            expected_updated_at,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// Require a source scope and the UTC activity time returned by the companion.
+    pub fn validate(&self) -> Result<(), ChatInputError> {
+        if self.expected_updated_at <= 0 || self.scope.source().is_none() {
+            return Err(ChatInputError::InvalidThreadScope);
+        }
+        self.scope.validate()
     }
 }
 

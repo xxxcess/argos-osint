@@ -320,6 +320,7 @@ impl LocalGateway {
             | IpcOperation::QaThreads
             | IpcOperation::QaOpenThread(_)
             | IpcOperation::QaThreadHistory(_)
+            | IpcOperation::QaDeleteThread(_)
             | IpcOperation::QaEvents(_)
             | IpcOperation::QaCancel(_)) => {
                 Box::pin(self.dispatch_qa_op(principal, registration, op)).await
@@ -402,9 +403,9 @@ impl LocalGateway {
                     principal.permits(Permission::ReadWorkstationActivity),
                 )
             }
-            IpcOperation::QaTurnSubmit(_) | IpcOperation::QaCancel(_) => {
-                Permission::SubmitInteractive
-            }
+            IpcOperation::QaTurnSubmit(_)
+            | IpcOperation::QaCancel(_)
+            | IpcOperation::QaDeleteThread(_) => Permission::SubmitInteractive,
             _ => return Err(DispatchError::bad_request("Invalid Inbox operation")),
         };
         let context = self
@@ -465,6 +466,10 @@ impl LocalGateway {
             }
             IpcOperation::QaThreadHistory(scope) => {
                 json_payload(inbox_qa::thread_history_request(&self.state, &context, scope).await?)
+            }
+            IpcOperation::QaDeleteThread(request) => {
+                inbox_qa::delete_thread_request(&self.state, &context, request).await?;
+                Ok(IpcPayload::Empty)
             }
             IpcOperation::QaEvents(query) => json_payload(
                 inbox_qa::events_request(&self.state, &context, &self.qa, query).await?,
@@ -2421,7 +2426,7 @@ mod tests {
                 fleetworks_contracts::chat::QaOpenThreadRequest::new(job.clone()).unwrap(),
             ),
             IpcOperation::QaThreadHistory(fleetworks_contracts::chat::QaThreadScope::Source {
-                source: job,
+                source: job.clone(),
             }),
         ] {
             let denied = gateway
@@ -2434,19 +2439,46 @@ mod tests {
             "gateway".into(),
         )
         .unwrap();
-        let without_submit = gateway
+        use fleetworks_contracts::chat::QaDeleteThreadRequest;
+        use fleetworks_contracts::chat::QaThreadScope;
+        use fleetworks_contracts::context::MutationContext;
+
+        let mutation = MutationContext::new(&registration);
+        for operation in [
+            IpcOperation::QaOpenThread(
+                fleetworks_contracts::chat::QaOpenThreadRequest::new(readiness.clone()).unwrap(),
+            ),
+            IpcOperation::QaDeleteThread(
+                QaDeleteThreadRequest::new(
+                    mutation.clone(),
+                    QaThreadScope::Source { source: readiness },
+                    1,
+                )
+                .unwrap(),
+            ),
+        ] {
+            let denied = gateway
+                .dispatch(&without_activity, Some(&registration), operation)
+                .await;
+            assert!(matches!(denied, IpcOutcome::Err { status: 403, .. }));
+        }
+        let without_job_read = AuthenticatedPrincipal::for_local_ipc(
+            principal.credential_id(),
+            principal.scope_id(),
+            principal.access_epoch(),
+            vec![Permission::ReadBackend, Permission::SubmitInteractive],
+        )
+        .expect("same principal with interactive submit but no job read permission");
+        let delete_job_thread =
+            QaDeleteThreadRequest::new(mutation, QaThreadScope::Source { source: job }, 1).unwrap();
+        let denied_job = gateway
             .dispatch(
-                &without_activity,
+                &without_job_read,
                 Some(&registration),
-                IpcOperation::QaOpenThread(
-                    fleetworks_contracts::chat::QaOpenThreadRequest::new(readiness).unwrap(),
-                ),
+                IpcOperation::QaDeleteThread(delete_job_thread),
             )
             .await;
-        assert!(matches!(
-            without_submit,
-            IpcOutcome::Err { status: 403, .. }
-        ));
+        assert!(matches!(denied_job, IpcOutcome::Err { status: 403, .. }));
 
         // Capability gating rejects disabled operations with 503.
         let search_query = ActorSearchQuery::new("union".to_owned(), 5).expect("query");

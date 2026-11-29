@@ -94,6 +94,7 @@ DEFINE FIELD IF NOT EXISTS revision ON inbox_qa_settings TYPE int;
 DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_settings TYPE int;
 DEFINE FIELD IF NOT EXISTS epoch ON inbox_qa_settings TYPE string;
 DEFINE FIELD IF NOT EXISTS admission ON inbox_qa_settings TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS thread_floor ON inbox_qa_settings TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS changed_at ON inbox_qa_settings TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS model_target ON inbox_qa_settings TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS generator_preference ON inbox_qa_settings TYPE option<string>;
@@ -113,6 +114,10 @@ DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_thread TYPE int;
 DEFINE FIELD IF NOT EXISTS scope ON inbox_qa_thread TYPE string;
 DEFINE FIELD IF NOT EXISTS updated_at ON inbox_qa_thread TYPE int;
 DEFINE INDEX IF NOT EXISTS inbox_qa_thread_owner ON inbox_qa_thread FIELDS owner, generation, updated_at;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread_erasure SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS version ON inbox_qa_thread_erasure TYPE int;
+DEFINE FIELD IF NOT EXISTS expires_at ON inbox_qa_thread_erasure TYPE int;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_erasure_expiry ON inbox_qa_thread_erasure FIELDS expires_at;
 DEFINE TABLE IF NOT EXISTS inbox_qa_thread_turn SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS thread ON inbox_qa_thread_turn TYPE record<inbox_qa_thread>;
 DEFINE FIELD IF NOT EXISTS completed_at ON inbox_qa_thread_turn TYPE int;
@@ -972,7 +977,7 @@ pub async fn update(
                 "SELECT VALUE record::id(id) FROM inbox_qa_exchange LIMIT $limit;",
             ).bind(("limit", MAX_RETAINED))).await?;
             retire_in(&tx, jobs::take::<Vec<String>>(&mut reply, 0)?).await?;
-            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_thread_turn RETURN NONE; DELETE inbox_qa_thread RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
+            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_thread_turn RETURN NONE; DELETE inbox_qa_thread RETURN NONE; DELETE inbox_qa_thread_erasure RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
         } else if generator_changed {
             seal_replaced_generator_in(&tx).await?;
         }
@@ -1428,6 +1433,28 @@ pub async fn admit(
     metadata: AdmissionMetadata,
     expected_generation: i64,
 ) -> Result<QaTurn, TxError> {
+    admit_fenced(
+        repo,
+        actor,
+        request,
+        evidence,
+        metadata,
+        expected_generation,
+        None,
+    )
+    .await
+}
+
+/// Publish evidence only if its source-thread scope was not erased while it was collected.
+pub async fn admit_fenced(
+    repo: &Repository,
+    actor: &Actor,
+    request: &QaTurnRequest,
+    evidence: FrozenEvidence,
+    metadata: AdmissionMetadata,
+    expected_generation: i64,
+    thread_fence: Option<&threads::AdmissionFence>,
+) -> Result<QaTurn, TxError> {
     let key = actor.key()?;
     Ok(write(repo, |tx| {
         let key = &key;
@@ -1460,6 +1487,7 @@ pub async fn admit(
                 }
                 return Ok(exchange.turn);
             }
+            threads::verify_admission_in(&tx, key, generation, request.thread.as_ref(), thread_fence).await?;
             verify_next_route_in(&tx, actor, key, generation, request).await?;
             if request.next_route.is_some()
                 && request.source.is_some()
@@ -2888,6 +2916,7 @@ pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
             ).bind(("turns", turns)).bind(("cutoff", now_ms() - EXCHANGE_TTL_MS))).await?;
             bump_event_revision(&tx).await?;
         }
+        threads::cleanup_erasures_in(&tx).await?;
         Ok(())
     }).await?;
     Ok(())

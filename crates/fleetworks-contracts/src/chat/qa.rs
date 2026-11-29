@@ -234,6 +234,9 @@ pub struct QaSettings {
     /// The companion stores durable, source-scoped Inbox conversations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_threads: bool,
+    /// The companion accepts deleting a saved source conversation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_thread_deletion: bool,
 }
 
 impl QaSettings {
@@ -259,6 +262,7 @@ impl QaSettings {
             decision: None,
             supports_next_routes: false,
             supports_threads: false,
+            supports_thread_deletion: false,
         }
     }
 }
@@ -1351,6 +1355,7 @@ mod tests {
         .unwrap();
         assert!(!settings.supports_next_routes);
         assert!(!settings.supports_threads);
+        assert!(!settings.supports_thread_deletion);
     }
 
     #[test]

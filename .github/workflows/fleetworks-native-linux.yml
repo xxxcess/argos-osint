@@ -317,6 +317,9 @@ jobs:
             --scene inbox-qa-thread-collapsed \
             --scene inbox-qa-thread-reopened \
             --scene inbox-qa-thread-list \
+            --scene inbox-qa-general-collapsed \
+            --scene inbox-qa-threads-open-from-strip \
+            --scene inbox-qa-thread-delete-confirm \
             --scene jobs-assistant-explain \
             --scene inbox-qa-explain-notification \
             --scene inbox-qa-stopped \
@@ -345,6 +348,12 @@ jobs:
             --script-expect-key inbox-qa-thread-collapsed=inbox-qa-transcript-collapsed \
             --script "inbox-qa-thread-reopened=$scripts/inbox-qa-thread-reopen.json" \
             --script-expect-key inbox-qa-thread-reopened=inbox-qa-context \
+            --script "inbox-qa-general-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-general-collapsed=inbox-qa-collapsed-threads \
+            --script "inbox-qa-threads-open-from-strip=$scripts/inbox-qa-threads-open-from-strip.json" \
+            --script-expect-key inbox-qa-threads-open-from-strip=inbox-qa-threads \
+            --script "inbox-qa-thread-delete-confirm=$scripts/inbox-qa-thread-delete-confirm.json" \
+            --script-expect-key inbox-qa-thread-delete-confirm=inbox-qa-thread-job-fixture-actor-seed-progress-delete-confirm \
             --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
             --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \

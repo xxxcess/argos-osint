@@ -526,6 +526,10 @@ async fn qa_job_thread_anchor_stays_private_when_the_question_ignores_its_attach
         qa::threads::open(&repo, &stranger, &source).await,
         Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
     ));
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &stranger, &thread.scope, thread.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
     let request = QaTurnRequest::new(
         "anchored-standalone".into(),
         MutationContext::new(&first),
@@ -608,6 +612,181 @@ async fn qa_job_thread_anchor_stays_private_when_the_question_ignores_its_attach
         qa::admit(&repo, &actor, &pending, evidence, metadata(), setting.generation).await,
         Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
     ));
+}
+
+#[tokio::test]
+async fn qa_source_thread_erasure_fences_reopen_and_preserves_general() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_thread_erasure").await;
+    let context = register(&repo, "node-a", "research").await;
+    let actor = qa::Actor::new(
+        "scope-a".into(),
+        "fixture-native".into(),
+        "fixture-access".into(),
+        context.clone(),
+    );
+    let setting = qa::set(&repo, &actor, 0, true).await.unwrap();
+    ready_qa_replica(&repo, setting.generation).await;
+    let source = ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into()).unwrap();
+    let initial = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    let make_request = |id: &str, scope: &QaThreadScope| {
+        QaTurnRequest::new(
+            id.into(),
+            MutationContext::new(&context),
+            "Thank you".into(),
+            scope.source().cloned(),
+        )
+        .unwrap()
+        .with_thread(scope.clone())
+        .unwrap()
+    };
+    let inputs = |request: &QaTurnRequest| {
+        let id = qa::accepted_turn_id(&actor, request, setting.history_generation).unwrap();
+        let mut worker = QaWorkerRequest::new(id.clone(), id, request.question.clone(), Vec::new());
+        worker.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Acknowledgement,
+            history: Vec::new(),
+        });
+        (
+            qa::FrozenEvidence {
+                request: worker,
+                sources: Vec::new(),
+                sampled_at_ms: Utc::now().timestamp_millis(),
+            },
+            qa::AdmissionMetadata {
+                subject: None,
+                observation: None,
+                related_activity: None,
+                status_check_tally: None,
+                used_previous_exchange: false,
+                response_started_at_ms: None,
+                conversation: Default::default(),
+            },
+        )
+    };
+    let general = make_request("surviving-general", &QaThreadScope::General);
+    let (evidence, metadata) = inputs(&general);
+    let general_turn = qa::admit(
+        &repo,
+        &actor,
+        &general,
+        evidence,
+        metadata,
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    qa::cancel(&repo, &actor, &general_turn.turn_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let original = make_request("erased-source", &initial.scope);
+    let (evidence, metadata) = inputs(&original);
+    let turn = qa::admit(
+        &repo,
+        &actor,
+        &original,
+        evidence,
+        metadata,
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &initial.scope, initial.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:active"
+    ));
+    qa::cancel(&repo, &actor, &turn.turn_id).await.unwrap();
+    let confirmed = qa::threads::list(&repo, &actor)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|thread| thread.scope == initial.scope)
+        .unwrap();
+    assert!(confirmed.updated_at > initial.updated_at);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &initial.scope, initial.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    let pending = make_request("pending-before-erasure", &initial.scope);
+    let fence = qa::threads::prepare_admission(&repo, &actor, pending.thread.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..2 {
+        qa::threads::delete_thread(&repo, &actor, &confirmed.scope, confirmed.updated_at)
+            .await
+            .unwrap();
+    }
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(matches!(
+        qa::replay(&repo, &actor, &original).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::threads::prepare_admission(&repo, &actor, pending.thread.as_ref()).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(qa::threads::history(&repo, &actor, &initial.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    let threads = qa::threads::list(&repo, &actor).await.unwrap();
+    let [general_thread] = threads.as_slice() else {
+        panic!("expected only the General thread");
+    };
+    assert_eq!(general_thread.scope, QaThreadScope::General);
+    let history = qa::threads::history(&repo, &actor, &general_thread.scope)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turn.turn_id, general_turn.turn_id);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &general_thread.scope, general_thread.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let reopened = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    assert!(reopened.updated_at > confirmed.updated_at);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &confirmed.scope, confirmed.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    let (evidence, metadata) = inputs(&pending);
+    assert!(matches!(
+        qa::admit_fenced(&repo, &actor, &pending, evidence, metadata, setting.generation, Some(&fence)).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    assert!(qa::threads::history(&repo, &actor, &reopened.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    let next = make_request("after-explicit-reopen", &reopened.scope);
+    let fence = qa::threads::prepare_admission(&repo, &actor, next.thread.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        qa::beat(&repo, QA_PLACEMENT, QA_WORKER, setting.generation, true)
+            .await
+            .unwrap()
+    );
+    let (evidence, metadata) = inputs(&next);
+    let queued = qa::admit_fenced(
+        &repo,
+        &actor,
+        &next,
+        evidence,
+        metadata,
+        setting.generation,
+        Some(&fence),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued.state, QaTurnState::Queued);
 }
 
 #[tokio::test]

@@ -1759,7 +1759,8 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
         def request(path, payload=None, *, query=None, expected=200):
             operation = {"settings": "qa_settings", "turns": "qa_turn_submit", "latest": "qa_latest",
                          "history": "qa_history", "threads": "qa_threads", "open_thread": "qa_open_thread",
-                         "thread_history": "qa_thread_history", "events": "qa_events", "cancel": "qa_cancel"}[path]
+                         "thread_history": "qa_thread_history", "delete_thread": "qa_delete_thread",
+                         "events": "qa_events", "cancel": "qa_cancel"}[path]
             if path == "settings" and payload is not None:
                 operation = "qa_settings_update"
             request = {"op": operation}
@@ -1770,6 +1771,9 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
             statuses = (expected,) if isinstance(expected, int) else expected
             if result["outcome"] == "ok":
                 require(200 in statuses, f"IPC {operation} unexpectedly succeeded")
+                if path == "delete_thread":
+                    require(data["payload"] == "empty", "Deleting a thread returned an unexpected payload")
+                    return None
                 return data["value"]
             reason = SAFE_REJECTION.get(data.get("message"), "unclassified")
             require(data["status"] in statuses,
@@ -1884,7 +1888,9 @@ def exercise_readiness_routes(request, context):
 
 
 def exercise_threads(request, context):
-    require(request("settings").get("supports_threads"), "Embedded did not advertise saved conversations")
+    settings = request("settings")
+    require(settings.get("supports_threads") and settings.get("supports_thread_deletion"),
+            "Embedded did not advertise saved conversations and deletion")
     gateway = {"kind": "readiness", "id": "gateway"}
     search = {"kind": "readiness", "id": "actor_search"}
     gateway_scope = {"kind": "source", "source": gateway}
@@ -1916,9 +1922,25 @@ def exercise_threads(request, context):
     )
     require(follow_up["thread"] == general and not follow_up.get("used_previous_exchange")
             and follow_up["reply"] != question["reply"], "General reused the previous turn")
+
+    removed = settled_turn(
+        request, context, "delete-saved-search-thread", "Is actor search ready?",
+        source=search, thread=empty_scope,
+    )
+    require(request("thread_history", empty_scope) == [removed], "The delete fixture lacks a saved reply")
+    entry = next(thread for thread in request("threads") if thread["scope"] == empty_scope)
+    deletion = {"context": context, "scope": empty_scope, "expected_updated_at": entry["updated_at"]}
+    request("delete_thread", deletion)
+    request("delete_thread", deletion)
+    request("events", query={"turn_id": removed["turn_id"], "after": 0, "wait_seconds": 0}, expected=404)
+    latest = request("latest")
+    require(latest is None or latest["turn_id"] != removed["turn_id"],
+            "The latest exchange still exposes a deleted thread")
+
     expected = {
         "source": [authored["turn_id"]],
         "general": [follow_up["turn_id"], question["turn_id"]],
+        "deletion": deletion,
     }
     verify_thread_history(request, gateway_scope, empty_scope, expected)
     return gateway_scope, empty_scope, expected
@@ -1927,9 +1949,9 @@ def exercise_threads(request, context):
 def verify_thread_history(request, gateway_scope, empty_scope, expected):
     general = {"kind": "general"}
     threads = request("threads")
-    require(len(threads) == 3 and all(scope in [thread["scope"] for thread in threads]
-                                     for scope in (general, gateway_scope, empty_scope)),
-            "Saved thread entries were missing or duplicated")
+    require(len(threads) == 2 and all(scope in [thread["scope"] for thread in threads]
+                                     for scope in (general, gateway_scope)),
+            "Deleting a source thread changed the remaining saved conversations")
     for scope, ids in ((gateway_scope, expected["source"]), (general, expected["general"]), (empty_scope, [])):
         turns = request("thread_history", scope)
         require([turn["turn_id"] for turn in turns] == ids
@@ -2037,6 +2059,13 @@ def named_default_startup(args, binary, digests):
                 session, reopened, request):
             require(authorize(reopened) == context, "Companion restart did not recover the same registration")
             verify_thread_history(request, *thread_evidence)
+            _, removed_scope, expected = thread_evidence
+            reopened_thread = request("open_thread", {"source": removed_scope["source"]})
+            require(reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
+                    "Reopening a deleted thread reused its prior version")
+            request("delete_thread", expected["deletion"], expected=409)
+            require(reopened_thread in request("threads") and request("thread_history", removed_scope) == [],
+                    "A stale delete affected the newly opened empty thread")
             settings = request("settings")
             request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})
             require(request("threads") == [] and request("thread_history", thread_evidence[0]) == [],
@@ -2044,7 +2073,7 @@ def named_default_startup(args, binary, digests):
         return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
                 "legacy_settings_kept_generator": True, "typed_next_routes": True,
                 "contextual_status_used_generator": True, "threads_survived_restart": True,
-                "general_fresh_turns": True}
+                "general_fresh_turns": True, "thread_deletion_survived_restart": True}
 
 
 def bundled_inbox_worker(app, digests):

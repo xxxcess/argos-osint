@@ -34,13 +34,14 @@ CONTEXT_METER = "inbox-qa-context"
 RESPONSE_TIME = "inbox-qa-response-time"
 TRANSCRIPT_TOGGLE = "inbox-qa-transcript-toggle"
 COLLAPSED_TRANSCRIPT = "inbox-qa-transcript-collapsed"
-THREAD_TITLE = "inbox-qa-thread-title"
+COLLAPSED_THREADS = "inbox-qa-collapsed-threads"
 PREVIOUS_EXCHANGE = "inbox-qa-history-previous"
 NEXT_EXCHANGE = "inbox-qa-history-next"
 DRAWER = "inbox-layer"
 COMPOSER = "inbox-qa-composer"
 COMPOSER_LABEL = "Question for the Inbox assistant"
 INBOX_TOOLBAR = "inbox-toggle"
+INBOX_DISMISS = "inbox-toggle-close"
 TERMINAL = {"answered", "insufficient_context", "failed", "canceled"}
 BUNDLED_ACTOR_ROWS = 94_987
 
@@ -434,7 +435,9 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     def shown_drawer():
         drawer = find(DRAWER)
-        if screen_bounds(drawer, atspi) is not None and screen_bounds(find("inbox-close"), atspi) is not None:
+        bell = find(INBOX_DISMISS, button=True)
+        if (screen_bounds(drawer, atspi) is not None and screen_bounds(bell, atspi) is not None
+                and (bell.name or "").startswith("Close Inbox")):
             return drawer
         return None
 
@@ -457,7 +460,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     button(INBOX_TOOLBAR)
     wait_for(shown_drawer, app, "Inbox drawer opened from toolbar", timeout=4)
-    button("inbox-close", timeout=4)
+    require(find("inbox-close") is None, "The Inbox still shows the text Close button")
+    button(INBOX_DISMISS, timeout=4)
     wait_for(lambda: True if shown_drawer() is None else None, app, "Inbox drawer closed", timeout=4)
     button(INBOX_TOOLBAR, timeout=4)
     drawer = wait_for(shown_drawer, app, "Inbox drawer reopened from toolbar", timeout=4)
@@ -890,19 +894,19 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     def collapsed_transcript():
         strip = screen_bounds(find(COLLAPSED_TRANSCRIPT), atspi)
-        title = screen_bounds(find(THREAD_TITLE, label="General"), atspi)
+        shortcut = screen_bounds(find(COLLAPSED_THREADS, button=True, label="General Chat"), atspi)
         expand = screen_bounds(find(TRANSCRIPT_TOGGLE, button=True, label="Expand transcript"), atspi)
-        if strip is None or title is None or expand is None:
+        if strip is None or shortcut is None or expand is None:
             return None
         if any(screen_bounds(find(key), atspi) is not None for key in (COMPOSER, CONTEXT_METER)):
             return None
-        require(title[0] < expand[0] and expand[0] + expand[2] <= strip[0] + strip[2],
-                "the collapsed thread title and Expand control do not fit the bottom strip")
+        require(shortcut[0] + shortcut[2] <= expand[0] and expand[0] + expand[2] <= strip[0] + strip[2],
+                "the General Chat shortcut and Expand control do not fit the bottom strip")
         return True
 
     wait_for(collapsed_transcript, app, "collapsed General thread and hidden composer", timeout=4)
     subprocess.run(["scrot", "--overwrite", str(output / "transcript-collapsed.png")], check=True, timeout=5)
-    button(TRANSCRIPT_TOGGLE, "Expand transcript", timeout=4)
+    button(COLLAPSED_THREADS, "General Chat", timeout=4)
     wait_for(lambda: transcript_shows(TRACE_QUESTION), app, "the same question after reopening", timeout=4)
     require(wait_for(lambda: context_usage(find(CONTEXT_METER), "Model context window"), app,
                      "reopened Writing meter", timeout=4) == writing_usage,
@@ -993,6 +997,28 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         })
         subprocess.run(["scrot", "--overwrite", str(output / f"next-reply-{index}.png")], check=True, timeout=5)
 
+    overview_question = "What is our workstation status right now?"
+    admissions = sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal))
+    submit(overview_question)
+    overview = settle_followup(overview_question, admissions + 1)
+    require(overview["state"] == "answered" and len(overview["findings"]) == 2,
+            "General did not answer with concise workstation health and verified empty activity")
+    button(SOURCES_TOGGLE, timeout=4)
+
+    def overview_sources():
+        first = sources_ready(overview["turn_id"], expanded=True)
+        if first is None or find("inbox-qa-sources-group-Readiness") is None:
+            return None
+        jobs = find("inbox-qa-sources-group-Job count")
+        if jobs is None:
+            return None
+        return next((node for node in descendants(jobs)
+                     if node.name == "No active jobs were observed for this workstation."
+                     and screen_bounds(node, atspi) is not None), None)
+
+    wait_for(overview_sources, app, "General Sources with readiness and verified empty activity", timeout=4)
+    subprocess.run(["scrot", "--overwrite", str(output / "general-overview-sources.png")], check=True, timeout=5)
+
     require_no_seed()
     receipts = [row["transport_attestation"] for row in read_journal(journal) if "transport_attestation" in row]
     require(len(receipts) == 1, "Expected one actual packaged companion handshake")
@@ -1012,6 +1038,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "thinking_context": thinking_usage, "writing_context": writing_usage,
         "transcript_collapse_preserved_draft": True,
         "next_route_journeys": next_evidence,
+        "general_overview_sources_visible": True,
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],
         "stop_while_running": True, "cancelled_terminal_state": canceled["state"],

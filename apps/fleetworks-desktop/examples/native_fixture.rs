@@ -1478,7 +1478,7 @@ mod native {
                     }
                 }),
                 ("brain-search-error", |state| {
-                    state.page = Page::Brain;
+                    brain_ready(state);
                     state.brain.results = Load::Failed(
                         "Synthetic search unavailable; retry when the gateway recovers.".into(),
                     );

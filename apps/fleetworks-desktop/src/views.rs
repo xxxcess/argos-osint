@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use fleetworks_contracts::capabilities::Capabilities;
 use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -734,6 +735,8 @@ pub(crate) fn setup_gateway_content(
         );
         body = if pairing_first {
             body.child(access).children(backend_mode).child(url_card)
+        } else if compact && !state.connected() {
+            body.child(url_card).children(backend_mode).child(access)
         } else {
             body.children(backend_mode).child(url_card).child(access)
         };
@@ -974,7 +977,9 @@ fn pairing_status(
                 .finish(MetalFinish::Gunmetal)
                 .on_press_tx(|state: &mut State, tx| {
                     state.disconnect();
-                    tx.scroll_into_view("gateway-origin");
+                    // Reveal on the next poll, after the URL card returns to its edit position.
+                    state.reveal_control("gateway-origin");
+                    tx.wake_after(Duration::ZERO);
                     tx.focus("gateway-origin", tx.by_keys());
                 })
                 .build(kit, preferences, pointer_ref),
@@ -2382,6 +2387,7 @@ mod tests {
             poll_after_ms: 1500,
         };
         let mut runtime = pairing_runtime(PairingStage::Waiting(challenge.clone()), (640.0, 480.0));
+        runtime.poll = app::spec().poll;
         assert_pre_auth_is_private(&runtime);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains(&challenge.approval_code) && tree.contains(&challenge.pairing_id));
@@ -2425,6 +2431,8 @@ mod tests {
             "changing destination fences old callbacks"
         );
         assert!(runtime.find("pairing-approval-code").is_none());
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
         assert_setup_visible(&runtime, "gateway-origin");
         assert!(runtime.elements().iter().any(|element| {
             element.focused && element.path.ends_with("gateway-origin/value/input")

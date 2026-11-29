@@ -3032,7 +3032,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
             .key("inbox-qa-stop")
             .finish(MetalFinish::Gunmetal)
             .disabled(qa.mutation_in_flight())
-            .on_press(move |state| state.stop_inbox_question(&turn_id))
+            .on_press(move |state: &mut State| state.stop_inbox_question(&turn_id))
             .build(kit, preferences, None)
     } else {
         ActionButton::new("Send")

@@ -160,8 +160,8 @@ pub(super) async fn reserve_in(
     )
     .await?;
     // Keep a slot for General when opening named threads before the first send.
-    let owned: i64 = jobs::take(&mut rows, 0)?;
-    let total: i64 = jobs::take(&mut rows, 1)?;
+    let owned = jobs::take::<Option<i64>>(&mut rows, 0)?.ok_or_else(|| abort("invalid_store"))?;
+    let total = jobs::take::<Option<i64>>(&mut rows, 1)?.ok_or_else(|| abort("invalid_store"))?;
     let general_slot = matches!(scope, QaThreadScope::Source { .. })
         && thread_in(tx, &record_id(owner, generation, &QaThreadScope::General)?)
             .await?

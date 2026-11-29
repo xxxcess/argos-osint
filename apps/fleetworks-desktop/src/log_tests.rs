@@ -1812,6 +1812,80 @@ fn unread_clears_on_reaching_the_newest_rows_and_on_the_jump_control() {
 }
 
 #[test]
+fn jump_to_newest_clears_unread_and_scrolls_the_production_log_table() {
+    let mut state = shell();
+    state.reveal_operational_logs();
+    let ticket = state.scoped_logs.refresh().expect("registered log read");
+    state.complete_scoped_logs(
+        ticket,
+        Ok(LogReply::Page(page(0, 40, 40, None, Some(cursor(1))))),
+    );
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (1180.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view(TABLE_KEY));
+    runtime.frame(0.02);
+    let (x, y) = runtime.find(TABLE_KEY).expect("operational log table");
+    let newest_offset = runtime.presented("event-0").expect("initial newest row").0[1]
+        - runtime.presented(TABLE_KEY).expect("table position").0[1];
+
+    runtime.wheel(x, y, -64.0);
+    runtime.frame(0.04);
+    runtime.frame(0.06);
+    assert!(
+        runtime.state.scoped_logs.away,
+        "scroll leaves the newest row"
+    );
+    let follow = runtime
+        .state
+        .scoped_logs
+        .follow()
+        .expect("scoped follow read");
+    runtime.update(move |state, _| {
+        state.complete_scoped_logs(
+            follow,
+            Ok(LogReply::Page(page(40, 1, 41, Some(cursor(2)), None))),
+        );
+    });
+    runtime.frame(0.08);
+    assert_eq!(runtime.state.scoped_logs.unread(), 1);
+
+    runtime.update(|_, tx| tx.scroll_into_view("logs-jump-newest"));
+    runtime.frame(0.10);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("1 new log line"));
+    let (x, y) = runtime
+        .find("logs-jump-newest")
+        .expect("unread log control");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.12);
+    runtime.frame(0.14);
+    assert!(runtime.find("logs-jump-newest").is_none());
+    assert_eq!(runtime.state.scoped_logs.unread(), 0);
+    assert!(!runtime.state.scoped_logs.away);
+    let landed_offset = runtime
+        .presented("event-40")
+        .expect("followed newest row")
+        .0[1]
+        - runtime.presented(TABLE_KEY).expect("table position").0[1];
+    assert!(
+        (landed_offset - newest_offset).abs() < 1.0,
+        "jump returns the newest row to the top of the table"
+    );
+}
+
+#[test]
 fn unread_never_counts_a_row_twice_or_a_refresh() {
     let mut logs = ready();
     logs.set_away(true);

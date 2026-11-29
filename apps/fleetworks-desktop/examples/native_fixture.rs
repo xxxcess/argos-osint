@@ -1229,6 +1229,10 @@ mod native {
                 ("appearance-material-fallback", appearance_scenes::fallback),
                 ("setup-connected-embedded", setup_connected_embedded),
                 ("setup-connected-distributed", setup_connected_distributed),
+                ("setup-connected-distributed-advanced-collapsed", |state| {
+                    setup_connected_distributed(state);
+                    state.setup_advanced_open = false;
+                }),
                 ("inbox-drawer", inbox),
                 ("inbox-qa-off-embedded", |state| {
                     inbox_qa_off(state, BackendKind::Local);

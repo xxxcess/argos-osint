@@ -168,6 +168,33 @@ jobs:
             --script-expect-key registration-ready=workstation-settings-body \
             --script workstation-settings-assistant-pack-error=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-compute-scroll.json \
             --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details
+      - name: Capture workstation flows
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/workstation-flows" \
+            --scene pairing-connected --scene pairing-denied --scene pairing-expired \
+            --scene pairing-keychain-denied --scene pairing-gateway-unavailable \
+            --scene setup-connected-distributed-advanced-collapsed \
+            --scene workstation-status-checks-mixed --scene workstation-stale --scene workstation-checks-error \
+            --scene workstation-permission-denied --scene workstation-inference-unverified --scene workstation-inference-error \
+            --scene jobs-grouped-list --scene jobs-filters-ready --scene jobs-page-two \
+            --scene jobs-page-expired --scene jobs-no-matches --scene jobs-query-error \
+            --scene jobs-permission-required --scene jobs-status-only \
+            --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
+            --scene logs-export-partial --scene logs-cohort-unavailable \
+            --scene models-edit-preview --scene redesign-models --scene tools-catalog-ready --scene tool-provider-keys \
+            --script "redesign-models=$scripts/models-providers-open.json" \
+            --script-expect-key redesign-models=account-preview \
+            --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
+            --script-expect-key jobs-grouped-list=scoped-logs-table \
+            --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \
+            --script-expect-key workstation-status-checks-mixed=workstation-connection-details \
+            --script "setup-connected-distributed-advanced-collapsed=$scripts/setup-advanced-toggle.json" \
+            --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
+            --size 1280x800 --size 640x480 --scale 1
       - name: Capture synthetic local pairing approval screen
         shell: bash
         run: |

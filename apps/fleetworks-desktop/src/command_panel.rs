@@ -410,6 +410,60 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_command_search_navigates_and_escape_returns_to_the_shell() {
+        use rune::Env;
+        use rune::Mods;
+        use rune::Runtime;
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                crate::tests::registered_fixture(),
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.frame(0.0);
+            let open = || KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            };
+            runtime.key(open());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("command-panel-dialog").is_some());
+            runtime.paste("jobs logs");
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.commands.query.text, "jobs logs");
+            assert_eq!(runtime.state.command_entries().len(), 1);
+            runtime.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.page, Page::Jobs);
+            assert!(!runtime.state.commands.open);
+            assert!(runtime.state.commands.query.text.is_empty());
+
+            runtime.key(open());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.commands.open);
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(!runtime.state.commands.open);
+            assert_eq!(runtime.state.page, Page::Jobs);
+        }
+    }
+
+    #[test]
     fn running_a_command_closes_the_panel_and_navigates_without_starting_work() {
         let mut state = crate::tests::registered_fixture();
         state.open_command_panel();

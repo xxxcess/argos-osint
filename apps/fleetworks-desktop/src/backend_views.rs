@@ -3027,57 +3027,91 @@ fn jobs_tail(
 }
 
 #[cfg(test)]
-mod tools_tests {
+mod workflow_tests {
     use rune::Env;
     use rune::Runtime;
 
     use crate::app;
+    use crate::app::Intent;
     use crate::app::Load;
     use crate::app::Page;
+    use crate::app::State;
+    use crate::backend::AccountMetadata;
     use crate::backend::ProfileSnapshot;
     use crate::backend::ToolCatalog;
     use crate::backend::ToolCredentialMetadata;
     use crate::backend::ToolDefinition;
+    use crate::configuration::ConfigurationAction;
+    use crate::configuration::ConfigurationChange;
+
+    fn tools_fixture() -> State {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Tools;
+        state.backend.profile = Load::Ready(ProfileSnapshot {
+            configuration_revision: 1,
+            configuration_format: 4,
+            accounts: Vec::new(),
+            tool_credentials: vec![ToolCredentialMetadata {
+                provider: "newsdata".into(),
+                primary_present: true,
+                fallback_present: true,
+            }],
+            setup_required: false,
+            portable_schema_version: 4,
+        });
+        state.backend.tools = Load::Ready(ToolCatalog {
+            tools: vec![ToolDefinition {
+                id: "fixture".into(),
+                name: "Fixture tool".into(),
+                category: "News".into(),
+                description: "Synthetic tool".into(),
+                inputs: Vec::new(),
+                restrictions: String::new(),
+                timeout_seconds: 1,
+            }],
+        });
+        state
+    }
+
+    fn render(state: State, size: (f32, f32)) -> Runtime<State> {
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            size,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+        runtime
+    }
+
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        runtime.update(|_, tx| tx.scroll_into_view(key));
+        runtime.frame(1.0 / 60.0);
+        let (x, y) = runtime
+            .find(key)
+            .unwrap_or_else(|| panic!("missing production control {key}"));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+    }
+
+    fn configuration_writes(runtime: &Runtime<State>, action: ConfigurationAction) -> usize {
+        runtime
+            .state
+            .intents
+            .iter()
+            .filter(|intent| **intent == Intent::Configuration { action })
+            .count()
+    }
 
     #[test]
     fn tool_box_keeps_provider_controls_in_the_responsive_overview() {
         for (size, wide) in [((640.0, 480.0), false), ((1440.0, 860.0), true)] {
-            let mut state = crate::tests::registered_fixture();
-            state.page = Page::Tools;
-            state.backend.profile = Load::Ready(ProfileSnapshot {
-                configuration_revision: 1,
-                configuration_format: 4,
-                accounts: Vec::new(),
-                tool_credentials: vec![ToolCredentialMetadata {
-                    provider: "newsdata".into(),
-                    primary_present: true,
-                    fallback_present: false,
-                }],
-                setup_required: false,
-                portable_schema_version: 4,
-            });
-            state.backend.tools = Load::Ready(ToolCatalog {
-                tools: vec![ToolDefinition {
-                    id: "fixture".into(),
-                    name: "Fixture tool".into(),
-                    category: "News".into(),
-                    description: "Synthetic tool".into(),
-                    inputs: Vec::new(),
-                    restrictions: String::new(),
-                    timeout_seconds: 1,
-                }],
-            });
-            let mut runtime = Runtime::new(
-                state,
-                app::view,
-                size,
-                Env {
-                    system_dark: true,
-                    scale: 1.0,
-                },
-            );
-            runtime.frame(0.0);
-            runtime.frame(1.0 / 60.0);
+            let mut runtime = render(tools_fixture(), size);
 
             let overview = runtime.find("tool-box-overview-title").unwrap();
             let catalog = runtime.find("tool-fixture").unwrap();
@@ -3097,5 +3131,134 @@ mod tools_tests {
             assert!(runtime.find("tool-key-primary").is_some());
             assert!(runtime.find("tool-key-fallback").is_some());
         }
+    }
+
+    #[test]
+    fn tool_box_reviews_explicit_key_slot_changes_before_sending() {
+        const DRAFT: &str = "synthetic-primary-rotation";
+        let mut runtime = render(tools_fixture(), (640.0, 480.0));
+        let action = ConfigurationAction::ToolCredentials;
+        click(&mut runtime, "tool-key-open-newsdata");
+        click(&mut runtime, "tool-key-primary/value/input");
+        runtime.paste(DRAFT);
+        runtime.frame(1.0 / 60.0);
+        click(&mut runtime, "tool-key-clear-fallback/switch");
+        click(&mut runtime, "tool-credentials-preview");
+        let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
+        let ConfigurationChange::ToolCredentials(change) = &confirmation.change else {
+            panic!("tool key slot change")
+        };
+        assert_eq!(change.provider, "newsdata");
+        assert_eq!(change.expected_revision, 1);
+        assert!(change.primary.as_deref() == Some(DRAFT));
+        assert!(change.fallback.as_deref() == Some(""));
+        assert!(!runtime.accessibility_json().to_string().contains(DRAFT));
+        assert_eq!(configuration_writes(&runtime, action), 0);
+
+        click(&mut runtime, "configuration-cancel");
+        assert!(runtime.state.configuration.confirmation.is_none());
+        assert_eq!(configuration_writes(&runtime, action), 0);
+        click(&mut runtime, "tool-credentials-preview");
+        click(&mut runtime, "configuration-confirm");
+        assert_eq!(configuration_writes(&runtime, action), 1);
+    }
+
+    #[test]
+    fn model_assignment_reviews_a_catalog_selection_and_ordered_fallbacks() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Models;
+        state.backend.models = Load::Ready(
+            serde_json::from_value(serde_json::json!({
+                "configuration_revision": 7,
+                "roles": ["brain_summary"],
+                "defaults": {"brain_summary": {
+                    "provider": "local", "model": "model-a", "account": "saved",
+                    "fallbacks": [
+                        {"provider":"local", "model":"model-c", "account":"saved"},
+                        {"provider":"local", "model":"model-d", "account":"saved"}
+                    ]
+                }},
+                "catalog": [
+                    {"provider":"local", "model":"model-a", "account":"saved", "efforts":[]},
+                    {"provider":"local", "model":"model-b", "account":"saved", "efforts":["high"]},
+                    {"provider":"local", "model":"model-c", "account":"saved", "efforts":[]},
+                    {"provider":"local", "model":"model-d", "account":"saved", "efforts":[]}
+                ]
+            }))
+            .unwrap(),
+        );
+        let mut runtime = render(state, (1280.0, 800.0));
+        let action = ConfigurationAction::ModelRole;
+        click(&mut runtime, "model-role-edit-brain_summary");
+        click(&mut runtime, "model-primary-model-trigger");
+        click(&mut runtime, "option1");
+        click(&mut runtime, "model-reasoning-variant-trigger");
+        click(&mut runtime, "option1");
+        click(&mut runtime, "fallback-up-1");
+        click(&mut runtime, "model-preview");
+        let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
+        let ConfigurationChange::ModelRole(change) = &confirmation.change else {
+            panic!("model assignment change")
+        };
+        assert_eq!(change.expected_revision, 7);
+        assert_eq!(change.primary.as_ref().unwrap().model, "model-b");
+        assert_eq!(
+            change
+                .fallbacks
+                .iter()
+                .map(|route| route.model.as_str())
+                .collect::<Vec<_>>(),
+            ["model-d", "model-c"]
+        );
+        assert_eq!(
+            change.variant_updates.get("brain_summary|local|model-b"),
+            Some(&Some("high".into()))
+        );
+        assert_eq!(configuration_writes(&runtime, action), 0);
+        click(&mut runtime, "configuration-confirm");
+        assert_eq!(configuration_writes(&runtime, action), 1);
+    }
+
+    #[test]
+    fn model_provider_blank_review_preserves_the_key_until_explicit_clear() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Models;
+        state.backend.profile = Load::Ready(ProfileSnapshot {
+            configuration_revision: 2,
+            configuration_format: 4,
+            accounts: vec![AccountMetadata {
+                id: "synthetic-account".into(),
+                provider: "local".into(),
+                base_url: "http://127.0.0.1:11434".into(),
+                model: "synthetic-model".into(),
+                has_api_key: true,
+                credential_reference: "account:synthetic-account".into(),
+            }],
+            tool_credentials: Vec::new(),
+            setup_required: false,
+            portable_schema_version: 4,
+        });
+        let mut runtime = render(state, (1280.0, 800.0));
+        let action = ConfigurationAction::ProviderAccount;
+        click(&mut runtime, "segment1");
+        click(&mut runtime, "account-key-edit-synthetic-account");
+        click(&mut runtime, "account-preview");
+        let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
+        let ConfigurationChange::Account(change) = &confirmation.change else {
+            panic!("provider account change")
+        };
+        assert!(change.api_key.is_none());
+        click(&mut runtime, "configuration-cancel");
+        click(&mut runtime, "account-clear-key");
+        let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
+        let ConfigurationChange::Account(change) = &confirmation.change else {
+            panic!("explicit provider key removal")
+        };
+        assert_eq!(change.account_id, "synthetic-account");
+        assert_eq!(change.expected_revision, 2);
+        assert!(change.api_key.as_deref() == Some(""));
+        assert_eq!(configuration_writes(&runtime, action), 0);
+        click(&mut runtime, "configuration-confirm");
+        assert_eq!(configuration_writes(&runtime, action), 1);
     }
 }

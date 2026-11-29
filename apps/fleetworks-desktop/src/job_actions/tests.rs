@@ -230,6 +230,12 @@ fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() 
             "Job and logs deleted",
         ),
         (
+            "failed",
+            JobAction::Delete,
+            "job-delete-preview",
+            "Job and logs deleted",
+        ),
+        (
             "cancelled",
             JobAction::Delete,
             "job-delete-preview",
@@ -333,6 +339,10 @@ fn observe_seed_state(state: &mut State, lifecycle: &str) {
     detail.job.can_cancel = lifecycle == "paused";
     detail.job.progress_done = Some(12);
     detail.job.progress_total = Some(20);
+    observe_job_detail(state, detail);
+}
+
+fn observe_job_detail(state: &mut State, detail: JobDetail) {
     let revision = state
         .backend
         .revisions
@@ -420,6 +430,7 @@ fn actor_seed_stop_and_resume_keep_progress_logs_and_only_authorized_actions() {
 #[test]
 fn paused_actions_use_independent_permission_and_availability_and_keep_logs_on_cancel() {
     let mut state = job_fixture("paused");
+    observe_seed_state(&mut state, "paused");
     let Load::Ready(detail) = &mut state.backend.detail else {
         panic!("paused seed detail")
     };
@@ -447,12 +458,67 @@ fn paused_actions_use_independent_permission_and_availability_and_keep_logs_on_c
     assert!(state
         .job_action_disabled_reason(JobAction::Delete)
         .is_some());
-    state.preview_job_action(JobAction::Cancel);
-    state.confirm_job_action();
-    assert!(
-        matches!(&state.job_actions.response, Load::Ready(receipt) if receipt.receipt.state == "cancelled")
+    let mut runtime = Runtime::new(
+        state,
+        app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
     );
-    assert_eq!(state.scoped_logs.rows.len(), 1);
+    runtime.reduced_motion = true;
+    let mut clock = 0.0;
+    runtime.frame(clock);
+    assert!(runtime.find("job-resume-preview").is_none());
+    assert!(runtime.find("job-delete-preview").is_none());
+    click(&mut runtime, "job-cancel-preview", &mut clock);
+    assert!(!runtime.state.intents.iter().any(|intent| matches!(
+        intent,
+        Intent::PrepareJobAction { .. } | Intent::PostJobAction { .. }
+    )));
+    click(&mut runtime, "job-action-confirm", &mut clock);
+    assert!(
+        matches!(&runtime.state.job_actions.response, Load::Ready(receipt) if receipt.receipt.state == "cancelled")
+    );
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Job cancelled"));
+    assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
+
+    runtime.update(|state, _| {
+        let Load::Ready(detail) = &state.backend.detail else {
+            panic!("selected Actor seed detail");
+        };
+        let mut cancelled = detail.clone();
+        cancelled.job.state = "cancelled".into();
+        cancelled.job.can_cancel = false;
+        cancelled.job.can_resume = false;
+        cancelled.job.action_reason_code = "actor_index_settling".into();
+        observe_job_detail(state, cancelled);
+    });
+    clock += 1.0 / 60.0;
+    runtime.frame(clock);
+    assert!(runtime.find("job-delete-preview").is_none());
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Delete will be available after indexing committed actors."));
+
+    runtime.update(|state, _| {
+        let Load::Ready(detail) = &state.backend.detail else {
+            panic!("cancelled Actor seed detail");
+        };
+        let mut settled = detail.clone();
+        settled.job.can_delete = true;
+        settled.job.action_reason_code = "supported".into();
+        observe_job_detail(state, settled);
+    });
+    clock += 1.0 / 60.0;
+    runtime.frame(clock);
+    assert!(runtime.find("job-delete-preview").is_some());
+    assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
 }
 
 #[test]
@@ -672,40 +738,75 @@ fn uncertain_job_action_replays_the_exact_request_identity() {
             reply(state, intent);
         }
     }
-    for (job_state, action) in [
-        ("queued", JobAction::Cancel),
-        ("completed", JobAction::Delete),
+    for (job_state, action, control) in [
+        ("queued", JobAction::Cancel, "job-cancel-preview"),
+        ("completed", JobAction::Delete, "job-delete-preview"),
     ] {
         let mut state = job_fixture(job_state);
         state.fixture_effect = Some(lose_response);
-        state.preview_job_action(action);
-        state.confirm_job_action();
-        assert!(matches!(state.job_actions.response, Load::Failed(_)));
-        assert!(state.backend.selected_job.is_some());
-        assert_eq!(state.scoped_logs.rows.len(), 1);
-        let request_id = state
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        runtime.frame(clock);
+        click(&mut runtime, control, &mut clock);
+        click(&mut runtime, "job-action-confirm", &mut clock);
+        assert!(matches!(
+            runtime.state.job_actions.response,
+            Load::Failed(_)
+        ));
+        assert!(runtime.state.backend.selected_job.is_some());
+        assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
+        assert!(runtime.find(control).is_none());
+        let request = runtime
+            .state
             .job_actions
             .attempt
             .as_ref()
             .expect("retained action")
             .1
-            .request_id
             .clone();
-        state.fixture_effect = Some(reply);
-        state.retry_exact_job_action();
+        runtime.update(|state, _| state.fixture_effect = Some(reply));
+        click(&mut runtime, "job-action-retry-exact", &mut clock);
+        let (_, replay) = runtime
+            .state
+            .job_actions
+            .attempt
+            .as_ref()
+            .expect("same action");
+        assert_eq!(replay.id, request.id);
+        assert_eq!(replay.request_id, request.request_id);
+        assert!(matches!(runtime.state.job_actions.response, Load::Ready(_)));
+        assert!(runtime.find("job-action-retry-exact").is_none());
         assert_eq!(
-            state
-                .job_actions
-                .attempt
-                .as_ref()
-                .expect("same action")
-                .1
-                .request_id,
-            request_id
+            runtime
+                .state
+                .intents
+                .iter()
+                .filter(|intent| { matches!(intent, Intent::PrepareJobAction { .. }) })
+                .count(),
+            1,
         );
-        assert!(matches!(state.job_actions.response, Load::Ready(_)));
         assert_eq!(
-            state.backend.selected_job.is_none(),
+            runtime
+                .state
+                .intents
+                .iter()
+                .filter(|intent| {
+                    matches!(intent, Intent::PostJobAction { action: posted } if *posted == action)
+                })
+                .count(),
+            2,
+        );
+        assert_eq!(
+            runtime.state.backend.selected_job.is_none(),
             action == JobAction::Delete
         );
     }

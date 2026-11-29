@@ -418,6 +418,48 @@ jobs:
             --scene toolbar-telemetry-populated --size 1180x812 --scale 1 \
             --output "$RUNNER_TEMP/linux-native-evidence/ui/toolbar-telemetry"
 
+      - name: Capture workstation flows (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-workstation-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/workstation-flows" \
+            --scene pairing-connected --scene pairing-denied --scene pairing-expired \
+            --scene pairing-keychain-denied --scene pairing-gateway-unavailable \
+            --scene setup-connected-distributed-advanced-collapsed \
+            --scene workstation-status-checks-mixed --scene workstation-stale --scene workstation-checks-error \
+            --scene workstation-permission-denied --scene workstation-inference-unverified --scene workstation-inference-error \
+            --scene jobs-grouped-list --scene jobs-filters-ready --scene jobs-page-two \
+            --scene jobs-page-expired --scene jobs-no-matches --scene jobs-query-error \
+            --scene jobs-permission-required --scene jobs-status-only \
+            --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
+            --scene logs-export-partial --scene logs-cohort-unavailable \
+            --scene models-edit-preview --scene redesign-models --scene tool-provider-keys \
+            --scene brain-search-ready --scene brain-dossier --scene brain-search-indexing --scene brain-search-error \
+            --script "brain-search-ready=$scripts/brain-search-open.json" \
+            --script-expect-key brain-search-ready=dossier-name \
+            --script "redesign-models=$scripts/models-providers-open.json" \
+            --script-expect-key redesign-models=account-preview \
+            --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
+            --script-expect-key jobs-grouped-list=scoped-logs-table \
+            --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \
+            --script-expect-key workstation-status-checks-mixed=workstation-connection-details \
+            --script "setup-connected-distributed-advanced-collapsed=$scripts/setup-advanced-toggle.json" \
+            --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
+            --size 1280x800 --size 640x480 --scale 1
+
       - name: Publish Linux UI captures for early review
         if: inputs.capture-ui
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

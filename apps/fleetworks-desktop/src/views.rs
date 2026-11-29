@@ -2450,6 +2450,37 @@ mod tests {
     }
 
     #[test]
+    fn pairing_can_explicitly_start_a_session_after_keyring_failure() {
+        use fleetworks_workstation::native::CredentialStorage;
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = pairing_runtime(
+                PairingStage::Failed(PairingFailure::KeychainUnavailable),
+                size,
+            );
+            assert_pre_auth_is_private(&runtime);
+            assert_eq!(
+                runtime.state.pairing.storage_mode,
+                CredentialStorage::SystemKeyring
+            );
+            assert!(runtime.state.intents.is_empty());
+            let mut clock = 0.0;
+            click(&mut runtime, "pairing-session-only", &mut clock);
+            assert_eq!(
+                runtime.state.pairing.storage_mode,
+                CredentialStorage::SessionOnly
+            );
+            assert!(runtime.state.intents.contains(&Intent::PairingSessionOnly));
+            assert!(matches!(
+                runtime.state.pairing.stage,
+                PairingStage::Working(_)
+            ));
+            assert!(runtime.find("pairing-session-only").is_none());
+            assert_pre_auth_is_private(&runtime);
+        }
+    }
+
+    #[test]
     fn authenticated_pair_shows_registration_and_done_without_restarting_pairing() {
         let mut runtime = pairing_runtime(PairingStage::Connected, (1180.0, 780.0));
         runtime.update(|state, _| {

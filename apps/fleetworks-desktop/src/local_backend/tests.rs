@@ -25,6 +25,8 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use fleetworks_contracts::Ready;
 use fleetworks_workstation::native::BackendKind;
+use rune::Env;
+use rune::Runtime;
 
 use super::*;
 use crate::app::Load;
@@ -311,10 +313,9 @@ async fn local_ipc_handshake_capabilities_missing_optional_nlp_and_classifier() 
     );
 }
 
-#[tokio::test]
-async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdown_ack() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+async fn local_shutdown_fixture(
+    state_dir: PathBuf,
+) -> (Arc<LocalBackendProcess>, tokio::task::JoinHandle<String>) {
     let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
 
     let caps = local_capabilities(&["nlp", "classifier"]);
@@ -360,7 +361,14 @@ async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdo
             .await
             .expect("attach process"),
     );
+    (process, server)
+}
 
+#[tokio::test]
+async fn window_close_preserves_local_backend_while_quit_requests_graceful_shutdown() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+    let (process, server) = local_shutdown_fixture(state_dir).await;
     let mut state = State::fixture();
     state.services = Some(Arc::new(GatewayEffects::new(
         tokio::runtime::Handle::current(),
@@ -381,6 +389,70 @@ async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdo
         .expect("server shutdown timeout")
         .expect("server join");
     assert_eq!(reason, "application_quit");
+}
+
+#[tokio::test]
+async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+    let (process, server) = local_shutdown_fixture(state_dir).await;
+    let mut state = State::fixture();
+    state.services = Some(Arc::new(GatewayEffects::new(
+        tokio::runtime::Handle::current(),
+    )));
+    register_local_state(&mut state, Arc::clone(&process));
+    let epoch = state.connection.epoch;
+    let size = (1280.0, 800.0);
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        size,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    assert!(runtime.find("workstation-stop-local-backend").is_none());
+    let mut clock = 0.0;
+    for key in [
+        "workstation-diagnostics/trigger",
+        "workstation-stop-local-backend",
+    ] {
+        runtime.update(|_, tx| tx.scroll_into_view(key));
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        let (x, y) = runtime.find(key).expect("visible Workstation control");
+        assert!((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+    }
+    assert!(!runtime.state.connected());
+    assert!(runtime.state.client.is_none());
+    assert!(runtime.state.local_backend.session.is_none());
+    assert!(runtime.state.registration.context.is_none());
+    assert!(runtime.find("workstation-stop-local-backend").is_none());
+    assert_ne!(runtime.state.connection.epoch, epoch);
+    runtime.update(|state, _| {
+        state.apply_local_backend_event(
+            epoch,
+            &process,
+            IpcEvent::JobProgress {
+                job_id: "old-session-job".into(),
+                phase: "running".into(),
+                summary: "Stale job event".into(),
+            },
+        );
+    });
+    assert!(runtime.state.local_backend.last_job_progress.is_none());
+    let reason = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server join");
+    assert_eq!(reason, "disconnect");
 }
 
 #[tokio::test]

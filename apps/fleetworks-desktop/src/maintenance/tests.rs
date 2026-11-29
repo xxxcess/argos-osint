@@ -1328,6 +1328,251 @@ fn workstation_reindex_confirmation_guards_duplicates_supports_escape_and_refres
     assert_eq!(s.backend.selected_job.as_deref(), Some("job-reindex-99"));
 }
 
+#[test]
+fn workstation_actor_catalog_action_opens_the_exact_job_and_its_logs() {
+    const VIEW_JOB: &str = "readiness-job-actor_catalog";
+    const SEED_JOB: &str = "synthetic-seed-job";
+    let mut state = state(true);
+    state.page = Page::Workstation;
+    state.scoped_logs.window_focused = true;
+    state
+        .maintenance
+        .set_operation_job(MaintenanceOperation::SeedActors, SEED_JOB.into(), false);
+    let mut runtime = runtime(state);
+    assert!(
+        runtime.find(VIEW_JOB).is_none(),
+        "activity permission required"
+    );
+    runtime.update(|state, _| {
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .expect("registered fixture capabilities")
+            .permissions
+            .push(Permission::ReadWorkstationActivity);
+    });
+    let mut clock = 0.0;
+    click(&mut runtime, VIEW_JOB, &mut clock);
+    assert_eq!(runtime.state.page, Page::Jobs);
+    assert_eq!(
+        runtime.state.backend.selected_job.as_deref(),
+        Some(SEED_JOB)
+    );
+    assert_eq!(
+        runtime
+            .state
+            .scoped_logs
+            .active_ticket()
+            .expect("scoped log read")
+            .query
+            .job_id
+            .as_deref(),
+        Some(SEED_JOB),
+    );
+    assert!(runtime.state.intents.iter().any(|intent| matches!(
+        intent,
+        Intent::BackendRead {
+            kind: crate::backend::ReadKind::JobDetail
+        }
+    )));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visible_reindex_recovery_controls_use_the_persisted_request() {
+    use std::time::Duration;
+
+    use fleetworks_contracts::context::JobOrigin;
+    use fleetworks_contracts::context::OriginSource;
+    use fleetworks_contracts::ipc::read_frame;
+    use fleetworks_contracts::ipc::write_frame;
+    use fleetworks_contracts::ipc::IpcEnvelope;
+    use fleetworks_contracts::ipc::IpcHelloAck;
+    use fleetworks_contracts::ipc::IpcOperation;
+    use fleetworks_contracts::ipc::IpcOutcome;
+    use fleetworks_contracts::ipc::IpcPayload;
+    use fleetworks_contracts::ipc::LocalIpcClient;
+
+    const CHECK: &str = "reindex-check-request";
+    const RETRY: &str = "reindex-retry-exact";
+    const CLEAR: &str = "reindex-clear-stale";
+    const ORIGIN: &str = "local://embedded";
+    const JOB: &str = "synthetic-recovered-index-job";
+    for control in [CHECK, RETRY, CLEAR] {
+        let home = tempfile::tempdir().expect("isolated workstation home");
+        let home_path = home
+            .path()
+            .canonicalize()
+            .expect("canonical workstation home");
+        let container =
+            Arc::new(NativeContainer::open_settings(&home_path).expect("settings container"));
+        let mut state = state(true);
+        let context = state
+            .registration
+            .context
+            .clone()
+            .expect("registered fixture");
+        let config_revision = state
+            .configuration_revision()
+            .expect("fixture configuration");
+        let confirmation = MaintenanceConfirmation {
+            operation: MaintenanceOperation::ReindexActors,
+            context: context.clone(),
+            origin_revision: state.origin_revision,
+            configuration_revision: config_revision,
+            dataset: None,
+        };
+        let (request, pending) =
+            prepare_maintenance_request(&confirmation, Some(&container), ORIGIN, None, None)
+                .expect("persist exact unresolved attempt");
+        state.maintenance.pending_reindex = pending;
+        state.connection.origin = rune::TextEdit::new(ORIGIN);
+        state.workspaces.container = Some(Arc::clone(&container));
+        state.fixture = false;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let handshake = tokio::spawn(async move {
+            assert!(matches!(
+                read_frame(&mut server_stream).await.expect("read hello"),
+                Some(IpcEnvelope::Hello(_))
+            ));
+            write_frame(
+                &mut server_stream,
+                &IpcEnvelope::HelloAck(IpcHelloAck::compatible(None, None)),
+            )
+            .await
+            .expect("write hello ack");
+            server_stream
+        });
+        let ipc = LocalIpcClient::connect_stream(client_stream, "fleetworks-desktop", "0.2.1")
+            .await
+            .expect("synthetic Embedded transport");
+        let mut server = handshake.await.expect("companion handshake");
+        state.client = Some(Client::from_local_ipc(Arc::new(ipc)));
+        let app = rune::App::new(app::spec());
+        let effects = Arc::new(GatewayEffects::new(tokio::runtime::Handle::current()));
+        effects
+            .install_ui(app.handle())
+            .expect("effect callback queue");
+        state.services = Some(effects);
+
+        if control == CLEAR {
+            let Load::Ready(profile) = &mut state.backend.profile else {
+                panic!("fixture profile");
+            };
+            profile.configuration_revision += 1;
+        }
+        let mut runtime = runtime(state);
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        if control == CLEAR {
+            assert!(!runtime.state.pending_actor_reindex_matches_current());
+            click(&mut runtime, RETRY, &mut clock);
+            assert!(runtime.state.maintenance.operation_request.is_none());
+            assert!(runtime.state.maintenance.pending_reindex.is_some());
+        }
+        click(&mut runtime, control, &mut clock);
+
+        if control == CLEAR {
+            assert!(runtime.find("reindex-unresolved-attempt").is_none());
+            assert!(runtime.state.maintenance.pending_reindex.is_none());
+        } else {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut server))
+                .await
+                .expect("visible recovery control must contact the companion")
+                .expect("recover request frame");
+            let Some(IpcEnvelope::Request {
+                request_id,
+                registration,
+                op,
+            }) = frame
+            else {
+                panic!("expected registered recovery request");
+            };
+            assert_eq!(registration.as_ref(), Some(&context));
+            let origin = JobOrigin::new(
+                &context,
+                OriginSource::Native,
+                request.request_id.clone(),
+                "2026-11-14T22:00:00Z".into(),
+                config_revision,
+                Vec::new(),
+            );
+            let reply = match op {
+                IpcOperation::WorkstationRequestDetail(query) if control == CHECK => {
+                    assert_eq!(query.request_id, request.request_id);
+                    assert_eq!(query.operation, ACTOR_REINDEX_OPERATION);
+                    assert_eq!(
+                        query.original_registration_id.as_deref(),
+                        Some(context.registration_id.as_str())
+                    );
+                    assert!(runtime
+                        .state
+                        .maintenance
+                        .reindex_reconcile_request
+                        .is_some());
+                    serde_json::to_value(JobRequestAssociation::new(
+                        JOB.into(),
+                        origin,
+                        "2026-11-14T22:00:01Z".into(),
+                    ))
+                }
+                IpcOperation::ReindexActors(replay) if control == RETRY => {
+                    assert_eq!(replay, request);
+                    assert!(matches!(runtime.state.maintenance.receipt, Load::Loading));
+                    serde_json::to_value(MaintenanceReceipt::new(
+                        JOB.into(),
+                        MaintenanceOperation::ReindexActors,
+                        origin,
+                        None,
+                        false,
+                    ))
+                }
+                other => panic!("unexpected recovery operation {other:?} for {control}"),
+            }
+            .expect("encoded recovery reply");
+            write_frame(
+                &mut server,
+                &IpcEnvelope::Response {
+                    request_id,
+                    outcome: IpcOutcome::Ok(IpcPayload::Json(reply)),
+                },
+            )
+            .await
+            .expect("write companion reply");
+        }
+
+        // The headless Runtime drives the production button handlers. The effect
+        // persists the result before queuing a callback for the native window.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let settled = match control {
+                    CHECK => container.accepted_actor_reindex(ORIGIN).is_ok_and(|entry| {
+                        entry.is_some_and(|entry| {
+                            entry.request == request && entry.association.job_id == JOB
+                        })
+                    }),
+                    RETRY => container.pending_actor_reindex(ORIGIN).is_ok_and(|entry| {
+                        entry.is_some_and(|entry| {
+                            entry.request == request
+                                && entry.accepted_job_id.as_deref() == Some(JOB)
+                        })
+                    }),
+                    _ => container
+                        .pending_actor_reindex(ORIGIN)
+                        .is_ok_and(|entry| entry.is_none()),
+                };
+                if settled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{control} did not settle in the protected journal"));
+    }
+}
+
 #[tokio::test]
 async fn accepted_actor_reindex_recovers_job_id_across_restart_without_duplicate_post() {
     use fleetworks_contracts::context::JobOrigin;

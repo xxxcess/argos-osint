@@ -6028,6 +6028,239 @@ mod tests {
     }
 
     #[test]
+    fn jobs_detail_reopens_the_saved_job_from_its_notification() {
+        use fleetworks_contracts::chat::QaThread;
+
+        use crate::activity_triage::JOB_EXPLAIN;
+        use crate::app::Page;
+
+        const JOB_ID: &str = "fixture-actor-seed-progress";
+        const ARCHIVED_REPLY: &str = "The previous check recorded 125 processed rows.";
+        const NOTICE_REPLY: &str = "The selected job has now processed 250 actor rows.";
+        let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into()).unwrap();
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        let title = fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job");
+        let heading = format!("{title}: {JOB_ID}");
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime =
+                threaded_notice_drawer(size, State::fixture_show_triage_actor_seed_notice);
+            runtime.update(|state, _| {
+                state.page = Page::Jobs;
+                state.backend.selected_job = Some(JOB_ID.into());
+                state.backend.detail = crate::app::Load::Ready(
+                    serde_json::from_value(serde_json::json!({
+                        "job": {
+                            "id": JOB_ID,
+                            "app": "Workstation",
+                            "title": "Actor catalog seed job",
+                            "operation": "actor_seed",
+                            "state": "running",
+                            "phase": "seeding",
+                            "error_summary": "",
+                            "private_details_available": true,
+                            "activity_actions_available": false,
+                            "status_only": false,
+                        },
+                        "stages": [],
+                        "private_details_available": true,
+                        "activity_actions_available": false,
+                    }))
+                    .expect("fixture actor seed job detail"),
+                );
+                let mut retained = QaTurn::queued(
+                    "fixture-retained-job-turn".into(),
+                    "fixture-retained-job-request".into(),
+                    "How much progress was recorded earlier?".into(),
+                );
+                retained.thread = Some(scope.clone());
+                retained.state = QaTurnState::Answered;
+                retained.reply = Some(ARCHIVED_REPLY.into());
+                state.seed_inbox_threads_fixture(
+                    vec![QaThread::new(
+                        scope.clone(),
+                        title.clone(),
+                        1_767_225_600_000,
+                    )],
+                    vec![retained],
+                    QaThreadScope::General,
+                );
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(ARCHIVED_REPLY));
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            let from_notice =
+                submit_thread_question(&mut runtime, "What progress is recorded now?");
+            assert_eq!(from_notice.thread.as_ref(), Some(&scope));
+            assert_eq!(from_notice.source.as_ref(), Some(&source));
+            assert!(from_notice.job_notification);
+
+            let mut accepted = QaTurn::queued(
+                "fixture-job-notice-turn".into(),
+                from_notice.request_id,
+                from_notice.question,
+            );
+            accepted.thread = Some(scope.clone());
+            accepted.state = QaTurnState::Answered;
+            accepted.cursor = 3;
+            accepted.reply = Some(NOTICE_REPLY.into());
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted.clone())));
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, "inbox-close", 0.25);
+            assert!(!runtime.state.inbox.open);
+
+            press_disclosure(&mut runtime, JOB_EXPLAIN, 0.25);
+            receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(accepted))));
+            runtime.frame(0.25);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains(&heading));
+            assert!(tree.contains(NOTICE_REPLY));
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(ARCHIVED_REPLY));
+            press_disclosure(&mut runtime, HISTORY_NEXT, 0.25);
+            let from_jobs = submit_thread_question(&mut runtime, "What stage is the job in?");
+            assert_eq!(from_jobs.thread.as_ref(), Some(&scope));
+            assert_eq!(from_jobs.source.as_ref(), Some(&source));
+            assert!(!from_jobs.job_notification);
+
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            assert!(!runtime.state.inbox.open);
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some(JOB_EXPLAIN) && element.focused }));
+        }
+    }
+
+    #[test]
+    fn readiness_notice_can_submit_to_its_thread_or_remove_the_source_for_general() {
+        const READINESS_ASK: &str = "inbox-item-1-explain";
+        const QUESTION: &str = "What is the actor search status?";
+        const GENERAL_REPLY: &str = "A separate reply in General.";
+        let source =
+            ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into()).unwrap();
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = threaded_notice_drawer(size, State::fixture_show_triage_notice);
+            press_disclosure(&mut runtime, READINESS_ASK, 0.25);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Actor search was unavailable: actor_search"));
+
+            runtime.key(KeyEvent {
+                key: Key::Text(QUESTION.into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, "inbox-qa-clear-source", 0.25);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert_eq!(runtime.state.inbox_qa.draft.text, QUESTION);
+            assert_eq!(runtime.state.inbox_qa.threads.scope, QaThreadScope::General);
+            press_disclosure(&mut runtime, "inbox-qa-send", 0.25);
+            let general = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .unwrap()
+                .request
+                .clone();
+            assert_eq!(general.question, QUESTION);
+            assert_eq!(general.thread, Some(QaThreadScope::General));
+            assert!(general.source.is_none());
+            assert!(!general.job_notification);
+
+            let mut answer = QaTurn::queued(
+                "fixture-general-turn".into(),
+                general.request_id,
+                general.question,
+            );
+            answer.thread = general.thread;
+            answer.state = QaTurnState::Answered;
+            answer.reply = Some(GENERAL_REPLY.into());
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(answer)));
+            runtime.frame(0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(GENERAL_REPLY));
+
+            press_disclosure(&mut runtime, READINESS_ASK, 0.25);
+            assert!(runtime.state.inbox_qa.draft.text.is_empty());
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(!runtime
+                .accessibility_json()
+                .to_string()
+                .contains(GENERAL_REPLY));
+            let scoped = submit_thread_question(&mut runtime, QUESTION);
+            assert_eq!(scoped.question, QUESTION);
+            assert_eq!(scoped.thread.as_ref(), Some(&scope));
+            assert_eq!(scoped.source.as_ref(), Some(&source));
+            assert!(!scoped.job_notification);
+        }
+    }
+
+    fn threaded_notice_drawer(size: (f32, f32), show_notice: fn(&mut State)) -> Runtime<State> {
+        let mut runtime = qa_drawer(size, None);
+        runtime.update(|state, _| {
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.inbox = crate::inbox::Inbox::default();
+            show_notice(state);
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .extend([
+                    QA_TRIAGE_FEATURE.into(),
+                    QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
+                ]);
+            state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        });
+        runtime.frame(0.25);
+        runtime
+    }
+
+    fn submit_thread_question(runtime: &mut Runtime<State>, question: &str) -> QaTurnRequest {
+        runtime.update(|_, tx| tx.focus(COMPOSER, true));
+        runtime.frame(0.25);
+        runtime.key(KeyEvent {
+            key: Key::Text(question.into()),
+            mods: Mods::default(),
+        });
+        runtime.frame(0.25);
+        press_disclosure(runtime, "inbox-qa-send", 0.25);
+        runtime
+            .state
+            .inbox_qa
+            .pending
+            .as_ref()
+            .unwrap()
+            .request
+            .clone()
+    }
+
+    #[test]
     fn target_switch_retires_the_draft_and_stale_replay_cannot_replace_a_turn() {
         let mut state = crate::tests::registered_fixture();
         state.backend_kind = BackendKind::Local;

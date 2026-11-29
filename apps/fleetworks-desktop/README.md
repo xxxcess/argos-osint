@@ -12,18 +12,19 @@ The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **
 
 ### macOS quick start
 
-You’ll need the pinned Rust **1.95.0** toolchain, Python 3, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS.
+Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** toolchain on your `PATH`, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS.
 
 **RustRover.** Open the repository root, choose **Build and open Fleetworks (Embedded)** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
 
 **Terminal.** Run the same command from the repository root.
 
 ```sh
-PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
-  python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
+python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
 ```
 
-The launcher builds and opens the app, then starts its bundled Embedded companion. Automatic startup uses macOS Accessibility. If macOS asks for permission, allow RustRover or Terminal under **System Settings → Privacy & Security → Accessibility**. To start it manually, omit `--start-embedded` and select **Default folder** in Fleetworks.
+Quick Start verifies and opens the latest installed clean debug bundle in the main checkout’s `target/` cache when it matches the Mac architecture, build profile, and workspace Rune revision. If there is no compatible cached bundle, Quick Start prompts for a source to build.
+
+The command starts the bundled Embedded companion through macOS Accessibility. If macOS asks for permission, allow RustRover or Terminal under **System Settings → Privacy & Security → Accessibility**. To start the companion manually, omit `--start-embedded` and select **Default folder** in Fleetworks.
 
 At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly. Sign in with `gh auth login` for PR selection.
 
@@ -40,7 +41,7 @@ To replace an ongoing build, run Quick Start again for the same workstation prof
 
 Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Embedded data stays in `.agent-scratch/native-quick-start-profile/` across rebuilds.
 
-The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to open a compatible installed bundle or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.
+The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel, relative to the main checkout. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to require that the cached bundle also matches the checkout’s app build inputs, or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.
 
 #### Add the Assistant pack
 

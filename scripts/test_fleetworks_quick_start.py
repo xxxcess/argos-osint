@@ -1,6 +1,6 @@
 """Exercise Quick Start rebuilds and pack admission with offline fixtures."""
 
-from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import hashlib
 import json
@@ -579,6 +579,142 @@ class BuildSelectionTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "worktree has local changes"):
                     launcher.checkout_build_source(repository, selected)
                 self.assertEqual((checkout / "source.txt").read_text(), "worktree edit")
+
+
+class CachedBundleLaunchTest(unittest.TestCase):
+    target = "x86_64-apple-darwin"
+    revision = "a" * 40
+    rune_revision = "b" * 40
+
+    def setUp(self):
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        directory = Path(resources.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.repository = directory / "main checkout"
+        self.worktree = directory / "source worktree"
+        self.worktree.mkdir()
+        self.profile = self.repository / ".agent-scratch" / "native-quick-start-profile"
+        self.output = self.repository / "target" / "native" / self.target / "debug"
+        self.app = self.output / launcher.native.NATIVE_APP
+        self.state = self.profile / ".fleetworks" / "local-backend" / "embedded"
+        self.outer_receipt = self.output / launcher.native.NATIVE_MANIFEST
+        self.embedded_receipt = self.app / "Contents" / "Resources" / "fleetworks-manifest.json"
+        self.receipt = {
+            "format": launcher.native.NATIVE_FORMAT,
+            "workflow": "Fleetworks",
+            "revision": self.revision,
+            "target": self.target,
+            "profile": "debug",
+            "dirty": False,
+            "version": "0.2.1",
+            "rune_revision": self.rune_revision,
+            "default_datasets": {"datasets": {"actor_catalog": {}}},
+            "inbox_qa_pack": {"model_target": "gpt2-small"},
+        }
+        resources.enter_context(patch.object(launcher, "ROOT", self.worktree))
+        resources.enter_context(patch.object(launcher, "REPOSITORY", self.repository))
+        resources.enter_context(patch.object(launcher, "DEFAULT_PROFILE", self.profile))
+        resources.enter_context(patch.object(launcher.native, "detect",
+                                             return_value=SimpleNamespace(native_target=self.target)))
+        resources.enter_context(patch.object(launcher.native, "locked_rune_revision",
+                                             return_value=self.rune_revision))
+        resources.enter_context(patch.object(launcher.native, "_verify_bundled_datasets"))
+        resources.enter_context(patch.object(launcher, "quick_start_lock",
+                                             return_value=nullcontext(Mock(spec=launcher.QuickStartRun))))
+        resources.enter_context(patch.object(launcher, "require_no_other_app"))
+        resources.enter_context(patch.object(launcher, "bundle_pid", return_value=None))
+        resources.enter_context(patch.object(launcher, "embedded_running", return_value=True))
+        resources.enter_context(patch.object(launcher, "sync_inbox", side_effect=AssertionError("unexpected pack sync")))
+        self.inputs = resources.enter_context(patch.object(launcher, "build_inputs_match", return_value=False))
+        self.prompt = resources.enter_context(patch.object(launcher, "prompt_source",
+                                                           side_effect=AssertionError("unexpected source prompt")))
+        self.source = resources.enter_context(patch.object(launcher, "prepare_source",
+                                                           side_effect=AssertionError("unexpected source build")))
+        self.artifact = resources.enter_context(patch.object(launcher, "prepare_artifact",
+                                                             side_effect=AssertionError("unexpected download")))
+        self.open_app = resources.enter_context(patch.object(launcher, "open_app", return_value=(12, self.state)))
+
+    def write_cached_bundle(self):
+        files = {}
+        for name in (launcher.DESKTOP, launcher.COMPANION, "Contents/Info.plist"):
+            path = self.app / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            if name != "Contents/Info.plist":
+                path.chmod(0o700)
+            files[name] = launcher.native.sha256(path)
+        self.receipt["files"] = files
+        self.receipt["companion"] = {"relative_path": launcher.COMPANION, "sha256": files[launcher.COMPANION]}
+        self.embedded_receipt.parent.mkdir()
+        self.write_receipts(self.receipt)
+
+    def write_receipts(self, receipt):
+        for path in (self.outer_receipt, self.embedded_receipt):
+            path.write_text(json.dumps(receipt))
+
+    def launch(self, *flags):
+        with patch.object(sys, "argv", [
+            "quick-start", "--profile", "debug", "--start-embedded", *flags,
+        ]), redirect_stdout(StringIO()):
+            launcher.main()
+
+    def test_default_launch_opens_the_verified_main_checkout_bundle(self):
+        self.write_cached_bundle()
+        self.launch()
+        self.prompt.assert_not_called()
+        self.source.assert_not_called()
+        self.artifact.assert_not_called()
+        self.inputs.assert_not_called()
+        self.open_app.assert_called_once_with(self.app, self.profile, start_embedded=True)
+
+    def test_default_launch_prompts_for_missing_or_incompatible_bundle(self):
+        class SourcePrompt(Exception):
+            pass
+
+        self.prompt.side_effect = SourcePrompt
+        with self.assertRaises(SourcePrompt):
+            self.launch()
+        self.write_cached_bundle()
+        incompatible = [{"dirty": True}, {"target": "aarch64-apple-darwin"},
+                        {"profile": "release"}, {"rune_revision": "c" * 40}]
+        for fields in incompatible:
+            with self.subTest(fields=fields), self.assertRaises(SourcePrompt):
+                self.write_receipts({**self.receipt, **fields})
+                self.launch()
+        self.assertEqual(self.prompt.call_count, len(incompatible) + 1)
+        self.open_app.assert_not_called()
+
+    def test_default_launch_checks_bundle_file_digests(self):
+        self.write_cached_bundle()
+        (self.app / launcher.COMPANION).write_text("changed executable")
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as exit_error:
+            self.launch()
+        self.assertEqual(exit_error.exception.code, 1)
+        self.assertIn("does not match its manifest", errors.getvalue())
+        self.open_app.assert_not_called()
+
+    def test_explicit_reuse_requires_matching_checkout_inputs(self):
+        self.write_cached_bundle()
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exit_error:
+            self.launch("--reuse-bundle")
+        self.assertEqual(exit_error.exception.code, 1)
+        self.inputs.assert_called_once_with(self.revision)
+        self.prompt.assert_not_called()
+        self.open_app.assert_not_called()
+
+    def test_explicit_selection_takes_precedence_over_compatible_cache(self):
+        class ExplicitSelection(Exception):
+            pass
+
+        self.write_cached_bundle()
+        self.source.side_effect = self.artifact.side_effect = ExplicitSelection
+        for flags, selected in [(("--source-dir", str(self.worktree)), self.source),
+                                (("--app-artifact", "42"), self.artifact)]:
+            with self.subTest(flags=flags), self.assertRaises(ExplicitSelection):
+                self.launch(*flags)
+            selected.assert_called_once()
+        self.prompt.assert_not_called()
+        self.open_app.assert_not_called()
 
 
 def inbox_artifact_fixture(target, *, smoke_attempt=1, smoke_digest=None, provide_smoke=True,

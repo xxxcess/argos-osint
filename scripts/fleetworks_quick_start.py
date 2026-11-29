@@ -677,6 +677,14 @@ def existing_app(output):
     return app, read_receipt(receipt)
 
 
+def cached_app_available(output, target, profile):
+    _, manifest = existing_app(output)
+    return (manifest is not None and manifest.get("dirty") is False
+            and manifest.get("format") in native.SUPPORTED_NATIVE_FORMATS
+            and manifest.get("target") == target and manifest.get("profile") == profile
+            and manifest.get("rune_revision") == native.locked_rune_revision())
+
+
 def validate_installed_output(output, app, current, target):
     if current is not None:
         require({path.name for path in output.iterdir()} == {native.NATIVE_APP, native.NATIVE_MANIFEST},
@@ -784,11 +792,11 @@ def prepare_artifact(args, info, target, output, app, current, shared, run):
                            revision=None if args.rebuild_desktop else workflow_run["head_sha"])
 
 
-def prepare_app(args, info, target, output, shared, profile_dir, run):
+def prepare_app(args, info, target, output, shared, profile_dir, run, *, use_cached_app=False):
     app, current = existing_app(output)
-    if args.reuse_bundle:
+    if use_cached_app or args.reuse_bundle:
         require(current is not None and current.get("dirty") is False
-                and build_inputs_match(current["revision"]),
+                and (use_cached_app or build_inputs_match(current["revision"])),
                 "The installed clean bundle does not match this checkout. Run the source quick start to update it")
         check_bundle(app, current, target, profile=args.profile)
         return app
@@ -1128,6 +1136,9 @@ def main():
                 "Select a dedicated profile directory outside the app output")
         if profile.exists():
             require_private_profile(profile)
+        use_cached_app = (source_build and not any((args.source_dir, args.nightly, args.pr, args.commit))
+                          and cached_app_available(output, target, args.profile))
+        source_build = source_build and not use_cached_app
         selection = args.commit
         if source_build and args.source_dir is None:
             if args.nightly:
@@ -1147,7 +1158,7 @@ def main():
                 ROOT = checkout_build_source(shared, selection)
             run.check_current()
             output.parent.mkdir(parents=True, exist_ok=True)
-            app = prepare_app(args, info, target, output, shared, profile, run)
+            app = prepare_app(args, info, target, output, shared, profile, run, use_cached_app=use_cached_app)
             run.begin_publication()
             profile.mkdir(parents=True, mode=0o700, exist_ok=True)
             require_private_profile(profile)

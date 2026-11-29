@@ -5164,13 +5164,15 @@ mod tests {
             ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into()).unwrap();
         const QUESTION: &str = "What happened to this job?";
         for (draft, new_attachment) in [("A new question", None), (QUESTION, Some(newer))] {
-            let mut qa = InboxQa::default();
-            qa.draft = TextEdit::new(QUESTION);
-            qa.source = Some(SelectedSource {
-                reference: source.clone(),
-                title: "Fixture job".into(),
-                origin: SourceOrigin::Explain(ExplainOrigin::Job),
-            });
+            let mut qa = InboxQa {
+                draft: TextEdit::new(QUESTION),
+                source: Some(SelectedSource {
+                    reference: source.clone(),
+                    title: "Fixture job".into(),
+                    origin: SourceOrigin::Explain(ExplainOrigin::Job),
+                }),
+                ..InboxQa::default()
+            };
             let request = QaTurnRequest::new(
                 "fixture-busy-request".into(),
                 context.clone(),

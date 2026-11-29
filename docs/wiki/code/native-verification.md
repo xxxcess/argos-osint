@@ -126,6 +126,8 @@ updates with Code Architect.
 
 For the Linux first pass, use the matching artifact on the review Linux host and record exact revision, backend type, interaction results and remaining gaps. The second pass can add matching-hardware Mac review using its own artifact. Fixture review, live behavior and installed-app evidence remain separate.
 
+For a Mac handoff on the review machine, install the verified app and its receipt in the main checkout's `target/native/<target>/<profile>/` before reporting it ready. Stage and verify a replacement first, then publish it after the current bundle has stopped. The standard Quick Start command opens the latest compatible package from that shared cache, including when invoked from a linked worktree. [Mac Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+
 The [offline Python fixtures](../../../scripts/test_fleetworks_native_verify.py)
 cover selection/artifact-path fences, implicit debug cache reuse, bounded profiles,
 runtime inventory, missing/corrupt PNG/tree, dimensions, failed renderer exits,

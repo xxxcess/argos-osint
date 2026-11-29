@@ -550,7 +550,10 @@ async fn seed_checkpoint_lifecycle(repo: Repository, cancel_at: CancelSeedAt) {
         // Renaming display phase text must not disable Cancel or leak the actor_catalog slot.
         repo.db()
             .query("UPDATE $job SET phase='Waiting for worker slot' RETURN NONE")
-            .bind(("job", jobs::rid("job", job_id)))
+            .bind((
+                "job",
+                surrealdb::types::RecordId::new("job", job_id.to_owned()),
+            ))
             .await
             .expect("rename display phase")
             .check()
@@ -1394,7 +1397,10 @@ async fn v12_to_v13_upgrade_backfills_resume_queued_for_resumed_actor_seed_cance
             "UPSERT storage_meta:schema SET version = 12 RETURN NONE;
              UPDATE $job SET resume_queued = false, phase = 'Queued to resume' RETURN NONE;",
         )
-        .bind(("job", jobs::rid("job", job_id)))
+        .bind((
+            "job",
+            surrealdb::types::RecordId::new("job", job_id.to_owned()),
+        ))
         .await
         .expect("simulate v12 resumed-queued job")
         .check()
@@ -1409,7 +1415,10 @@ async fn v12_to_v13_upgrade_backfills_resume_queued_for_resumed_actor_seed_cance
     // Renaming display phase text after upgrade must preserve Cancel via backfilled resume_queued.
     repo.db()
         .query("UPDATE $job SET phase = 'Waiting for worker slot' RETURN NONE")
-        .bind(("job", jobs::rid("job", job_id)))
+        .bind((
+            "job",
+            surrealdb::types::RecordId::new("job", job_id.to_owned()),
+        ))
         .await
         .expect("rename display phase")
         .check()

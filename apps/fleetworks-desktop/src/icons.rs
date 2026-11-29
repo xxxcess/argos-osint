@@ -142,11 +142,18 @@ pub static ASSISTANT: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.8" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M10 2.5v11" stroke="currentColor" stroke-width="1.4"/><path d="M12 6.2v1.6M11.2 7h1.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
 };
 
-/// Explain a notification with Assistant.
+/// Ask Assistant about the current source.
 pub static ASSISTANT_EXPLAIN: Icon = Icon {
     name: "fw-assistant-explain",
     view: 16.0,
-    body: r#"<path d="M4.1 3.1h7.8A2.1 2.1 0 0 1 14 5.2v4.2a2.1 2.1 0 0 1-2.1 2.1H8l-3.1 2v-2h-.8A2.1 2.1 0 0 1 2 9.4V5.2a2.1 2.1 0 0 1 2.1-2.1Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 4.75 8.65 6.55 10.45 7.2 8.65 7.85 8 9.65 7.35 7.85 5.55 7.2 7.35 6.55Z" fill="currentColor"/>"#,
+    body: r#"<path d="M5.2 5.4a2.8 2.8 0 1 1 4.4 2.3C8.4 8.5 8 9 8 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/><circle cx="8" cy="12.7" r=".85" fill="currentColor"/>"#,
+};
+
+/// Stacked conversations in the Inbox.
+pub static CHAT_THREADS: Icon = Icon {
+    name: "fw-chat-threads",
+    view: 16.0,
+    body: r#"<path d="M3.3 2.5h8.1a1.2 1.2 0 0 1 1.2 1.2v5.1a1.2 1.2 0 0 1-1.2 1.2H7.1L4.6 12v-2H3.3a1.2 1.2 0 0 1-1.2-1.2V3.7a1.2 1.2 0 0 1 1.2-1.2ZM6.5 13.4h6.2a1.2 1.2 0 0 0 1.2-1.2V5.9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
 /// Stacked references cited by an Assistant reply.

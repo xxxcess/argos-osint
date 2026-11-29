@@ -61,7 +61,6 @@ use protocol::QA_CONTEXT_WINDOW_TOKENS;
 use protocol::QA_DECODED_CLARIFICATION_ENV;
 use protocol::QA_DIALOGUE_ENV;
 use protocol::QA_GENERAL_DIALOGUE_ENV;
-use protocol::QA_GPT2_POSITIONS;
 use protocol::QA_JOB_LOG_CONTEXT_ENV;
 use protocol::QA_LEGACY_STREAMING_WINDOW_TOKENS;
 use protocol::QA_MAX_FINDINGS;
@@ -69,6 +68,7 @@ use protocol::QA_MAX_FRAME_BYTES;
 use protocol::QA_MAX_VISIBLE_WORDS;
 use protocol::QA_MODEL_CONTEXT_ENV;
 use protocol::QA_MODEL_FILES;
+use protocol::QA_MODEL_POSITION_BUDGETS_ENV;
 use protocol::QA_MODEL_REVISION;
 use protocol::QA_MODEL_TARGET_ENV;
 use protocol::QA_RESPONSE_PLAN_ENV;
@@ -692,7 +692,10 @@ enum GeneralSupport {
     Disabled,
     Dialogue,
     JobLogs,
-    TwoPass,
+    TwoPass {
+        position_tokens: u16,
+        model_position_budgets: bool,
+    },
 }
 
 fn ready(
@@ -707,11 +710,15 @@ fn ready(
     let model_revision = model_revision.into();
     if dialogue && streaming && response_plan {
         match general_support {
-            GeneralSupport::TwoPass => {
+            GeneralSupport::TwoPass {
+                position_tokens,
+                model_position_budgets,
+            } => {
                 return QaWorkerReply::ReadyWithTwoPass {
                     protocol: QA_WORKER_PROTOCOL,
                     model_revision,
-                    position_tokens: QA_GPT2_POSITIONS,
+                    position_tokens,
+                    model_position_budgets,
                 }
             }
             GeneralSupport::JobLogs => {
@@ -836,14 +843,28 @@ pub(crate) fn run(
         && target.is_gpt2()
         && matches!(&model, ResidentModel::Dialogue(_))
         && env::var_os(QA_TWO_PASS_ENV).as_deref() == Some("1".as_ref());
+    let model_position_budgets =
+        two_pass && env::var_os(QA_MODEL_POSITION_BUDGETS_ENV).as_deref() == Some("1".as_ref());
     let general_support = if two_pass {
-        GeneralSupport::TwoPass
+        GeneralSupport::TwoPass {
+            position_tokens: target
+                .position_tokens()
+                .ok_or_else(|| anyhow!("QA model does not support both inference passes"))?,
+            model_position_budgets,
+        }
     } else if job_log_context {
         GeneralSupport::JobLogs
     } else if general_dialogue {
         GeneralSupport::Dialogue
     } else {
         GeneralSupport::Disabled
+    };
+    let validate_profile = |profile: protocol::QaInferenceProfile| {
+        if model_position_budgets {
+            profile.validate_for_model(target)
+        } else {
+            profile.validate_legacy()
+        }
     };
     send(
         ready(
@@ -877,7 +898,7 @@ pub(crate) fn run(
             QaWorkerCommand::Think { request, profile } => {
                 ensure!(two_pass, "QA two-pass support was not negotiated");
                 request.validate()?;
-                profile.validate()?;
+                validate_profile(profile)?;
                 ensure!(
                     request.thinking.is_none() && request.plan.is_some(),
                     "QA Thinking requires an eligible plan"
@@ -885,7 +906,7 @@ pub(crate) fn run(
                 let ResidentModel::Dialogue(generator) = &model else {
                     return Err(anyhow!("QA Thinking requires a resident generator"));
                 };
-                let record = dialogue::think(generator, &request, profile, &stopping)?;
+                let record = dialogue::think(generator, target, &request, profile, &stopping)?;
                 if !stopping.load(Ordering::Acquire) {
                     send(
                         QaWorkerReply::Thinking {
@@ -908,6 +929,9 @@ pub(crate) fn run(
                     request.thinking.is_some() == two_pass,
                     "QA Writing requires an accepted decision record"
                 );
+                if let Some(thinking) = &request.thinking {
+                    validate_profile(thinking.profile)?;
+                }
                 let kind = request.dialogue.as_ref().map(|dialogue| dialogue.kind);
                 ensure!(
                     general_dialogue || !kind.is_some_and(QaDialogueKind::needs_general_support),

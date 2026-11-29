@@ -17,6 +17,7 @@ use fleetworks_contracts::chat::QaInboxNotificationTopic;
 use fleetworks_contracts::chat::QA_MAX_INBOX_NOTIFICATION_GROUPS;
 use fleetworks_contracts::chat::QA_MAX_INBOX_NOTIFICATION_ITEMS;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_workstation::native::JobNoticeKey;
@@ -50,6 +51,8 @@ const MAX_SEEN_JOB_EVENTS: usize = 200;
 const MAX_TRACKED_JOBS: usize = 512;
 const DAY_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 const DRAWER_WIDTH: f32 = 440.0;
+const SHORT_DRAWER_HEIGHT: f32 = 520.0;
+const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 100.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 const BELL: Icon = Icon {
@@ -650,11 +653,15 @@ impl State {
         let trigger = self.inbox_focus_return();
         self.inbox.close();
         self.inbox_qa.reset_transcript_view();
+        self.inbox_qa.close_thread_list();
         tx.focus(trigger, tx.focus_visible());
     }
 
     pub(crate) fn dismiss_inbox(&mut self, tx: &mut Tx) {
-        if !self.dismiss_inbox_qa_trace(tx) && !self.dismiss_inbox_qa_sources(tx) {
+        if !self.dismiss_inbox_threads(tx)
+            && !self.dismiss_inbox_qa_trace(tx)
+            && !self.dismiss_inbox_qa_sources(tx)
+        {
             self.close_inbox(tx);
         }
     }
@@ -758,7 +765,8 @@ impl State {
             return;
         }
         let id = "fixture-actor-seed-progress";
-        self.fixture_triage_job_notice(id, "Actor catalog seed job", "paused");
+        let title = job_display_name("actor_seed", "Actor catalog seed job");
+        self.fixture_triage_job_notice(id, &title, "paused");
         self.inbox.record_known_job(id.to_owned(), "running".into());
     }
 
@@ -837,7 +845,11 @@ impl State {
             if let Some(page) = &self.scoped_jobs.page {
                 for row in page.rows.iter().take(MAX_TRACKED_JOBS) {
                     if seen_ids.insert(row.id.clone()) {
-                        jobs.push((row.id.clone(), row.title.clone(), row.state.clone()));
+                        jobs.push((
+                            row.id.clone(),
+                            job_display_name(&row.operation, &row.title),
+                            row.state.clone(),
+                        ));
                         if retain_jobs {
                             job_notice_keys.extend(
                                 job_history::event_key(row).map(|key| (row.id.clone(), key)),
@@ -861,7 +873,7 @@ impl State {
                 if jobs.len() < MAX_TRACKED_JOBS && seen_ids.insert(detail.job.id.clone()) {
                     jobs.push((
                         detail.job.id.clone(),
-                        detail.job.title.clone(),
+                        job_display_name(&detail.job.operation, &detail.job.title),
                         detail.job.state.clone(),
                     ));
                     if retain_jobs {
@@ -971,10 +983,15 @@ pub(crate) fn drawer(
     if !state.inbox.open || state.has_active_confirmation() {
         return None;
     }
-    let window_width = cx.layout_size("app-shell").map_or(640.0, |size| size[0]);
-    let max_notifications_height = cx
-        .layout_with("inbox-panel-position", |rect| rect[3] * 0.5)
-        .unwrap_or(240.0);
+    let [window_width, window_height] = cx.layout_size("app-shell").unwrap_or([640.0, 480.0]);
+    let drawer_height = cx
+        .layout_with("inbox-panel-position", |rect| rect[3])
+        .unwrap_or(window_height);
+    let mut max_notifications_height = drawer_height * 0.5;
+    if drawer_height <= SHORT_DRAWER_HEIGHT && state.has_inbox_qa_exchange() {
+        // Leave room for the question and answer above the composer or worker status.
+        max_notifications_height = max_notifications_height.min(SHORT_DRAWER_NOTIFICATION_LIMIT);
+    }
     let mut panel = body(state, cx, kit, preferences, max_notifications_height)
         .w(DRAWER_WIDTH)
         .max_w(DRAWER_WIDTH)

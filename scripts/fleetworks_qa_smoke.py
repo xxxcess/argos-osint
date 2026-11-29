@@ -28,10 +28,13 @@ import fleetworks_qa_pack as pack
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"answered", "insufficient_context", "canceled", "failed"}
 SUMMARY_QUESTION = "What is the current workstation readiness?"
+GPT2_POSITIONS = 1024
+WRITING_OUTPUT_TOKENS = 128
+THINKING_OUTPUT_TOKENS = 96
 DEFAULT_INFERENCE_PROFILE = {
-    "thinking_input_target": 512, "thinking_input_max": 800,
-    "writing_input_target": 512, "writing_input_max": 800,
-    "trace_target": 64, "trace_max": 96,
+    "thinking_input_target": 512, "thinking_input_max": GPT2_POSITIONS - THINKING_OUTPUT_TOKENS,
+    "writing_input_target": 512, "writing_input_max": GPT2_POSITIONS - WRITING_OUTPUT_TOKENS,
+    "trace_target": 64, "trace_max": THINKING_OUTPUT_TOKENS,
 }
 FIXTURE_MODEL_MEMORY_MIB = 2048
 RUNNING_SEED_ROWS = 16_384
@@ -211,13 +214,13 @@ def checked_inference_profile(overrides):
     require(all(type(value) is int for value in overrides.values()),
             "GPT-2 inference profile settings must be integers")
     profile = {**DEFAULT_INFERENCE_PROFILE, **overrides}
-    for stage in ("thinking", "writing"):
-        require(0 < profile[f"{stage}_input_target"] <= profile[f"{stage}_input_max"] <= 800,
+    if "thinking_input_max" not in overrides:
+        profile["thinking_input_max"] = GPT2_POSITIONS - profile["trace_max"]
+    for stage, reserve in (("thinking", profile["trace_max"]), ("writing", WRITING_OUTPUT_TOKENS)):
+        require(0 < profile[f"{stage}_input_target"] <= profile[f"{stage}_input_max"] <= GPT2_POSITIONS - reserve,
                 f"Invalid GPT-2 {stage} input budget")
-    require(0 < profile["trace_target"] <= profile["trace_max"] <= 96
-            and profile["trace_max"] < profile["writing_input_max"]
-            and profile["thinking_input_max"] + profile["trace_max"] < 1024
-            and profile["writing_input_max"] + 128 < 1024,
+    require(0 < profile["trace_target"] <= profile["trace_max"] <= THINKING_OUTPUT_TOKENS
+            and profile["trace_max"] < profile["writing_input_max"],
             "Invalid GPT-2 trace or position budget")
     return profile
 
@@ -249,9 +252,9 @@ def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
             and thinking_window in {profile["thinking_input_target"], profile["thinking_input_max"]}
             and type(thinking_input) is int and 0 < thinking_input <= thinking_window
             and type(trace_tokens) is int and 0 < trace_tokens <= profile["trace_max"]
-            and thinking_input + trace_tokens < 1024
-            and type(writing_tokens) is int and 0 < writing_tokens <= 128
-            and usage["peak_input_tokens"] + writing_tokens < 1024,
+            and thinking_input + trace_tokens <= GPT2_POSITIONS
+            and type(writing_tokens) is int and 0 < writing_tokens <= WRITING_OUTPUT_TOKENS
+            and usage["peak_input_tokens"] + writing_tokens <= GPT2_POSITIONS,
             "GPT-2 pass token counts exceed the runtime profile")
     require(type(trace.get("thinking_duration_ms")) is int and trace["thinking_duration_ms"] >= 0
             and type(turn.get("writing_duration_ms")) is int and turn["writing_duration_ms"] >= 0
@@ -265,7 +268,7 @@ def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
 
 
 def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational",
-                 next_route=None, profile=DEFAULT_INFERENCE_PROFILE):
+                 next_route=None, thread=None, profile=DEFAULT_INFERENCE_PROFILE):
     payload = {"request_id": f"inbox-qa-smoke-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
@@ -273,6 +276,8 @@ def settled_turn(request, context, case, question, *, source=None, inbox_notific
         payload["inbox_notifications"] = inbox_notifications
     if next_route is not None:
         payload["next_route"] = next_route
+    if thread is not None:
+        payload["thread"] = thread
     accepted = request("turns", payload, expected=(200, 201, 202))
     query = {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
     accepted = until(lambda: request("events", query=query)["turn"],
@@ -539,8 +544,12 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     require(running["state"] == "running", "The synthetic seed stopped before the notification turn")
     evidence["started_with_running_seed"] = True
 
+    scope = {"kind": "source", "source": source}
+    opened = request("open_thread", {"source": source})
+    require(opened["scope"] == scope and opened["title"] == "Seed Actor Catalog",
+            "The notification failed to open its short-named job thread")
     payload = {"request_id": "qa-attached-job-expired-thinking", "context": context,
-               "source": source, "job_notification": True, "question": "status?"}
+               "thread": scope, "source": source, "job_notification": True, "question": "status?"}
     def submit(payload):
         accepted = request("turns", payload, expected=(200, 201, 202))
         return {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
@@ -595,8 +604,9 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
             and finding.get("provenance") == {"kind": "current"}, "Retry missed current scoped seed progress")
     require(retried["model_generation"] == ready["generation"] and model() == [worker]
             and request("settings")["phase"] == "ready", "Retry required a different worker")
-    retained = next((saved for saved in request("history") if saved["turn_id"] == turn["turn_id"]), None)
-    require(retained == turn, "The late Thinking response changed the expired history entry")
+    retained = request("thread_history", scope)
+    require([saved["turn_id"] for saved in retained] == [retried["turn_id"], turn["turn_id"]]
+            and retained[1] == turn, "The late Thinking response changed the saved job transcript")
     evidence.update(retry_state=retried["state"], retry_rows=int(progress[1]), total_rows=RUNNING_SEED_ROWS,
                     worker_reused_for_retry=True, late_result_discarded=True)
     stop_model(request, registration, model, ready)
@@ -1648,7 +1658,7 @@ def run_catalog(args):
 
 @contextmanager
 def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
-                        isolated_root=None, inference_profile=None, pack_override=None):
+                        isolated_root=None, inference_profile=None, pack_override=None, installation_marker=None):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
                                        qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
                                        qa_inference_profile=inference_profile, qa_pack_override=pack_override)
@@ -1656,7 +1666,7 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
         session.hello()
         ensured, _ = session.request_json({"op": "registration_ensure", "args": {
             "request_id": "qa-smoke-registration", "workstation_ip": None,
-            "installation_marker": secrets.token_hex(32),
+            "installation_marker": installation_marker or secrets.token_hex(32),
         }})
         response, _ = session.request_json({"op": "registration_context", "args": {
             "registration_id": ensured["registration_id"], "expected_revision": ensured["revision"],
@@ -1665,7 +1675,8 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
 
         def request(path, payload=None, *, query=None, expected=200):
             operation = {"settings": "qa_settings", "turns": "qa_turn_submit", "latest": "qa_latest",
-                         "history": "qa_history", "events": "qa_events", "cancel": "qa_cancel"}[path]
+                         "history": "qa_history", "threads": "qa_threads", "open_thread": "qa_open_thread",
+                         "thread_history": "qa_thread_history", "events": "qa_events", "cancel": "qa_cancel"}[path]
             if path == "settings" and payload is not None:
                 operation = "qa_settings_update"
             request = {"op": operation}
@@ -1789,6 +1800,61 @@ def exercise_readiness_routes(request, context):
     require(not quiet.get("next_routes"), "No suggestions retained Next links")
 
 
+def exercise_threads(request, context):
+    require(request("settings").get("supports_threads"), "Embedded did not advertise saved conversations")
+    gateway = {"kind": "readiness", "id": "gateway"}
+    search = {"kind": "readiness", "id": "actor_search"}
+    gateway_scope = {"kind": "source", "source": gateway}
+    empty_scope = {"kind": "source", "source": search}
+    general = {"kind": "general"}
+    for scope in (gateway_scope, empty_scope, gateway_scope):
+        opened = request("open_thread", {"source": scope["source"]})
+        require(opened["scope"] == scope and opened["title"], "Ask Assistant did not open the selected source")
+    require(len(request("threads")) == 2, "Reopening one source created a duplicate thread")
+    require(request("thread_history", empty_scope) == [], "The empty source acquired unrelated messages")
+
+    authored = settled_turn(
+        request, context, "gateway-in-thread", "Is the gateway ready?",
+        source=gateway, thread=gateway_scope,
+    )
+    cited_finding(authored, "readiness", "gateway")
+    require(authored["thread"] == gateway_scope, "The explanation did not stay in its source thread")
+    request("turns", {
+        "request_id": authored["request_id"], "context": context, "question": authored["question"],
+        "source": search, "thread": empty_scope,
+    }, expected=409)
+
+    question = settled_turn(
+        request, context, "general-memory", "How much memory is the workstation using?", thread=general,
+    )
+    cited_metric(question, "memory", "memory usage")
+    follow_up = settled_turn(
+        request, context, "general-recall", "Can you repeat your last answer?", mode="dialogue", thread=general,
+    )
+    require(follow_up["thread"] == general and not follow_up.get("used_previous_exchange")
+            and follow_up["reply"] != question["reply"], "General reused the previous turn")
+    expected = {
+        "source": [authored["turn_id"]],
+        "general": [follow_up["turn_id"], question["turn_id"]],
+    }
+    verify_thread_history(request, gateway_scope, empty_scope, expected)
+    return gateway_scope, empty_scope, expected
+
+
+def verify_thread_history(request, gateway_scope, empty_scope, expected):
+    general = {"kind": "general"}
+    threads = request("threads")
+    require(len(threads) == 3 and all(scope in [thread["scope"] for thread in threads]
+                                     for scope in (general, gateway_scope, empty_scope)),
+            "Saved thread entries were missing or duplicated")
+    for scope, ids in ((gateway_scope, expected["source"]), (general, expected["general"]), (empty_scope, [])):
+        turns = request("thread_history", scope)
+        require([turn["turn_id"] for turn in turns] == ids
+                and all(turn["thread"] == scope and turn.get("reply") and not turn.get("next_routes")
+                        and not turn.get("provisional_reply") for turn in turns),
+                "A saved transcript contained missing, unscoped, or active data")
+
+
 def verify_profile_override(binary, state, *, worker_path=None):
     profile = checked_inference_profile({
         "thinking_input_target": 416, "thinking_input_max": 416,
@@ -1830,7 +1896,9 @@ def named_default_startup(args, binary, digests):
                 and not (state / "qa-pack.json").exists()
                 and not (state / "qa-model-assets").exists(),
                 "Named GPT startup requires only the named pack and an empty model cache")
-        with embedded_qa_session(binary, state, qa_memory_mib=None) as (session, registration, request):
+        marker = secrets.token_hex(32)
+        with embedded_qa_session(binary, state, qa_memory_mib=None, installation_marker=marker) as (
+                session, registration, request):
             context = authorize(registration)
             enabled = select_generator(request, context, "automatic", enable=True)
             ready = ready_model(request, "gpt2-small", updated=enabled)
@@ -1881,9 +1949,19 @@ def named_default_startup(args, binary, digests):
 
             exercise_contextual_status(request, context)
             exercise_readiness_routes(request, context)
+            thread_evidence = exercise_threads(request, context)
+        with embedded_qa_session(binary, state, qa_memory_mib=None, installation_marker=marker) as (
+                session, reopened, request):
+            require(authorize(reopened) == context, "Companion restart did not recover the same registration")
+            verify_thread_history(request, *thread_evidence)
+            settings = request("settings")
+            request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})
+            require(request("threads") == [] and request("thread_history", thread_evidence[0]) == [],
+                    "Turning Brain off retained saved conversations")
         return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
                 "legacy_settings_kept_generator": True, "typed_next_routes": True,
-                "contextual_status_used_generator": True}
+                "contextual_status_used_generator": True, "threads_survived_restart": True,
+                "general_fresh_turns": True}
 
 
 def bundled_inbox_worker(app, digests):

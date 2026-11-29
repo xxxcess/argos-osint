@@ -17,6 +17,7 @@ use super::request_id;
 use super::ChatInputError;
 use super::ChatSourceKind;
 use super::ChatSourceReference;
+use super::QaThreadScope;
 use super::MAX_EVENT_WAIT_SECS;
 use super::MAX_ID_BYTES;
 use super::MAX_INPUT_BYTES;
@@ -230,6 +231,9 @@ pub struct QaSettings {
     /// The companion accepts a verified turn's typed follow-up selections.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_next_routes: bool,
+    /// The companion stores durable, source-scoped Inbox conversations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_threads: bool,
 }
 
 impl QaSettings {
@@ -254,6 +258,7 @@ impl QaSettings {
             generator: None,
             decision: None,
             supports_next_routes: false,
+            supports_threads: false,
         }
     }
 }
@@ -594,6 +599,9 @@ pub struct QaTurnRequest {
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<ChatSourceReference>,
+    /// Absent for older clients that use the registration's recent conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<QaThreadScope>,
     /// A summary of the submitting desktop's Inbox for an explicit notification question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_notifications: Option<Vec<QaInboxNotificationGroup>>,
@@ -624,6 +632,7 @@ impl QaTurnRequest {
             context,
             question,
             source,
+            thread: None,
             inbox_notifications: None,
             job_notification: false,
             next_route: None,
@@ -660,6 +669,13 @@ impl QaTurnRequest {
         Ok(self)
     }
 
+    /// Bind this question to a saved conversation after adding any verified Next selection.
+    pub fn with_thread(mut self, scope: QaThreadScope) -> Result<Self, ChatInputError> {
+        self.thread = Some(scope);
+        self.validate()?;
+        Ok(self)
+    }
+
     /// Validate the shape and bounds before resolving evidence or reserving worker capacity.
     pub fn validate(&self) -> Result<(), ChatInputError> {
         if !request_id(&self.request_id) {
@@ -667,6 +683,12 @@ impl QaTurnRequest {
         }
         if let Some(source) = &self.source {
             source.validate()?;
+        }
+        if let Some(scope) = &self.thread {
+            scope.validate()?;
+            if self.next_route.is_none() && self.source.as_ref() != scope.source() {
+                return Err(ChatInputError::InvalidThreadScope);
+            }
         }
         if let Some(selection) = &self.next_route {
             selection.validate()?;
@@ -992,6 +1014,8 @@ pub struct QaTurn {
     pub turn_id: String,
     pub request_id: String,
     pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<QaThreadScope>,
     /// The backend admission time in UTC Unix seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_at: Option<i64>,
@@ -1063,6 +1087,7 @@ impl QaTurn {
             turn_id,
             request_id,
             question,
+            thread: None,
             accepted_at: None,
             completed_at: None,
             response_time_ms: None,
@@ -1263,6 +1288,45 @@ mod tests {
     }
 
     #[test]
+    fn typed_thread_scopes_reject_mismatched_ordinary_attachments() {
+        let ordinary = serde_json::json!({
+            "request_id": "thread-request",
+            "context": {
+                "registration_id": "registration-1",
+                "expected_registration_revision": 1,
+                "expected_context_revision": 1,
+            },
+            "question": "How much work is left?",
+            "source": {"kind": "job", "id": "seed-1"},
+        });
+        let request: QaTurnRequest = serde_json::from_value(ordinary).unwrap();
+        let scope = QaThreadScope::Source {
+            source: request.source.clone().unwrap(),
+        };
+        assert_eq!(
+            request.clone().with_thread(QaThreadScope::General),
+            Err(ChatInputError::InvalidThreadScope)
+        );
+        let other = ChatSourceReference::new(ChatSourceKind::Job, "seed-2".into()).unwrap();
+        assert_eq!(
+            request
+                .clone()
+                .with_thread(QaThreadScope::Source { source: other }),
+            Err(ChatInputError::InvalidThreadScope)
+        );
+        let threaded = request.with_thread(scope).unwrap();
+        let mut wire = serde_json::to_value(&threaded).unwrap();
+        assert_eq!(wire["thread"]["kind"], "source");
+        assert_eq!(wire["thread"]["source"]["id"], "seed-1");
+        assert_eq!(
+            serde_json::from_value::<QaTurnRequest>(wire.clone()).unwrap(),
+            threaded
+        );
+        wire["thread"]["history"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<QaTurnRequest>(wire).is_err());
+    }
+
+    #[test]
     fn legacy_turns_and_settings_decode_without_thinking_or_routes() {
         let legacy = serde_json::json!({
             "turn_id": "qa-turn",
@@ -1273,6 +1337,7 @@ mod tests {
             "cursor": 0,
         });
         let turn: QaTurn = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(turn.thread.is_none());
         assert!(turn.thinking_trace.is_none());
         assert!(turn.next_routes.is_none());
         assert_eq!(serde_json::to_value(turn).unwrap(), legacy);
@@ -1285,6 +1350,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!settings.supports_next_routes);
+        assert!(!settings.supports_threads);
     }
 
     #[test]

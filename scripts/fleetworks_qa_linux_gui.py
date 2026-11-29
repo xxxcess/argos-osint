@@ -17,7 +17,7 @@ import time
 
 from fleetworks_local_backend_smoke import check_zero_bound_sockets, resolve_companion_binary
 from fleetworks_qa_pack import install_gated_fixture
-from fleetworks_qa_smoke import FIXTURE_MODEL_MEMORY_MIB, bundled_inbox_worker
+from fleetworks_qa_smoke import DEFAULT_INFERENCE_PROFILE, FIXTURE_MODEL_MEMORY_MIB, bundled_inbox_worker
 
 GATEWAY_QUESTION = "Is the gateway ready?"
 MEMORY_QUESTION = "What is the current memory usage ?"
@@ -762,7 +762,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             if count is None:
                 return None
             used, window = map(int, count.groups())
-        require(window in (512, 800) and 0 < used <= window and int(used) == used,
+        stage = "thinking" if label == "Thinking context window" else "writing"
+        windows = {DEFAULT_INFERENCE_PROFILE[f"{stage}_input_target"],
+                   DEFAULT_INFERENCE_PROFILE[f"{stage}_input_max"]}
+        require(window in windows and 0 < used <= window and int(used) == used,
                 f"{label} has invalid usage {used} of {window} tokens")
         return {"input_tokens": int(used), "window_tokens": int(window)}
 

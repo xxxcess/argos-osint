@@ -1,14 +1,19 @@
 //! Registered Inbox QA operations on the selected gateway or local companion.
 
+use std::collections::HashSet;
+
 use super::Client;
 use super::ClientError;
 use crate::chat::QaCancelRequest;
 use crate::chat::QaEventPage;
 use crate::chat::QaEventQuery;
+use crate::chat::QaOpenThreadRequest;
 use crate::chat::QaRelatedActivity;
 use crate::chat::QaRelatedActivityRequest;
 use crate::chat::QaSettings;
 use crate::chat::QaSettingsUpdate;
+use crate::chat::QaThread;
+use crate::chat::QaThreadScope;
 use crate::chat::QaTurn;
 use crate::chat::QaTurnRequest;
 use crate::chat::QA_CANCEL_PATH;
@@ -16,8 +21,11 @@ use crate::chat::QA_EVENTS_PATH;
 use crate::chat::QA_HISTORY_PATH;
 use crate::chat::QA_LATEST_PATH;
 use crate::chat::QA_MAX_RETAINED_TURNS;
+use crate::chat::QA_MAX_THREADS;
 use crate::chat::QA_RELATED_ACTIVITY_PATH;
 use crate::chat::QA_SETTINGS_PATH;
+use crate::chat::QA_THREADS_PATH;
+use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
 
 pub(super) fn is_qa_route(route: &str) -> bool {
@@ -27,6 +35,8 @@ pub(super) fn is_qa_route(route: &str) -> bool {
             | QA_TURNS_PATH
             | QA_LATEST_PATH
             | QA_HISTORY_PATH
+            | QA_THREADS_PATH
+            | QA_THREAD_HISTORY_PATH
             | QA_EVENTS_PATH
             | QA_CANCEL_PATH
             | QA_RELATED_ACTIVITY_PATH
@@ -83,15 +93,50 @@ impl Client {
     /// Read retained terminal exchanges for this registration, newest first.
     pub async fn qa_history(&self) -> Result<Vec<QaTurn>, ClientError> {
         self.require_qa_registration()?;
-        let turns: Vec<QaTurn> = self.get(QA_HISTORY_PATH).await?;
-        if turns.len() > QA_MAX_RETAINED_TURNS
-            || turns
-                .iter()
-                .any(|turn| !turn.state.is_terminal() || turn.provisional_reply.is_some())
+        checked_history(self.get(QA_HISTORY_PATH).await?, None)
+    }
+
+    /// Read the saved conversations still available to this registration.
+    pub async fn qa_threads(&self) -> Result<Vec<QaThread>, ClientError> {
+        self.require_qa_registration()?;
+        let threads: Vec<QaThread> = self.get(QA_THREADS_PATH).await?;
+        if threads.len() > QA_MAX_THREADS {
+            return Err(ClientError::InvalidResponse);
+        }
+        let mut scopes = HashSet::with_capacity(threads.len());
+        if threads
+            .iter()
+            .any(|thread| thread.validate().is_err() || !scopes.insert(&thread.scope))
         {
             return Err(ClientError::InvalidResponse);
         }
-        Ok(turns)
+        Ok(threads)
+    }
+
+    /// Open or resume a conversation for a source the companion authorizes.
+    pub async fn open_qa_thread(
+        &self,
+        request: &QaOpenThreadRequest,
+    ) -> Result<QaThread, ClientError> {
+        self.require_qa_registration()?;
+        request
+            .validate()
+            .map_err(|_| ClientError::InvalidRequest)?;
+        let thread: QaThread = self.post(QA_THREADS_PATH, request).await?;
+        if thread.validate().is_err() || thread.scope.source() != Some(&request.source) {
+            return Err(ClientError::InvalidResponse);
+        }
+        Ok(thread)
+    }
+
+    /// Read the selected thread's saved transcript, newest first.
+    pub async fn qa_thread_history(
+        &self,
+        scope: &QaThreadScope,
+    ) -> Result<Vec<QaTurn>, ClientError> {
+        self.require_qa_registration()?;
+        scope.validate().map_err(|_| ClientError::InvalidRequest)?;
+        checked_history(self.post(QA_THREAD_HISTORY_PATH, scope).await?, Some(scope))
     }
 
     /// Resume the selected turn from a cursor, waiting briefly for new events when requested.
@@ -105,4 +150,20 @@ impl Client {
         self.require_qa_registration()?;
         self.post(QA_CANCEL_PATH, request).await
     }
+}
+
+fn checked_history(
+    turns: Vec<QaTurn>,
+    scope: Option<&QaThreadScope>,
+) -> Result<Vec<QaTurn>, ClientError> {
+    if turns.len() > QA_MAX_RETAINED_TURNS
+        || turns.iter().any(|turn| {
+            !turn.state.is_terminal()
+                || turn.provisional_reply.is_some()
+                || scope.is_some_and(|scope| turn.thread.as_ref() != Some(scope))
+        })
+    {
+        return Err(ClientError::InvalidResponse);
+    }
+    Ok(turns)
 }

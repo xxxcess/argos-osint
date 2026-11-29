@@ -44,12 +44,12 @@ use fleetworks_contracts::qa_worker::QA_CONTEXT_USAGE_ENV;
 use fleetworks_contracts::qa_worker::QA_DECODED_CLARIFICATION_ENV;
 use fleetworks_contracts::qa_worker::QA_DIALOGUE_ENV;
 use fleetworks_contracts::qa_worker::QA_GENERAL_DIALOGUE_ENV;
-use fleetworks_contracts::qa_worker::QA_GPT2_POSITIONS;
 use fleetworks_contracts::qa_worker::QA_INFERENCE_PROFILE_ENV;
 use fleetworks_contracts::qa_worker::QA_JOB_LOG_CONTEXT_ENV;
 use fleetworks_contracts::qa_worker::QA_LEGACY_STREAMING_WINDOW_TOKENS;
 use fleetworks_contracts::qa_worker::QA_MODEL_CONTEXT_ENV;
 use fleetworks_contracts::qa_worker::QA_MODEL_FILES;
+use fleetworks_contracts::qa_worker::QA_MODEL_POSITION_BUDGETS_ENV;
 use fleetworks_contracts::qa_worker::QA_MODEL_REVISION;
 use fleetworks_contracts::qa_worker::QA_MODEL_TARGET_ENV;
 use fleetworks_contracts::qa_worker::QA_RESPONSE_PLAN_ENV;
@@ -57,6 +57,7 @@ use fleetworks_contracts::qa_worker::QA_STREAMING_ENV;
 use fleetworks_contracts::qa_worker::QA_TWO_PASS_ENV;
 use fleetworks_contracts::qa_worker::QA_WORKER_PROTOCOL;
 use serde::Deserialize;
+use serde::Deserializer;
 use sha2::Digest;
 use sha2::Sha256;
 use tokio::io::AsyncRead;
@@ -106,6 +107,64 @@ const GPT2_MEDIUM_RESIDENT_LIMIT: u64 = 4608 * MIB;
 
 fn configured_u16(name: &str) -> Option<u16> {
     env::var(name).ok()?.parse().ok()
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InferenceOverrides {
+    #[serde(default, deserialize_with = "profile_number")]
+    thinking_input_target: Option<u16>,
+    #[serde(default, deserialize_with = "profile_number")]
+    thinking_input_max: Option<u16>,
+    #[serde(default, deserialize_with = "profile_number")]
+    writing_input_target: Option<u16>,
+    #[serde(default, deserialize_with = "profile_number")]
+    writing_input_max: Option<u16>,
+    #[serde(default, deserialize_with = "profile_number")]
+    trace_target: Option<u16>,
+    #[serde(default, deserialize_with = "profile_number")]
+    trace_max: Option<u16>,
+}
+
+fn profile_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u16>, D::Error> {
+    u16::deserialize(deserializer).map(Some)
+}
+
+impl InferenceOverrides {
+    fn resolve(
+        self,
+        target: QaModelTarget,
+        model_position_budgets: bool,
+    ) -> Result<QaInferenceProfile> {
+        let mut profile = if model_position_budgets {
+            QaInferenceProfile::for_model(target)?
+        } else {
+            QaInferenceProfile::default()
+        };
+        profile.trace_target = self.trace_target.unwrap_or(profile.trace_target);
+        profile.trace_max = self.trace_max.unwrap_or(profile.trace_max);
+        if model_position_budgets {
+            let positions = target
+                .position_tokens()
+                .ok_or_else(|| anyhow!("QA inference profile requires a positional model"))?;
+            profile.thinking_input_max = positions.saturating_sub(profile.trace_max);
+        }
+        profile.thinking_input_max = self
+            .thinking_input_max
+            .unwrap_or(profile.thinking_input_max);
+        profile.writing_input_max = self.writing_input_max.unwrap_or(profile.writing_input_max);
+        profile.thinking_input_target = self
+            .thinking_input_target
+            .unwrap_or(profile.thinking_input_target);
+        profile.writing_input_target = self
+            .writing_input_target
+            .unwrap_or(profile.writing_input_target);
+        profile.validate_for_model(target)?;
+        if !model_position_budgets {
+            profile.validate_legacy()?;
+        }
+        Ok(profile)
+    }
 }
 
 fn select_target(
@@ -445,7 +504,7 @@ impl QaWorkerSupervisor {
             },
         };
         stage.finish();
-        if ready.is_ok() && session.response_plan != ResponsePlanSupport::TwoPass {
+        if ready.is_ok() && !session.response_plan.is_two_pass() {
             self.incompatible_packs
                 .lock()
                 .await
@@ -510,27 +569,12 @@ impl QaWorkerSupervisor {
             .map(|session| session.model_target)
     }
 
-    /// The companion captures this once for a turn. The child receives the same
-    /// validated profile for Thinking and Writing.
-    pub(crate) fn inference_profile() -> Result<QaInferenceProfile> {
-        let profile = match env::var(QA_INFERENCE_PROFILE_ENV) {
-            Ok(value) if value.len() <= 512 => serde_json::from_str(&value)
-                .map_err(|_| anyhow!("invalid QA inference profile configuration"))?,
-            Err(env::VarError::NotPresent) => QaInferenceProfile::default(),
-            _ => return Err(anyhow!("invalid QA inference profile configuration")),
-        };
-        profile.validate()?;
-        Ok(profile)
-    }
-
     pub(crate) async fn think(
         &self,
         request: QaWorkerRequest,
-        profile: QaInferenceProfile,
         cancel: CancellationToken,
     ) -> Result<Option<QaWorkerThinking>> {
         request.validate()?;
-        profile.validate()?;
         ensure!(
             request.thinking.is_none() && request.plan.is_some(),
             "QA Thinking requires an eligible plan"
@@ -548,9 +592,16 @@ impl QaWorkerSupervisor {
             .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
             .ok_or_else(|| anyhow!("QA worker unavailable"))?;
         ensure!(
-            session.response_plan == ResponsePlanSupport::TwoPass,
+            session.response_plan.is_two_pass(),
             "QA two-pass support was not negotiated"
         );
+        // The accepted record binds this session's profile to the Writing request.
+        let profile = session.inference_profile().inspect_err(|_| {
+            tracing::warn!(
+                qa_turn_stage = "profile_invalid",
+                "Inbox QA inference profile is invalid for the resident worker"
+            );
+        })?;
         let child_pid = session.child_id();
         let resident_limit = session.resident_limit;
         // If the caller drops this future mid-frame, the pipe cannot accept
@@ -613,10 +664,20 @@ impl QaInference for QaWorkerSupervisor {
                     && request.plan.as_ref().is_none_or(|plan| session
                         .response_plan
                         .supports(plan.clarification.is_some()))
-                    && (request.thinking.is_some()
-                        == (session.response_plan == ResponsePlanSupport::TwoPass)),
+                    && (request.thinking.is_some() == session.response_plan.is_two_pass()),
                 "QA response plan support was not negotiated"
             );
+            if let Some(thinking) = &request.thinking {
+                thinking.profile.validate_for_model(session.model_target)?;
+                if matches!(
+                    session.response_plan,
+                    ResponsePlanSupport::TwoPass {
+                        model_position_budgets: false,
+                    }
+                ) {
+                    thinking.profile.validate_legacy()?;
+                }
+            }
             let child_pid = session.child_id();
             let resident_limit = session.resident_limit;
             session.lifecycle = WorkerLifecycle::Busy;
@@ -694,7 +755,7 @@ enum ResponsePlanSupport {
     DecodedClarification,
     GeneralDialogue,
     JobLogContext,
-    TwoPass,
+    TwoPass { model_position_budgets: bool },
 }
 
 impl ResponsePlanSupport {
@@ -705,19 +766,23 @@ impl ResponsePlanSupport {
             Self::DecodedClarification
             | Self::GeneralDialogue
             | Self::JobLogContext
-            | Self::TwoPass => true,
+            | Self::TwoPass { .. } => true,
         }
     }
 
     fn supports_general_dialogue(self) -> bool {
         matches!(
             self,
-            Self::GeneralDialogue | Self::JobLogContext | Self::TwoPass
+            Self::GeneralDialogue | Self::JobLogContext | Self::TwoPass { .. }
         )
     }
 
     fn supports_job_logs(self) -> bool {
-        matches!(self, Self::JobLogContext | Self::TwoPass)
+        matches!(self, Self::JobLogContext | Self::TwoPass { .. })
+    }
+
+    fn is_two_pass(self) -> bool {
+        matches!(self, Self::TwoPass { .. })
     }
 }
 
@@ -751,6 +816,7 @@ impl WorkerSession {
             .env(QA_GENERAL_DIALOGUE_ENV, "1")
             .env(QA_JOB_LOG_CONTEXT_ENV, "1")
             .env(QA_TWO_PASS_ENV, "1")
+            .env(QA_MODEL_POSITION_BUDGETS_ENV, "1")
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -897,14 +963,16 @@ impl WorkerSession {
                 protocol,
                 model_revision,
                 position_tokens,
+                model_position_budgets,
             } if protocol == QA_WORKER_PROTOCOL
-                && self.model_target.is_gpt2()
                 && model_revision == self.model_target.revision()
-                && position_tokens == QA_GPT2_POSITIONS =>
+                && Some(position_tokens) == self.model_target.position_tokens() =>
             {
                 (
                     Some(self.model_target.input_tokens()),
-                    ResponsePlanSupport::TwoPass,
+                    ResponsePlanSupport::TwoPass {
+                        model_position_budgets,
+                    },
                 )
             }
             QaWorkerReply::StartupFailed {
@@ -941,6 +1009,22 @@ impl WorkerSession {
     async fn ping(&mut self) -> Result<()> {
         self.send(&QaWorkerCommand::Ping).await?;
         self.ready().await
+    }
+
+    fn inference_profile(&self) -> Result<QaInferenceProfile> {
+        let ResponsePlanSupport::TwoPass {
+            model_position_budgets,
+        } = self.response_plan
+        else {
+            return Err(anyhow!("QA two-pass support was not negotiated"));
+        };
+        let overrides: InferenceOverrides = match env::var(QA_INFERENCE_PROFILE_ENV) {
+            Ok(value) if value.len() <= 512 => serde_json::from_str(&value)
+                .map_err(|_| anyhow!("invalid QA inference profile configuration"))?,
+            Err(env::VarError::NotPresent) => InferenceOverrides::default(),
+            _ => return Err(anyhow!("invalid QA inference profile configuration")),
+        };
+        overrides.resolve(self.model_target, model_position_budgets)
     }
 
     async fn think(
@@ -2147,23 +2231,59 @@ mod tests {
             session.lifecycle = WorkerLifecycle::Starting;
             session.validate_ready(job_log_context).unwrap();
             assert!(session.response_plan.supports_general_dialogue());
-            assert!(session.response_plan != ResponsePlanSupport::TwoPass);
-            let two_pass = |position_tokens| QaWorkerReply::ReadyWithTwoPass {
-                protocol: QA_WORKER_PROTOCOL,
-                model_revision: target.revision().into(),
-                position_tokens,
-            };
-            assert!(session.validate_ready(two_pass(512)).is_err());
-            let compatible = session.validate_ready(two_pass(QA_GPT2_POSITIONS));
+            assert!(!session.response_plan.is_two_pass());
+            let two_pass =
+                |position_tokens, model_position_budgets| QaWorkerReply::ReadyWithTwoPass {
+                    protocol: QA_WORKER_PROTOCOL,
+                    model_revision: target.revision().into(),
+                    position_tokens,
+                    model_position_budgets,
+                };
+            assert!(session.validate_ready(two_pass(512, true)).is_err());
+            let compatible = session.validate_ready(two_pass(1_024, false));
             assert_eq!(compatible.is_ok(), target.is_gpt2());
             if target.is_gpt2() {
-                assert!(session.response_plan == ResponsePlanSupport::TwoPass);
+                assert!(session.response_plan.is_two_pass());
                 session.lifecycle = WorkerLifecycle::Ready;
-                assert!(session.validate_ready(two_pass(QA_GPT2_POSITIONS)).is_ok());
+                assert!(session.validate_ready(two_pass(1_024, false)).is_ok());
+                assert!(session.validate_ready(two_pass(1_024, true)).is_err());
                 assert!(session
                     .validate_ready(general(target.input_tokens()))
                     .is_err());
+                session.lifecycle = WorkerLifecycle::Starting;
+                assert!(session.validate_ready(two_pass(1_024, true)).is_ok());
+                session.lifecycle = WorkerLifecycle::Ready;
+                assert!(session.validate_ready(two_pass(1_024, true)).is_ok());
+                assert!(session.validate_ready(two_pass(1_024, false)).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn profile_overrides_use_the_negotiated_model_defaults() {
+        let target = QaModelTarget::Gpt2Small;
+        let decode = |raw| serde_json::from_str::<InferenceOverrides>(raw).unwrap();
+        let overrides = r#"{"writing_input_target":432,"trace_target":48,"trace_max":64}"#;
+        let old = decode(overrides).resolve(target, false).unwrap();
+        let current = decode(overrides).resolve(target, true).unwrap();
+        assert_eq!(old.writing_input_target, 432);
+        assert_eq!(current.writing_input_target, 432);
+        assert_eq!(old.writing_input_max, 800);
+        assert_eq!(current.writing_input_max, target.input_tokens());
+        assert_eq!(old.thinking_input_max, 800);
+        assert_eq!(current.thinking_input_max, 960);
+        assert_eq!(current.trace_target, 48);
+        assert_eq!(current.trace_max, 64);
+
+        let full_window = r#"{"writing_input_max":896}"#;
+        assert!(decode(full_window).resolve(target, false).is_err());
+        assert!(decode(full_window).resolve(target, true).is_ok());
+        for invalid in [
+            r#"{"trace_max":null}"#,
+            r#"{"trace_max":64,"trace_max":96}"#,
+            r#"{"positions":1024}"#,
+        ] {
+            assert!(serde_json::from_str::<InferenceOverrides>(invalid).is_err());
         }
     }
 

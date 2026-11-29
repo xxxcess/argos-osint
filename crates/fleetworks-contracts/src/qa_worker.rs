@@ -25,6 +25,7 @@ pub const QA_DECODED_CLARIFICATION_ENV: &str = "FLEETWORKS_QA_DECODED_CLARIFICAT
 pub const QA_GENERAL_DIALOGUE_ENV: &str = "FLEETWORKS_QA_GENERAL_DIALOGUE";
 pub const QA_JOB_LOG_CONTEXT_ENV: &str = "FLEETWORKS_QA_JOB_LOG_CONTEXT";
 pub const QA_TWO_PASS_ENV: &str = "FLEETWORKS_QA_TWO_PASS";
+pub const QA_MODEL_POSITION_BUDGETS_ENV: &str = "FLEETWORKS_QA_MODEL_POSITION_BUDGETS";
 pub const QA_INFERENCE_PROFILE_ENV: &str = "FLEETWORKS_QA_INFERENCE_PROFILE";
 pub const QA_REPORTED_INBOX_PREFIX: &str = "Inbox notification groups reported by the desktop.";
 pub const QA_MODEL_PINS: &str = include_str!("qa_models.json");
@@ -127,9 +128,17 @@ impl QaModelTarget {
 
     /// Prompt budget with space reserved for the reply on decoder-only checkpoints.
     pub const fn input_tokens(self) -> u16 {
+        match self.position_tokens() {
+            Some(positions) => positions - self.output_tokens(),
+            None => QA_LEGACY_STREAMING_WINDOW_TOKENS,
+        }
+    }
+
+    /// Verified positional capacity of a decoder-only checkpoint.
+    pub const fn position_tokens(self) -> Option<u16> {
         match self {
-            Self::FlanT5Small | Self::FlanT5Base => QA_LEGACY_STREAMING_WINDOW_TOKENS,
-            Self::Gpt2Small | Self::Gpt2Medium => QA_GPT2_POSITIONS - self.output_tokens(),
+            Self::Gpt2Small | Self::Gpt2Medium => Some(QA_GPT2_POSITIONS),
+            Self::FlanT5Small | Self::FlanT5Base => None,
         }
     }
 
@@ -163,7 +172,8 @@ pub const QA_MAX_PLAN_NOTE_TOKENS: usize = 64;
 pub const QA_GPT2_POSITIONS: u16 = 1_024;
 pub const QA_WRITING_OUTPUT_TOKENS: u16 = 128;
 pub const QA_MAX_THINKING_TRACE_BYTES: usize = 1_024;
-const MAX_TWO_PASS_INPUT_TOKENS: u16 = 800;
+const LIGHT_TWO_PASS_INPUT_TARGET: u16 = 512;
+const LEGACY_TWO_PASS_INPUT_MAX: u16 = 800;
 const MAX_TRACE_TOKENS: u16 = 96;
 const MAX_OBSERVATION_TIME_BYTES: usize = 40;
 const MAX_PLAN_NOTE_BYTES: usize = 256;
@@ -189,10 +199,10 @@ pub struct QaInferenceProfile {
 impl Default for QaInferenceProfile {
     fn default() -> Self {
         Self {
-            thinking_input_target: 512,
-            thinking_input_max: MAX_TWO_PASS_INPUT_TOKENS,
-            writing_input_target: 512,
-            writing_input_max: MAX_TWO_PASS_INPUT_TOKENS,
+            thinking_input_target: LIGHT_TWO_PASS_INPUT_TARGET,
+            thinking_input_max: LEGACY_TWO_PASS_INPUT_MAX,
+            writing_input_target: LIGHT_TWO_PASS_INPUT_TARGET,
+            writing_input_max: LEGACY_TWO_PASS_INPUT_MAX,
             trace_target: 64,
             trace_max: MAX_TRACE_TOKENS,
         }
@@ -200,17 +210,62 @@ impl Default for QaInferenceProfile {
 }
 
 impl QaInferenceProfile {
+    /// Derive the full input windows for a pinned two-pass model, retaining a light target.
+    pub fn for_model(target: QaModelTarget) -> io::Result<Self> {
+        let positions = target
+            .position_tokens()
+            .ok_or_else(|| invalid("QA inference profile requires a positional model"))?;
+        let defaults = Self::default();
+        let thinking_input_max = positions.saturating_sub(defaults.trace_max);
+        let writing_input_max = target.input_tokens();
+        let profile = Self {
+            thinking_input_target: defaults.thinking_input_target.min(thinking_input_max),
+            thinking_input_max,
+            writing_input_target: defaults.writing_input_target.min(writing_input_max),
+            writing_input_max,
+            ..defaults
+        };
+        profile.validate_for_model(target)?;
+        Ok(profile)
+    }
+
     /// Reject zero, inverted and oversized profiles before either pass starts.
     pub fn validate(self) -> io::Result<()> {
-        if !(1..=MAX_TWO_PASS_INPUT_TOKENS).contains(&self.thinking_input_max)
-            || !(1..=self.thinking_input_max).contains(&self.thinking_input_target)
-            || !(1..=MAX_TWO_PASS_INPUT_TOKENS).contains(&self.writing_input_max)
+        if QaModelTarget::ALL
+            .into_iter()
+            .filter(|target| target.is_gpt2())
+            .any(|target| self.validate_for_model(target).is_ok())
+        {
+            return Ok(());
+        }
+        Err(invalid("invalid two-pass QA inference profile"))
+    }
+
+    /// Apply the limits of workers that only negotiated the original two-pass protocol.
+    pub fn validate_legacy(self) -> io::Result<()> {
+        self.validate()?;
+        if self.thinking_input_max > LEGACY_TWO_PASS_INPUT_MAX
+            || self.writing_input_max > LEGACY_TWO_PASS_INPUT_MAX
+        {
+            return Err(invalid(
+                "QA worker does not support full model position budgets",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reserve the trace and reply positions on the active checkpoint independently.
+    pub fn validate_for_model(self, target: QaModelTarget) -> io::Result<()> {
+        let positions = target
+            .position_tokens()
+            .ok_or_else(|| invalid("QA inference profile requires a positional model"))?;
+        if !(1..=self.thinking_input_max).contains(&self.thinking_input_target)
             || !(1..=self.writing_input_max).contains(&self.writing_input_target)
             || !(1..=MAX_TRACE_TOKENS).contains(&self.trace_max)
             || !(1..=self.trace_max).contains(&self.trace_target)
             || self.trace_max >= self.writing_input_max
-            || self.thinking_input_max + self.trace_max >= QA_GPT2_POSITIONS
-            || self.writing_input_max + QA_WRITING_OUTPUT_TOKENS >= QA_GPT2_POSITIONS
+            || self.thinking_input_max > positions.saturating_sub(self.trace_max)
+            || self.writing_input_max > target.input_tokens()
         {
             return Err(invalid("invalid two-pass QA inference profile"));
         }
@@ -259,17 +314,17 @@ impl QaContextUsage {
     fn is_valid_for(self, request: &QaWorkerRequest) -> bool {
         if let Some(thinking) = &request.thinking {
             let profile = thinking.profile;
-            return (self.window_tokens == profile.writing_input_target
-                || self.window_tokens == profile.writing_input_max)
+            return profile.validate().is_ok()
+                && (self.window_tokens == profile.writing_input_target
+                    || self.window_tokens == profile.writing_input_max)
                 && self.peak_input_tokens <= self.window_tokens
                 && (self.model_windows == 0) == (self.peak_input_tokens == 0)
                 && match self.model_windows {
                     0 => self.output_tokens.is_none() && self.writing_duration_ms.is_none(),
                     1 => {
-                        self.output_tokens.is_some_and(|tokens| {
-                            tokens <= QA_WRITING_OUTPUT_TOKENS
-                                && self.peak_input_tokens + tokens < QA_GPT2_POSITIONS
-                        }) && self.writing_duration_ms.is_some()
+                        self.output_tokens
+                            .is_some_and(|tokens| tokens <= QA_WRITING_OUTPUT_TOKENS)
+                            && self.writing_duration_ms.is_some()
                     }
                     _ => false,
                 };
@@ -552,7 +607,6 @@ impl QaWorkerThinking {
             || !self.text.ends_with(['.', '!', '?'])
             || !(1..=self.profile.thinking_input_max).contains(&self.input_tokens)
             || !(1..=self.profile.trace_max).contains(&self.output_tokens)
-            || self.input_tokens + self.output_tokens >= QA_GPT2_POSITIONS
         {
             return Err(invalid("invalid QA thinking record"));
         }
@@ -1021,6 +1075,9 @@ pub enum QaWorkerReply {
         protocol: u16,
         model_revision: String,
         position_tokens: u16,
+        /// Full checkpoint budgets were negotiated. Omit for the original two-pass host.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        model_position_budgets: bool,
     },
     Thinking {
         turn_id: String,
@@ -1350,6 +1407,99 @@ mod tests {
                 "{impossible:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn full_windows_reserve_each_pass_on_the_verified_checkpoint() {
+        for target in [QaModelTarget::Gpt2Small, QaModelTarget::Gpt2Medium] {
+            let profile = QaInferenceProfile::for_model(target).unwrap();
+            let positions = target.position_tokens().unwrap();
+            assert_eq!(positions, 1_024);
+            assert_eq!(profile.thinking_input_max, 928);
+            assert_eq!(profile.writing_input_max, 896);
+            assert_eq!(profile.thinking_input_max + profile.trace_max, positions);
+            assert_eq!(
+                profile.writing_input_max + target.output_tokens(),
+                positions
+            );
+            assert_eq!(profile.thinking_input_target, 512);
+            assert_eq!(profile.writing_input_target, 512);
+            assert!(profile.validate_for_model(target).is_ok());
+            assert!(profile.validate_legacy().is_err());
+            let larger = [
+                QaInferenceProfile {
+                    thinking_input_max: profile.thinking_input_max + 1,
+                    ..profile
+                },
+                QaInferenceProfile {
+                    writing_input_max: profile.writing_input_max + 1,
+                    ..profile
+                },
+            ];
+            for invalid in larger {
+                assert!(invalid.validate_for_model(target).is_err());
+            }
+        }
+        assert!(QaInferenceProfile::default().validate_legacy().is_ok());
+        assert!(QaInferenceProfile::for_model(QaModelTarget::FlanT5Small).is_err());
+    }
+
+    #[test]
+    fn writing_usage_accepts_every_reserved_position_at_the_full_window() {
+        let target = QaModelTarget::Gpt2Small;
+        let profile = QaInferenceProfile::for_model(target).unwrap();
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Hello.".into(),
+            Vec::new(),
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Greeting,
+            history: Vec::new(),
+        });
+        request.plan = Some(QaWorkerPlan::new(
+            String::new(),
+            "Greet briefly.".into(),
+            Vec::new(),
+            None,
+        ));
+        request.thinking = Some(QaWorkerThinking {
+            turn_id: request.turn_id.clone(),
+            snapshot_id: request.snapshot_id.clone(),
+            text: "Greet briefly.".into(),
+            source_ids: Vec::new(),
+            thinking_duration_ms: 1,
+            input_tokens: 48,
+            output_tokens: 4,
+            profile,
+        });
+        request.validate().unwrap();
+        let window = profile.writing_input_max;
+        let full =
+            QaContextUsage::new(window, window, 1).with_writing_metrics(target.output_tokens(), 1);
+        assert!(full.is_valid_for(&request));
+        let over = full.with_writing_metrics(target.output_tokens() + 1, 1);
+        assert!(!over.is_valid_for(&request));
+    }
+
+    #[test]
+    fn legacy_ready_receipt_omits_the_position_budget_capability() {
+        let wire = serde_json::json!({
+            "reply": "ready_with_two_pass",
+            "protocol": QA_WORKER_PROTOCOL,
+            "model_revision": QaModelTarget::Gpt2Small.revision(),
+            "position_tokens": QA_GPT2_POSITIONS,
+        });
+        let reply: QaWorkerReply = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &reply,
+            QaWorkerReply::ReadyWithTwoPass {
+                model_position_budgets: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(reply).unwrap(), wire);
     }
 
     #[test]

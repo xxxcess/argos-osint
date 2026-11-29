@@ -317,6 +317,9 @@ impl LocalGateway {
             | IpcOperation::QaRelatedActivity(_)
             | IpcOperation::QaLatest
             | IpcOperation::QaHistory
+            | IpcOperation::QaThreads
+            | IpcOperation::QaOpenThread(_)
+            | IpcOperation::QaThreadHistory(_)
             | IpcOperation::QaEvents(_)
             | IpcOperation::QaCancel(_)) => {
                 Box::pin(self.dispatch_qa_op(principal, registration, op)).await
@@ -377,6 +380,28 @@ impl LocalGateway {
             IpcOperation::QaLatest | IpcOperation::QaHistory | IpcOperation::QaEvents(_) => {
                 Permission::ReadWorkstationActivity
             }
+            IpcOperation::QaThreads => inbox_qa::thread_permission(
+                None,
+                principal.permits(Permission::ReadWorkstationActivity),
+            ),
+            IpcOperation::QaOpenThread(request) => {
+                request
+                    .validate()
+                    .map_err(|_| DispatchError::bad_request("Invalid Assistant thread source"))?;
+                inbox_qa::thread_permission(
+                    Some(&request.source),
+                    principal.permits(Permission::ReadWorkstationActivity),
+                )
+            }
+            IpcOperation::QaThreadHistory(scope) => {
+                scope
+                    .validate()
+                    .map_err(|_| DispatchError::bad_request("Invalid Assistant thread"))?;
+                inbox_qa::thread_permission(
+                    scope.source(),
+                    principal.permits(Permission::ReadWorkstationActivity),
+                )
+            }
             IpcOperation::QaTurnSubmit(_) | IpcOperation::QaCancel(_) => {
                 Permission::SubmitInteractive
             }
@@ -431,6 +456,15 @@ impl LocalGateway {
             }
             IpcOperation::QaHistory => {
                 json_payload(inbox_qa::history_request(&self.state, &context).await?)
+            }
+            IpcOperation::QaThreads => {
+                json_payload(inbox_qa::threads_request(&self.state, &context).await?)
+            }
+            IpcOperation::QaOpenThread(request) => {
+                json_payload(inbox_qa::open_thread_request(&self.state, &context, request).await?)
+            }
+            IpcOperation::QaThreadHistory(scope) => {
+                json_payload(inbox_qa::thread_history_request(&self.state, &context, scope).await?)
             }
             IpcOperation::QaEvents(query) => json_payload(
                 inbox_qa::events_request(&self.state, &context, &self.qa, query).await?,
@@ -2341,7 +2375,12 @@ mod tests {
         ));
 
         // Registered context from another principal is rejected.
-        for operation in [IpcOperation::JobsList(jobs_query), IpcOperation::QaHistory] {
+        for operation in [
+            IpcOperation::JobsList(jobs_query),
+            IpcOperation::QaHistory,
+            IpcOperation::QaThreads,
+            IpcOperation::QaThreadHistory(fleetworks_contracts::chat::QaThreadScope::General),
+        ] {
             let wrong_ctx = gateway
                 .dispatch(&other_principal, Some(&registration), operation)
                 .await;
@@ -2370,6 +2409,42 @@ mod tests {
             .await;
         assert!(matches!(
             denied_history,
+            IpcOutcome::Err { status: 403, .. }
+        ));
+        let job = fleetworks_contracts::chat::ChatSourceReference::new(
+            ChatSourceKind::Job,
+            "private".into(),
+        )
+        .unwrap();
+        for operation in [
+            IpcOperation::QaOpenThread(
+                fleetworks_contracts::chat::QaOpenThreadRequest::new(job.clone()).unwrap(),
+            ),
+            IpcOperation::QaThreadHistory(fleetworks_contracts::chat::QaThreadScope::Source {
+                source: job,
+            }),
+        ] {
+            let denied = gateway
+                .dispatch(&without_activity, Some(&registration), operation)
+                .await;
+            assert!(matches!(denied, IpcOutcome::Err { status: 403, .. }));
+        }
+        let readiness = fleetworks_contracts::chat::ChatSourceReference::new(
+            ChatSourceKind::Readiness,
+            "gateway".into(),
+        )
+        .unwrap();
+        let without_submit = gateway
+            .dispatch(
+                &without_activity,
+                Some(&registration),
+                IpcOperation::QaOpenThread(
+                    fleetworks_contracts::chat::QaOpenThreadRequest::new(readiness).unwrap(),
+                ),
+            )
+            .await;
+        assert!(matches!(
+            without_submit,
             IpcOutcome::Err { status: 403, .. }
         ));
 

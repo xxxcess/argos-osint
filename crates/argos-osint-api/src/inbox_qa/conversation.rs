@@ -1273,7 +1273,7 @@ mod tests {
             answer.focus.as_ref(),
             None,
         );
-        assert_eq!(recheck.intent, Question::ExplainSelected);
+        assert_eq!(recheck.intent, Question::ContextStatus(ChatSourceKind::Job));
         assert_eq!(recheck.source, Some(selected));
         assert!(!recheck.used_previous_exchange);
     }

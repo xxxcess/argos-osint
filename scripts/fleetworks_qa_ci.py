@@ -163,7 +163,8 @@ def prepare_assets(directory, chat_model):
             temporary.unlink(missing_ok=True)
 
 
-def verify_inference(root, loader_key, target, chat_model=pack.DEFAULT_CHAT_MODEL, *, model_directory=None):
+def verify_inference(root, loader_key, target, chat_model=pack.DEFAULT_CHAT_MODEL, *, model_directory=None,
+                     model_position_budgets=False):
     # The extracted pack must find all runtime libraries and use the exact
     # checkpoint without inheriting Torch or model-cache environment variables.
     model_env = {loader_key: str(root / "lib"), "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
@@ -173,6 +174,9 @@ def verify_inference(root, loader_key, target, chat_model=pack.DEFAULT_CHAT_MODE
                  "FLEETWORKS_QA_GENERAL_DIALOGUE": "1", "FLEETWORKS_QA_JOB_LOG_CONTEXT": "1",
                  "FLEETWORKS_QA_MODEL_TARGET": chat_model}
     extended_context = chat_model in GPT2_MODELS
+    if model_position_budgets:
+        pack.check(extended_context, "Model position probes require a pinned GPT-2 checkpoint")
+        model_env.update(FLEETWORKS_QA_TWO_PASS="1", FLEETWORKS_QA_MODEL_POSITION_BUDGETS="1")
     window = GPT2_INPUT_WINDOW if extended_context else FLAN_INPUT_WINDOW
     started = time.monotonic()
     worker = root / pack.WORKER
@@ -342,7 +346,101 @@ def verify_inference(root, loader_key, target, chat_model=pack.DEFAULT_CHAT_MODE
         pack.check(reply == summary, "GPT-2 changed the approved notification summary")
         return context
 
+    def probe_position_budgets():
+        nonlocal deadline
+        ready = receive()
+        positions = ready.get("position_tokens")
+        pack.check(ready == {"reply": "ready_with_two_pass", "protocol": 1,
+                             "position_tokens": 1024, "model_position_budgets": True,
+                             "model_revision": pack.CHAT_MODELS[chat_model]["revision"]},
+                   "GPT-2 did not negotiate the verified position budgets")
+        deadline = time.monotonic() + 5
+        send({"command": "ping"})
+        pack.check(receive() == ready, "GPT-2 changed its negotiated position budgets")
+        light_window = 512
+        profile = {"thinking_input_target": light_window, "thinking_input_max": positions - 96,
+                   "writing_input_target": light_window, "writing_input_max": positions - 128,
+                   "trace_target": 64, "trace_max": 96}
+        fact = {"source_id": "job", "text": "Actor Seed is running and has checked 18 of 200 records.",
+                "observed_at": "2026-01-01T12:00:00Z"}
+
+        def think(turn, padding):
+            nonlocal deadline
+            # The first and final x keep the BPE boundaries identical at every length.
+            question = "Fixture labels: x" + " x" * padding + ". What is the status of this job?"
+            request = {"turn_id": turn, "snapshot_id": turn, "question": question, "passages": [fact],
+                       "dialogue": {"kind": "operational", "history": []},
+                       "plan": {"focus": "Selected Actor Seed job", "note": "Explain the current job observation.",
+                                "required_passages": [fact["source_id"]]}}
+            deadline = time.monotonic() + 25
+            send({"command": "think", "request": request, "profile": profile})
+            envelope = receive()
+            pack.check(envelope.get("reply") == "thinking" and envelope.get("turn_id") == turn
+                       and envelope.get("snapshot_id") == turn,
+                       "GPT-2 changed the Thinking request binding")
+            record = envelope.get("record")
+            if record is not None:
+                pack.check(record.get("profile") == profile and record.get("source_ids") == [fact["source_id"]]
+                           and 0 < record["input_tokens"] <= profile["thinking_input_max"]
+                           and 0 < record["output_tokens"] <= profile["trace_max"],
+                           "GPT-2 returned invalid Thinking receipt metrics")
+                request["thinking"] = record
+            return request, record
+
+        def write(request, expected_window, *, oversized=False):
+            nonlocal deadline
+            deadline = time.monotonic() + 25
+            send({"command": "ask", "request": request})
+            event, sequence, draft, _ = read_drafts(request)
+            if oversized:
+                pack.check(event.get("kind") == "complete" and event.get("outcome") == "input_too_large"
+                           and not draft and event.get("reply") is None and event.get("context") == {
+                               "window_tokens": expected_window, "model_windows": 0, "peak_input_tokens": 0,
+                           }, "GPT-2 decoded Writing after its full window was exhausted")
+                return None
+            pack.check(event.get("kind") == "finding" and event.get("source_id") == fact["source_id"]
+                       and event.get("text") == fact["text"] and event.get("start") == 0
+                       and event.get("end") == len(fact["text"]),
+                       "GPT-2 Writing changed the required attachment observation")
+            event = receive_event(request, sequence + 1)
+            usage = event.get("context", {})
+            pack.check(event.get("kind") == "complete" and event.get("outcome") == "answered"
+                       and valid_reply(draft) and event.get("reply") == draft
+                       and usage.get("window_tokens") == expected_window and usage.get("model_windows") == 1
+                       and 0 < usage.get("peak_input_tokens", 0) <= expected_window
+                       and 0 < usage.get("output_tokens", 0) <= 128
+                       and usage["peak_input_tokens"] + usage["output_tokens"] <= positions,
+                       "GPT-2 Writing did not report the actual fitted input and bounded output")
+            return usage
+
+        short_request, short_thinking = think("pack-short-two-pass", 0)
+        pack.check(short_thinking is not None and short_thinking["input_tokens"] <= light_window,
+                   "A short GPT-2 turn exceeded its light Thinking window")
+        short_writing = write(short_request, light_window)
+        wide_request, wide_thinking = think("pack-wide-two-pass", 840 - short_writing["peak_input_tokens"])
+        pack.check(wide_thinking is not None and wide_thinking["input_tokens"] > light_window,
+                   "GPT-2 did not expand Thinking for a wide attachment question")
+        wide_writing = write(wide_request, profile["writing_input_max"])
+        pack.check(wide_writing["peak_input_tokens"] > 800,
+                   "GPT-2 did not exercise Writing beyond the old 800-token ceiling")
+        thinking_padding = profile["thinking_input_max"] - short_thinking["input_tokens"]
+        exact_request, exact_thinking = think("pack-exact-thinking-window", thinking_padding)
+        pack.check(exact_thinking is not None and exact_thinking["input_tokens"] == profile["thinking_input_max"],
+                   "GPT-2 did not accept the exact full Thinking window")
+        write(exact_request, profile["writing_input_max"], oversized=True)
+        _, rejected = think("pack-over-thinking-window", thinking_padding + 1)
+        pack.check(rejected is None, "GPT-2 accepted a question one token over its Thinking window")
+        send({"command": "shutdown"})
+        pack.check(process.wait(timeout=10) == 0, "GPT-2 did not shut down after the position probe")
+        return {"position_tokens": positions, "profile": profile,
+                "light_thinking_input_tokens": short_thinking["input_tokens"], "light_writing": short_writing,
+                "wide_thinking_input_tokens": wide_thinking["input_tokens"], "wide_writing": wide_writing,
+                "full_thinking_input_tokens": exact_thinking["input_tokens"],
+                "oversized_thinking_rejected": True, "oversized_writing_rejected": True}
+
     try:
+        if model_position_budgets:
+            return probe_position_budgets()
         ready = {"reply": "ready_with_job_log_context", "protocol": 1, "window_tokens": window,
                  "model_revision": pack.CHAT_MODELS[chat_model]["revision"]}
         pack.check(receive() == ready, "chat checkpoint did not become ready with streaming")
@@ -494,6 +592,10 @@ def build(target, directory, requested_model=None):
         linux_libraries(installed / pack.WORKER, installed / "lib",
                         {**env, loader_key: str(installed / "lib")}, installed=True)
     digests["checkpoint_smoke"] = verify_inference(installed, loader_key, target, chat_model)
+    if chat_model in GPT2_MODELS:
+        digests["checkpoint_smoke"]["model_position_budgets"] = verify_inference(
+            installed, loader_key, target, chat_model, model_position_budgets=True,
+        )
     (directory / "digests.json").write_text(json.dumps(digests, sort_keys=True) + "\n")
     print(json.dumps(digests, sort_keys=True))
 

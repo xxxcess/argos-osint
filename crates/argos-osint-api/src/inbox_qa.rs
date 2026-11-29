@@ -32,8 +32,9 @@ use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::{
     ChatSourceKind, ChatSourceReference, QaAvailabilityReason, QaCancelRequest, QaEventPage,
-    QaEventQuery, QaGeneratorSettings, QaModelTarget, QaPhase, QaRelatedActivity, QaSettings,
-    QaSettingsUpdate, QaStartupStage, QaTurn, QaTurnRequest, QA_MAX_FINDINGS, QA_MAX_WORDS,
+    QaEventQuery, QaGeneratorSettings, QaModelTarget, QaOpenThreadRequest, QaPhase,
+    QaRelatedActivity, QaSettings, QaSettingsUpdate, QaStartupStage, QaThread, QaThreadScope,
+    QaTurn, QaTurnRequest, QA_MAX_FINDINGS, QA_MAX_WORDS,
 };
 use fleetworks_contracts::context::{CredentialPurpose, MutationContext, Permission};
 use fleetworks_contracts::qa_worker::{
@@ -543,6 +544,9 @@ fn storage_error(error: TxError) -> ApiError {
             "inbox_qa:busy" | "inbox_qa:active" => {
                 return ApiError(StatusCode::TOO_MANY_REQUESTS, "Inbox inference is busy");
             }
+            "inbox_qa:threads_full" => {
+                return ApiError(StatusCode::CONFLICT, "Inbox saved thread limit reached");
+            }
             "inbox_qa:missing" => return crate::missing(),
             "inbox_qa:forbidden" => return ContextFailure::forbidden().into(),
             "inbox_qa:off" => {
@@ -693,6 +697,7 @@ async fn settings_value(
         settings.availability_reason,
     ));
     settings.supports_next_routes = availability.is_some();
+    settings.supports_threads = availability.is_some();
     Ok(settings)
 }
 
@@ -803,6 +808,15 @@ pub(crate) async fn submit_request(
         Some(&request.context),
     )?;
     request.validate().map_err(|_| crate::bad())?;
+    if let Some(thread) = request.thread.as_ref() {
+        let permission = thread_permission(
+            thread.source(),
+            context.permits(Permission::ReadWorkstationActivity),
+        );
+        if !context.permits(permission) {
+            return Err(ContextFailure::forbidden().into());
+        }
+    }
     context.revalidate(&state.repo).await?;
     let compare_job = request
         .next_route
@@ -863,32 +877,39 @@ pub(crate) async fn submit_request(
     )
     .await;
     let parsed_question = question::parsed_text(routing_question, &features, &features.exclusions);
-    let compare_previous = compare_job
-        || question::requests_comparison(parsed_question.as_deref().unwrap_or(routing_question));
-    let may_reuse = compare_previous
-        || selected.is_none()
-            && (intent != Question::Unsupported || !ignores_attachment)
-            && matches!(
-                intent,
-                Question::JobProgress
-                    | Question::ContextStatus(_)
-                    | Question::ContextLogs(_)
-                    | Question::FollowUp
-                    | Question::StatusChecksFollowUp(..)
-                    | Question::ChooseSubject
-                    | Question::ExplainSelected
-                    | Question::Unsupported,
-            );
+    let general = request.thread.as_ref() == Some(&QaThreadScope::General);
+    let compare_previous = !general
+        && (compare_job
+            || question::requests_comparison(
+                parsed_question.as_deref().unwrap_or(routing_question),
+            ));
+    let may_reuse = !general
+        && (compare_previous
+            || selected.is_none()
+                && (intent != Question::Unsupported || !ignores_attachment)
+                && matches!(
+                    intent,
+                    Question::JobProgress
+                        | Question::ContextStatus(_)
+                        | Question::ContextLogs(_)
+                        | Question::FollowUp
+                        | Question::StatusChecksFollowUp(..)
+                        | Question::ChooseSubject
+                        | Question::ExplainSelected
+                        | Question::Unsupported,
+                ));
     let read_previous = async {
         if may_reuse {
-            store::last_answered_prompt(&state.repo, &actor).await
+            store::last_answered_prompt_in_thread(&state.repo, &actor, request.thread.as_ref())
+                .await
         } else {
             Ok(None)
         }
     };
     let read_pending = async {
         if features.status == nlp::Status::Complete && may_reuse && request.source.is_none() {
-            store::pending_clarification(&state.repo, &actor).await
+            store::pending_clarification_in_thread(&state.repo, &actor, request.thread.as_ref())
+                .await
         } else {
             Ok(None)
         }
@@ -1076,11 +1097,8 @@ fn require_evidence_permission(
     }
 }
 
-fn require_turn_evidence_permission(
-    context: &ResolvedRequest,
-    turn: &QaTurn,
-) -> Result<(), ApiError> {
-    let visible = |source: &ChatSourceReference| match source.kind {
+fn source_permission(context: &ResolvedRequest, source: &ChatSourceReference) -> bool {
+    match source.kind {
         ChatSourceKind::Job | ChatSourceKind::Cycle | ChatSourceKind::JobCount => {
             context.permits(Permission::ReadWorkstationActivity)
         }
@@ -1088,8 +1106,20 @@ fn require_turn_evidence_permission(
             context.permits(Permission::ReadBackend)
         }
         _ => false,
-    };
+    }
+}
+
+fn require_turn_evidence_permission(
+    context: &ResolvedRequest,
+    turn: &QaTurn,
+) -> Result<(), ApiError> {
+    let visible = |source: &ChatSourceReference| source_permission(context, source);
     if turn.findings.iter().all(|finding| visible(&finding.source))
+        && turn
+            .thread
+            .as_ref()
+            .and_then(QaThreadScope::source)
+            .is_none_or(visible)
         && turn.thinking_sources.iter().all(visible)
         && turn
             .next_routes
@@ -2240,6 +2270,101 @@ pub(crate) async fn history_request(
     context.revalidate(&state.repo).await?;
     turns.retain(|turn| require_turn_evidence_permission(context, turn).is_ok());
     Ok(turns)
+}
+
+pub(crate) fn thread_permission(
+    source: Option<&ChatSourceReference>,
+    can_read_activity: bool,
+) -> Permission {
+    match source.map(|source| source.kind) {
+        Some(ChatSourceKind::Job) => Permission::ReadWorkstationActivity,
+        Some(ChatSourceKind::Readiness) => Permission::ReadBackend,
+        _ if can_read_activity => Permission::ReadWorkstationActivity,
+        _ => Permission::ReadBackend,
+    }
+}
+
+fn thread_readiness_title(mut thread: QaThread) -> QaThread {
+    if let Some(source) = thread
+        .scope
+        .source()
+        .filter(|source| source.kind == ChatSourceKind::Readiness)
+    {
+        if let Some(label) = workstation::qa_readiness_label(&source.id) {
+            thread.title = label.to_owned();
+        } else if source.id == ReadinessCheckId::Registration.as_str() {
+            thread.title = "Registration".to_owned();
+        }
+    }
+    thread
+}
+
+pub(crate) async fn threads_request(
+    state: &ApiState,
+    context: &ResolvedRequest,
+) -> Result<Vec<QaThread>, ApiError> {
+    let can_read_activity = context.permits(Permission::ReadWorkstationActivity);
+    let actor = require(context, thread_permission(None, can_read_activity), None)?;
+    let threads = store::threads::list(&state.repo, &actor)
+        .await
+        .map_err(storage_error)?;
+    context.revalidate(&state.repo).await?;
+    Ok(threads
+        .into_iter()
+        .filter(|thread| {
+            context.permits(thread_permission(thread.scope.source(), can_read_activity))
+        })
+        .map(thread_readiness_title)
+        .collect())
+}
+
+pub(crate) async fn open_thread_request(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    request: QaOpenThreadRequest,
+) -> Result<QaThread, ApiError> {
+    request.validate().map_err(|_| crate::bad())?;
+    if !context.permits(Permission::SubmitInteractive) {
+        return Err(ContextFailure::forbidden().into());
+    }
+    let permission = thread_permission(
+        Some(&request.source),
+        context.permits(Permission::ReadWorkstationActivity),
+    );
+    let actor = require(context, permission, None)?;
+    let thread = store::threads::open(&state.repo, &actor, &request.source)
+        .await
+        .map_err(storage_error)?;
+    context.revalidate(&state.repo).await?;
+    Ok(thread_readiness_title(thread))
+}
+
+pub(crate) async fn thread_history_request(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    scope: QaThreadScope,
+) -> Result<Vec<QaTurn>, ApiError> {
+    scope.validate().map_err(|_| crate::bad())?;
+    let permission = thread_permission(
+        scope.source(),
+        context.permits(Permission::ReadWorkstationActivity),
+    );
+    let actor = require(context, permission, None)?;
+    let turns = store::threads::history(&state.repo, &actor, &scope)
+        .await
+        .map_err(storage_error)?;
+    context.revalidate(&state.repo).await?;
+    Ok(turns
+        .into_iter()
+        .filter(|archived| {
+            archived
+                .subject
+                .as_ref()
+                .is_none_or(|subject| source_permission(context, subject))
+                && require_turn_evidence_permission(context, &archived.turn).is_ok()
+        })
+        .map(|archived| archived.turn)
+        .collect())
 }
 
 pub(crate) async fn events_request(

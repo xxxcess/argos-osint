@@ -1,6 +1,7 @@
 //! Allowlisted backend operation cards and workstation-scoped activity.
 
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use rune::Cx;
@@ -1056,20 +1057,13 @@ fn job_row(
 ) -> El {
     let id = job.id.clone();
     let tone = state_tone(&job.state);
-    let title = format!(
-        "{} · {}{}",
-        job.app,
-        if job.title.is_empty() {
-            &job.operation
-        } else {
-            &job.title
-        },
-        if job.status_only {
-            " · status only"
-        } else {
-            ""
-        }
-    );
+    let title = job_display_name(&job.operation, &job.title);
+    let visibility = if job.status_only {
+        " · status only"
+    } else {
+        ""
+    };
+    let metadata = format!("{} · {}{visibility}", job.app, truncate_id(&job.id, 24));
     let tile_content = rune::row()
         .w_full()
         .padding(7.0)
@@ -1087,7 +1081,9 @@ fn job_row(
                         .color(theme::hex(theme::TEXT_PRIMARY))
                         .wrap(),
                 )
-                .child(quiet(truncate_id(&job.id, 24), kit).label(job.id.clone())),
+                .child(
+                    quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)),
+                ),
         )
         .child(ui_components::status_pill(
             job_state_label(&job.state),
@@ -1110,7 +1106,10 @@ fn job_row(
     )
     .key(activity_job_key(&job.id))
     .role("button")
-    .label(format!("{title} · {}", job_state_label(&job.state)))
+    .label(format!(
+        "{title} · {}{visibility}",
+        job_state_label(&job.state)
+    ))
     .focusable(true)
     .on_press_tx(move |state: &mut State, tx| {
         state.select_job(&id);
@@ -1403,11 +1402,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         detail_col = detail_col.child(message);
     }
     if let Load::Ready(detail) = &state.backend.detail {
-        let detail_title = if detail.job.title.is_empty() {
-            detail.job.operation.clone()
-        } else {
-            detail.job.title.clone()
-        };
+        let detail_title = job_display_name(&detail.job.operation, &detail.job.title);
         let tone = state_tone(&detail.job.state);
         let error_summary = job_error_summary(&detail.job);
         let mut details = rune::col().gap(10.0).child(ui_components::section_header(

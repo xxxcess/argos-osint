@@ -364,7 +364,7 @@ def peak_worker_rss(pid):
     return int(peak[1]) * 1024 if peak else None
 
 
-def run_iteration(args, binary, target, profile):
+def run_iteration(args, binary, target, profile_overrides):
     with tempfile.TemporaryDirectory(prefix="fleetworks-workstation-bench-") as temporary:
         root = Path(temporary).resolve()
         state = root / "state"
@@ -373,7 +373,7 @@ def run_iteration(args, binary, target, profile):
         memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
         with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
                                     isolated_root=root,
-                                    inference_profile=profile if args.inference_profile else None
+                                    inference_profile=profile_overrides or None
                                     ) as (session, registration, request):
             context = qa.authorize(registration)
             defaults = request("settings")
@@ -476,10 +476,10 @@ def benchmark(args):
     app = args.app.expanduser().resolve()
     binary, manifest, digest = verify_companion(app)
     overrides = json.loads(args.inference_profile.read_text()) if args.inference_profile else {}
-    profile = qa.checked_inference_profile(overrides)
+    qa.checked_inference_profile(overrides)
     runs = []
     for iteration in range(1, args.iterations + 1):
-        run = run_iteration(args, binary, manifest["target"], profile)
+        run = run_iteration(args, binary, manifest["target"], overrides)
         for row in run["cases"]:
             row["iteration"] = iteration
         runs.append(run)
@@ -491,7 +491,7 @@ def benchmark(args):
             "companion_sha256": digest,
             "host": {"system": platform.system(), "release": platform.release(), "arch": platform.machine()},
             "pack_manifest_sha256": args.manifest_sha256, "warmup_turns": args.warmup_turns,
-            "effective_inference_profile": profile,
+            "inference_profile_override": overrides or None,
             **evidence, "summary": summarize(rows), "cases": rows}
 
 

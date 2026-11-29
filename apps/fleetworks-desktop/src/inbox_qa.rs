@@ -24,6 +24,7 @@ use fleetworks_contracts::chat::QaSettings;
 use fleetworks_contracts::chat::QaSettingsUpdate;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::chat::QaThinkingTrace;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnRequest;
@@ -68,6 +69,8 @@ use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::State;
+
+mod threads;
 
 const SETTINGS_REFRESH: f64 = 5.0;
 const HISTORY_REFRESH: f64 = 15.0;
@@ -256,18 +259,19 @@ impl HistoryDirection {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ExplainOrigin {
     Job,
     Notification,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum SourceOrigin {
     Selection,
     Explain(ExplainOrigin),
 }
 
+#[derive(Clone)]
 struct SelectedSource {
     reference: ChatSourceReference,
     title: String,
@@ -293,6 +297,7 @@ pub(crate) struct InboxQa {
     settings: Option<QaSettings>,
     latest: Option<QaTurn>,
     history: TranscriptHistory,
+    threads: threads::Threads,
     pending: Option<Pending>,
     admitted_attachment: Option<AdmittedAttachment>,
     draft: TextEdit,
@@ -321,6 +326,7 @@ impl Default for InboxQa {
             settings: None,
             latest: None,
             history: TranscriptHistory::default(),
+            threads: threads::Threads::default(),
             pending: None,
             admitted_attachment: None,
             draft: TextEdit::new(""),
@@ -345,10 +351,43 @@ impl Default for InboxQa {
 }
 
 impl InboxQa {
+    fn selected_thread(&self) -> Option<&QaThreadScope> {
+        self.settings
+            .is_some_and(|settings| settings.supports_threads)
+            .then_some(&self.threads.scope)
+    }
+
+    fn matches_thread(&self, scope: Option<&QaThreadScope>) -> bool {
+        self.selected_thread()
+            .is_none_or(|selected| Some(selected) == scope)
+    }
+
+    fn displayed_pending(&self) -> Option<&Pending> {
+        self.pending
+            .as_ref()
+            .filter(|pending| self.matches_thread(pending.request.thread.as_ref()))
+    }
+
+    fn displayed_active(&self) -> Option<&QaTurn> {
+        self.active()
+            .filter(|turn| self.matches_thread(turn.thread.as_ref()))
+    }
+
     fn explanation(&self) -> Option<(&SelectedSource, ExplainOrigin)> {
-        let source = self.source.as_ref()?;
-        let SourceOrigin::Explain(origin) = source.origin else {
+        if self.selected_thread().is_some() && self.threads.preview == threads::Preview::Closed {
             return None;
+        }
+        let source = self.source.as_ref()?;
+        let origin = match source.origin {
+            SourceOrigin::Explain(origin) => origin,
+            SourceOrigin::Selection if self.threads.preview != threads::Preview::Closed => {
+                if source.reference.kind == ChatSourceKind::Job {
+                    ExplainOrigin::Job
+                } else {
+                    ExplainOrigin::Notification
+                }
+            }
+            SourceOrigin::Selection => return None,
         };
         Some((source, origin))
     }
@@ -356,11 +395,17 @@ impl InboxQa {
     fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
         let mut pending = Pending::new(request, origin);
         if origin == SubmissionOrigin::Composer {
-            pending.attachment = self.source.take().map(|source| SubmittedAttachment {
+            let source = if self.selected_thread().is_some() {
+                self.source.clone()
+            } else {
+                self.source.take()
+            };
+            pending.attachment = source.map(|source| SubmittedAttachment {
                 source,
                 draft_text: self.draft.text.clone(),
             });
         }
+        self.threads.preview = threads::Preview::Closed;
         self.pending = Some(pending);
         self.history.select(None);
         self.reset_transcript_view();
@@ -368,8 +413,7 @@ impl InboxQa {
     }
 
     fn composer_submission_pending(&self) -> bool {
-        self.pending
-            .as_ref()
+        self.displayed_pending()
             .is_some_and(|pending| pending.origin == SubmissionOrigin::Composer)
     }
 
@@ -379,6 +423,7 @@ impl InboxQa {
         self.request_revision = self.request_revision.wrapping_add(1);
         self.settings_loaded = false;
         self.history = TranscriptHistory::default();
+        self.threads.detach();
         self.reset_transcript_view();
         self.request_resume();
     }
@@ -386,6 +431,7 @@ impl InboxQa {
     fn retire(&mut self) {
         self.latest = None;
         self.history = TranscriptHistory::default();
+        self.threads.retire();
         self.reset_transcript_view();
         self.pending = None;
         self.admitted_attachment = None;
@@ -402,6 +448,10 @@ impl InboxQa {
         self.reset_sources_view();
         self.trace_view = None;
         self.trace_returning = false;
+    }
+
+    pub(crate) fn close_thread_list(&mut self) {
+        self.threads.close_list();
     }
 
     pub(crate) fn request_resume(&mut self) {
@@ -445,37 +495,51 @@ impl InboxQa {
         }) {
             self.admitted_attachment = None;
         }
-        if self.latest.as_ref().map(|turn| &turn.turn_id) != turn.as_ref().map(|turn| &turn.turn_id)
-        {
+        let previous = self
+            .latest
+            .as_ref()
+            .filter(|turn| self.matches_thread(turn.thread.as_ref()));
+        let updated = turn
+            .as_ref()
+            .filter(|turn| self.matches_thread(turn.thread.as_ref()));
+        if previous.map(|turn| &turn.turn_id) != updated.map(|turn| &turn.turn_id) {
             self.sources_open = false;
             self.trace_returning = false;
             self.history.next_refresh_at = 0.0;
-        } else if self
-            .latest
-            .as_ref()
-            .is_some_and(|turn| !turn.state.is_terminal())
-            && turn.as_ref().is_some_and(|turn| turn.state.is_terminal())
+        } else if previous.is_some_and(|turn| !turn.state.is_terminal())
+            && updated.is_some_and(|turn| turn.state.is_terminal())
         {
             self.history.next_refresh_at = 0.0;
+        }
+        if updated.is_some() && self.threads.preview == threads::Preview::Initial {
+            self.threads.preview = threads::Preview::Closed;
         }
         self.latest = turn;
         self.reconcile_history_selection();
     }
 
     fn primary_turn(&self) -> Option<&QaTurn> {
-        self.latest.as_ref().or_else(|| self.history.turns.first())
+        self.latest
+            .as_ref()
+            .filter(|turn| self.matches_thread(turn.thread.as_ref()))
+            .or_else(|| {
+                self.history
+                    .turns
+                    .iter()
+                    .find(|turn| self.matches_thread(turn.thread.as_ref()))
+            })
     }
 
     fn earlier_turns(&self) -> impl Iterator<Item = &QaTurn> {
-        let primary = if self.pending.is_none() {
+        let primary = if self.displayed_pending().is_none() {
             self.primary_turn()
         } else {
             None
         };
-        self.history
-            .turns
-            .iter()
-            .filter(move |turn| primary.is_none_or(|current| turn.turn_id != current.turn_id))
+        self.history.turns.iter().filter(move |turn| {
+            self.matches_thread(turn.thread.as_ref())
+                && primary.is_none_or(|current| turn.turn_id != current.turn_id)
+        })
     }
 
     fn history_position(&self) -> usize {
@@ -554,7 +618,8 @@ impl InboxQa {
             .as_ref()
             .is_some_and(|old| settings.generation != old.generation);
         let model_settings = settings.generator.is_some();
-        if !settings.enabled || (generation_changed && !model_settings) {
+        let threads_removed = !settings.supports_threads && self.selected_thread().is_some();
+        if !settings.enabled || threads_removed || (generation_changed && !model_settings) {
             self.retire();
             self.resume = true;
         } else if generation_changed {
@@ -585,10 +650,10 @@ impl InboxQa {
     }
 
     fn accept_pending(&mut self, turn: &QaTurn) -> Option<SubmissionOrigin> {
-        let pending = self
-            .pending
-            .as_mut()
-            .filter(|pending| pending.request.request_id == turn.request_id)?;
+        let same_thread = self.matches_thread(turn.thread.as_ref());
+        let pending = self.pending.as_mut().filter(|pending| {
+            pending.request.request_id == turn.request_id && pending.request.thread == turn.thread
+        })?;
         let origin = pending.origin;
         self.admitted_attachment = pending
             .attachment
@@ -598,26 +663,49 @@ impl InboxQa {
                 attachment,
             });
         self.pending = None;
-        self.history.select(None);
-        if origin == SubmissionOrigin::Composer {
-            self.draft = TextEdit::new("");
+        if same_thread {
+            self.history.select(None);
+            if origin == SubmissionOrigin::Composer {
+                self.draft = TextEdit::new("");
+            }
+            self.status = None;
         }
-        self.status = None;
         self.resume = false;
         Some(origin)
     }
 
     fn reject_submission(&mut self, error: ClientError, now: f64) -> Option<SubmissionOrigin> {
         let pending = self.pending.take();
-        let origin = pending.as_ref().map(|pending| pending.origin);
-        if matches!(error, ClientError::Status(429)) && self.source.is_none() {
-            self.source = pending
+        let same_thread = pending
+            .as_ref()
+            .is_none_or(|pending| self.matches_thread(pending.request.thread.as_ref()));
+        let origin = pending
+            .as_ref()
+            .filter(|_| same_thread)
+            .map(|pending| pending.origin);
+        if same_thread && matches!(error, ClientError::Status(429)) {
+            let can_restore = |attachment: &SubmittedAttachment| {
+                attachment.draft_text == self.draft.text
+                    && self.source.as_ref().is_none_or(|current| {
+                        self.selected_thread().is_some()
+                            && current.reference == attachment.source.reference
+                            && current.origin == attachment.source.origin
+                    })
+            };
+            if let Some(attachment) = pending
                 .and_then(|pending| pending.attachment)
-                .filter(|attachment| attachment.draft_text == self.draft.text)
-                .map(|attachment| attachment.source);
+                .filter(can_restore)
+            {
+                self.source = Some(attachment.source);
+                if self.selected_thread().is_some() {
+                    self.threads.preview = threads::Preview::Retry;
+                }
+            }
         }
         let unavailable = matches!(error, ClientError::Status(503));
-        self.status = (!unavailable).then(|| QaStatus::Composer(status_message(error)));
+        if same_thread {
+            self.status = (!unavailable).then(|| QaStatus::Composer(status_message(error)));
+        }
         self.settings_refresh_required |= unavailable;
         self.next_settings_at = now;
         if denied(error) {
@@ -802,16 +890,17 @@ impl State {
     fn supports_inbox_qa_history(&self) -> bool {
         self.supports_inbox_qa()
             && self.permission(Permission::ReadWorkstationActivity)
-            && self
-                .connection
-                .capabilities
-                .as_ref()
-                .is_some_and(|capabilities| {
-                    capabilities
-                        .features
-                        .iter()
-                        .any(|feature| feature == QA_HISTORY_FEATURE)
-                })
+            && (self.supports_inbox_threads()
+                || self
+                    .connection
+                    .capabilities
+                    .as_ref()
+                    .is_some_and(|capabilities| {
+                        capabilities
+                            .features
+                            .iter()
+                            .any(|feature| feature == QA_HISTORY_FEATURE)
+                    }))
     }
 
     fn browsed_inbox_qa_turn(&self) -> Option<&QaTurn> {
@@ -826,13 +915,23 @@ impl State {
         let qa = &self.inbox_qa;
         if let Some(turn) = self.browsed_inbox_qa_turn() {
             Some(turn)
-        } else if qa.pending.is_some() {
+        } else if qa.displayed_pending().is_some() {
             None
         } else if self.supports_inbox_qa_history() {
             qa.primary_turn()
         } else {
-            qa.latest.as_ref()
+            qa.latest
+                .as_ref()
+                .filter(|turn| qa.matches_thread(turn.thread.as_ref()))
         }
+    }
+
+    pub(crate) fn has_inbox_qa_exchange(&self) -> bool {
+        self.inbox_qa_visible()
+            && !self.inbox_threads_open()
+            && self.inbox_qa.explanation().is_none()
+            && (self.displayed_inbox_qa_turn().is_some()
+                || self.inbox_qa.displayed_pending().is_some())
     }
 
     fn displayed_sources_open(&self) -> bool {
@@ -1017,10 +1116,11 @@ impl State {
     pub(crate) fn can_start_inbox_explanation(&self) -> bool {
         self.supports_workstation_triage()
             && self.inbox_qa_visible()
-            && self.inbox_generator_ready()
             && self.permission(Permission::SubmitInteractive)
-            && self.inbox_qa.pending.is_none()
-            && self.inbox_qa.active().is_none()
+            && (self.supports_inbox_threads()
+                || (self.inbox_generator_ready()
+                    && self.inbox_qa.pending.is_none()
+                    && self.inbox_qa.active().is_none()))
     }
 
     pub(crate) fn explain_inbox_source(
@@ -1045,12 +1145,17 @@ impl State {
         if !self.inbox.open {
             return;
         }
-        self.inbox_qa.draft = TextEdit::new("");
-        self.inbox_qa.source = Some(SelectedSource {
+        let source = SelectedSource {
             reference: source.clone(),
             title: name.trim().to_owned(),
             origin: SourceOrigin::Explain(origin),
-        });
+        };
+        if self.supports_inbox_threads() {
+            self.open_inbox_source_thread(source, tx);
+            return;
+        }
+        self.inbox_qa.draft = TextEdit::new("");
+        self.inbox_qa.source = Some(source);
         self.inbox_qa.status = None;
         self.inbox_qa.reset_transcript_view();
         tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
@@ -1058,6 +1163,12 @@ impl State {
     }
 
     fn clear_inbox_qa_source(&mut self, tx: &mut Tx) {
+        if self.supports_inbox_threads() && self.inbox_qa.source.is_some() {
+            let draft = std::mem::replace(&mut self.inbox_qa.draft, TextEdit::new(""));
+            self.select_general_inbox_thread(tx);
+            self.inbox_qa.draft = draft;
+            return;
+        }
         if self.inbox_qa.explanation().is_some() {
             tx.scroll_to_y(
                 crate::inbox::SCROLL,
@@ -1077,6 +1188,8 @@ impl State {
             && self.inbox_qa.active().is_none()
             && !self.inbox_qa.mutation_in_flight()
             && !self.inbox_qa.settings_change_pending()
+            && (!self.supports_inbox_threads()
+                || (!self.inbox_threads_open() && self.inbox_qa.threads.can_submit()))
     }
 
     fn can_retry_inbox_question(&self) -> bool {
@@ -1084,7 +1197,6 @@ impl State {
         self.inbox.open
             && self.can_send_inbox_qa()
             && self.browsed_inbox_qa_turn().is_none()
-            && qa.source.is_none()
             && qa.draft.text.is_empty()
             && !qa.draft.is_composing()
             && qa
@@ -1092,7 +1204,13 @@ impl State {
                 .as_ref()
                 .zip(qa.admitted_attachment.as_ref())
                 .is_some_and(|(turn, admitted)| {
-                    turn.turn_id == admitted.turn_id && observation_expired(turn)
+                    qa.matches_thread(turn.thread.as_ref())
+                        && turn.turn_id == admitted.turn_id
+                        && observation_expired(turn)
+                        && qa.source.as_ref().is_none_or(|source| {
+                            qa.selected_thread().is_some()
+                                && source.reference == admitted.attachment.source.reference
+                        })
                 })
     }
 
@@ -1106,6 +1224,9 @@ impl State {
         let attachment = admitted.attachment;
         self.inbox_qa.draft = TextEdit::new(attachment.draft_text);
         self.inbox_qa.source = Some(attachment.source);
+        if self.supports_inbox_threads() {
+            self.inbox_qa.threads.preview = threads::Preview::Retry;
+        }
         self.inbox_qa.status = None;
         self.inbox_qa.reset_transcript_view();
         tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
@@ -1121,7 +1242,8 @@ impl State {
             return None;
         }
         self.inbox_qa.latest.as_ref().filter(|turn| {
-            turn.state == QaTurnState::Answered
+            self.inbox_qa.matches_thread(turn.thread.as_ref())
+                && turn.state == QaTurnState::Answered
                 && turn
                     .reply
                     .as_ref()
@@ -1167,6 +1289,7 @@ impl State {
             self.inbox_qa.history = TranscriptHistory::default();
             changed = true;
         }
+        changed |= self.poll_inbox_threads(now, tx);
         if self.fixture || !self.supports_inbox_qa() || self.inbox_qa.request.is_some() {
             return changed;
         }
@@ -1197,10 +1320,14 @@ impl State {
             Some(Request::Latest)
         } else if let Some(pending) = &qa.pending {
             generator_ready.then(|| Request::Submit(pending.request.clone()))
-        } else if self.inbox.open && supports_history && now >= qa.history.next_refresh_at {
+        } else if self.inbox.open
+            && supports_history
+            && !self.supports_inbox_threads()
+            && now >= qa.history.next_refresh_at
+        {
             Some(Request::History)
         } else {
-            if self.inbox.open && supports_history {
+            if self.inbox.open && supports_history && !self.supports_inbox_threads() {
                 tx.wake_after(Duration::from_secs_f64(qa.history.next_refresh_at - now));
             }
             qa.active().map(|turn| {
@@ -1253,17 +1380,21 @@ impl State {
             return;
         }
         let now = tx.clock();
-        let may_read_history = self.supports_inbox_qa_history();
+        let allow_threads = self.permission(Permission::ReadWorkstationActivity);
+        let may_read_history = self.supports_inbox_qa_history() && !self.supports_inbox_threads();
+        let global_reload = matches!(&reply, Reply::Latest(_));
         let qa = &mut self.inbox_qa;
         qa.request = None;
         match reply {
-            Reply::Settings(Ok(settings)) => {
+            Reply::Settings(Ok(mut settings)) => {
+                settings.supports_threads &= allow_threads;
                 if !qa.settings_loaded {
                     qa.status = None;
                 }
                 qa.apply_settings(settings, now);
             }
-            Reply::Update(Ok(settings)) => {
+            Reply::Update(Ok(mut settings)) => {
+                settings.supports_threads &= allow_threads;
                 qa.apply_settings(settings, now);
                 qa.status = None;
             }
@@ -1299,10 +1430,13 @@ impl State {
                 };
             }
             Reply::Submit(Ok(turn)) => {
+                let same_thread = qa.matches_thread(turn.thread.as_ref());
                 if let Some(origin) = qa.accept_pending(&turn) {
                     qa.adopt(Some(turn));
                     qa.retry_count = 0;
                     if origin == SubmissionOrigin::Composer
+                        && same_thread
+                        && !qa.threads.list_open
                         && self.inbox.open
                         && self.inbox.transcript_at_bottom
                     {
@@ -1318,6 +1452,7 @@ impl State {
                 if origin == Some(SubmissionOrigin::Composer)
                     && !denied(error)
                     && !matches!(error, ClientError::Status(503))
+                    && !qa.threads.list_open
                     && self.inbox.open
                     && self.inbox.transcript_at_bottom
                 {
@@ -1325,21 +1460,30 @@ impl State {
                 }
             }
             Reply::Submit(Err(_)) => {
-                qa.status = Some(QaStatus::Composer(
-                    "Checking whether the backend accepted this question…",
-                ));
+                if qa.displayed_pending().is_some() {
+                    qa.status = Some(QaStatus::Composer(
+                        "Checking whether the backend accepted this question…",
+                    ));
+                }
                 qa.resume = true;
                 qa.next_turn_at = qa.retry_after(now);
             }
             Reply::Latest(Ok(turn)) => {
                 qa.resume = false;
                 qa.retry_count = 0;
-                let had_exchange = qa.latest.is_some() || qa.pending.is_some();
+                let had_exchange = qa.primary_turn().is_some() || qa.displayed_pending().is_some();
+                let same_thread = turn
+                    .as_ref()
+                    .is_some_and(|turn| qa.matches_thread(turn.thread.as_ref()));
                 let accepted_pending = turn.as_ref().and_then(|turn| qa.accept_pending(turn));
                 if qa.pending.is_none() {
                     qa.adopt(turn);
                 }
-                if self.inbox.open && self.inbox.transcript_at_bottom && qa.latest.is_some() {
+                if self.inbox.open
+                    && self.inbox.transcript_at_bottom
+                    && same_thread
+                    && !qa.threads.list_open
+                {
                     if !had_exchange {
                         tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
                     }
@@ -1369,8 +1513,11 @@ impl State {
                 {
                     // Each page carries the cumulative draft. Apply it once per page so visual
                     // updates are bounded and a lost event or reconnect can recover the turn.
+                    let same_thread = qa.matches_thread(page.turn.thread.as_ref());
                     qa.adopt(Some(page.turn));
-                    qa.status = None;
+                    if same_thread {
+                        qa.status = None;
+                    }
                 } else {
                     qa.resume = true;
                 }
@@ -1378,9 +1525,12 @@ impl State {
                 qa.next_turn_at = now + MIN_EVENT_INTERVAL;
             }
             Reply::Cancel(Ok(turn)) => {
+                let same_thread = qa.matches_thread(turn.thread.as_ref());
                 qa.adopt(Some(turn));
-                qa.status = None;
-                if self.inbox.open {
+                if same_thread {
+                    qa.status = None;
+                }
+                if self.inbox.open && same_thread && !qa.threads.list_open {
                     if qa.trace_view.is_some() {
                         tx.focus(TRACE_BACK, true);
                     } else if self.inbox.transcript_at_bottom {
@@ -1389,7 +1539,9 @@ impl State {
                 }
             }
             Reply::Latest(Err(error)) | Reply::Events(Err(error)) | Reply::Cancel(Err(error)) => {
-                qa.status = Some(QaStatus::Composer(status_message(error)));
+                if global_reload || qa.displayed_active().is_some() {
+                    qa.status = Some(QaStatus::Composer(status_message(error)));
+                }
                 qa.resume = true;
                 qa.next_turn_at = qa.retry_after(now);
                 if denied(error) {
@@ -1482,7 +1634,8 @@ impl State {
             route.prompt.clone(),
             route.source.clone(),
         )
-        .and_then(|request| request.with_next_route(turn_id.to_owned(), route_id.to_owned()));
+        .and_then(|request| request.with_next_route(turn_id.to_owned(), route_id.to_owned()))
+        .and_then(|request| self.with_inbox_thread(request));
         let Ok(request) = request else {
             self.inbox_qa.status = Some(QaStatus::Composer(
                 "Could not prepare the question. Try again.",
@@ -1504,7 +1657,9 @@ impl State {
         // Runtime tests replace transport with an explicit admission reply.
         let simulated = cfg!(test)
             && self.fixture
-            && (origin == SubmissionOrigin::NextRoute || self.inbox_qa.explanation().is_some());
+            && (origin == SubmissionOrigin::NextRoute
+                || self.inbox_qa.explanation().is_some()
+                || self.supports_inbox_threads());
         if !dispatched && !simulated {
             return false;
         }
@@ -1532,7 +1687,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|caps| caps.features.iter().any(|feature| feature == name))
         };
-        if source.is_some_and(|source| {
+        let request = if source.is_some_and(|source| {
             source.reference.kind == ChatSourceKind::Job
                 && matches!(
                     source.origin,
@@ -1548,18 +1703,31 @@ impl State {
             request.with_inbox_notifications(self.inbox.assistant_notifications())
         } else {
             Ok(request)
+        }?;
+        self.with_inbox_thread(request)
+    }
+
+    fn with_inbox_thread(&self, request: QaTurnRequest) -> Result<QaTurnRequest, ChatInputError> {
+        match self.inbox_qa.selected_thread() {
+            Some(scope) => request.with_thread(scope.clone()),
+            None => Ok(request),
         }
     }
 
-    fn stop_inbox_question(&mut self) {
-        if !self.inbox_qa_visible()
+    fn stop_inbox_question(&mut self, turn_id: &str) {
+        if !self.inbox.open
+            || self.inbox_threads_open()
+            || !self.inbox_qa_visible()
             || !self.permission(Permission::SubmitInteractive)
             || self.inbox_qa.mutation_in_flight()
         {
             return;
         }
-        let (Some(context), Some(turn)) = (&self.registration.context, self.inbox_qa.active())
-        else {
+        let displayed = self
+            .inbox_qa
+            .displayed_active()
+            .filter(|turn| turn.turn_id == turn_id);
+        let (Some(context), Some(turn)) = (&self.registration.context, displayed) else {
             return;
         };
         let request = QaCancelRequest::new(MutationContext::new(context), turn.turn_id.clone());
@@ -2476,6 +2644,9 @@ pub(crate) fn exchange(
         return None;
     }
     let qa = &state.inbox_qa;
+    if state.inbox_threads_open() {
+        return Some(threads::library(state, kit, preferences));
+    }
     if let Some((source, origin)) = qa.explanation() {
         return Some(explanation_preview(
             source,
@@ -2486,7 +2657,7 @@ pub(crate) fn exchange(
         ));
     }
     let browsing = state.browsed_inbox_qa_turn().is_some();
-    let pending = qa.pending.as_ref().filter(|_| !browsing);
+    let pending = qa.displayed_pending().filter(|_| !browsing);
     let displayed_turn = state.displayed_inbox_qa_turn();
     if let Some(trace) = state
         .displayed_thinking_trace()
@@ -2599,7 +2770,9 @@ pub(crate) fn exchange(
         .children(
             show_arrows.then(|| history_arrow_slot(qa, HistoryDirection::Next, kit, preferences)),
         );
-    let transcript = if qa.trace_returning {
+    let transcript = if qa.threads.returning {
+        transcript_slide(transcript, 24.0, preferences)
+    } else if qa.trace_returning {
         transcript_slide(transcript, -24.0, preferences)
     } else {
         transcript
@@ -2616,6 +2789,17 @@ pub(crate) fn exchange(
 }
 
 pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -> El {
+    if state.inbox_threads_open() {
+        return rune::col()
+            .key(threads::THREADS_SCROLL)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .children(chat.map(|content| content.padding(padding)));
+    }
     let separate_view = state.displayed_trace_open() || state.inbox_qa.explanation().is_some();
     let scroll = rune::col()
         .key(crate::inbox::SCROLL)
@@ -2642,9 +2826,9 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
 
 pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
     let displayed_turn = state.displayed_inbox_qa_turn();
-    if state.inbox_qa.explanation().is_some()
-        || (displayed_turn.is_none() && state.inbox_qa.pending.is_none())
-    {
+    let has_exchange = displayed_turn.is_some() || state.inbox_qa.displayed_pending().is_some();
+    let threaded = state.supports_inbox_threads();
+    if !threaded && (state.inbox_qa.explanation().is_some() || !has_exchange) {
         return None;
     }
     let (context_label, context_usage) = if state.displayed_trace_open() {
@@ -2659,6 +2843,61 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
             displayed_turn.and_then(|turn| turn.context),
         )
     };
+    let used_previous = displayed_turn
+        .filter(|turn| turn.state.is_terminal() && turn.used_previous_exchange)
+        .map(|_| {
+            rune::text("Used previous exchange")
+                .key(PREVIOUS_EXCHANGE_USED)
+                .font(kit.ty.text_xsmall)
+                .color(kit.c.text_muted)
+                .shrink()
+                .truncate()
+        });
+    if threaded {
+        let list_open = state.inbox_threads_open();
+        let current_title = if list_open {
+            "Chat threads"
+        } else {
+            state.inbox_qa.threads.title.as_str()
+        };
+        let side_width = 92.0;
+        return Some(
+            rune::row()
+                .key(TRANSCRIPT_HEADER)
+                .w_full()
+                .min_h(32.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    rune::row()
+                        .w(side_width)
+                        .child(threads::toggle_button(state, kit)),
+                )
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .center()
+                        .child(
+                            rune::text(current_title)
+                                .key(threads::THREAD_TITLE)
+                                .role("heading")
+                                .font(kit.ty.small_medium)
+                                .color(kit.c.std_text)
+                                .shrink()
+                                .truncate(),
+                        )
+                        .children(used_previous.filter(|_| !list_open)),
+                )
+                .child(
+                    rune::row().w(side_width).justify_end().children(
+                        (!list_open && has_exchange)
+                            .then(|| context_dial(context_label, context_usage, kit)),
+                    ),
+                ),
+        );
+    }
     Some(
         rune::row()
             .key(TRANSCRIPT_HEADER)
@@ -2668,18 +2907,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> Option<El> {
             .gap(6.0)
             .center()
             .child(context_dial(context_label, context_usage, kit))
-            .children(
-                displayed_turn
-                    .filter(|turn| turn.state.is_terminal() && turn.used_previous_exchange)
-                    .map(|_| {
-                        rune::text("Used previous exchange")
-                            .key(PREVIOUS_EXCHANGE_USED)
-                            .font(kit.ty.text_xsmall)
-                            .color(kit.c.text_muted)
-                            .shrink()
-                            .truncate()
-                    }),
-            ),
+            .children(used_previous),
     )
 }
 
@@ -2688,11 +2916,11 @@ pub(crate) fn transcript_footer(
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> Option<El> {
-    if state.inbox_qa.explanation().is_some() {
+    if state.inbox_threads_open() || state.inbox_qa.explanation().is_some() {
         return None;
     }
     let displayed_turn = state.displayed_inbox_qa_turn();
-    let has_exchange = displayed_turn.is_some() || state.inbox_qa.pending.is_some();
+    let has_exchange = displayed_turn.is_some() || state.inbox_qa.displayed_pending().is_some();
     let attachment = source_control(state, kit, preferences);
     if !has_exchange && attachment.is_none() {
         return None;
@@ -2734,8 +2962,7 @@ pub(crate) fn transcript_footer(
 }
 
 pub(crate) fn footer(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
-    state
-        .is_local_backend()
+    (state.is_local_backend() && !state.inbox_threads_open())
         .then(|| footer_content(state, kit, preferences))
 }
 
@@ -2758,7 +2985,8 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     if let Some(status) = qa.status.map(QaStatus::message) {
         content = content.child(hint(status, kit).role("status"));
     }
-    if !ready && qa.active().is_none() {
+    content = content.children(threads::conversation_status(state, kit));
+    if !ready && qa.displayed_active().is_none() {
         return footer_layer(content, preferences);
     }
     if !state.permission(Permission::SubmitInteractive) {
@@ -2798,12 +3026,13 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .grow(1.0)
         .shrink()
         .min_w(0.0);
-    let command = if qa.active().is_some() {
+    let command = if let Some(turn) = qa.displayed_active() {
+        let turn_id = turn.turn_id.clone();
         ActionButton::new("Stop")
             .key("inbox-qa-stop")
             .finish(MetalFinish::Gunmetal)
             .disabled(qa.mutation_in_flight())
-            .on_press(State::stop_inbox_question)
+            .on_press(move |state| state.stop_inbox_question(&turn_id))
             .build(kit, preferences, None)
     } else {
         ActionButton::new("Send")
@@ -2819,7 +3048,10 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .center_y()
         .child(input)
         .child(command);
-    if qa.active().is_some() && state.browsed_inbox_qa_turn().is_some() {
+    if qa.active().is_some() && qa.displayed_active().is_none() {
+        content =
+            content.child(hint("An answer is running in another thread.", kit).role("status"));
+    } else if qa.displayed_active().is_some() && state.browsed_inbox_qa_turn().is_some() {
         content = content.child(hint("A newer exchange is running.", kit).role("status"));
     }
     footer_layer(content.child(message_row), preferences)
@@ -2839,7 +3071,9 @@ fn remove_source_button(kind: ChatSourceKind, label: &str, disabled: bool, kit: 
 fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
     let ready = state.inbox_generator_ready();
     let qa = &state.inbox_qa;
-    if !state.permission(Permission::SubmitInteractive) || (!ready && qa.active().is_none()) {
+    if !state.permission(Permission::SubmitInteractive)
+        || (!ready && qa.displayed_active().is_none())
+    {
         return None;
     }
     let disabled = !ready || qa.composer_submission_pending();
@@ -2889,11 +3123,16 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
             .help(format!("Attach evidence: {}", current.label))
             .disabled(disabled)
             .on_press_tx(move |state: &mut State, tx| {
-                state.inbox_qa.source = Some(SelectedSource {
+                let selected = SelectedSource {
                     reference: source.clone(),
                     title: current.label.clone(),
                     origin: SourceOrigin::Selection,
-                });
+                };
+                if state.supports_inbox_threads() {
+                    state.open_inbox_source_thread(selected, tx);
+                    return;
+                }
+                state.inbox_qa.source = Some(selected);
                 tx.focus(COMPOSER, tx.focus_visible());
             })
             .build(kit)
@@ -5176,6 +5415,21 @@ mod tests {
         const EXPIRED: &str = "Workstation data expired. Ask again.";
         const WORKER_FAILED: &str = "Embedded inference worker could not start";
         const SEND: &str = "inbox-qa-send";
+        let assert_visible_exchange = |runtime: &Runtime<State>| {
+            let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
+            let notifications = runtime
+                .presented(crate::inbox::NOTIFICATIONS_SCROLL)
+                .unwrap()
+                .0;
+            assert!(notifications[3] > 0.0);
+            for key in [QUESTION_ROW, ANSWER_ROW] {
+                let row = runtime.presented(key).unwrap().0;
+                assert!(
+                    row[1] >= scroll[1] - 0.5 && row[1] + row[3] <= scroll[1] + scroll[3] + 0.5,
+                    "exchange row {key} {row:?} is clipped by transcript {scroll:?}"
+                );
+            }
+        };
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = qa_drawer(size, Some(turn(QaTurnState::Answered, 3)));
             let ready = model_settings(QaGeneratorPreference::Gpt2Small, 2, 1);
@@ -5219,6 +5473,7 @@ mod tests {
                 submitted.question.clone(),
             );
             writing.cursor = 2;
+            writing.accepted_at = Some(1_767_225_600);
             writing.state = QaTurnState::Running;
             writing.stage = Some(QaTurnStage::Writing);
             receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(writing.clone())));
@@ -5239,6 +5494,7 @@ mod tests {
             expired.state = QaTurnState::InsufficientContext;
             expired.stage = None;
             expired.limitation = Some(QaTurnLimitation::ObservationExpired);
+            expired.completed_at = Some(1_767_225_605);
             expired.response_time_ms = Some(5_000);
             receive_fixture_qa_reply(
                 &mut runtime,
@@ -5262,6 +5518,7 @@ mod tests {
             assert_eq!(accessibility_nodes_with_key(&tree, DETAILS_TOGGLE), 1);
             assert!(runtime.find(RETRY_QUESTION).is_none());
             assert!(runtime.find(SOURCES_TOGGLE).is_none());
+            assert_visible_exchange(&runtime);
 
             let mut recovered = ready;
             recovered.revision = failed.revision + 1;
@@ -5271,6 +5528,7 @@ mod tests {
             runtime.frame(0.25);
             assert!(runtime.accessibility_json().to_string().contains(EXPIRED));
             assert!(runtime.find(RETRY_QUESTION).is_some());
+            assert_visible_exchange(&runtime);
 
             runtime.update(|_, tx| tx.focus(COMPOSER, true));
             runtime.frame(0.25);
@@ -5289,10 +5547,10 @@ mod tests {
             assert!(runtime.state.inbox_qa.draft.focused);
             assert!(runtime.state.inbox_qa.pending.is_none());
             assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
-            assert!(runtime
-                .accessibility_json()
-                .to_string()
-                .contains("Attached evidence: Job · Actor catalog seed job"));
+            assert!(runtime.accessibility_json().to_string().contains(&format!(
+                "Attached evidence: Job · {}",
+                fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job")
+            )));
             press_disclosure(&mut runtime, SEND, 0.25);
             let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
             assert_ne!(retry.request_id, submitted.request_id);
@@ -5419,6 +5677,179 @@ mod tests {
                 qa.source.as_ref().map(|attachment| &attachment.reference),
                 new_attachment.as_ref()
             );
+        }
+    }
+
+    #[test]
+    fn inbox_threads_open_sources_and_keep_live_work_in_its_original_thread() {
+        use fleetworks_contracts::chat::QaThread;
+
+        const ASK: &str = "inbox-item-1-explain";
+        const GENERAL: &str = "inbox-qa-thread-general";
+        const JOB: &str = "inbox-qa-thread-job-fixture-actor-seed-progress";
+        const STOP: &str = "inbox-qa-stop";
+        const SEND: &str = "inbox-qa-send";
+        const REPLY_TEXT: &str = "This Actor Seed thread has its own reply.";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let source =
+                ChatSourceReference::new(ChatSourceKind::Job, "fixture-actor-seed-progress".into())
+                    .unwrap();
+            let scope = QaThreadScope::Source {
+                source: source.clone(),
+            };
+            let title =
+                fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job");
+            let mut runtime = qa_drawer(size, None);
+            runtime.update(|state, _| {
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+                state.inbox = crate::inbox::Inbox::default();
+                state.fixture_show_triage_actor_seed_notice();
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .extend([
+                        QA_TRIAGE_FEATURE.into(),
+                        QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
+                    ]);
+                state.seed_inbox_threads_fixture(
+                    vec![QaThread::new(
+                        scope.clone(),
+                        title.clone(),
+                        1_767_225_630_000,
+                    )],
+                    vec![],
+                    QaThreadScope::General,
+                );
+                state.inbox_qa.draft = TextEdit::new("A draft from General");
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, ASK, 0.25);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(runtime.state.inbox_qa.draft.text.is_empty());
+            assert!(runtime.accessibility_json().to_string().contains(&title));
+            runtime.key(KeyEvent {
+                key: Key::Text("How far along is this job?".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, SEND, 0.25);
+            let request = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .unwrap()
+                .request
+                .clone();
+            assert_eq!(request.thread.as_ref(), Some(&scope));
+            assert_eq!(request.source.as_ref(), Some(&source));
+            assert!(request.job_notification);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+
+            press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
+            assert!(runtime.find("inbox-qa-threads").is_some());
+            assert!(runtime.find(COMPOSER).is_none());
+            press_disclosure(&mut runtime, GENERAL, 0.25);
+            assert!(runtime.find(QUESTION_ROW).is_none());
+            runtime.key(KeyEvent {
+                key: Key::Text("A separate General question".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+
+            let mut writing = QaTurn::queued(
+                "fixture-job-thread-turn".into(),
+                request.request_id.clone(),
+                request.question.clone(),
+            );
+            writing.thread = Some(scope.clone());
+            writing.state = QaTurnState::Running;
+            writing.stage = Some(QaTurnStage::Writing);
+            writing.cursor = 2;
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(writing.clone())));
+            runtime.frame(0.25);
+            assert_eq!(
+                runtime.state.inbox_qa.draft.text,
+                "A separate General question"
+            );
+            assert!(runtime.find(STOP).is_none());
+            assert!(!runtime.state.can_send_inbox_qa());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("another thread"));
+
+            press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
+            press_disclosure(&mut runtime, JOB, 0.25);
+            assert!(runtime.find(STOP).is_some());
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert_eq!(
+                runtime
+                    .state
+                    .inbox_qa
+                    .source
+                    .as_ref()
+                    .map(|source| &source.reference),
+                Some(&source)
+            );
+            let mut answered = writing;
+            answered.state = QaTurnState::Answered;
+            answered.stage = None;
+            answered.cursor = 3;
+            answered.reply = Some(REPLY_TEXT.into());
+            answered.context = Some(QaContextUsage::new(480, 168, 1));
+            receive_fixture_qa_reply(
+                &mut runtime,
+                Reply::Events(Ok(QaEventPage::new(answered, vec![], false))),
+            );
+            runtime.frame(0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(REPLY_TEXT));
+            let header = runtime.presented(TRANSCRIPT_HEADER).unwrap().0;
+            let toggle = runtime.presented(threads::THREAD_TOGGLE).unwrap().0;
+            let centered = runtime.presented(threads::THREAD_TITLE).unwrap().0;
+            let context = runtime.presented(CONTEXT_DIAL).unwrap().0;
+            let header_midpoint = header[0] + header[2] * 0.5;
+            assert!((centered[0] + centered[2] * 0.5 - header_midpoint).abs() < 1.0);
+            assert!(toggle[0] + toggle[2] < header_midpoint && context[0] > header_midpoint);
+            press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            assert!(runtime.state.inbox.open);
+            assert!(!runtime.state.inbox_threads_open());
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(REPLY_TEXT));
+
+            press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
+            press_disclosure(&mut runtime, GENERAL, 0.25);
+            assert!(!runtime
+                .accessibility_json()
+                .to_string()
+                .contains(REPLY_TEXT));
+            let question = "What is the difference between cats and dogs?";
+            let general = runtime
+                .state
+                .inbox_question_request(
+                    "fixture-general-thread-request".into(),
+                    runtime.state.registration.context.as_ref().unwrap(),
+                    question,
+                )
+                .unwrap();
+            assert_eq!(general.thread, Some(QaThreadScope::General));
+            assert!(general.source.is_none());
+            assert!(!general.job_notification);
         }
     }
 

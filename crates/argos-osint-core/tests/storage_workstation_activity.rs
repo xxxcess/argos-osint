@@ -21,6 +21,7 @@ use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurnRequest;
 use fleetworks_contracts::chat::QaTurnState;
 use fleetworks_contracts::context::ActivityScope;
@@ -446,6 +447,125 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
     requesters.sort();
     expected.sort();
     assert_eq!(requesters, expected);
+}
+
+#[tokio::test]
+async fn qa_job_thread_anchor_stays_private_when_the_question_ignores_its_attachment() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_private_thread").await;
+    let first = register(&repo, "node-a", "research").await;
+    let other = register(&repo, "node-b", "analysis").await;
+    associate(&repo, &first, "thread-job", "original", "task").await;
+    let actor_for = |context: &RegisteredContext| {
+        qa::Actor::new(
+            "scope-a".into(),
+            "fixture-native".into(),
+            "fixture-access".into(),
+            context.clone(),
+        )
+    };
+    let actor = actor_for(&first);
+    let stranger = actor_for(&other);
+    let setting = qa::set(&repo, &actor, 0, true).await.unwrap();
+    let source = ChatSourceReference::new(ChatSourceKind::Job, "thread-job".into()).unwrap();
+    let thread = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    assert_eq!(thread.scope.source(), Some(&source));
+    assert!(qa::threads::history(&repo, &actor, &thread.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(qa::threads::list(&repo, &stranger)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        qa::threads::open(&repo, &stranger, &source).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let request = QaTurnRequest::new(
+        "anchored-standalone".into(),
+        MutationContext::new(&first),
+        "What is the capital of Japan?".into(),
+        Some(source.clone()),
+    )
+    .unwrap()
+    .with_thread(thread.scope.clone())
+    .unwrap();
+    ready_qa_replica(&repo, setting.generation).await;
+    let id = qa::accepted_turn_id(&actor, &request, setting.history_generation).unwrap();
+    let mut worker = QaWorkerRequest::new(id.clone(), id, request.question.clone(), Vec::new());
+    worker.dialogue = Some(QaWorkerDialogue {
+        kind: QaDialogueKind::General,
+        history: Vec::new(),
+    });
+    let evidence = qa::FrozenEvidence {
+        request: worker,
+        sources: Vec::new(),
+        sampled_at_ms: Utc::now().timestamp_millis(),
+    };
+    let metadata = || qa::AdmissionMetadata {
+        subject: None,
+        observation: None,
+        related_activity: None,
+        status_check_tally: None,
+        used_previous_exchange: false,
+        response_started_at_ms: None,
+        conversation: Default::default(),
+    };
+    let queued = qa::admit(
+        &repo,
+        &actor,
+        &request,
+        evidence.clone(),
+        metadata(),
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    let canceled = qa::cancel(&repo, &actor, &queued.turn_id).await.unwrap();
+    assert_eq!(canceled.state, QaTurnState::Canceled);
+    assert_eq!(
+        qa::threads::history(&repo, &actor, &thread.scope)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(qa::history(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::threads::history(&repo, &actor, &QaThreadScope::General)
+        .await
+        .unwrap()
+        .is_empty());
+    let mut changed = request.clone();
+    changed.thread = None;
+    assert!(matches!(
+        qa::replay(&repo, &actor, &changed).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:id_conflict"
+    ));
+
+    associate(&repo, &other, "thread-job", "reuse-other-node", "task").await;
+    assert!(qa::threads::list(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(matches!(
+        qa::threads::history(&repo, &actor, &thread.scope).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::cancel(&repo, &actor, &queued.turn_id).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::replay(&repo, &actor, &request).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let mut pending = request;
+    pending.request_id = "private-anchor-race".into();
+    assert!(matches!(
+        qa::admit(&repo, &actor, &pending, evidence, metadata(), setting.generation).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
 }
 
 #[tokio::test]

@@ -38,8 +38,10 @@ use crate::capabilities::Capabilities;
 use crate::chat::ChatTurnRequest;
 use crate::chat::QaCancelRequest;
 use crate::chat::QaEventQuery;
+use crate::chat::QaOpenThreadRequest;
 use crate::chat::QaRelatedActivityRequest;
 use crate::chat::QaSettingsUpdate;
+use crate::chat::QaThreadScope;
 use crate::chat::QaTurnRequest;
 use crate::chat::CHAT_TURNS_PATH;
 use crate::chat::QA_CANCEL_PATH;
@@ -48,6 +50,8 @@ use crate::chat::QA_HISTORY_PATH;
 use crate::chat::QA_LATEST_PATH;
 use crate::chat::QA_RELATED_ACTIVITY_PATH;
 use crate::chat::QA_SETTINGS_PATH;
+use crate::chat::QA_THREADS_PATH;
+use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
 use crate::classifier_activation::ActivationRequest;
 use crate::classifier_activation::ACTIVATION_PATH;
@@ -737,6 +741,9 @@ pub enum IpcOperation {
     QaRelatedActivity(QaRelatedActivityRequest),
     QaLatest,
     QaHistory,
+    QaThreads,
+    QaOpenThread(QaOpenThreadRequest),
+    QaThreadHistory(QaThreadScope),
     QaEvents(QaEventQuery),
     QaCancel(QaCancelRequest),
     ModelRoleSet(ModelRoleSetRequest),
@@ -830,6 +837,9 @@ impl fmt::Debug for IpcOperation {
             Self::QaRelatedActivity(_) => f.write_str("QaRelatedActivity(..)"),
             Self::QaLatest => f.write_str("QaLatest"),
             Self::QaHistory => f.write_str("QaHistory"),
+            Self::QaThreads => f.write_str("QaThreads"),
+            Self::QaOpenThread(_) => f.write_str("QaOpenThread(..)"),
+            Self::QaThreadHistory(_) => f.write_str("QaThreadHistory(..)"),
             Self::QaEvents(_) => f.write_str("QaEvents(..)"),
             Self::QaCancel(_) => f.write_str("QaCancel(..)"),
             Self::ModelRoleSet(r) => f.debug_tuple("ModelRoleSet").field(r).finish(),
@@ -976,6 +986,9 @@ impl IpcOperation {
             Self::QaRelatedActivity(_) => "qa_related_activity",
             Self::QaLatest => "qa_latest",
             Self::QaHistory => "qa_history",
+            Self::QaThreads => "qa_threads",
+            Self::QaOpenThread(_) => "qa_open_thread",
+            Self::QaThreadHistory(_) => "qa_thread_history",
             Self::QaEvents(_) => "qa_events",
             Self::QaCancel(_) => "qa_cancel",
             Self::ModelRoleSet(_) => "model_role_set",
@@ -1042,6 +1055,9 @@ impl IpcOperation {
             Self::QaRelatedActivity(_) => (IpcMethod::Post, QA_RELATED_ACTIVITY_PATH),
             Self::QaLatest => (IpcMethod::Get, QA_LATEST_PATH),
             Self::QaHistory => (IpcMethod::Get, QA_HISTORY_PATH),
+            Self::QaThreads => (IpcMethod::Get, QA_THREADS_PATH),
+            Self::QaOpenThread(_) => (IpcMethod::Post, QA_THREADS_PATH),
+            Self::QaThreadHistory(_) => (IpcMethod::Post, QA_THREAD_HISTORY_PATH),
             Self::QaEvents(_) => (IpcMethod::Get, QA_EVENTS_PATH),
             Self::QaCancel(_) => (IpcMethod::Post, QA_CANCEL_PATH),
             Self::ModelRoleSet(_) => (IpcMethod::Post, MODELS_DEFAULTS_SET_PATH),
@@ -1071,6 +1087,7 @@ impl IpcOperation {
             QA_SETTINGS_PATH => Ok(Self::QaSettings),
             QA_LATEST_PATH => Ok(Self::QaLatest),
             QA_HISTORY_PATH => Ok(Self::QaHistory),
+            QA_THREADS_PATH => Ok(Self::QaThreads),
             _ => Err(ClientError::InvalidRoute),
         }
     }
@@ -1140,6 +1157,8 @@ impl IpcOperation {
             QA_SETTINGS_PATH => decode_body(body_bytes).map(Self::QaSettingsUpdate),
             QA_TURNS_PATH => decode_body(body_bytes).map(Self::QaTurnSubmit),
             QA_RELATED_ACTIVITY_PATH => decode_body(body_bytes).map(Self::QaRelatedActivity),
+            QA_THREADS_PATH => decode_body(body_bytes).map(Self::QaOpenThread),
+            QA_THREAD_HISTORY_PATH => decode_body(body_bytes).map(Self::QaThreadHistory),
             QA_CANCEL_PATH => decode_body(body_bytes).map(Self::QaCancel),
             MODELS_DEFAULTS_SET_PATH => decode_body(body_bytes).map(Self::ModelRoleSet),
             PROFILE_ACCOUNTS_UPSERT_PATH => decode_body(body_bytes).map(Self::ProfileAccountUpsert),
@@ -2836,6 +2855,33 @@ mod tests {
     }
 
     #[test]
+    fn inbox_thread_posts_preserve_the_typed_source() {
+        let source = crate::chat::ChatSourceReference::new(
+            crate::chat::ChatSourceKind::Job,
+            "fixture-job".into(),
+        )
+        .unwrap();
+        let open = QaOpenThreadRequest::new(source.clone()).unwrap();
+        let scope = QaThreadScope::Source { source };
+        for (route, body, expected) in [
+            (
+                QA_THREADS_PATH,
+                serde_json::to_vec(&open).unwrap(),
+                IpcOperation::QaOpenThread(open),
+            ),
+            (
+                QA_THREAD_HISTORY_PATH,
+                serde_json::to_vec(&scope).unwrap(),
+                IpcOperation::QaThreadHistory(scope),
+            ),
+        ] {
+            let op = IpcOperation::from_post_bytes(route, &body).unwrap();
+            assert_eq!(op, expected);
+            assert_eq!(op.into_typed_route(), (IpcMethod::Post, route));
+        }
+    }
+
+    #[test]
     fn route_mappings_cover_supported_routes_and_reject_unknown_routes() {
         for route in [
             READY_PATH,
@@ -2847,6 +2893,7 @@ mod tests {
             MODELS_DEFAULTS_PATH,
             PROFILE_PATH,
             QA_HISTORY_PATH,
+            QA_THREADS_PATH,
         ] {
             let op = IpcOperation::from_get(route).unwrap();
             assert_eq!(op.into_typed_route(), (IpcMethod::Get, route));

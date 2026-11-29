@@ -748,6 +748,7 @@ pub(super) fn generate(
 
 pub(super) fn think(
     generator: &Generator,
+    target: QaModelTarget,
     request: &QaWorkerRequest,
     profile: QaInferenceProfile,
     stopping: &AtomicBool,
@@ -755,7 +756,10 @@ pub(super) fn think(
     let Model::Gpt2(model) = &generator.model else {
         return Err(anyhow!("QA Thinking requires a GPT-2 checkpoint"));
     };
-    thinking::generate(model, request, profile, stopping)
+    let positions = target
+        .position_tokens()
+        .ok_or_else(|| anyhow!("QA Thinking requires a positional model"))?;
+    thinking::generate(model, request, profile, positions, stopping)
 }
 
 fn recalls_latest_assistant_reply(request: &DecodeRequest<'_>) -> bool {
@@ -1099,8 +1103,10 @@ fn decode_gpt2(
     let operational = request.dialogue.kind == QaDialogueKind::Operational;
     let mut max = request.window_tokens;
     if let Some(writing) = request.writing {
-        request.window_tokens = writing.thinking.profile.writing_input_target;
-        max = writing.thinking.profile.writing_input_max;
+        let profile = writing.thinking.profile;
+        profile.validate_for_model(request.target)?;
+        request.window_tokens = profile.writing_input_target;
+        max = profile.writing_input_max;
     }
     let mut prepared = prepare_input(tokenizer, option_labels, &request, request.window_tokens)?;
     if !matches!(prepared, PreparedInput::Ready(..)) && request.window_tokens < max {

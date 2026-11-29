@@ -1,5 +1,7 @@
 //! Transactional Inbox state. Model processes never receive this repository.
 
+pub mod threads;
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::time::Duration;
@@ -21,6 +23,7 @@ use fleetworks_contracts::chat::QaNextRoute;
 use fleetworks_contracts::chat::QaNextSelection;
 use fleetworks_contracts::chat::QaRelatedActivity;
 use fleetworks_contracts::chat::QaThinkingTrace;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnNotice;
@@ -43,13 +46,11 @@ use fleetworks_contracts::qa_worker::QaGuidance;
 use fleetworks_contracts::qa_worker::QaWorkerPlan;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use fleetworks_contracts::qa_worker::QaWorkerThinking;
-use fleetworks_contracts::qa_worker::QA_GPT2_POSITIONS;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_HISTORY;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_MESSAGE_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_EVENTS;
 use fleetworks_contracts::qa_worker::QA_REPORTED_INBOX_PREFIX;
-use fleetworks_contracts::qa_worker::QA_WRITING_OUTPUT_TOKENS;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde::Serialize;
@@ -106,6 +107,17 @@ DEFINE FIELD IF NOT EXISTS lease_until ON inbox_qa_replica TYPE int;
 DEFINE FIELD IF NOT EXISTS ready ON inbox_qa_replica TYPE bool DEFAULT false;
 DEFINE INDEX IF NOT EXISTS inbox_qa_replica_ready ON inbox_qa_replica FIELDS generation, lease_until;
 DEFINE INDEX IF NOT EXISTS inbox_qa_replica_owner ON inbox_qa_replica FIELDS owner;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS owner ON inbox_qa_thread TYPE string;
+DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_thread TYPE int;
+DEFINE FIELD IF NOT EXISTS scope ON inbox_qa_thread TYPE string;
+DEFINE FIELD IF NOT EXISTS updated_at ON inbox_qa_thread TYPE int;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_owner ON inbox_qa_thread FIELDS owner, generation, updated_at;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread_turn SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS thread ON inbox_qa_thread_turn TYPE record<inbox_qa_thread>;
+DEFINE FIELD IF NOT EXISTS completed_at ON inbox_qa_thread_turn TYPE int;
+DEFINE FIELD IF NOT EXISTS payload ON inbox_qa_thread_turn TYPE string;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_turn_completed ON inbox_qa_thread_turn FIELDS thread, completed_at;
 DEFINE TABLE IF NOT EXISTS inbox_qa_exchange SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS owner ON inbox_qa_exchange TYPE string;
@@ -114,7 +126,9 @@ DEFINE FIELD IF NOT EXISTS active ON inbox_qa_exchange TYPE bool;
 DEFINE FIELD IF NOT EXISTS accepted_at ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS completed_at ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS payload ON inbox_qa_exchange TYPE string;
+DEFINE FIELD IF NOT EXISTS thread ON inbox_qa_exchange TYPE option<record<inbox_qa_thread>>;
 DEFINE INDEX IF NOT EXISTS inbox_qa_owner ON inbox_qa_exchange FIELDS owner, accepted_at;
+DEFINE INDEX IF NOT EXISTS inbox_qa_exchange_thread ON inbox_qa_exchange FIELDS owner, generation, thread, completed_at;
 DEFINE INDEX IF NOT EXISTS inbox_qa_active ON inbox_qa_exchange FIELDS active, generation;
 DEFINE INDEX IF NOT EXISTS inbox_qa_workstation ON inbox_qa_exchange FIELDS workstation, active;
 DEFINE INDEX IF NOT EXISTS inbox_qa_expiry ON inbox_qa_exchange FIELDS completed_at;
@@ -588,6 +602,7 @@ impl Exchange {
             .map(|source| &source.reference);
         self.subject()
             .into_iter()
+            .chain(self.turn.thread.as_ref().and_then(QaThreadScope::source))
             .chain(frozen)
             .chain(self.turn.findings.iter().map(|finding| &finding.source))
             .chain(&self.thinking_sources)
@@ -629,16 +644,23 @@ async fn private_subjects_visible_in<'a>(
     Ok(visible_private_subjects_in(tx, actor, jobs).await?.len() == ids.len())
 }
 
+#[derive(SurrealValue)]
+struct PrivateSubject {
+    job_id: String,
+    operation: String,
+    title: String,
+}
+
 async fn visible_private_subjects_in(
     tx: &Tx,
     actor: &Actor,
     subjects: Vec<RecordId>,
-) -> Result<Vec<String>, TxError> {
+) -> Result<Vec<PrivateSubject>, TxError> {
     if subjects.is_empty() {
         return Ok(Vec::new());
     }
     let query = format!(
-        "SELECT VALUE record::id(id) FROM $subjects WHERE kind != 'service' AND {} AND ({}) AND ({})",
+        "SELECT record::id(id) AS job_id, operation, title FROM $subjects WHERE kind != 'service' AND {} AND ({}) AND ({})",
         jobs_view::ELIGIBLE,
         jobs_view::activity_membership(),
         jobs_view::activity_private()
@@ -950,7 +972,7 @@ pub async fn update(
                 "SELECT VALUE record::id(id) FROM inbox_qa_exchange LIMIT $limit;",
             ).bind(("limit", MAX_RETAINED))).await?;
             retire_in(&tx, jobs::take::<Vec<String>>(&mut reply, 0)?).await?;
-            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
+            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_thread_turn RETURN NONE; DELETE inbox_qa_thread RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
         } else if generator_changed {
             seal_replaced_generator_in(&tx).await?;
         }
@@ -1146,6 +1168,7 @@ async fn exchange_in(tx: &Tx, turn_id: &str) -> Result<Option<ExchangeRow>, TxEr
 
 fn matching_request(existing: &Exchange, request: &QaTurnRequest) -> bool {
     existing.turn.question == request.question
+        && existing.turn.thread == request.thread
         && existing.source == request.source
         && existing.job_notification == request.job_notification
         && existing.next_selection == request.next_route
@@ -1163,6 +1186,7 @@ pub async fn replay(
         let key = &key;
         async move {
             actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
             let state = settings_in(&tx).await?;
             if !state.enabled {
                 return Err(abort("off"));
@@ -1185,7 +1209,7 @@ pub async fn replay(
                 return Err(abort("id_conflict"));
             }
             exchange.hide_fenced_additions(actor);
-            if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Err(abort("missing"));
             }
             Ok(Some(exchange.turn))
@@ -1209,6 +1233,7 @@ pub async fn verify_next_route(
         let owner = &owner;
         async move {
             actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
             let setting = settings_in(&tx).await?;
             if !setting.enabled {
                 return Err(abort("off"));
@@ -1247,6 +1272,7 @@ async fn verify_next_route_in(
         })
     });
     if !route_matches
+        || exchange.turn.thread != request.thread
         || !exchange.actor.context.same_request_context(&actor.context)
         || exchange.turn.findings.is_empty()
         || retained_generated_reply(&exchange.turn).is_none()
@@ -1298,17 +1324,22 @@ async fn recent_completed_in(
     generation: i64,
     now: i64,
     limit: i64,
+    scope: Option<&QaThreadScope>,
 ) -> Result<Vec<ExchangeRow>, TxError> {
+    let thread = scope
+        .map(|scope| threads::record_id(owner, generation, scope))
+        .transpose()?;
     let mut reply = jobs::run(
         tx,
         tx.query(
             "SELECT generation,owner,active,accepted_at,completed_at,payload FROM inbox_qa_exchange
          WHERE owner=$owner AND generation=$generation AND active=false AND completed_at>$cutoff
-            AND payload!=''
+            AND thread=$thread AND payload!=''
          ORDER BY completed_at DESC, accepted_at DESC, id DESC LIMIT $limit;",
         )
         .bind(("owner", owner.to_owned()))
         .bind(("generation", generation))
+        .bind(("thread", thread))
         .bind(("cutoff", now - EXCHANGE_TTL_MS))
         .bind(("limit", limit)),
     )
@@ -1320,7 +1351,8 @@ fn retained_generated_reply(turn: &QaTurn) -> Option<&str> {
     // Earlier verified workers recorded usage before model metadata was added.
     let model_used = turn.context.is_some_and(|usage| {
         if let Some(output_tokens) = turn.writing_output_tokens {
-            turn.model_target.is_some_and(is_gpt2) && bounded_writing_usage(usage, output_tokens)
+            turn.model_target
+                .is_some_and(|target| bounded_writing_usage(target, usage, output_tokens))
         } else {
             usage.model_windows > 0
                 && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
@@ -1337,15 +1369,12 @@ fn retained_generated_reply(turn: &QaTurn) -> Option<&str> {
         .filter(|reply| valid_dialogue_reply(reply))
 }
 
-fn is_gpt2(target: QaModelTarget) -> bool {
-    matches!(target, QaModelTarget::Gpt2Small | QaModelTarget::Gpt2Medium)
-}
-
-fn bounded_writing_usage(usage: QaContextUsage, output_tokens: u16) -> bool {
-    usage.model_windows == 1
+fn bounded_writing_usage(target: QaModelTarget, usage: QaContextUsage, output_tokens: u16) -> bool {
+    target.is_gpt2()
+        && usage.model_windows == 1
         && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
-        && (1..=QA_WRITING_OUTPUT_TOKENS).contains(&output_tokens)
-        && usage.window_tokens < QA_GPT2_POSITIONS - QA_WRITING_OUTPUT_TOKENS
+        && (1..=target.output_tokens()).contains(&output_tokens)
+        && usage.window_tokens <= target.input_tokens()
 }
 
 async fn recent_dialogue_in(
@@ -1354,18 +1383,25 @@ async fn recent_dialogue_in(
     owner: &str,
     generation: i64,
     now: i64,
+    scope: Option<&QaThreadScope>,
 ) -> Result<Vec<QaDialogueExchange>, TxError> {
-    let retained = recent_completed_in(tx, owner, generation, now, MAX_PER_REGISTRATION).await?;
+    if scope == Some(&QaThreadScope::General) {
+        return Ok(Vec::new());
+    }
+    let retained =
+        recent_completed_in(tx, owner, generation, now, MAX_PER_REGISTRATION, scope).await?;
     let mut history = Vec::with_capacity(QA_MAX_DIALOGUE_HISTORY);
     for row in retained {
         let exchange = row.decode()?;
-        // Keep private job and cycle observations outside the model history.
         if !exchange.actor.context.same_request_context(&actor.context)
             || exchange.subject().is_some_and(private_subject)
             || exchange.turn.findings.iter().any(|finding| {
                 private_subject(&finding.source) || finding.source.kind == ChatSourceKind::JobCount
             })
+            || scope.is_some()
+                && !private_subjects_visible_in(tx, actor, exchange.private_subject_ids()).await?
         {
+            // Keep private job and cycle observations outside generic model recall.
             continue;
         }
         let Some(reply) = retained_generated_reply(&exchange.turn) else {
@@ -1399,6 +1435,7 @@ pub async fn admit(
         let metadata = &metadata;
         async move {
             actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
             let state = settings_in(&tx).await?;
             if !state.enabled || state.generation != expected_generation {
                 return Err(abort("off"));
@@ -1418,7 +1455,7 @@ pub async fn admit(
                     return Err(abort("id_conflict"));
                 }
                 exchange.hide_fenced_additions(actor);
-                if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
+                if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                     return Err(abort("missing"));
                 }
                 return Ok(exchange.turn);
@@ -1433,6 +1470,7 @@ pub async fn admit(
             let private_sources = metadata
                 .subject
                 .iter()
+                .chain(request.thread.as_ref().and_then(QaThreadScope::source))
                 .chain(evidence.sources.iter().map(|source| &source.reference))
                 .filter(|source| private_subject(source))
                 .map(|source| source.id.as_str())
@@ -1476,17 +1514,33 @@ pub async fn admit(
                 return Err(abort("busy"));
             }
             let mut frozen = evidence.clone();
+            let general = request.thread.as_ref() == Some(&QaThreadScope::General);
+            if general {
+                if frozen.sources.iter().any(|source| {
+                    source.provenance == Some(QaEvidenceProvenance::PreviousObservation)
+                }) {
+                    return Err(abort("invalid_part"));
+                }
+                frozen.request.previous_exchange = None;
+            }
             let dialogue = frozen.request.dialogue.as_mut().ok_or_else(|| abort("invalid_part"))?;
+            if general {
+                dialogue.history.clear();
+            }
             if dialogue.kind == QaDialogueKind::Operational {
                 // The snapshot already resolves the approved subject and comparison.
                 frozen.request.question = request.question.clone();
             } else if dialogue.kind == QaDialogueKind::Recall {
-                dialogue.history = recent_dialogue_in(&tx, actor, key, generation, timestamp).await?;
+                dialogue.history = recent_dialogue_in(&tx, actor, key, generation, timestamp, request.thread.as_ref()).await?;
                 if dialogue.history.is_empty() {
                     dialogue.kind = QaDialogueKind::Clarification;
                 }
             }
             frozen.request.validate().map_err(|_| abort("invalid_part"))?;
+            let thread = match request.thread.as_ref() {
+                Some(scope) => Some(threads::reserve_in(&tx, key, generation, scope).await?.0),
+                None => None,
+            };
             if owner_retained >= MAX_PER_REGISTRATION {
                 let mut oldest = jobs::run(&tx, tx.query(
                     "SELECT VALUE record::id(id) FROM inbox_qa_exchange
@@ -1530,15 +1584,17 @@ pub async fn admit(
                 plan: None,
                 thinking_sources: Vec::new(),
             };
+            exchange.turn.thread.clone_from(&request.thread);
             exchange.turn.accepted_at = Some(timestamp.div_euclid(1_000));
-            exchange.turn.used_previous_exchange = metadata.used_previous_exchange;
+            exchange.turn.used_previous_exchange = !general && metadata.used_previous_exchange;
             exchange.turn.related_activity = metadata.related_activity.clone();
             let payload = serde_json::to_string(&exchange).map_err(|_| abort("invalid_store"))?;
             jobs::run(&tx, tx.query(
-                "CREATE $turn SET generation=$gen, owner=$owner, workstation=$workstation, active=true, accepted_at=$at, completed_at=0, payload=$payload RETURN NONE;
+                "CREATE $turn SET generation=$gen, owner=$owner, workstation=$workstation, active=true, accepted_at=$at, completed_at=0, payload=$payload, thread=$thread RETURN NONE;
                  UPSERT $latest SET generation=$gen, turn=$turn, required_after=$boundary RETURN NONE;",
             ).bind(("turn", jobs::rid("inbox_qa_exchange", id))).bind(("gen", generation))
               .bind(("owner", key.clone())).bind(("workstation", actor.workstation())).bind(("at", timestamp)).bind(("payload", payload))
+              .bind(("thread", thread))
               .bind(("latest", jobs::rid("inbox_qa_latest", key))).bind(("boundary", boundary))).await?;
             job_dispatch::submit_in(&tx, &jobs::NewJob {
                 id, kind: POOL, operation: POOL, parent: None, created_at: now,
@@ -1588,6 +1644,7 @@ pub async fn history(repo: &Repository, actor: &Actor) -> Result<Vec<QaTurn>, Tx
                 setting.history_generation,
                 now_ms(),
                 MAX_PER_REGISTRATION,
+                None,
             )
             .await?;
             let exchanges: Vec<Exchange> = rows
@@ -1609,6 +1666,7 @@ pub async fn history(repo: &Repository, actor: &Actor) -> Result<Vec<QaTurn>, Tx
             let visible: BTreeSet<String> = visible_private_subjects_in(&tx, actor, jobs)
                 .await?
                 .into_iter()
+                .map(|job| job.job_id)
                 .collect();
             Ok(exchanges
                 .into_iter()
@@ -1649,13 +1707,22 @@ pub async fn last_answered_prompt(
     repo: &Repository,
     actor: &Actor,
 ) -> Result<Option<AnsweredPrompt>, TxError> {
+    last_answered_prompt_in_thread(repo, actor, None).await
+}
+
+/// Read the short-lived verified focus for an exact thread. General has no memory.
+pub async fn last_answered_prompt_in_thread(
+    repo: &Repository,
+    actor: &Actor,
+    scope: Option<&QaThreadScope>,
+) -> Result<Option<AnsweredPrompt>, TxError> {
     let key = actor.key()?;
     Ok(write(repo, |tx| {
         let key = &key;
         async move {
             actor.validate_in(&tx).await?;
             let setting = settings_in(&tx).await?;
-            if !setting.enabled {
+            if !setting.enabled || scope == Some(&QaThreadScope::General) {
                 return Ok(None);
             }
             for (index, row) in recent_completed_in(
@@ -1664,6 +1731,7 @@ pub async fn last_answered_prompt(
                 setting.history_generation,
                 now_ms(),
                 QA_MAX_DIALOGUE_HISTORY as i64,
+                scope,
             )
             .await?
             .into_iter()
@@ -1723,13 +1791,22 @@ pub async fn pending_clarification(
     repo: &Repository,
     actor: &Actor,
 ) -> Result<Option<PendingClarification>, TxError> {
+    pending_clarification_in_thread(repo, actor, None).await
+}
+
+/// Read a retained clarification only inside the same exact source thread.
+pub async fn pending_clarification_in_thread(
+    repo: &Repository,
+    actor: &Actor,
+    scope: Option<&QaThreadScope>,
+) -> Result<Option<PendingClarification>, TxError> {
     let key = actor.key()?;
     Ok(write(repo, |tx| {
         let key = &key;
         async move {
             actor.validate_in(&tx).await?;
             let setting = settings_in(&tx).await?;
-            if !setting.enabled {
+            if !setting.enabled || scope == Some(&QaThreadScope::General) {
                 return Ok(None);
             }
             let completed = recent_completed_in(
@@ -1738,6 +1815,7 @@ pub async fn pending_clarification(
                 setting.history_generation,
                 now_ms(),
                 MAX_PER_REGISTRATION,
+                scope,
             )
             .await?;
             for row in completed {
@@ -1751,7 +1829,10 @@ pub async fn pending_clarification(
                 if !private_subjects_visible_in(
                     &tx,
                     actor,
-                    exchange.conversation.private_source_ids(),
+                    exchange
+                        .conversation
+                        .private_source_ids()
+                        .chain(exchange.private_subject_ids()),
                 )
                 .await?
                 {
@@ -1789,7 +1870,7 @@ async fn latest_exchange(repo: &Repository, actor: &Actor) -> Result<Option<Exch
             };
             let mut exchange = row.decode()?;
             exchange.hide_fenced_additions(actor);
-            if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Ok(None);
             }
             Ok(Some(exchange))
@@ -1916,6 +1997,7 @@ async fn persist_events_in(
     )
     .await?;
     if terminal {
+        threads::archive_in(tx, owner, generation, exchange, at).await?;
         jobs::run(tx, tx.query("UPSERT inbox_qa_health:current SET required_after=math::max([required_after ?? 0,$at]) RETURN NONE; UPDATE $latest SET required_after=$at WHERE generation=$gen AND turn=$turn RETURN NONE;")
             .bind(("latest", jobs::rid("inbox_qa_latest", owner))).bind(("at", at))
             .bind(("gen", generation)).bind(("turn", jobs::rid("inbox_qa_exchange", &exchange.turn.turn_id)))).await?;
@@ -1950,7 +2032,7 @@ pub async fn cancel(repo: &Repository, actor: &Actor, id: &str) -> Result<QaTurn
                 .ok_or_else(|| abort("missing"))?;
             let mut exchange = row.decode()?;
             exchange.hide_fenced_additions(actor);
-            if !private_subjects_visible_in(&tx, actor, exchange.private_citation_ids()).await? {
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Err(abort("missing"));
             }
             if row.active {
@@ -2007,7 +2089,7 @@ async fn live_exchange_in(
             tx,
             &exchange.actor,
             exchange
-                .private_citation_ids()
+                .private_subject_ids()
                 .chain(exchange.conversation.private_source_ids()),
         )
         .await?
@@ -2479,13 +2561,13 @@ async fn publish_parts(
                         .ok_or_else(|| abort("invalid_part"))?;
                     if let Some(thinking) = &request.thinking {
                         let profile = thinking.profile;
-                        let valid_writing = model_target.is_some_and(is_gpt2)
-                            && context.is_some_and(|usage| {
+                        let valid_writing =
+                            model_target.zip(context).is_some_and(|(target, usage)| {
                                 [profile.writing_input_target, profile.writing_input_max]
                                     .contains(&usage.window_tokens)
                                     && usage.writing_duration_ms.is_some()
                                     && usage.output_tokens.is_some_and(|output_tokens| {
-                                        bounded_writing_usage(usage, output_tokens)
+                                        bounded_writing_usage(target, usage, output_tokens)
                                     })
                             });
                         if !valid_writing {
@@ -2820,6 +2902,28 @@ mod tests {
     use super::{retained_generated_reply, ChatSourceKind, ChatSourceReference};
     use super::{FrozenEvidence, QaDialogueKind, QaEvidenceProvenance, QaWorkerRequest, Source};
     use super::{QaContextUsage, QaFinding, QaTurn, QaTurnNotice, QaTurnState};
+
+    #[test]
+    fn writing_usage_accepts_the_exact_model_window_and_output_reserve() {
+        let target = super::QaModelTarget::Gpt2Small;
+        let window = target.input_tokens();
+        let output = target.output_tokens();
+        assert!(super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window, window, 1),
+            output
+        ));
+        assert!(!super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window + 1, window, 1),
+            output
+        ));
+        assert!(!super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window, window, 1),
+            output + 1
+        ));
+    }
 
     #[test]
     fn current_reading_expires_even_when_the_snapshot_is_newer() {

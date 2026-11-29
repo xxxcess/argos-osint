@@ -1000,20 +1000,13 @@ impl Executor {
         let Some(request) = plan.request(evidence) else {
             return RunResult::Error;
         };
-        let Ok(profile) = QaWorkerSupervisor::inference_profile() else {
-            tracing::warn!(
-                qa_turn_stage = "profile_invalid",
-                "Inbox QA inference profile is invalid"
-            );
-            return RunResult::Error;
-        };
         let started = Instant::now();
         if started >= deadline {
             return self.finish_inference_deadline(evidence, lease).await;
         }
 
         let cancel = CancellationToken::new();
-        let inference = self.model.think(request, profile, cancel.clone());
+        let inference = self.model.think(request, cancel.clone());
         tokio::pin!(inference);
         let mut next_check = started + CHECK;
         let mut polled = false;

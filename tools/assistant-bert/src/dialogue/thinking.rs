@@ -12,11 +12,14 @@ use tch::Tensor;
 use super::super::protocol::QaInferenceProfile;
 use super::super::protocol::QaWorkerRequest;
 use super::super::protocol::QaWorkerThinking;
-use super::super::protocol::QA_GPT2_POSITIONS;
 use super::super::protocol::QA_MAX_THINKING_TRACE_BYTES;
 use super::gpt2;
 
-fn prompt(request: &QaWorkerRequest, observation_count: usize) -> Result<String> {
+fn prompt(
+    request: &QaWorkerRequest,
+    observation_count: usize,
+    history_skip: usize,
+) -> Result<String> {
     let question = serde_json::to_string(&request.question)?;
     let mut text = format!(
         "Complete a brief decision record from the approved scope and facts. \
@@ -26,7 +29,7 @@ fn prompt(request: &QaWorkerRequest, observation_count: usize) -> Result<String>
     super::write_plan_context(&mut text, request.plan.as_ref())?;
     super::write_previous_exchange(&mut text, request.previous_exchange.as_ref())?;
     if let Some(dialogue) = &request.dialogue {
-        for exchange in &dialogue.history {
+        for exchange in dialogue.history.iter().skip(history_skip) {
             super::write_previous_exchange(&mut text, Some(exchange))?;
         }
     }
@@ -46,21 +49,33 @@ fn fit_prompt(
     required_count: usize,
     profile: QaInferenceProfile,
 ) -> Result<Option<(String, Vec<i64>)>> {
-    let mut prompt_text = prompt(request, required_count)?;
-    let (mut ids, limit) = if let Some(ids) =
-        super::bounded_ids(tokenizer, &prompt_text, profile.thinking_input_target, None)
-    {
-        (ids, profile.thinking_input_target)
-    } else if let Some(ids) =
-        super::bounded_ids(tokenizer, &prompt_text, profile.thinking_input_max, None)
-    {
-        (ids, profile.thinking_input_max)
-    } else {
+    // Keep the newest recall exchange and any explicit comparison while fitting the
+    // required observations. The older recall exchange may be omitted before expanding.
+    let history_candidates = request
+        .dialogue
+        .as_ref()
+        .map_or(1, |dialogue| dialogue.history.len().max(1));
+    let fit = |limit| {
+        for history_skip in 0..history_candidates {
+            let text = prompt(request, required_count, history_skip)?;
+            if let Some(ids) = super::bounded_ids(tokenizer, &text, limit, None) {
+                return Ok(Some((text, ids, limit, history_skip)));
+            }
+        }
+        Ok::<_, anyhow::Error>(None)
+    };
+    let fitted = match fit(profile.thinking_input_target)? {
+        None if profile.thinking_input_target < profile.thinking_input_max => {
+            fit(profile.thinking_input_max)?
+        }
+        candidate => candidate,
+    };
+    let Some((mut prompt_text, mut ids, limit, history_skip)) = fitted else {
         return Ok(None);
     };
     let mut primary_tokens = ids.len();
     for (index, passage) in request.passages.iter().enumerate().skip(required_count) {
-        let candidate = prompt(request, index + 1)?;
+        let candidate = prompt(request, index + 1, history_skip)?;
         let Some(candidate_ids) = super::bounded_ids(tokenizer, &candidate, limit, None) else {
             break;
         };
@@ -132,6 +147,7 @@ fn decode(
     model: &gpt2::Model,
     ids: &[i64],
     candidates: &[Vec<i64>],
+    positions: u16,
     stopping: &AtomicBool,
 ) -> Result<Option<usize>> {
     let Some(first) = candidates.first() else {
@@ -150,7 +166,7 @@ fn decode(
     input.extend_from_slice(ids);
     input.extend_from_slice(&first[..common]);
     ensure!(
-        input.len() < usize::from(QA_GPT2_POSITIONS),
+        input.len() <= usize::from(positions),
         "QA Thinking exceeds the checkpoint position limit"
     );
     let input = Tensor::f_from_slice(&input)?.f_unsqueeze(0)?;
@@ -178,6 +194,7 @@ pub(super) fn generate(
     model: &gpt2::Model,
     request: &QaWorkerRequest,
     profile: QaInferenceProfile,
+    positions: u16,
     stopping: &AtomicBool,
 ) -> Result<Option<QaWorkerThinking>> {
     let tokenizer = &model.tokenizer;
@@ -194,7 +211,8 @@ pub(super) fn generate(
         source_ids.len() > 1 || request.previous_exchange.is_some(),
     );
     let started = Instant::now();
-    let Some(index) = tch::no_grad(|| decode(model, &ids, &candidates, stopping))? else {
+    let Some(index) = tch::no_grad(|| decode(model, &ids, &candidates, positions, stopping))?
+    else {
         return Ok(None);
     };
     let tokens = &candidates[index];

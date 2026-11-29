@@ -1,0 +1,707 @@
+//! The threaded Inbox view and its scoped metadata requests.
+
+use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::QaOpenThreadRequest;
+use fleetworks_contracts::chat::QaThread;
+use fleetworks_contracts::chat::QaThreadScope;
+use fleetworks_contracts::chat::QaTurn;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::Client;
+use fleetworks_contracts::ClientError;
+use rune::El;
+use rune::LiveRegion;
+use rune::Tx;
+use rune_kit::ControlSize;
+use rune_kit::IconButton;
+use rune_kit::IconButtonVariant;
+use rune_kit::Kit;
+
+use super::denied;
+use super::hint;
+use super::transcript_slide;
+use super::QaStatus;
+use super::SelectedSource;
+use super::SourceOrigin;
+use super::Ticket;
+use super::TranscriptHistory;
+use super::COMPOSER;
+use crate::accessibility::ViewPreferences;
+use crate::connection::GatewayEffects;
+use crate::connection::RequestTask;
+use crate::icons;
+use crate::inbox;
+use crate::State;
+
+pub(super) const THREAD_TOGGLE: &str = "inbox-qa-threads-toggle";
+pub(super) const THREAD_TITLE: &str = "inbox-qa-thread-title";
+pub(super) const THREADS_SCROLL: &str = "inbox-qa-threads-scroll";
+const GENERAL_TITLE: &str = "General";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReadState {
+    Needed,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Preview {
+    Closed,
+    Initial,
+    Retry,
+}
+
+pub(super) struct Threads {
+    pub(super) scope: QaThreadScope,
+    pub(super) title: String,
+    pub(super) list_open: bool,
+    pub(super) returning: bool,
+    pub(super) preview: Preview,
+    saved_reply_offset: f32,
+    entries: Vec<QaThread>,
+    fixture_turns: Vec<QaTurn>,
+    list_read: ReadState,
+    history_read: ReadState,
+    opening: Option<QaOpenThreadRequest>,
+    open_failed: bool,
+    task: Option<RequestTask>,
+    revision: u64,
+}
+
+impl Default for Threads {
+    fn default() -> Self {
+        Self {
+            scope: QaThreadScope::General,
+            title: GENERAL_TITLE.into(),
+            list_open: false,
+            returning: false,
+            preview: Preview::Closed,
+            saved_reply_offset: 0.0,
+            entries: Vec::new(),
+            fixture_turns: Vec::new(),
+            list_read: ReadState::Needed,
+            history_read: ReadState::Needed,
+            opening: None,
+            open_failed: false,
+            task: None,
+            revision: 0,
+        }
+    }
+}
+
+impl Threads {
+    fn invalidate_request(&mut self) {
+        self.task = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.invalidate_request();
+        *self = Self {
+            revision: self.revision,
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn detach(&mut self) {
+        self.invalidate_request();
+        self.entries.clear();
+        self.list_read = ReadState::Needed;
+        self.history_read = ReadState::Needed;
+        self.open_failed = false;
+        self.close_list();
+    }
+
+    pub(super) fn close_list(&mut self) {
+        self.list_open = false;
+        self.returning = false;
+    }
+
+    pub(super) fn can_submit(&self) -> bool {
+        self.opening.is_none()
+    }
+
+    fn refresh_entry(&mut self, thread: QaThread) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.scope == thread.scope)
+        {
+            *entry = thread;
+        }
+        self.list_read = ReadState::Needed;
+    }
+}
+
+enum Request {
+    List,
+    Open(QaThreadScope, QaOpenThreadRequest),
+    History(QaThreadScope),
+}
+
+enum Reply {
+    List(Result<Vec<QaThread>, ClientError>),
+    Open(QaThreadScope, Result<QaThread, ClientError>),
+    History(QaThreadScope, Result<Vec<QaTurn>, ClientError>),
+}
+
+impl State {
+    pub(super) fn supports_inbox_threads(&self) -> bool {
+        self.permission(Permission::ReadWorkstationActivity)
+            && self.assistant_settings_visible()
+            && self
+                .inbox_qa_settings()
+                .is_some_and(|settings| settings.supports_threads)
+    }
+
+    pub(crate) fn inbox_threads_open(&self) -> bool {
+        self.supports_inbox_threads() && self.inbox_qa.threads.list_open
+    }
+
+    pub(crate) fn dismiss_inbox_threads(&mut self, tx: &mut Tx) -> bool {
+        if !self.inbox_threads_open() {
+            return false;
+        }
+        let threads = &mut self.inbox_qa.threads;
+        threads.list_open = false;
+        threads.returning = true;
+        tx.scroll_to_y(inbox::SCROLL, threads.saved_reply_offset);
+        tx.focus(THREAD_TOGGLE, tx.focus_visible());
+        true
+    }
+
+    fn toggle_inbox_threads(&mut self, tx: &mut Tx) {
+        if !self.inbox.open || !self.supports_inbox_threads() || self.dismiss_inbox_threads(tx) {
+            return;
+        }
+        let qa = &mut self.inbox_qa;
+        qa.threads.saved_reply_offset = qa.reply_scroll_offset.get();
+        qa.threads.list_open = true;
+        qa.threads.returning = false;
+        qa.threads.list_read = ReadState::Needed;
+        tx.focus(THREAD_TOGGLE, tx.focus_visible());
+        self.poll_inbox_threads(tx.clock(), tx);
+    }
+
+    pub(super) fn open_inbox_source_thread(&mut self, source: SelectedSource, tx: &mut Tx) -> bool {
+        let Ok(request) = QaOpenThreadRequest::new(source.reference.clone()) else {
+            return false;
+        };
+        let scope = QaThreadScope::Source {
+            source: source.reference.clone(),
+        };
+        self.select_inbox_thread(scope, Some(source), Some(request), tx);
+        true
+    }
+
+    pub(super) fn select_general_inbox_thread(&mut self, tx: &mut Tx) {
+        self.select_inbox_thread(QaThreadScope::General, None, None, tx);
+    }
+
+    fn select_listed_inbox_thread(&mut self, scope: &QaThreadScope, tx: &mut Tx) {
+        if !self.inbox_threads_open() {
+            return;
+        }
+        if scope == &self.inbox_qa.threads.scope {
+            self.dismiss_inbox_threads(tx);
+            return;
+        }
+        let source = self.listed_inbox_thread_source(scope);
+        if scope != &QaThreadScope::General && source.is_none() {
+            return;
+        }
+        self.select_inbox_thread(scope.clone(), source, None, tx);
+    }
+
+    fn listed_inbox_thread_source(&self, scope: &QaThreadScope) -> Option<SelectedSource> {
+        let source = scope.source()?;
+        let entry = self
+            .inbox_qa
+            .threads
+            .entries
+            .iter()
+            .find(|entry| &entry.scope == scope)?;
+        Some(SelectedSource {
+            reference: source.clone(),
+            title: entry.title.clone(),
+            origin: SourceOrigin::Selection,
+        })
+    }
+
+    fn select_inbox_thread(
+        &mut self,
+        scope: QaThreadScope,
+        source: Option<SelectedSource>,
+        opening: Option<QaOpenThreadRequest>,
+        tx: &mut Tx,
+    ) {
+        self.set_inbox_thread(scope, source, opening, tx.clock());
+        tx.scroll_to_y(inbox::SCROLL, 0.0);
+        let focus =
+            if self.permission(Permission::SubmitInteractive) && self.inbox_generator_ready() {
+                COMPOSER
+            } else {
+                THREAD_TOGGLE
+            };
+        tx.focus(focus, tx.focus_visible());
+        self.poll_inbox_threads(tx.clock(), tx);
+    }
+
+    fn set_inbox_thread(
+        &mut self,
+        scope: QaThreadScope,
+        source: Option<SelectedSource>,
+        opening: Option<QaOpenThreadRequest>,
+        now: f64,
+    ) {
+        let qa = &mut self.inbox_qa;
+        let same_scope = scope == qa.threads.scope;
+        let preview = if source.is_some() && (!same_scope || qa.primary_turn().is_none()) {
+            Preview::Initial
+        } else {
+            Preview::Closed
+        };
+        if !same_scope {
+            qa.history = TranscriptHistory::default();
+        } else {
+            qa.history.select(None);
+        }
+        qa.reset_transcript_view();
+        qa.threads.invalidate_request();
+        qa.threads.returning = qa.threads.list_open;
+        qa.threads.list_open = false;
+        qa.threads.scope = scope;
+        qa.threads.title = source
+            .as_ref()
+            .map_or(GENERAL_TITLE, |source| &source.title)
+            .to_owned();
+        qa.threads.preview = preview;
+        qa.threads.opening = opening;
+        qa.threads.open_failed = false;
+        qa.threads.history_read = ReadState::Needed;
+        qa.draft = rune::TextEdit::new("");
+        qa.source = source;
+        qa.status = None;
+        if self.fixture {
+            let turns = qa.threads.fixture_turns.clone();
+            let scope = qa.threads.scope.clone();
+            qa.threads.opening = None;
+            qa.apply_thread_history(&scope, turns, now);
+        }
+    }
+
+    /// Install synthetic thread metadata and archived turns for production-view review.
+    #[doc(hidden)]
+    pub fn seed_inbox_threads_fixture(
+        &mut self,
+        entries: Vec<QaThread>,
+        turns: Vec<QaTurn>,
+        selected: QaThreadScope,
+    ) {
+        if !self.fixture {
+            return;
+        }
+        let Some(settings) = &mut self.inbox_qa.settings else {
+            return;
+        };
+        settings.supports_threads = true;
+        self.inbox_qa.threads.entries = entries;
+        self.inbox_qa.threads.fixture_turns = turns;
+        self.inbox_qa.threads.list_read = ReadState::Ready;
+        let source = self.listed_inbox_thread_source(&selected);
+        self.set_inbox_thread(selected, source, None, self.clock);
+    }
+
+    /// Show the synthetic thread inventory without launching a companion request.
+    #[doc(hidden)]
+    pub fn fixture_show_inbox_threads(&mut self) {
+        if self.fixture {
+            self.inbox_qa.threads.list_open = true;
+        }
+    }
+
+    fn retry_inbox_threads(&mut self, tx: &mut Tx) {
+        let threads = &mut self.inbox_qa.threads;
+        if threads.list_open {
+            threads.list_read = ReadState::Needed;
+        } else {
+            threads.open_failed = false;
+            threads.history_read = ReadState::Needed;
+        }
+        self.poll_inbox_threads(tx.clock(), tx);
+    }
+
+    pub(super) fn poll_inbox_threads(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.fixture || !self.supports_inbox_threads() || self.inbox_qa.threads.task.is_some() {
+            return false;
+        }
+        let qa = &self.inbox_qa;
+        let threads = &qa.threads;
+        let request = if let Some(opening) =
+            threads.opening.as_ref().filter(|_| !threads.open_failed)
+        {
+            Request::Open(threads.scope.clone(), opening.clone())
+        } else if !self.inbox.open {
+            return false;
+        } else if threads.list_open {
+            if threads.list_read != ReadState::Needed {
+                return false;
+            }
+            Request::List
+        } else if threads.opening.is_none()
+            && (threads.history_read == ReadState::Needed
+                || (threads.history_read == ReadState::Ready && now >= qa.history.next_refresh_at))
+        {
+            Request::History(threads.scope.clone())
+        } else {
+            if threads.history_read == ReadState::Ready && qa.history.next_refresh_at > now {
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    qa.history.next_refresh_at - now,
+                ));
+            }
+            return false;
+        };
+        self.dispatch_inbox_threads(request)
+    }
+
+    fn dispatch_inbox_threads(&mut self, request: Request) -> bool {
+        let (Some(services), Some(client), Some(context)) =
+            (&self.services, &self.client, &self.registration.context)
+        else {
+            return false;
+        };
+        if !client.is_local_ipc() {
+            return false;
+        }
+        let Ok(client) = client.with_registered_context(context) else {
+            return false;
+        };
+        let threads = &mut self.inbox_qa.threads;
+        threads.revision = threads.revision.wrapping_add(1);
+        let ticket = Ticket {
+            epoch: self.connection.epoch,
+            origin_revision: self.origin_revision,
+            request_revision: threads.revision,
+        };
+        let Some(task) = services.inbox_threads(client, request, ticket) else {
+            return false;
+        };
+        threads.task = Some(task);
+        true
+    }
+
+    fn receive_inbox_threads(&mut self, ticket: Ticket, reply: Reply, tx: &mut Tx) {
+        if ticket.epoch != self.connection.epoch
+            || ticket.origin_revision != self.origin_revision
+            || ticket.request_revision != self.inbox_qa.threads.revision
+            || !self
+                .inbox_qa
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.matches(self))
+        {
+            return;
+        }
+        self.inbox_qa.threads.task = None;
+        if !self.supports_inbox_threads() {
+            return;
+        }
+        let qa = &mut self.inbox_qa;
+        match reply {
+            Reply::List(Ok(entries)) => {
+                qa.threads.entries = entries;
+                qa.threads.list_read = ReadState::Ready;
+            }
+            Reply::List(Err(_)) => qa.threads.list_read = ReadState::Failed,
+            Reply::Open(scope, result) if scope == qa.threads.scope => match result {
+                Ok(thread) if scope == thread.scope => {
+                    qa.threads.title.clone_from(&thread.title);
+                    if let Some(source) = &mut qa.source {
+                        source.title.clone_from(&thread.title);
+                    }
+                    qa.threads.refresh_entry(thread);
+                    qa.threads.opening = None;
+                }
+                Err(error) if unavailable(error) => self.drop_unavailable_thread(&scope, tx),
+                _ => qa.threads.open_failed = true,
+            },
+            Reply::History(scope, result) if scope == qa.threads.scope => match result {
+                Ok(turns) => qa.apply_thread_history(&scope, turns, tx.clock()),
+                Err(error) if scope != QaThreadScope::General && unavailable(error) => {
+                    self.drop_unavailable_thread(&scope, tx);
+                }
+                Err(_) => qa.threads.history_read = ReadState::Failed,
+            },
+            _ => {}
+        }
+    }
+
+    fn drop_unavailable_thread(&mut self, scope: &QaThreadScope, tx: &mut Tx) {
+        let keep_list = self.inbox_qa.threads.list_open;
+        self.inbox_qa
+            .threads
+            .entries
+            .retain(|entry| &entry.scope != scope);
+        self.select_general_inbox_thread(tx);
+        if keep_list {
+            self.inbox_qa.threads.list_open = true;
+            tx.focus(THREAD_TOGGLE, tx.focus_visible());
+        }
+        self.inbox_qa.status = Some(QaStatus::Composer(
+            "This chat thread is no longer available.",
+        ));
+    }
+}
+
+fn unavailable(error: ClientError) -> bool {
+    denied(error) || matches!(error, ClientError::Status(404 | 410))
+}
+
+impl super::InboxQa {
+    fn apply_thread_history(&mut self, scope: &QaThreadScope, turns: Vec<QaTurn>, now: f64) {
+        let turns = turns
+            .into_iter()
+            .filter(|turn| turn.thread.as_ref() == Some(scope))
+            .collect::<Vec<_>>();
+        if (!turns.is_empty() || self.primary_turn().is_some())
+            && self.threads.preview == Preview::Initial
+        {
+            self.threads.preview = Preview::Closed;
+        }
+        self.replace_history(turns, now);
+        self.threads.history_read = ReadState::Ready;
+    }
+}
+
+impl GatewayEffects {
+    fn inbox_threads(
+        &self,
+        client: Client,
+        request: Request,
+        ticket: Ticket,
+    ) -> Option<RequestTask> {
+        let ui = self.ui.get()?.clone();
+        let task = self.runtime.spawn(async move {
+            let reply = match request {
+                Request::List => Reply::List(client.qa_threads().await),
+                Request::Open(scope, request) => {
+                    Reply::Open(scope, client.open_qa_thread(&request).await)
+                }
+                Request::History(scope) => {
+                    let result = client.qa_thread_history(&scope).await;
+                    Reply::History(scope, result)
+                }
+            };
+            ui.update(move |state, tx| state.receive_inbox_threads(ticket, reply, tx));
+        });
+        Some(RequestTask(task.abort_handle()))
+    }
+}
+
+pub(super) fn toggle_button(state: &State, kit: &Kit) -> El {
+    let list_open = state.inbox_threads_open();
+    let (glyph, label) = if list_open {
+        (&icons::CHEVRON_LEFT, "Back to conversation")
+    } else {
+        (&icons::CHAT_THREADS, "Chat threads")
+    };
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .label(label)
+        .on_press_tx(State::toggle_inbox_threads)
+        .build(kit)
+        .key(THREAD_TOGGLE)
+}
+
+pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    let threads = &state.inbox_qa.threads;
+    let general = QaThreadScope::General;
+    let content = rune::col()
+        .key("inbox-qa-threads")
+        .role("region")
+        .label("Chat threads")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(thread_row(&general, GENERAL_TITLE, threads, kit))
+        .children(
+            threads
+                .entries
+                .iter()
+                .filter(|entry| entry.scope != general)
+                .map(|entry| thread_row(&entry.scope, &entry.title, threads, kit)),
+        )
+        .children(
+            (threads.list_read == ReadState::Failed)
+                .then(|| retry_notice("Could not load chat threads.", kit)),
+        )
+        .children(
+            (threads.list_read == ReadState::Needed && threads.entries.is_empty()).then(|| {
+                hint("Loading chat threads", kit)
+                    .role("status")
+                    .live_region(LiveRegion::Polite)
+            }),
+        );
+    transcript_slide(content, -24.0, preferences)
+}
+
+fn thread_row(scope: &QaThreadScope, title: &str, threads: &Threads, kit: &Kit) -> El {
+    let (key, glyph) = match scope {
+        QaThreadScope::General => ("inbox-qa-thread-general".to_owned(), &icons::CHAT_THREADS),
+        QaThreadScope::Source { source, .. } => {
+            let (prefix, glyph) = if source.kind == ChatSourceKind::Job {
+                ("job", &icons::JOBS)
+            } else {
+                ("readiness", &icons::INBOX)
+            };
+            (format!("inbox-qa-thread-{prefix}-{}", source.id), glyph)
+        }
+        _ => return rune::row().a11y_hidden(),
+    };
+    let selected = *scope == threads.scope;
+    let target = scope.clone();
+    rune::row()
+        .key(key)
+        .role("button")
+        .label(title.to_owned())
+        .description(if selected { "Current thread" } else { "" })
+        .focusable(true)
+        .focus_ring(2.0, 2.0, crate::theme::hex(crate::theme::ACCENT_HIGHLIGHT))
+        .hover(crate::theme::hex(crate::theme::SURFACE_ELEVATED))
+        .min_h(34.0)
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .px(8.0)
+        .gap(7.0)
+        .radius(6.0)
+        .on_press_tx(move |state: &mut State, tx| state.select_listed_inbox_thread(&target, tx))
+        .child(
+            rune::icon(glyph, 14.0)
+                .color(kit.c.icon_muted)
+                .a11y_hidden(),
+        )
+        .child(
+            rune::text(title)
+                .font(kit.ty.small_medium)
+                .color(kit.c.std_text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .children(selected.then(|| {
+            rune::icon(kit.glyph.check, 12.0)
+                .color(kit.c.text_accent)
+                .a11y_hidden()
+        }))
+}
+
+pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
+    if !state.supports_inbox_threads() {
+        return None;
+    }
+    let threads = &state.inbox_qa.threads;
+    if threads.open_failed {
+        Some(retry_notice("Could not open this chat thread.", kit))
+    } else if threads.opening.is_some() {
+        Some(
+            hint("Opening chat thread", kit)
+                .role("status")
+                .live_region(LiveRegion::Polite),
+        )
+    } else if threads.history_read == ReadState::Failed {
+        Some(retry_notice("Could not load this conversation.", kit))
+    } else {
+        None
+    }
+}
+
+fn retry_notice(message: &str, kit: &Kit) -> El {
+    rune::row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(6.0)
+        .child(
+            hint(message, kit)
+                .grow(1.0)
+                .role("status")
+                .live_region(LiveRegion::Polite),
+        )
+        .child(
+            rune_kit::Button::new("Retry")
+                .variant(rune_kit::ButtonVariant::Ghost)
+                .on_press_tx(State::retry_inbox_threads)
+                .build(kit)
+                .key("inbox-qa-thread-retry"),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use fleetworks_contracts::chat::ChatSourceReference;
+    use fleetworks_contracts::chat::QaPhase;
+    use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::chat::QaTurnState;
+    use fleetworks_workstation::native::BackendKind;
+    use rune::Env;
+    use rune::Runtime;
+    use rune::TextEdit;
+
+    use super::*;
+
+    #[test]
+    fn stale_history_reply_cannot_replace_a_reopened_thread() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-thread-job".into())
+            .expect("fixture job");
+        let scope = QaThreadScope::Source { source };
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(scope.clone(), "Index Job".into(), 1)],
+            vec![],
+            scope.clone(),
+        );
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.update(move |state, tx| {
+            let ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.threads.revision,
+            };
+            state.set_inbox_thread(QaThreadScope::General, None, None, tx.clock());
+            let source = state.listed_inbox_thread_source(&scope);
+            state.set_inbox_thread(scope.clone(), source, None, tx.clock());
+
+            let mut turn =
+                QaTurn::queued("late-turn".into(), "late-request".into(), "Late?".into());
+            turn.thread = Some(scope.clone());
+            turn.state = QaTurnState::Answered;
+            turn.reply = Some("Late reply".into());
+            state.receive_inbox_threads(ticket, Reply::History(scope, Ok(vec![turn])), tx);
+            assert!(state.inbox_qa.history.turns.is_empty());
+            assert_eq!(state.inbox_qa.threads.title, "Index Job");
+        });
+        runtime.frame(0.25);
+        assert!(!runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Late reply"));
+    }
+}

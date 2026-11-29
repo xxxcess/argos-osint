@@ -27,6 +27,8 @@ mod native {
     use fleetworks_contracts::chat::QaSettings;
     use fleetworks_contracts::chat::QaStartupStage;
     use fleetworks_contracts::chat::QaThinkingTrace;
+    use fleetworks_contracts::chat::QaThread;
+    use fleetworks_contracts::chat::QaThreadScope;
     use fleetworks_contracts::chat::QaTurn;
     use fleetworks_contracts::chat::QaTurnLimitation;
     use fleetworks_contracts::chat::QaTurnStage;
@@ -39,6 +41,7 @@ mod native {
     use fleetworks_contracts::context::OriginSource;
     use fleetworks_contracts::context::Permission;
     use fleetworks_contracts::context::RegisteredContext;
+    use fleetworks_contracts::job_display_name;
     use fleetworks_contracts::qa_worker::QaContextUsage;
     use fleetworks_contracts::qa_worker::QaInferenceProfile;
     use fleetworks_contracts::readiness::DatasetKind;
@@ -918,6 +921,64 @@ mod native {
         state.fixture_show_inbox_qa_expired(1, turn);
     }
 
+    fn inbox_qa_thread_scene(state: &mut State, preview: bool, list: bool) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.fixture_show_triage_actor_seed_notice();
+        let job =
+            ChatSourceReference::new(ChatSourceKind::Job, "fixture-actor-seed-progress".into())
+                .expect("fixture job reference");
+        let job_scope = QaThreadScope::Source {
+            source: job.clone(),
+        };
+        let readiness_scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+                .expect("fixture readiness reference"),
+        };
+        let title = job_display_name("actor_seed", "Actor catalog seed job");
+        let entries = vec![
+            QaThread::new(job_scope.clone(), title.clone(), 1_767_225_630_000),
+            QaThread::new(readiness_scope, "Actor Search".into(), 1_767_225_600_000),
+        ];
+        let mut turns = Vec::new();
+        if !preview {
+            let mut turn = QaTurn::queued(
+                "fixture-actor-seed-thread-turn".into(),
+                "fixture-actor-seed-thread-request".into(),
+                "How far along is this job?".into(),
+            );
+            let reply =
+                "The actor catalog seed job is running. It has processed 250 of 1,000 actor rows.";
+            turn.thread = Some(job_scope.clone());
+            turn.state = QaTurnState::Answered;
+            turn.cursor = 4;
+            turn.accepted_at = Some(1_767_225_628);
+            turn.completed_at = Some(1_767_225_630);
+            turn.response_time_ms = Some(1_625);
+            turn.context = Some(QaContextUsage::new(480, 168, 1));
+            turn.findings.push(QaFinding::new(
+                job,
+                title,
+                reply.into(),
+                0,
+                reply.len() as u32,
+                "2026-01-01T00:00:28Z".into(),
+            ));
+            turn.reply = Some(reply.into());
+            turns.push(turn);
+        }
+        let selected = if list {
+            QaThreadScope::General
+        } else {
+            job_scope
+        };
+        state.seed_inbox_threads_fixture(entries, turns, selected);
+        if list {
+            state.fixture_show_inbox_threads();
+        }
+    }
+
     fn inbox_qa_job_follow_up(state: &mut State) {
         registered(state);
         state.seed_inbox_qa_drawer_fixture();
@@ -1247,6 +1308,15 @@ mod native {
                 }),
                 ("inbox-qa-job-expired-retry", |state| {
                     inbox_qa_job_expired(state, false);
+                }),
+                ("inbox-qa-thread-preview", |state| {
+                    inbox_qa_thread_scene(state, true, false);
+                }),
+                ("inbox-qa-thread-conversation", |state| {
+                    inbox_qa_thread_scene(state, false, false);
+                }),
+                ("inbox-qa-thread-list", |state| {
+                    inbox_qa_thread_scene(state, false, true);
                 }),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);

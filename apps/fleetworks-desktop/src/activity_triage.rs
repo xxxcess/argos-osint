@@ -3,6 +3,7 @@
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use rune::El;
 use rune_kit::ControlSize;
 use rune_kit::IconButton;
@@ -84,7 +85,7 @@ impl State {
 pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) -> Option<El> {
     let (source, _) = state.explain_notice_source(notice_id)?;
     Some(
-        explain_icon(state, "Explain this notification in Assistant")
+        explain_icon(state, "Ask Assistant about this notification")
             .on_press_tx(move |state: &mut State, tx| {
                 let Some((current, title)) = state
                     .explain_notice_source(notice_id)
@@ -103,13 +104,13 @@ pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) ->
 pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
     let source = state.triage_job_source()?;
     Some(
-        explain_icon(state, "Explain this job in Assistant")
+        explain_icon(state, "Ask Assistant about this job")
             .on_press_tx(move |state: &mut State, tx| {
                 let Load::Ready(detail) = &state.backend.detail else {
                     return;
                 };
                 if state.triage_job_source().as_ref() == Some(&source) {
-                    let title = detail.job.title.clone();
+                    let title = job_display_name(&detail.job.operation, &detail.job.title);
                     state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
                 }
             })
@@ -122,7 +123,7 @@ fn explain_icon(state: &State, help: &str) -> IconButton {
     IconButton::new(&icons::ASSISTANT_EXPLAIN)
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Large)
-        .label("Explain in Assistant")
+        .label("Ask Assistant")
         .help(help)
         .disabled(!state.can_start_inbox_explanation())
 }
@@ -281,9 +282,7 @@ mod tests {
         let buttons: Vec<_> = runtime
             .elements()
             .into_iter()
-            .filter(|element| {
-                !element.exiting && element.label.as_deref() == Some("Explain in Assistant")
-            })
+            .filter(|element| !element.exiting && element.label.as_deref() == Some("Ask Assistant"))
             .collect();
         assert_eq!(buttons.len(), 1);
         let button = &buttons[0];

@@ -1108,6 +1108,211 @@ async fn qa_rolls_completed_history_with_replay_and_active_admission_fences() {
 }
 
 #[tokio::test]
+async fn qa_saved_thread_outlives_live_inference_and_keeps_next_scoped() {
+    use chrono::Utc;
+    use fleetworks_contracts::chat::ChatSourceKind;
+    use fleetworks_contracts::chat::ChatSourceReference;
+    use fleetworks_contracts::chat::QaNextRoute;
+    use fleetworks_contracts::chat::QaThreadScope;
+    use fleetworks_contracts::chat::QaTurnRequest;
+    use fleetworks_contracts::context::MutationContext;
+    use fleetworks_contracts::qa_worker::QaDialogueKind;
+    use fleetworks_contracts::qa_worker::QaPassage;
+    use fleetworks_contracts::qa_worker::QaWorkerDialogue;
+    use fleetworks_contracts::qa_worker::QaWorkerRequest;
+    use workstation::{ready_qa_replica, start_qa_delivery};
+
+    let Some(mut server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_saved_threads").await;
+    let context = register(&repo, "node-a", "saved-threads").await;
+    let actor = qa::Actor::new(
+        "scope-a".into(),
+        "fixture-native".into(),
+        "fixture-access".into(),
+        context.clone(),
+    );
+    let enabled = qa::set(&repo, &actor, 0, true).await.unwrap();
+    let gateway = ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into()).unwrap();
+    let catalog =
+        ChatSourceReference::new(ChatSourceKind::Readiness, "actor_catalog".into()).unwrap();
+    let selected = qa::threads::open(&repo, &actor, &gateway).await.unwrap();
+    let empty = qa::threads::open(&repo, &actor, &catalog).await.unwrap();
+    assert_eq!(qa::threads::list(&repo, &actor).await.unwrap().len(), 2);
+
+    ready_qa_replica(&repo, enabled.generation).await;
+    let request = QaTurnRequest::new(
+        "gateway-thread".into(),
+        MutationContext::new(&context),
+        "Is the gateway ready?".into(),
+        Some(gateway.clone()),
+    )
+    .unwrap()
+    .with_thread(selected.scope.clone())
+    .unwrap();
+    let id = qa::accepted_turn_id(&actor, &request, enabled.history_generation).unwrap();
+    let text = "Gateway is ready.";
+    let at = Utc::now();
+    let mut worker = QaWorkerRequest::new(
+        id.clone(),
+        id.clone(),
+        request.question.clone(),
+        vec![QaPassage::new("gateway".into(), text.into())],
+    );
+    worker.dialogue = Some(QaWorkerDialogue {
+        kind: QaDialogueKind::Operational,
+        history: Vec::new(),
+    });
+    let source = qa::Source {
+        opaque_id: "gateway".into(),
+        reference: gateway.clone(),
+        label: "Gateway".into(),
+        observed_at: at.to_rfc3339(),
+        provenance: None,
+        measurement: None,
+        whole_passage: false,
+    };
+    let finding = source.finding(text.into(), 0, text.chars().count() as u32);
+    assert_eq!(
+        qa::admit(
+            &repo,
+            &actor,
+            &request,
+            qa::FrozenEvidence {
+                request: worker,
+                sources: vec![source],
+                sampled_at_ms: at.timestamp_millis(),
+            },
+            qa::AdmissionMetadata {
+                subject: Some(gateway.clone()),
+                observation: None,
+                related_activity: None,
+                status_check_tally: None,
+                used_previous_exchange: false,
+                response_started_at_ms: None,
+                conversation: Default::default(),
+            },
+            enabled.generation,
+        )
+        .await
+        .unwrap()
+        .state,
+        QaTurnState::Queued
+    );
+    let lease = start_qa_delivery(&repo).await;
+    let routes = [
+        QaNextRoute::new(
+            "gateway-refresh".into(),
+            "Is the gateway ready now?".into(),
+            Some(gateway.clone()),
+        )
+        .unwrap(),
+        QaNextRoute::new("gateway-help".into(), "What can I do now?".into(), None).unwrap(),
+    ];
+    let target = QaModelTarget::Gpt2Small;
+    assert!(qa::publish_findings_and_complete(
+        &repo,
+        &lease,
+        QaTurnState::Answered,
+        &[finding],
+        qa::ModelResult {
+            context: Some(QaContextUsage::new(target.input_tokens(), 80, 1)),
+            reply: Some(text.into()),
+            model_target: Some(target),
+            next_routes: Some(routes.clone()),
+        }
+    )
+    .await
+    .unwrap());
+    let next = QaTurnRequest::new(
+        "gateway-next".into(),
+        MutationContext::new(&context),
+        routes[0].prompt.clone(),
+        routes[0].source.clone(),
+    )
+    .unwrap()
+    .with_next_route(id.clone(), routes[0].id.clone())
+    .unwrap();
+    let exact = next.clone().with_thread(selected.scope.clone()).unwrap();
+    qa::verify_next_route(&repo, &actor, &exact).await.unwrap();
+    let wrong = next.with_thread(QaThreadScope::General).unwrap();
+    assert!(matches!(
+        qa::verify_next_route(&repo, &actor, &wrong).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(
+        qa::last_answered_prompt_in_thread(&repo, &actor, Some(&selected.scope))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    for scope in [QaThreadScope::General, empty.scope.clone()] {
+        assert!(
+            qa::last_answered_prompt_in_thread(&repo, &actor, Some(&scope))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(qa::last_answered_prompt(&repo, &actor)
+        .await
+        .unwrap()
+        .is_none());
+    repo.db()
+        .query("UPDATE $turn SET completed_at=$expired RETURN NONE")
+        .bind((
+            "turn",
+            surrealdb::types::RecordId::new("inbox_qa_exchange", id.clone()),
+        ))
+        .bind(("expired", Utc::now().timestamp_millis() - 16 * 60_000))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    qa::cleanup(&repo).await.unwrap();
+    drop(repo);
+    server.restart();
+    let repo = server.repo("argos", "assistant_saved_threads").await;
+
+    let turns = qa::threads::history(&repo, &actor, &selected.scope)
+        .await
+        .unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].turn.turn_id, id);
+    assert_eq!(turns[0].turn.reply.as_deref(), Some(text));
+    assert!(turns[0].turn.next_routes.is_none());
+    assert!(qa::threads::history(&repo, &actor, &empty.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(qa::threads::list(&repo, &actor).await.unwrap().len(), 2);
+    assert!(qa::replay(&repo, &actor, &request).await.unwrap().is_none());
+    assert!(
+        qa::last_answered_prompt_in_thread(&repo, &actor, Some(&selected.scope))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        qa::verify_next_route(&repo, &actor, &exact).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    qa::set(&repo, &actor, enabled.revision, false)
+        .await
+        .unwrap();
+    let reenabled = qa::set(&repo, &actor, enabled.revision + 1, true)
+        .await
+        .unwrap();
+    assert_ne!(reenabled.history_generation, enabled.history_generation);
+    assert!(qa::threads::list(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::threads::history(&repo, &actor, &selected.scope)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn qa_verified_clarification_survives_unanswered_attempts_until_superseded() {
     use argos_osint_core::nlp::conversation::{
         ClarificationReason, Focus, Goal, Intent, Metric, PendingClarification,

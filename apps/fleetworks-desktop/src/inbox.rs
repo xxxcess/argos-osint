@@ -26,6 +26,7 @@ use rune::El;
 use rune::Icon;
 use rune::TextEdit;
 use rune::Tx;
+use rune_kit::shell::TOOLBAR_HEIGHT;
 use rune_kit::ControlSize;
 use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
@@ -51,6 +52,9 @@ const MAX_SEEN_JOB_EVENTS: usize = 200;
 const MAX_TRACKED_JOBS: usize = 512;
 const DAY_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 const DRAWER_WIDTH: f32 = 440.0;
+const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
+const FLOATING_DRAWER_GAP: f32 = 12.0;
+const FLOATING_DRAWER_RADIUS: f32 = 12.0;
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
 const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 100.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
@@ -983,35 +987,63 @@ pub(crate) fn drawer(
     if !state.inbox.open || state.has_active_confirmation() {
         return None;
     }
-    let [window_width, window_height] = cx.layout_size("app-shell").unwrap_or([640.0, 480.0]);
+    let [window_width, window_height] = cx.layout_size("kit-root").unwrap_or([640.0, 480.0]);
+    let wide = window_width >= 820.0;
+    let floating = wide && window_height >= FLOATING_DRAWER_MIN_HEIGHT;
+    let (edge_inset, top_inset, corner_radius) = if floating {
+        let toolbar_bottom = cx
+            .layout_with("toolbar", |rect| rect[1] + rect[3])
+            .unwrap_or(TOOLBAR_HEIGHT);
+        (
+            FLOATING_DRAWER_GAP,
+            toolbar_bottom + FLOATING_DRAWER_GAP,
+            FLOATING_DRAWER_RADIUS,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     let drawer_height = cx
-        .layout_with("inbox-panel-position", |rect| rect[3])
-        .unwrap_or(window_height);
+        .layout_with("inbox-body", |rect| rect[3])
+        .unwrap_or(window_height - top_inset - edge_inset);
     let mut max_notifications_height = drawer_height * 0.5;
     if drawer_height <= SHORT_DRAWER_HEIGHT && state.has_inbox_qa_exchange() {
         // Leave room for the question and answer above the composer or worker status.
         max_notifications_height = max_notifications_height.min(SHORT_DRAWER_NOTIFICATION_LIMIT);
     }
-    let mut panel = body(state, cx, kit, preferences, max_notifications_height)
-        .w(DRAWER_WIDTH)
-        .max_w(DRAWER_WIDTH)
-        .h_full()
-        .min_h(0.0)
-        .transition(crate::app::surface_transition(
-            preferences.reduced_motion,
-            rune::Transition::offset(DRAWER_WIDTH, 0.0),
-        ))
-        .instant_changes();
+    let mut panel = body(
+        state,
+        cx,
+        kit,
+        preferences,
+        max_notifications_height,
+        corner_radius,
+    )
+    .w(DRAWER_WIDTH)
+    .max_w(DRAWER_WIDTH)
+    .h_full()
+    .min_h(0.0)
+    .radius(corner_radius)
+    .transition(crate::app::surface_transition(
+        preferences.reduced_motion,
+        rune::Transition::offset(DRAWER_WIDTH + edge_inset, 0.0),
+    ))
+    .instant_changes();
     for shadow in kit.shadow_layers(&kit.elevation.overlay) {
         panel = panel.box_shadow(shadow);
     }
     let panel = material::glass(panel, GlassSurface::Overlay, preferences);
+    let position = rune::row()
+        .key("inbox-panel-position")
+        .pin(Some(0.0), Some(top_inset), Some(0.0), Some(edge_inset))
+        .child(dismiss_area("inbox-backdrop-left").grow(1.0).h_full())
+        .child(panel)
+        .children(floating.then(|| dismiss_area("inbox-backdrop-right").w(edge_inset).h_full()));
     let scrim = rune::el()
         .key("inbox-scrim")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(theme::hex(theme::BACKGROUND).alpha(if window_width < 820.0 { 0.44 } else { 0.28 }))
+        .fill(theme::hex(theme::BACKGROUND).alpha(if wide { 0.28 } else { 0.44 }))
         .a11y_hidden();
     Some(
         rune::el()
@@ -1024,14 +1056,18 @@ pub(crate) fn drawer(
             .focus_return(state.inbox_focus_return())
             .modal_tx(false, State::dismiss_inbox)
             .child(scrim)
-            .child(
-                rune::row()
-                    .key("inbox-panel-position")
+            .children(floating.then(|| {
+                dismiss_area("inbox-backdrop-top")
+                    .absolute(0.0, 0.0)
                     .w_full()
-                    .h_full()
-                    .child(dismiss_area("inbox-backdrop-left").grow(1.0).h_full())
-                    .child(panel),
-            ),
+                    .h(top_inset)
+            }))
+            .child(position)
+            .children(floating.then(|| {
+                dismiss_area("inbox-backdrop-bottom")
+                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                    .h(edge_inset)
+            })),
     )
 }
 
@@ -1065,6 +1101,7 @@ fn body(
     kit: &Kit,
     preferences: ViewPreferences,
     max_notifications_height: f32,
+    corner_radius: f32,
 ) -> El {
     let inbox = &state.inbox;
     let close = rune_kit::Button::new("Close")
@@ -1197,7 +1234,10 @@ fn body(
                 .child(notifications)
                 .children(transcript),
         )
-        .children(crate::inbox_qa::footer(state, kit, preferences))
+        .children(
+            crate::inbox_qa::footer(state, kit, preferences)
+                .map(|footer| footer.corners([0.0, 0.0, corner_radius, corner_radius])),
+        )
 }
 
 fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
@@ -2159,6 +2199,79 @@ mod tests {
                 crate::assistant::Preference::Open
             );
             assert_eq!(runtime.state.page, crate::app::Page::Workstation);
+        }
+    }
+
+    #[test]
+    fn drawer_floats_only_on_roomy_windows_and_backdrop_press_restores_focus() {
+        for (size, floating) in [
+            ((640.0, 480.0), false),
+            ((640.0, 800.0), false),
+            ((1280.0, 480.0), false),
+            ((1280.0, 800.0), true),
+        ] {
+            let mut runtime = runtime(crate::tests::registered_fixture(), size);
+            let (toolbar, _) = runtime.presented("toolbar").expect("toolbar geometry");
+            let (top, edge) = if floating {
+                (
+                    toolbar[1] + toolbar[3] + FLOATING_DRAWER_GAP,
+                    FLOATING_DRAWER_GAP,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let expected = [
+                size.0 - DRAWER_WIDTH - edge,
+                top,
+                DRAWER_WIDTH,
+                size.1 - top - edge,
+            ];
+            let close_targets: &[&str] = if floating {
+                &[
+                    "inbox-backdrop-left",
+                    "inbox-backdrop-top",
+                    "inbox-backdrop-right",
+                    "inbox-backdrop-bottom",
+                    "Escape",
+                ]
+            } else {
+                &["inbox-backdrop-left"]
+            };
+            for (step, &target) in close_targets.iter().enumerate() {
+                let now = 1.0 + step as f64 * 2.0;
+                click(&mut runtime, "inbox-toggle", now);
+                runtime.frame(now + 0.3);
+                let (panel, _) = runtime.presented("inbox-body").expect("drawer geometry");
+                for (actual, expected) in panel.into_iter().zip(expected) {
+                    assert!((actual - expected).abs() < 0.5, "{panel:?} at {size:?}");
+                }
+                assert!(focused(&runtime, "inbox-close"), "{size:?}");
+                click(&mut runtime, "inbox-filter", now + 0.4);
+                assert!(
+                    runtime.state.inbox.open,
+                    "a press inside the panel must keep it open"
+                );
+
+                if target == "Escape" {
+                    runtime.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: rune::Mods::default(),
+                    });
+                } else {
+                    let center_x = panel[0] + panel[2] * 0.5;
+                    let (x, y) = match target {
+                        "inbox-backdrop-top" => (center_x, panel[1] - edge * 0.5),
+                        "inbox-backdrop-bottom" => (center_x, panel[1] + panel[3] + edge * 0.5),
+                        _ => runtime.find(target).expect(target),
+                    };
+                    runtime.pointer_down(x, y);
+                    runtime.pointer_up(x, y);
+                }
+                runtime.frame(now + 0.6);
+                runtime.frame(now + 0.9);
+                assert!(!runtime.state.inbox.open, "{target} at {size:?}");
+                assert!(focused(&runtime, "inbox-toggle"), "{target} at {size:?}");
+            }
         }
     }
 

@@ -1329,6 +1329,59 @@ fn workstation_reindex_confirmation_guards_duplicates_supports_escape_and_refres
 }
 
 #[test]
+fn workstation_index_confirmation_has_one_title_and_keeps_both_actions() {
+    let mut state = state(true);
+    state.page = Page::Workstation;
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("fixture readiness");
+    };
+    readiness
+        .checks
+        .iter_mut()
+        .find(|check| check.id == ReadinessCheckId::ActorSearch)
+        .expect("index readiness")
+        .state = ReadinessState::NotReady;
+    let mut runtime = Runtime::new(
+        state,
+        app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    let mut clock = 0.0;
+    click(&mut runtime, WORKSTATION_REINDEX_ACTION_KEY, &mut clock);
+    assert_eq!(
+        runtime
+            .elements()
+            .iter()
+            .filter(|element| element.text.as_deref() == Some("Build actor search index"))
+            .count(),
+        1,
+        "the Workstation dialog title already identifies the action",
+    );
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Shared backend catalog"));
+    for key in ["maintenance-confirm", "maintenance-cancel"] {
+        let (rect, _) = runtime.presented(key).expect("confirmation action");
+        assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 640.0);
+        assert!(rect[1] >= 0.0 && rect[1] + rect[3] <= 480.0);
+    }
+    click(&mut runtime, "maintenance-cancel", &mut clock);
+    assert!(runtime.find("maintenance-confirmation").is_none());
+    assert!(!runtime
+        .state
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, Intent::Maintenance { .. })));
+}
+
+#[test]
 fn workstation_actor_catalog_action_opens_the_exact_job_and_its_logs() {
     const VIEW_JOB: &str = "readiness-job-actor_catalog";
     const SEED_JOB: &str = "synthetic-seed-job";

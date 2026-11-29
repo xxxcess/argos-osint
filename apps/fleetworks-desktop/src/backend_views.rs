@@ -2455,7 +2455,7 @@ pub(crate) fn maintenance(
             state,
             preferences,
             StatusTone::Accent,
-            maintenance_confirmation_content(state, confirmation, preferences, kit),
+            maintenance_confirmation_content(state, confirmation, true, preferences, kit),
         ));
     }
     if let Some(message) = load_view(
@@ -2621,6 +2621,7 @@ pub(crate) fn csv_path_prompt(
 pub(crate) fn maintenance_confirmation_content(
     state: &State,
     confirmation: &crate::maintenance::MaintenanceConfirmation,
+    include_heading: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -2634,11 +2635,6 @@ pub(crate) fn maintenance_confirmation_content(
     };
     let refreshing = state.readiness_pending() || state.configuration_read_pending();
     let is_reindex = confirmation.operation == MaintenanceOperation::ReindexActors;
-    let title = if is_reindex {
-        "Build actor search index".to_owned()
-    } else {
-        format!("Confirm {:?}", confirmation.operation)
-    };
     let confirm_label = if is_reindex {
         "Build index"
     } else {
@@ -2652,7 +2648,14 @@ pub(crate) fn maintenance_confirmation_content(
     let mut content = rune::col()
         .gap(8.0)
         .key("maintenance-confirmation")
-        .child(heading(title, kit))
+        .children(include_heading.then(|| {
+            let title = if is_reindex {
+                "Build actor search index".to_owned()
+            } else {
+                format!("Confirm {:?}", confirmation.operation)
+            };
+            heading(title, kit)
+        }))
         .child(quiet(
             format!(
                 "Gateway {} · Deployment {} · Shared backend catalog · Revision {}",

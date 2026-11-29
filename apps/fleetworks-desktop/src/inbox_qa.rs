@@ -4492,10 +4492,8 @@ mod tests {
             let (drawer, _) = runtime.presented("inbox-body").unwrap();
             let (scroll, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
             let (footer, _) = runtime.presented("inbox-qa-footer").unwrap();
-            assert!((drawer[0] + drawer[2] - size.0).abs() < 0.5);
-            assert!((drawer[1] + drawer[3] - size.1).abs() < 0.5);
             assert!(scroll[1] + scroll[3] <= footer[1] + 0.5);
-            assert!((footer[1] + footer[3] - size.1).abs() < 1.5);
+            assert!((footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 1.5);
             let (notifications, _) = runtime
                 .presented(crate::inbox::NOTIFICATIONS_SCROLL)
                 .unwrap();
@@ -5139,8 +5137,9 @@ mod tests {
                 assert!(runtime.accessibility_json().to_string().contains(details));
                 let (footer, _) = runtime.presented("inbox-qa-footer").unwrap();
                 let (scroll, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
+                let (drawer, _) = runtime.presented("inbox-body").unwrap();
                 assert!(scroll[1] + scroll[3] <= footer[1] + 0.5);
-                assert!((footer[1] + footer[3] - size.1).abs() < 1.5);
+                assert!((footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 1.5);
             }
         }
     }

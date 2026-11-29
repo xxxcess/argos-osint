@@ -666,12 +666,12 @@ pub(crate) fn setup_gateway_content(
             kit,
         ));
     }
-    if !state.startup.active() {
-        body = body.child(backend_mode_card(state, compact, busy, preferences, kit));
-    }
+    let backend_mode = (!state.startup.active()).then(|| {
+        backend_mode_card(state, compact, busy, preferences, kit).key("gateway-backend-type-card")
+    });
 
     if state.is_local_backend() {
-        body = body.child(local_backend_setup_card(
+        body = body.children(backend_mode).child(local_backend_setup_card(
             state,
             narrow,
             compact,
@@ -681,6 +681,8 @@ pub(crate) fn setup_gateway_content(
             shadow_ref,
         ));
     } else {
+        let pairing_first =
+            compact && !state.connected() && !matches!(state.pairing.stage, PairingStage::Idle);
         let origin = TextInput::new(&state.connection.origin)
             .label("Gateway URL")
             .placeholder("https://gateway.example.test")
@@ -688,7 +690,10 @@ pub(crate) fn setup_gateway_content(
             .disabled(busy || state.connected())
             .on_edit(|state: &mut State| &mut state.connection.origin)
             .on_change(|state: &mut State, _| state.profile_editor_changed(true))
-            .on_submit(|state: &mut State, _| state.connect())
+            .on_submit(move |state: &mut State, tx| {
+                state.connect();
+                reveal_compact_pairing(compact, tx);
+            })
             .build(kit)
             .key("gateway-origin");
 
@@ -718,16 +723,34 @@ pub(crate) fn setup_gateway_content(
             preferences,
             pointer_ref,
             shadow_ref,
+        )
+        .key("gateway-url-card");
+        let access = pairing_status(
+            state,
+            compact,
+            pairing_first.then_some(state.connection.origin.text.as_str()),
+            preferences,
+            kit,
         );
-        body = body
-            .child(url_card)
-            .child(pairing_status(state, preferences, kit));
+        body = if pairing_first {
+            body.child(access).children(backend_mode).child(url_card)
+        } else {
+            body.children(backend_mode).child(url_card).child(access)
+        };
     }
     body
 }
 
+fn reveal_compact_pairing(compact: bool, tx: &mut rune::Tx) {
+    if compact {
+        tx.scroll_into_view("pairing-status-card");
+    }
+}
+
 fn pairing_status(
     state: &State,
+    compact: bool,
+    gateway_origin: Option<&str>,
     preferences: crate::accessibility::ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -737,14 +760,21 @@ fn pairing_status(
         .padding(16.0)
         .gap(12.0)
         .key("pairing-status-card")
-        .child(ui_components::section_header(
-            &icons::SHIELD_CHECK,
-            "Gateway access",
-            None,
-            None,
-            None,
-            kit,
-        ));
+        .child(
+            rune::col()
+                .gap(4.0)
+                .child(ui_components::section_header(
+                    &icons::SHIELD_CHECK,
+                    "Gateway access",
+                    None,
+                    None,
+                    None,
+                    kit,
+                ))
+                .children(gateway_origin.map(|origin| {
+                    quiet(format!("Gateway URL · {origin}"), kit).key("pairing-current-origin")
+                })),
+        );
     if state.connected() {
         body = body
             .child(ui_components::async_status_strip(
@@ -793,7 +823,10 @@ fn pairing_status(
                             state.connection.status == ConnectionStatus::Connecting
                                 || state.connection.origin.text.trim().is_empty(),
                         )
-                        .on_press(|state: &mut State| state.connect())
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.connect();
+                            reveal_compact_pairing(compact, tx);
+                        })
                         .build(kit, preferences, pointer_ref),
                 ),
             PairingStage::Working(message) => body.child(ui_components::async_status_strip(
@@ -844,7 +877,10 @@ fn pairing_status(
                             .key("pairing-restart-waiting")
                             .icon(&icons::REFRESH)
                             .finish(MetalFinish::ObsidianPill)
-                            .on_press(|state: &mut State| state.restart_pairing())
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.restart_pairing();
+                                reveal_compact_pairing(compact, tx);
+                            })
                             .build(kit, preferences, pointer_ref),
                     ),
                 ),
@@ -878,12 +914,13 @@ fn pairing_status(
                         .icon(&icons::REFRESH)
                         .finish(MetalFinish::GoldCta)
                         .disabled(state.connection.origin.text.trim().is_empty())
-                        .on_press(move |state: &mut State| {
+                        .on_press_tx(move |state: &mut State, tx| {
                             if restart {
                                 state.restart_pairing();
                             } else {
                                 state.connect();
                             }
+                            reveal_compact_pairing(compact, tx);
                         })
                         .build(kit, preferences, pointer_ref),
                 );
@@ -894,7 +931,10 @@ fn pairing_status(
                             .icon(&icons::KEY)
                             .finish(MetalFinish::ObsidianPill)
                             .disabled(state.connection.origin.text.trim().is_empty())
-                            .on_press(|state: &mut State| state.use_session_only_pairing())
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.use_session_only_pairing();
+                                reveal_compact_pairing(compact, tx);
+                            })
                             .build(kit, preferences, pointer_ref),
                     );
                 }
@@ -932,7 +972,11 @@ fn pairing_status(
             ActionButton::new("Change gateway URL")
                 .key("pairing-change-origin")
                 .finish(MetalFinish::Gunmetal)
-                .on_press(|state: &mut State| state.disconnect())
+                .on_press_tx(|state: &mut State, tx| {
+                    state.disconnect();
+                    tx.scroll_into_view("gateway-origin");
+                    tx.focus("gateway-origin", tx.by_keys());
+                })
                 .build(kit, preferences, pointer_ref),
         );
     }
@@ -1022,6 +1066,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                         crate::backend_views::maintenance_confirmation_content(
                             state,
                             confirmation,
+                            false,
                             preferences,
                             kit,
                         ),
@@ -2235,8 +2280,24 @@ mod tests {
                 scale: 1.0,
             },
         );
+        runtime.reduced_motion = true;
         runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
         runtime
+    }
+
+    fn assert_setup_visible(runtime: &Runtime<State>, key: &str) {
+        let (rect, _) = runtime.presented(key).expect("production pairing element");
+        let ([left, top, width, height], _) = runtime
+            .presented("gateway-setup-body")
+            .expect("actual setup viewport");
+        assert!(
+            rect[0] >= left
+                && rect[0] + rect[2] <= left + width
+                && rect[1] >= top
+                && rect[1] + rect[3] <= top + height,
+            "{key} at {rect:?} must fit in the setup viewport without scrolling",
+        );
     }
 
     fn click(runtime: &mut Runtime<State>, key: &str, clock: &mut f64) {
@@ -2300,6 +2361,10 @@ mod tests {
                 PairingStage::Working(_)
             ));
             assert!(runtime.find("pairing-progress").is_some());
+            if size.1 == 480.0 {
+                assert_setup_visible(&runtime, "pairing-progress");
+                assert_setup_visible(&runtime, "pairing-current-origin");
+            }
             assert!(
                 runtime.find("connect").is_none(),
                 "working state cannot submit another start"
@@ -2320,6 +2385,15 @@ mod tests {
         assert_pre_auth_is_private(&runtime);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains(&challenge.approval_code) && tree.contains(&challenge.pairing_id));
+        assert!(tree.contains("Gateway URL · https://gateway.example.test"));
+        for key in [
+            "pairing-current-origin",
+            "pairing-waiting",
+            "pairing-approval-code",
+            "pairing-request-id",
+        ] {
+            assert_setup_visible(&runtime, key);
+        }
         let code = runtime
             .elements()
             .into_iter()
@@ -2351,7 +2425,10 @@ mod tests {
             "changing destination fences old callbacks"
         );
         assert!(runtime.find("pairing-approval-code").is_none());
-        click(&mut runtime, "gateway-origin", &mut clock);
+        assert_setup_visible(&runtime, "gateway-origin");
+        assert!(runtime.elements().iter().any(|element| {
+            element.focused && element.path.ends_with("gateway-origin/value/input")
+        }));
         runtime.key(KeyEvent {
             key: Key::Command('a'),
             mods: Mods {
@@ -2459,6 +2536,12 @@ mod tests {
                 size,
             );
             assert_pre_auth_is_private(&runtime);
+            if size.1 == 480.0 {
+                assert_setup_visible(&runtime, "pairing-failure");
+                assert_setup_visible(&runtime, "pairing-session-only");
+            } else {
+                assert!(runtime.find("pairing-current-origin").is_none());
+            }
             assert_eq!(
                 runtime.state.pairing.storage_mode,
                 CredentialStorage::SystemKeyring

@@ -43,7 +43,7 @@ The offline package smoke uses a 1,536 MiB ceiling and verifies Small without ne
 
 The local generator answers general questions. For mixed questions, exact workstation observations appear alongside the model's separate explanation. Inbox notification answers preserve the priority and counts supplied by the desktop. These capabilities require a compatible worker pack. Quick Start selects a compatible smoke-verified pack when available.
 
-Questions about an attached job use its current status and can cite up to two short excerpts from the newest authorized log entries for that job. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
+Questions about an attached job use its current status. “How far along is it?” cites the job's recorded progress or says when no progress was verified. A job explanation can cite up to two short excerpts from its newest authorized log entries. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
 
 The Embedded companion writes allowlisted observations to `context/workstation-context.sqlite3` under the selected `--state-dir`. Ordinary authorized readiness and job reads can contribute while Brain is off. The journal adds no polling, and entries reflect observed changes. Assistant history can be incomplete due to retention, collection gaps or resource visibility changes.
 
@@ -51,7 +51,7 @@ Keep the journal and its sidecars inside the owner-only Embedded state directory
 
 ## Workstation question benchmark
 
-Run the workstation questions through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Assistant inference. Use the GPT-2 Small pack directory and manifest SHA-256 from a verified installation or artifact receipt.
+Run the headless workstation benchmark through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Assistant inference. Use the pack directory and manifest SHA-256 from a verified installation or artifact receipt. Match the app revision, platform and pack to your intended measurement.
 
 ```sh
 mkdir -p .agent-scratch
@@ -62,8 +62,12 @@ python3 -B scripts/fleetworks_workstation_bench.py \
 
 Use `--inference-profile profile.json` to override token budgets for an isolated run. The JSON accepts `thinking_input_target`, `thinking_input_max`, `writing_input_target`, `writing_input_max`, `trace_target` and `trace_max`. Omitted properties use the shipped defaults. The benchmark validates the profile before launch. Use the same revision, pack, host, questions and warmup count for each comparison. Change one setting at a time after the packaged default flow passes CI.
 
-The JSON records both passes' actual token counts and timing, first-answer median and p95, terminal latency, citations, correction outcomes and unsupported claims. Post-admission latency includes execution and IPC polling. On Linux the report also records peak resident worker memory observed from the kernel. The benchmark verifies complete cited passages, checks conversational text for repeated sentences, and flags echoed prompt labels.
+The questions cover workstation readiness, resource usage, job counts, corrections and greetings. The benchmark runs two tiny synthetic Actor Seed jobs through registered IPC and checks the answer against each job's committed counters. It sends the same progress question with a different job attached and checks that every citation belongs to that job. A bare follow-up must cite just the fresh observation. An explicit comparison must cite the previous reading separately. The run submits more than 16 sequential questions to catch an idle admission limit.
+
+The JSON records both passes' actual token counts and timing, first-answer median and p95, terminal latency, citations, correction outcomes and unsupported claims. Post-admission latency includes execution and IPC polling. On Linux the report also records peak resident worker memory observed from the kernel. Inspect failed cases by question, returned state, citations and admission versus generation timing.
 
 Use `--warmup-turns` for unmeasured greetings and `--iterations` to repeat the measured cases with a new isolated registration each time. A completed run reports case failures in JSON. Use `--fail-on-error` to also exit nonzero on a fact, route, or reply-style check failure. Launch, setup, and transport errors always exit nonzero.
+
+For visual review, use exact-revision Rune PNGs and accessibility trees from CI. Inspect job and notification attachment previews, the sent transcript, Thinking and Writing meters, trace navigation, Sources, history, Stop and retry at both capture sizes. The headless report establishes model behavior. The Rune artifacts establish rendered state and fixture interactions. Record any separate installed-app testing by platform and operator. [Native verification](../docs/wiki/code/native-verification.md)
 
 [Assistant contract](../docs/wiki/code/assistant-chat-contract.md) · [Hosted verification](../docs/wiki/code/ci.md)

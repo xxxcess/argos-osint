@@ -731,7 +731,8 @@ fn now_ms() -> i64 {
 
 impl ExchangeRow {
     fn retained_at(&self, now: i64) -> bool {
-        self.completed_at == 0 || self.completed_at > now - EXCHANGE_TTL_MS
+        !self.payload.is_empty()
+            && (self.completed_at == 0 || self.completed_at > now - EXCHANGE_TTL_MS)
     }
 
     fn decode(&self) -> Result<Exchange, TxError> {
@@ -1170,10 +1171,13 @@ pub async fn replay(
             let Some(row) = exchange_in(&tx, &id).await? else {
                 return Ok(None);
             };
-            if row.owner != *key
-                || row.generation != state.history_generation
-                || !row.retained_at(now_ms())
-            {
+            if row.owner != *key || row.generation != state.history_generation {
+                return Ok(None);
+            }
+            if row.payload.is_empty() {
+                return Err(abort("missing"));
+            }
+            if !row.retained_at(now_ms()) {
                 return Ok(None);
             }
             let mut exchange = row.decode()?;
@@ -1300,6 +1304,7 @@ async fn recent_completed_in(
         tx.query(
             "SELECT generation,owner,active,accepted_at,completed_at,payload FROM inbox_qa_exchange
          WHERE owner=$owner AND generation=$generation AND active=false AND completed_at>$cutoff
+            AND payload!=''
          ORDER BY completed_at DESC, accepted_at DESC, id DESC LIMIT $limit;",
         )
         .bind(("owner", owner.to_owned()))
@@ -1452,7 +1457,7 @@ pub async fn admit(
                  SELECT VALUE true FROM inbox_qa_replica WHERE generation=$gen AND lease_until > $now AND ready=true LIMIT $active_cap;
                  SELECT VALUE true FROM inbox_qa_exchange WHERE workstation=$workstation AND active=true LIMIT 1;
                  RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE active=true LIMIT $active_cap);
-                 RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE owner=$owner LIMIT $owner_cap);
+                 RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE owner=$owner AND payload!='' LIMIT $owner_cap);
                  RETURN count(SELECT VALUE id FROM inbox_qa_exchange LIMIT $retained_cap);",
             ).bind(("gen", state.generation)).bind(("now", timestamp)).bind(("owner", key.clone()))
               .bind(("workstation", actor.workstation())).bind(("active_cap", MAX_ACTIVE)).bind(("owner_cap", MAX_PER_REGISTRATION))
@@ -1467,10 +1472,7 @@ pub async fn admit(
             let active = jobs::take::<Option<i64>>(&mut reply, 3)?.ok_or_else(|| abort("invalid_store"))?;
             let owner_retained = jobs::take::<Option<i64>>(&mut reply, 4)?.ok_or_else(|| abort("invalid_store"))?;
             let total_retained = jobs::take::<Option<i64>>(&mut reply, 5)?.ok_or_else(|| abort("invalid_store"))?;
-            if active >= MAX_ACTIVE.min(ready * 2)
-                || owner_retained >= MAX_PER_REGISTRATION
-                || total_retained >= MAX_RETAINED
-            {
+            if active >= MAX_ACTIVE.min(ready * 2) || total_retained >= MAX_RETAINED {
                 return Err(abort("busy"));
             }
             let mut frozen = evidence.clone();
@@ -1485,6 +1487,25 @@ pub async fn admit(
                 }
             }
             frozen.request.validate().map_err(|_| abort("invalid_part"))?;
+            if owner_retained >= MAX_PER_REGISTRATION {
+                let mut oldest = jobs::run(&tx, tx.query(
+                    "SELECT VALUE record::id(id) FROM inbox_qa_exchange
+                     WHERE owner=$owner AND generation=$gen AND active=false AND completed_at>0 AND payload!=''
+                     ORDER BY completed_at ASC, accepted_at ASC, id ASC LIMIT 1;",
+                ).bind(("owner", key.clone())).bind(("gen", generation))).await?;
+                let retired = jobs::take::<Vec<String>>(&mut oldest, 0)?;
+                let [oldest] = retired.as_slice() else {
+                    return Err(abort("busy"));
+                };
+                // Erase the transcript, but keep its ID reserved until the normal
+                // expiry so a late retry cannot recreate the same Jobs lease identity.
+                jobs::run(
+                    &tx,
+                    tx.query("UPDATE $oldest SET payload='' RETURN NONE")
+                        .bind(("oldest", jobs::rid("inbox_qa_exchange", oldest))),
+                ).await?;
+                retire_in(&tx, retired).await?;
+            }
             let mut exchange = Exchange {
                 actor: actor.clone(),
                 source: request.source.clone(),

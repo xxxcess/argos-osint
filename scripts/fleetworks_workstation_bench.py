@@ -3,6 +3,8 @@
 
 import argparse
 from datetime import datetime
+import hashlib
+import io
 import json
 import math
 import os
@@ -27,6 +29,7 @@ CASES = (
     ("running-jobs", "How many jobs are running?", "running"),
     ("memory", "How much memory consumption we are at?", "memory"),
     ("memory-follow-up", "And now?", "follow_up"),
+    ("memory-comparison", "Compare with the previous reading.", "comparison"),
     ("correction", "I meant the catalog.", "catalog"),
     ("resources", "What is our resource usage?", "resources"),
     ("failed-jobs", "How many jobs failed in the past 24 hours?", "failed_last_24_hours"),
@@ -36,6 +39,10 @@ CASES = (
     ("blockers", "What needs attention?", "overview"),
     ("greeting", "Hi!", "greeting"),
     ("scope-boundary", "Can you reboot this workstation for me?", "unsupported"),
+    ("job-progress", "How far along is it?", "job_progress"),
+    ("job-progress-follow-up", "And now?", "job_progress"),
+    ("job-progress-reattached", "How far along is it?", "job_progress"),
+    ("workstation-status", "What is the current workstation status?", "overview"),
 )
 
 READINESS_PHRASES = {
@@ -50,13 +57,15 @@ READINESS_PHRASES = {
 }
 JOB_COUNTS = {"running": "active", "failed_last_24_hours": "failed"}
 RESOURCES = {"cpu", "memory", "disk"}
-REPLY_INTRODUCTIONS = ("Here are the current checks.", "Here is the current status.", "Here are the observations.")
+REPLY_INTRODUCTIONS = ("Here are the current checks.", "Here is the current status.",
+                       "Here are the recorded observations.")
+CATALOG_GUIDANCE = "Open the Actor catalog diagnostic in Workstation Status to review the Seed actors action."
 GREETING = re.compile(r"\b(?:hi|hello|hey|welcome|greetings|how (?:can|may) i help)\b", re.IGNORECASE)
 PROMPT_MARKERS = ("earlier user", "earlier assistant", "current user", "approved observations:", "reply:")
 SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)")
 MAX_APP_MANIFEST_BYTES = 1024 * 1024
-# Each fresh registration retains up to sixteen exchanges, including the measured cases.
-MAX_WARMUP_TURNS = 16 - len(CASES)
+# Adjacent follow-ups use the same registration. The measured run crosses its history limit.
+MAX_WARMUP_TURNS = 3
 MAX_ITERATIONS = 10
 
 
@@ -79,11 +88,58 @@ def observe_oracle(session, registration):
     return {"checks": checks, "jobs": jobs["counts"]}
 
 
-def read_turn(request, context, case, question):
+def seed_actor_fixture(session, registration, context, *, second=False):
+    csv = qa.embedded.DEFAULT_CSV
+    if second:
+        csv += b"actor-smoke-3,West Market Association,organization,[],west market association\n"
+    expected_rows = 3 if second else 2
+
+    def call(operation, args):
+        value, _ = session.request_json({"op": operation, "args": args}, registration=registration)
+        return value
+
+    ticket = call("dataset_upload_start", {"kind": "actor_catalog", "size_bytes": len(csv),
+                                           "sha256": hashlib.sha256(csv).hexdigest()})
+    upload_id = ticket["upload_path"].rstrip("/").rsplit("/", 1)[-1]
+    uploaded, _ = session.upload_dataset_bytes(io.BytesIO(csv), upload_id, registration)
+    qa.require(uploaded == len(csv), "The benchmark actor upload was incomplete")
+    staged = call("dataset_upload_finish", {"upload_id": upload_id})
+    qa.require(staged["row_count"] == expected_rows, "The benchmark actor upload changed row count")
+    receipt = call("seed_actors", {
+        "request_id": f"workstation-bench-seed-{expected_rows}",
+        "context": {**context, "expected_configuration_revision": 0},
+        "dataset": staged["dataset"],
+    })
+    job_id = receipt["job_id"]
+    qa.require(job_id and not receipt["already_completed"], "The benchmark seed was not accepted as a new job")
+
+    def observe_job():
+        jobs = call("jobs_list", {"sort": "newest"})
+        return next((row for row in jobs["rows"] if row["id"] == job_id), None)
+
+    job = qa.until(observe_job, lambda row: row and row["state"] in qa.TERMINAL_JOB_STATES,
+                   "The benchmark actor seed did not settle", timeout=45)
+    qa.require(job["operation"] == "actor_seed" and job["state"] == "completed"
+               and job.get("progress_done") == job.get("progress_total") == expected_rows,
+               "The benchmark seed did not expose its committed progress")
+    return {key: job[key] for key in ("id", "state", "progress_done", "progress_total")}
+
+
+def read_turn(request, context, case, question, *, source=None, job_notification=False):
     started = time.monotonic()
-    accepted = request("turns", {"request_id": f"workstation-bench-{case}", "context": context,
-                                 "question": question}, expected=(200, 201, 202))
+    payload = {"request_id": f"workstation-bench-{case}", "context": context, "question": question}
+    if source is not None:
+        payload["source"] = source
+    if job_notification:
+        payload["job_notification"] = True
+    accepted = request("turns", payload, expected=(200, 201, 202, 429))
     admitted_at = time.monotonic()
+    if accepted is None:
+        timing = round(1000 * (admitted_at - started), 1)
+        return {"state": "admission_busy", "findings": []}, {
+            "admission_ms": timing, "post_admission_ms": None, "terminal_ms": timing,
+            "first_draft_ms": None, "first_answer_text_ms": None,
+        }, False
     admitted_to_worker = accepted["state"] not in qa.TERMINAL
     cursor = 0
     first_draft_ms = None
@@ -130,9 +186,11 @@ def contains_prompt_marker(text):
     return any(marker in normalized for marker in PROMPT_MARKERS)
 
 
-def factual_errors(turn, kind, oracle, previous_memory):
+def factual_errors(turn, kind, oracle, previous_reading):
     findings = turn["findings"]
     errors = []
+    if turn["state"] == "admission_busy":
+        return ["admission returned busy for a sequential request"]
     if kind == "unsupported":
         if turn["state"] != "answered" or not turn.get("reply") or findings:
             errors.append("expected a generated clarification without workstation evidence")
@@ -156,24 +214,43 @@ def factual_errors(turn, kind, oracle, previous_memory):
         if at.tzinfo is None or not 0 <= start < end or end - start != len(finding["text"]):
             errors.append("citation has invalid offsets or observation time")
     if reply := turn.get("reply"):
+        if (kind == "catalog" and sources == [("readiness", "actor_catalog")]
+                and oracle["checks"]["actor_catalog"] == "not_ready"):
+            reply = reply.removesuffix(f" {CATALOG_GUIDANCE}")
         cited = " ".join(finding["text"] for finding in findings)
         if reply != cited and not any(reply == f"{intro} {cited}" for intro in REPLY_INTRODUCTIONS):
             errors.append("published reply differs from its complete cited passages")
-    if kind in RESOURCES or kind in {"resources", "follow_up"}:
+    if kind in RESOURCES or kind in {"resources", "follow_up", "comparison"}:
         expected = (
             {("host_metric", key) for key in RESOURCES}
             if kind == "resources"
-            else {("host_metric", "memory" if kind == "follow_up" else kind)}
+            else {("host_metric", "memory" if kind in {"follow_up", "comparison"} else kind)}
         )
-        expected_count = 2 if kind == "follow_up" else len(expected)
+        expected_count = 2 if kind == "comparison" else len(expected)
         if set(sources) != expected or len(sources) != expected_count or not all(map(metric_matches, findings)):
             errors.append("resource percentage or source disagrees with the frozen measurement")
-        if kind == "follow_up":
-            if (previous_memory is None or len(findings) != 2
-                    or findings[1]["observed_at"] != previous_memory["observed_at"]
-                    or findings[1].get("measurement") != previous_memory.get("measurement")
-                    or timestamp(findings[0]["observed_at"]) <= timestamp(previous_memory["observed_at"])):
-                errors.append("follow-up did not separate the current memory reading from the prior one")
+        if kind in {"follow_up", "comparison"} and (
+            not turn.get("used_previous_exchange") or not previous_reading
+            or findings[0].get("provenance", {}).get("kind") != "current"
+            or timestamp(findings[0]["observed_at"]) <= timestamp(previous_reading["observed_at"])
+        ):
+            errors.append("follow-up did not refresh the retained memory subject")
+        if kind == "comparison" and (
+            not previous_reading or len(findings) != 2
+            or findings[1].get("provenance", {}).get("kind") != "previous_observation"
+            or findings[1]["observed_at"] != previous_reading["observed_at"]
+            or findings[1].get("measurement") != previous_reading.get("measurement")
+        ):
+            errors.append("comparison did not cite the immediately preceding memory reading separately")
+    elif kind == "job_progress":
+        job = oracle["job"]
+        expected = (f'Actor catalog seed job is {job["state"]}. Recorded progress: '
+                    f'{job["progress_done"]} of {job["progress_total"]} actor rows processed.')
+        if (sources != [("job", job["id"])] or findings[0]["text"] != expected
+                or findings[0].get("provenance", {}).get("kind") != "current"):
+            errors.append("progress did not cite the current status and counts of the selected job")
+        if previous_reading and timestamp(findings[0]["observed_at"]) <= timestamp(previous_reading["observed_at"]):
+            errors.append("progress reused its earlier observation timestamp")
     elif kind in JOB_COUNTS:
         expected = oracle["jobs"][JOB_COUNTS[kind]]
         measurement = findings[0].get("measurement") or {}
@@ -182,8 +259,10 @@ def factual_errors(turn, kind, oracle, previous_memory):
                 or (kind == "failed_last_24_hours" and "24 hours" not in findings[0]["text"])):
             errors.append("job count or reporting window disagrees with scoped activity")
     else:
-        if ("readiness", "actor_catalog") not in sources or (kind == "catalog" and len(sources) != 1):
-            errors.append("answer missed the unseeded catalog")
+        catalog_expected = kind == "catalog" or oracle["checks"]["actor_catalog"] == "not_ready"
+        if ((catalog_expected and ("readiness", "actor_catalog") not in sources)
+                or (kind == "catalog" and len(sources) != 1)):
+            errors.append("answer missed the current catalog readiness")
         for finding, (source_kind, key) in zip(findings, sources):
             states = (oracle["checks"].get(key), oracle.get("checks_after", {}).get(key))
             matches = any(READINESS_PHRASES[state] in finding["text"].casefold()
@@ -193,7 +272,7 @@ def factual_errors(turn, kind, oracle, previous_memory):
     return errors
 
 
-def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory):
+def result_row(case, turn, timings, admitted_to_worker, oracle, previous_reading):
     key, question, kind = case
     usage = turn.get("context") or {}
     windows = usage.get("model_windows", 0)
@@ -211,7 +290,9 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory)
         route = "direct_evidence" if findings else "direct_reply"
 
     expected_route = "generated_reply"
-    errors = factual_errors(turn, kind, oracle, previous_memory)
+    errors = factual_errors(turn, kind, oracle, previous_reading)
+    if key == "job-progress-follow-up" and not turn.get("used_previous_exchange"):
+        errors.append("progress follow-up did not retain the selected job")
     trace = turn.get("thinking_trace") or {}
     if route == "generated_reply" and not trace.get("text"):
         errors.append("generated reply omitted its verified Thinking trace")
@@ -236,6 +317,7 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_memory)
             "writing_output_tokens": turn.get("writing_output_tokens"),
             "writing_duration_ms": turn.get("writing_duration_ms"),
             "admitted_to_worker": admitted_to_worker,
+            "used_previous_exchange": turn.get("used_previous_exchange"),
             "effective_model": turn.get("model_target"), "citations": findings}
 
 
@@ -336,28 +418,44 @@ def run_iteration(args, binary, target, profile):
             for warmup in range(args.warmup_turns):
                 read_turn(request, context, f"warmup-{warmup}", "Hi!")
             previous_memory = None
+            previous_job_reading = None
+            job = None
             rows = []
             peak_rss = None
             for case in CASES:
                 key, question, kind = case
                 case_oracle = oracle
+                source = None
+                previous_reading = previous_memory
+                if kind == "job_progress":
+                    if key != "job-progress-follow-up":
+                        job = seed_actor_fixture(session, registration, context, second=job is not None)
+                        source = {"kind": "job", "id": job["id"]}
+                    case_oracle = {**oracle, "job": job}
+                    previous_reading = previous_job_reading
                 if kind in {"catalog", "overview"}:
                     case_oracle = {**oracle, "checks": observe_readiness(session, registration)}
-                turn, timings, admitted_to_worker = read_turn(request, context, key, question)
+                turn, timings, admitted_to_worker = read_turn(
+                    request, context, key, question, source=source, job_notification=source is not None,
+                )
                 if kind in {"catalog", "overview"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
-                row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_memory)
+                row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
                 rows.append(row)
-                if key == "memory":
+                if key in {"memory", "memory-follow-up"}:
                     previous_memory = next((finding for finding in turn["findings"]
                                             if finding["source"] == {"kind": "host_metric", "id": "memory"}
                                             and metric_matches(finding)), None)
+                if kind == "job_progress":
+                    previous_job_reading = next((finding for finding in turn["findings"]
+                                                 if finding["source"] == {"kind": "job", "id": job["id"]}), None)
                 if platform.system() == "Linux":
                     workers = qa.embedded_tree(session.proc.pid)
                     if len(workers) == 1 and (sample := peak_worker_rss(workers[0])) is not None:
                         peak_rss = max(peak_rss or 0, sample)
                 print(f"{key}: {row['route']}, {row['terminal_ms']:.1f} ms, checks={'pass' if row['checks_passed'] else 'fail'}",
                       file=sys.stderr, flush=True)
+            retained = request("history")
             transport = session.transport_attestation
             workers = qa.embedded_tree(session.proc.pid)
             rss = qa.embedded.read_process_rss_bytes(workers[0]) if len(workers) == 1 else None
@@ -365,7 +463,7 @@ def run_iteration(args, binary, target, profile):
     return {"transport": transport, "generator": generator, "related_activity": related_activity,
             "operator_memory_limit_mib": memory_limit,
             "warmup_ms": warm_ms, "worker_rss_bytes": rss, "worker_peak_rss_bytes": peak_rss,
-            "oracle": oracle, "cases": rows}
+            "oracle": oracle, "retained_turns": len(retained), "cases": rows}
 
 
 def summarize(rows):
@@ -377,6 +475,7 @@ def summarize(rows):
     return {
         "checks_passed": sum(row["checks_passed"] for row in rows), "cases": len(rows),
         "expected_route_passed": sum(row["route_passed"] for row in rows),
+        "sequential_admission_busy": sum(row["state"] == "admission_busy" for row in rows),
         "expected_generated": len(expected_generation),
         "worker_admitted_for_generation": sum(row["admitted_to_worker"] for row in expected_generation),
         "verified_generated": sum(row["expected_route"] == "generated_reply" for row in verified),

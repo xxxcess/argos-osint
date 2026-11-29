@@ -18,6 +18,7 @@ pub(super) enum Question {
     HostResources,
     JobsSummary,
     RunningJobList,
+    JobProgress,
     ContextStatus(ChatSourceKind),
     ContextLogs(ChatSourceKind),
     Configuration,
@@ -74,13 +75,7 @@ const CURRENT_TIME: &[&str] = &[" right now", " currently", " at the moment", " 
 
 /// Match the whole question so additional subjects or qualifiers cannot silently change its scope.
 pub(super) fn classify(question: &str) -> Question {
-    let normalized = question
-        .to_ascii_lowercase()
-        .replace(['_', '-'], " ")
-        .replace('’', "'")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let normalized = normalized_question(question);
     let normalized = trim_sentence_end(&normalized);
     let normalized = normalized
         .strip_suffix(" no suggestions")
@@ -100,6 +95,29 @@ pub(super) fn classify(question: &str) -> Question {
     intent
 }
 
+pub(super) fn requests_comparison(question: &str) -> bool {
+    let normalized = normalized_question(question);
+    let request =
+        without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
+    comparison_follow_up(request)
+        || request == "what changed in the indexing job since the last check"
+}
+
+pub(super) fn asks_for_prior_reason(question: &str) -> bool {
+    let normalized = normalized_question(question);
+    without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized))) == "why"
+}
+
+fn normalized_question(question: &str) -> String {
+    question
+        .to_ascii_lowercase()
+        .replace(['_', '-'], " ")
+        .replace('’', "'")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(super) fn is_operational(intent: Question) -> bool {
     matches!(
         intent,
@@ -111,6 +129,7 @@ pub(super) fn is_operational(intent: Question) -> bool {
             | Question::HostResources
             | Question::JobsSummary
             | Question::RunningJobList
+            | Question::JobProgress
             | Question::ContextStatus(_)
             | Question::ContextLogs(_)
             | Question::Configuration
@@ -257,35 +276,11 @@ fn classify_simple(question: &str) -> Question {
     if GREETINGS.contains(&question) {
         return Question::Greeting;
     }
-    let question = GREETINGS
-        .iter()
-        .find_map(|salutation| {
-            let rest = question.strip_prefix(*salutation)?;
-            strip_any_prefix(rest, &[", ", "! ", ". ", " "])
-        })
-        .or_else(|| {
-            strip_any_prefix(
-                question,
-                &["thanks, ", "thanks! ", "thank you, ", "thank you! "],
-            )
-        })
-        .unwrap_or(question);
-    let question = strip_any_prefix(question, &["please, ", "please "]).unwrap_or(question);
+    let question = without_opening_courtesy(question);
     if let Some(intent) = conversational_intent(question) {
         return intent;
     }
-    let question = strip_any_suffix(
-        question,
-        &[
-            ", please",
-            " please",
-            ", thanks",
-            " thanks",
-            ", thank you",
-            " thank you",
-        ],
-    )
-    .map_or(question, trim_sentence_end);
+    let question = without_closing_courtesy(question);
     if let Some(intent) = conversational_intent(question) {
         return intent;
     }
@@ -366,6 +361,19 @@ fn classify_simple(question: &str) -> Question {
     ) {
         return Question::ExplainSelected;
     }
+    if matches!(
+        request,
+        "how far along is it"
+            | "how far along is this job"
+            | "how far along is the job"
+            | "how far along is the attached job"
+            | "how far along is the selected job"
+            | "how much progress has this job made"
+            | "what is the progress of this job"
+            | "what's the progress of this job"
+    ) {
+        return Question::JobProgress;
+    }
     let context = match query {
         "what changed in the indexing job since the last check" => Some(ChatSourceKind::Job),
         "status of this job"
@@ -420,6 +428,9 @@ fn classify_simple(question: &str) -> Question {
 }
 
 fn conversational_intent(question: &str) -> Option<Question> {
+    if comparison_follow_up(question) {
+        return Some(Question::FollowUp);
+    }
     let intent = match question {
         "how are you" | "how are you doing" | "how's it going" => Question::Greeting,
         "thanks" | "thank you" | "thanks a lot" | "thank you so much" | "many thanks" | "ok"
@@ -443,15 +454,9 @@ fn conversational_intent(question: &str) -> Option<Question> {
         | "what can you help me with"
         | "what can you help with" => Question::Help,
         "and now"
-        | "why"
         | "what about now"
         | "how about now"
-        | "has that changed"
-        | "has it changed"
-        | "any change"
-        | "any changes"
-        | "is that still true"
-        | "is it still the same"
+        | "why"
         | "check again"
         | "can you check again"
         | "could you check again" => Question::FollowUp,
@@ -481,6 +486,54 @@ fn conversational_intent(question: &str) -> Option<Question> {
         _ => return None,
     };
     Some(intent)
+}
+
+fn comparison_follow_up(question: &str) -> bool {
+    matches!(
+        question,
+        "compare with the previous reading"
+            | "compare with the last reading"
+            | "has that changed"
+            | "has it changed"
+            | "any change"
+            | "any changes"
+            | "is that still true"
+            | "is it still the same"
+            | "what changed"
+            | "what changed with it"
+    )
+}
+
+fn without_opening_courtesy(question: &str) -> &str {
+    let question = GREETINGS
+        .iter()
+        .find_map(|salutation| {
+            let rest = question.strip_prefix(*salutation)?;
+            strip_any_prefix(rest, &[", ", "! ", ". ", " "])
+        })
+        .or_else(|| {
+            strip_any_prefix(
+                question,
+                &["thanks, ", "thanks! ", "thank you, ", "thank you! "],
+            )
+        })
+        .unwrap_or(question);
+    strip_any_prefix(question, &["please, ", "please "]).unwrap_or(question)
+}
+
+fn without_closing_courtesy(question: &str) -> &str {
+    strip_any_suffix(
+        question,
+        &[
+            ", please",
+            " please",
+            ", thanks",
+            " thanks",
+            ", thank you",
+            " thank you",
+        ],
+    )
+    .map_or(question, trim_sentence_end)
 }
 
 fn trim_sentence_end(value: &str) -> &str {

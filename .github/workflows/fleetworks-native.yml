@@ -187,9 +187,11 @@ jobs:
             --scene inbox-qa-off-embedded --scene inbox-qa-off-distributed --scene inbox-qa-pending \
             --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
             --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
+            --scene inbox-qa-busy-retry \
             --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
             --scene inbox-qa-math-trace \
             --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
+            --scene inbox-qa-job-follow-up \
             --scene inbox-qa-sources --scene jobs-assistant-explain --scene inbox-qa-explain-notification \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
@@ -200,6 +202,10 @@ jobs:
             --scene workstation-settings-assistant-pack-error \
             --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
             --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "inbox-qa-job-follow-up=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-job-follow-up=inbox-qa-sources-back \
+            --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
+            --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
             --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
             --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
             --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \

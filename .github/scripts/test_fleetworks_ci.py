@@ -57,6 +57,19 @@ class VerificationPassTests(unittest.TestCase):
                          ["x86_64-apple-darwin", "aarch64-apple-darwin"])
         self.assertFalse(second["web"])
 
+    def test_workstation_benchmark_uses_existing_inbox_qa_lanes(self):
+        for path in ("scripts/fleetworks_workstation_bench.py", "scripts/test_fleetworks_workstation_bench.py"):
+            with self.subTest(path=path):
+                self.assertTrue(ci.inbox_qa_path(path))
+                plan = self.scopes(path)
+                self.assertEqual(plan["scope"]["scopes"], [])
+                first = ci.verification("first", plan, inbox_qa=True)
+                self.assertTrue(first["desktop_linux"])
+                self.assertFalse(first["server"])
+                self.assertFalse(first["images"])
+                self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                                 ["x86_64-unknown-linux-gnu"])
+
     def test_nightly_native_release_requires_only_its_embedded_packs_without_a_qa_diff(self):
         plan = self.scopes("apps/fleetworks-desktop/src/startup.rs")
         plan["inbox_qa"] = True

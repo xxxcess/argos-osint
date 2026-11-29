@@ -194,6 +194,50 @@ jobs:
           if [[ "$QA_NIGHTLY_RELEASE" == true ]]; then
             ln "$pack/$archive" "$release/$archive"
           fi
+      - name: Benchmark workstation questions through the packaged companion
+        if: inputs.target == 'x86_64-unknown-linux-gnu' && inputs.release-version == ''
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/inbox-qa-extracted/Fleetworks-linux-x86_64"
+          native_manifest="$app/share/fleetworks/fleetworks-manifest.json"
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          digests="$pack/digests.json"
+          evidence="$RUNNER_TEMP/inbox-qa-evidence"
+          manifest_sha256="$(jq -er '.manifest_sha256' "$digests")"
+          companion_sha256="$(jq -er '.companion.sha256' "$native_manifest")"
+          bundled_path="share/fleetworks/resources/inbox-qa-pack"
+          if jq -e '.inbox_qa_pack != null' "$native_manifest" >/dev/null; then
+            jq -e --arg path "$bundled_path" --slurpfile pack "$digests" '
+              .inbox_qa_pack as $bundle | $pack[0] as $receipt |
+              $bundle.relative_path == $path and $bundle.model_target == "gpt2-small" and
+              $bundle.manifest_sha256 == $receipt.manifest_sha256 and
+              $bundle.archive_sha256 == $receipt.archive_sha256 and
+              $bundle.run_attempt == $receipt.run_attempt
+            ' "$native_manifest" >/dev/null
+            benchmark_pack="$app/$bundled_path"
+          else
+            benchmark_tmp="$(mktemp -d "$RUNNER_TEMP/inbox-qa-benchmark.XXXXXX")"
+            trap 'rm -rf -- "$benchmark_tmp"' EXIT
+            benchmark_pack="$benchmark_tmp/pack"
+            python3 -B scripts/fleetworks_qa_pack.py install --target "$QA_TARGET" --chat-model gpt2-small \
+              --archive "$pack/Fleetworks-Inbox-QA-Pack-$QA_TARGET.tar.gz" \
+              --archive-sha256 "$(jq -er '.archive_sha256' "$digests")" \
+              --manifest-sha256 "$manifest_sha256" --output "$benchmark_pack"
+          fi
+          report="$evidence/workstation-benchmark-$QA_TARGET.json"
+          sudo -- unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- /usr/bin/env \
+            HOME="$RUNNER_TEMP/inbox-qa-empty-home" PYTHONDONTWRITEBYTECODE=1 \
+            python3 -B scripts/fleetworks_workstation_bench.py --app "$app" --pack-dir "$benchmark_pack" \
+            --manifest-sha256 "$manifest_sha256" --iterations 1 --fail-on-error | tee "$report"
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$QA_TARGET" \
+            --arg manifest "$manifest_sha256" --arg companion "$companion_sha256" '
+              .app_revision == $head and .app_dirty == false and .target == $target and
+              .pack_manifest_sha256 == $manifest and .companion_sha256 == $companion and
+              .transport.transport == "embedded-unix-socket" and
+              (.cases | type == "array" and length > 0)
+            ' "$report" >/dev/null
       - name: Verify visible Embedded streaming in the packaged Linux window
         if: inputs.target == 'x86_64-unknown-linux-gnu' && inputs.release-version == ''
         shell: bash

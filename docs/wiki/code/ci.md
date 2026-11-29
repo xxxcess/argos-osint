@@ -53,6 +53,8 @@ GitHub-hosted runners are the default. They build Docker images with Buildx and 
 
 The Embedded Assistant verification exercises the exact packaged Linux x86_64 app in the first pass and the macOS Intel and Apple Silicon apps in the second pass. The offline smoke checks the GPT-2 Small default, measured Thinking and Writing inputs against their independent 512-token targets and 800-token ceilings, worker reuse, cancellation and unload. The Linux pack job also runs an isolated streaming workload for FLAN-T5 Base.
 
+The Linux x86_64 debug Assistant lane runs the workstation question benchmark with the verified pack in a loopback-only network namespace. Read `workstation-benchmark-x86_64-unknown-linux-gnu.json` in the `Fleetworks-Inbox-QA-Embedded-*` artifact for exact-revision facts, route checks, citations and timing. Use the separate native capture artifacts to review the Inbox flow at 640 × 480 and 1280 × 800. Record the package revision and capture verdict alongside the headless result. [Benchmark and visual review](../../../deploy/inbox-qa.md#workstation-question-benchmark)
+
 The [image helper](../../../.github/scripts/release_images.py) builds and loads CI images from the [shared Bake file](../../../deploy/docker-bake.hcl). The backend closure is `runtime`, `search-index` and `surrealdb`, with `web` added when selected. A full review also verifies the preloaded development Web image when selected. The Compose profiles run with `--no-build` against the loaded image IDs, and Web-only packaging retains its standalone smoke. Both builders produce images under the same tags for smoke, digest verification and release staging.
 
 ### Switch the default provider
@@ -123,6 +125,7 @@ gh workflow run fleetworks.yml --ref "$review_branch" \
 | `Fleetworks-Docker-Smoke-and-Timings` | Compose or web smoke evidence and build/load times, labeled by builder and architecture |
 | `Fleetworks-Release-Docker-Images` | Checked release image archive, checksums, and staging digests |
 | `Fleetworks-Linux-Desktop-UI-Captures`, `Fleetworks-Native-UI-PNGs-and-Accessibility-Trees` | Rune screenshots and accessibility trees |
+| `Fleetworks-Inbox-QA-Embedded` | Packaged companion smoke and the Linux debug workstation benchmark report |
 | `Fleetworks-Intel-Web-Playwright-Reports-and-Captures` | Browser test reports and captures |
 | `Fleetworks-Atlas-BERT-Worker-Bundle` | Packaged Atlas worker, model and libraries |
 

@@ -126,6 +126,12 @@ struct Pending {
     request: QaTurnRequest,
     origin: SubmissionOrigin,
     sent_at: i64,
+    attachment: Option<PendingAttachment>,
+}
+
+struct PendingAttachment {
+    source: SelectedSource,
+    draft_text: String,
 }
 
 impl Pending {
@@ -134,6 +140,7 @@ impl Pending {
             request,
             origin,
             sent_at: Utc::now().timestamp(),
+            attachment: None,
         }
     }
 }
@@ -260,6 +267,20 @@ struct SelectedSource {
     origin: SourceOrigin,
 }
 
+#[derive(Clone, Copy)]
+enum QaStatus {
+    Settings(&'static str),
+    Composer(&'static str),
+}
+
+impl QaStatus {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Settings(message) | Self::Composer(message) => message,
+        }
+    }
+}
+
 pub(crate) struct InboxQa {
     binding: Option<Binding>,
     settings: Option<QaSettings>,
@@ -268,7 +289,7 @@ pub(crate) struct InboxQa {
     pending: Option<Pending>,
     draft: TextEdit,
     source: Option<SelectedSource>,
-    status: Option<&'static str>,
+    status: Option<QaStatus>,
     settings_loaded: bool,
     details_open: bool,
     sources_open: bool,
@@ -324,11 +345,14 @@ impl InboxQa {
     }
 
     fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
-        // A composer request retains its attachment across transport retries.
+        let mut pending = Pending::new(request, origin);
         if origin == SubmissionOrigin::Composer {
-            self.source = None;
+            pending.attachment = self.source.take().map(|source| PendingAttachment {
+                source,
+                draft_text: self.draft.text.clone(),
+            });
         }
-        self.pending = Some(Pending::new(request, origin));
+        self.pending = Some(pending);
         self.history.select(None);
         self.reset_transcript_view();
         self.status = None;
@@ -558,6 +582,26 @@ impl InboxQa {
         Some(origin)
     }
 
+    fn reject_submission(&mut self, error: ClientError, now: f64) -> Option<SubmissionOrigin> {
+        let pending = self.pending.take();
+        let origin = pending.as_ref().map(|pending| pending.origin);
+        if matches!(error, ClientError::Status(429)) && self.source.is_none() {
+            self.source = pending
+                .and_then(|pending| pending.attachment)
+                .filter(|attachment| attachment.draft_text == self.draft.text)
+                .map(|attachment| attachment.source);
+        }
+        let unavailable = matches!(error, ClientError::Status(503));
+        self.status = (!unavailable).then(|| QaStatus::Composer(status_message(error)));
+        self.settings_refresh_required |= unavailable;
+        self.next_settings_at = now;
+        if denied(error) {
+            self.retire();
+            self.settings_loaded = false;
+        }
+        origin
+    }
+
     fn retry_after(&mut self, now: f64) -> f64 {
         self.retry_count = (self.retry_count + 1).min(5);
         let delay = (0.25 * f64::from(1 << self.retry_count)).min(SETTINGS_REFRESH);
@@ -640,6 +684,36 @@ impl State {
             self.open_connection_settings();
             self.inbox_qa.details_open = true;
         }
+    }
+
+    /// Show a synthetic notification question after its admission was rejected.
+    #[doc(hidden)]
+    pub fn fixture_show_inbox_qa_busy(&mut self, notice_id: u64, question: &str) {
+        if !self.fixture {
+            return;
+        }
+        let (reference, title) = self
+            .notification_source(notice_id)
+            .expect("fixture notification source");
+        self.inbox_qa.source = Some(SelectedSource {
+            reference,
+            title: title.to_owned(),
+            origin: SourceOrigin::Explain(ExplainOrigin::Notification),
+        });
+        self.inbox_qa.draft = TextEdit::new(question);
+        let context = self
+            .registration
+            .context
+            .as_ref()
+            .expect("fixture registration");
+        let request = self
+            .inbox_question_request("fixture-busy-request".into(), context, question)
+            .expect("fixture attached question");
+        self.inbox_qa
+            .begin_submission(request, SubmissionOrigin::Composer);
+        let _ = self
+            .inbox_qa
+            .reject_submission(ClientError::Status(429), self.clock);
     }
 
     /// Display the synthetic turn's accepted trace in the production Inbox.
@@ -1111,7 +1185,7 @@ impl State {
                 qa.status = None;
             }
             Reply::Settings(Err(error)) => {
-                qa.status = Some(status_message(error));
+                qa.status = Some(QaStatus::Settings(status_message(error)));
                 if denied(error) {
                     qa.retire();
                     qa.settings_loaded = false;
@@ -1126,7 +1200,7 @@ impl State {
                 } else {
                     status_message(error)
                 };
-                qa.status = Some(message);
+                qa.status = Some(QaStatus::Settings(message));
                 if admission_rejected(error) {
                     qa.pending_inference = None;
                 }
@@ -1157,16 +1231,10 @@ impl State {
                 }
             }
             Reply::Submit(Err(error)) if admission_rejected(error) => {
-                let unavailable = matches!(error, ClientError::Status(503));
-                let origin = qa.pending.take().map(|pending| pending.origin);
-                qa.status = (!unavailable).then(|| status_message(error));
-                qa.settings_refresh_required |= unavailable;
-                qa.next_settings_at = now;
-                if denied(error) {
-                    qa.retire();
-                    qa.settings_loaded = false;
-                } else if origin == Some(SubmissionOrigin::Composer)
-                    && !unavailable
+                let origin = qa.reject_submission(error, now);
+                if origin == Some(SubmissionOrigin::Composer)
+                    && !denied(error)
+                    && !matches!(error, ClientError::Status(503))
                     && self.inbox.open
                     && self.inbox.transcript_at_bottom
                 {
@@ -1174,7 +1242,9 @@ impl State {
                 }
             }
             Reply::Submit(Err(_)) => {
-                qa.status = Some("Checking whether the backend accepted this question…");
+                qa.status = Some(QaStatus::Composer(
+                    "Checking whether the backend accepted this question…",
+                ));
                 qa.resume = true;
                 qa.next_turn_at = qa.retry_after(now);
             }
@@ -1236,7 +1306,7 @@ impl State {
                 }
             }
             Reply::Latest(Err(error)) | Reply::Events(Err(error)) | Reply::Cancel(Err(error)) => {
-                qa.status = Some(status_message(error));
+                qa.status = Some(QaStatus::Composer(status_message(error)));
                 qa.resume = true;
                 qa.next_turn_at = qa.retry_after(now);
                 if denied(error) {
@@ -1279,18 +1349,24 @@ impl State {
             return;
         }
         if question.len() > MAX_INPUT_BYTES {
-            self.inbox_qa.status = Some("Shorten the question to 4 KiB or fewer.");
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Shorten the question to 4 KiB or fewer.",
+            ));
             return;
         }
         let Some(context) = self.registration.context.as_ref() else {
             return;
         };
         let Ok(request_id) = crate::platform::request_id() else {
-            self.inbox_qa.status = Some("Could not prepare the question. Try again.");
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Could not prepare the question. Try again.",
+            ));
             return;
         };
         let Ok(request) = self.inbox_question_request(request_id, context, question) else {
-            self.inbox_qa.status = Some("Check the question and selected source, then try again.");
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Check the question and selected source, then try again.",
+            ));
             return;
         };
         self.submit_inbox_request(request, SubmissionOrigin::Composer, tx);
@@ -1312,7 +1388,9 @@ impl State {
             return;
         };
         let Ok(request_id) = crate::platform::request_id() else {
-            self.inbox_qa.status = Some("Could not prepare the question. Try again.");
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Could not prepare the question. Try again.",
+            ));
             return;
         };
         let request = QaTurnRequest::new(
@@ -1323,7 +1401,9 @@ impl State {
         )
         .and_then(|request| request.with_next_route(turn_id.to_owned(), route_id.to_owned()));
         let Ok(request) = request else {
-            self.inbox_qa.status = Some("Could not prepare the question. Try again.");
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Could not prepare the question. Try again.",
+            ));
             return;
         };
         if self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx) {
@@ -1596,13 +1676,17 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
     let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
     let phase = phase_label(state);
     let problem = embedded_problem(state);
+    let settings_message = match state.inbox_qa.status {
+        Some(QaStatus::Settings(message)) => Some(message),
+        _ => None,
+    };
     let badge = match (problem.is_some(), phase) {
         (false, Some((label, tone))) => Some(
             crate::ui_components::status_pill(label, None, tone, kit)
                 .key(SETTINGS_STATUS)
                 .live_region(LiveRegion::Polite),
         ),
-        (false, None) if state.inbox_qa.status.is_none() => Some(
+        (false, None) if settings_message.is_none() => Some(
             crate::ui_components::skeleton_text_value(
                 "Checking Brain",
                 52.0,
@@ -1672,7 +1756,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
     }
     if let Some(problem) = &problem {
         content = content.child(problem_status(problem, kit).key(SETTINGS_ERROR));
-    } else if let Some(status) = state.inbox_qa.status {
+    } else if let Some(status) = settings_message {
         content = content.child(hint(status, kit).role("status"));
     } else if phase.is_some_and(|(label, _)| label == "Unavailable") && state.supports_inbox_qa() {
         content = content.child(hint(UNAVAILABLE_NUDGE, kit));
@@ -2580,7 +2664,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     if !ready {
         content = content.child(composer_availability(state, progress, kit, preferences));
     }
-    if let Some(status) = qa.status {
+    if let Some(status) = qa.status.map(QaStatus::message) {
         content = content.child(hint(status, kit).role("status"));
     }
     if !ready && qa.active().is_none() {
@@ -2783,7 +2867,7 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     {
         Some("Stopping")
     } else if state.inbox_qa_settings().is_none() {
-        state.inbox_qa.status
+        state.inbox_qa.status.map(QaStatus::message)
     } else if state
         .inbox_qa_settings()
         .is_some_and(|settings| settings.enabled)
@@ -3827,7 +3911,7 @@ mod tests {
         }));
 
         runtime.update(|state, _| {
-            state.inbox_qa.status = Some("Could not check backend inference.");
+            state.inbox_qa.status = Some(QaStatus::Settings("Could not check backend inference."));
         });
         runtime.frame(1.25);
         assert!(runtime.find("inbox-qa-inference-loading").is_none());
@@ -4992,6 +5076,123 @@ mod tests {
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert!(runtime.accessibility_json().to_string().contains(FINDING));
         assert!(runtime.find("inbox-qa-send").is_some());
+    }
+
+    #[test]
+    fn busy_attached_question_keeps_its_preview_and_can_be_sent_again() {
+        const DRAFT: &str = "Is the selected job still running? ";
+        const BUSY: &str = "Backend inference is busy. Try again shortly.";
+        const SEND: &str = "inbox-qa-send";
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = qa_drawer(size, Some(turn(QaTurnState::Answered, 3)));
+            runtime.update(|state, _| {
+                state.fixture = false;
+                assert!(state.sync_inbox_qa_binding());
+                state.fixture = true;
+                state.inbox = crate::inbox::Inbox::default();
+                state.fixture_show_triage_job_notice();
+                state
+                    .connection
+                    .capabilities
+                    .as_mut()
+                    .unwrap()
+                    .features
+                    .extend([
+                        QA_TRIAGE_FEATURE.into(),
+                        QA_JOB_NOTIFICATION_LOGS_FEATURE.into(),
+                    ]);
+            });
+            runtime.frame(0.75);
+            assert!(runtime.find(REPLY).is_some());
+            press_disclosure(&mut runtime, "inbox-item-1-explain", 1.0);
+            runtime.key(KeyEvent {
+                key: Key::Text(DRAFT.into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.25);
+            press_disclosure(&mut runtime, SEND, 1.25);
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            let first = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .unwrap()
+                .request
+                .clone();
+
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(429))));
+            runtime.frame(1.5);
+            assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+            assert!(runtime.state.inbox_qa.pending.is_none());
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains(BUSY));
+            assert!(tree.contains("Attached evidence: Job · Fixture job"));
+
+            press_disclosure(&mut runtime, SEND, 1.75);
+            let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_ne!(first.request_id, retry.request_id);
+            assert_eq!(first.question, DRAFT.trim());
+            assert_eq!(first.question, retry.question);
+            assert_eq!(first.source, retry.source);
+            assert!(first.job_notification && retry.job_notification);
+
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(429))));
+            runtime.update(|state, tx| {
+                state.inbox.close();
+                state.open_connection_settings();
+                tx.scroll_into_view(SETTINGS_CONTROL);
+            });
+            runtime.frame(2.0);
+            runtime.frame(0.25);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(SETTINGS_STATUS)
+                    && element.label.as_deref() == Some("Ready")
+            }));
+            assert!(!tree.contains(BUSY));
+        }
+    }
+
+    #[test]
+    fn busy_rejection_preserves_new_composer_edits_and_attachments() {
+        let state = crate::tests::registered_fixture();
+        let context = MutationContext::new(state.registration.context.as_ref().unwrap());
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-job".into()).unwrap();
+        let newer =
+            ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into()).unwrap();
+        const QUESTION: &str = "What happened to this job?";
+        for (draft, new_attachment) in [("A new question", None), (QUESTION, Some(newer))] {
+            let mut qa = InboxQa::default();
+            qa.draft = TextEdit::new(QUESTION);
+            qa.source = Some(SelectedSource {
+                reference: source.clone(),
+                title: "Fixture job".into(),
+                origin: SourceOrigin::Explain(ExplainOrigin::Job),
+            });
+            let request = QaTurnRequest::new(
+                "fixture-busy-request".into(),
+                context.clone(),
+                QUESTION.into(),
+                Some(source.clone()),
+            )
+            .unwrap();
+            qa.begin_submission(request, SubmissionOrigin::Composer);
+            qa.draft = TextEdit::new(draft);
+            qa.source = new_attachment.clone().map(|reference| SelectedSource {
+                reference,
+                title: "Actor search".into(),
+                origin: SourceOrigin::Selection,
+            });
+
+            let _ = qa.reject_submission(ClientError::Status(429), 1.0);
+            assert_eq!(qa.draft.text, draft);
+            assert_eq!(
+                qa.source.as_ref().map(|attachment| &attachment.reference),
+                new_attachment.as_ref()
+            );
+        }
     }
 
     #[test]

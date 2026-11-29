@@ -675,10 +675,15 @@ def exercise(request, registration, model, readiness, running_jobs):
     dialogue_rss_bytes = embedded.read_process_rss_bytes(worker)
     preceding = readings["memory_follow_up"]
     follow_up = ask("conversational-follow-up-1", "And now?")
-    measured = cited_metric(follow_up, "memory", "memory usage", previous=preceding)
+    measured = cited_metric(follow_up, "memory", "memory usage")
     require(follow_up["question"] == "And now?" and follow_up["used_previous_exchange"]
+            and follow_up["findings"][0]["provenance"] == {"kind": "current"}
             and observed(measured) > observed(preceding),
-            "the follow-up did not retain its subject and refresh its observation")
+            "the follow-up did not use only a fresh observation of its retained subject")
+    comparison = ask("conversational-comparison", "Compare with the previous reading.")
+    compared = cited_metric(comparison, "memory", "memory usage", previous=measured)
+    require(comparison["used_previous_exchange"] and observed(compared) > observed(measured),
+            "the explicit comparison did not obtain a new observation")
     history_started = datetime.now(timezone.utc)
     recorded = ask("recorded-index", "Is actor search ready since yesterday?")
     historical = [finding for finding in recorded["findings"]
@@ -720,8 +725,7 @@ def exercise(request, registration, model, readiness, running_jobs):
     query = {"turn_id": general["turn_id"], "after": 0, "wait_seconds": 0}
     request("events", query=query, expected=404)
 
-    # The preceding conversation reaches the retained-turn limit. Check a typed
-    # clarification after Off clears those turns and opens a fresh generation.
+    # Check a typed clarification after Off clears history and opens a fresh generation.
     reset = request("settings", {"context": context, "expected_revision": request("settings")["revision"],
                                  "enabled": True})
     ready = ready_model(request, "gpt2-small", updated=reset)

@@ -878,6 +878,65 @@ mod native {
         state.fixture_show_triage_job_notice();
     }
 
+    fn inbox_qa_busy_retry(state: &mut State) {
+        inbox_qa_explain_notification(state);
+        state.fixture_show_inbox_qa_busy(1, "What is the current status of this job?");
+    }
+
+    fn inbox_qa_job_follow_up(state: &mut State) {
+        registered(state);
+        state.seed_inbox_qa_drawer_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        let job =
+            ChatSourceReference::new(ChatSourceKind::Job, "fixture-actor-seed-progress".into())
+                .expect("fixture actor seed reference");
+        let profile = QaInferenceProfile::default();
+        let observation = |id: &str, question: &str, rows, at, observed_at: &str| {
+            let mut turn = QaTurn::queued(
+                format!("fixture-{id}-turn"),
+                format!("fixture-{id}"),
+                question.into(),
+            );
+            let text = format!(
+                "Actor catalog seed job is running. Recorded progress: {rows} of 1000 actor rows processed."
+            );
+            turn.state = QaTurnState::Answered;
+            turn.cursor = 6;
+            turn.accepted_at = Some(at);
+            turn.completed_at = Some(at + 2);
+            turn.response_time_ms = Some(1_735);
+            turn.context = Some(QaContextUsage::new(profile.writing_input_target, 236, 1));
+            turn.findings.push(QaFinding::new(
+                job.clone(),
+                "Actor catalog seed job".into(),
+                text.clone(),
+                0,
+                text.len() as u32,
+                observed_at.into(),
+            ));
+            turn.reply = Some(text);
+            turn
+        };
+        let previous = observation(
+            "job-progress-before",
+            "How many actor rows has this job processed?",
+            125,
+            1_767_225_610,
+            "2026-01-01T00:00:10Z",
+        );
+        let mut current = observation(
+            "job-progress-current",
+            "And now?",
+            250,
+            1_767_225_640,
+            "2026-01-01T00:00:40Z",
+        );
+        current.used_previous_exchange = true;
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(current.clone()));
+        state.seed_inbox_qa_history_fixture(vec![current, previous]);
+    }
+
     fn workstation_status(state: &mut State) {
         readiness_scenes::embedded_status_checks(state);
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
@@ -1135,6 +1194,7 @@ mod native {
                 }),
                 ("inbox-qa-answered", inbox_qa_answered),
                 ("inbox-qa-sources", inbox_qa_answered),
+                ("inbox-qa-job-follow-up", inbox_qa_job_follow_up),
                 ("inbox-qa-stopped", |state| {
                     inbox_qa_turn(state, QaTurnState::Canceled, None, None);
                 }),
@@ -1146,6 +1206,7 @@ mod native {
                         Some(QaTurnLimitation::ObservationExpired),
                     );
                 }),
+                ("inbox-qa-busy-retry", inbox_qa_busy_retry),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);
                 }),

@@ -71,12 +71,60 @@ class WorkstationBenchTests(unittest.TestCase):
         turn["reply"] = "Gateway is ready. No completed seed was verified."
         self.assertIn("published reply differs from its complete cited passages",
                       bench.factual_errors(turn, "overview", oracle, None))
+        turn["findings"] = [finding("actor_catalog", catalog)]
+        turn["reply"] = f"{catalog} {bench.CATALOG_GUIDANCE}"
+        self.assertEqual(bench.factual_errors(turn, "catalog", oracle, None), [])
 
     def test_marker_spacing_and_decimal_sentence_boundaries(self):
         for text in ("Earlier  user", "Earlier\tassistant", "Current\nuser"):
             self.assertTrue(bench.contains_prompt_marker(text), text)
         self.assertEqual(bench.sentences("CPU is 25.5%. What now? Hello!"),
                          ["cpu is 25.5%", "what now", "hello"])
+
+    def test_follow_up_and_explicit_comparison_require_different_evidence(self):
+        def reading(value, minute, provenance):
+            text = f"The API host memory usage is {value // 10}.{value % 10}%."
+            return {"source": {"kind": "host_metric", "id": "memory"}, "text": text,
+                    "measurement": {"unit": "percent_tenths", "value": value},
+                    "observed_at": f"2026-11-25T18:{minute}:00Z", "start": 0, "end": len(text),
+                    "provenance": {"kind": provenance}}
+
+        current = reading(480, "01", "current")
+        prior = reading(470, "00", "previous_observation")
+        turn = {"state": "answered", "findings": [current], "used_previous_exchange": True}
+        self.assertEqual(bench.factual_errors(turn, "follow_up", {}, prior), [])
+        self.assertTrue(bench.factual_errors(turn, "comparison", {}, prior))
+        turn["findings"].append(prior)
+        self.assertTrue(bench.factual_errors(turn, "follow_up", {}, prior))
+        self.assertEqual(bench.factual_errors(turn, "comparison", {}, prior), [])
+
+    def test_reattached_job_progress_rejects_prior_job_evidence(self):
+        text = "Actor catalog seed job is completed. Recorded progress: 3 of 3 actor rows processed."
+        current = {"source": {"kind": "job", "id": "second-seed"}, "text": text,
+                   "observed_at": "2026-11-25T18:01:00Z", "start": 0, "end": len(text),
+                   "provenance": {"kind": "current"}}
+        prior = {**current, "source": {"kind": "job", "id": "first-seed"},
+                 "observed_at": "2026-11-25T18:00:00Z"}
+        oracle = {"job": {"id": "second-seed", "state": "completed", "progress_done": 3, "progress_total": 3}}
+        turn = {"state": "answered", "findings": [current], "reply": text}
+        self.assertEqual(bench.factual_errors(turn, "job_progress", oracle, prior), [])
+        turn["findings"].append(prior)
+        self.assertIn("progress did not cite the current status and counts of the selected job",
+                      bench.factual_errors(turn, "job_progress", oracle, prior))
+
+    def test_sequential_busy_is_reported_as_a_failed_case(self):
+        case = ("busy-1", "How far along is it?", "job_progress")
+        source = {"kind": "job", "id": "seed-job"}
+        request = mock.Mock(return_value=None)
+        turn, timings, admitted = bench.read_turn(request, {}, *case[:2], source=source, job_notification=True)
+        row = bench.result_row(case, turn, timings, admitted, {}, None)
+        self.assertEqual(row["route"], "admission_busy")
+        self.assertFalse(row["checks_passed"])
+        self.assertFalse(row["admitted_to_worker"])
+        request.assert_called_once_with("turns", {
+            "request_id": "workstation-bench-busy-1", "context": {}, "question": case[1],
+            "source": source, "job_notification": True,
+        }, expected=(200, 201, 202, 429))
 
     def test_invalid_profile_fails_before_starting_an_iteration(self):
         profile = self.root / "profile.json"

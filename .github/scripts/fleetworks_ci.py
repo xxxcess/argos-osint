@@ -54,6 +54,8 @@ INBOX_QA_PATHS = {
     "crates/fleetworks-contracts/src/qa_worker.rs",
     "rust-toolchain.toml",
     "scripts/agent_cargo.py",
+    "scripts/fleetworks_workstation_bench.py",
+    "scripts/test_fleetworks_workstation_bench.py",
     "services/api-host/src/local_ipc.rs",
     "services/api-host/tests/http_ipc_parity.rs",
 }
@@ -107,6 +109,8 @@ def path_selection(planner, path):
         ".github/workflows/fleetworks-inbox-qa-smoke.yml",
         ".github/scripts/inbox_qa_artifact.py",
         ".github/scripts/inbox_qa_smoke_receipt.py",
+        "scripts/fleetworks_workstation_bench.py",
+        "scripts/test_fleetworks_workstation_bench.py",
     }:
         return set(), set()
     # Older trusted nightly planners do not yet classify the broker crate.

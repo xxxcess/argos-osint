@@ -42,7 +42,7 @@ impl Resolution {
 
     fn focused(focus: Focus, used_previous_exchange: bool) -> Self {
         Self {
-            intent: question_for(focus.intent),
+            intent: question_for(&focus),
             source: focus.source.clone(),
             focus: Some(focus),
             pending: None,
@@ -167,6 +167,9 @@ pub(super) fn resolve(
 ) -> Resolution {
     let selected = selected.filter(|_| !ignores_selected_source(question, original));
     if features.status != Status::Complete {
+        if original == Question::JobProgress {
+            return resolve_job_progress(selected, previous, Vec::new(), &TimeRequest::Current);
+        }
         if original == Question::Unsupported {
             if let Some(contextual) = Resolution::with_context(question, selected, Vec::new()) {
                 return contextual;
@@ -175,6 +178,13 @@ pub(super) fn resolve(
         return Resolution::original(original, selected);
     }
     let (mut ignored, constraints) = advice_constraints(question, features);
+    if original == Question::Metric(Metric::FailedJobs) {
+        // This allowlisted metric is a fresh count over a fixed 24-hour window.
+        // Its lookback belongs to the count query, rather than journal lookup.
+        let focus = make_focus(original, selected, constraints)
+            .expect("the failed jobs count has an operational focus");
+        return apply_time(focus, &TimeRequest::Current, false);
+    }
     let (temporal, time) = extract_time(question, features);
     ignored.extend(temporal);
     let has_reference = features.references.iter().any(|reference| {
@@ -190,12 +200,9 @@ pub(super) fn resolve(
         &normalized
     };
     let routed = question::classify(base);
-    let routed =
-        if routed == Question::Unsupported && original == Question::Metric(Metric::FailedJobs) {
-            original
-        } else {
-            routed
-        };
+    if routed == Question::JobProgress {
+        return resolve_job_progress(selected, previous, constraints, &time);
+    }
     let standalone = if features.subjects.is_empty() {
         None
     } else {
@@ -283,6 +290,20 @@ pub(super) fn resolve(
         return Resolution::clarify(ClarificationReason::Subject, vec![], &time, false);
     }
     Resolution::original(original, selected)
+}
+
+fn resolve_job_progress(
+    selected: Option<&ChatSourceReference>,
+    previous: Option<&Focus>,
+    constraints: Vec<Constraint>,
+    time: &TimeRequest,
+) -> Resolution {
+    let source = selected.or_else(|| previous.and_then(|focus| focus.source.as_ref()));
+    let source = source.filter(|source| source.kind == ChatSourceKind::Job);
+    match source.and_then(|source| make_focus(Question::JobProgress, Some(source), constraints)) {
+        Some(focus) => apply_time(focus, time, selected.is_none()),
+        None => Resolution::original(Question::JobProgress, None),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -445,9 +466,9 @@ fn answer_clarification(
                 _ => {
                     let intent = subject_question(base)?;
                     let mut matching = pending.choices.iter().filter(|choice| {
-                        question_for(choice.intent) == intent
+                        question_for(choice) == intent
                             || matches!(
-                                (question_for(choice.intent), intent),
+                                (question_for(choice), intent),
                                 (Question::ReadinessExplanation(left), Question::Readiness(right))
                                     if left == right
                             )
@@ -645,6 +666,10 @@ fn make_focus(
         Question::HostResources => (Intent::HostResources, Goal::Measurement),
         Question::JobsSummary => (Intent::JobsSummary, Goal::Summary),
         Question::RunningJobList => (Intent::RunningJobList, Goal::Listing),
+        Question::JobProgress if source.is_some() => (
+            Intent::ContextStatus(ChatSourceKind::Job),
+            Goal::Measurement,
+        ),
         Question::ContextStatus(kind) => (Intent::ContextStatus(kind), Goal::Status),
         Question::ContextLogs(kind) => (Intent::ContextLogs(kind), Goal::Summary),
         Question::Configuration => (Intent::Configuration, Goal::Status),
@@ -660,8 +685,8 @@ fn make_focus(
     })
 }
 
-pub(super) fn question_for(intent: Intent) -> Question {
-    match intent {
+fn question_for(focus: &Focus) -> Question {
+    match focus.intent {
         Intent::ExplainSelected => Question::ExplainSelected,
         Intent::Readiness(check) => Question::Readiness(check),
         Intent::ReadinessExplanation(check) => Question::ReadinessExplanation(check),
@@ -684,6 +709,9 @@ pub(super) fn question_for(intent: Intent) -> Question {
         Intent::HostResources => Question::HostResources,
         Intent::JobsSummary => Question::JobsSummary,
         Intent::RunningJobList => Question::RunningJobList,
+        Intent::ContextStatus(ChatSourceKind::Job) if focus.goal == Goal::Measurement => {
+            Question::JobProgress
+        }
         Intent::ContextStatus(kind) => Question::ContextStatus(kind),
         Intent::ContextLogs(kind) => Question::ContextLogs(kind),
         Intent::Configuration => Question::Configuration,
@@ -753,6 +781,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn job_progress_prefers_an_attachment_and_only_inherits_a_verified_job_subject() {
+        let old_job = ChatSourceReference::new(ChatSourceKind::Job, "old-job".into()).unwrap();
+        let seed = ChatSourceReference::new(ChatSourceKind::Job, "active-seed".into()).unwrap();
+        let readiness =
+            ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into()).unwrap();
+        let prompt = "How far along is it?";
+        let intent = question::classify(prompt);
+        assert_eq!(intent, Question::JobProgress);
+
+        for status in [Status::Complete, Status::Disabled] {
+            let features = Features::terminal(status);
+            let previous = resolve(prompt, Some(&old_job), intent, &features, None, None);
+            assert_eq!(previous.source.as_ref(), Some(&old_job));
+
+            let attached = resolve(
+                prompt,
+                Some(&seed),
+                intent,
+                &features,
+                previous.focus.as_ref(),
+                None,
+            );
+            assert_eq!(attached.intent, Question::JobProgress);
+            assert_eq!(attached.source.as_ref(), Some(&seed));
+            assert!(!attached.used_previous_exchange);
+
+            let follow_up = resolve(
+                prompt,
+                None,
+                intent,
+                &features,
+                attached.focus.as_ref(),
+                None,
+            );
+            assert_eq!(follow_up.intent, Question::JobProgress);
+            assert_eq!(follow_up.source.as_ref(), Some(&seed));
+            assert!(follow_up.used_previous_exchange);
+
+            let other_attachment = resolve(
+                prompt,
+                Some(&readiness),
+                intent,
+                &features,
+                attached.focus.as_ref(),
+                None,
+            );
+            assert_eq!(other_attachment.intent, Question::JobProgress);
+            assert!(other_attachment.source.is_none());
+            assert!(!other_attachment.used_previous_exchange);
+
+            let general = "How far along is the James Webb telescope project?";
+            let standalone = resolve(
+                general,
+                Some(&seed),
+                question::classify(general),
+                &features,
+                attached.focus.as_ref(),
+                None,
+            );
+            assert_eq!(standalone.intent, Question::Unsupported);
+            assert!(standalone.source.is_none());
+        }
+    }
+
     fn interval() -> Interval {
         Interval {
             start_ms: 1,
@@ -760,6 +853,21 @@ mod tests {
             reference_ms: 9,
             timezone: "UTC".to_owned(),
         }
+    }
+
+    #[test]
+    fn failed_jobs_fixed_lookback_uses_a_fresh_metric_instead_of_history() {
+        let prompt = "How many jobs failed in the last 24 hours?";
+        let intent = question::classify(prompt);
+        assert_eq!(intent, Question::Metric(Metric::FailedJobs));
+        let mut features = complete();
+        features.temporal.push(TemporalCandidate {
+            span: span(prompt, "in the last 24 hours"),
+            scope: TemporalScope::Historical(interval()),
+        });
+        let resolved = resolve(prompt, None, intent, &features, None, None);
+        assert_eq!(resolved.intent, intent);
+        assert!(resolved.focus.unwrap().temporal.is_none());
     }
 
     #[test]

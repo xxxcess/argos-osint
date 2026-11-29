@@ -39,6 +39,29 @@ pub(super) struct ActivityFact {
     pub(super) status: &'static str,
     pub(super) check: Option<ReadinessCheckId>,
     reason: Option<Cow<'static, str>>,
+    progress: Option<JobProgress>,
+}
+
+struct JobProgress {
+    done: u64,
+    total: Option<u64>,
+}
+
+impl JobProgress {
+    fn from_job(job: &JobRow) -> Option<Self> {
+        let done = u64::try_from(job.progress_done?).ok()?;
+        let total = match job.progress_total {
+            Some(total) => {
+                let total = u64::try_from(total).ok()?;
+                if total == 0 || done > total {
+                    return None;
+                }
+                Some(total)
+            }
+            None => None,
+        };
+        Some(Self { done, total })
+    }
 }
 
 impl ActivityFact {
@@ -51,6 +74,23 @@ impl ActivityFact {
             text.push_str(" No verified cause was recorded for this job.");
         }
         text
+    }
+
+    pub(super) fn progress_explanation(&self) -> String {
+        let status = format!("{} is {}.", self.label, self.status);
+        let Some(JobProgress { done, total }) = self.progress.as_ref() else {
+            return format!("{status} No verified progress has been recorded for this job.");
+        };
+        match (self.check, total) {
+            (Some(ReadinessCheckId::ActorCatalog), Some(total)) => {
+                format!("{status} Recorded progress: {done} of {total} actor rows processed.")
+            }
+            (Some(ReadinessCheckId::ActorCatalog), None) => {
+                format!("{status} Recorded progress: {done} actor rows processed. Total is unavailable.")
+            }
+            (_, Some(total)) => format!("{status} Recorded progress: {done} of {total}."),
+            (_, None) => format!("{status} Recorded progress: {done}. Total is unavailable."),
+        }
     }
 
     pub(super) async fn read_failure_reason(
@@ -79,7 +119,7 @@ impl ActivityFact {
     }
 }
 
-/// Retain only safe lifecycle and recorded, allowlisted stage reasons.
+/// Retain lifecycle, recorded progress and allowlisted stage reasons.
 pub(super) async fn activity(
     state: &ApiState,
     context: &ResolvedRequest,
@@ -176,6 +216,7 @@ fn activity_projection(job: &JobRow, label: &'static str) -> ActivityFact {
         status,
         check,
         reason,
+        progress: JobProgress::from_job(job),
     }
 }
 
@@ -406,5 +447,48 @@ mod tests {
             activity_projection(&job, "Actor indexing job").explanation(),
             "Actor indexing job is failed. The recorded reason was worker memory pressure."
         );
+    }
+
+    #[test]
+    fn actor_seed_progress_uses_the_latest_recorded_valid_counts() {
+        let mut job = JobRow {
+            operation: "actor_seed".into(),
+            state: "running".into(),
+            progress_done: Some(7),
+            progress_total: Some(21),
+            ..JobRow::default()
+        };
+        let progress = |job: &JobRow| {
+            activity_projection(job, "Actor catalog seed job").progress_explanation()
+        };
+        assert_eq!(
+            progress(&job),
+            "Actor catalog seed job is running. Recorded progress: 7 of 21 actor rows processed."
+        );
+
+        job.progress_done = Some(14);
+        assert_eq!(
+            progress(&job),
+            "Actor catalog seed job is running. Recorded progress: 14 of 21 actor rows processed."
+        );
+
+        job.progress_total = None;
+        assert_eq!(
+            progress(&job),
+            "Actor catalog seed job is running. Recorded progress: 14 actor rows processed. Total is unavailable."
+        );
+
+        let unavailable = "Actor catalog seed job is running. No verified progress has been recorded for this job.";
+        for (done, total) in [
+            (None, Some(21)),
+            (Some(-1), Some(21)),
+            (Some(14), Some(-1)),
+            (Some(14), Some(0)),
+            (Some(14), Some(13)),
+        ] {
+            job.progress_done = done;
+            job.progress_total = total;
+            assert_eq!(progress(&job), unavailable);
+        }
     }
 }

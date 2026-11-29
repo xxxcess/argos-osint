@@ -17,12 +17,12 @@ use super::control_in;
 use super::event_records;
 use super::finish_causes_in;
 use super::guard;
+use super::guard_job_history_in;
 use super::hash;
 use super::instant;
 use super::invalid;
 use super::jobs;
 use super::resources;
-use super::root_guard_in;
 use super::run_tx;
 use super::valid;
 use super::Event;
@@ -251,7 +251,9 @@ pub(super) async fn prepare(
         jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET pending_json=$pending,next_start_at=<datetime>$next,tail_since='' RETURN NONE")
             .bind(("pending",serde_json::to_string(&prepared).map_err(|_|invalid("actor_index_encoding"))?)).bind(("next",(now+Duration::milliseconds(i64::from(status.limits.min_start_ms))).to_rfc3339()))).await?;
         for cause in prepared.cause_counts.keys() {
-            root_guard_in(&tx,cause).await?;
+            if !guard_job_history_in(&tx, cause).await? {
+                continue;
+            }
             jobs::run(&tx,tx.query("UPDATE $job SET state='running',worker_owner=$owner,heartbeat_at=<datetime>$now WHERE state='queued' RETURN NONE")
                 .bind(("job",jobs::rid("job",cause))).bind(("owner",owner.clone())).bind(("now",now.to_rfc3339()))).await?;
         }

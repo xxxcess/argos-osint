@@ -820,6 +820,7 @@ pub(crate) async fn submit_request(
         &request.question
     };
     let intent = question::classify(routing_question);
+    let compare_previous = compare_job || question::requests_comparison(routing_question);
     let ignores_attachment = request.source.is_some()
         && conversation::ignores_selected_source(&request.question, intent);
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
@@ -858,7 +859,8 @@ pub(crate) async fn submit_request(
         deadline,
     )
     .await;
-    let may_reuse = compare_job
+    let may_reuse = compare_previous
+        || intent == Question::JobProgress && selected.is_none()
         || !ignores_attachment
             && matches!(
                 intent,
@@ -914,7 +916,7 @@ pub(crate) async fn submit_request(
             .as_ref()
             .and_then(|focus| focus.temporal.as_ref())
     });
-    let (mut intent, mut used_previous, mut observation) = (
+    let (mut intent, mut used_previous) = (
         if route_history.is_some() {
             routed_request.source.clone_from(&request.source);
             Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
@@ -922,22 +924,10 @@ pub(crate) async fn submit_request(
             resolved.intent
         },
         resolved.used_previous_exchange,
-        None,
     );
     let mut status_check_follow_up = None;
-    if compare_job {
-        observation = previous.as_ref().and_then(|previous| {
-            previous
-                .related_observation
-                .iter()
-                .chain(previous.observation.iter())
-                .find(|observation| routed_request.source.as_ref() == Some(&observation.source))
-                .cloned()
-        });
-        used_previous = observation.is_some();
-    } else if used_previous && historical.is_none() && resolved.pending.is_none() {
+    if used_previous && historical.is_none() && resolved.pending.is_none() {
         if let Some(previous) = &previous {
-            observation = previous.observation.clone();
             if matches!(
                 intent,
                 Question::ContextStatus(_) | Question::ContextLogs(_) | Question::ExplainSelected
@@ -953,13 +943,24 @@ pub(crate) async fn submit_request(
         if let Some(follow_up) = resolve_follow_up(&routed_request, intent, previous.as_ref()) {
             intent = follow_up.intent;
             routed_request = follow_up.request;
-            observation = follow_up.observation;
             used_previous = follow_up.used_previous_exchange;
             status_check_follow_up = follow_up.status_check_follow_up;
         }
     }
     require_evidence_permission(context, intent, routed_request.source.as_ref())?;
-    let previous = previous.as_ref().filter(|_| used_previous);
+    // Reusing the subject lets us fetch a new reading. Only a comparison can
+    // also carry a dated observation from the earlier turn into the answer.
+    let compare_previous = compare_previous && historical.is_none() && resolved.pending.is_none();
+    let observation = comparison_observation(
+        compare_previous,
+        previous.as_ref(),
+        routed_request.source.as_ref(),
+        used_previous,
+    );
+    used_previous |= observation.is_some();
+    let previous = previous
+        .as_ref()
+        .filter(|_| compare_previous && used_previous);
     let runtime = SnapshotRuntime {
         intent,
         contextual,
@@ -976,7 +977,7 @@ pub(crate) async fn submit_request(
         response_started_at_ms,
         used_previous_exchange: used_previous,
         status_check_follow_up,
-        previous_observation: observation.as_ref(),
+        previous_observation: observation,
         previous_related_observation: previous
             .and_then(|previous| previous.related_observation.as_ref()),
         previous_exchange: previous
@@ -1043,6 +1044,7 @@ fn require_evidence_permission(
     let allowed = match intent {
         Question::JobsSummary
         | Question::RunningJobList
+        | Question::JobProgress
         | Question::ContextStatus(_)
         | Question::ContextLogs(_) => activity,
         Question::Metric(metric) => match metric {
@@ -1111,7 +1113,6 @@ fn resolve_follow_up(
         return Some(ResolvedFollowUp {
             intent: question::classify(&resolved.question),
             request: resolved,
-            observation: None,
             used_previous_exchange: false,
             status_check_follow_up: None,
         });
@@ -1126,7 +1127,6 @@ fn resolve_follow_up(
         return Some(ResolvedFollowUp {
             intent: Question::StatusChecks(selection),
             request: resolved,
-            observation: None,
             used_previous_exchange: true,
             status_check_follow_up: Some(readiness::StatusCheckFollowUp {
                 hinted_count,
@@ -1138,9 +1138,10 @@ fn resolve_follow_up(
     }
     let previous_intent = question::classify(&previous.question);
     let supported = match previous_intent {
-        Question::ContextStatus(_) | Question::ContextLogs(_) | Question::ExplainSelected => {
-            previous.subject.is_some()
-        }
+        Question::ContextStatus(_)
+        | Question::ContextLogs(_)
+        | Question::ExplainSelected
+        | Question::JobProgress => previous.subject.is_some(),
         Question::Readiness(_)
         | Question::ReadinessExplanation(_)
         | Question::StatusChecks(_)
@@ -1160,16 +1161,33 @@ fn resolve_follow_up(
     Some(ResolvedFollowUp {
         intent: previous_intent,
         request: resolved,
-        observation: previous.observation.clone(),
         used_previous_exchange: true,
         status_check_follow_up: None,
     })
 }
 
+fn comparison_observation<'a>(
+    requested: bool,
+    previous: Option<&'a store::AnsweredPrompt>,
+    source: Option<&ChatSourceReference>,
+    used_previous: bool,
+) -> Option<&'a store::Observation> {
+    let previous = previous.filter(|_| requested)?;
+    if let Some(source) = source {
+        return previous
+            .related_observation
+            .iter()
+            .chain(&previous.observation)
+            .find(|observation| source == &observation.source);
+    }
+    used_previous
+        .then_some(previous.observation.as_ref())
+        .flatten()
+}
+
 struct ResolvedFollowUp {
     intent: Question,
     request: QaTurnRequest,
-    observation: Option<store::Observation>,
     used_previous_exchange: bool,
     status_check_follow_up: Option<readiness::StatusCheckFollowUp>,
 }
@@ -1329,6 +1347,10 @@ async fn snapshot(
         return historical_snapshot(state, context, target, actor, request, runtime, boundary)
             .await;
     }
+    let asks_for_prior_reason = runtime
+        .current_question
+        .is_some_and(question::asks_for_prior_reason);
+    let explain_job_status = runtime.previous_observation.is_some() || asks_for_prior_reason;
     let mut selected_activity = None;
     if let Some(source) = source {
         match source.kind {
@@ -1338,7 +1360,7 @@ async fn snapshot(
                     tokio::time::timeout_at(deadline, triage::activity(state, context, source))
                         .await
                         .map_err(|_| current_health_unavailable())??;
-                if intent == Question::ExplainSelected || runtime.previous_observation.is_some() {
+                if intent == Question::ExplainSelected || explain_job_status {
                     activity
                         .read_failure_reason(state, context, source, deadline)
                         .await;
@@ -1471,7 +1493,7 @@ async fn snapshot(
                             && (!explanation
                                 || check == ReadinessCheckId::ActorSearch
                                 || readiness::has_explanation(fact)
-                                || runtime.previous_observation.is_some())
+                                || runtime.used_previous_exchange)
                     })
                     .map(|fact| (sample, fact))
             }) {
@@ -1596,6 +1618,29 @@ async fn snapshot(
                 }
             }
         }
+        Question::JobProgress => {
+            if let Some((source, (activity, at))) = source
+                .filter(|source| source.kind == ChatSourceKind::Job)
+                .zip(selected_activity.as_ref())
+                .filter(|(_, (activity, at))| {
+                    activity.status != "unknown" && at.timestamp_millis() > boundary
+                })
+            {
+                observed_state = Some(activity.status);
+                push(
+                    source.clone(),
+                    activity.label.into(),
+                    if asks_for_prior_reason && activity.status == "failed" {
+                        activity.explanation()
+                    } else {
+                        activity.progress_explanation()
+                    },
+                    *at,
+                    None,
+                    false,
+                );
+            }
+        }
         Question::ContextStatus(kind) | Question::ContextLogs(kind) => {
             if let (Some(source), Some((activity, observed_at))) = (
                 source.filter(|source| source.kind == kind),
@@ -1608,8 +1653,7 @@ async fn snapshot(
                         push(
                             source.clone(),
                             activity.label.into(),
-                            if runtime.previous_observation.is_some() && activity.status == "failed"
-                            {
+                            if explain_job_status && activity.status == "failed" {
                                 activity.explanation()
                             } else {
                                 format!("{} is {}.", activity.label, activity.status)
@@ -1852,7 +1896,11 @@ async fn snapshot(
         kind,
         history: Vec::new(),
     });
-    if kind.uses_evidence() {
+    if kind.uses_evidence()
+        && sources
+            .iter()
+            .any(|source| source.provenance == Some(QaEvidenceProvenance::PreviousObservation))
+    {
         worker_request
             .previous_exchange
             .clone_from(&runtime.previous_exchange);
@@ -1901,6 +1949,10 @@ fn historical_resource(
     source: Option<&ChatSourceReference>,
 ) -> Option<context::Resource> {
     use context::Resource;
+    // The job journal records lifecycle state, so it cannot establish past progress.
+    if intent == Question::JobProgress {
+        return None;
+    }
     if let Some(source) = source {
         if source.kind == ChatSourceKind::Job {
             return Some(Resource::Job(source.id.clone()));
@@ -2280,6 +2332,84 @@ mod tests {
             attached_job_log_source(question::classify("hi"), Some(&job), Some(&job), false)
                 .is_none()
         );
+        let progress = question::classify("How far along is it?");
+        assert!(attached_job_log_source(progress, Some(&job), Some(&job), false).is_none());
+    }
+
+    #[test]
+    fn a_current_refresh_uses_its_subject_without_citing_the_prior_reading() {
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "active-seed".into()).unwrap();
+        let other_job =
+            ChatSourceReference::new(ChatSourceKind::Job, "previous-job".into()).unwrap();
+        let previous_time = "2026-11-27T17:00:00Z";
+        let current_time = "2026-11-27T17:00:02Z";
+        let prior = store::AnsweredPrompt {
+            question: "How far along is it?".into(),
+            reply: "The actor catalog seed job is running.".into(),
+            subject: Some(job.clone()),
+            observation: Some(store::Observation {
+                source: job.clone(),
+                observed_at: previous_time.into(),
+                value: store::ObservationValue::State("running".into()),
+            }),
+            related_observation: None,
+            intervening_turn: false,
+            status_check_summary: None,
+            status_check_tally: None,
+            focus: None,
+        };
+        let current_source = store::Source {
+            opaque_id: "passage-0".into(),
+            reference: job.clone(),
+            label: "Actor catalog seed job".into(),
+            observed_at: current_time.into(),
+            provenance: Some(QaEvidenceProvenance::Current),
+            measurement: None,
+            whole_passage: false,
+        };
+        let current = comparison::single_observation(
+            std::slice::from_ref(&current_source),
+            Some("completed"),
+        )
+        .unwrap();
+        for (prompt, compare) in [
+            ("And now?", false),
+            ("What about now?", false),
+            ("Check again", false),
+            ("Why?", false),
+            ("How far along is it?", false),
+            ("Compare with the previous reading.", true),
+            ("Thanks, has that changed?", true),
+        ] {
+            let requested = question::requests_comparison(prompt);
+            assert_eq!(requested, compare, "{prompt}");
+            let previous = comparison_observation(requested, Some(&prior), Some(&job), true);
+            let mut sources = vec![current_source.clone()];
+            let mut passages = vec![QaPassage::new(
+                "passage-0".into(),
+                "Actor catalog seed job is completed.".into(),
+            )];
+            let appended = previous
+                .is_some_and(|old| comparison::append(old, &current, &mut passages, &mut sources));
+            assert_eq!(appended, compare, "{prompt}");
+            assert_eq!(sources[0].provenance, Some(QaEvidenceProvenance::Current));
+            assert_eq!(sources[0].observed_at, current_time);
+            if compare {
+                assert_eq!(sources[1].reference, job);
+                assert_eq!(
+                    sources[1].provenance,
+                    Some(QaEvidenceProvenance::PreviousObservation)
+                );
+                assert_eq!(sources[1].observed_at, previous_time);
+            } else {
+                assert_eq!(sources.len(), 1);
+            }
+        }
+        assert!(comparison_observation(true, Some(&prior), Some(&other_job), true).is_none());
+        assert_eq!(
+            question::classify("Compare with the previous reading."),
+            Question::FollowUp
+        );
     }
 
     #[test]
@@ -2288,6 +2418,7 @@ mod tests {
             "What is the current CPU utilization?",
             "How many jobs are running?",
             "What jobs are running?",
+            "How far along is it?",
             "Does the catalog need seeding?",
             "What's our RAM consumption right now?",
             "Can you give me the big picture on this workstation?",

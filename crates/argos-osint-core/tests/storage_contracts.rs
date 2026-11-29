@@ -955,6 +955,159 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
 }
 
 #[tokio::test]
+async fn qa_rolls_completed_history_with_replay_and_active_admission_fences() {
+    use chrono::Utc;
+    use fleetworks_contracts::chat::{QaTurnRequest, QA_MAX_RETAINED_TURNS};
+    use fleetworks_contracts::context::MutationContext;
+    use fleetworks_contracts::qa_worker::{QaDialogueKind, QaWorkerDialogue, QaWorkerRequest};
+    use workstation::{ready_qa_replica, QA_PLACEMENT, QA_WORKER};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_rolling_history").await;
+    let context = register(&repo, "node-a", "rolling-history").await;
+    let actor = qa::Actor::new(
+        "scope-a".into(),
+        "fixture-native".into(),
+        "fixture-access".into(),
+        context.clone(),
+    );
+    let enabled = qa::set(
+        &repo,
+        &actor,
+        qa::setting(&repo).await.unwrap().revision,
+        true,
+    )
+    .await
+    .unwrap();
+    ready_qa_replica(&repo, enabled.generation).await;
+    let request = |index| {
+        QaTurnRequest::new(
+            format!("rolling-{index}"),
+            MutationContext::new(&context),
+            "Thanks.".into(),
+            None,
+        )
+        .unwrap()
+    };
+    let first = request(0);
+    let first_id = qa::accepted_turn_id(&actor, &first, enabled.history_generation).unwrap();
+    let evidence = |request: &QaTurnRequest, sampled_at_ms| {
+        let id = qa::accepted_turn_id(&actor, request, enabled.history_generation).unwrap();
+        let mut worker = QaWorkerRequest::new(id.clone(), id, request.question.clone(), Vec::new());
+        worker.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Acknowledgement,
+            history: Vec::new(),
+        });
+        qa::FrozenEvidence {
+            request: worker,
+            sources: Vec::new(),
+            sampled_at_ms,
+        }
+    };
+    let metadata = || qa::AdmissionMetadata {
+        subject: None,
+        observation: None,
+        related_activity: None,
+        status_check_tally: None,
+        used_previous_exchange: false,
+        response_started_at_ms: None,
+        conversation: Default::default(),
+    };
+    for index in 0..=QA_MAX_RETAINED_TURNS {
+        assert!(
+            qa::beat(&repo, QA_PLACEMENT, QA_WORKER, enabled.generation, true)
+                .await
+                .unwrap()
+        );
+        let boundary = qa::freshness_boundary(&repo, &actor).await.unwrap();
+        let sampled_at_ms = loop {
+            let now = Utc::now().timestamp_millis();
+            if now > boundary {
+                break now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        };
+        if index == QA_MAX_RETAINED_TURNS {
+            // Retrying an admitted request leaves its original turn in place at capacity.
+            let original = qa::admit(
+                &repo,
+                &actor,
+                &first,
+                evidence(&first, sampled_at_ms),
+                metadata(),
+                enabled.generation,
+            )
+            .await
+            .unwrap();
+            assert_eq!(original.turn_id, first_id);
+            assert_eq!(original.state, QaTurnState::Canceled);
+            assert!(qa::replay(&repo, &actor, &first).await.unwrap() == Some(original));
+            assert_eq!(
+                qa::history(&repo, &actor).await.unwrap().len(),
+                QA_MAX_RETAINED_TURNS
+            );
+        }
+        let current = request(index);
+        let queued = qa::admit(
+            &repo,
+            &actor,
+            &current,
+            evidence(&current, sampled_at_ms),
+            metadata(),
+            enabled.generation,
+        )
+        .await
+        .unwrap();
+        assert_eq!(queued.state, QaTurnState::Queued);
+        if index == QA_MAX_RETAINED_TURNS {
+            let other = request(index + 1);
+            assert!(matches!(
+                qa::admit(
+                    &repo,
+                    &actor,
+                    &other,
+                    evidence(&other, sampled_at_ms),
+                    metadata(),
+                    enabled.generation,
+                ).await,
+                Err(TxError::Abort(reason)) if reason == "inbox_qa:active"
+            ));
+        }
+        assert_eq!(
+            qa::cancel(&repo, &actor, &queued.turn_id)
+                .await
+                .unwrap()
+                .state,
+            QaTurnState::Canceled
+        );
+    }
+    let history = qa::history(&repo, &actor).await.unwrap();
+    assert_eq!(history.len(), QA_MAX_RETAINED_TURNS);
+    assert_eq!(
+        history.first().unwrap().request_id,
+        request(QA_MAX_RETAINED_TURNS).request_id
+    );
+    assert_eq!(history.last().unwrap().request_id, request(1).request_id);
+    assert!(matches!(
+        qa::replay(&repo, &actor, &first).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::admit(
+            &repo,
+            &actor,
+            &first,
+            evidence(&first, Utc::now().timestamp_millis()),
+            metadata(),
+            enabled.generation,
+        ).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+}
+
+#[tokio::test]
 async fn qa_verified_clarification_survives_unanswered_attempts_until_superseded() {
     use argos_osint_core::nlp::conversation::{
         ClarificationReason, Focus, Goal, Intent, Metric, PendingClarification,

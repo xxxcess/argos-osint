@@ -115,6 +115,7 @@ jobs:
           path: ${{ runner.temp }}/inbox-qa-stream-gate
           digest-mismatch: error
       - name: Exercise real inference and cancellation through the packaged companion
+        id: embedded_smoke
         env:
           PACK_ATTEMPT: ${{ steps.pack.outputs.attempt }}
           APP_ATTEMPT: ${{ steps.app.outputs.attempt }}
@@ -174,6 +175,7 @@ jobs:
               $bundle.run_attempt == $receipt.run_attempt
             ' "$app/Contents/Resources/fleetworks-manifest.json" >/dev/null
           fi
+          printf 'verified_extraction=true\n' >> "$GITHUB_OUTPUT"
           "${offline[@]}" HOME="$RUNNER_TEMP/inbox-qa-empty-home" PYTHONDONTWRITEBYTECODE=1 \
             python3 -B scripts/fleetworks_qa_smoke.py embedded --app "$app" \
             --archive "$pack/Fleetworks-Inbox-QA-Pack-$QA_TARGET.tar.gz" --digests "$pack/digests.json" \
@@ -195,7 +197,7 @@ jobs:
             ln "$pack/$archive" "$release/$archive"
           fi
       - name: Benchmark workstation questions through the packaged companion
-        if: inputs.target == 'x86_64-unknown-linux-gnu' && inputs.release-version == ''
+        if: ${{ !cancelled() && inputs.target == 'x86_64-unknown-linux-gnu' && inputs.release-version == '' && steps.embedded_smoke.outputs.verified_extraction == 'true' }}
         timeout-minutes: 10
         shell: bash
         run: |

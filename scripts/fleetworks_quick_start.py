@@ -85,6 +85,7 @@ CI_ROUTING_INPUTS = {
     ".github/workflows/fleetworks-inbox-qa-smoke.yml",
     ".github/workflows/fleetworks-native-linux-route.yml",
     "scripts/fleetworks_quick_start.py",
+    "scripts/fleetworks_qa_smoke.py",
     "scripts/test_fleetworks_quick_start.py",
 }
 QUIT_APP = r"""

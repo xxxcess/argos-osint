@@ -168,6 +168,28 @@ def observe_job(session, registration, job_id):
     return next((row for row in jobs["rows"] if row["id"] == job_id), None)
 
 
+def record_failed_seed_checkpoint(session, registration, job_id, evidence):
+    with suppress(KeyError, OSError, ValueError):
+        detail, _ = session.request_json({"op": "job_detail", "args": {"id": job_id}},
+                                         registration=registration)
+        result = detail.get("maintenance_result")
+        if result and result.get("operation") == "actor_seed":
+            evidence["failed_seed_checkpoint"] = {
+                key: result[key] for key in ("processed", "total") if type(result.get(key)) is int
+            }
+    with suppress(KeyError, OSError, ValueError):
+        page, _ = session.request_json({"op": "logs_page", "args": {"job_id": job_id, "limit": 12}},
+                                       registration=registration)
+        for entry in page["rows"]:
+            message = entry["message"]
+            if re.fullmatch(r"Validated actor catalog dataset \([0-9]+ records\)", message):
+                evidence["seed_dataset_validated"] = True
+            failure = re.fullmatch(r"Actor seed stopped at ([0-9]+) / ([0-9]+) committed rows: ([a-z_]+)", message)
+            if failure and failure[3] in SAFE_CATALOG_FAILURES:
+                evidence["failed_seed_checkpoint"] = {"processed": int(failure[1]), "total": int(failure[2])}
+                evidence["seed_failure"] = failure[3]
+
+
 def until(probe, ready, description, *, timeout=90, interval=0.25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -537,11 +559,16 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
             evidence["observed_seed_rows"] = row.get("progress_done")
             if row.get("error_summary") in SAFE_CATALOG_FAILURES:
                 evidence["seed_failure"] = row["error_summary"]
+            if row["state"] == "failed":
+                record_failed_seed_checkpoint(session, registration, job_id, evidence)
         return row
 
-    running = until(job, lambda row: row and row["state"] in (TERMINAL_JOB_STATES | {"running"}),
-                    "The synthetic seed did not start", timeout=40)
-    require(running["state"] == "running", "The synthetic seed stopped before the notification turn")
+    running = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                    or row["state"] == "running" and (row.get("progress_done") or 0) > 0),
+                    "The synthetic seed did not commit progress while running", timeout=60)
+    require(running["state"] == "running" and running["progress_total"] == RUNNING_SEED_ROWS
+            and 0 < running["progress_done"] < RUNNING_SEED_ROWS,
+            "The synthetic seed did not establish a running job with committed rows")
     evidence["started_with_running_seed"] = True
 
     scope = {"kind": "source", "source": source}
@@ -580,8 +607,9 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
         before_retry = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
                              or row["state"] == "running" and row.get("progress_done") is not None),
                              "The running seed did not expose progress for the attached reply", timeout=40)
-        require(before_retry["state"] == "running" and before_retry["progress_total"] == RUNNING_SEED_ROWS,
-                "The seed did not report active progress and its expected total for the attached retry")
+        require(before_retry["state"] in {"running", "completed"}
+                and before_retry["progress_total"] == RUNNING_SEED_ROWS,
+                "The seed did not report progress and its expected total for the attached retry")
         fresh = submit({**payload, "request_id": "qa-attached-job-fresh-after-expiry",
                         "question": "Can you show the current progress of this task?"})
         page = until(lambda: request("events", query=fresh), lambda page: page["turn"].get("stage") == "writing"

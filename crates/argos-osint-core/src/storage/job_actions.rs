@@ -1061,7 +1061,10 @@ pub enum DeleteError<E> {
 
 /// Execute the two-phase delete saga: prepare the durable plan, purge private logs
 /// in bounded chunks through the supplied adapter, and finalize domain deletion.
-pub async fn delete_with_log_purge<Capture, CaptureFut, Purge, PurgeFut, E>(
+///
+/// The caller's admission guard (`A`) is dropped before private log I/O so any
+/// configuration lock held by `A` is released while purging logs.
+pub async fn delete_with_log_purge<A, Capture, CaptureFut, Purge, PurgeFut, E>(
     repo: &Repository,
     job_id: &str,
     max_log_purge_chunk: usize,
@@ -1069,8 +1072,9 @@ pub async fn delete_with_log_purge<Capture, CaptureFut, Purge, PurgeFut, E>(
     mut purge_logs: Purge,
 ) -> Result<ActionReceipt, DeleteError<E>>
 where
+    A: std::ops::Deref<Target = InteractiveAdmission>,
     Capture: FnMut() -> CaptureFut,
-    CaptureFut: std::future::Future<Output = Result<InteractiveAdmission, E>>,
+    CaptureFut: std::future::Future<Output = Result<A, E>>,
     Purge: FnMut(&[String]) -> PurgeFut,
     PurgeFut: std::future::Future<Output = Result<(), E>>,
 {

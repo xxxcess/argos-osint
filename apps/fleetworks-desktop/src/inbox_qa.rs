@@ -2308,20 +2308,14 @@ fn transcript_slide(view: El, offset: f32, preferences: ViewPreferences) -> El {
 fn thinking_trace_button(turn_id: &str, trace: &QaThinkingTrace, kit: &Kit) -> El {
     let turn_id = turn_id.to_owned();
     let ms = trace.thinking_duration_ms;
-    let spoken = if ms < 1_000 {
-        format!(
-            "{ms} {}",
-            if ms == 1 {
-                "millisecond"
-            } else {
-                "milliseconds"
-            }
-        )
+    let seconds = Duration::from_millis(ms).as_secs_f64();
+    let seconds = if ms < 1_000 {
+        format!("{seconds:.3}")
     } else {
-        format!("{:.1} seconds", Duration::from_millis(ms).as_secs_f64())
+        format!("{seconds:.1}")
     };
-    let duration = elapsed_label(ms);
-    rune_kit::Button::new(format!("View thinking trace, {spoken}"))
+    let duration = format!("{seconds} s");
+    rune_kit::Button::new(format!("View thinking trace, {seconds} seconds"))
         .variant(rune_kit::ButtonVariant::Ghost)
         .icon(&icons::THINKING)
         .label_with(move |font, ink| rune::text(duration).font(font).color(ink))
@@ -2790,6 +2784,10 @@ pub(crate) fn exchange(
         citations: Vec::new(),
     };
     let observations = answer_observations(findings, &answer.text, kit);
+    let timing = displayed_turn
+        .filter(|turn| turn.state.is_terminal())
+        .and_then(|turn| turn.response_time_ms)
+        .map(|milliseconds| response_time(milliseconds, kit));
     let live_region = if answer.state == chat_ui::TurnState::Streaming {
         LiveRegion::Off
     } else {
@@ -2806,7 +2804,7 @@ pub(crate) fn exchange(
         ))
         .child(crate::inbox::enter_from_below(
             message_row(
-                chat_ui::inbox_answer(&answer, observations, kit),
+                chat_ui::inbox_answer(&answer, observations, timing, kit),
                 ANSWER_ROW,
             )
             .live_region(live_region),
@@ -2992,10 +2990,6 @@ pub(crate) fn transcript_footer(
     if !has_exchange && attachment.is_none() {
         return None;
     }
-    let timing = displayed_turn
-        .filter(|turn| turn.state.is_terminal())
-        .and_then(|turn| turn.response_time_ms)
-        .map(|milliseconds| response_time(milliseconds, kit));
     let transcript_actions = !state.displayed_sources_open() && !state.displayed_trace_open();
     let retry = (transcript_actions && state.can_retry_inbox_question()).then(|| {
         rune_kit::Button::new("Retry question")
@@ -3011,6 +3005,7 @@ pub(crate) fn transcript_footer(
         .filter(|_| transcript_actions)
         .zip(state.displayed_thinking_trace())
         .map(|(turn, trace)| thinking_trace_button(&turn.turn_id, trace, kit));
+    let has_trace = trace.is_some();
     let metrics = has_exchange.then(|| {
         let (label, usage) = if state.displayed_trace_open() {
             let usage = state.displayed_thinking_trace().and_then(|trace| {
@@ -3024,22 +3019,26 @@ pub(crate) fn transcript_footer(
                 displayed_turn.and_then(|turn| turn.context),
             )
         };
-        rune::row()
+        let slot = rune::row()
             .key(TRANSCRIPT_METRICS)
-            .shrink()
-            .gap(6.0)
             .center_y()
             .justify_end()
-            .flex_wrap()
-            .children((timing.is_some() || trace.is_some()).then(|| {
-                rune::row()
-                    .gap(6.0)
-                    .center_y()
-                    .children(timing)
-                    .children(trace)
-            }))
-            .child(context_dial(label, usage, kit))
+            .child(context_dial(label, usage, kit));
+        if has_trace {
+            slot.grow(1.0).min_w(0.0)
+        } else {
+            slot
+        }
     });
+    let actions = rune::row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .children(sources)
+        .children(retry)
+        .children(attachment);
     Some(
         rune::row()
             .key(TRANSCRIPT_FOOTER)
@@ -3048,12 +3047,9 @@ pub(crate) fn transcript_footer(
             .px(12.0)
             .gap(6.0)
             .center_y()
-            .justify_end()
-            .flex_wrap()
-            .children(sources)
-            .children(retry)
-            .children(attachment)
-            .child(rune::spacer())
+            // Equal side slots center Thinking independently of Sources and context widths.
+            .child(actions)
+            .children(trace)
             .children(metrics),
     )
 }
@@ -3476,6 +3472,8 @@ mod tests {
     #[test]
     fn accepted_trace_keeps_writing_and_restores_the_transcript_position() {
         const TRACE: &str = "Check search again. Compare the same indexing job. The cause is open.";
+        const ANSWER_HEADER: &str = "chat-message-inbox-qa-answer-header";
+        const ANSWER_TIME: &str = "chat-message-inbox-qa-answer-time";
         for (size, thinking_input, thinking_window) in
             [((640.0, 480.0), 383, 512), ((1280.0, 800.0), 634, 800)]
         {
@@ -3501,6 +3499,7 @@ mod tests {
             finished.reply = Some(text);
             finished.response_time_ms = Some(9_210);
             finished.context = Some(QaContextUsage::new(800, 680, 1));
+            writing.findings.clear();
             runtime.update(move |state, tx| {
                 state.inbox_qa.adopt(Some(writing));
                 state.inbox_qa.draft = TextEdit::new("Unsent question");
@@ -3516,6 +3515,8 @@ mod tests {
             let (meter, _) = runtime.presented(CONTEXT_DIAL).unwrap();
             assert_context_meter(&runtime, "Model context window", 420, 512);
             assert!(brain[0] + brain[2] <= meter[0] + 0.5);
+            assert!((brain[0] + brain[2] * 0.5 - footer[0] - footer[2] * 0.5).abs() < 0.5);
+            assert!(runtime.find(SOURCES_TOGGLE).is_none());
             assert!(brain[1] >= footer[1] && brain[1] + brain[3] <= footer[1] + footer[3]);
             assert!(footer[1] >= scroll[1] + scroll[3] - 0.5);
             assert!(footer[1] + footer[3] <= composer[1] + 0.5);
@@ -3561,10 +3562,7 @@ mod tests {
             );
             assert!(runtime.find(TRACE_CONTENT).is_some());
             assert!(runtime.find("inbox-qa-stop").is_none());
-            assert!(runtime
-                .accessibility_json()
-                .to_string()
-                .contains("Response time 9.2 s"));
+            assert!(runtime.find(RESPONSE_TIME).is_none());
             assert!(runtime.state.inbox_qa.pending.is_none());
 
             press_disclosure(&mut runtime, TRACE_BACK, 2.0);
@@ -3575,15 +3573,25 @@ mod tests {
                 el.key.as_deref() == Some(TRACE_TOGGLE) && el.focused && el.focus_visible
             }));
             let (brain, _) = runtime.presented(TRACE_TOGGLE).unwrap();
+            let (footer, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
+            assert!(runtime.find(SOURCES_TOGGLE).is_some());
+            assert!((brain[0] + brain[2] * 0.5 - footer[0] - footer[2] * 0.5).abs() < 0.5);
+            let (header, _) = runtime.presented(ANSWER_HEADER).unwrap();
             let (timer, _) = runtime.presented(RESPONSE_TIME).unwrap();
-            assert!(timer[0] + timer[2] < brain[0]);
-            assert!((timer[1] + timer[3] * 0.5 - brain[1] - brain[3] * 0.5).abs() < 0.5);
+            assert!(runtime.find(ANSWER_TIME).is_none());
+            assert!((timer[0] + timer[2] - header[0] - header[2]).abs() < 0.5);
+            assert!(timer[1] >= header[1] && timer[1] + timer[3] <= header[1] + header[3]);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Response time 9.2 s"));
             assert_eq!(runtime.state.inbox_qa.draft.text, "Unsent question");
             assert!((runtime.state.inbox_qa.reply_scroll_offset.get() - saved).abs() < 1.0);
 
             press_disclosure(&mut runtime, SOURCES_TOGGLE, 2.5);
             assert!(runtime.find(SOURCES_CONTENT).is_some());
             assert!(runtime.find(TRACE_TOGGLE).is_none());
+            assert!(runtime.find(RESPONSE_TIME).is_none());
             press_disclosure(&mut runtime, SOURCES_BACK, 3.0);
             press_disclosure(&mut runtime, TRACE_TOGGLE, 3.5);
             runtime.update(|state, _| state.inbox_qa.adopt(None));
@@ -4495,10 +4503,14 @@ mod tests {
         }
         let (header, _) = runtime.presented(ANSWER_HEADER).unwrap();
         let (timestamp, _) = runtime.presented(ANSWER_TIME).unwrap();
+        let (duration, _) = runtime.presented(RESPONSE_TIME).unwrap();
         assert!(timestamp[0] >= header[0] - 0.5);
-        assert!(timestamp[0] + timestamp[2] <= header[0] + header[2] + 0.5);
+        assert!(timestamp[0] + timestamp[2] < duration[0]);
         assert!(timestamp[1] >= header[1] - 0.5);
         assert!(timestamp[1] + timestamp[3] <= header[1] + header[3] + 0.5);
+        assert!((duration[0] + duration[2] - header[0] - header[2]).abs() < 0.5);
+        assert!((duration[1] + duration[3] * 0.5 - timestamp[1] - timestamp[3] * 0.5).abs() < 0.5);
+        assert!(duration[1] >= header[1] && duration[1] + duration[3] <= header[1] + header[3]);
         assert!(!elements.iter().any(|element| {
             element.text.as_deref() == Some("Assistant")
                 && element.rect[0] >= header[0]
@@ -4509,7 +4521,6 @@ mod tests {
         let (transcript_header, _) = runtime.presented(TRANSCRIPT_HEADER).unwrap();
         let (scroll, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
         let (divider, _) = runtime.presented("inbox-chat-divider").unwrap();
-        let (duration, _) = runtime.presented(RESPONSE_TIME).unwrap();
         let (context, _) = runtime.presented(CONTEXT_DIAL).unwrap();
         let (previous, _) = runtime.presented(PREVIOUS_EXCHANGE_USED).unwrap();
         let percentage = elements
@@ -4524,8 +4535,6 @@ mod tests {
         let (toolbar, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
         let (composer, _) = runtime.presented("inbox-qa-footer").unwrap();
         assert!((context[0] + context[2] - toolbar[0] - toolbar[2] + 12.0).abs() < 0.5);
-        assert!(duration[0] + duration[2] <= context[0]);
-        assert!(duration[1] >= toolbar[1] && duration[1] + duration[3] <= toolbar[1] + toolbar[3]);
         assert!(context[1] >= toolbar[1] && context[1] + context[3] <= toolbar[1] + toolbar[3]);
         assert!(toolbar[1] >= scroll[1] + scroll[3] - 0.5);
         assert!(toolbar[1] + toolbar[3] <= composer[1] + 0.5);
@@ -4835,6 +4844,7 @@ mod tests {
             press_disclosure(&mut runtime, HISTORY_NEXT, 1.5);
             press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.9);
             assert!(runtime.find(OLDER_CITATION).is_some());
+            assert!(runtime.find(RESPONSE_TIME).is_none());
 
             runtime.update(|state, _| {
                 state.inbox_qa.adopt(Some(turn(QaTurnState::Answered, 3)));
@@ -4843,6 +4853,7 @@ mod tests {
             assert!(runtime.find(OLDER_CITATION).is_some());
             assert!(runtime.find("inbox-qa-stop").is_none());
             press_disclosure(&mut runtime, SOURCES_BACK, 2.75);
+            assert!(runtime.find(RESPONSE_TIME).is_some());
             assert!(runtime
                 .accessibility_json()
                 .to_string()

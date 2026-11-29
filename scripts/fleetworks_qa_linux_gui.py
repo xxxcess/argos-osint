@@ -322,7 +322,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     def message_time(message):
         node = find(f"chat-message-inbox-qa-{message}-time")
         if screen_bounds(node, atspi) is not None and re.fullmatch(r"(?:[1-9]|1[0-2]):[0-5]\d [AP]M", node.name or ""):
-            return node.name
+            return node
         return None
 
     def sources_ready(turn_id, *, expanded, nodes=None):
@@ -559,7 +559,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         brain = nodes.get(TRACE_TOGGLE)
         if (screen_bounds(brain, atspi) is not None
                 and screen_bounds(nodes.get("inbox-qa-stop"), atspi) is not None
-                and re.fullmatch(r"View thinking trace, \d+(?:\.\d+)? (?:milliseconds?|seconds)",
+                and re.fullmatch(r"View thinking trace, \d+(?:\.\d+)? seconds?",
                                  brain.name or "")):
             return brain
         return None
@@ -613,16 +613,29 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     def completed_reply():
         sources = sources_ready(final["turn_id"], expanded=False)
-        if sources is None or not all(
-            message_time(message) for message in ("question", "answer")
-        ):
+        question_time = message_time("question")
+        clock_bounds = screen_bounds(message_time("answer"), atspi)
+        if sources is None or question_time is None or clock_bounds is None:
             return None
+        reply = screen_bounds(find("chat-message-inbox-qa-answer"), atspi)
+        timer = screen_bounds(find(RESPONSE_TIME), atspi)
         sources_bounds = screen_bounds(sources, atspi)
-        metrics = [screen_bounds(find(key), atspi) for key in (RESPONSE_TIME, TRACE_TOGGLE, CONTEXT_METER)]
-        if sources_bounds is None or any(bounds is None for bounds in metrics):
+        thinking = screen_bounds(find(TRACE_TOGGLE), atspi)
+        context = screen_bounds(find(CONTEXT_METER), atspi)
+        if any(bounds is None for bounds in (reply, timer, sources_bounds, thinking, context)):
             return None
-        require(all(sources_bounds[0] + sources_bounds[2] <= x for x, _, _, _ in metrics),
-                "Sources is not the leading control beside the right-aligned transcript metrics")
+        clock_x, clock_y, clock_w, clock_h = clock_bounds
+        timer_x, timer_y, timer_w, timer_h = timer
+        require(clock_x + clock_w <= timer_x <= reply[0] + reply[2] - timer_w
+                and max(clock_y, timer_y) < min(clock_y + clock_h, timer_y + timer_h)
+                and reply[1] <= timer_y <= reply[1] + reply[3] - timer_h,
+                "The response time is not at the right of the reply timestamp row")
+        source_right = sources_bounds[0] + sources_bounds[2]
+        thinking_right = thinking[0] + thinking[2]
+        footer_center = (sources_bounds[0] + context[0] + context[2]) / 2
+        require(source_right <= thinking[0] and thinking_right <= context[0]
+                and abs(thinking[0] + thinking[2] / 2 - footer_center) <= 2,
+                "Thinking time is not centered between Sources and the context meter")
         return True
 
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)

@@ -155,17 +155,23 @@ pub(crate) fn bubble(message: &ChatMessage, kit: &Kit) -> El {
             )
             .child(citation_rows(&message.id, &message.citations, kit))
     });
-    bubble_with_sources(message, sources, Some(message.role), kit)
+    bubble_with_sources(message, sources, Some(message.role), None, kit)
 }
 
-pub(crate) fn inbox_answer(message: &ChatMessage, sources: Option<El>, kit: &Kit) -> El {
-    bubble_with_sources(message, sources, None, kit)
+pub(crate) fn inbox_answer(
+    message: &ChatMessage,
+    sources: Option<El>,
+    response_time: Option<El>,
+    kit: &Kit,
+) -> El {
+    bubble_with_sources(message, sources, None, response_time, kit)
 }
 
 fn bubble_with_sources(
     message: &ChatMessage,
     sources: Option<El>,
     visible_owner: Option<Role>,
+    trailing_header: Option<El>,
     kit: &Kit,
 ) -> El {
     let state = message
@@ -173,8 +179,18 @@ fn bubble_with_sources(
         .chip()
         .map(|(label, tone)| chip(label, tone, kit).key(format!("chat-state-{}", message.id)));
     let key = message_key(&message.id);
-    let header = (visible_owner.is_some() || message.timestamp.is_some())
-        .then(|| message_header(&key, visible_owner, message.timestamp.as_deref(), kit));
+    let header = (visible_owner.is_some()
+        || message.timestamp.is_some()
+        || trailing_header.is_some())
+    .then(|| {
+        message_header(
+            &key,
+            visible_owner,
+            message.timestamp.as_deref(),
+            trailing_header,
+            kit,
+        )
+    });
     message_bubble(
         key,
         message.role,
@@ -190,9 +206,10 @@ fn message_header(
     key: &str,
     visible_owner: Option<Role>,
     timestamp: Option<&str>,
+    trailing: Option<El>,
     kit: &Kit,
 ) -> El {
-    rune::row()
+    let header = rune::row()
         .key(format!("{key}-header"))
         .min_w(0.0)
         .gap(6.0)
@@ -209,7 +226,12 @@ fn message_header(
                 .key(format!("{key}-time"))
                 .font(kit.ty.text_xsmall)
                 .color(theme::hex(theme::TEXT_MUTED))
-        }))
+        }));
+    if let Some(trailing) = trailing {
+        header.w_full().child(rune::spacer()).child(trailing)
+    } else {
+        header
+    }
 }
 
 fn message_bubble(

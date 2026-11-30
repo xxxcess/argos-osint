@@ -517,6 +517,7 @@ impl State {
         self.models_role_dialog = false;
         self.selected_readiness = None;
         self.confirm_maintenance_dialog = false;
+        self.inbox.clear_focus_return();
         self.page = if self.connected() || page == Page::Workstation {
             page
         } else {
@@ -1423,9 +1424,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if state.inbox.open {
+    if state.inbox_modal_visible() {
         if event.key == Key::Escape {
-            state.dismiss_inbox(tx);
+            if !tx.key_repeat() {
+                state.dismiss_inbox(tx);
+            }
             return true;
         }
         return false;
@@ -1460,6 +1463,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             state.setup_gateway = false;
             tx.focus(state.shell_focus_anchor(), false);
+            return true;
+        }
+        if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
     }
@@ -1617,17 +1623,38 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         "Workstation activity: registration required".to_owned()
     };
-    // The chat aux panel stays off until the typed chat contract lands. The original context
-    // rail keeps its place meanwhile.
+    let inbox_docked = state.inbox.is_docked();
+    let workspace_room = cx.layout_with("main-area", |rect| rect[2]).map(|width| {
+        if inbox_docked {
+            width - crate::inbox::DRAWER_WIDTH
+        } else {
+            width
+        }
+    });
     let assistant_room = if state.assistant.enabled && state.connected() && !state.setup_gateway {
-        cx.layout_with("main-area", |rect| rect[2])
+        workspace_room
     } else {
         None
     };
-    let assistant_placement = assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
-        state.assistant.preference.placement(room)
-    });
-    let toolbar = workstation_toolbar(state, cx, &kit, preferences, assistant_placement);
+    // A floating Assistant would intercept workspace input next to an open Inbox.
+    let inbox_limits_assistant = inbox_docked
+        && assistant_room
+            .is_some_and(|room| room < crate::assistant::MIN_CENTER + crate::assistant::DOCK_WIDTH);
+    let assistant_placement = if inbox_limits_assistant {
+        crate::assistant::Placement::Hidden
+    } else {
+        assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
+            state.assistant.preference.placement(room)
+        })
+    };
+    let toolbar = workstation_toolbar(
+        state,
+        cx,
+        &kit,
+        preferences,
+        assistant_placement,
+        inbox_limits_assistant,
+    );
 
     let any_busy = state.connection.status == ConnectionStatus::Connecting
         || state.pairing.busy()
@@ -1730,7 +1757,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         screen
     };
     let content = content.child(screen);
-    let mut main = rune::row().key("main-area").w_full().h_full().min_h(0.0);
+    let mut main = rune::row()
+        .key("main-area")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_layout_tx(State::track_inbox_dock_room);
     if compact_rail {
         main = main.child(chrome(compact_icon_rail(
             state,
@@ -1745,9 +1777,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         && state.connected()
         && !state.setup_gateway
         && !matches!(state.page, Page::Tools | Page::Vault | Page::Workstation)
-        && cx
-            .layout_with("main-area", |rect| rect[2] >= 1120.0)
-            .unwrap_or(false)
+        && workspace_room.is_some_and(|room| room >= 1120.0)
     {
         main = main.child(context_rail(state, &kit, connection_tone));
     }
@@ -1789,6 +1819,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             );
         }
         crate::assistant::Placement::Hidden => {}
+    }
+    if inbox_docked {
+        main = main.child(crate::inbox::dock(state, cx, &kit, preferences));
     }
 
     if state.settings_open {
@@ -1874,6 +1907,7 @@ fn workstation_toolbar(
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
+    inbox_limits_assistant: bool,
 ) -> Toolbar {
     let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
     let bell_width = if state.inbox.unread() == 0 {
@@ -1883,12 +1917,22 @@ fn workstation_toolbar(
     };
     let mut trailing = rune::row().gap(6.0).center_y();
     if show_assistant {
-        let toggle = crate::assistant::toggle(
-            assistant_placement != crate::assistant::Placement::Hidden,
-            kit,
-        )
-        .w(24.0);
-        trailing = trailing.child(material::glass_control(toggle, preferences));
+        let toggle = if inbox_limits_assistant {
+            let reason = "Close Inbox to show Assistant";
+            IconButton::new(&icons::ASSISTANT)
+                .variant(IconButtonVariant::Ghost)
+                .label(reason)
+                .help(reason)
+                .disabled(true)
+                .build(kit)
+                .key("assistant-toggle")
+        } else {
+            crate::assistant::toggle(
+                assistant_placement != crate::assistant::Placement::Hidden,
+                kit,
+            )
+        };
+        trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
     if state.connected() {
         // Leave room for the other controls and native window chrome in narrow bands.

@@ -3327,6 +3327,9 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .disabled(editing_disabled)
         .on_edit(|state: &mut State| &mut state.inbox_qa.draft)
         .on_key(|state: &mut State, event: &KeyEvent, tx| {
+            if state.dismiss_docked_inbox_on_escape(event, tx) {
+                return true;
+            }
             if event.key != Key::Enter {
                 return false;
             }

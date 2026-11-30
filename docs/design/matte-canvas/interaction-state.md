@@ -14,6 +14,10 @@ Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gatewa
 - Use cool text and the semantic palette in the theme; do not reintroduce ivory typography. Health is not conveyed by color alone. Preserve visible focus, accessible names, error explanations and input affordances even when removing decorative borders.
 - Keep the same surface quality through backend chooser → gateway setup → service first load → settled/live service. Loading, unavailable and stale content occupy the same component family and exposure as normal content.
 
+### Inbox placement
+
+Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs & Logs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, present the Inbox as a modal overlay with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
+
 ## Current mechanisms and selected changes
 
 Native paths below are under `apps/fleetworks-desktop/src/`.

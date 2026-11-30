@@ -54,9 +54,8 @@ impl State {
     pub(crate) fn invalidate_origin(&mut self) {
         self.origin_revision = self.origin_revision.wrapping_add(1);
         self.reset_inbox_for_authority();
-        self.search_category = None;
+        self.actor_catalog_open = false;
         self.actor_catalog.reset();
-        self.article_browse.reset();
         self.brain.results_scroll.set(0.0);
         self.reveal = None;
         self.tool_key_dialog = false;

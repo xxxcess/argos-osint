@@ -71,7 +71,6 @@ use crate::material::GlassSurface;
 use crate::rebind::Rebind;
 use crate::registration::Registration;
 use crate::search_catalog::ActorCatalog;
-use crate::search_catalog::SearchCategory;
 use crate::submission::SubmissionKind;
 use crate::submission::Submissions;
 use crate::theme;
@@ -301,9 +300,8 @@ pub struct State {
     pub pairing: crate::pairing::Pairing,
     pub connection_profiles: ConnectionProfiles,
     pub brain: Brain,
-    pub(crate) search_category: Option<SearchCategory>,
+    pub(crate) actor_catalog_open: bool,
     pub(crate) actor_catalog: ActorCatalog,
-    pub(crate) article_browse: crate::article_browse::ArticleBrowse,
     pub backend: Backend,
     pub maintenance: Maintenance,
     pub configuration: Configuration,
@@ -385,9 +383,8 @@ impl Default for State {
             pairing: crate::pairing::Pairing::default(),
             connection_profiles: ConnectionProfiles::initial(),
             brain: Brain::default(),
-            search_category: None,
+            actor_catalog_open: false,
             actor_catalog: ActorCatalog::default(),
-            article_browse: crate::article_browse::ArticleBrowse::default(),
             backend: Backend::default(),
             maintenance: Maintenance::default(),
             configuration: Configuration::default(),
@@ -502,8 +499,8 @@ impl State {
             self.back_to_jobs();
         }
         self.backend.animate_jobs_pane = false;
-        if self.search_category.is_some() {
-            self.close_search_category();
+        if self.actor_catalog_open {
+            self.close_actor_catalog();
         }
         self.sync_jobs_binding();
         self.sync_log_visibility();
@@ -529,8 +526,7 @@ impl State {
         self.readiness_request = None;
         self.search_request = None;
         self.actor_catalog.reset();
-        self.search_category = None;
-        self.article_browse.reset();
+        self.actor_catalog_open = false;
         self.dossier_request = None;
         self.registration.request = None;
         self.registration.interface_request = None;
@@ -1188,11 +1184,8 @@ impl State {
         self.dossier_request = None;
     }
 
-    pub(crate) fn close_search_category(&mut self) {
-        if self.search_category.take() == Some(SearchCategory::Articles) {
-            self.article_browse.reset();
-            return;
-        }
+    pub(crate) fn close_actor_catalog(&mut self) {
+        self.actor_catalog_open = false;
         self.actor_catalog.reset();
         self.brain.highlighted = None;
         self.close_actor_record();
@@ -1360,9 +1353,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(2));
     }
     changed |= poll_jobs(state, now, tx);
-    if state.page == Page::Brain {
-        changed |= state.poll_article_browse();
-    }
+    if state.page == Page::Brain {}
     if state.page == Page::Workstation
         && !state.fixture
         && state.connected()
@@ -1471,8 +1462,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if event.is_command('f') && !state.settings_open && !state.tool_key_dialog {
         if let Some(input) = match state.page {
             Page::Brain => {
-                if state.search_category.is_some() {
-                    state.close_search_category();
+                if state.actor_catalog_open {
+                    state.close_actor_catalog();
                 }
                 Some("actor-search/value/input")
             }
@@ -1667,6 +1658,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     );
     let mut route_tabs_band: Option<El> = None;
     if !state.setup_gateway && state.connected() {
+        let shows_resource_scope = !matches!(
+            state.page,
+            Page::Workstation | Page::Brain | Page::Vault | Page::Models
+        );
         let activity_slot = || {
             rune::row()
                 .key("activity-slot")
@@ -1725,7 +1720,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         ),
                     ),
             );
-            if state.page != Page::Workstation {
+            if shows_resource_scope {
                 content = content.child(
                     rune::row()
                         .w_full()
@@ -1737,7 +1732,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .child(scope()),
                 );
             }
-        } else if state.page != Page::Workstation {
+        } else if shows_resource_scope {
             let scope_bar = rune::row()
                 .w_full()
                 .transition(Transition::none())

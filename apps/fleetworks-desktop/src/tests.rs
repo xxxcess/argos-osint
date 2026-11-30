@@ -330,6 +330,14 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
         let scope = status_check_element(&runtime, "resource-scope");
         assert_eq!(scope.text.as_deref(), Some("Backend-wide"));
         assert_eq!(scope.rect, scope.visible);
+        for page in [Page::Brain, Page::Vault, Page::Models] {
+            runtime.update(|state, _| state.navigate(page));
+            runtime.frame(0.15);
+            assert!(
+                runtime.find("resource-scope").is_none(),
+                "{page:?} at {width}"
+            );
+        }
         runtime.update(|state, _| state.navigate(Page::Jobs));
         runtime.frame(0.2);
         let scope = status_check_element(&runtime, "resource-scope");

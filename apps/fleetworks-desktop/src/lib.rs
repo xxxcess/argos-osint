@@ -7,7 +7,6 @@
 pub mod accessibility;
 mod activity_triage;
 pub mod app;
-mod article_browse;
 pub mod assistant;
 pub mod backend;
 mod backend_views;

@@ -657,14 +657,16 @@ mod tests {
                 .expect("Settings tab");
             assert_eq!(tab.label.as_deref(), Some(label));
             assert!(tab.focusable);
-            let icon = runtime
-                .presented(&format!("{key}/icon"))
-                .expect("Settings tab icon")
-                .0;
-            let text = runtime
-                .presented(&format!("{key}/label"))
-                .expect("Settings tab label")
-                .0;
+            let child_rect = |child| {
+                let path = format!("{}/{child}", tab.path);
+                elements
+                    .iter()
+                    .find(|element| element.path == path)
+                    .unwrap_or_else(|| panic!("missing {child} for {label}"))
+                    .rect
+            };
+            let icon = child_rect("icon");
+            let text = child_rect("label");
             assert!(icon[2] > 0.0 && text[2] > 0.0);
             assert!(icon[0] >= tab.rect[0] && icon[0] + icon[2] <= text[0]);
             assert!(text[0] + text[2] <= tab.rect[0] + tab.rect[2] + 0.5);

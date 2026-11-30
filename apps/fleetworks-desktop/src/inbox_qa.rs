@@ -6563,7 +6563,7 @@ mod tests {
             receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(429))));
             runtime.update(|state, tx| {
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
                 tx.scroll_into_view(SETTINGS_CONTROL);
             });
             runtime.frame(2.0);

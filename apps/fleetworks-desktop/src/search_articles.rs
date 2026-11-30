@@ -3,12 +3,10 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDate;
-use chrono::Utc;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::ipc::ArticlesSearchQuery;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
-use rune::TextEdit;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -61,6 +59,21 @@ enum ArticleScope {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArticleList {
+    Search,
+    Browse,
+}
+
+impl ArticleScope {
+    fn list(&self) -> ArticleList {
+        match self {
+            Self::Search(_) => ArticleList::Search,
+            Self::Browse(_) => ArticleList::Browse,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Authority {
     connection_epoch: u64,
     origin_revision: u64,
@@ -75,7 +88,6 @@ struct ArticleRequest {
 
 /// One active article query, with cursor pages fenced to its current origin.
 pub struct ArticlesSearch {
-    pub browse_day: TextEdit,
     pub status: Load<ArticleResults>,
     authority: Option<Authority>,
     scope: Option<ArticleScope>,
@@ -92,7 +104,6 @@ pub struct ArticlesSearch {
 impl Default for ArticlesSearch {
     fn default() -> Self {
         Self {
-            browse_day: TextEdit::new(Utc::now().date_naive().to_string()),
             status: Load::Idle,
             authority: None,
             scope: None,
@@ -147,6 +158,15 @@ impl ArticlesSearch {
     pub(crate) fn reset(&mut self) {
         self.change_scope(None);
         self.authority = None;
+    }
+
+    fn sync_authority(&mut self, current: Option<Authority>) -> bool {
+        let changed = self.authority.is_some() && self.authority != current;
+        if changed {
+            self.reset();
+        }
+        self.authority = current;
+        changed
     }
 
     fn change_scope(&mut self, scope: Option<ArticleScope>) {
@@ -252,13 +272,23 @@ impl State {
             connection_epoch: self.connection.epoch,
             origin_revision: self.origin_revision(),
         });
-        let changed =
-            self.search_articles.authority.is_some() && self.search_articles.authority != current;
-        if changed {
-            self.search_articles.reset();
+        let search_changed = self.search_articles.sync_authority(current);
+        let browse_changed = self.article_browse.sync_authority(current);
+        search_changed || browse_changed
+    }
+
+    pub(crate) fn article_list(&self, list: ArticleList) -> &ArticlesSearch {
+        match list {
+            ArticleList::Search => &self.search_articles,
+            ArticleList::Browse => &self.article_browse,
         }
-        self.search_articles.authority = current;
-        changed
+    }
+
+    fn article_list_mut(&mut self, list: ArticleList) -> &mut ArticlesSearch {
+        match list {
+            ArticleList::Search => &mut self.search_articles,
+            ArticleList::Browse => &mut self.article_browse,
+        }
     }
 
     /// Update the indexed query after a shared search input edit.
@@ -285,7 +315,7 @@ impl State {
     pub(crate) fn poll_article_search(&mut self, now: f64) -> bool {
         let changed = self.sync_article_authority();
         if self.search_articles.pending_at.is_some_and(|at| now >= at) {
-            self.request_article_page(false);
+            self.request_article_page(ArticleList::Search, false);
             return true;
         }
         changed
@@ -294,59 +324,58 @@ impl State {
     /// Apply the UTC run day through the same list endpoint on either transport.
     pub fn browse_articles(&mut self) {
         self.sync_article_authority();
-        let day = self.search_articles.browse_day.text.trim();
+        let day = self.article_browse_day.text.trim();
         if day.len() != 10 || NaiveDate::parse_from_str(day, "%Y-%m-%d").is_err() {
-            self.search_articles.change_scope(None);
-            self.search_articles.status = Load::Failed("Enter a date in YYYY-MM-DD format.".into());
+            self.article_browse.change_scope(None);
+            self.article_browse.status = Load::Failed("Enter a date in YYYY-MM-DD format.".into());
             return;
         }
         let scope = ArticleScope::Browse(day.to_owned());
-        if self.search_articles.scope.as_ref() == Some(&scope)
-            && !matches!(self.search_articles.status, Load::Idle)
+        if self.article_browse.scope.as_ref() == Some(&scope)
+            && !matches!(self.article_browse.status, Load::Idle)
         {
             return;
         }
-        self.search_articles.change_scope(Some(scope));
-        self.request_article_page(false);
+        self.article_browse.change_scope(Some(scope));
+        self.request_article_page(ArticleList::Browse, false);
     }
 
-    pub fn retry_articles(&mut self) {
-        if self.search_articles.can_retry() {
-            self.request_article_page(false);
+    pub(crate) fn retry_articles(&mut self, list: ArticleList) {
+        if self.article_list(list).can_retry() {
+            self.request_article_page(list, false);
         }
     }
 
-    pub fn load_more_articles(&mut self) {
-        if self.search_articles.can_load_more() {
-            self.request_article_page(true);
+    pub(crate) fn load_more_articles(&mut self, list: ArticleList) {
+        if self.article_list(list).can_load_more() {
+            self.request_article_page(list, true);
         }
     }
 
-    fn request_article_page(&mut self, tail: bool) {
+    fn request_article_page(&mut self, list: ArticleList, tail: bool) {
         self.sync_article_authority();
-        if self.search_articles.authority.is_none() {
-            self.search_articles.reset();
-            self.search_articles.status =
+        let articles = self.article_list_mut(list);
+        if articles.authority.is_none() {
+            articles.reset();
+            articles.status =
                 Load::Failed("A connected backend with article access is required.".into());
             return;
         }
-        let Some(ticket) = self.search_articles.start(tail) else {
+        let Some(ticket) = articles.start(tail) else {
             return;
         };
         if self.fixture {
             return;
         }
-        let (Some(services), Some(client)) = (&self.services, &self.client) else {
-            self.search_articles
-                .complete(ticket, Err(ClientError::Transport));
-            return;
-        };
-        let Some(ui) = services.ui.get().cloned() else {
-            self.search_articles
-                .complete(ticket, Err(ClientError::Transport));
-            return;
-        };
-        self.search_articles.request = Some(services.read_articles(ui, client.clone(), ticket));
+        if let (Some(services), Some(client)) = (&self.services, &self.client) {
+            if let Some(ui) = services.ui.get().cloned() {
+                let request = services.read_articles(ui, client.clone(), ticket);
+                self.article_list_mut(list).request = Some(request);
+                return;
+            }
+        }
+        self.article_list_mut(list)
+            .complete(ticket, Err(ClientError::Transport));
     }
 }
 
@@ -430,7 +459,9 @@ impl GatewayEffects {
             let result = read(&client, &ticket).await;
             ui.update(move |state, _| {
                 state.sync_article_authority();
-                state.search_articles.complete(ticket, result);
+                state
+                    .article_list_mut(ticket.scope.list())
+                    .complete(ticket, result);
             });
         });
         RequestTask(task.abort_handle())
@@ -440,6 +471,11 @@ impl GatewayEffects {
 #[cfg(test)]
 mod tests {
     use fleetworks_contracts::IpcOperation;
+    use rune::Env;
+    use rune::Runtime;
+
+    use crate::app::Page;
+    use crate::search_catalog::SearchCategory;
 
     use super::*;
 
@@ -518,5 +554,81 @@ mod tests {
             panic!("the current browse response must be accepted");
         };
         assert_eq!(results.rows[0].id, "day");
+    }
+
+    #[test]
+    fn returning_from_date_browse_keeps_the_paged_query_and_scroll_position() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
+        state.brain.query.replace_text("dispatch");
+        state.edit_article_search("dispatch", 0.0);
+        state.article_browse_day.replace_text("2026-11-27");
+        let ids: Vec<_> = (0..40).map(|index| format!("dispatch-{index}")).collect();
+        let ids: Vec<_> = ids.iter().map(String::as_str).collect();
+        for (page_ids, cursor) in [(&ids[..20], "page-two"), (&ids[20..], "page-three")] {
+            let append = state.search_articles.pages > 0;
+            let ticket = state.search_articles.start(append).unwrap();
+            state
+                .search_articles
+                .complete(ticket, Ok(page(page_ids, Some(cursor))));
+        }
+        let Load::Ready(results) = &state.search_articles.status else {
+            panic!("expected a paged search");
+        };
+        let loaded_rows = results.rows.clone();
+        let search_revision = state.search_articles.revision;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        runtime.frame(0.0);
+        runtime.update(|_, tx| tx.scroll_to_y("actor-results", 1120.0));
+        runtime.frame(0.02);
+        let offset = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .iter()
+                .find(|element| {
+                    element.key.as_deref() == Some("search-article-test-run-dispatch-20")
+                })
+                .expect("row from second page")
+                .scrolled[1]
+        };
+        let saved_scroll = offset(&runtime);
+        assert!(saved_scroll > 100.0);
+        let click = |runtime: &mut Runtime<State>, key, at| {
+            let (x, y) = runtime.find(key).expect("visible Data action");
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(at);
+        };
+        click(&mut runtime, "search-articles-browse", 0.04);
+        assert_eq!(
+            runtime.state.search_category,
+            Some(SearchCategory::Articles)
+        );
+        assert_eq!(
+            runtime.state.article_browse.applied_day(),
+            Some("2026-11-27")
+        );
+        click(&mut runtime, "search-back", 0.06);
+
+        assert_eq!(runtime.state.search_category, None);
+        assert_eq!(runtime.state.brain.query.text, "dispatch");
+        assert!((offset(&runtime) - saved_scroll).abs() < 0.5);
+        let search = &mut runtime.state.search_articles;
+        let Load::Ready(results) = &search.status else {
+            panic!("returning to Data must retain loaded articles");
+        };
+        assert_eq!(results.rows, loaded_rows);
+        assert_eq!(search.revision, search_revision);
+        let next = search.start(true).expect("next page retained");
+        assert_eq!(next.cursor.as_deref(), Some("page-three"));
     }
 }

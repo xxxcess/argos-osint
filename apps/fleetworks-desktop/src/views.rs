@@ -38,6 +38,7 @@ use crate::material::MetalFinish;
 use crate::orbit;
 use crate::pairing::PairingFailure;
 use crate::pairing::PairingStage;
+use crate::search_articles::ArticleList;
 use crate::search_catalog::SearchCategory;
 use crate::theme;
 use crate::theme::StatusTone;
@@ -1714,6 +1715,7 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
 const ACTOR_SEARCH: &str = "actor-search";
 const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
 const ARTICLE_BROWSE_TRIGGER: &str = "search-articles-browse";
+const DATA_RESULTS: &str = "actor-results";
 
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
@@ -1728,21 +1730,18 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 state.close_search_category();
                 let trigger = match category {
                     SearchCategory::Actors => ACTOR_CATALOG_TRIGGER,
-                    SearchCategory::Articles
-                        if matches!(state.search_articles.status, Load::Idle) =>
-                    {
-                        ACTOR_SEARCH
-                    }
-                    SearchCategory::Articles => ARTICLE_BROWSE_TRIGGER,
+                    SearchCategory::Articles if state.can_read_articles() => ARTICLE_BROWSE_TRIGGER,
+                    SearchCategory::Articles => ACTOR_SEARCH,
                 };
-                tx.wake_after(std::time::Duration::from_millis(200));
                 tx.focus(trigger, tx.focus_visible());
-                tx.scroll_into_view(trigger);
+                tx.scroll_to_y(DATA_RESULTS, state.brain.results_scroll.get());
             })
             .build(kit, preferences, None);
         let records = match category {
             SearchCategory::Actors => actor_catalog_records(state, preferences, kit),
-            SearchCategory::Articles => article_records(state, true, preferences, kit),
+            SearchCategory::Articles => {
+                article_records(state, ArticleList::Browse, preferences, kit)
+            }
         };
         let body = rune::col()
             .child(
@@ -1779,9 +1778,33 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
         .key(ACTOR_SEARCH);
-    let mut landing = search_landing(search, "search-landing-bar").child(actor_catalog_avatar(kit));
+    let browse = state.can_read_articles().then(|| {
+        ActionButton::new("Browse by date")
+            .key(ARTICLE_BROWSE_TRIGGER)
+            .on_press_tx(|state: &mut State, tx| {
+                state.close_search_category();
+                state.search_category = Some(SearchCategory::Articles);
+                state.browse_articles();
+                tx.focus("search-back", tx.focus_visible());
+            })
+            .build(kit, preferences, None)
+    });
+    let landing = search_landing(search, "search-landing-bar")
+        .px(20.0)
+        .pt(52.0)
+        .gap(14.0)
+        .child(
+            rune::row()
+                .center_y()
+                .justify_center()
+                .flex_wrap()
+                .gap(12.0)
+                .child(actor_catalog_avatar(kit))
+                .children(browse),
+        );
+    let mut results = rune::col();
     if !matches!(state.brain.results, Load::Idle) {
-        landing = landing.child(
+        results = results.child(
             rune::col()
                 .w_full()
                 .gap(8.0)
@@ -1790,31 +1813,29 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         );
     }
     if !matches!(state.search_articles.status, Load::Idle) {
-        let browse = ActionButton::new("Browse by date")
-            .key(ARTICLE_BROWSE_TRIGGER)
-            .finish(MetalFinish::Gunmetal)
-            .on_press_tx(|state: &mut State, tx| {
-                state.close_search_category();
-                state.search_category = Some(SearchCategory::Articles);
-                state.browse_articles();
-                tx.focus("search-back", tx.focus_visible());
-            })
-            .build(kit, preferences, None);
-        landing = landing.child(
+        results = results.child(
             rune::col()
                 .w_full()
                 .gap(8.0)
-                .child(
-                    rune::row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(heading("Articles", kit).role("heading").grow(1.0))
-                        .child(browse),
-                )
-                .child(article_records(state, false, preferences, kit)),
+                .child(heading("Articles", kit).role("heading"))
+                .child(article_records(
+                    state,
+                    ArticleList::Search,
+                    preferences,
+                    kit,
+                )),
         );
     }
-    scroll(landing, "actor-results")
+    let offset = Rc::clone(&state.brain.results_scroll);
+    rune::col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(landing)
+        .child(
+            scroll(results, DATA_RESULTS)
+                .on_scroll_offset(move |position| offset.set(position.offset[1])),
+        )
 }
 
 fn search_category_title(category: SearchCategory) -> &'static str {
@@ -2048,14 +2069,20 @@ fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit)
     list
 }
 
-fn article_records(state: &State, browse: bool, preferences: ViewPreferences, kit: &Kit) -> El {
-    let articles = &state.search_articles;
+fn article_records(
+    state: &State,
+    source: ArticleList,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let articles = state.article_list(source);
+    let browse = source == ArticleList::Browse;
     let mut list = rune::col().w_full().gap(8.0);
     if browse {
-        let day = TextInput::new(&articles.browse_day)
+        let day = TextInput::new(&state.article_browse_day)
             .label("Article date (UTC)")
             .placeholder("YYYY-MM-DD")
-            .on_edit(|state: &mut State| &mut state.search_articles.browse_day)
+            .on_edit(|state: &mut State| &mut state.article_browse_day)
             .on_submit(|state: &mut State, _| state.browse_articles())
             .build(kit);
         list = list.child(
@@ -2119,7 +2146,7 @@ fn article_records(state: &State, browse: bool, preferences: ViewPreferences, ki
                 ActionButton::new("Retry articles")
                     .disabled(!articles.can_retry())
                     .finish(MetalFinish::Gunmetal)
-                    .on_press(State::retry_articles)
+                    .on_press(move |state: &mut State| state.retry_articles(source))
                     .build(kit, preferences, None),
             );
         }
@@ -2174,7 +2201,7 @@ fn article_records(state: &State, browse: bool, preferences: ViewPreferences, ki
                     .finish(MetalFinish::Gunmetal)
                     .busy(articles.tail_loading())
                     .disabled(articles.tail_loading())
-                    .on_press(State::load_more_articles)
+                    .on_press(move |state: &mut State| state.load_more_articles(source))
                     .build(kit, preferences, None),
                 );
             }
@@ -2191,9 +2218,9 @@ fn article_records(state: &State, browse: bool, preferences: ViewPreferences, ki
                         .on_visible(|state: &mut State, visible, _| {
                             if visible
                                 && state.search_category == Some(SearchCategory::Articles)
-                                && state.search_articles.tail_error().is_none()
+                                && state.article_browse.tail_error().is_none()
                             {
-                                state.load_more_articles();
+                                state.load_more_articles(ArticleList::Browse);
                             }
                         }),
                 );
@@ -2412,8 +2439,6 @@ mod tests {
     use crate::app::State;
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;
-    use crate::search_articles::ArticleResults;
-    use crate::search_articles::ArticleRow;
     use crate::search_catalog::SearchCategory;
 
     use super::ACTOR_CATALOG_TRIGGER;
@@ -2438,9 +2463,10 @@ mod tests {
     }
 
     #[test]
-    fn data_shows_article_browse_with_search_results_and_restores_focus() {
+    fn data_browses_by_date_from_an_empty_query_with_the_keyboard() {
         let mut state = crate::tests::registered_fixture();
         state.page = Page::Brain;
+        state.article_browse_day.replace_text("2026-11-01");
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -2455,49 +2481,38 @@ mod tests {
         assert!(runtime.find(ACTOR_SEARCH).is_some());
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
         assert!(runtime.find("search-category-articles").is_none());
-        assert!(runtime.find(ARTICLE_BROWSE_TRIGGER).is_none());
+        assert!(runtime.state.brain.query.text.is_empty());
 
-        runtime.update(|state, tx| {
-            state.brain.query.replace_text("Synthetic dispatch");
-            state.search_articles.browse_day.replace_text("2026-11-01");
-            state.search_articles.status = Load::Ready(ArticleResults {
-                rows: vec![ArticleRow {
-                    id: "dispatch".into(),
-                    run_id: "fixture".into(),
-                    title: "Synthetic dispatch".into(),
-                    source_name: "Fixture".into(),
-                    published_at: "2026-11-01T12:00:00Z".into(),
-                    excerpt: None,
-                }],
-                truncated: false,
-            });
-            tx.focus(ARTICLE_BROWSE_TRIGGER, true);
-        });
+        runtime.update(|_, tx| tx.focus(ACTOR_SEARCH, true));
         runtime.frame(0.02);
-        assert!(runtime.find("search-article-fixture-dispatch").is_some());
-        assert!(runtime.find("search-category-articles").is_none());
-
-        let activate = |runtime: &mut Runtime<State>| {
+        let press = |runtime: &mut Runtime<State>, key| {
             runtime.key(KeyEvent {
-                key: Key::Text(" ".into()),
+                key,
                 mods: Mods::default(),
             });
             runtime.frame(0.02);
         };
-        activate(&mut runtime);
+        press(&mut runtime, Key::Tab);
+        press(&mut runtime, Key::Tab);
+        let browse_focused = |runtime: &Runtime<State>| {
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(ARTICLE_BROWSE_TRIGGER) && element.focused
+            })
+        };
+        assert!(browse_focused(&runtime));
+        press(&mut runtime, Key::Text(" ".into()));
         assert_eq!(
             runtime.state.search_category,
             Some(SearchCategory::Articles)
         );
         assert_eq!(
-            runtime.state.search_articles.applied_day(),
+            runtime.state.article_browse.applied_day(),
             Some("2026-11-01")
         );
-        activate(&mut runtime);
+        press(&mut runtime, Key::Text(" ".into()));
         assert_eq!(runtime.state.search_category, None);
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some(ARTICLE_BROWSE_TRIGGER) && element.focused
-        }));
+        assert!(browse_focused(&runtime));
+        assert!(runtime.state.brain.query.text.is_empty());
     }
 
     #[test]

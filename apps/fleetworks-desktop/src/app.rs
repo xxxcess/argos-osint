@@ -328,6 +328,8 @@ pub struct State {
     pub(crate) search_category: Option<SearchCategory>,
     pub(crate) actor_catalog: ActorCatalog,
     pub search_articles: crate::search_articles::ArticlesSearch,
+    pub(crate) article_browse: crate::search_articles::ArticlesSearch,
+    pub(crate) article_browse_day: TextEdit,
     pub backend: Backend,
     pub maintenance: Maintenance,
     pub configuration: Configuration,
@@ -413,6 +415,8 @@ impl Default for State {
             search_category: None,
             actor_catalog: ActorCatalog::default(),
             search_articles: crate::search_articles::ArticlesSearch::default(),
+            article_browse: crate::search_articles::ArticlesSearch::default(),
+            article_browse_day: TextEdit::new(chrono::Utc::now().date_naive().to_string()),
             backend: Backend::default(),
             maintenance: Maintenance::default(),
             configuration: Configuration::default(),
@@ -556,6 +560,7 @@ impl State {
         self.actor_catalog.reset();
         self.search_category = None;
         self.search_articles.cancel_pending();
+        self.article_browse.reset();
         self.dossier_request = None;
         self.registration.request = None;
         self.registration.interface_request = None;
@@ -1216,7 +1221,7 @@ impl State {
 
     pub(crate) fn close_search_category(&mut self) {
         if self.search_category.take() == Some(SearchCategory::Articles) {
-            self.edit_article_search(&self.brain.query.text.clone(), self.clock);
+            self.article_browse.reset();
         }
         self.actor_catalog.reset();
         self.brain.highlighted = None;

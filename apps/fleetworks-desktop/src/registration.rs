@@ -57,6 +57,8 @@ impl State {
         self.search_category = None;
         self.actor_catalog.reset();
         self.search_articles.reset();
+        self.article_browse.reset();
+        self.brain.results_scroll.set(0.0);
         self.reveal = None;
         self.tool_key_dialog = false;
         self.registration.request = None;

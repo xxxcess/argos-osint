@@ -352,6 +352,73 @@ fn moving_the_inbox_bell_to_the_navigation_row_keeps_keyboard_focus() {
 }
 
 #[test]
+fn collapsed_sidebar_keeps_jobs_reachable_by_keyboard_without_top_tabs() {
+    const TOGGLE: &str = "sidebar-toggle";
+    const RAIL: &str = "compact-icon-rail";
+    const JOBS: &str = "nav-jobs";
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (840.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    runtime.on_key = app::spec().on_key;
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.frame(0.02);
+    assert!(runtime.find(RAIL).is_none());
+    assert!(runtime.find("floating-route-tabs").is_none());
+    assert_eq!(
+        status_check_element(&runtime, TOGGLE).label.as_deref(),
+        Some("Hide sidebar")
+    );
+
+    let press = |runtime: &mut Runtime<State>, key| {
+        runtime.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.02);
+    };
+    runtime.update(|_, tx| tx.focus(TOGGLE, true));
+    runtime.frame(0.02);
+    press(&mut runtime, rune::Key::Text(" ".into()));
+    assert!(!runtime.state.sidebar.is_open());
+    assert_eq!(
+        status_check_element(&runtime, TOGGLE).label.as_deref(),
+        Some("Show sidebar")
+    );
+    assert!(runtime.find(RAIL).is_some());
+    assert!(runtime.find("floating-route-tabs").is_none());
+    let jobs = status_check_element(&runtime, JOBS);
+    assert_eq!(jobs.label.as_deref(), Some("Jobs"));
+    assert!(jobs.focusable);
+    assert_eq!(jobs.visible, jobs.rect);
+    assert!(jobs.path.split('/').any(|part| part == RAIL));
+
+    let focusable = runtime
+        .elements()
+        .iter()
+        .filter(|element| element.focusable && !element.exiting && !element.inert)
+        .count();
+    for _ in 0..focusable {
+        if status_check_element(&runtime, JOBS).focused {
+            break;
+        }
+        press(&mut runtime, rune::Key::Tab);
+    }
+    assert!(status_check_element(&runtime, JOBS).focus_visible);
+    press(&mut runtime, rune::Key::Text(" ".into()));
+    assert_eq!(runtime.state.page, Page::Jobs);
+
+    runtime.set_viewport((900.0, 800.0), 1.0);
+    runtime.frame(0.02);
+    runtime.frame(0.02);
+    assert!(runtime.find(RAIL).is_none());
+    assert!(runtime.find("top-tab-jobs").is_some());
+}
+
+#[test]
 fn resource_scope_is_visible_with_and_without_primary_navigation() {
     for width in [859.0, 860.0] {
         let mut state = registered_fixture();

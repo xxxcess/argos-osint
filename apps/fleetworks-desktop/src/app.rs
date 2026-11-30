@@ -1526,7 +1526,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences);
     }
     let shell_width = cx.layout_size("app-shell").map(|size| size[0]);
-    let compact_rail = shell_width.is_some_and(|width| width < 820.0);
+    let compact_shell = shell_width.is_some_and(|width| width < 820.0);
+    let main_width = cx.layout_size("main-area").map(|size| size[0]);
+    let connected_routes = state.connected() && !state.setup_gateway;
+    // Leave room beside the centered tabs for the three metric icons and Inbox badge.
+    let route_status_density = main_width
+        .filter(|width| {
+            *width >= 600.0 && shell_width.is_some_and(|width| width >= 860.0) && connected_routes
+        })
+        .map(TelemetryDensity::for_route_width);
+    let show_compact_rail = compact_shell
+        || (connected_routes && !state.sidebar.is_open() && route_status_density.is_none());
     let mut selected_rail_kit = kit.clone();
     selected_rail_kit.c.pressed = theme::hex(theme::MOLTEN_SELECTION);
     selected_rail_kit.c.text_base = theme::hex(theme::MOLTEN_ACCENT);
@@ -1539,7 +1549,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         ConnectionStatus::Failed(_) => StatusTone::Err,
         ConnectionStatus::Disconnected => StatusTone::Neutral,
     };
-    let sidebar_el = (!compact_rail).then(|| {
+    let sidebar_el = (!compact_shell).then(|| {
+        if show_compact_rail {
+            // Keep the pane's Show sidebar toggle while the rail owns the destinations.
+            return rune::el();
+        }
         let row_kit = |selected| if selected { &selected_rail_kit } else { &kit };
         let mut sidebar = Sidebar::new()
             .label("Fleetworks pages")
@@ -1598,7 +1612,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .build(&kit)
     });
 
-    let main_width = cx.layout_size("main-area").map(|size| size[0]);
     let inbox_docked = state.inbox.is_docked() && !state.has_active_confirmation();
     let workspace_room = main_width.map(|width| {
         if inbox_docked {
@@ -1638,15 +1651,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    // Leave room beside the centered tabs for the three metric icons and Inbox badge.
-    let route_status_density = main_width
-        .filter(|width| {
-            *width >= 600.0
-                && shell_width.is_some_and(|width| width >= 860.0)
-                && state.connected()
-                && !state.setup_gateway
-        })
-        .map(TelemetryDensity::for_route_width);
     let toolbar = workstation_toolbar(
         state,
         &kit,
@@ -1656,7 +1660,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         route_status_density.is_none(),
     );
     let mut route_tabs_band: Option<El> = None;
-    if !state.setup_gateway && state.connected() {
+    if connected_routes {
         let shows_resource_scope = !matches!(
             state.page,
             Page::Workstation | Page::Brain | Page::Vault | Page::Models
@@ -1797,7 +1801,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_h(0.0)
         .on_layout_tx(State::track_inbox_dock_room);
-    if compact_rail {
+    if show_compact_rail {
         main = main.child(chrome(compact_icon_rail(
             state,
             &kit,
@@ -1884,7 +1888,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 
     if !state.has_active_confirmation() {
-        crate::command_panel::view(state, &kit, preferences, compact_rail, &mut layers);
+        crate::command_panel::view(state, &kit, preferences, compact_shell, &mut layers);
     }
 
     if let Some(drawer) = crate::inbox::drawer(state, cx, &kit, preferences) {

@@ -70,6 +70,15 @@ class VerificationPassTests(unittest.TestCase):
                 self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
                                  ["x86_64-unknown-linux-gnu"])
 
+    def test_inbox_qa_support_modules_trigger_inbox_qa_path(self):
+        for path in (
+            "crates/fleetworks-contracts/src/qa_calculation.rs",
+            "crates/fleetworks-jobs/src/workstation_context.rs",
+            "crates/argos-osint-core/src/nlp/conversation.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(ci.inbox_qa_path(path))
+
     def test_nightly_native_release_requires_only_its_embedded_packs_without_a_qa_diff(self):
         plan = self.scopes("apps/fleetworks-desktop/src/startup.rs")
         plan["inbox_qa"] = True

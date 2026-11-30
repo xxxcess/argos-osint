@@ -100,7 +100,7 @@ jobs:
         run: |
           toolchain="$(sed -n 's/^channel = "\([0-9][0-9.]*\)"$/\1/p' rust-toolchain.toml | head -n 1)"
           test -n "$toolchain"
-          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --target ${{ matrix.target }}
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --component clippy --target ${{ matrix.target }}
           rustup default "$toolchain"
           python3 scripts/fleetworks_verify.py platform --format json
 
@@ -177,12 +177,14 @@ jobs:
           python3 -B -m unittest discover -s scripts -p 'test_fleetworks*.py'
           python3 -B -m unittest discover -s deploy -p 'test_native_review.py'
 
-      - name: Format and unit test Linux desktop crates
+      - name: Format, lint and unit test Linux desktop crates
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "${{ runner.temp }}/linux-native-evidence"
           cargo fmt -p fleetworks-desktop -p fleetworks-workstation -p fleetworks-contracts -- --check
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-clippy -- \
+            python3 scripts/agent_cargo.py clippy --locked --target ${{ matrix.target }} -p fleetworks-contracts -p fleetworks-workstation -p fleetworks-desktop --all-targets -- -D warnings
           python3 scripts/fleetworks_verify.py timed --phase linux-native-unit-tests -- \
             python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} -p fleetworks-contracts -p fleetworks-workstation -p fleetworks-desktop -- --test-threads=1 \
             | tee "${{ runner.temp }}/linux-native-evidence/unit-tests.log"

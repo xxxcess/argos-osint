@@ -130,5 +130,146 @@ class ReviewAuthorityTests(unittest.TestCase):
                     self.assertEqual(entries[0]["push_scope"], "operator_authorization_required")
 
 
+class PollSignalTests(unittest.TestCase):
+    def test_verification_tracks_counts_core_sibling_gates(self):
+        rollup = [
+            {"name": "GSD Nightly: Core / Backend suite / Linux amd64", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"name": "Inbox QA worker pack / x86_64-unknown-linux-gnu", "status": "IN_PROGRESS", "conclusion": ""},
+            {"name": "Inbox QA Embedded / x86_64-unknown-linux-gnu", "status": "QUEUED", "conclusion": ""},
+            {"name": "Image checks (Buildx) / Linux amd64", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"name": "Image checks (Depot) / Linux arm64", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"name": "Conventional commits and shared version", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"name": "GSD Nightly: UI / Linux app / x86_64-unknown-linux-gnu", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        ]
+        tracks = gsd_poll.verification_tracks(rollup)
+        self.assertEqual(tracks["core"]["status"], "failing")
+        self.assertEqual(tracks["core"]["counts"], {"pass": 3, "fail": 1, "pending": 2, "skip": 0})
+        self.assertEqual(tracks["ui"]["status"], "green")
+        self.assertEqual(tracks["ui"]["counts"], {"pass": 1, "fail": 0, "pending": 0, "skip": 0})
+
+    def test_second_pass_dispatch_needed_requires_green_first_pass_and_no_second_pass(self):
+        green_first = [{"name": "Fleetworks required", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+        self.assertTrue(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(green_first)))
+
+        with_second_pending = green_first + [
+            {"name": "Fleetworks second pass", "status": "IN_PROGRESS", "conclusion": ""},
+        ]
+        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(with_second_pending)))
+
+        failing_first = [{"name": "Fleetworks required", "status": "COMPLETED", "conclusion": "FAILURE"}]
+        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(failing_first)))
+
+        no_checks = []
+        self.assertFalse(gsd_poll.second_pass_dispatch_needed(gsd_poll.verification_passes(no_checks)))
+
+    def test_fetch_review_discussion_detects_sentinel_markers_without_prose(self):
+        comments = [
+            {"id": 10, "body": "<!-- gsd-ui-review -->\nVisual review details", "user": OWNER},
+            {"id": 11, "body": "<!-- gsd-perf-security-review -->\nPerf notes", "user": OWNER},
+            {"id": 12, "body": "<!-- gsd-core-review-reply -->\nReplied", "user": OWNER},
+            {"id": 13, "body": "<!-- gsd-status -->\nStatus table", "user": OWNER},
+            {"id": 14, "body": "<!-- retro-arch-flow:pr-78 -->\nRetro", "user": OWNER},
+            {"id": 15, "body": "Regular review comment", "user": REPORTER},
+        ]
+        with (
+            patch.object(gsd_poll, "gh_json_paginated", side_effect=[[], [], comments]),
+            patch.object(gsd_poll, "run_gh", return_value=role(permission="write")),
+        ):
+            discussion, _ = gsd_poll.fetch_review_discussion(REPO, 78, set(), {})
+        self.assertEqual(
+            [(item["id"], item["marker"]) for item in discussion],
+            [
+                (10, "gsd-ui-review"),
+                (11, "gsd-perf-security-review"),
+                (12, "gsd-core-review-reply"),
+                (13, "gsd-status"),
+                (14, "retro-arch-flow"),
+                (15, None),
+            ],
+        )
+        self.assertTrue(all("body" not in item for item in discussion))
+
+    def test_unresolved_review_threads_exposes_last_comment_author_and_id(self):
+        payload = [{
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "state": "OPEN",
+                        "baseRefName": "nightly",
+                        "headRefOid": HEAD,
+                        "author": {"__typename": "User", "login": "Maintainer", "databaseId": 7},
+                        "reviewThreads": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [{
+                                "id": "PRRT_1",
+                                "isResolved": False,
+                                "isOutdated": False,
+                                "path": "crates/example/src/lib.rs",
+                                "line": 42,
+                                "originalLine": 42,
+                                "comments": {
+                                    "nodes": [{
+                                        "databaseId": 101,
+                                        "url": "https://github.com/example/argos/pull/78#discussion_r101",
+                                        "author": {"__typename": "User", "login": "Reporter", "databaseId": 8},
+                                    }],
+                                },
+                                "lastComments": {
+                                    "nodes": [{
+                                        "databaseId": 202,
+                                        "createdAt": "2026-11-29T20:00:00Z",
+                                        "author": {"__typename": "User", "login": "Maintainer", "databaseId": 7},
+                                    }],
+                                },
+                            }],
+                        },
+                    },
+                },
+            },
+        }]
+
+        def github(args, **_):
+            if args[:2] == ["api", "graphql"]:
+                return json.dumps(payload)
+            return role(REPORTER, "read", "triage")
+
+        with patch.object(gsd_poll, "run_gh", side_effect=github):
+            result = gsd_poll.fetch_unresolved_review_threads(REPO, 78, HEAD, {})
+        self.assertIsNotNone(result)
+        threads, _ = result
+        self.assertEqual(len(threads), 1)
+        self.assertEqual(threads[0]["comment_id"], 101)
+        self.assertEqual(threads[0]["last_comment_id"], 202)
+        self.assertEqual(threads[0]["last_comment_author"], "Maintainer")
+
+    def test_ui_track_fetches_review_discussion_markers_and_dispatch_flag(self):
+        pr = {
+            "number": 78, "title": "feat: assistant bench", "headRefName": "feat/assistant-workstation-bench",
+            "headRefOid": HEAD, "baseRefName": "nightly", "state": "OPEN",
+            "isCrossRepository": False, "url": "https://github.com/example/argos/pull/78",
+            "statusCheckRollup": [
+                {"name": "Fleetworks required", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ],
+        }
+        ui_discussion = [{"uid": "issue_comment:10", "id": 10, "source": "issue_comment", "marker": "gsd-ui-review"}]
+        output = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("sys.argv", ["gsd_poll", "--repo", REPO, "--track", "ui",
+                               "--state", str(Path(directory) / "ui-state.json")]),
+            patch.object(gsd_poll, "run_gh", return_value=json.dumps([pr])),
+            patch.object(gsd_poll, "fetch_review_discussion", return_value=(ui_discussion, [{"id": 99, "unaddressed": True}])) as fetch_disc,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(gsd_poll.main(), 0)
+        fetch_disc.assert_called_once()
+        report = json.loads(output.getvalue())
+        entry = report["babysit_prs"][0]
+        self.assertEqual(entry["review_discussion"], ui_discussion)
+        self.assertEqual(entry["cursor_security_findings"], [])
+        self.assertIsNone(entry["unaddressed_cursor_count"])
+        self.assertTrue(entry["needs_second_pass_dispatch"])
+
+
 if __name__ == "__main__":
     unittest.main()

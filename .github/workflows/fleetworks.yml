@@ -466,11 +466,11 @@ jobs:
 
   gsd_ui:
     name: "GSD Nightly: UI"
-    needs: [scope, inbox_qa_packs]
+    needs: scope
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
         ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
-         needs.scope.outputs.desktop_macos == 'true' || needs.scope.outputs.web == 'true') }}
+         needs.scope.outputs.web == 'true') }}
     uses: ./.github/workflows/gsd-nightly-ui.yml
     with:
       head: ${{ needs.scope.outputs.head }}
@@ -478,12 +478,38 @@ jobs:
       publish: ${{ needs.scope.outputs.publish == 'true' }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
       linux-native: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
-      macos: ${{ needs.scope.outputs.desktop_macos == 'true' }}
+      macos: false
       web: ${{ needs.scope.outputs.web == 'true' }}
       web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
-      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
+      inbox-qa: false
     secrets:
       depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
+
+  gsd_ui_macos:
+    name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
+    needs: [scope, gsd_ui, inbox_qa_packs]
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        needs.scope.outputs.desktop_macos == 'true' &&
+        (needs.gsd_ui.result == 'skipped' ||
+         needs.gsd_ui.outputs.desktop_linux_result == 'success' ||
+         needs.gsd_ui.outputs.desktop_linux_result == 'skipped') &&
+        (needs.inbox_qa_packs.result == 'success' || needs.inbox_qa_packs.result == 'skipped') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    uses: ./.github/workflows/fleetworks-native.yml
+    with:
+      expected-head: ${{ needs.scope.outputs.head }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
 
   inbox_qa_packs:
     name: Inbox QA worker pack / ${{ matrix.target }}
@@ -502,7 +528,7 @@ jobs:
 
   inbox_qa_embedded:
     name: Inbox QA Embedded / ${{ matrix.target }}
-    needs: [scope, inbox_qa_packs, gsd_ui]
+    needs: [scope, inbox_qa_packs, gsd_ui, gsd_ui_macos]
     if: ${{ !cancelled() && needs.scope.outputs.inbox_qa == 'true' }}
     strategy:
       fail-fast: false
@@ -702,7 +728,7 @@ jobs:
 
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_packs, inbox_qa_embedded]
+    needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_packs, inbox_qa_embedded]
     if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -727,7 +753,7 @@ jobs:
           IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
           QUEUE_SELECTED: ${{ needs.scope.outputs.queue }}
           STORAGE_SELECTED: ${{ needs.scope.outputs.storage }}
-          DESKTOP_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_result }}
+          DESKTOP_RESULT: ${{ needs.gsd_ui_macos.result }}
           CORE_LINUX_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.desktop_linux_result }}
           UI_LINUX_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_linux_result }}
           SERVER_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.server_result }}

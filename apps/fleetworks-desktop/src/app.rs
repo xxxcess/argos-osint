@@ -1523,7 +1523,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     crate::material::configure_kit(&mut kit, preferences);
     if state.startup.active() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return mark_fixture(state, &kit, startup).on_window_focus(State::log_window_focus);
+        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences);
     }
     let shell_width = cx.layout_size("app-shell").map(|size| size[0]);
     let compact_rail = shell_width.is_some_and(|width| width < 820.0);
@@ -1762,7 +1762,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         format!("screen-{}", state.page.key())
     };
     let page_body = views::page(state, cx, &kit, &mut layers);
-    // Static shell chrome sits over the solid `#060709` canvas, so skip Metal backdrop blur.
+    // Keep the shell chrome's tint and rim without continuously blurring the backdrop.
     let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
@@ -1914,14 +1914,31 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .a11y_hidden(),
     );
     let mut shell_kit = kit.clone();
-    shell_kit.c.bg_base = theme::hex(theme::BACKGROUND);
+    shell_kit.c.bg_base = rune::Color::TRANSPARENT;
+    shell_kit.c.bg_deep = rune::Color::TRANSPARENT;
     let base = split
         .build(&shell_kit)
         .key("app-shell")
         .child(toolbar_glass);
     let base = mark_fixture(state, &kit, base);
-    rune_kit::root(base, layers)
-        .on_layout_tx(State::track_inbox_popout_room)
+    let shell = rune_kit::root(base, layers).on_layout_tx(State::track_inbox_popout_room);
+    native_canvas(shell, cx, preferences)
+}
+
+fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences) -> El {
+    let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
+    rune::el()
+        .key("native-canvas")
+        .w_full()
+        .h_full()
+        .fill(theme::hex(theme::BACKGROUND))
+        .transition(Transition::none())
+        .child(crate::orbit::space_backdrop(
+            !preferences.reduced_motion,
+            width,
+            height,
+        ))
+        .child(content)
         .on_window_focus(State::log_window_focus)
 }
 

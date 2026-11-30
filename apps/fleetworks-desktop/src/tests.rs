@@ -38,6 +38,52 @@ fn wide_and_compact_sidebar_headers_show_the_symbol_alone() {
 }
 
 #[test]
+fn one_backdrop_spans_setup_and_the_native_shell() {
+    let size = (1180.0, 800.0);
+    let mut state = registered_fixture();
+    state.startup = crate::startup::Startup::cold_launch();
+    let mut runtime = Runtime::new(
+        state,
+        app::view,
+        size,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let backdrop = |runtime: &Runtime<State>| {
+        let mut elements = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.key.as_deref() == Some("space-backdrop-nebula"));
+        let nebula = elements.next().expect("window backdrop");
+        assert!(elements.next().is_none());
+        assert_eq!(nebula.rect, [0.0, 0.0, size.0, size.1]);
+        nebula.path
+    };
+
+    runtime.frame(0.0);
+    assert!(runtime.find("startup").is_some());
+    let setup_path = backdrop(&runtime);
+    runtime.update(|state, tx| {
+        state.startup.finish();
+        state.navigate(Page::Brain);
+        tx.instant();
+    });
+    runtime.frame(1.0);
+    assert!(runtime.find("app-shell").is_some());
+    assert_eq!(backdrop(&runtime), setup_path);
+    runtime.update(|state, _| state.navigate(Page::Jobs));
+    runtime.frame(1.2);
+    runtime.frame(1.7);
+    assert_eq!(backdrop(&runtime), setup_path);
+    let commits = runtime.stats.commits;
+    runtime.frame(2.0);
+    runtime.frame(2.5);
+    assert_eq!(runtime.stats.commits, commits);
+}
+
+#[test]
 fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
     for (assistant, reduced_motion) in [(false, false), (true, false), (true, true)] {
         let mut state = registered_fixture();

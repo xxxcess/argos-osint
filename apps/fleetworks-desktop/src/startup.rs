@@ -149,26 +149,20 @@ pub(crate) fn rail_mark(height: f32) -> El {
         .child(orbit::static_mark("brand-mark", height))
 }
 
-/// Folder selection and setup stages share the same canvas and mark.
+/// Folder selection and setup stages share the same mark.
 pub(crate) fn view(
     state: &State,
     cx: &rune::Cx<State>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let [bg_w, bg_h] = cx.layout_size("startup").unwrap_or([1180.0, 780.0]);
+    let window = cx.layout_size("startup");
     let mut root = rune::col()
         .key("startup")
         .w_full()
         .h_full()
         .center()
-        .fill(theme::hex(theme::BACKGROUND))
-        .transition(Transition::none())
-        .child(orbit::space_backdrop(
-            !preferences.reduced_motion,
-            bg_w,
-            bg_h,
-        ));
+        .transition(Transition::none());
     if preferences.reduced_motion {
         root = root.instant_changes();
     }
@@ -210,7 +204,8 @@ pub(crate) fn view(
             )
         };
         let top_inset = if embedded {
-            ((bg_h - 440.0) * 0.42).clamp(20.0, 168.0)
+            let height = window.map_or(780.0, |size| size[1]);
+            ((height - 440.0) * 0.42).clamp(20.0, 168.0)
         } else {
             20.0
         };
@@ -244,7 +239,7 @@ pub(crate) fn view(
             );
         return root.child(setup);
     }
-    root.child(choose(state, preferences, kit, cx.layout_size("startup")))
+    root.child(choose(state, preferences, kit, window))
 }
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {

@@ -35,7 +35,6 @@ use crate::local_backend::assess_local_capabilities;
 use crate::local_backend::BinaryDiscoveryStatus;
 use crate::material;
 use crate::material::MetalFinish;
-use crate::orbit;
 use crate::pairing::PairingFailure;
 use crate::pairing::PairingStage;
 use crate::theme;
@@ -1067,7 +1066,6 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let [bg_width, bg_height] = cx.layout_size("page-content").unwrap_or([1180.0, 780.0]);
 
     let mut body = rune::col()
         .key("workstation-status-content")
@@ -1184,19 +1182,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                     .then(|| workstation_diagnostics(state, preferences, kit)),
             ),
     );
-    let scroller = scroll(body, "workstation-body");
-
-    rune::col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .clip_rounded(0.0)
-        .child(orbit::space_backdrop(
-            !preferences.reduced_motion,
-            bg_width,
-            bg_height,
-        ))
-        .child(scroller)
+    scroll(body, "workstation-body")
 }
 
 fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

@@ -11,8 +11,10 @@ use std::sync::OnceLock;
 
 use rune::canvas;
 use rune::el;
+use rune::Easing;
 use rune::El;
 use rune::LineCap;
+use rune::LoopSpec;
 use rune::Shape;
 
 use crate::rock;
@@ -379,32 +381,158 @@ thread_local! {
     };
 }
 
-/// Sparse starfield in normalized `[0, 1]` viewport coordinates: `(x, y, radius, tint)`.
-/// Tint `0` = cool primary star, `1` = warm molten star, `2` = cyan star.
-const SPACE_STARS: [(f32, f32, f32, u8); 20] = [
-    (0.09, 0.19, 1.1, 0),
-    (0.18, 0.12, 1.4, 0),
-    (0.27, 0.27, 0.9, 0),
-    (0.38, 0.15, 1.2, 0),
-    (0.48, 0.21, 1.5, 1),
-    (0.55, 0.11, 1.0, 0),
-    (0.75, 0.15, 1.5, 2),
-    (0.86, 0.25, 1.1, 0),
-    (0.92, 0.14, 1.3, 0),
-    (0.13, 0.50, 1.0, 0),
-    (0.33, 0.60, 1.2, 0),
-    (0.44, 0.43, 1.4, 2),
-    (0.74, 0.62, 1.1, 0),
-    (0.89, 0.49, 1.3, 1),
-    (0.81, 0.70, 0.9, 0),
-    (0.22, 0.73, 1.0, 0),
-    (0.64, 0.81, 1.2, 0),
-    (0.94, 0.78, 1.1, 2),
-    (0.68, 0.22, 1.8, 1),
-    (0.34, 0.62, 1.5, 2),
+const COMET_HALF_SIZE: f32 = 16.0;
+const COMET_SIZE: f32 = 2.0 * COMET_HALF_SIZE;
+const COOL_COMET: &str = "#BCC6D5";
+
+struct Comet {
+    from: [f32; 2],
+    to: [f32; 2],
+    period: f64,
+    delay: f64,
+    tint: &'static str,
+    fades: bool,
+}
+
+/// Positions are normalized to the viewport. Slow comets fade inside it and fast ones
+/// cross it in either direction. Independent periods and delays stagger their passes.
+const COMETS: [Comet; 7] = [
+    Comet {
+        from: [0.12, 0.22],
+        to: [0.28, 0.16],
+        period: 18.0,
+        delay: 0.0,
+        tint: theme::MOLTEN_ACCENT,
+        fades: true,
+    },
+    Comet {
+        from: [0.77, 0.61],
+        to: [0.64, 0.72],
+        period: 23.0,
+        delay: 2.5,
+        tint: COOL_COMET,
+        fades: true,
+    },
+    Comet {
+        from: [0.42, 0.74],
+        to: [0.51, 0.68],
+        period: 20.0,
+        delay: 5.0,
+        tint: theme::ACCENT,
+        fades: true,
+    },
+    Comet {
+        from: [0.61, 0.11],
+        to: [0.75, 0.23],
+        period: 27.0,
+        delay: 8.5,
+        tint: COOL_COMET,
+        fades: true,
+    },
+    Comet {
+        from: [0.0, 0.08],
+        to: [1.0, 0.34],
+        period: 12.0,
+        delay: 0.0,
+        tint: COOL_COMET,
+        fades: false,
+    },
+    Comet {
+        from: [1.0, 0.72],
+        to: [0.0, 0.57],
+        period: 15.5,
+        delay: 3.0,
+        tint: theme::MOLTEN_ACCENT,
+        fades: false,
+    },
+    Comet {
+        from: [0.0, 0.91],
+        to: [1.0, 0.58],
+        period: 11.5,
+        delay: 7.0,
+        tint: theme::ACCENT,
+        fades: false,
+    },
 ];
 
-/// The backdrop uses one retained nebula image and paint-only particle cycles.
+fn comet(index: usize, path: &Comet, width: f32, height: f32, animated: bool) -> El {
+    // Keep the entire fast comet outside the clip at each end, including the trailing wake.
+    let pad = if path.fades {
+        0.0
+    } else {
+        (path.to[0] - path.from[0]).signum() * (COMET_HALF_SIZE + 2.0)
+    };
+    let from = [path.from[0] * width - pad, path.from[1] * height];
+    let to = [path.to[0] * width + pad, path.to[1] * height];
+    let delta = [to[0] - from[0], to[1] - from[1]];
+    let distance = delta[0].hypot(delta[1]);
+    let forward = delta.map(|axis| axis / distance);
+    let (head_radius, tail_length, head_alpha) = if path.fades {
+        (0.95, 7.0, 0.20)
+    } else {
+        (1.15, 13.0, 0.24)
+    };
+    let tint = theme::hex(path.tint);
+    let tail = Shape::new()
+        .fill(
+            [
+                [
+                    COMET_HALF_SIZE - forward[0] * tail_length,
+                    COMET_HALF_SIZE - forward[1] * tail_length,
+                ],
+                [
+                    COMET_HALF_SIZE - forward[1] * 0.55,
+                    COMET_HALF_SIZE + forward[0] * 0.55,
+                ],
+                [
+                    COMET_HALF_SIZE + forward[1] * 0.55,
+                    COMET_HALF_SIZE - forward[0] * 0.55,
+                ],
+            ],
+            tint,
+        )
+        .view_box(COMET_SIZE, COMET_SIZE);
+    let mut trail = canvas(tail)
+        .key(format!("space-comet-tail-{index}"))
+        .absolute(0.0, 0.0)
+        .size(COMET_SIZE, COMET_SIZE)
+        .opacity(0.07);
+    let mut head = el()
+        .key(format!("space-comet-head-{index}"))
+        .absolute(COMET_HALF_SIZE - head_radius, COMET_HALF_SIZE - head_radius)
+        .size(2.0 * head_radius, 2.0 * head_radius)
+        .radius(head_radius)
+        .fill(tint)
+        .opacity(head_alpha);
+    if animated && path.fades {
+        // Matching paint clocks hide the slow path's wrap while it is still moving.
+        // Fading these two primitives separately avoids an extra compositing layer.
+        let burn = LoopSpec::opacity(path.period, path.delay, 0.0, 1.0);
+        trail = trail.looping(burn);
+        head = head.looping(burn);
+    }
+
+    // Rune checks the resting rectangle for slide visibility, so keep it inside the clip
+    // even when the presented rectangle begins its pass outside the viewport.
+    let mut flight = el()
+        .key(format!("space-comet-{index}"))
+        .absolute(
+            (from[0] + to[0]) * 0.5 - COMET_HALF_SIZE,
+            (from[1] + to[1]) * 0.5 - COMET_HALF_SIZE,
+        )
+        .size(COMET_SIZE, COMET_SIZE)
+        .pixel_snap(false);
+    if animated {
+        let extent = delta.map(|axis| axis / (2.0 * COMET_SIZE));
+        let mut slide =
+            LoopSpec::slide(path.period, extent.map(|axis| -axis), extent).easing(Easing::LINEAR);
+        slide.delay = path.delay;
+        flight = flight.looping(slide);
+    }
+    flight.child(trail).child(head)
+}
+
+/// The fixed nebula and sparse comets share one retained, paint-only backdrop.
 pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
     let w = width.max(1.0);
     let h = height.max(1.0);
@@ -413,35 +541,13 @@ pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
         (w.to_bits(), h.to_bits(), animated),
         move || {
             let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
-            let particles = SPACE_STARS
+            let comets = COMETS
                 .iter()
                 .enumerate()
-                .map(|(i, &(x, y, radius, tint))| {
-                    let color = match tint {
-                        1 => theme::hex(theme::MOLTEN_ACCENT),
-                        2 => theme::hex(theme::ACCENT),
-                        _ => theme::hex(theme::TEXT_PRIMARY),
-                    };
-                    let dot = el()
-                        .key(format!("space-particle-{i}"))
-                        .absolute(x * w - radius, y * h - radius)
-                        .size(2.0 * radius, 2.0 * radius)
-                        .radius(radius)
-                        .fill(color);
-                    if animated && i.is_multiple_of(4) {
-                        dot.cycle(rune::Cycle {
-                            period: 18.0 + (i % 5) as f32 * 3.0,
-                            phase: i as f32 / SPACE_STARS.len() as f32,
-                            stops: &[(0.0, 0.23), (0.5, 0.50), (1.0, 0.23)],
-                            still: 0.38,
-                            fps: 4.0,
-                        })
-                    } else {
-                        dot.opacity(0.38)
-                    }
-                });
+                .map(|(index, path)| comet(index, path, w, h, animated));
             el().absolute(0.0, 0.0)
                 .size(w, h)
+                .clip_soft(0.0)
                 .paint_order(-1)
                 .transition(rune::Transition::none())
                 .instant_changes()
@@ -453,7 +559,7 @@ pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
                         .size(w, h)
                         .pixels(&nebula),
                 )
-                .children(particles)
+                .children(comets)
         },
     )
 }
@@ -608,35 +714,72 @@ mod tests {
         assert_eq!(crate::theme::BACKGROUND, "#060709");
     }
 
-    #[test]
-    fn only_distant_particles_animate_without_committing_the_view() {
+    fn backdrop_runtime(reduced: bool) -> rune::Runtime<bool> {
         fn view(reduced: &bool, cx: &mut rune::Cx<bool>) -> El {
             cx.reduced_motion(*reduced);
             rune::col()
                 .child(space_backdrop(!reduced, 640.0, 480.0))
                 .child(static_mark("brand-mark", 72.0))
         }
+        let mut runtime =
+            rune::Runtime::new(reduced, view, (640.0, 480.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
 
+    #[test]
+    fn only_distant_comets_animate_without_committing_the_view() {
         for reduced in [false, true] {
-            let mut runtime =
-                rune::Runtime::new(reduced, view, (640.0, 480.0), rune::Env::new(true, 1.0));
-            runtime.frame(0.0);
-            let mark = runtime.presented("brand-mark").expect("static brand");
-            let core = runtime.presented("orbit-core-front").expect("static core");
-            let particle = runtime
-                .presented("space-particle-0")
-                .expect("distant particle");
+            let mut runtime = backdrop_runtime(reduced);
+            let still = ["brand-mark", "orbit-core-front", "space-backdrop-nebula"];
+            let artwork = still.map(|key| runtime.presented(key).expect("static artwork"));
+            let head = "space-comet-head-0";
+            let before = runtime.presented(head).expect("distant comet");
             let commits = runtime.stats.commits;
             runtime.frame(7.0);
-            assert_eq!(runtime.presented("brand-mark"), Some(mark));
-            assert_eq!(runtime.presented("orbit-core-front"), Some(core));
+            assert_eq!(still.map(|key| runtime.presented(key).unwrap()), artwork);
             assert_eq!(
                 runtime.stats.commits, commits,
                 "ambient frames must not rerender the view"
             );
-            let later = runtime.presented("space-particle-0").unwrap();
-            assert_eq!(particle.0, later.0);
-            assert_eq!(particle.1 == later.1, reduced);
+            let later = runtime.presented(head).unwrap();
+            assert_eq!(before.0 == later.0, reduced);
+            assert_eq!(before.1 == later.1, reduced);
         }
+    }
+
+    #[test]
+    fn slow_comets_fade_in_motion_and_fast_comets_wrap_offscreen() {
+        let mut runtime = backdrop_runtime(false);
+        let crossing =
+            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-4").unwrap().0;
+        let burning =
+            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-head-0").unwrap();
+        let start = crossing(&runtime);
+        assert!(start[0] + start[2] < 0.0);
+
+        runtime.frame(4.0);
+        let first = crossing(&runtime)[0];
+        runtime.frame(1.0);
+        let second = crossing(&runtime)[0];
+        runtime.frame(1.0);
+        let third = crossing(&runtime)[0];
+        assert!(0.0 < first && first < second && second < third && third < 640.0);
+        assert!(((third - second) - (second - first)).abs() < 0.1);
+
+        runtime.frame(3.0);
+        let (lit, peak) = burning(&runtime);
+        let (_, trail_alpha) = runtime.presented("space-comet-tail-0").unwrap();
+        assert!(peak > 0.15 && trail_alpha < peak * 0.4);
+        runtime.frame(2.99);
+        assert!(crossing(&runtime)[0] > 640.0);
+        runtime.frame(0.02);
+        let wrapped = crossing(&runtime);
+        assert!(wrapped[0] + wrapped[2] < 0.0);
+
+        runtime.frame(5.49);
+        let (dimmed, faded) = burning(&runtime);
+        assert!(dimmed[0] > lit[0] && dimmed[0] < 640.0);
+        assert!(faded < peak * 0.1);
     }
 }

@@ -67,6 +67,7 @@ const CHAT_POPOUT_HEIGHT: f32 = 420.0;
 const SERVICES_SCROLL: &str = "inbox-services-scroll";
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
 const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 84.0;
+const TAB_ENTRY_DISTANCE: f32 = 12.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
@@ -233,6 +234,7 @@ pub struct Inbox {
     seen_job_events: VecDeque<String>,
     pub(crate) open: bool,
     pub(crate) tab: DrawerTab,
+    tab_entry_offset: f32,
     pub(crate) transcript_collapsed: bool,
     pub(crate) transcript_at_bottom: bool,
     side_chat_available: bool,
@@ -382,6 +384,7 @@ impl Inbox {
     pub(crate) fn close(&mut self) {
         self.open = false;
         self.tab = DrawerTab::Notifications;
+        self.tab_entry_offset = 0.0;
         self.clear_chat_popout();
         self.query = TextEdit::new("");
         self.services_query = TextEdit::new("");
@@ -764,6 +767,7 @@ impl State {
             return;
         }
         self.inbox.dock_available = available;
+        self.inbox.tab_entry_offset = 0.0;
         if self.inbox.open
             && !self.has_active_confirmation()
             && !self.settings_open
@@ -859,6 +863,11 @@ impl State {
         if self.inbox.tab == tab {
             return;
         }
+        self.inbox.tab_entry_offset = if (tab as usize) < (self.inbox.tab as usize) {
+            -TAB_ENTRY_DISTANCE
+        } else {
+            TAB_ENTRY_DISTANCE
+        };
         self.inbox.tab = tab;
         self.restore_inbox_tab_scroll(tx);
         if self.inbox.shows_assistant_thread_list() {
@@ -1260,12 +1269,7 @@ pub(crate) fn drawer(
         preferences,
         window_height - top_inset - edge_inset,
         corner_radius,
-    )
-    .transition(crate::app::surface_transition(
-        preferences.reduced_motion,
-        rune::Transition::offset(DRAWER_WIDTH + edge_inset, 0.0),
-    ))
-    .instant_changes();
+    );
     for shadow in kit.shadow_layers(&kit.elevation.overlay) {
         panel = panel.box_shadow(shadow);
     }
@@ -1292,6 +1296,8 @@ pub(crate) fn drawer(
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
+            .transition(rune::Transition::none())
+            .instant_changes()
             .role("dialog")
             .label("Inbox")
             .focus_return(state.inbox_focus_return())
@@ -1317,12 +1323,13 @@ pub(crate) fn dock(state: &State, cx: &Cx<State>, kit: &Kit, preferences: ViewPr
     let height = cx
         .layout_with("main-area", |rect| rect[3])
         .unwrap_or(MIN_DOCK_HEIGHT);
-    let panel = panel(state, cx, kit, preferences, height, 0.0).instant_changes();
-    let panel = enter(panel, preferences, rune::Transition::offset(12.0, 0.0));
+    let panel = panel(state, cx, kit, preferences, height, 0.0);
     let panel = material::glass(panel, GlassSurface::Overlay, preferences)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
     rune::col()
         .key("inbox-layer")
+        .transition(rune::Transition::none())
+        .instant_changes()
         .role("complementary")
         .label("Inbox")
         .focus_return(state.inbox_focus_return())
@@ -1436,7 +1443,7 @@ fn enter(el: El, preferences: ViewPreferences, transition: rune::Transition) -> 
     }
     let mut transition = crate::app::surface_transition(false, transition);
     transition.springs.exit = rune::Spring::NONE;
-    // Only insertion moves. The drawer still snaps retained layout and nested controls.
+    // Only insertion moves. Retained drawer layout and controls still snap.
     el.animated_changes()
         .motion(rune::Spring::NONE)
         .transition(transition)
@@ -1975,6 +1982,27 @@ fn body(
         ),
     };
 
+    let content = content
+        .instant_changes()
+        .transition(rune::Transition::none());
+    let mut tab_content = rune::col()
+        .key(format!("{}-content", inbox.tab.key()))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(content);
+    if preferences.reduced_motion || inbox.tab_entry_offset == 0.0 {
+        tab_content = tab_content.transition(rune::Transition::none());
+    } else {
+        let mut transition = rune::Transition::offset(inbox.tab_entry_offset, 0.0);
+        transition.insertion.opacity = 0.88;
+        tab_content = tab_content
+            .animated_changes()
+            .transition(transition.springs(rune::SpringPair::new(
+                rune::Spring::new(0.08, 0.0),
+                rune::Spring::NONE,
+            )));
+    }
     let has_bottom = bottom.is_some();
     rune::col()
         .key("inbox-body")
@@ -1985,7 +2013,14 @@ fn body(
                 .min_h(0.0)
                 .child(tab_strip(state, kit, preferences))
                 .children(filter)
-                .child(content),
+                .child(
+                    rune::col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .clip_rounded(0.0)
+                        .child(tab_content),
+                ),
         )
         .children(has_bottom.then(|| {
             rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
@@ -3065,6 +3100,56 @@ mod tests {
                 runtime.frame(now + 0.9);
                 assert!(!runtime.state.inbox.open, "{target} at {size:?}");
                 assert!(focused(&runtime, "inbox-toggle"), "{target} at {size:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_opens_in_place_and_tab_motion_stays_inside_the_panel() {
+        for size in [(640.0, 480.0), (1440.0, 800.0)] {
+            for reduced_motion in [false, true] {
+                let mut state = crate::tests::registered_fixture();
+                state.accessibility.fixture_override =
+                    Some(crate::accessibility::FixtureAccessibility {
+                        reduced_motion,
+                        ..Default::default()
+                    });
+                let mut runtime = runtime(state, size);
+                click(&mut runtime, "inbox-toggle", 0.0);
+                let panel = runtime.presented("inbox-body").expect("Inbox panel");
+                let tabs = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
+                runtime.frame(0.3);
+                assert_eq!(runtime.presented("inbox-body"), Some(panel));
+                assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
+                assert_eq!(panel.1, 1.0);
+
+                let notifications_search = runtime.presented("inbox-filter").unwrap().0;
+                click(&mut runtime, DrawerTab::Services.key(), 0.0);
+                let key = "inbox-tab-services-content";
+                let entering = runtime.presented(key).expect("Services tab content");
+                let services_search = runtime.presented("inbox-services-filter").unwrap().0;
+                assert_eq!(services_search, notifications_search);
+                assert_eq!(runtime.presented("inbox-body"), Some(panel));
+                assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
+                assert!(runtime.find(NOTIFICATIONS_SCROLL).is_none());
+                runtime.frame(0.25);
+                let settled = runtime.presented(key).unwrap();
+                if reduced_motion {
+                    assert_eq!(entering, settled);
+                } else {
+                    assert!(
+                        entering.0[0] < settled.0[0] - 1.0,
+                        "{entering:?} at {size:?}"
+                    );
+                    assert!(entering.1 < settled.1);
+                }
+                assert_eq!(
+                    runtime.presented("inbox-services-filter").unwrap().0,
+                    services_search
+                );
+                click(&mut runtime, CLOSE_TOGGLE, 0.0);
+                assert!(runtime.find("inbox-body").is_none());
+                assert!(focused(&runtime, "inbox-toggle"));
             }
         }
     }

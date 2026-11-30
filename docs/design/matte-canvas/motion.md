@@ -17,12 +17,12 @@ All materials are visible in the first frame. The [static SVG](../../../assets/b
 | Native folder picker | Show the complete static mark and folder tiles on the first frame. |
 | Setup | Selecting a folder starts Embedded and opens setup with the static mark in its header. Progress dots mark connection, registration, and Embedded health checks. Each resolved checklist stays visible for four seconds. Back returns focus to the selected tile. |
 | Enter workstation | Offer Enter Workstation after the health checklist hold. Activating it opens Workstation Status with the static mark in the wide or compact sidebar. |
-| Ambient motion | Distant particles in the native setup and Status backgrounds vary their opacity on Rune's paint clock at four frames per second. The nebula and logo stay static. |
-| Reduced motion | The particles hold their static opacity and setup stages swap directly. The four-second checklist holds stay in place. |
+| Ambient motion | One distant comet layer spans the native window from folder selection through every destination. Slow comets with faint trails burn out in flight. Faster comets pass beyond the window edge. The nebula and logo stay static. |
+| Reduced motion | The background holds a still starfield and setup stages swap directly. The four-second checklist holds stay in place. |
 
 Measure the complete scene envelope before sizing. Use a centered contain transform with uniform scale: `s = min(availableWidth / envelopeWidth, availableHeight / envelopeHeight)`. Calculate available dimensions after page insets, keep the envelope inside the measured native window, and convert logical points to physical pixels only at rasterization. Do not size by the sphere alone or stretch an 800×450 rectangle. Recheck at minimum 640×480, compact 800×1100, baseline 1180×780 and wide 1440×900, with 1×/2× scale and enlarged text. Logo scaling must not push the setup form outside the available viewport.
 
-Use the same opaque `#060709` root clear color for the native window, folder picker, setup, content shell and web page. The artwork sits above the heading and centered folder grid. Setup stages appear beneath the fixed header. Keep the distant particles on their own inert layer so their paint ticks leave the view layout alone.
+Use the same opaque `#060709` root clear color for the native window, folder picker, setup, content shell and web page. The artwork sits above the heading and centered folder grid. Setup stages appear beneath the fixed header. The native backdrop mounts below the shell and its overlays. Rune moves the comets on the paint clock, and the layer is inert and hidden from accessibility.
 
 ## Earlier satellite study
 
@@ -52,7 +52,7 @@ The [verifier notes](../../../assets/brand/reference/quiet-orbit/source/clearanc
 
 ## In-app transitions
 
-Destination navigation lands the new page on the input frame. The center pane starts at 88% opacity and fades in place with an 80 ms spring when motion is enabled. The outgoing page is removed from pointer and keyboard interaction immediately. Data details open from the selected result with a four-point shift. Jobs slides the selected job’s logs in from the right and brings the list back from the left. The Inbox dock reserves space to the right of the current destination. The compact Inbox slides over a dimmed workspace. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
+Destination navigation lands the new page on the input frame. The center pane starts at 88% opacity and fades in place with an 80 ms spring when motion is enabled. The outgoing page is removed from pointer and keyboard interaction immediately. Data details open from the selected result with a four-point shift. Jobs slides the selected job’s logs in from the right and brings the list back from the left. The Inbox opens in place as a right-hand dock or a compact modal on a dimmed workspace. On tab changes, only the new content shifts by twelve points and settles on an 80 ms spring. The tab strip and search stay in place. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
 
 ## Acceptance
 

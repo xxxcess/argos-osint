@@ -3271,11 +3271,21 @@ mod tests {
             let (footer, _) = runtime.presented("inbox-qa-footer").unwrap();
             let (viewport, _) = runtime.presented(NOTIFICATIONS_SCROLL).unwrap();
             let (tabs, _) = runtime.presented("inbox-tab-strip").unwrap();
+            let (filter, _) = runtime
+                .presented("inbox-filter")
+                .expect("Notifications search");
             assert!(
                 (footer[1] + footer[3] - drawer[1] - drawer[3]).abs() < 0.5,
                 "footer {footer:?} must reach the drawer bottom {drawer:?}",
             );
-            assert!((viewport[1] - tabs[1] - tabs[3]).abs() < 0.5);
+            assert!(
+                (filter[1] - tabs[1] - tabs[3] - 8.0).abs() < 0.5,
+                "filter {filter:?} must follow the tabs {tabs:?} with 8 points of padding",
+            );
+            assert!(
+                (viewport[1] - filter[1] - filter[3] - 4.0).abs() < 0.5,
+                "viewport {viewport:?} must follow the filter {filter:?} with 4 points of padding",
+            );
             assert!((viewport[1] + viewport[3] + 1.0 - footer[1]).abs() < 0.5);
             assert!(runtime.find(SCROLL).is_none());
         };

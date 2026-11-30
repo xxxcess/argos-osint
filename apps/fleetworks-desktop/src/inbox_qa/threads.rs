@@ -333,6 +333,33 @@ impl State {
         self.select_inbox_thread(scope.clone(), source, None, tx);
     }
 
+    fn select_tab_inbox_thread(&mut self, scope: &QaThreadScope, open_popout: bool, tx: &mut Tx) {
+        if !self.supports_inbox_threads() || self.inbox_qa.threads.is_deleting(scope) {
+            return;
+        }
+        if scope == &self.inbox_qa.threads.scope {
+            if open_popout {
+                self.inbox_qa.threads.close_list();
+                self.inbox.transcript_collapsed = false;
+                self.open_inbox_chat_popout();
+            } else {
+                self.dismiss_inbox_threads(tx);
+            }
+            return;
+        }
+        let source = self.listed_inbox_thread_source(scope);
+        if scope != &QaThreadScope::General && source.is_none() {
+            return;
+        }
+        if open_popout {
+            self.inbox.transcript_collapsed = false;
+        }
+        self.select_inbox_thread(scope.clone(), source, None, tx);
+        if open_popout {
+            self.open_inbox_chat_popout();
+        }
+    }
+
     fn listed_inbox_thread_source(&self, scope: &QaThreadScope) -> Option<SelectedSource> {
         let source = scope.source()?;
         let entry = self
@@ -469,7 +496,7 @@ impl State {
     }
 
     pub(crate) fn dismiss_inbox_thread_delete_confirmation(&mut self, tx: &mut Tx) -> bool {
-        if !self.inbox_threads_open() {
+        if !self.supports_inbox_threads() {
             return false;
         }
         let Some(target) = self.inbox_qa.threads.confirming_delete.take() else {
@@ -483,11 +510,7 @@ impl State {
     }
 
     fn handle_thread_delete(&mut self, target: DeleteTarget, tx: &mut Tx) {
-        if !self.inbox.open
-            || self.inbox.transcript_collapsed
-            || !self.inbox_threads_open()
-            || !self.can_delete_inbox_thread(&target.scope)
-        {
+        if !self.inbox.open || !self.can_delete_inbox_thread(&target.scope) {
             return;
         }
         let qa = &mut self.inbox_qa;
@@ -874,10 +897,44 @@ pub(super) fn collapsed_button(state: &State, kit: &Kit) -> El {
         .key(COLLAPSED_THREADS)
 }
 
+pub(super) fn tab_thread_list(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    open_popout_on_select: bool,
+) -> El {
+    let disclosure_offset = std::rc::Rc::clone(&state.inbox_qa.disclosure_scroll_offset);
+    rune::col()
+        .key(THREADS_SCROLL)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]))
+        .child(
+            thread_list_content(state, kit, preferences, Some(open_popout_on_select)).padding(12.0),
+        )
+}
+
 pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    transcript_slide(
+        thread_list_content(state, kit, preferences, None),
+        -24.0,
+        preferences,
+    )
+}
+
+fn thread_list_content(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    open_popout_on_select: Option<bool>,
+) -> El {
     let threads = &state.inbox_qa.threads;
     let general = QaThreadScope::General;
-    let content = rune::col()
+    rune::col()
         .key("inbox-qa-threads")
         .role("region")
         .label("Chat threads")
@@ -897,6 +954,7 @@ pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) ->
             state,
             kit,
             preferences,
+            open_popout_on_select,
         ))
         .children(
             threads
@@ -911,6 +969,7 @@ pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) ->
                         state,
                         kit,
                         preferences,
+                        open_popout_on_select,
                     )
                 }),
         )
@@ -924,8 +983,7 @@ pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) ->
                     .role("status")
                     .live_region(LiveRegion::Polite)
             }),
-        );
-    transcript_slide(content, -24.0, preferences)
+        )
 }
 
 fn thread_row_key(scope: &QaThreadScope) -> Option<String> {
@@ -950,6 +1008,7 @@ fn thread_row(
     state: &State,
     kit: &Kit,
     preferences: ViewPreferences,
+    open_popout_on_select: Option<bool>,
 ) -> El {
     let Some(key) = thread_row_key(scope) else {
         return rune::row().a11y_hidden();
@@ -1000,7 +1059,13 @@ fn thread_row(
         .px(10.0)
         .gap(8.0)
         .radius(10.0)
-        .on_press_tx(move |state: &mut State, tx| state.select_listed_inbox_thread(&target, tx))
+        .on_press_tx(move |state: &mut State, tx| {
+            if let Some(open_popout) = open_popout_on_select {
+                state.select_tab_inbox_thread(&target, open_popout, tx);
+            } else {
+                state.select_listed_inbox_thread(&target, tx);
+            }
+        })
         .child(leading.a11y_hidden())
         .child(
             rune::text(title)

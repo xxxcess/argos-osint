@@ -358,8 +358,8 @@ const SPACE_STARS: [(f32, f32, f32, u8); 18] = [
 
 /// Build the pure-vector, low-energy deep-space backdrop shape for Workstation Entry.
 ///
-/// Uses only soft concentric nebula discs, thin orbital rings, and a sparse starfield with
-/// zero fragment shaders and no resting wake loop once the intro settles.
+/// Uses only soft concentric nebula discs, subtle accent drift dots, and a gently floating
+/// sparse starfield with zero fragment shaders and no resting wake loop once the intro settles.
 pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, height: f32) -> Shape {
     let w = width.max(1.0);
     let h = height.max(1.0);
@@ -393,36 +393,19 @@ pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, hei
         );
     }
 
-    // Concentric orbital hairline rings centered behind the Quiet Orbit focal area.
+    // Two subtle accent drifting dots orbiting gently in open space (no hairline ring strokes).
     let orbit_center = [w * 0.50, h * 0.32];
-    let inner_ring = base_radius * 0.28;
-    let outer_ring = base_radius * 0.41;
-    shape = shape
-        .stroke_with(
-            circle(orbit_center, inner_ring, 64),
-            true,
-            1.0,
-            LineCap::Butt,
-            theme::hex(theme::BORDER_SUBTLE).alpha(0.36),
-        )
-        .stroke_with(
-            circle(orbit_center, outer_ring, 72),
-            true,
-            1.0,
-            LineCap::Butt,
-            theme::hex(theme::BORDER_SUBTLE).alpha(0.22),
-        );
-
-    // Two subtle orbital telemetry dots moving gently along the rings during the intro.
+    let inner_radius = base_radius * 0.28;
+    let outer_radius = base_radius * 0.41;
     let angle_a = TAU * (t / 96.0).fract() - 0.6;
     let angle_b = -TAU * (t / 140.0).fract() + 2.1;
     let dot_a = [
-        orbit_center[0] + inner_ring * angle_a.cos(),
-        orbit_center[1] + inner_ring * angle_a.sin(),
+        orbit_center[0] + inner_radius * angle_a.cos(),
+        orbit_center[1] + inner_radius * angle_a.sin(),
     ];
     let dot_b = [
-        orbit_center[0] + outer_ring * angle_b.cos(),
-        orbit_center[1] + outer_ring * angle_b.sin(),
+        orbit_center[0] + outer_radius * angle_b.cos(),
+        orbit_center[1] + outer_radius * angle_b.sin(),
     ];
     shape = shape
         .fill(
@@ -434,20 +417,35 @@ pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, hei
             theme::hex(theme::ACCENT).alpha(0.70),
         );
 
-    // Sparse crisp stars; only hero stars modulate alpha subtly when animated.
+    // Sparse crisp stars with subtle sinusoidal floating drift and gentle alpha breathing when
+    // animated; completely static and deterministic under Reduced Motion.
     for (index, &(nx, ny, radius, tint)) in SPACE_STARS.iter().enumerate() {
         let color = match tint {
             1 => theme::hex(theme::MOLTEN_ACCENT),
             2 => theme::hex(theme::ACCENT),
             _ => theme::hex(theme::TEXT_PRIMARY),
         };
-        let twinkle = if animated && index % 3 == 0 {
-            let wave = 0.5 + 0.5 * (t * 0.9 + index as f32 * 1.3).sin();
-            0.25 + 0.55 * wave
+        let (dx, dy, alpha) = if animated {
+            let i = index as f32;
+            let amp_x = 4.0 + ((index * 5) % 7) as f32;
+            let amp_y = 3.0 + ((index * 3 + 2) % 6) as f32;
+            let period_x = 28.0 + ((index * 7) % 15) as f32 * 2.0;
+            let period_y = 28.0 + ((index * 11 + 5) % 15) as f32 * 2.0;
+            let phase_x = i * 1.73;
+            let phase_y = i * 2.41 + 0.85;
+            let dx = amp_x * (TAU * (t / period_x) + phase_x).sin();
+            let dy = amp_y * (TAU * (t / period_y) + phase_y).cos();
+            let alpha_period = 14.0 + ((index * 5 + 3) % 10) as f32 * 2.0;
+            let wave = 0.5 + 0.5 * (TAU * (t / alpha_period) + i * 1.37).sin();
+            let alpha = 0.22 + 0.46 * wave;
+            (dx, dy, alpha)
         } else {
-            0.38
+            (0.0, 0.0, 0.38)
         };
-        shape = shape.fill(circle([nx * w, ny * h], radius, 8), color.alpha(twinkle));
+        shape = shape.fill(
+            circle([nx * w + dx, ny * h + dy], radius, 8),
+            color.alpha(alpha),
+        );
     }
 
     shape.view_box(w, h)

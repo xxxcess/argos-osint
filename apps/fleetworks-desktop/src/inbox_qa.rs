@@ -48,6 +48,7 @@ use fleetworks_contracts::qa_worker::QaContextUsage;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
 use fleetworks_workstation::native::BackendKind;
+use rune::Cx;
 use rune::El;
 use rune::Icon;
 use rune::Key;
@@ -3768,6 +3769,229 @@ fn footer_layer(content: El, preferences: ViewPreferences) -> El {
     )
 }
 
+pub(crate) fn assistant_tab_panel(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    wide: bool,
+) -> El {
+    if !state.inbox_qa_visible() {
+        let status_card = material::glass_panel(
+            rune::col()
+                .w_full()
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(6.0)
+                .radius(12.0)
+                .child(
+                    rune::text("Workstation Assistant")
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY)),
+                )
+                .child(
+                    rune::text(
+                        "Ask about workstation readiness, jobs, and local diagnostics once backend inference is active.",
+                    )
+                    .font(kit.ty.small)
+                    .color(theme::hex(theme::TEXT_MUTED))
+                    .wrap(),
+                ),
+            preferences,
+        );
+        let bottom = footer(state, kit, preferences);
+        let has_bottom = bottom.is_some();
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(
+                rune::col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(12.0)
+                    .child(status_card),
+            )
+            .children(has_bottom.then(|| {
+                rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                    .w_full()
+                    .a11y_hidden()
+            }))
+            .children(bottom);
+    }
+
+    if wide {
+        let content = if state.supports_inbox_threads() {
+            threads::tab_thread_list(state, kit, preferences, true)
+        } else {
+            let subtitle = if let Some(turn) = state.displayed_inbox_qa_turn() {
+                turn.question.clone()
+            } else if state.inbox_generator_ready() {
+                "Open conversation".to_owned()
+            } else {
+                "Check Assistant status".to_owned()
+            };
+            let card = rune::row()
+                .key("inbox-assistant-workstation-qa")
+                .role("button")
+                .label("Workstation QA")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+                .hover(theme::hex(theme::SURFACE_ELEVATED))
+                .w_full()
+                .min_w(0.0)
+                .min_h(44.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(12.0)
+                .on_press(|state: &mut State| {
+                    state.inbox.transcript_collapsed = false;
+                    state.open_inbox_chat_popout();
+                })
+                .child(
+                    rune::icon(&icons::CHAT_THREADS, 14.0)
+                        .color(theme::hex(theme::ACCENT))
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .a11y_hidden()
+                        .child(
+                            rune::text("Workstation QA")
+                                .font(kit.ty.small_medium)
+                                .color(theme::hex(theme::TEXT_PRIMARY))
+                                .truncate(),
+                        )
+                        .child(
+                            rune::text(subtitle)
+                                .font(kit.ty.text_xsmall)
+                                .color(theme::hex(theme::TEXT_MUTED))
+                                .truncate(),
+                        ),
+                );
+            rune::col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .padding(12.0)
+                .child(material::glass_panel(card, preferences))
+        };
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(content);
+    }
+
+    if state.inbox_threads_open() {
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(transcript_header(state, kit))
+            .child(threads::tab_thread_list(state, kit, preferences, false));
+    }
+
+    const PADDING: f32 = 12.0;
+    let reply_min_height = cx
+        .layout_with(crate::inbox::SCROLL, |rect| {
+            (rect[3] - 2.0 * PADDING).max(0.0)
+        })
+        .unwrap_or(0.0);
+    let chat = exchange(state, kit, preferences, reply_min_height);
+    let bottom = footer(state, kit, preferences);
+    let has_bottom = bottom.is_some();
+    rune::col()
+        .key("inbox-assistant-tab")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(transcript_header(state, kit))
+        .child(transcript_scroll(state, chat, PADDING))
+        .children(transcript_footer(state, kit, preferences))
+        .children(has_bottom.then(|| {
+            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                .w_full()
+                .a11y_hidden()
+        }))
+        .children(bottom)
+}
+
+pub(crate) fn chat_popout(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let title = if state.supports_inbox_threads() && !state.inbox_qa.threads.title.trim().is_empty()
+    {
+        state.inbox_qa.threads.title.clone()
+    } else {
+        "Workstation QA".to_owned()
+    };
+    let header = rune::row()
+        .key("inbox-chat-popout-header")
+        .w_full()
+        .min_h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .child(
+            rune::text(title.clone())
+                .role("heading")
+                .label(title)
+                .font(kit.ty.small_medium)
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            IconButton::new(kit.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Close Assistant chat")
+                .on_press(|state: &mut State| state.close_inbox_chat_popout())
+                .build(kit)
+                .key("inbox-chat-popout-close"),
+        );
+    const PADDING: f32 = 10.0;
+    let reply_min_height = cx
+        .layout_with(crate::inbox::SCROLL, |rect| {
+            (rect[3] - 2.0 * PADDING).max(0.0)
+        })
+        .unwrap_or(0.0);
+    let chat = exchange(state, kit, preferences, reply_min_height);
+    let bottom = footer(state, kit, preferences);
+    let has_bottom = bottom.is_some();
+    rune::col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(transcript_scroll(state, chat, PADDING))
+        .children(transcript_footer(state, kit, preferences))
+        .children(has_bottom.then(|| {
+            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                .w_full()
+                .a11y_hidden()
+        }))
+        .children(bottom.map(|footer| footer.corners([0.0, 0.0, 16.0, 16.0])))
+}
+
 #[cfg(test)]
 mod tests {
     use fleetworks_contracts::chat::ChatSourceReference;
@@ -7116,5 +7340,66 @@ mod tests {
             citations: Vec::new(),
         };
         let _ = chat_ui::inbox_answer(&message, None, None, None, &kit);
+    }
+
+    #[test]
+    fn wide_assistant_tab_opens_and_closes_side_docked_chat_popout() {
+        let mut runtime = qa_drawer((1280.0, 800.0), Some(turn(QaTurnState::Answered, 2)));
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-popout-job".into())
+            .expect("fixture job");
+        let scope = QaThreadScope::Source { source };
+        let mut thread_turn = turn(QaTurnState::Answered, 2);
+        thread_turn.thread = Some(scope.clone());
+        runtime.update(|state, _| {
+            state.seed_inbox_threads_fixture(
+                vec![fleetworks_contracts::chat::QaThread::new(
+                    scope.clone(),
+                    "Seed Ingestion".into(),
+                    1,
+                )],
+                vec![thread_turn],
+                QaThreadScope::General,
+            );
+        });
+        runtime.frame(0.75);
+
+        press_disclosure(&mut runtime, "inbox-tab-assistant", 1.0);
+        assert!(runtime.find("inbox-assistant-tab").is_some());
+        assert!(runtime.find("inbox-qa-threads").is_some());
+
+        press_disclosure(&mut runtime, "inbox-qa-thread-job-fixture-popout-job", 1.5);
+        let (popout, _) = runtime
+            .presented("inbox-chat-popout")
+            .expect("side-docked chat popout should mount");
+        let (scroll, _) = runtime
+            .presented(crate::inbox::SCROLL)
+            .expect("transcript scroll should mount inside popout");
+        let (composer, _) = runtime
+            .presented(COMPOSER)
+            .expect("composer should mount inside popout");
+        let scroll_count = runtime
+            .elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(crate::inbox::SCROLL))
+            .count();
+        let composer_count = runtime
+            .elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(COMPOSER))
+            .count();
+        assert_eq!(scroll_count, 1);
+        assert_eq!(composer_count, 1);
+        let inside = |child: [f32; 4], parent: [f32; 4]| {
+            child[0] >= parent[0] - 1.0
+                && child[1] >= parent[1] - 1.0
+                && child[0] + child[2] <= parent[0] + parent[2] + 1.0
+                && child[1] + child[3] <= parent[1] + parent[3] + 1.0
+        };
+        assert!(inside(scroll, popout));
+        assert!(inside(composer, popout));
+
+        press_disclosure(&mut runtime, "inbox-chat-popout-close", 2.0);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.state.inbox.open);
     }
 }

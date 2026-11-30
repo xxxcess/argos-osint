@@ -799,17 +799,17 @@ mod tests {
         // Rune must route the first character to the newly opened editor,
         // even when the shortcut and that character arrive in one frame.
         runtime.key(KeyEvent {
-            key: Key::Text("s".into()),
+            key: Key::Text("d".into()),
             mods: rune::Mods::default(),
         });
         runtime.frame(4.0 / 60.0);
-        assert_eq!(runtime.state.commands.query.text, "s");
+        assert_eq!(runtime.state.commands.query.text, "d");
         runtime.key(KeyEvent {
-            key: Key::Text("earch".into()),
+            key: Key::Text("ata".into()),
             mods: rune::Mods::default(),
         });
         runtime.frame(5.0 / 60.0);
-        assert_eq!(runtime.state.commands.query.text, "search");
+        assert_eq!(runtime.state.commands.query.text, "data");
         assert!(runtime.find("command-0").is_some());
         assert!(runtime.find("command-1").is_none());
         runtime.key(KeyEvent {

@@ -557,13 +557,14 @@ def build(target, directory, requested_model=None):
     staging = directory / "staging"
     libraries = staging / "runtime-libraries"
     libraries.mkdir(parents=True)
-    model = staging / "model"
-    prepare_assets(model / "generator", chat_model)
-    torch_root, loader_key, env = torch_environment()
     manifest = "tools/assistant-bert/Cargo.toml"
     run("cargo", "fmt", "--manifest-path", manifest, "--check")
+    torch_root, loader_key, env = torch_environment()
     command = [sys.executable, "scripts/agent_cargo.py"]
     common = ["--locked", "--release", "--manifest-path", manifest]
+    run(*command, "check", *common, "--bins", "--tests", env=env)
+    model = staging / "model"
+    prepare_assets(model / "generator", chat_model)
     run(*command, "test", *common, env=env)
     run(*command, "build", *common, "--bins", env=env)
     binary = staging / Path(pack.WORKER).name

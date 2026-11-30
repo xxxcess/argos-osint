@@ -14,9 +14,9 @@ Use **Add folder** to pick a directory or enter its full path. Use a private dir
 
 Select a folder to start the companion and open setup immediately. **Embedded connection**, **Workstation registration**, and **Embedded health checks** show their live checklists beneath the static logo. The dots mark the current stage. Each resolved checklist stays visible for four seconds. The health checks keep refreshing with the same cadence as Workstation Status while they are on screen. **Back** on the connection and registration slides returns to the selected folder tile. Reduced Motion removes the slide between checklists and keeps the four-second hold.
 
-The final health slide displays the selected workstation folder name and the latest observations for the registered workstation. If the read fails or takes longer than ten seconds, the slide shows unavailable checks. After the hold, **Enter Workstation** becomes available and the slide stays open for review. Select the button or press Enter to open Workstation Status. Actor seeding and index building are actions on the **Actor catalog** and **Actor search** rows of **Status checks**. Turn on **Brain** under **Settings → Connection → Compute** to use the Assistant.
+The final health slide displays the selected workstation folder name and the latest observations for the registered workstation. If the read fails or takes longer than ten seconds, the slide shows unavailable checks. After the hold, **Enter Workstation** becomes available and the slide stays open for review. Select the button or press Enter to open Workstation Status. Actor seeding and index building are actions on the **Actor catalog** and **Actor search** rows of **Status checks**. Turn on **Assistant** under **Settings → Computer** to use Embedded inference.
 
-After startup, use **Settings → Connection** to start or stop Embedded, configure available inference, or switch to Distributed and pair with a gateway. **Workstation Status → Diagnostics** contains transport, companion, and capability details. A launch with `--api-origin` or `--api-token-file` bypasses the folder picker. The `backend-choice` fixture renders the folder grid with synthetic data.
+After startup, use **Settings → Connection** to start or stop Embedded or to switch to Distributed and pair with a gateway. **Workstation Status → Diagnostics** contains transport, companion, and capability details. A launch with `--api-origin` or `--api-token-file` bypasses the folder picker. The `backend-choice` fixture renders the folder grid with synthetic data.
 
 The **Actor catalog** action opens Actor maintenance for a registered workstation with maintenance permission. Use the bundled catalog or select a local CSV using a path on Linux or the native picker where available. Validation shows the row count before you confirm **Seed actors**. The **Actor search** row can start an index build once the catalog is ready. Open active work from its check or from **Jobs & Logs**.
 
@@ -49,7 +49,7 @@ The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) 
 
 ## Embedded resource settings
 
-Open **Settings → Resources** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. Settings belong to the selected Embedded state directory and apply on its next start. The Distributed operator manages capacity on the server. System accessibility preferences continue to control motion and transparency.
+Open **Settings → Computer** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. Settings belong to the selected Embedded state directory and apply on its next start. The Distributed operator manages capacity on the server. System accessibility preferences continue to control motion and transparency.
 
 | Setting | What the companion budgets |
 | --- | --- |

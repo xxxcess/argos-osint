@@ -16,7 +16,7 @@ Service and evidence terms used across Fleetworks. See the [architecture](../cod
 | Venture | Retired operator launcher; [historical disposition](../../archive/cli-retirement.md). Current deployment uses direct Docker Compose |
 | Intel | Web workspace for Bulletin, Focus Brief, Actor Dossier and Topology |
 | Atlas | Collects headlines and hands off durable classification and derivative work |
-| Brain | Serves retained actors, brief details, Related articles and topology through a private service (distinct from the **Settings → Connection → Compute → Brain** card, which toggles Embedded Assistant inference) |
+| Brain | Serves retained actors, brief details, Related articles and topology through a private service. |
 | Native Jobs and Logs | Reads server-enforced workstation activity; eligible actions require separate permissions and current proof |
 | Tools, Models and Profile | Backend services/configuration resources; native exposes OSINT Tools cards and Model Assignments, with no separate Profile page |
 
@@ -26,7 +26,7 @@ A **Job** is the operator-visible durable root unit of work tracked in Jobs & Lo
 
 ## Inbox Assistant
 
-In Embedded settings, the **Settings → Connection → Compute → Brain** card toggles Embedded Assistant local inference and reports its model-pack and worker startup state; it is distinct from the private **Brain** memory/topology service above. See the [Assistant chat contract](../code/assistant-chat-contract.md#inbox-qa-v2).
+The **Assistant** switch in **Settings → Computer** controls Embedded Assistant inference. The card reports the model-pack and worker startup state. [Assistant chat contract](../code/assistant-chat-contract.md#inbox-qa-v2)
 
 - **Saved Thread**: A durable conversation container exposed in the **Chat threads** UI (`General` or an explicitly opened job/readiness source thread) backed by `inbox_qa_thread` and `inbox_qa_thread_turn`, surviving companion restarts for the same authorized registration (up to 16 threads and 16 settled exchanges per thread).
 - **Live Exchange**: A short-lived active or recently settled turn tracked in `inbox_qa_exchange` and `inbox_qa_latest` (up to 16 turns per registration for 15 minutes), owning event-cursor replay, reusable focus, pending choices and verified Next selections.

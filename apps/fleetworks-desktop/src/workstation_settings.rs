@@ -4,6 +4,7 @@ use fleetworks_contracts::embedded_resources::ResourcePreset;
 use fleetworks_workstation::native::BackendKind;
 use rune::Cx;
 use rune::El;
+use rune::Icon;
 use rune::ScrollSpec;
 use rune::Tx;
 use rune_kit::Kit;
@@ -40,8 +41,24 @@ impl SettingsSection {
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Resources => "Resources",
+            Self::Resources => "Computer",
             Self::Connection => "Connection",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::General => "settings-category-general",
+            Self::Resources => "settings-category-resources",
+            Self::Connection => "settings-category-connection",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Self::General => &icons::SETTINGS,
+            Self::Resources => &icons::WORKSTATION,
+            Self::Connection => &icons::SERVER,
         }
     }
 
@@ -92,6 +109,12 @@ impl State {
         self.settings_open = true;
     }
 
+    pub(crate) fn open_computer_settings(&mut self) {
+        self.setup_gateway = false;
+        self.settings_open = true;
+        self.select_settings_section(SettingsSection::Resources);
+    }
+
     pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
         self.set_backend_kind(BackendKind::Remote);
         if self.startup.active() {
@@ -112,7 +135,7 @@ impl State {
         }
     }
 
-    /// Open the Resources section in the synthetic review session.
+    /// Open the Computer section in the synthetic review session.
     #[doc(hidden)]
     pub fn fixture_show_resource_settings(&mut self) {
         if self.fixture {
@@ -346,27 +369,18 @@ fn embedded_connection_settings(state: &State, preferences: ViewPreferences, kit
     if let ConnectionStatus::Failed(error) = &state.connection.status {
         controls = controls.child(crate::views::quiet(error.clone(), kit).role("alert"));
     }
+    material::responsive_card(controls, true, preferences)
+}
+
+fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     rune::col()
         .w_full()
         .gap(16.0)
-        .child(material::responsive_card(controls, true, preferences))
-        .children(connected.then(|| {
-            rune::col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    rune::text("Compute")
-                        .key("settings-compute-heading")
-                        .role("heading")
-                        .font(kit.ty.small_medium)
-                        .color(theme::hex(theme::TEXT_SECONDARY)),
-                )
-                .child(crate::inbox_qa::settings_brain_card(
-                    state,
-                    kit,
-                    preferences,
-                ))
-        }))
+        .children(
+            (state.is_local_backend() && state.connected())
+                .then(|| crate::inbox_qa::settings_assistant_card(state, kit, preferences)),
+        )
+        .child(resource_settings(state, preferences, kit).key("settings-computer-resources"))
 }
 
 fn section_content(
@@ -452,7 +466,7 @@ fn section_content(
                 preferences,
                 kit,
             )),
-        SettingsSection::Resources => resource_settings(state, preferences, kit),
+        SettingsSection::Resources => computer_settings(state, preferences, kit),
         SettingsSection::Connection if state.is_local_backend() => {
             embedded_connection_settings(state, preferences, kit)
         }
@@ -490,12 +504,14 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
     for section in SettingsSection::ALL {
         let selected = current_section == section;
+        let ink = theme::hex(if selected {
+            theme::MOLTEN_ACCENT
+        } else {
+            theme::TEXT_SECONDARY
+        });
         rail = rail.child(
             rune::row()
-                .key(format!(
-                    "settings-category-{}",
-                    section.title().to_lowercase()
-                ))
+                .key(section.key())
                 .role("button")
                 .label(section.title())
                 .description(if selected { "Current section" } else { "" })
@@ -503,7 +519,8 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
                 .w_full()
                 .h(34.0)
-                .px(12.0)
+                .px(if compact { 8.0 } else { 12.0 })
+                .gap(7.0)
                 .center_y()
                 .radius(17.0)
                 .fill(if selected {
@@ -517,17 +534,21 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                     kit.c.layer_03
                 })
                 .child(
+                    rune::icon(section.icon(), 14.0)
+                        .key("icon")
+                        .color(ink)
+                        .a11y_hidden(),
+                )
+                .child(
                     rune::text(section.title())
+                        .key("label")
+                        .min_w(0.0)
                         .font(if selected {
                             kit.ty.ui_medium
                         } else {
                             kit.ty.small_medium
                         })
-                        .color(theme::hex(if selected {
-                            theme::MOLTEN_ACCENT
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }))
+                        .color(ink)
                         .a11y_hidden(),
                 )
                 .on_press(move |state: &mut State| state.select_settings_section(section)),
@@ -624,7 +645,30 @@ mod tests {
         );
         runtime.frame(0.0);
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("settings-category-resources").is_some());
+        let elements = runtime.elements();
+        for (key, label) in [
+            ("settings-category-general", "General"),
+            ("settings-category-connection", "Connection"),
+            ("settings-category-resources", "Computer"),
+        ] {
+            let tab = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect("Settings tab");
+            assert_eq!(tab.label.as_deref(), Some(label));
+            assert!(tab.focusable);
+            let icon = runtime
+                .presented(&format!("{key}/icon"))
+                .expect("Settings tab icon")
+                .0;
+            let text = runtime
+                .presented(&format!("{key}/label"))
+                .expect("Settings tab label")
+                .0;
+            assert!(icon[2] > 0.0 && text[2] > 0.0);
+            assert!(icon[0] >= tab.rect[0] && icon[0] + icon[2] <= text[0]);
+            assert!(text[0] + text[2] <= tab.rect[0] + tab.rect[2] + 0.5);
+        }
         assert!(runtime.find("settings-category-appearance").is_none());
         assert!(runtime
             .accessibility_json()
@@ -643,7 +687,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let (x, y) = runtime.find(key).expect("editable preset in Resources");
+            let (x, y) = runtime.find(key).expect("editable preset in Computer");
             assert!((scroll[0]..scroll[0] + scroll[2]).contains(&x));
             assert!((scroll[1]..scroll[1] + scroll[3]).contains(&y));
             runtime.pointer_down(x, y);
@@ -791,7 +835,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
 
         assert!(runtime.find("embedded-connection-settings").is_some());
-        assert!(runtime.find("inbox-qa-toggle").is_some());
+        assert!(runtime.find("inbox-qa-toggle").is_none());
         for key in [
             "local-state-dir",
             "local-binary-status",

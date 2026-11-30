@@ -1,8 +1,8 @@
 # Set up Embedded Inbox Assistant
 
-Inbox Assistant starts Off. In an Embedded workstation, turn on **Brain** under **Settings → Connection → Compute**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
+Inbox Assistant starts off. In an Embedded workstation, turn on **Assistant** in **Settings → Computer**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
 
-GPT-2 Small runs Thinking and Writing on one resident worker. Under **Settings → Connection → Compute**, **Brain** controls Assistant startup and shows its status. Existing Decision preferences are accepted for compatibility.
+GPT-2 Small runs Thinking and Writing on one resident worker. In **Settings → Computer**, the **Assistant** switch controls inference and displays startup status. Existing Decision preferences are accepted for compatibility.
 
 Workstation Status keeps its deterministic warnings and diagnostic checks available during startup and when inference is off.
 

@@ -45,7 +45,7 @@ The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on
 
 #### Add the Assistant pack
 
-If the package includes Assistant support, turn on **Brain** under **Settings → Connection → Compute**. The Embedded companion verifies and loads the included files on the device.
+If the package includes Assistant support, turn on **Assistant** in **Settings → Computer**. The Embedded companion verifies and loads the included files on the device.
 
 For a build without bundled Assistant support, Quick Start checks for a compatible, verified pack for the selected build and Mac architecture. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
 
@@ -57,7 +57,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
   --inbox-artifact "$QA_ARTIFACT_ID"
 ```
 
-The script registers the verified pack in the Quick Start profile. In the app it opens, turn on **Brain** under **Settings → Connection → Compute** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
+The script registers the verified pack in the Quick Start profile. In the app it opens, turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 

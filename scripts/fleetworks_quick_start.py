@@ -1226,13 +1226,13 @@ def main():
                 require(running, "The profile's Embedded companion must be running to add Inbox support")
                 if not prelaunch:
                     install_inbox(args.inbox_artifact, target, profile, state, replace_existing=False)
-                print("Offline Inbox pack verified. In Settings → Connection, turn on Brain under Compute.")
+                print("Offline Inbox pack verified. Turn on Assistant in Settings → Computer.")
             elif automatic and not prelaunch and args.start_embedded and running:
                 sync_inbox(target, manifest["revision"], profile, state)
             if running:
                 print(f"Embedded companion launched with state in {state}")
                 if bundled_inbox and args.inbox_artifact is None:
-                    print("Assistant support is included. In Settings → Connection, turn on Brain under Compute.")
+                    print("Assistant support is included. Turn on Assistant in Settings → Computer.")
             else:
                 print("Choose the default workstation folder to start Embedded.")
     except QuickStartSuperseded:

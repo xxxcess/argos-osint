@@ -41,7 +41,7 @@ Turn states are `queued`, `running`, `retrying`, `final` and `failed`. V1 is a s
 
 ## Inbox QA V2
 
-The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) is available through the Embedded companion's inherited Unix socket. Distributed retains Inbox notifications. For Embedded, the **Brain** card under **Settings → Connection → Compute** shows Assistant startup progress and problems with its files. Open the Assistant composer from the toolbar bell. Workstation Status keeps deterministic diagnostics accessible independently. The Inbox prompts the operator to enable inference when it is off. The composer requires a ready generator. The transcript starts empty. Assistant reply text appears when a submitted question reaches the generator.
+The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) is available through the Embedded companion's inherited Unix socket. Distributed retains Inbox notifications. For Embedded, the **Assistant** switch in **Settings → Computer** controls inference. The card shows startup progress and problems with local files. Open the Assistant composer from the toolbar bell. Workstation Status keeps deterministic diagnostics accessible independently. The Inbox prompts the operator to enable inference when it is off. The composer requires a ready generator. The transcript starts empty. Assistant reply text appears when a submitted question reaches the generator.
 
 ### Prompt flow
 

@@ -476,8 +476,20 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             json.dump(pointer, file)
     button("nav-workstation")
     button("open-workstation-settings")
-    button("settings-category-connection", "Connection")
-    button("inbox-qa-toggle", "Turn On")
+    button("settings-category-resources", "Computer")
+
+    def enable_assistant():
+        control = find("inbox-qa-toggle", label="Assistant")
+        if control is None or control.getRole() != atspi.ROLE_TOGGLE_BUTTON:
+            return None
+        state = control.getState()
+        if not state.contains(atspi.STATE_ENABLED):
+            return None
+        require(not state.contains(atspi.STATE_PRESSED), "Assistant must start off")
+        require(control.queryAction().doAction(0), "Fleetworks could not enable Assistant")
+        return True
+
+    wait_for(enable_assistant, app, "Assistant switch in Computer settings")
     button("close", "Close")
     wait_for(lambda: find("workstation-settings-dialog") is None, app, "Settings dismissed", timeout=4)
 

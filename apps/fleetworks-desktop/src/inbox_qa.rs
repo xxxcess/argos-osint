@@ -61,6 +61,7 @@ use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 use rune_kit::ProgressCircle;
+use rune_kit::Switch;
 
 use crate::accessibility::ViewPreferences;
 use crate::assistant;
@@ -864,12 +865,12 @@ impl State {
         }
     }
 
-    /// Open the synthetic Connection settings with QA availability details expanded.
+    /// Open the synthetic Computer settings with QA availability details expanded.
     #[doc(hidden)]
     pub fn fixture_show_gateway_qa_details(&mut self) {
         if self.fixture {
             self.inbox.close();
-            self.open_connection_settings();
+            self.open_computer_settings();
             self.inbox_qa.details_open = true;
         }
     }
@@ -2157,8 +2158,11 @@ fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
         )
 }
 
-pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
+pub(crate) fn settings_assistant_card(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
     let phase = phase_label(state);
     let problem = embedded_problem(state);
     let settings_message = match state.inbox_qa.status {
@@ -2173,7 +2177,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         ),
         (false, None) if settings_message.is_none() => Some(
             crate::ui_components::skeleton_text_value(
-                "Checking Brain",
+                "Checking Assistant",
                 52.0,
                 StatusTone::Info,
                 preferences,
@@ -2194,7 +2198,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         .transition(rune::Transition::none())
         .child(crate::ui_components::section_header(
             &icons::BRAIN,
-            "Brain",
+            "Assistant",
             None,
             badge,
             None,
@@ -2211,25 +2215,27 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         .children(problem.as_ref().map(|_| problem_toggle(state, kit)));
     if let Some(settings) = state.inbox_qa_settings() {
         if can_manage {
-            let enable = !settings.enabled;
+            let checked = state.inbox_qa.pending_inference.unwrap_or(settings.enabled);
             actions = actions.child(
-                ActionButton::new(if enable { "Turn On" } else { "Turn Off" })
-                    .key(SETTINGS_CONTROL)
-                    .finish(if enable {
-                        MetalFinish::GoldCta
-                    } else {
-                        MetalFinish::Gunmetal
-                    })
+                Switch::new(checked)
+                    .label("Assistant")
+                    .hide_label()
+                    .standard()
                     .disabled(
                         state.inbox_qa.settings_change_pending()
+                            || state.inbox_qa.mutation_in_flight()
                             || settings.phase == QaPhase::Stopping,
                     )
-                    .on_press(move |state: &mut State| state.set_inbox_inference(enable))
-                    .build(kit, preferences, pointer),
+                    .on_toggle(move |state: &mut State| state.set_inbox_inference(!checked))
+                    .build(kit)
+                    .key(SETTINGS_CONTROL)
+                    .min_w(44.0)
+                    .min_h(32.0)
+                    .center(),
             );
         } else if !settings.enabled && problem.is_none() {
             content = content.child(hint(
-                "Ask an authorized workstation manager to turn on Brain.",
+                "Ask an authorized workstation manager to turn on Assistant.",
                 kit,
             ));
         }
@@ -3710,7 +3716,7 @@ fn composer_availability(
     {
         "Preparing the selected Assistant generator…"
     } else {
-        "The selected Assistant generator is unavailable. Check Connection settings."
+        "The selected Assistant generator is unavailable. Check Settings → Computer."
     };
     hint(label, kit)
         .key("inbox-qa-generator-status")
@@ -3737,7 +3743,7 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     {
         Some("This registration does not have access to Inbox answers.")
     } else if state.can_manage_inbox_qa() {
-        Some("Enable backend inference in Connection settings to ask questions.")
+        Some("Turn on Assistant in Settings → Computer to ask questions.")
     } else {
         Some(OPERATOR_NUDGE)
     };
@@ -3754,16 +3760,24 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let mut content = rune::col().w_full().gap(7.0).child(status);
     if !state.connected() || state.can_manage_inbox_qa() {
         content = content.child(
-            ActionButton::new("Connection settings")
-                .key("inbox-qa-settings")
-                .finish(MetalFinish::Gunmetal)
-                .on_press_tx(|state: &mut State, tx| {
-                    state.close_inbox(tx);
+            ActionButton::new(if state.connected() {
+                "Computer settings"
+            } else {
+                "Connection settings"
+            })
+            .key("inbox-qa-settings")
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(|state: &mut State, tx| {
+                state.close_inbox(tx);
+                if state.connected() {
+                    state.open_computer_settings();
+                } else {
                     state.open_connection_settings();
-                    state.inbox_qa.next_settings_at = 0.0;
-                    tx.focus("settings-section-title", true);
-                })
-                .build(kit, preferences, None),
+                }
+                state.inbox_qa.next_settings_at = 0.0;
+                tx.focus("settings-section-title", true);
+            })
+            .build(kit, preferences, None),
         );
     }
     footer_layer(content, preferences)
@@ -4494,6 +4508,19 @@ mod tests {
                 .sum::<usize>()
     }
 
+    fn accessibility_node_with_key<'a>(
+        node: &'a serde_json::Value,
+        key: &str,
+    ) -> Option<&'a serde_json::Value> {
+        if node["key"] == key {
+            return Some(node);
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| accessibility_node_with_key(child, key))
+    }
+
     #[test]
     fn empty_transcript_keeps_notifications_and_composer_without_an_assistant_message() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -4840,23 +4867,35 @@ mod tests {
     }
 
     #[test]
-    fn connection_brain_card_keeps_the_enable_control_and_omits_model_names() {
+    fn computer_assistant_switch_reports_checked_and_pending_states() {
+        let assert_switch = |runtime: &Runtime<State>, checked, disabled| {
+            let tree = runtime.accessibility_json();
+            let switch = accessibility_node_with_key(&tree, SETTINGS_CONTROL)
+                .expect("Assistant switch in Computer settings");
+            assert_eq!(switch["role"], "switch");
+            assert_eq!(switch["name"], "Assistant");
+            let states = switch["states"].as_array().expect("switch state");
+            assert!(states
+                .iter()
+                .any(|state| state == if checked { "checked" } else { "unchecked" }));
+            assert_eq!(states.iter().any(|state| state == "disabled"), disabled);
+        };
         let mut runtime = active_drawer((640.0, 480.0));
-        runtime.update(|state, tx| {
+        runtime.update(|state, _| {
             state.inbox.close();
             state.open_connection_settings();
             state.seed_inbox_qa_fixture(
                 model_settings(QaGeneratorPreference::Gpt2Small, 2, 2),
                 None,
             );
-            tx.scroll_into_view(SETTINGS_CONTROL);
         });
         runtime.frame(1.0);
+        assert!(runtime.find(SETTINGS_CONTROL).is_none());
+        press_disclosure(&mut runtime, "settings-category-resources", 1.5);
         let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains(r#""name":"Compute""#));
-        assert!(tree.contains(r#""name":"Brain""#));
+        assert!(tree.contains(r#""name":"Computer""#));
         assert!(!tree.contains("GPT-2"));
-        assert!(runtime.find(SETTINGS_CONTROL).is_some());
+        assert_switch(&runtime, true, false);
         assert!(runtime.find("settings-category-assistant").is_none());
         assert!(!tree.contains("Platform qualification"));
 
@@ -4866,8 +4905,7 @@ mod tests {
                 .apply_settings(QaSettings::new(false, QaPhase::Off, 3, 3, true), 2.5);
         });
         runtime.frame(2.5);
-        assert!(runtime.find(SETTINGS_CONTROL).is_some());
-        assert!(runtime.accessibility_json().to_string().contains("Turn On"));
+        assert_switch(&runtime, false, false);
 
         runtime.update(|state, _| state.inbox_qa.pending_inference = Some(true));
         runtime.frame(2.75);
@@ -4876,11 +4914,16 @@ mod tests {
             element.key.as_deref() == Some(SETTINGS_STATUS)
                 && element.label.as_deref() == Some("Starting")
         }));
-        assert!(elements.iter().any(|element| {
-            element.key.as_deref() == Some(SETTINGS_CONTROL)
-                && element.label.as_deref() == Some("Turn On")
-                && !element.focusable
-        }));
+        assert_switch(&runtime, true, true);
+
+        runtime.update(|state, _| {
+            state.inbox_qa.pending_inference = None;
+            state
+                .inbox_qa
+                .apply_settings(QaSettings::new(false, QaPhase::Off, 4, 4, false), 2.9);
+        });
+        runtime.frame(2.9);
+        assert!(runtime.find(SETTINGS_CONTROL).is_none());
 
         runtime.update(|state, _| {
             state.backend_kind = BackendKind::Remote;
@@ -5905,7 +5948,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_settings_discloses_the_embedded_host_prerequisite() {
+    fn computer_settings_discloses_the_embedded_host_prerequisite() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = active_drawer(size);
             runtime.update(|state, _| {
@@ -5914,13 +5957,13 @@ mod tests {
                 settings.availability_reason = Some(QaAvailabilityReason::SandboxUnsupported);
                 state.inbox_qa.apply_settings(settings, 1.0);
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
             });
             runtime.frame(1.0);
             runtime.frame(1.25);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Embedded inference isn’t supported on this host"));
-            assert!(tree.contains("Turn Off"));
+            assert!(runtime.find(SETTINGS_CONTROL).is_some());
             assert!(!tree.contains("Landlock"));
 
             press_disclosure(&mut runtime, DETAILS_TOGGLE, 1.5);
@@ -5933,7 +5976,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_pack_failure_replaces_verification_on_the_first_frame() {
+    fn computer_pack_failure_replaces_verification_on_the_first_frame() {
         const VERIFYING: &str = "Verifying Assistant files";
         const PACK_FAILURE: &str = "Assistant files could not be verified";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -5946,7 +5989,7 @@ mod tests {
                     .unwrap()
                     .reduced_motion = false;
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
                 let mut settings = QaSettings::new(true, QaPhase::Starting, 2, 1, true);
                 settings.startup_stage = Some(QaStartupStage::VerifyingPack);
                 state.inbox_qa.apply_settings(settings, 1.0);
@@ -5981,13 +6024,13 @@ mod tests {
             let mut controls = elements
                 .iter()
                 .filter(|el| el.key.as_deref() == Some(SETTINGS_CONTROL));
-            let turn_off = controls.next().expect("Turn Off remains available");
+            let switch = controls.next().expect("Assistant switch remains available");
             assert!(
                 controls.next().is_none(),
-                "Turn Off still has an outgoing duplicate"
+                "Assistant switch still has an outgoing duplicate"
             );
-            assert!(!turn_off.exiting && turn_off.focused && turn_off.focus_visible);
-            assert_eq!(turn_off.label.as_deref(), Some("Turn Off"));
+            assert!(!switch.exiting && switch.focused && switch.focus_visible);
+            assert_eq!(switch.label.as_deref(), Some("Assistant"));
 
             runtime.update(|_, tx| {
                 tx.scroll_into_view(DETAILS_TOGGLE);
@@ -6000,31 +6043,26 @@ mod tests {
             });
             runtime.frame(0.0);
             let (card, _) = runtime.presented(SETTINGS_CARD).unwrap();
-            let [error, details_button, turn_off, details] =
+            let [error, details_button, switch, details] =
                 [SETTINGS_ERROR, DETAILS_TOGGLE, SETTINGS_CONTROL, DETAILS]
                     .map(|key| runtime.presented(key).unwrap().0);
             assert!(error[1] + error[3] <= details_button[1] + 0.5);
             assert!(
-                details_button[0] + details_button[2] <= turn_off[0] + 0.5
-                    || details_button[1] + details_button[3] <= turn_off[1] + 0.5
+                details_button[0] + details_button[2] <= switch[0] + 0.5
+                    || details_button[1] + details_button[3] <= switch[1] + 0.5
             );
-            assert!(turn_off[1] + turn_off[3] <= details[1] + 0.5);
-            for rect in [error, details_button, turn_off, details] {
+            assert!(switch[1] + switch[3] <= details[1] + 0.5);
+            for rect in [error, details_button, switch, details] {
                 assert!(
                     rect[1] >= card[1] - 0.5 && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
                     "element {rect:?} clipped by inference card {card:?} at {size:?}"
                 );
             }
 
-            runtime.update(|_, tx| tx.scroll_to_bottom_instant("settings-scroll"));
+            runtime.update(|_, tx| tx.scroll_into_view(DETAILS));
             runtime.frame(0.5);
             let elements = runtime.elements();
-            for key in [
-                "settings-compute-heading",
-                DETAILS_TOGGLE,
-                SETTINGS_CONTROL,
-                DETAILS,
-            ] {
+            for key in [SETTINGS_ERROR, DETAILS_TOGGLE, SETTINGS_CONTROL, DETAILS] {
                 let element = elements
                     .iter()
                     .find(|element| element.key.as_deref() == Some(key))
@@ -6034,19 +6072,19 @@ mod tests {
                     "{key} is clipped after scrolling at {size:?}"
                 );
             }
-            let (embedded, _) = runtime.presented("embedded-connection-settings").unwrap();
-            let (brain, _) = runtime.presented(SETTINGS_CARD).unwrap();
+            let (resources, _) = runtime.presented("settings-computer-resources").unwrap();
+            let (assistant, _) = runtime.presented(SETTINGS_CARD).unwrap();
             for edge in [0, 2] {
                 assert!(
-                    (embedded[edge] - brain[edge]).abs() <= 0.5,
-                    "Embedded and Brain card edges are misaligned at {size:?}"
+                    (resources[edge] - assistant[edge]).abs() <= 0.5,
+                    "Computer resource and Assistant card edges are misaligned at {size:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn embedded_startup_stages_appear_in_the_inbox_footer_and_connection_settings() {
+    fn embedded_startup_stages_appear_in_the_inbox_footer_and_computer_settings() {
         let stages = [
             (
                 QaPhase::Starting,
@@ -6094,7 +6132,7 @@ mod tests {
 
         runtime.update(|state, _| {
             state.inbox.close();
-            state.open_connection_settings();
+            state.open_computer_settings();
         });
         runtime.frame(5.0);
         runtime.frame(5.25);

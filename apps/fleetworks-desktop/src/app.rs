@@ -1647,22 +1647,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0);
     if !state.setup_gateway && state.connected() {
         if state.page != Page::Workstation {
-            let mut scope_bar = rune::row()
-                .w_full()
-                .px(20.0)
-                .py(10.0)
-                .gap(10.0)
-                .center_y()
-                .child(
-                    rune::text(scope)
-                        .key("resource-scope")
-                        .font(kit.ty.small_medium)
-                        .color(kit.c.text_accent),
-                )
-                .child(rune::spacer());
+            let mut scope_bar = rune::row().w_full().px(20.0).py(10.0).gap(10.0).center_y();
             if show_route_tabs {
                 scope_bar = scope_bar
+                    .child(rune::spacer())
                     .child(floating_route_tabs(state, &kit, preferences))
+                    .child(rune::spacer());
+            } else {
+                scope_bar = scope_bar
+                    .child(
+                        rune::text(scope)
+                            .key("resource-scope")
+                            .font(kit.ty.small_medium)
+                            .color(kit.c.text_accent),
+                    )
                     .child(rune::spacer());
             }
             // Connection health never changes with request activity. A reserved slot holds a small

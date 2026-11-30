@@ -78,7 +78,7 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
     out
 }
 
-/// Entries whose label or group contains every typed word, in list order.
+/// Entries whose label, group, or search keyword contains every typed word, in list order.
 pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     let words: Vec<String> = query
         .split_whitespace()
@@ -87,7 +87,10 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
         .collect();
     all.into_iter()
         .filter(|entry| {
-            let haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
+            let mut haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
+            if entry.command == Command::Go(Page::Brain) {
+                haystack.push_str(" search");
+            }
             words.iter().all(|word| haystack.contains(word))
         })
         .take(MAX_ROWS)
@@ -381,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn filtering_matches_every_word_over_label_and_group_and_never_runs_text() {
+    fn filtering_matches_labels_groups_and_keywords() {
         let all = entries(true, true);
         let jobs = filter(all.clone(), "job");
         assert!(!jobs.is_empty());
@@ -392,6 +395,9 @@ mod tests {
         assert!(filter(all.clone(), "run any shell command").is_empty());
         assert_eq!(filter(all.clone(), "").len(), all.len());
         assert!(!filter(all.clone(), "go to jobs").is_empty());
+        let data = filter(all.clone(), "Go to Search");
+        assert_eq!(labels(&data), ["Data"]);
+        assert_eq!(data[0].command, Command::Go(Page::Brain));
         assert!(filter(all, "go to nonsense").is_empty());
     }
 

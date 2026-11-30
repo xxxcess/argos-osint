@@ -53,10 +53,6 @@ Keep the journal and its sidecars inside the owner-only Embedded state directory
 
 Run the headless workstation benchmark through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Assistant inference. Use the pack directory and manifest SHA-256 from a verified installation or artifact receipt. Match the app revision, platform and pack to your intended measurement.
 
-For a local worker rebuild, use an isolated Python environment with the pinned CPU Torch wheel and `setuptools<81`. Torch 2.1 imports `pkg_resources` during its Rust build. Check the environment with `python -c 'import torch.utils.cpp_extension'` before compiling.
-
-If a newer macOS SDK rejects the pinned Torch header's `std::is_arithmetic` specialization, select a compatible SDK for the worker build. The macOS 15.4 SDK is a verified option on Intel Macs.
-
 ```sh
 mkdir -p .agent-scratch
 python3 -B scripts/fleetworks_workstation_bench.py \

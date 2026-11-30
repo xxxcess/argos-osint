@@ -2928,12 +2928,12 @@ async fn retire_in(tx: &Tx, ids: Vec<String>) -> Result<(), TxError> {
 /// Retire expired private payloads and ensure an absent executor cannot leave an open turn.
 pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
     write(repo, |tx| async move {
-        let enabled = settings_in(&tx).await?.enabled;
+        let state = settings_in(&tx).await?;
         let mut expired = jobs::run(&tx, tx.query(
             "SELECT VALUE record::id(id) FROM inbox_qa_exchange
                 WHERE active=true AND (!$enabled OR accepted_at < $active_cutoff) LIMIT 16;
              SELECT VALUE record::id(id) FROM inbox_qa_exchange WHERE completed_at>0 AND completed_at<$retained_cutoff LIMIT 16;",
-        ).bind(("enabled", enabled)).bind(("active_cutoff", now_ms() - MAX_ACTIVE_AGE_MS))
+        ).bind(("enabled", state.enabled)).bind(("active_cutoff", now_ms() - MAX_ACTIVE_AGE_MS))
          .bind(("retained_cutoff", now_ms() - EXCHANGE_TTL_MS))).await?;
         let mut retire = Vec::new();
         for id in jobs::take::<Vec<String>>(&mut expired, 0)? {
@@ -2955,6 +2955,7 @@ pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
             bump_event_revision(&tx).await?;
         }
         threads::cleanup_erasures_in(&tx).await?;
+        threads::cleanup_orphaned_in(&tx, state.history_generation).await?;
         Ok(())
     }).await?;
     Ok(())
@@ -3119,5 +3120,58 @@ mod tests {
             turn.reply = Some(reply.into());
             assert_eq!(retained_generated_reply(&turn), None);
         }
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn cleanup_reclaims_orphaned_generation_threads_and_preserves_current() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "inbox_qa_thread_cleanup",
+        )
+        .await
+        .unwrap();
+        let scope = fleetworks_contracts::chat::QaThreadScope::General;
+        let scope_json = serde_json::to_string(&scope).unwrap();
+        let stale = super::threads::record_id("owner-a", 2, &scope).unwrap();
+        let current = super::threads::record_id("owner-a", 3, &scope).unwrap();
+
+        repo.db()
+            .query(
+                "UPSERT inbox_qa_settings:current
+                   SET enabled=true, revision=1, generation=3, epoch='epoch-1', history_generation=3 RETURN NONE;
+                 CREATE $stale SET owner='owner-a', generation=2, scope=$scope, updated_at=100 RETURN NONE;
+                 CREATE inbox_qa_thread_turn:stale_1 SET thread=$stale, completed_at=100, payload='{}' RETURN NONE;
+                 CREATE $current SET owner='owner-a', generation=3, scope=$scope, updated_at=200 RETURN NONE;
+                 CREATE inbox_qa_thread_turn:current_1 SET thread=$current, completed_at=200, payload='{}' RETURN NONE;",
+            )
+            .bind(("stale", stale))
+            .bind(("current", current))
+            .bind(("scope", scope_json))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        super::cleanup(&repo).await.unwrap();
+
+        let mut rows = repo
+            .db()
+            .query(
+                "SELECT VALUE generation FROM inbox_qa_thread;
+                 SELECT VALUE record::id(id) FROM inbox_qa_thread_turn;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let generations: Vec<i64> = rows.take(0).unwrap();
+        let turns: Vec<String> = rows.take(1).unwrap();
+        assert_eq!(generations, vec![3]);
+        assert_eq!(turns, vec!["current_1".to_owned()]);
     }
 }

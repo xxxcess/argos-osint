@@ -378,8 +378,8 @@ impl Executor {
             let deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
             match timeout_at(deadline, self.broker.claim(&self.owner)).await {
                 Ok(Ok(Some(delivery))) => {
-                    let keep_warm = match self.handle(delivery, permit, stop).await {
-                        Ok(keep_warm) => keep_warm,
+                    let warmth = match self.handle(delivery, permit, stop).await {
+                        Ok(warmth) => warmth,
                         Err(_) => {
                             // Claim and start errors happened before the generator was used.
                             permit.require_renewal();
@@ -387,13 +387,17 @@ impl Executor {
                                 qa_queue_stage = "delivery_start",
                                 "Inbox QA could not start the delivery"
                             );
-                            true
+                            DeliveryWarmth::KeepWarm
                         }
                     };
-                    if !keep_warm {
-                        // The worker had already started; unloading for a post-turn restart is not
-                        // a startup failure. Replacement startup failures are recorded in warm().
-                        record_post_turn_restart(self.availability.as_ref(), permit.generation);
+                    if let DeliveryWarmth::Unload(reason) = warmth {
+                        if let Some(reason) = reason {
+                            self.record_availability(permit.generation, Some(reason));
+                        } else {
+                            // The worker had already started; unloading for a post-turn restart is not
+                            // a startup failure. Replacement startup failures are recorded in warm().
+                            record_post_turn_restart(self.availability.as_ref(), permit.generation);
+                        }
                         self.unload().await;
                         loaded = None;
                         next_warm = Instant::now() + WARM_RETRY;
@@ -597,12 +601,12 @@ impl Executor {
         delivery: Received,
         permit: &mut ResidentPermit,
         stop: &CancellationToken,
-    ) -> Result<bool> {
+    ) -> Result<DeliveryWarmth> {
         let envelope = match Envelope::decode(delivery.payload()) {
             Ok(envelope) if envelope.pool == POOL => envelope,
             _ => {
                 delivery.settle(Disposition::DeadLetter).await?;
-                return Ok(true);
+                return Ok(DeliveryWarmth::KeepWarm);
             }
         };
         let op_key = argos_osint_core::store::new_id();
@@ -621,11 +625,11 @@ impl Executor {
         let lease = match claim {
             DeliveryClaim::Stale => {
                 delivery.settle(Disposition::Ack).await?;
-                return Ok(true);
+                return Ok(DeliveryWarmth::KeepWarm);
             }
             DeliveryClaim::Deferred => {
                 delivery.settle(Disposition::Requeue).await?;
-                return Ok(true);
+                return Ok(DeliveryWarmth::KeepWarm);
             }
             DeliveryClaim::Claimed(lease) => lease,
         };
@@ -644,7 +648,7 @@ impl Executor {
                     },
                 )
                 .await?;
-                return Ok(true);
+                return Ok(DeliveryWarmth::KeepWarm);
             }
             Ok(Err(error)) => {
                 tracing::warn!(
@@ -681,47 +685,57 @@ impl Executor {
             ),
             mut result => {
                 let worker_ready = self.model.active_model().await.is_some();
-                if let RunResult::EvidenceExpired { keep_warm } = &mut result {
-                    *keep_warm &= worker_ready;
+                if let RunResult::EvidenceExpired { warmth } = &mut result {
+                    if !worker_ready && warmth.is_warm() {
+                        *warmth = DeliveryWarmth::Unload(None);
+                    }
                 }
-                if matches!(result, RunResult::Error | RunResult::Fenced) {
+                if matches!(result, RunResult::Error(_) | RunResult::Fenced) {
                     permit.require_renewal();
                 }
                 (result, worker_ready)
             }
         };
-        let (outcome, keep_warm) = match result {
+        let (outcome, warmth) = match result {
             RunResult::Completed => (
                 DeliveryOutcome::Complete {
                     result_ref: "qa_terminal",
                 },
-                true,
+                DeliveryWarmth::KeepWarm,
             ),
-            RunResult::EvidenceExpired { keep_warm } => (
+            RunResult::EvidenceExpired { warmth } => (
                 DeliveryOutcome::Complete {
                     result_ref: "qa_terminal",
                 },
-                keep_warm,
+                warmth,
             ),
-            RunResult::FailedTerminal { keep_warm } => (
+            RunResult::FailedTerminal { warmth } => (
                 DeliveryOutcome::Failed {
                     reason: "qa_inference_failed",
                 },
-                keep_warm,
+                warmth,
             ),
             RunResult::Stopped => (
                 DeliveryOutcome::Relinquish {
                     reason: "qa_worker_shutdown",
                 },
-                false,
+                DeliveryWarmth::Unload(None),
             ),
             RunResult::Fenced => (
                 DeliveryOutcome::Failed {
                     reason: "qa_fenced",
                 },
-                worker_ready,
+                if worker_ready {
+                    DeliveryWarmth::KeepWarm
+                } else {
+                    DeliveryWarmth::Unload(None)
+                },
             ),
-            RunResult::More | RunResult::Error => {
+            RunResult::More | RunResult::Error(_) => {
+                let reason = match result {
+                    RunResult::Error(reason) => reason,
+                    _ => None,
+                };
                 let terminal = timeout(
                     AUTH_TIMEOUT,
                     store::publish(&self.repo, &lease, QaTurnState::Failed, None),
@@ -743,7 +757,11 @@ impl Executor {
                     DeliveryOutcome::Failed {
                         reason: "qa_inference_failed",
                     },
-                    worker_ready,
+                    if worker_ready {
+                        DeliveryWarmth::KeepWarm
+                    } else {
+                        DeliveryWarmth::Unload(reason)
+                    },
                 )
             }
         };
@@ -754,7 +772,7 @@ impl Executor {
                 "Inbox QA delivery did not settle"
             );
         }
-        Ok(keep_warm)
+        Ok(warmth)
     }
 
     async fn finish(
@@ -793,13 +811,13 @@ impl Executor {
             return RunResult::Stopped;
         }
         let Some(model_target) = self.model.active_model().await else {
-            return RunResult::Error;
+            return RunResult::Error(None);
         };
         if Instant::now() >= deadline {
             return self.finish_inference_deadline(evidence, lease).await;
         }
         if evidence.request.dialogue.is_none() {
-            return RunResult::Error;
+            return RunResult::Error(None);
         }
         let mut publication = Publication::new(model_target);
         publication.history_available = self.history_available;
@@ -828,17 +846,18 @@ impl Executor {
                         break self.finish_expired_evidence(lease).await;
                     }
                     tracing::warn!(qa_turn_stage = "turn_deadline", "Inbox QA turn exceeded its budget");
-                    break RunResult::Error;
+                    break RunResult::Error(None);
                 }
                 () = tokio::time::sleep_until(next_check) => {
                     next_check = Instant::now() + CHECK;
-                    let stage = match timeout(AUTH_TIMEOUT, self.renew(lease, delivery, permit)).await {
-                        Ok(Ok(true)) => None,
-                        Ok(Ok(false)) => Some("lease_fenced"),
-                        Ok(Err(_)) => Some("lease_error"),
-                        Err(_) => Some("lease_timeout"),
-                    };
-                    if let Some(stage) = stage {
+                    let authority_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
+                    if let Some(stage) = renewal_fenced(
+                        self.renew(lease, delivery, permit),
+                        authority_deadline,
+                        deadline,
+                    )
+                    .await
+                    {
                         tracing::warn!(qa_turn_stage = stage, "Inbox QA turn lease ended");
                         break RunResult::Fenced;
                     }
@@ -848,17 +867,17 @@ impl Executor {
                     inference.as_mut().poll(context)
                 }), if !model_finished => {
                     model_finished = true;
-                    if result.is_err() {
+                    if let Err(error) = result {
                         let stage = if received_event { "worker_inference_error" } else { "worker_error_before_event" };
                         tracing::warn!(qa_turn_stage = stage, "Inbox QA worker inference failed");
-                        break RunResult::Error;
+                        break RunResult::Error(Some(crate::qa_worker::availability_reason(&error)));
                     }
                 }
                 event = receiver.recv() => {
                     let Some(event) = event else {
                         let stage = if received_event { "event_stream_incomplete" } else { "event_stream_empty" };
                         tracing::warn!(qa_turn_stage = stage, "Inbox QA worker event stream ended");
-                        break RunResult::Error;
+                        break RunResult::Error(None);
                     };
                     received_event = true;
                     // The operational worker can deliver its complete approved reply and
@@ -886,11 +905,11 @@ impl Executor {
                             }
                             Ok(Err(_)) => {
                                 tracing::warn!(qa_turn_stage = "publication_error", "Inbox QA event publication failed");
-                                break 'inference RunResult::Error;
+                                break 'inference RunResult::Error(None);
                             }
                             Err(_) => {
                                 tracing::warn!(qa_turn_stage = "publication_timeout", "Inbox QA event publication exceeded its budget");
-                                break 'inference RunResult::Error;
+                                break 'inference RunResult::Error(None);
                             }
                         }
                     }
@@ -899,10 +918,9 @@ impl Executor {
         };
         if model_polled && !model_finished {
             match &mut result {
-                RunResult::EvidenceExpired { keep_warm }
-                | RunResult::FailedTerminal { keep_warm } => {
+                RunResult::EvidenceExpired { warmth } | RunResult::FailedTerminal { warmth } => {
                     // The turn has settled. Keep the model only after its validated terminal frame.
-                    *keep_warm = drain_worker_terminal(
+                    *warmth = drain_worker_terminal(
                         inference.as_mut(),
                         &mut receiver,
                         stop,
@@ -910,7 +928,7 @@ impl Executor {
                         self.wait_for_drain_fence(lease, delivery, permit),
                     )
                     .await;
-                    if !*keep_warm {
+                    if !warmth.is_warm() {
                         tracing::warn!(
                             qa_turn_stage = "worker_terminal_drain",
                             "Inbox QA worker did not settle after the turn ended"
@@ -934,7 +952,7 @@ impl Executor {
         lease: &DeliveryLease,
     ) -> RunResult {
         if !uses_fresh_evidence(evidence) {
-            return RunResult::Error;
+            return RunResult::Error(None);
         }
         self.finish_expired_evidence(lease).await
     }
@@ -951,7 +969,9 @@ impl Executor {
                     qa_turn_stage = "evidence_expired",
                     "Inbox QA evidence expired"
                 );
-                RunResult::EvidenceExpired { keep_warm: true }
+                RunResult::EvidenceExpired {
+                    warmth: DeliveryWarmth::KeepWarm,
+                }
             }
             Ok(Ok(false)) => RunResult::Fenced,
             _ => {
@@ -959,7 +979,7 @@ impl Executor {
                     qa_turn_stage = "evidence_expired_publication",
                     "Inbox QA evidence expiry could not be recorded"
                 );
-                RunResult::Error
+                RunResult::Error(None)
             }
         }
     }
@@ -989,7 +1009,7 @@ impl Executor {
                     }
                     _ => {
                         tracing::warn!(qa_turn_stage = "plan_admission", "Inbox QA planning could not start");
-                        return RunResult::Error;
+                        return RunResult::Error(None);
                     }
                 }
             }
@@ -997,7 +1017,7 @@ impl Executor {
         let mut plan = decision::response_plan(evidence, &context);
         plan.negotiated = true;
         let Some(request) = plan.request(evidence) else {
-            return RunResult::Error;
+            return RunResult::Error(None);
         };
         let started = Instant::now();
         if started >= deadline {
@@ -1022,17 +1042,20 @@ impl Executor {
                     break Err(if uses_fresh_evidence(evidence) {
                         self.finish_expired_evidence(lease).await
                     } else {
-                        RunResult::Error
+                        RunResult::Error(None)
                     });
                 }
                 () = tokio::time::sleep_until(next_check) => {
                     next_check = Instant::now() + CHECK;
                     let authority_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
-                    if thinking_renewal_fenced(
+                    if renewal_fenced(
                         self.renew(lease, delivery, permit),
                         authority_deadline,
                         deadline,
-                    ).await {
+                    )
+                    .await
+                    .is_some()
+                    {
                         tracing::warn!(qa_turn_stage = "thinking_lease_fenced", "Inbox QA Thinking could not renew its turn lease");
                         break Err(RunResult::Fenced);
                     }
@@ -1058,32 +1081,32 @@ impl Executor {
                 {
                     Ok(Ok(true)) => RunResult::Completed,
                     Ok(Ok(false)) => RunResult::Fenced,
-                    _ => RunResult::Error,
+                    _ => RunResult::Error(None),
                 };
             }
             Ok(Err(_)) if Instant::now() >= deadline && uses_fresh_evidence(evidence) => {
                 return self.finish_expired_evidence(lease).await;
             }
-            Ok(Err(_)) => {
+            Ok(Err(error)) => {
                 tracing::warn!(
                     qa_turn_stage = "thinking_inference",
                     "Inbox QA thinking inference failed"
                 );
-                return RunResult::Error;
+                return RunResult::Error(Some(crate::qa_worker::availability_reason(&error)));
             }
             Err(mut result) => {
                 if polled {
-                    if let RunResult::EvidenceExpired { keep_warm } = &mut result {
+                    if let RunResult::EvidenceExpired { warmth } = &mut result {
                         // The stored turn is terminal. Discard the late Thinking record
                         // after the supervisor validates it and restores the ready pipe.
-                        *keep_warm = drain_worker_result(
+                        *warmth = drain_worker_result(
                             inference.as_mut(),
                             stop,
                             started + WORKER_TURN_LIMIT,
                             self.wait_for_drain_fence(lease, delivery, permit),
                         )
                         .await;
-                        if !*keep_warm {
+                        if !warmth.is_warm() {
                             tracing::warn!(
                                 qa_turn_stage = "thinking_terminal_drain",
                                 "Inbox QA Thinking did not settle after the turn expired"
@@ -1102,7 +1125,7 @@ impl Executor {
         }
         plan.thinking = Some(thinking);
         let Some(request) = plan.request(evidence) else {
-            return RunResult::Error;
+            return RunResult::Error(None);
         };
         let commit_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT).min(deadline);
         match timeout_at(
@@ -1124,7 +1147,7 @@ impl Executor {
                     qa_turn_stage = "plan_commit",
                     "Inbox QA plan could not be accepted"
                 );
-                RunResult::Error
+                RunResult::Error(None)
             }
         }
     }
@@ -1190,27 +1213,41 @@ impl Executor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeliveryWarmth {
+    KeepWarm,
+    Unload(Option<QaAvailabilityReason>),
+}
+
+impl DeliveryWarmth {
+    fn is_warm(self) -> bool {
+        matches!(self, Self::KeepWarm)
+    }
+}
+
 enum RunResult {
     More,
     Completed,
-    EvidenceExpired { keep_warm: bool },
-    FailedTerminal { keep_warm: bool },
+    EvidenceExpired { warmth: DeliveryWarmth },
+    FailedTerminal { warmth: DeliveryWarmth },
     Stopped,
     Fenced,
-    Error,
+    Error(Option<QaAvailabilityReason>),
 }
 
-async fn thinking_renewal_fenced(
+async fn renewal_fenced(
     renewal: impl Future<Output = Result<bool>>,
     authority_deadline: Instant,
     inference_deadline: Instant,
-) -> bool {
+) -> Option<&'static str> {
     match timeout_at(authority_deadline.min(inference_deadline), renewal).await {
-        Ok(Ok(renewed)) => !renewed,
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("lease_fenced"),
+        Ok(Err(_)) => Some("lease_error"),
         // Return to the biased select so the earlier inference cutoff can seal the turn
         // under the existing datastore lease and registration checks.
-        Err(_) if inference_deadline < authority_deadline => false,
-        Ok(Err(_)) | Err(_) => true,
+        Err(_) if inference_deadline < authority_deadline => None,
+        Err(_) => Some("lease_timeout"),
     }
 }
 
@@ -1220,7 +1257,7 @@ async fn drain_worker_terminal(
     stop: &CancellationToken,
     deadline: Instant,
     authority_lost: impl Future<Output = ()>,
-) -> bool {
+) -> DeliveryWarmth {
     let drain = async {
         tokio::pin!(inference);
         loop {
@@ -1239,13 +1276,16 @@ async fn drain_worker_result<T>(
     stop: &CancellationToken,
     deadline: Instant,
     authority_lost: impl Future<Output = ()>,
-) -> bool {
+) -> DeliveryWarmth {
     tokio::select! {
         biased;
-        () = stop.cancelled() => false,
-        () = tokio::time::sleep_until(deadline) => false,
-        () = authority_lost => false,
-        result = inference => result.is_ok(),
+        () = stop.cancelled() => DeliveryWarmth::Unload(None),
+        () = tokio::time::sleep_until(deadline) => DeliveryWarmth::Unload(None),
+        () = authority_lost => DeliveryWarmth::Unload(None),
+        result = inference => match result {
+            Ok(_) => DeliveryWarmth::KeepWarm,
+            Err(error) => DeliveryWarmth::Unload(Some(crate::qa_worker::availability_reason(&error))),
+        },
     }
 }
 
@@ -1559,7 +1599,9 @@ impl Publication {
             return Ok(RunResult::Fenced);
         }
         Ok(if state == QaTurnState::Failed {
-            RunResult::FailedTerminal { keep_warm: true }
+            RunResult::FailedTerminal {
+                warmth: DeliveryWarmth::KeepWarm,
+            }
         } else {
             RunResult::Completed
         })
@@ -1647,37 +1689,76 @@ mod tests {
         let started = Instant::now();
         let inference_deadline = started + POLL;
         let authority_deadline = started + AUTH_TIMEOUT;
-        assert!(
-            thinking_renewal_fenced(
+        assert_eq!(
+            renewal_fenced(
                 std::future::ready(Ok(false)),
                 authority_deadline,
                 inference_deadline,
             )
             .await,
+            Some("lease_fenced"),
             "An explicit denial must still fence the turn"
         );
 
-        assert!(
-            !thinking_renewal_fenced(
+        assert_eq!(
+            renewal_fenced(
                 std::future::pending(),
                 authority_deadline,
                 inference_deadline
             )
             .await,
+            None,
             "The earlier inference cutoff must return control to the expiry timer"
         );
         assert!(Instant::now() >= inference_deadline && Instant::now() < authority_deadline);
 
-        assert!(
-            thinking_renewal_fenced(
+        assert_eq!(
+            renewal_fenced(
                 std::future::pending(),
                 authority_deadline,
                 authority_deadline
             )
             .await,
+            Some("lease_timeout"),
             "An unconfirmed authority deadline must still fence the turn"
         );
         assert!(Instant::now() >= authority_deadline);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writing_cutoff_does_not_fence_a_pending_renewal() {
+        let started = Instant::now();
+        let permit = ResidentPermit::new(1, started + store::REPLICA_LEASE);
+        let authority_deadline = operation_deadline(Some(&permit), AUTH_TIMEOUT);
+        let writing_deadline = started + POLL;
+        assert!(writing_deadline < authority_deadline);
+
+        assert_eq!(
+            renewal_fenced(
+                std::future::ready(Ok(true)),
+                authority_deadline,
+                writing_deadline,
+            )
+            .await,
+            None,
+            "A confirmed renewal before the writing cutoff must not fence"
+        );
+        assert_eq!(
+            renewal_fenced(
+                std::future::ready(Err(anyhow!("datastore unavailable"))),
+                authority_deadline,
+                writing_deadline,
+            )
+            .await,
+            Some("lease_error"),
+            "A renewal error before the writing cutoff must still fence"
+        );
+        assert_eq!(
+            renewal_fenced(std::future::pending(), authority_deadline, writing_deadline).await,
+            None,
+            "A slow renewal during Writing must yield to the earlier evidence cutoff"
+        );
+        assert!(Instant::now() >= writing_deadline && Instant::now() < authority_deadline);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1695,15 +1776,14 @@ mod tests {
             _ = inference.as_mut() => panic!("Thinking must still be running at expiry"),
         }
 
-        assert!(
-            drain_worker_result(
-                inference.as_mut(),
-                &CancellationToken::new(),
-                started + WORKER_TURN_LIMIT,
-                std::future::pending(),
-            )
-            .await
-        );
+        assert!(drain_worker_result(
+            inference.as_mut(),
+            &CancellationToken::new(),
+            started + WORKER_TURN_LIMIT,
+            std::future::pending(),
+        )
+        .await
+        .is_warm());
         assert_eq!(Instant::now(), terminal);
     }
 
@@ -1734,70 +1814,65 @@ mod tests {
             Ok(())
         };
 
-        assert!(
-            drain_worker_terminal(
-                inference,
-                &mut receiver,
-                &stop,
-                Instant::now() + WORKER_TURN_LIMIT,
-                std::future::pending(),
-            )
-            .await
-        );
+        assert!(drain_worker_terminal(
+            inference,
+            &mut receiver,
+            &stop,
+            Instant::now() + WORKER_TURN_LIMIT,
+            std::future::pending(),
+        )
+        .await
+        .is_warm());
     }
 
     #[tokio::test(start_paused = true)]
     async fn expired_turn_requires_reap_if_drain_fails_times_out_or_stops() {
         let (_sender, mut receiver) = mpsc::channel(1);
         let stop = CancellationToken::new();
-        assert!(
-            !drain_worker_terminal(
-                std::future::ready(Err(anyhow!("invalid worker terminal"))),
-                &mut receiver,
-                &stop,
-                Instant::now() + WORKER_TURN_LIMIT,
-                std::future::pending(),
-            )
-            .await
-        );
+        assert!(!drain_worker_terminal(
+            std::future::ready(Err(anyhow!("invalid worker terminal"))),
+            &mut receiver,
+            &stop,
+            Instant::now() + WORKER_TURN_LIMIT,
+            std::future::pending(),
+        )
+        .await
+        .is_warm());
 
         let started = Instant::now();
         let deadline = started + CHECK;
-        assert!(
-            !drain_worker_terminal(
-                std::future::pending(),
-                &mut receiver,
-                &stop,
-                deadline,
-                std::future::pending(),
-            )
-            .await
-        );
+        assert!(!drain_worker_terminal(
+            std::future::pending(),
+            &mut receiver,
+            &stop,
+            deadline,
+            std::future::pending(),
+        )
+        .await
+        .is_warm());
         assert_eq!(Instant::now(), deadline);
 
-        assert!(
-            !drain_worker_terminal(
-                std::future::pending(),
-                &mut receiver,
-                &stop,
-                Instant::now() + WORKER_TURN_LIMIT,
-                sleep(CHECK),
-            )
-            .await
-        );
+        assert!(!drain_worker_terminal(
+            std::future::pending(),
+            &mut receiver,
+            &stop,
+            Instant::now() + WORKER_TURN_LIMIT,
+            sleep(CHECK),
+        )
+        .await
+        .is_warm());
         assert_eq!(Instant::now(), deadline + CHECK);
 
         stop.cancel();
-        assert!(
-            !drain_worker_terminal(
-                async { panic!("a stopped service must not resume the worker") },
-                &mut receiver,
-                &stop,
-                Instant::now() + WORKER_TURN_LIMIT,
-                std::future::pending(),
-            )
-            .await
-        );
+        assert!(!drain_worker_terminal(
+            async { panic!("a stopped service must not resume the worker") },
+            &mut receiver,
+            &stop,
+            Instant::now() + WORKER_TURN_LIMIT,
+            std::future::pending(),
+        )
+        .await
+        .is_warm());
     }
 
     #[tokio::test(start_paused = true)]

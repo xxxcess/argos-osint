@@ -4,12 +4,14 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::RwLock;
 
 use argos_osint_core::storage::jobs_view;
 use chrono::DateTime;
 use chrono::Utc;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::context::ResourceScope;
 use fleetworks_contracts::readiness::ReadinessCheck;
 use fleetworks_contracts::readiness::ReadinessCheckId;
@@ -370,28 +372,72 @@ pub trait Journal: Send + Sync {
 pub struct Observer {
     journal: Arc<dyn Journal>,
     deployment: String,
-    configuration_epoch: String,
-    backend_scope: String,
+    configuration_epoch: RwLock<String>,
 }
 
 impl Observer {
     /// Bind journal operations to the selected Embedded backend and configuration.
     #[must_use]
     pub fn new(journal: Arc<dyn Journal>, deployment: String, configuration_epoch: String) -> Self {
-        let backend_scope = scope_key(&[&deployment, &configuration_epoch, "backend"]);
         Self {
             journal,
             deployment,
-            configuration_epoch,
-            backend_scope,
+            configuration_epoch: RwLock::new(configuration_epoch),
         }
     }
 
+    /// Update the active configuration epoch used for unauthenticated backend observations.
+    pub fn set_configuration_epoch(&self, configuration_epoch: impl Into<String>) {
+        let configuration_epoch = configuration_epoch.into();
+        self.refresh_epoch(&configuration_epoch);
+    }
+
+    fn refresh_epoch(&self, epoch: &str) {
+        if epoch.is_empty() {
+            return;
+        }
+        if self
+            .configuration_epoch
+            .read()
+            .expect("observer configuration epoch lock")
+            .as_str()
+            == epoch
+        {
+            return;
+        }
+        let mut current = self
+            .configuration_epoch
+            .write()
+            .expect("observer configuration epoch lock");
+        if current.as_str() != epoch {
+            *current = epoch.to_owned();
+        }
+    }
+
+    fn backend_scope(&self) -> String {
+        let epoch = self
+            .configuration_epoch
+            .read()
+            .expect("observer configuration epoch lock");
+        self.backend_scope_for(&epoch)
+    }
+
+    fn backend_scope_for(&self, configuration_epoch: &str) -> String {
+        scope_key(&[&self.deployment, configuration_epoch, "backend"])
+    }
+
+    fn registered_identity(&self, deployment_id: &str, configuration_epoch: &str) -> bool {
+        deployment_id == self.deployment && !configuration_epoch.is_empty()
+    }
+
+    fn registered_context(&self, context: &RegisteredContext) -> bool {
+        self.registered_identity(&context.deployment_id, &context.configuration_epoch)
+    }
+
     fn registered(&self, request: &ResolvedRequest) -> bool {
-        request.context().is_some_and(|context| {
-            context.deployment_id == self.deployment
-                && context.configuration_epoch == self.configuration_epoch
-        })
+        request
+            .context()
+            .is_some_and(|context| self.registered_context(context))
     }
 
     fn jobs_scope(&self, request: &ResolvedRequest) -> Option<String> {
@@ -401,7 +447,7 @@ impl Observer {
         }
         Some(scope_key(&[
             &self.deployment,
-            &self.configuration_epoch,
+            &context.configuration_epoch,
             "jobs",
             request.scope_id(),
             request.access_epoch(),
@@ -412,6 +458,7 @@ impl Observer {
     }
 
     pub(crate) fn record_readiness(&self, checks: &[ReadinessCheck]) {
+        let scope = self.backend_scope();
         for check in checks {
             if check.scope != ResourceScope::Backend
                 || workstation::qa_readiness_label(check.id.as_str()).is_none()
@@ -422,7 +469,7 @@ impl Observer {
                 continue;
             };
             self.journal.record(Record {
-                scope: self.backend_scope.clone(),
+                scope: scope.clone(),
                 generation: 0,
                 revision: observed_at_ms,
                 observed_at_ms,
@@ -445,6 +492,9 @@ impl Observer {
         let Some(scope) = self.jobs_scope(request) else {
             return;
         };
+        if let Some(context) = request.context() {
+            self.refresh_epoch(&context.configuration_epoch);
+        }
         let observed_at_ms = response
             .get("observed_at")
             .and_then(Value::as_str)
@@ -521,7 +571,7 @@ impl Observer {
         let now = Utc::now();
         let observed_at_ms = now.timestamp_millis();
         self.journal.record(Record {
-            scope: self.backend_scope.clone(),
+            scope: self.backend_scope(),
             generation,
             revision: now.timestamp_nanos_opt().unwrap_or(observed_at_ms),
             observed_at_ms,
@@ -557,7 +607,8 @@ impl Observer {
         resource: Resource,
         range: Range,
     ) -> Option<History> {
-        if !self.registered(request) {
+        let context = request.context()?;
+        if !self.registered_context(context) {
             return None;
         }
         let scope = if resource.is_job() {
@@ -566,9 +617,10 @@ impl Observer {
             if !request.permits(Permission::ReadBackend) {
                 return None;
             }
-            self.backend_scope.clone()
+            self.backend_scope_for(&context.configuration_epoch)
         };
         request.revalidate(&state.repo).await.ok()?;
+        self.refresh_epoch(&context.configuration_epoch);
         let mut history = self
             .journal
             .query(Query {
@@ -730,5 +782,40 @@ mod tests {
             scope_key(&["deployment", "epoch-a", "backend"]),
             scope_key(&["deployment", "epoch-b", "backend"])
         );
+    }
+
+    #[test]
+    fn configuration_epoch_rotation_isolates_scopes_without_blackholing() {
+        const WHEN: &str = "2026-11-21T03:17:00Z";
+        let journal = Arc::new(JournalProbe::default());
+        let observer = Observer::new(journal.clone(), "dep-a".to_owned(), "epoch-a".to_owned());
+
+        assert!(observer.registered_identity("dep-a", "epoch-a"));
+        assert!(observer.registered_identity("dep-a", "epoch-b"));
+        assert!(!observer.registered_identity("dep-b", "epoch-b"));
+        assert!(!observer.registered_identity("dep-a", ""));
+
+        let check = ReadinessCheck::new(
+            ReadinessCheckId::ActorSearch,
+            ReadinessState::Ready,
+            "ready".to_owned(),
+            String::new(),
+            WHEN.to_owned(),
+        );
+        observer.record_readiness(std::slice::from_ref(&check));
+        observer.set_configuration_epoch("epoch-b");
+        observer.record_readiness(std::slice::from_ref(&check));
+
+        let records = journal.0.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].scope,
+            scope_key(&["dep-a", "epoch-a", "backend"])
+        );
+        assert_eq!(
+            records[1].scope,
+            scope_key(&["dep-a", "epoch-b", "backend"])
+        );
+        assert_ne!(records[0].scope, records[1].scope);
     }
 }

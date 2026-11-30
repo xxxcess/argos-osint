@@ -486,6 +486,21 @@ pub(super) async fn cleanup_erasures_in(tx: &Tx) -> Result<(), TxError> {
     Ok(())
 }
 
+pub(super) async fn cleanup_orphaned_in(tx: &Tx, history_generation: i64) -> Result<(), TxError> {
+    jobs::run(
+        tx,
+        tx.query(
+            "LET $orphaned = (SELECT VALUE id FROM inbox_qa_thread
+               WHERE generation != $generation LIMIT 16);
+             DELETE inbox_qa_thread_turn WHERE thread IN $orphaned RETURN NONE;
+             DELETE inbox_qa_thread WHERE id IN $orphaned RETURN NONE;",
+        )
+        .bind(("generation", history_generation)),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn visible_title_in(
     tx: &Tx,
     actor: &Actor,

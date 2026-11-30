@@ -1732,7 +1732,7 @@ fn body(
                         12.0
                     };
                     let reply_min_height = cx
-                        .layout_with(SCROLL, |rect| (rect[3] - 2.0 * padding).max(0.0))
+                        .layout_with(SCROLL, move |rect| (rect[3] - 2.0 * padding).max(0.0))
                         .unwrap_or(0.0);
                     let chat = crate::inbox_qa::exchange(state, kit, preferences, reply_min_height);
                     rune::col()

@@ -359,7 +359,7 @@ jobs:
             --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
             --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
-            --script-expect-key inbox-qa-job-expired-retry=inbox-qa-explain-preview \
+            --script-expect-key inbox-qa-job-expired-retry=inbox-qa-question-recovery-status \
             --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
             --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
             --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \

@@ -887,11 +887,17 @@ fn jobs(state: &State, preferences: ViewPreferences, kit: &Kit, log_width: f32) 
     } else {
         ("jobs-list-view", -48.0, jobs_list(state, preferences, kit))
     };
-    let mut transition = crate::app::surface_transition(
-        preferences.reduced_motion,
-        rune::Transition::offset(offset, 0.0),
-    );
-    transition.springs.exit = rune::Spring::NONE;
+    // Destination navigation supplies the entrance when Jobs first opens.
+    let transition = if state.backend.animate_jobs_pane {
+        let mut transition = crate::app::surface_transition(
+            preferences.reduced_motion,
+            rune::Transition::offset(offset, 0.0),
+        );
+        transition.springs.exit = rune::Spring::NONE;
+        transition
+    } else {
+        rune::Transition::none()
+    };
     rune::col()
         .key("jobs-view")
         .w_full()

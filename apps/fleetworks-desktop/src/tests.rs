@@ -102,6 +102,14 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                     "motion-enabled destination enters visibly: {incoming:?}"
                 );
             }
+            if page == Page::Jobs {
+                let list = status_check_element(&runtime, "jobs-list-view");
+                assert_eq!(
+                    list.rect, list.target,
+                    "Jobs enters with its layout in place"
+                );
+                assert_eq!(list.opacity, incoming.opacity, "Jobs uses the pane fade");
+            }
             assert!(
                 runtime.elements().iter().all(|el| {
                     !el.exiting
@@ -136,6 +144,29 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                 "the entrance is brief: {settled:?}"
             );
             assert_eq!(settled.rect, incoming.rect, "only opacity changes");
+            if page == Page::Jobs {
+                runtime.update(|state, _| state.open_job("synthetic-job"));
+                runtime.frame(0.0);
+                let logs = status_check_element(&runtime, "jobs-detail-view");
+                assert_eq!(
+                    logs.rect == logs.target,
+                    reduced_motion,
+                    "a log opens within Jobs: {logs:?}"
+                );
+                for _ in 0..16 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                let (x, y) = runtime.find("jobs-back-to-list").expect("Back to jobs");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.0);
+                let list = status_check_element(&runtime, "jobs-list-view");
+                assert_eq!(
+                    list.rect == list.target,
+                    reduced_motion,
+                    "Back returns to the list within Jobs: {list:?}"
+                );
+            }
         }
     }
 }

@@ -526,6 +526,7 @@ impl State {
         if self.page == Page::Jobs {
             self.back_to_jobs();
         }
+        self.backend.animate_jobs_pane = false;
         if self.search_category.is_some() {
             self.close_search_category();
         }

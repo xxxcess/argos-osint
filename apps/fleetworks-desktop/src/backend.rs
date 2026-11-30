@@ -269,6 +269,7 @@ pub struct Backend {
     pub profile: Load<ProfileSnapshot>,
     pub jobs: Load<ActivityJobs>,
     pub selected_job: Option<String>,
+    pub(crate) animate_jobs_pane: bool,
     pub detail: Load<JobDetail>,
     pub logs: Load<JobLogs>,
     pub selected_workspace_only: bool,
@@ -288,6 +289,7 @@ impl Default for Backend {
             profile: Load::Idle,
             jobs: Load::Idle,
             selected_job: None,
+            animate_jobs_pane: false,
             detail: Load::Idle,
             logs: Load::Idle,
             selected_workspace_only: false,
@@ -334,6 +336,7 @@ impl Backend {
         self.detail = Load::Idle;
         self.logs = Load::Idle;
         self.selected_job = None;
+        self.animate_jobs_pane = false;
         for kind in [ReadKind::Jobs, ReadKind::JobDetail, ReadKind::Logs] {
             let revision = self.revisions.entry(kind).or_default();
             *revision = revision.wrapping_add(1);
@@ -464,6 +467,7 @@ impl State {
         if switching {
             self.backend.detail = Load::Idle;
         }
+        self.backend.animate_jobs_pane = self.page == Page::Jobs;
         self.backend.selected_job = Some(id.to_owned());
         self.selected_log_job_changed(id);
         self.backend.logs = Load::Idle;
@@ -473,6 +477,7 @@ impl State {
     /// Leave the job log view without resetting the bounded job list or any submitted action.
     pub(crate) fn back_to_jobs(&mut self) -> Option<String> {
         let id = self.backend.selected_job.take()?;
+        self.backend.animate_jobs_pane = self.page == Page::Jobs;
         self.backend.detail = Load::Idle;
         self.backend.logs = Load::Idle;
         self.job_actions.confirmation = None;
@@ -501,9 +506,11 @@ impl State {
         if self.registration.context.is_none() {
             return;
         }
+        let within_jobs = self.page == Page::Jobs;
         self.page = Page::Jobs;
         self.select_activity_tab(crate::logs::ActivityTab::Jobs);
         self.backend_read(ReadRequest::Jobs {});
+        self.backend.animate_jobs_pane = within_jobs;
         self.backend.selected_job = Some(id.to_owned());
         self.selected_log_job_changed(id);
         self.backend.logs = Load::Idle;

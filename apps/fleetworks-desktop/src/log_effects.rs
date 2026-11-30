@@ -23,6 +23,7 @@ use crate::logs::LogTicket;
 
 impl State {
     pub fn reveal_operational_logs(&mut self) {
+        self.backend.animate_jobs_pane = false;
         self.page = Page::Jobs;
         self.select_activity_tab(ActivityTab::Logs);
         if matches!(&self.backend.detail, Load::Ready(_)) {

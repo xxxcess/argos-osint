@@ -1128,7 +1128,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .clip()
+        .clip_rounded(0.0)
         .child(orbit::space_backdrop(0.0, false, bg_width, bg_height).paint_order(-1))
         .child(scroller)
 }

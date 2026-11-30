@@ -2141,6 +2141,7 @@ mod tests {
             let now = 1.0 + step as f64 * 2.0;
             click(&mut runtime, "inbox-toggle", now);
             runtime.frame(now + 0.3);
+            assert!(runtime.state.inbox.open, "The toolbar bell opens Inbox");
             assert_eq!(runtime.state.inbox.unread(), 1);
             assert!(focused(&runtime, CLOSE_TOGGLE));
             assert!(runtime.elements().iter().any(|element| {

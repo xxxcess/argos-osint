@@ -412,7 +412,6 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
             scale: 1.0,
         },
     );
-    runtime.reduced_motion = true;
     runtime.frame(0.0);
     assert!(runtime.find("workstation-stop-local-backend").is_none());
     let mut clock = 0.0;
@@ -431,9 +430,13 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
             (left..left + width).contains(&x) && (top..top + height).contains(&y),
             "{key} center ({x}, {y}) is outside the Workstation scroll viewport"
         );
-        assert!(
-            runtime.element_at_in(key, x, y).is_some(),
-            "{key} is clipped at its center"
+        let within = runtime
+            .element_at_in(key, x, y)
+            .unwrap_or_else(|| panic!("{key} is clipped at its center"));
+        assert_eq!(
+            runtime.element_at(x, y),
+            Some(within),
+            "another element covers {key} at ({x}, {y})"
         );
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);

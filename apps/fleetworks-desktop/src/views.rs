@@ -1112,8 +1112,10 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                         state.workstation_diagnostics_open,
                         kit,
                     )
-                    .on_press(|state: &mut State| {
+                    .on_press_tx(|state: &mut State, tx| {
                         state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
+                        // Move the module actions before the expanded controls can receive input.
+                        tx.instant();
                     }),
                 )
                 .children(

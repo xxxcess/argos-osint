@@ -39,7 +39,7 @@ fn wide_and_compact_sidebar_headers_show_the_symbol_alone() {
 
 #[test]
 fn primary_navigation_stays_anchored_across_destinations_and_rails() {
-    for assistant in [false, true] {
+    for (assistant, reduced_motion) in [(false, false), (true, false), (true, true)] {
         let mut state = registered_fixture();
         state.assistant.enabled = assistant;
         let mut runtime = Runtime::new(
@@ -51,7 +51,7 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                 scale: 1.0,
             },
         );
-        runtime.reduced_motion = true;
+        runtime.set_system_reduced_motion(reduced_motion);
         runtime.frame(0.0);
         runtime.frame(0.1);
         let initial = runtime.elements();
@@ -128,7 +128,7 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
                 scale: 1.0,
             },
         );
-        runtime.reduced_motion = true;
+        runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
         assert_eq!(
@@ -160,7 +160,6 @@ fn workstation_modules_keep_keyboard_focus_when_the_workspace_narrows() {
             scale: 1.0,
         },
     );
-    runtime.reduced_motion = true;
     runtime.frame(0.0);
     runtime.frame(0.1);
     let summary = status_check_element(&runtime, "workstation-hub-active-card");

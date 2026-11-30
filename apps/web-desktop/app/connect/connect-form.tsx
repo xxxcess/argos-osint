@@ -73,7 +73,7 @@ export function ConnectForm({
   };
 
   return (
-    <View style={styles.page}>
+    <View nativeID="intel-connect-page" style={styles.page}>
       <View style={styles.content}>
         <Text accessibilityRole="header" style={styles.heading}>
           Connect to Intel Web

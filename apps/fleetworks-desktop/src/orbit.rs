@@ -333,6 +333,127 @@ pub(crate) fn view(seconds: f32, animated: bool, width: f32, height: f32) -> El 
         .label("Fleetworks")
 }
 
+/// Deterministic sparse starfield in normalized `[0, 1]` viewport coordinates: `(x, y, radius, tint)`.
+/// Tint `0` = cool primary star, `1` = warm molten star, `2` = cyan star.
+const SPACE_STARS: [(f32, f32, f32, u8); 18] = [
+    (0.09, 0.19, 1.1, 0),
+    (0.18, 0.12, 1.4, 0),
+    (0.27, 0.27, 0.9, 0),
+    (0.38, 0.15, 1.2, 0),
+    (0.48, 0.21, 1.5, 1),
+    (0.55, 0.11, 1.0, 0),
+    (0.75, 0.15, 1.5, 2),
+    (0.86, 0.25, 1.1, 0),
+    (0.92, 0.14, 1.3, 0),
+    (0.13, 0.50, 1.0, 0),
+    (0.33, 0.60, 1.2, 0),
+    (0.44, 0.43, 1.4, 2),
+    (0.74, 0.62, 1.1, 0),
+    (0.89, 0.49, 1.3, 1),
+    (0.81, 0.70, 0.9, 0),
+    (0.22, 0.73, 1.0, 0),
+    (0.64, 0.81, 1.2, 0),
+    (0.94, 0.78, 1.1, 2),
+];
+
+/// Build the pure-vector, low-energy deep-space backdrop shape for Workstation Entry.
+///
+/// Uses only soft concentric nebula discs, thin orbital rings, and a sparse starfield with
+/// zero fragment shaders and no resting wake loop once the intro settles.
+pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, height: f32) -> Shape {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let t = if animated { seconds } else { STILL_SECONDS };
+    let mut shape = Shape::new();
+
+    // Soft layered radial nebula washes (molten gold right-of-center + cool cyan upper-left).
+    let molten_center = [w * 0.64, h * 0.36];
+    let cyan_center = [w * 0.28, h * 0.24];
+    let base_radius = w.min(h);
+    for (factor, alpha) in [(0.52, 0.024), (0.36, 0.036), (0.22, 0.048)] {
+        shape = shape.fill(
+            circle(molten_center, base_radius * factor, 36),
+            theme::hex(theme::MOLTEN_ACCENT).alpha(alpha),
+        );
+    }
+    for (factor, alpha) in [(0.48, 0.018), (0.30, 0.028)] {
+        shape = shape.fill(
+            circle(cyan_center, base_radius * factor, 32),
+            theme::hex(theme::ACCENT).alpha(alpha),
+        );
+    }
+
+    // Concentric orbital hairline rings centered behind the Quiet Orbit focal area.
+    let orbit_center = [w * 0.50, h * 0.32];
+    let inner_ring = base_radius * 0.28;
+    let outer_ring = base_radius * 0.41;
+    shape = shape
+        .stroke_with(
+            circle(orbit_center, inner_ring, 64),
+            true,
+            1.0,
+            LineCap::Butt,
+            theme::hex(theme::BORDER_SUBTLE).alpha(0.36),
+        )
+        .stroke_with(
+            circle(orbit_center, outer_ring, 72),
+            true,
+            1.0,
+            LineCap::Butt,
+            theme::hex(theme::BORDER_SUBTLE).alpha(0.22),
+        );
+
+    // Two subtle orbital telemetry dots moving gently along the rings during the intro.
+    let angle_a = TAU * (t / 96.0).fract() - 0.6;
+    let angle_b = -TAU * (t / 140.0).fract() + 2.1;
+    let dot_a = [
+        orbit_center[0] + inner_ring * angle_a.cos(),
+        orbit_center[1] + inner_ring * angle_a.sin(),
+    ];
+    let dot_b = [
+        orbit_center[0] + outer_ring * angle_b.cos(),
+        orbit_center[1] + outer_ring * angle_b.sin(),
+    ];
+    shape = shape
+        .fill(
+            circle(dot_a, 2.4, 10),
+            theme::hex(theme::MOLTEN_ACCENT).alpha(0.85),
+        )
+        .fill(
+            circle(dot_b, 2.0, 10),
+            theme::hex(theme::ACCENT).alpha(0.70),
+        );
+
+    // Sparse crisp stars; only hero stars modulate alpha subtly when animated.
+    for (index, &(nx, ny, radius, tint)) in SPACE_STARS.iter().enumerate() {
+        let color = match tint {
+            1 => theme::hex(theme::MOLTEN_ACCENT),
+            2 => theme::hex(theme::ACCENT),
+            _ => theme::hex(theme::TEXT_PRIMARY),
+        };
+        let twinkle = if animated && index % 3 == 0 {
+            let wave = 0.5 + 0.5 * (t * 0.9 + index as f32 * 1.3).sin();
+            0.25 + 0.55 * wave
+        } else {
+            0.38
+        };
+        shape = shape.fill(circle([nx * w, ny * h], radius, 8), color.alpha(twinkle));
+    }
+
+    shape.view_box(w, h)
+}
+
+/// Render the low-energy deep-space backdrop behind Workstation Entry and hero banners.
+pub(crate) fn space_backdrop(seconds: f32, animated: bool, width: f32, height: f32) -> El {
+    canvas(space_backdrop_shape(seconds, animated, width, height))
+        .key("space-backdrop")
+        .absolute(0.0, 0.0)
+        .size(width.max(1.0), height.max(1.0))
+        .paint_order(-1)
+        .inert()
+        .a11y_hidden()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +615,17 @@ mod tests {
         assert!((ms("folder_fade_ms") - crate::startup::FOLDER_FADE_SECONDS * 1000.0).abs() < 1e-6);
         assert_eq!(manifest["canvas"]["color"].as_str(), Some("#060709"));
         assert_eq!(crate::theme::BACKGROUND, "#060709");
+    }
+
+    #[test]
+    fn space_backdrop_is_deterministic_and_static_under_reduced_motion() {
+        let reduced_a = space_backdrop_shape(0.2, false, 1180.0, 780.0);
+        let reduced_b = space_backdrop_shape(2.8, false, 1180.0, 780.0);
+        assert!(!reduced_a.is_empty());
+        assert_eq!(reduced_a, reduced_b);
+
+        let anim_a = space_backdrop_shape(0.2, true, 1180.0, 780.0);
+        let anim_b = space_backdrop_shape(2.8, true, 1180.0, 780.0);
+        assert_ne!(anim_a, anim_b);
     }
 }

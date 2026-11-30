@@ -349,7 +349,10 @@ function Workspace({ navigation }: { navigation: IntelNavigation }) {
         ) : null}
         <ScreenTransition fill screen={screen}>
           {screen === "home" ? (
-            <HomeView onOpen={() => navigate({ screen: "bulletin" })} />
+            <HomeView
+              onOpen={() => navigate({ screen: "bulletin" })}
+              onTopology={() => navigate({ screen: "topology", seed: null })}
+            />
           ) : screen === "topology" ? (
             <View
               nativeID="intel-topology-workspace"

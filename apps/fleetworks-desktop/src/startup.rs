@@ -297,13 +297,20 @@ pub(crate) fn view(
     kit: &Kit,
 ) -> El {
     state.startup.reduced_motion.set(preferences.reduced_motion);
+    let [bg_w, bg_h] = cx.layout_size("startup").unwrap_or([1180.0, 780.0]);
     let mut root = rune::col()
         .key("startup")
         .w_full()
         .h_full()
         .center()
         .fill(theme::hex(theme::BACKGROUND))
-        .transition(Transition::none());
+        .transition(Transition::none())
+        .child(orbit::space_backdrop(
+            state.startup.seconds(state.clock) as f32,
+            !preferences.reduced_motion,
+            bg_w,
+            bg_h,
+        ));
     if preferences.reduced_motion {
         root = root.instant_changes();
     }

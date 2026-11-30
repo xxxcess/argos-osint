@@ -366,19 +366,27 @@ pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, hei
     let t = if animated { seconds } else { STILL_SECONDS };
     let mut shape = Shape::new();
 
-    // Soft layered radial nebula washes (molten gold right-of-center + cool cyan upper-left).
+    // Soft multi-step radial nebula washes (molten gold right-of-center + cool cyan upper-left).
+    // Six thin concentric steps keep the glow smooth without hard disc edges or fragment shaders.
     let molten_center = [w * 0.64, h * 0.36];
     let cyan_center = [w * 0.28, h * 0.24];
     let base_radius = w.min(h);
-    for (factor, alpha) in [(0.52, 0.024), (0.36, 0.036), (0.22, 0.048)] {
+    for (factor, alpha) in [
+        (0.62, 0.009),
+        (0.50, 0.011),
+        (0.40, 0.013),
+        (0.31, 0.015),
+        (0.23, 0.017),
+        (0.15, 0.019),
+    ] {
         shape = shape.fill(
-            circle(molten_center, base_radius * factor, 36),
+            circle(molten_center, base_radius * factor, 40),
             theme::hex(theme::MOLTEN_ACCENT).alpha(alpha),
         );
     }
-    for (factor, alpha) in [(0.48, 0.018), (0.30, 0.028)] {
+    for (factor, alpha) in [(0.56, 0.008), (0.44, 0.010), (0.33, 0.012), (0.22, 0.014)] {
         shape = shape.fill(
-            circle(cyan_center, base_radius * factor, 32),
+            circle(cyan_center, base_radius * factor, 36),
             theme::hex(theme::ACCENT).alpha(alpha),
         );
     }

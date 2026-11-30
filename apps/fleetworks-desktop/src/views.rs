@@ -1149,9 +1149,9 @@ fn workstation_hero_banner(
         ConnectionStatus::Disconnected => ("Disconnected", StatusTone::Neutral),
     };
     let subtitle = if state.connected() {
-        "Inspect readiness checks, explore Data and Tool Box, or monitor live Jobs & Logs."
+        "Local store and workstation services."
     } else {
-        "Start the bundled Embedded companion or pair a Distributed gateway to unlock workstation tools."
+        "Connect Embedded or Distributed to begin."
     };
 
     let quick_card = |key: &'static str,
@@ -1245,24 +1245,24 @@ fn workstation_hero_banner(
                 .gap(10.0)
                 .child(quick_card(
                     "workstation-quick-data",
-                    "DATA · BRAIN",
-                    "Search Actors & Articles",
+                    "DATA",
+                    "Actors & Articles",
                     Page::Brain,
-                    StatusTone::Accent,
+                    StatusTone::Neutral,
                 ))
                 .child(quick_card(
                     "workstation-quick-tools",
                     "TOOL BOX",
-                    "Run Collectors & Tools",
+                    "Tools",
                     Page::Tools,
-                    StatusTone::Cyan,
+                    StatusTone::Neutral,
                 ))
                 .child(quick_card(
                     "workstation-quick-jobs",
                     "JOBS & LOGS",
-                    "Live Queue & Logs",
+                    "Queue & Logs",
                     Page::Jobs,
-                    StatusTone::Ok,
+                    StatusTone::Neutral,
                 )),
         );
     }

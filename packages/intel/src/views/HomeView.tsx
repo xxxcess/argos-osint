@@ -36,22 +36,14 @@ export function HomeView({ onOpen }: { onOpen: () => void }) {
               pressed && s.pressed,
             ]}
           >
-            <View style={s.statusBadge}>
-              <View style={s.statusDot} />
-              <Text style={s.statusBadgeText}>
-                Workstation Connect · Live Relay Ready
-              </Text>
-            </View>
-
             <View style={s.markRow}>
-              <FleetworksMark size={86} />
-              <Globe size={34} />
+              <FleetworksMark size={80} />
+              <Globe size={30} />
             </View>
 
-            <Text style={s.title}>Intel Workspace</Text>
+            <Text style={s.title}>Intel</Text>
             <Text style={s.subtitle}>
-              Browse admitted strategic-domain articles, inspect Focus Briefs,
-              and explore Brain topology.
+              Bulletin, Focus Briefs, and Brain topology.
             </Text>
 
             <View
@@ -60,7 +52,7 @@ export function HomeView({ onOpen }: { onOpen: () => void }) {
                 (hovered || focused) && s.primaryCtaHover,
               ]}
             >
-              <Text style={s.primaryCtaText}>▶ Open Bulletin</Text>
+              <Text style={s.primaryCtaText}>Open Bulletin</Text>
             </View>
 
             <Text style={s.label}>INTEL</Text>
@@ -97,29 +89,6 @@ const s = StyleSheet.create({
     alignItems: "center",
     gap: 14,
   },
-  statusBadge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-    borderColor: c.border,
-    backgroundColor: "rgba(18, 24, 32, 0.72)",
-  },
-  statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 999,
-    backgroundColor: "#23DFA0",
-  },
-  statusBadgeText: {
-    fontFamily: intelFonts.body,
-    fontSize: 12,
-    lineHeight: 16,
-    color: c.dim,
-  },
   markRow: {
     flexDirection: "row",
     alignItems: "center",
@@ -145,22 +114,23 @@ const s = StyleSheet.create({
   },
   primaryCta: {
     marginTop: 4,
-    paddingHorizontal: 24,
-    paddingVertical: 11,
-    borderRadius: 12,
-    backgroundColor: "#E5B869",
+    paddingHorizontal: 22,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: "#10262C",
     borderWidth: 1,
-    borderColor: "#F1C84B",
+    borderColor: "rgba(36, 220, 227, 0.45)",
   },
   primaryCtaHover: {
-    backgroundColor: "#F1C84B",
+    backgroundColor: "#14323A",
+    borderColor: "rgba(36, 220, 227, 0.72)",
   },
   primaryCtaText: {
     fontFamily: intelFonts.body,
-    fontSize: 14,
-    lineHeight: 20,
-    fontWeight: "600",
-    color: "#060709",
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: "500",
+    color: c.text,
   },
   pressed: {
     transform: [{ scale: 0.98 }],

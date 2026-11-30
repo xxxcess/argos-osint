@@ -1083,6 +1083,9 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                     .build(kit, layers);
             }
         }
+        if !state.setup_gateway {
+            body = body.child(workstation_hub(state, preferences, kit));
+        }
     } else {
         body = body.child(
             ActionButton::new("Setup Gateway")
@@ -1124,6 +1127,8 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         "workstation-body",
     );
 
+    let particle_seconds = ((state.clock * 2.0).floor() / 2.0) as f32;
+
     rune::col()
         .w_full()
         .grow(1.0)
@@ -1131,7 +1136,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .clip_rounded(0.0)
         .child(
             orbit::space_backdrop(
-                state.clock as f32,
+                particle_seconds,
                 !preferences.reduced_motion,
                 bg_width,
                 bg_height,
@@ -1139,6 +1144,252 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
             .paint_order(-1),
         )
         .child(scroller)
+}
+
+fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let profile_name = state.connection_profiles.name.text.trim();
+    let active_title = if !profile_name.is_empty() {
+        profile_name.to_owned()
+    } else if state.is_local_backend() {
+        "Embedded Workstation".to_owned()
+    } else {
+        "Distributed Backend".to_owned()
+    };
+    let active_subtitle = if state.is_local_backend() {
+        format!("Embedded · {}", state.local_state_dir_label())
+    } else {
+        let origin = state.connection.origin.text.trim();
+        if origin.is_empty() {
+            "Distributed · Connected".to_owned()
+        } else {
+            format!("Distributed · {origin}")
+        }
+    };
+    let active_dot_tone = if state.is_local_backend() {
+        StatusTone::Ok
+    } else {
+        StatusTone::Cyan
+    };
+
+    let active_card = material::glass_panel(
+        rune::row()
+            .key("workstation-hub-active-card")
+            .role("button")
+            .label(active_title.clone())
+            .description(active_subtitle.clone())
+            .focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .min_w(240.0)
+            .grow(1.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(12.0)
+            .hover(theme::hex(theme::SURFACE_ELEVATED))
+            .on_press(|state: &mut State| state.navigate(Page::Workspaces))
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        rune::text(active_title)
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text(active_subtitle)
+                            .font(kit.ty.mono)
+                            .color(kit.c.text_muted)
+                            .wrap_anywhere()
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(ui_components::status_dot(active_dot_tone, preferences)),
+        preferences,
+    );
+
+    let switch_card = material::glass_panel(
+        rune::row()
+            .key("workstation-hub-switch-card")
+            .role("button")
+            .label("Workstations & Connection")
+            .description("Switch folder or distributed backend")
+            .focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .min_w(240.0)
+            .grow(1.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(12.0)
+            .hover(theme::hex(theme::SURFACE_ELEVATED))
+            .on_press(State::open_connection_settings)
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        rune::text("Workstations & Connection")
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text("Switch folder or distributed backend")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .wrap()
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(
+                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .color(kit.c.icon_faint)
+                    .a11y_hidden(),
+            ),
+        preferences,
+    );
+
+    let workstations_section = rune::col()
+        .key("workstation-hub-workstations")
+        .w_full()
+        .gap(8.0)
+        .child(
+            rune::text("WORKSTATIONS")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_faint),
+        )
+        .child(
+            rune::row()
+                .w_full()
+                .gap(12.0)
+                .flex_wrap()
+                .child(active_card)
+                .child(switch_card),
+        );
+
+    let running_jobs = state.scoped_jobs.in_progress_count().unwrap_or(0);
+    let (jobs_subtitle, jobs_subtitle_color) = if running_jobs > 0 {
+        (format!("{running_jobs} running"), theme::hex(theme::ACCENT))
+    } else {
+        ("Activity & operational logs".to_owned(), kit.c.text_muted)
+    };
+
+    let modules = [
+        (
+            "workstation-module-brain",
+            "Data",
+            "Actors & articles".to_owned(),
+            kit.c.text_muted,
+            Page::Brain,
+        ),
+        (
+            "workstation-module-tools",
+            "Tool Box",
+            "Backend tools & modules".to_owned(),
+            kit.c.text_muted,
+            Page::Tools,
+        ),
+        (
+            "workstation-module-vault",
+            "Vault",
+            "Provider keys & secrets".to_owned(),
+            kit.c.text_muted,
+            Page::Vault,
+        ),
+        (
+            "workstation-module-models",
+            "Roles",
+            "Model routing & profiles".to_owned(),
+            kit.c.text_muted,
+            Page::Models,
+        ),
+        (
+            "workstation-module-jobs",
+            "Jobs & Logs",
+            jobs_subtitle,
+            jobs_subtitle_color,
+            Page::Jobs,
+        ),
+    ];
+
+    let mut module_list = rune::col().w_full().radius(12.0).clip_rounded(12.0);
+    for (index, (key, title, subtitle, subtitle_color, page)) in modules.into_iter().enumerate() {
+        if index > 0 {
+            module_list = module_list.child(
+                rune::el()
+                    .w_full()
+                    .h(1.0)
+                    .fill(theme::hex(theme::BORDER_SUBTLE))
+                    .a11y_hidden(),
+            );
+        }
+        module_list = module_list.child(
+            rune::row()
+                .key(key)
+                .w_full()
+                .px(16.0)
+                .py(13.0)
+                .gap(12.0)
+                .center_y()
+                .role("button")
+                .label(title)
+                .description(subtitle.clone())
+                .focusable(true)
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .hover(theme::hex(theme::SURFACE_ELEVATED))
+                .on_press(move |state: &mut State| state.navigate(page))
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            rune::text(title)
+                                .font(kit.ty.body_medium)
+                                .color(kit.c.text_base)
+                                .wrap()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            rune::text(subtitle)
+                                .font(kit.ty.small)
+                                .color(subtitle_color)
+                                .wrap()
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                        .color(kit.c.icon_faint)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let modules_section = rune::col()
+        .key("workstation-hub-modules")
+        .w_full()
+        .gap(8.0)
+        .child(
+            rune::text("MODULES")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_faint),
+        )
+        .child(material::glass_panel(module_list, preferences));
+
+    rune::col()
+        .w_full()
+        .gap(18.0)
+        .child(workstations_section)
+        .child(modules_section)
 }
 
 fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

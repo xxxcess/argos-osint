@@ -176,13 +176,21 @@ impl Startup {
             .map_or(0.0, |started| (now - started).clamp(0.0, INTRO_SECONDS))
     }
 
-    /// Continue drawing through the final pose, then let the window idle.
+    /// Continue drawing through the folder-tile fade, then sleep until the intro settles.
     pub(crate) fn next_wake(&self, now: f64) -> Option<f64> {
         if self.reduced_motion.get() {
             return None;
         }
-        let remaining = INTRO_SECONDS - self.seconds(now);
-        (remaining > 0.0).then_some(remaining.min(1.0 / 60.0))
+        let elapsed = self.seconds(now);
+        let remaining = INTRO_SECONDS - elapsed;
+        if remaining <= 0.0 {
+            return None;
+        }
+        if elapsed >= FOLDER_FADE_SECONDS + 0.14 {
+            Some(remaining)
+        } else {
+            Some(remaining.min(1.0 / 60.0))
+        }
     }
 
     fn start_flight(&mut self, dock: Dock, now: f64) {

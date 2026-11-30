@@ -2429,7 +2429,8 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
             ),
         GlassSurface::Chrome,
         preferences,
-    );
+    )
+    .backdrop_blur(0.0);
     let mut kinds = Vec::new();
     for finding in &turn.findings {
         if !kinds.contains(&finding.source.kind) {
@@ -2600,7 +2601,8 @@ fn thinking_trace_view(
             ),
         GlassSurface::Chrome,
         preferences,
-    );
+    )
+    .backdrop_blur(0.0);
     let body = rune::col()
         .w_full()
         .min_w(0.0)
@@ -3767,6 +3769,7 @@ fn footer_layer(content: El, preferences: ViewPreferences) -> El {
         GlassSurface::Composer,
         preferences,
     )
+    .backdrop_blur(0.0)
 }
 
 pub(crate) fn assistant_tab_panel(

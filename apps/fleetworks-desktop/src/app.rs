@@ -1392,7 +1392,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             state.refresh_host_metrics();
             changed = true;
         }
-        tx.wake_after(Duration::from_secs(2));
+        tx.wake_after(Duration::from_secs_f64(
+            (state.host_metrics_refresh_at - now).max(1.0),
+        ));
     }
     if let Some(key) = state.reveal.take() {
         tx.scroll_into_view(key);
@@ -1751,17 +1753,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         format!("screen-{}", state.page.key())
     };
     let page_body = views::page(state, cx, &kit, &mut layers);
-    let floating_layer_open =
-        !layers.is_empty() || state.settings_open || state.inbox.open || state.commands.open;
-    let chrome = |el| {
-        let glass = material::glass(el, GlassSurface::Chrome, preferences);
-        if floating_layer_open {
-            // Leave Rune's limited backdrop slots available for the open overlay.
-            glass.backdrop_blur(0.0)
-        } else {
-            glass
-        }
-    };
+    // Static shell chrome sits over the solid `#060709` canvas, so skip Metal backdrop blur.
+    let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
     let page_transition = if state.setup_gateway {

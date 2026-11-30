@@ -205,60 +205,65 @@ pub(crate) fn display_size(window: Option<[f32; 2]>) -> [f32; 2] {
 
 /// The stationary vector layers below and above the moving core texture.
 fn layers() -> (Shape, Shape) {
-    let mut back = Shape::new();
-    // Obsidian crescent: coarse fractured facets under a polished glass edge, faint flecks.
-    back = back.fill(crescent(), theme::hex("#0A0C10"));
-    for facet in facets() {
-        let color = theme::hex("#07090C").mix(theme::hex("#323A46"), facet.tone.powf(2.0));
-        back = back.fill(facet.points.to_vec(), color).stroke_with(
-            facet.points.to_vec(),
-            true,
-            0.35,
-            LineCap::Butt,
-            theme::hex("#04060A").alpha(0.7),
-        );
-        if facet.lit {
-            back = back.line(
-                facet.points[0],
-                facet.points[1],
-                0.5,
+    static CACHE: OnceLock<(Shape, Shape)> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut back = Shape::new();
+            // Obsidian crescent: coarse fractured facets under a polished glass edge, faint flecks.
+            back = back.fill(crescent(), theme::hex("#0A0C10"));
+            for facet in facets() {
+                let color = theme::hex("#07090C").mix(theme::hex("#323A46"), facet.tone.powf(2.0));
+                back = back.fill(facet.points.to_vec(), color).stroke_with(
+                    facet.points.to_vec(),
+                    true,
+                    0.35,
+                    LineCap::Butt,
+                    theme::hex("#04060A").alpha(0.7),
+                );
+                if facet.lit {
+                    back = back.line(
+                        facet.points[0],
+                        facet.points[1],
+                        0.5,
+                        LineCap::Butt,
+                        theme::hex("#AEB8C8").alpha(0.38),
+                    );
+                }
+            }
+            back = back.stroke_with(
+                crescent(),
+                true,
+                1.0,
                 LineCap::Butt,
-                theme::hex("#AEB8C8").alpha(0.38),
+                theme::hex("#A8B2C0").alpha(0.62),
             );
-        }
-    }
-    back = back.stroke_with(
-        crescent(),
-        true,
-        1.0,
-        LineCap::Butt,
-        theme::hex("#A8B2C0").alpha(0.62),
-    );
-    for (n, fleck) in FLECKS.iter().enumerate() {
-        let (color, alpha) = if n < 3 {
-            ("#F0DDA8", 0.60)
-        } else {
-            ("#C9D2E0", 0.35)
-        };
-        back = back.fill(
-            circle(*fleck, FLECK_RADIUS, 6),
-            theme::hex(color).alpha(alpha),
-        );
-    }
+            for (n, fleck) in FLECKS.iter().enumerate() {
+                let (color, alpha) = if n < 3 {
+                    ("#F0DDA8", 0.60)
+                } else {
+                    ("#C9D2E0", 0.35)
+                };
+                back = back.fill(
+                    circle(*fleck, FLECK_RADIUS, 6),
+                    theme::hex(color).alpha(alpha),
+                );
+            }
 
-    // Over the sphere's photographic body: only a faint rim line, since the texture already
-    // carries the glass edge, its reflections and the molten flow.
-    let front = Shape::new().stroke_with(
-        circle(CORE, CORE_RADIUS - 0.5, 72),
-        true,
-        0.8,
-        LineCap::Butt,
-        theme::hex("#CFC5AA").alpha(0.30),
-    );
-    (
-        back.view_box(ENVELOPE[0], ENVELOPE[1]),
-        front.view_box(ENVELOPE[0], ENVELOPE[1]),
-    )
+            // Over the sphere's photographic body: only a faint rim line, since the texture already
+            // carries the glass edge, its reflections and the molten flow.
+            let front = Shape::new().stroke_with(
+                circle(CORE, CORE_RADIUS - 0.5, 72),
+                true,
+                0.8,
+                LineCap::Butt,
+                theme::hex("#CFC5AA").alpha(0.30),
+            );
+            (
+                back.view_box(ENVELOPE[0], ENVELOPE[1]),
+                front.view_box(ENVELOPE[0], ENVELOPE[1]),
+            )
+        })
+        .clone()
 }
 
 /// Draw the crescent, core and thin glass rim in a uniformly scaled envelope.
@@ -316,21 +321,76 @@ pub(crate) fn mark(height: f32) -> El {
         .label("Fleetworks")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn handoff_pose(seconds: f32, settle: f32) -> f32 {
     seconds * (1.0 - settle) + STILL_SECONDS * settle
 }
 
-/// Draw the selected pose in flight and settle the core texture into its rail pose.
-pub(crate) fn handoff(seconds: f32, settle: f32, width: f32, height: f32) -> El {
-    stack(handoff_pose(seconds, settle), width, height)
+/// Draw the mark in flight at its static pose while docking into the setup header or rail.
+pub(crate) fn handoff(_seconds: f32, _settle: f32, width: f32, height: f32) -> El {
+    stack(STILL_SECONDS, width, height)
 }
 
-/// The mark in the chooser or setup. Reduced Motion uses the same still as the rail.
-pub(crate) fn view(seconds: f32, animated: bool, width: f32, height: f32) -> El {
-    let seconds = if animated { seconds } else { STILL_SECONDS };
-    stack(seconds, width, height)
+/// The mark in the chooser or setup. Always renders the static pose.
+pub(crate) fn view(_seconds: f32, _animated: bool, width: f32, height: f32) -> El {
+    stack(STILL_SECONDS, width, height)
         .key("startup-orbit")
         .label("Fleetworks")
+}
+
+const NEBULA_WIDTH: u32 = 160;
+const NEBULA_HEIGHT: u32 = 100;
+
+fn build_nebula_rgba() -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((NEBULA_WIDTH * NEBULA_HEIGHT * 4) as usize);
+    let aspect = NEBULA_WIDTH as f32 / NEBULA_HEIGHT as f32;
+    for y in 0..NEBULA_HEIGHT {
+        let v = (y as f32 + 0.5) / NEBULA_HEIGHT as f32;
+        for x in 0..NEBULA_WIDTH {
+            let u = (x as f32 + 0.5) / NEBULA_WIDTH as f32;
+            let d_m = ((u - 0.64) * aspect).hypot(v - 0.36);
+            let t_m = (1.0 - d_m / 0.66).clamp(0.0, 1.0);
+            let a_m = 0.085 * t_m * t_m * (3.0 - 2.0 * t_m);
+
+            let d_c = ((u - 0.28) * aspect).hypot(v - 0.24);
+            let t_c = (1.0 - d_c / 0.60).clamp(0.0, 1.0);
+            let a_c = 0.050 * t_c * t_c * (3.0 - 2.0 * t_c);
+
+            let a_out = a_m + a_c * (1.0 - a_m);
+            if a_out <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let inv_a = 1.0 / a_out;
+            let w_m = a_m * inv_a;
+            let w_c = a_c * (1.0 - a_m) * inv_a;
+            // Molten gold #E5B869 (229, 184, 105) + cyan #24DCE3 (36, 220, 227) in straight RGBA.
+            let r = 229.0 * w_m + 36.0 * w_c;
+            let g = 184.0 * w_m + 220.0 * w_c;
+            let b = 105.0 * w_m + 227.0 * w_c;
+            // Deterministic ±0.5/255 dither prevents 8-bit alpha banding across the soft falloff.
+            let hash = rock::noise(x + y * NEBULA_WIDTH, 0, 71);
+            let dither = ((hash & 0xFFFF) as f32 / 65535.0) - 0.5;
+            let alpha_byte = (a_out * 255.0 + dither).round().clamp(0.0, 255.0) as u8;
+            if alpha_byte == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                rgba.push((r + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push((g + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push((b + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push(alpha_byte);
+            }
+        }
+    }
+    rgba
+}
+
+thread_local! {
+    static NEBULA_PIXELS: rune::Pixels = {
+        let pixels = rune::Pixels::new();
+        pixels.set(NEBULA_WIDTH, NEBULA_HEIGHT, build_nebula_rgba());
+        pixels
+    };
 }
 
 /// Deterministic sparse starfield in normalized `[0, 1]` viewport coordinates: `(x, y, radius, tint)`.
@@ -356,42 +416,16 @@ const SPACE_STARS: [(f32, f32, f32, u8); 18] = [
     (0.94, 0.78, 1.1, 2),
 ];
 
-/// Build the pure-vector, low-energy deep-space backdrop shape for Workstation Entry.
+/// Build the distant particle overlay for Workstation Entry and hero banners.
 ///
-/// Uses only soft concentric nebula discs, subtle accent drift dots, and a gently floating
-/// sparse starfield with zero fragment shaders and no resting wake loop once the intro settles.
+/// Uses only two subtle accent drift dots and a sparse starfield; the soft nebula glow is
+/// pre-baked once into [`NEBULA_PIXELS`] as a single GPU quad underneath.
 pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, height: f32) -> Shape {
     let w = width.max(1.0);
     let h = height.max(1.0);
     let t = if animated { seconds } else { STILL_SECONDS };
     let mut shape = Shape::new();
-
-    // Soft multi-step radial nebula washes (molten gold right-of-center + cool cyan upper-left).
-    // 16/14 ultra-low-alpha overlapping steps preserve the same total optical density while
-    // eliminating visible concentric step rings without fragment shaders.
-    let molten_center = [w * 0.64, h * 0.36];
-    let cyan_center = [w * 0.28, h * 0.24];
     let base_radius = w.min(h);
-    const MOLTEN_STEPS: usize = 16;
-    for step in 0..MOLTEN_STEPS {
-        let u = step as f32 / (MOLTEN_STEPS - 1) as f32;
-        let factor = 0.66 - 0.56 * u;
-        let alpha = 0.0030 + 0.0045 * u;
-        shape = shape.fill(
-            circle(molten_center, base_radius * factor, 48),
-            theme::hex(theme::MOLTEN_ACCENT).alpha(alpha),
-        );
-    }
-    const CYAN_STEPS: usize = 14;
-    for step in 0..CYAN_STEPS {
-        let u = step as f32 / (CYAN_STEPS - 1) as f32;
-        let factor = 0.60 - 0.48 * u;
-        let alpha = 0.0020 + 0.0024 * u;
-        shape = shape.fill(
-            circle(cyan_center, base_radius * factor, 44),
-            theme::hex(theme::ACCENT).alpha(alpha),
-        );
-    }
 
     // Two subtle accent drifting dots orbiting gently in open space (no hairline ring strokes).
     let orbit_center = [w * 0.50, h * 0.32];
@@ -453,13 +487,30 @@ pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, hei
 
 /// Render the low-energy deep-space backdrop behind Workstation Entry and hero banners.
 pub(crate) fn space_backdrop(seconds: f32, animated: bool, width: f32, height: f32) -> El {
-    canvas(space_backdrop_shape(seconds, animated, width, height))
-        .key("space-backdrop")
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
+    el().key("space-backdrop")
         .absolute(0.0, 0.0)
-        .size(width.max(1.0), height.max(1.0))
+        .w(w)
+        .h(h)
         .paint_order(-1)
         .inert()
         .a11y_hidden()
+        .child(
+            el().key("space-backdrop-nebula")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .pixels(&nebula)
+                .a11y_hidden(),
+        )
+        .child(
+            canvas(space_backdrop_shape(seconds, animated, w, h))
+                .key("space-backdrop-stars")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .a11y_hidden(),
+        )
 }
 
 #[cfg(test)]

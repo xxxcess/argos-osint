@@ -577,7 +577,8 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
             .child(composer),
         GlassSurface::Composer,
         preferences,
-    );
+    )
+    .backdrop_blur(0.0);
 
     let send = ActionButton::new("Send")
         .key("assistant-send")

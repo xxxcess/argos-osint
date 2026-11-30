@@ -56,7 +56,7 @@ const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
 const FLOATING_DRAWER_GAP: f32 = 12.0;
 const FLOATING_DRAWER_RADIUS: f32 = 16.0;
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
-const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 64.0;
+const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 94.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
@@ -1253,7 +1253,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
             .focus_ring(2.0, 2.0, kit.c.border_focus)
             .grow(1.0)
             .min_w(0.0)
-            .h(28.0)
+            .h(26.0)
             .radius(8.0)
             .center()
             .gap(5.0)
@@ -1636,7 +1636,7 @@ fn body(
         .key("inbox-header")
         .w_full()
         .px(14.0)
-        .py(8.0)
+        .py(6.0)
         .gap(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
         .child(
@@ -1719,7 +1719,7 @@ fn body(
                     stick_bottom: false,
                 })
                 .scroll_anchor()
-                .child(rows.padding(12.0));
+                .child(rows.px(12.0).py(8.0));
             let transcript = (state.inbox_qa_visible()
                 && !layout.transcript_collapsed
                 && !layout.popout_active)
@@ -1819,10 +1819,10 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         .expanded(expanded)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(44.0)
-        .px(12.0)
-        .py(10.0)
-        .gap(10.0)
+        .min_h(36.0)
+        .px(10.0)
+        .py(5.0)
+        .gap(8.0)
         .center_y()
         .radius(8.0)
         .hover(hover_fill)

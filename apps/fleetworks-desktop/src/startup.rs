@@ -323,8 +323,13 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     const TILE_WIDTH: f32 = 172.0;
     const GAP: f32 = 10.0;
     let available = (width - 32.0).max(20.0);
-    let columns = (((available + GAP) / (TILE_WIDTH + GAP)).floor() as usize).clamp(1, 4);
-    let tile_width = TILE_WIDTH.min(available);
+    let min_tile_width = if state.startup.reentry {
+        144.0
+    } else {
+        TILE_WIDTH
+    };
+    let columns = (((available + GAP) / (min_tile_width + GAP)).floor() as usize).clamp(1, 4);
+    let tile_width = ((available + GAP) / columns as f32 - GAP).min(TILE_WIDTH);
     let can_select = state.can_choose_startup_destination();
     let targets = state.embedded_targets();
     let choices: Vec<_> = targets
@@ -1598,7 +1603,7 @@ mod tests {
         let mut runtime = rune::Runtime::new(
             state,
             crate::app::view,
-            (1280.0, 800.0),
+            (640.0, 480.0),
             rune::Env {
                 system_dark: true,
                 scale: 1.0,
@@ -1612,7 +1617,15 @@ mod tests {
             runtime.frame(time);
             click(&mut runtime, opener);
             runtime.frame(time + 0.1);
-            assert!(runtime.find(STOP_EMBEDDED).is_some());
+            let stop = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(STOP_EMBEDDED))
+                .expect("Stop Embedded avatar");
+            assert_eq!(
+                stop.rect, stop.visible,
+                "the power action fits at minimum size"
+            );
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some(LOCAL) && element.focused && !element.exiting
             }));

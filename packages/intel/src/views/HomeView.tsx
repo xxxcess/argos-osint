@@ -1,7 +1,13 @@
 "use client";
 import React, { useState } from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
-import { FleetworksMark, glassProps } from "@argos/ui";
+import {
+  FleetworksMark,
+  RockTexture,
+  actionIntents,
+  glassProps,
+  textureOpacity,
+} from "@argos/ui";
 import { Globe } from "./desk-ui";
 import { intelColors as c, intelRadius, intelType } from "../shell/intel-theme";
 import { intelFonts } from "../shell/intel-fonts";
@@ -49,9 +55,19 @@ export function HomeView({ onOpen }: { onOpen: () => void }) {
             <View
               style={[
                 s.primaryCta,
-                (hovered || focused) && s.primaryCtaHover,
+                (hovered || focused) && !pressed && s.primaryCtaHover,
+                pressed && s.primaryCtaPressed,
               ]}
             >
+              <RockTexture
+                opacity={
+                  pressed
+                    ? textureOpacity.pressed
+                    : hovered || focused
+                      ? textureOpacity.hover
+                      : textureOpacity.rest
+                }
+              />
               <Text style={s.primaryCtaText}>Open Bulletin</Text>
             </View>
 
@@ -113,17 +129,25 @@ const s = StyleSheet.create({
     maxWidth: 360,
   },
   primaryCta: {
+    position: "relative",
+    overflow: "hidden",
     marginTop: 4,
     paddingHorizontal: 22,
     paddingVertical: 10,
     borderRadius: 10,
-    backgroundColor: "#10262C",
+    backgroundColor: actionIntents.submit.rest,
     borderWidth: 1,
     borderColor: "rgba(36, 220, 227, 0.45)",
+    boxShadow:
+      "inset 0 1px 0 var(--fleetworks-specular-rim, rgba(213, 220, 229, 0.2))",
   },
   primaryCtaHover: {
-    backgroundColor: "#14323A",
+    backgroundColor: actionIntents.submit.hover,
     borderColor: "rgba(36, 220, 227, 0.72)",
+  },
+  primaryCtaPressed: {
+    backgroundColor: actionIntents.submit.pressed,
+    borderColor: "rgba(36, 220, 227, 0.6)",
   },
   primaryCtaText: {
     fontFamily: intelFonts.body,

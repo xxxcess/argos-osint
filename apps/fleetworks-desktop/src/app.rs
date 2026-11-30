@@ -1644,48 +1644,67 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    if !state.setup_gateway && state.connected() && state.page != Page::Workstation {
-        let scope_bar = rune::row()
-            .w_full()
-            .px(20.0)
-            .py(10.0)
-            .gap(10.0)
-            .center_y()
-            .child(
-                rune::text(scope)
-                    .key("resource-scope")
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.text_accent),
-            )
-            .child(rune::spacer());
-        // Connection health never changes with request activity. A reserved slot holds a small
-        // spinner while any read is in flight, so the pill and the bar keep their size.
-        let activity = if any_busy {
-            rune_kit::Spinner::new()
-                .size(13.0)
-                .color(theme::hex(theme::TEXT_MUTED))
-                .build(&kit)
-        } else {
-            rune::el()
-        };
-        let scope_bar = scope_bar
-            .child(
+    let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0);
+    if !state.setup_gateway && state.connected() {
+        if state.page != Page::Workstation {
+            let mut scope_bar = rune::row()
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    rune::text(scope)
+                        .key("resource-scope")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_accent),
+                )
+                .child(rune::spacer());
+            if show_route_tabs {
+                scope_bar = scope_bar
+                    .child(floating_route_tabs(state, &kit, preferences))
+                    .child(rune::spacer());
+            }
+            // Connection health never changes with request activity. A reserved slot holds a small
+            // spinner while any read is in flight, so the pill and the bar keep their size.
+            let activity = if any_busy {
+                rune_kit::Spinner::new()
+                    .size(13.0)
+                    .color(theme::hex(theme::TEXT_MUTED))
+                    .build(&kit)
+            } else {
+                rune::el()
+            };
+            let scope_bar = scope_bar
+                .child(
+                    rune::row()
+                        .key("activity-slot")
+                        .w(13.0)
+                        .h(13.0)
+                        .a11y_hidden()
+                        .child(activity),
+                )
+                .child(ui_components::status_pill(
+                    "Online",
+                    None,
+                    connection_tone,
+                    &kit,
+                ));
+            content = content.child(
+                material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
+            );
+        } else if show_route_tabs {
+            content = content.child(
                 rune::row()
-                    .key("activity-slot")
-                    .w(13.0)
-                    .h(13.0)
-                    .a11y_hidden()
-                    .child(activity),
-            )
-            .child(ui_components::status_pill(
-                "Online",
-                None,
-                connection_tone,
-                &kit,
-            ));
-        content = content.child(
-            material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
-        );
+                    .key("workstation-route-tabs-bar")
+                    .w_full()
+                    .px(20.0)
+                    .py(10.0)
+                    .justify_center()
+                    .center_y()
+                    .child(floating_route_tabs(state, &kit, preferences)),
+            );
+        }
     }
 
     let screen_key = if state.setup_gateway {
@@ -2008,6 +2027,89 @@ fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
         }
         strip
     }
+}
+
+fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
+    const DESTINATIONS: [(&str, Page); 6] = [
+        ("Status", Page::Workstation),
+        ("Data", Page::Brain),
+        ("Tool Box", Page::Tools),
+        ("Vault", Page::Vault),
+        ("Roles", Page::Models),
+        ("Jobs & Logs", Page::Jobs),
+    ];
+
+    let mut pill = rune::row()
+        .key("floating-route-tabs")
+        .role("tablist")
+        .label("Primary destinations")
+        .px(4.0)
+        .py(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(12.0);
+
+    for (label, page) in DESTINATIONS {
+        let active = !state.setup_gateway
+            && if page == Page::Workstation {
+                matches!(
+                    state.page,
+                    Page::Workstation | Page::Profile | Page::Workspaces
+                )
+            } else {
+                state.page == page
+            };
+        let tab = rune::row()
+            .key(format!("top-tab-{}", page.key()))
+            .role("tab")
+            .label(label)
+            .focusable(true)
+            .focus_selected(active)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .px(10.0)
+            .py(5.0)
+            .radius(8.0)
+            .center()
+            .fill(if active {
+                theme::hex(theme::MOLTEN_SELECTION)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(if active {
+                theme::hex(theme::MOLTEN_SELECTION)
+            } else {
+                kit.c.layer_02
+            })
+            .on_press(move |state: &mut State| state.navigate(page))
+            .on_key(move |state: &mut State, event, tx| {
+                let activate =
+                    event.key == Key::Enter || matches!(&event.key, Key::Text(text) if text == " ");
+                if activate && event.mods == rune::Mods::default() {
+                    if !tx.key_repeat() {
+                        state.navigate(page);
+                    }
+                    return true;
+                }
+                false
+            })
+            .child(
+                rune::text(label)
+                    .font(if active {
+                        kit.ty.small_medium
+                    } else {
+                        kit.ty.small
+                    })
+                    .color(if active {
+                        theme::hex(theme::MOLTEN_ACCENT)
+                    } else {
+                        kit.c.text_muted
+                    })
+                    .a11y_hidden(),
+            );
+        pill = pill.child(tab);
+    }
+
+    material::glass(pill, GlassSurface::Control, preferences)
 }
 
 fn workstation_home(

@@ -32,7 +32,6 @@ use crate::icons;
 use crate::local_backend::assess_local_capabilities;
 use crate::local_backend::BinaryDiscoveryStatus;
 use crate::material;
-use crate::material::GlassSurface;
 use crate::material::MetalFinish;
 use crate::orbit;
 use crate::pairing::PairingFailure;
@@ -1032,13 +1031,13 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    let [bg_width, bg_height] = cx.layout_size("page-content").unwrap_or([1180.0, 780.0]);
 
     let mut body = rune::col()
         .key("workstation-status-content")
         .role("region")
         .label("Workstation Status")
-        .gap(12.0)
-        .child(workstation_hero_banner(state, cx, preferences, kit));
+        .gap(12.0);
     if state.connected() {
         if state.registration.context.is_none() {
             if state.can_register() {
@@ -1100,7 +1099,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         kit,
     ));
 
-    scroll(
+    let scroller = scroll(
         body.child(
             rune::col()
                 .key("workstation-diagnostics")
@@ -1123,151 +1122,15 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 ),
         ),
         "workstation-body",
-    )
-}
+    );
 
-fn workstation_hero_banner(
-    state: &State,
-    cx: &Cx<State>,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let banner_width = cx
-        .layout_size("page-content")
-        .map(|size| (size[0] - 32.0).max(280.0))
-        .unwrap_or(760.0);
-    let compact = banner_width < 640.0;
-    let backend_label = if state.is_local_backend() {
-        "Embedded Companion"
-    } else {
-        "Distributed Gateway"
-    };
-    let (status_label, status_tone) = match &state.connection.status {
-        ConnectionStatus::Connected => ("Online", StatusTone::Ok),
-        ConnectionStatus::Connecting => ("Connecting", StatusTone::Warn),
-        ConnectionStatus::Failed(_) => ("Offline", StatusTone::Err),
-        ConnectionStatus::Disconnected => ("Disconnected", StatusTone::Neutral),
-    };
-    let subtitle = if state.connected() {
-        "Local store and workstation services."
-    } else {
-        "Connect Embedded or Distributed to begin."
-    };
-
-    let quick_card = |key: &'static str,
-                      tag: &'static str,
-                      title: &'static str,
-                      page: Page,
-                      tone: StatusTone| {
-        let card = rune::col()
-            .key(key)
-            .role("button")
-            .label(title)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .grow(1.0)
-            .min_w(140.0)
-            .px(12.0)
-            .py(10.0)
-            .gap(4.0)
-            .radius(10.0)
-            .hover(theme::hex(theme::SURFACE_ELEVATED))
-            .on_press(move |state: &mut State| state.navigate(page))
-            .child(
-                rune::text(tag)
-                    .font(kit.ty.text_xsmall_medium)
-                    .color(tone.fg()),
-            )
-            .child(
-                rune::text(title)
-                    .font(kit.ty.body_medium)
-                    .color(kit.c.text_base),
-            );
-        material::glass(card, GlassSurface::Control, preferences)
-    };
-
-    let header_row = rune::row()
+    rune::col()
         .w_full()
-        .gap(16.0)
-        .center_y()
-        .child(
-            rune::col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(6.0)
-                .child(
-                    rune::row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            rune::text(backend_label)
-                                .font(kit.ty.text_xsmall_medium)
-                                .color(theme::hex(theme::MOLTEN_ACCENT)),
-                        )
-                        .child(ui_components::status_pill(
-                            status_label,
-                            None,
-                            status_tone,
-                            kit,
-                        )),
-                )
-                .child(heading("Workstation Hub", kit))
-                .child(
-                    rune::text(subtitle)
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .children((!compact).then(|| orbit::mark(72.0).key("workstation-hero-mark").a11y_hidden()));
-
-    let mut content = rune::col()
-        .key("workstation-hero")
-        .w_full()
-        .px(18.0)
-        .py(16.0)
-        .gap(14.0)
-        .radius(14.0)
-        .clip_rounded(14.0)
-        .child(orbit::space_backdrop(
-            0.0,
-            false,
-            banner_width,
-            if compact { 150.0 } else { 190.0 },
-        ))
-        .child(header_row);
-
-    if state.connected() && !compact {
-        content = content.child(
-            rune::row()
-                .key("workstation-quick-cards")
-                .w_full()
-                .gap(10.0)
-                .child(quick_card(
-                    "workstation-quick-data",
-                    "DATA",
-                    "Actors & Articles",
-                    Page::Brain,
-                    StatusTone::Neutral,
-                ))
-                .child(quick_card(
-                    "workstation-quick-tools",
-                    "TOOL BOX",
-                    "Tools",
-                    Page::Tools,
-                    StatusTone::Neutral,
-                ))
-                .child(quick_card(
-                    "workstation-quick-jobs",
-                    "JOBS & LOGS",
-                    "Queue & Logs",
-                    Page::Jobs,
-                    StatusTone::Neutral,
-                )),
-        );
-    }
-
-    material::glass(content, GlassSurface::Panel, preferences).backdrop_blur(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .clip()
+        .child(orbit::space_backdrop(0.0, false, bg_width, bg_height).paint_order(-1))
+        .child(scroller)
 }
 
 fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

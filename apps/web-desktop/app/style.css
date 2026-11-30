@@ -477,25 +477,30 @@ select {
 /* Low-energy deep-space ambient backdrop for Intel Web Home and Connect entry. */
 #intel-home,
 #intel-connect-page {
+  background-color: #060709;
   background-image:
     radial-gradient(
-      circle at 70% 42%,
-      rgba(229, 184, 105, 0.12) 0%,
-      rgba(168, 125, 87, 0.04) 28%,
-      transparent 58%
+      ellipse 56% 52% at 68% 40%,
+      rgba(229, 184, 105, 0.11) 0%,
+      rgba(196, 148, 86, 0.055) 26%,
+      rgba(168, 125, 87, 0.018) 48%,
+      rgba(229, 184, 105, 0) 70%
     ),
     radial-gradient(
-      circle at 26% 24%,
-      rgba(36, 220, 227, 0.09) 0%,
-      transparent 48%
+      ellipse 50% 48% at 24% 26%,
+      rgba(36, 220, 227, 0.085) 0%,
+      rgba(36, 220, 227, 0.032) 32%,
+      rgba(36, 220, 227, 0) 64%
     ),
     radial-gradient(
-      circle at 78% 82%,
-      rgba(186, 119, 242, 0.06) 0%,
-      transparent 45%
+      ellipse 46% 44% at 76% 80%,
+      rgba(186, 119, 242, 0.055) 0%,
+      rgba(186, 119, 242, 0.018) 34%,
+      rgba(186, 119, 242, 0) 62%
     );
+  background-repeat: no-repeat;
 }
-@media (prefers-reduced-transparency: reduce) {
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
   #intel-home,
   #intel-connect-page {
     background-image: none;

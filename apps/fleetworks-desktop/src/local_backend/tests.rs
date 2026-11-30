@@ -424,7 +424,7 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         clock += 1.0 / 60.0;
         runtime.frame(clock);
         let (x, y) = runtime.find(key).expect("visible Workstation control");
-        let [left, top, width, height] = runtime
+        let ([left, top, width, height], _) = runtime
             .presented("workstation-body")
             .expect("Workstation scroll viewport");
         assert!(

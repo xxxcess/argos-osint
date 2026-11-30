@@ -113,7 +113,7 @@ const s = StyleSheet.create({
     gap: 14,
   },
   tile: {
-    ...StyleSheet.absoluteFillObject,
+    ...StyleSheet.absoluteFill,
     borderRadius: intelRadius.card,
     borderWidth: 1,
     borderColor: c.borderStrong,

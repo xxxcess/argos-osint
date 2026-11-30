@@ -103,8 +103,8 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
             );
             for (key, rect) in &anchors {
                 assert_eq!(
-                    runtime.presented(key).as_ref(),
-                    Some(rect),
+                    runtime.presented(key).map(|(bounds, _)| bounds),
+                    Some(*rect),
                     "{key} moved on {page:?}"
                 );
             }

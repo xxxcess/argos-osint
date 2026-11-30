@@ -1646,34 +1646,65 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.0);
     let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0);
     if !state.setup_gateway && state.connected() {
-        if state.page != Page::Workstation {
-            let mut scope_bar = rune::row().w_full().px(20.0).py(10.0).gap(10.0).center_y();
-            if show_route_tabs {
-                scope_bar = scope_bar
-                    .child(rune::spacer())
-                    .child(floating_route_tabs(state, &kit, preferences))
-                    .child(rune::spacer());
-            } else {
-                scope_bar = scope_bar
-                    .child(
-                        rune::text(scope)
-                            .key("resource-scope")
-                            .font(kit.ty.small_medium)
-                            .color(kit.c.text_accent),
-                    )
-                    .child(rune::spacer());
+        // Connection health never changes with request activity. A reserved slot holds a small
+        // spinner while any read is in flight, so the pill and the bar keep their size.
+        let activity = if any_busy {
+            rune_kit::Spinner::new()
+                .size(13.0)
+                .color(theme::hex(theme::TEXT_MUTED))
+                .build(&kit)
+        } else {
+            rune::el()
+        };
+        if show_route_tabs {
+            // Keep the centered floating route tabs mathematically fixed across every page
+            // (0px horizontal/vertical jitter) by pinning the right status cluster independently.
+            let mut top_band = rune::el().key("route-tabs-bar").w_full().h(48.0).child(
+                rune::row()
+                    .w_full()
+                    .h_full()
+                    .px(20.0)
+                    .justify_center()
+                    .center_y()
+                    .child(floating_route_tabs(state, &kit, preferences)),
+            );
+            if state.page != Page::Workstation {
+                top_band = top_band.child(
+                    rune::row()
+                        .pin(None, Some(0.0), Some(20.0), Some(0.0))
+                        .gap(10.0)
+                        .center_y()
+                        .child(
+                            rune::row()
+                                .key("activity-slot")
+                                .w(13.0)
+                                .h(13.0)
+                                .a11y_hidden()
+                                .child(activity),
+                        )
+                        .child(ui_components::status_pill(
+                            "Online",
+                            None,
+                            connection_tone,
+                            &kit,
+                        )),
+                );
             }
-            // Connection health never changes with request activity. A reserved slot holds a small
-            // spinner while any read is in flight, so the pill and the bar keep their size.
-            let activity = if any_busy {
-                rune_kit::Spinner::new()
-                    .size(13.0)
-                    .color(theme::hex(theme::TEXT_MUTED))
-                    .build(&kit)
-            } else {
-                rune::el()
-            };
-            let scope_bar = scope_bar
+            content = content.child(top_band);
+        } else if state.page != Page::Workstation {
+            let scope_bar = rune::row()
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    rune::text(scope)
+                        .key("resource-scope")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_accent),
+                )
+                .child(rune::spacer())
                 .child(
                     rune::row()
                         .key("activity-slot")
@@ -1690,17 +1721,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 ));
             content = content.child(
                 material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
-            );
-        } else if show_route_tabs {
-            content = content.child(
-                rune::row()
-                    .key("workstation-route-tabs-bar")
-                    .w_full()
-                    .px(20.0)
-                    .py(10.0)
-                    .justify_center()
-                    .center_y()
-                    .child(floating_route_tabs(state, &kit, preferences)),
             );
         }
     }

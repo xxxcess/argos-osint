@@ -110,9 +110,9 @@ pub(crate) fn glass_recipe(
             rim_alpha: 0.16,
         },
         GlassSurface::Overlay => GlassRecipe {
-            alpha: 0.88,
+            alpha: 0.82,
             blur: 16.0,
-            rim_alpha: 0.20,
+            rim_alpha: 0.22,
         },
     })
 }

@@ -31,7 +31,7 @@ At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to 
 | Flag | Build source |
 | --- | --- |
 | `--nightly` | Fetch and build the latest `origin/nightly`. |
-| `--pr 78` | Build the exact head of open PR #78 against `nightly`. |
+| `--pr 78` | Build the exact head of open PR #78. The PR can target `nightly` directly or the branch of one open PR in this repository that targets `nightly`. |
 | `--commit <sha>` | Build a Git commit. Supply the full SHA if the commit is unavailable locally. |
 | `--source-dir .` | Build the current checkout, including uncommitted edits. You can also point to another worktree of the same repository. |
 

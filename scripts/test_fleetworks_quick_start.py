@@ -539,6 +539,26 @@ class BuildSelectionTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed while fetching"):
                 launcher.build_revision(shared, "#78")
 
+    def test_stacked_pr_rejects_ineligible_parents_before_fetching(self):
+        repo = {"full_name": launcher.REPO}
+        branch = {"ref": "feat/parent", "repo": repo}
+        child = {"number": 81, "state": "open", "base": branch, "head": {"sha": "b" * 40}}
+        parent = {"state": "open", "head": branch, "base": {"ref": "nightly", "repo": repo}}
+        cases = {
+            "missing": [],
+            "closed": [{**parent, "state": "closed"}],
+            "another level": [{**parent, "base": {"ref": "feat/grandparent", "repo": repo}}],
+            "different branch": [{**parent, "head": {**branch, "ref": "feat/other"}}],
+            "fork": [{**parent, "head": {**branch, "repo": {"full_name": "fork/argos-osint"}}}],
+            "deleted fork": [{**parent, "head": {**branch, "repo": None}}],
+        }
+        for label, parents in cases.items():
+            with self.subTest(label=label), patch.object(launcher, "gh_json", side_effect=[child, parents]), \
+                    patch.object(launcher, "fetch_build_revision") as fetch:
+                with self.assertRaisesRegex(ValueError, "head branch of an open PR targeting nightly"):
+                    launcher.build_revision(Path("/repo"), "#81")
+                fetch.assert_not_called()
+
     def test_switches_build_worktree_and_keeps_editing_checkout(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory).resolve()
@@ -554,6 +574,7 @@ class BuildSelectionTest(unittest.TestCase):
             git(repository, "config", "commit.gpgsign", "false")
             git(repository, "config", "core.hooksPath", "/dev/null")
             git(repository, "remote", "add", "origin", str(origin))
+            git(repository, "config", f"url.{origin.as_uri()}.insteadOf", f"https://github.com/{launcher.REPO}.git")
             content = repository / "source.txt"
             content.write_text("nightly")
             git(repository, "add", "source.txt")
@@ -564,7 +585,13 @@ class BuildSelectionTest(unittest.TestCase):
             content.write_text("selected commit")
             git(repository, "commit", "--quiet", "-am", "selected")
             selected = git(repository, "rev-parse", "HEAD")
+            git(repository, "push", "--quiet", "origin", f"{selected}:refs/pull/81/head")
             content.write_text("in-progress edits")
+
+            repo = {"full_name": launcher.REPO}
+            branch = {"ref": "feat/assistant+bench#parent", "repo": repo}
+            child = {"number": 81, "state": "open", "base": branch, "head": {"sha": selected}}
+            parent = {"state": "open", "head": branch, "base": {"ref": "nightly", "repo": repo}}
 
             with patch.object(launcher, "ROOT", repository):
                 self.assertFalse(launcher.build_inputs_match(nightly, checkout_revision=selected))
@@ -577,12 +604,19 @@ class BuildSelectionTest(unittest.TestCase):
                 self.assertEqual(launcher.checkout_build_source(repository, "nightly"), checkout)
                 self.assertEqual(git(checkout, "rev-parse", "HEAD"), nightly)
                 self.assertEqual((checkout / "source.txt").read_text(), "nightly")
+                with patch.object(launcher, "gh_json", side_effect=[child, [parent]]) as gh:
+                    self.assertEqual(launcher.checkout_build_source(repository, "#81"), checkout)
+                self.assertEqual(gh.call_args.args, (
+                    "pulls?state=open&base=nightly&head=xxxcess%3Afeat%2Fassistant%2Bbench%23parent",
+                ))
+                self.assertEqual(git(checkout, "rev-parse", "HEAD"), selected)
+                self.assertEqual((checkout / "source.txt").read_text(), "selected commit")
                 self.assertEqual(git(repository, "rev-parse", "--abbrev-ref", "HEAD"), "editing")
                 self.assertEqual(content.read_text(), "in-progress edits")
 
                 (checkout / "source.txt").write_text("worktree edit")
                 with self.assertRaisesRegex(ValueError, "worktree has local changes"):
-                    launcher.checkout_build_source(repository, selected)
+                    launcher.checkout_build_source(repository, "nightly")
                 self.assertEqual((checkout / "source.txt").read_text(), "worktree edit")
 
 

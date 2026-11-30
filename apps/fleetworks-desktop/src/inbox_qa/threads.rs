@@ -35,6 +35,11 @@ use crate::connection::GatewayEffects;
 use crate::connection::RequestTask;
 use crate::icons;
 use crate::inbox;
+use crate::material;
+use crate::material::MetalFinish;
+use crate::theme;
+use crate::theme::StatusTone;
+use crate::ui_components::ActionButton;
 use crate::State;
 
 pub(super) const THREAD_TOGGLE: &str = "inbox-qa-threads-toggle";
@@ -878,20 +883,36 @@ pub(super) fn library(state: &State, kit: &Kit, preferences: ViewPreferences) ->
         .label("Chat threads")
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
+        .gap(6.0)
         .children(threads.delete_error.map(|message| {
             hint(message, kit)
                 .key("inbox-qa-thread-delete-error")
                 .role("alert")
                 .live_region(LiveRegion::Polite)
         }))
-        .child(thread_row(&general, GENERAL_TITLE, None, state, kit))
+        .child(thread_row(
+            &general,
+            GENERAL_TITLE,
+            None,
+            state,
+            kit,
+            preferences,
+        ))
         .children(
             threads
                 .entries
                 .iter()
                 .filter(|entry| entry.scope != general)
-                .map(|entry| thread_row(&entry.scope, &entry.title, Some(entry), state, kit)),
+                .map(|entry| {
+                    thread_row(
+                        &entry.scope,
+                        &entry.title,
+                        Some(entry),
+                        state,
+                        kit,
+                        preferences,
+                    )
+                }),
         )
         .children(
             (threads.list_read == ReadState::Failed)
@@ -928,6 +949,7 @@ fn thread_row(
     entry: Option<&QaThread>,
     state: &State,
     kit: &Kit,
+    preferences: ViewPreferences,
 ) -> El {
     let Some(key) = thread_row_key(scope) else {
         return rune::row().a11y_hidden();
@@ -944,10 +966,24 @@ fn thread_row(
         rune::icon(&icons::ARROW_LEFT, 14.0)
             .key(format!("{key}-current-arrow"))
             .rotate(std::f32::consts::PI)
-            .color(kit.c.text_accent)
+            .color(theme::hex(theme::ACCENT))
     } else {
         rune::icon(glyph, 14.0).color(kit.c.icon_muted)
     };
+    let active_pill = selected.then(|| {
+        rune::row()
+            .px(6.0)
+            .py(2.0)
+            .radius(999.0)
+            .fill(StatusTone::Accent.bg())
+            .border(1.0, StatusTone::Accent.border())
+            .a11y_hidden()
+            .child(
+                rune::text("Active")
+                    .font(kit.ty.text_xsmall_medium)
+                    .color(StatusTone::Accent.fg()),
+            )
+    });
     let target = scope.clone();
     let selection = rune::row()
         .key(key.clone())
@@ -955,15 +991,15 @@ fn thread_row(
         .label(title.to_owned())
         .description(if selected { "Current thread" } else { "" })
         .focusable(true)
-        .focus_ring(2.0, 2.0, crate::theme::hex(crate::theme::ACCENT_HIGHLIGHT))
-        .hover(crate::theme::hex(crate::theme::SURFACE_ELEVATED))
-        .min_h(34.0)
+        .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+        .hover(theme::hex(theme::SURFACE_ELEVATED))
+        .min_h(38.0)
         .grow(1.0)
         .min_w(0.0)
         .center_y()
-        .px(8.0)
-        .gap(7.0)
-        .radius(6.0)
+        .px(10.0)
+        .gap(8.0)
+        .radius(10.0)
         .on_press_tx(move |state: &mut State, tx| state.select_listed_inbox_thread(&target, tx))
         .child(leading.a11y_hidden())
         .child(
@@ -974,8 +1010,34 @@ fn thread_row(
                 .min_w(0.0)
                 .truncate()
                 .a11y_hidden(),
-        );
-    rune::row()
+        )
+        .children(active_pill);
+    let selection = if selected {
+        let (fill, border) = if preferences.matte() {
+            (
+                theme::hex(theme::SELECTION_SURFACE),
+                theme::hex(theme::ACCENT_DEEP),
+            )
+        } else {
+            (
+                theme::hex(theme::SELECTION_SURFACE).alpha(0.84),
+                theme::hex(theme::ACCENT).alpha(0.42),
+            )
+        };
+        selection.fill(fill).border(1.0, border)
+    } else {
+        material::glass_panel(selection, preferences)
+    };
+    let delete_target = entry
+        .filter(|entry| entry.updated_at > 0 && state.can_delete_inbox_thread(scope))
+        .map(DeleteTarget::from_thread);
+    let confirming = delete_target
+        .as_ref()
+        .is_some_and(|target| threads.confirming_delete.as_ref() == Some(target));
+    let deleting = delete_target
+        .as_ref()
+        .is_some_and(|target| threads.is_deleting(&target.scope));
+    let row = rune::row()
         .key(format!("{key}-row"))
         .w_full()
         .min_w(0.0)
@@ -983,17 +1045,111 @@ fn thread_row(
         .gap(6.0)
         .child(selection)
         .children(
-            entry
-                .filter(|entry| entry.updated_at > 0 && state.can_delete_inbox_thread(scope))
-                .map(|entry| {
-                    delete_thread_button(
-                        &key,
-                        title,
-                        DeleteTarget::from_thread(entry),
-                        threads,
-                        kit,
-                    )
-                }),
+            delete_target
+                .as_ref()
+                .filter(|_| !confirming || deleting)
+                .map(|target| delete_thread_button(&key, title, target.clone(), threads, kit)),
+        );
+    if confirming && !deleting {
+        if let Some(target) = delete_target {
+            return rune::col().w_full().min_w(0.0).gap(6.0).child(row).child(
+                delete_confirmation_card(&key, title, target, threads, kit, preferences),
+            );
+        }
+    }
+    row
+}
+
+fn delete_confirmation_card(
+    row: &str,
+    title: &str,
+    target: DeleteTarget,
+    threads: &Threads,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let disabled = threads.deleting.is_some();
+    let delete_key = format!("{row}-delete");
+    let confirm_key = format!("{delete_key}-confirm");
+    let (fill, border) = if preferences.matte() {
+        (
+            theme::hex(theme::STATUS_ERR_BG),
+            theme::hex(theme::STATUS_ERR_BORDER),
+        )
+    } else {
+        (
+            theme::hex(theme::STATUS_ERR_BG).alpha(0.86),
+            theme::hex(theme::STATUS_ERR).alpha(0.38),
+        )
+    };
+    let cancel = ActionButton::new("Cancel")
+        .key(format!("{delete_key}-cancel"))
+        .finish(MetalFinish::Gunmetal)
+        .disabled(disabled)
+        .on_press_tx(|state: &mut State, tx| {
+            state.dismiss_inbox_thread_delete_confirmation(tx);
+        })
+        .build(kit, preferences, None);
+    let ink = if disabled {
+        theme::hex(theme::TEXT_DISABLED)
+    } else {
+        material::finish_ink(MetalFinish::FracturedDanger)
+    };
+    let confirm_content = rune::row()
+        .role("button")
+        .label(format!("Confirm delete thread: {title}"))
+        .h(32.0)
+        .px(14.0)
+        .gap(6.0)
+        .center()
+        .focusable(!disabled)
+        .disabled(disabled)
+        .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+        .child(
+            rune::text("delete")
+                .key(confirm_key)
+                .font(kit.ty.ui_medium)
+                .color(ink),
+        );
+    let tiles = material::texture_tiles(Some(&delete_key));
+    let mut confirm = material::apply_liquid_metal(
+        confirm_content,
+        MetalFinish::FracturedDanger,
+        disabled,
+        false,
+        preferences,
+        None,
+        tiles,
+    )
+    .key(delete_key);
+    if !disabled {
+        confirm = confirm.on_press_tx(move |state: &mut State, tx| {
+            state.handle_thread_delete(target.clone(), tx)
+        });
+    }
+    rune::col()
+        .key(format!("{row}-delete-card"))
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(12.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(
+            rune::text(format!("Delete \"{title}\" and its conversation?"))
+                .font(kit.ty.small.lh(16.0))
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .wrap(),
+        )
+        .child(
+            rune::row()
+                .w_full()
+                .justify_end()
+                .center_y()
+                .gap(8.0)
+                .child(cancel)
+                .child(confirm),
         )
 }
 
@@ -1005,27 +1161,13 @@ fn delete_thread_button(
     kit: &Kit,
 ) -> El {
     let deleting = threads.is_deleting(&target.scope);
-    let confirming = threads.confirming_delete.as_ref() == Some(&target);
     let disabled = threads.deleting.is_some();
     let key = format!("{row}-delete");
-    if confirming || deleting {
-        let (label, text) = if deleting {
-            (format!("Deleting thread: {title}"), "Deleting…")
-        } else {
-            (format!("Confirm delete thread: {title}"), "delete")
-        };
-        let caption = confirming.then(|| format!("{key}-confirm"));
-        rune_kit::Button::new(label)
+    if deleting {
+        rune_kit::Button::new(format!("Deleting thread: {title}"))
             .variant(rune_kit::ButtonVariant::Danger)
             .control_size(ControlSize::Regular)
-            .label_with(move |font, ink| {
-                let text = rune::text(text).font(font).color(ink);
-                if let Some(key) = caption {
-                    text.key(key)
-                } else {
-                    text
-                }
-            })
+            .label_with(move |font, ink| rune::text("Deleting…").font(font).color(ink))
             .disabled(disabled)
             .on_press_tx(move |state: &mut State, tx| {
                 state.handle_thread_delete(target.clone(), tx)

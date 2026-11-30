@@ -12,6 +12,7 @@ use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::State;
 use crate::material;
+use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components;
 
@@ -117,7 +118,9 @@ pub(crate) fn embedded_content(
     let mut list = list(
         "startup-wiring-health-checklist",
         "Workstation health checks",
-    );
+    )
+    .gap(6.0);
+    let mut first = true;
     for (id, title) in [
         (ReadinessCheckId::Gateway, "Gateway"),
         (ReadinessCheckId::Datastore, "Datastore"),
@@ -142,6 +145,16 @@ pub(crate) fn embedded_content(
             Some(check) if check.state == ReadinessState::Ready => CheckStatus::LastReady,
             _ => missing,
         };
+        if !first {
+            list = list.child(
+                rune::el()
+                    .w_full()
+                    .h(1.0)
+                    .fill(theme::hex(theme::BORDER_SUBTLE).with_alpha(0.45))
+                    .a11y_hidden(),
+            );
+        }
+        first = false;
         list = list.child(row(
             &format!("startup-wiring-health-check-{}", id.as_str()),
             title,

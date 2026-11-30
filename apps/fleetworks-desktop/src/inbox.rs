@@ -1106,7 +1106,7 @@ fn body(
         .build(kit)
         .key("inbox-filter")
         .w_full();
-    let mut rows = rune::col().key("inbox-list").gap(8.0);
+    let mut rows = rune::col().key("inbox-list").gap(10.0);
     if let Some(error) = inbox.history.error {
         rows = rows.child(
             rune::text(error)
@@ -1174,7 +1174,7 @@ fn body(
             .grow(1.0)
             .min_h(0.0)
             .children(chat.is_some().then(|| {
-                rune::rule(1.0, theme::hex(theme::BORDER_CONTROL))
+                rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
                     .key("inbox-chat-divider")
                     .w_full()
                     .a11y_hidden()
@@ -1187,7 +1187,7 @@ fn body(
         .key("inbox-header")
         .w_full()
         .px(14.0)
-        .py(8.0)
+        .py(10.0)
         .gap(6.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
         .child(
@@ -1220,6 +1220,7 @@ fn body(
     } else {
         crate::inbox_qa::footer(state, kit, preferences)
     };
+    let has_bottom = bottom.is_some();
     rune::col()
         .key("inbox-body")
         .child(
@@ -1231,6 +1232,11 @@ fn body(
                 .child(notifications)
                 .children(transcript),
         )
+        .children(has_bottom.then(|| {
+            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                .w_full()
+                .a11y_hidden()
+        }))
         .children(bottom.map(|footer| footer.corners([0.0, 0.0, corner_radius, corner_radius])))
 }
 
@@ -1250,6 +1256,8 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         count,
         age_label(state.clock, latest.at)
     );
+    let hover_fill =
+        theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let trigger = rune::row()
         .key(toggle_key)
         .role("button")
@@ -1258,13 +1266,13 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         .expanded(expanded)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(42.0)
-        .px(10.0)
-        .py(6.0)
-        .gap(8.0)
+        .min_h(44.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(10.0)
         .center_y()
-        .radius(5.0)
-        .hover(theme::hex(theme::SURFACE_ELEVATED))
+        .radius(8.0)
+        .hover(hover_fill)
         .on_press_tx(move |state: &mut State, tx| {
             state.inbox.toggle_group(&topic);
             state.drive_job_notice_history();
@@ -1340,7 +1348,7 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
     let card = rune::col()
         .key("card")
         .w_full()
-        .radius(8.0)
+        .radius(10.0)
         .instant_changes()
         .transition(rune::Transition::none())
         .child(header);
@@ -1448,8 +1456,10 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
     let entry = rune::col()
         .key(format!("inbox-item-{id}"))
         .w_full()
-        .px(10.0)
+        .px(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+    let hover_fill =
+        theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let action = match &item.topic {
         Topic::Readiness(check) => Some(view_status_button(id, *check, kit)),
         Topic::Job(job)
@@ -1473,13 +1483,13 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
         .expanded(expanded)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(34.0)
+        .min_h(36.0)
         .px(8.0)
-        .py(5.0)
+        .py(6.0)
         .gap(8.0)
         .center_y()
-        .radius(5.0)
-        .hover(theme::hex(theme::SURFACE_ELEVATED))
+        .radius(6.0)
+        .hover(hover_fill)
         .on_press_tx(move |state: &mut State, tx| {
             state.inbox.select(id);
             state.drive_job_notice_history();
@@ -1537,7 +1547,7 @@ fn row(item: &Item, state: &State, kit: &Kit, preferences: ViewPreferences) -> E
             .key(format!("inbox-item-{id}-detail"))
             .gap(5.0)
             .px(12.0)
-            .pb(6.0)
+            .pb(8.0)
             .child(
                 rune::text(item.detail.clone())
                     .font(kit.ty.small)

@@ -21,6 +21,7 @@ use crate::connection::ConnectionStatus;
 use crate::icons;
 use crate::local_backend::BinaryDiscoveryStatus;
 use crate::material;
+use crate::material::GlassSurface;
 use crate::material::MetalFinish;
 use crate::orbit;
 use crate::startup_checks;
@@ -349,6 +350,7 @@ pub(crate) fn view(
                                     || {
                                         ActionButton::new("Open Workstation")
                                             .key("startup-open-workstation")
+                                            .finish(MetalFinish::Fractured)
                                             .on_press_tx(State::finish_startup)
                                             .build(kit, preferences, None)
                                     },
@@ -358,13 +360,18 @@ pub(crate) fn view(
                     .child(views::setup_gateway(state, cx, kit)),
             )
         };
+        let top_inset = if state.is_local_backend() {
+            ((bg_h - 440.0) * 0.42).clamp(20.0, 168.0)
+        } else {
+            20.0
+        };
         let setup = rune::col()
             .key("startup-setup")
             .transition(Transition::none())
             .w_full()
             .max_w(820.0)
             .h_full()
-            .pt(20.0)
+            .pt(top_inset)
             .child(
                 rune::row()
                     .key("startup-setup-header")
@@ -411,8 +418,8 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         .w_full()
         .h_full()
         .items_center()
-        .gap(8.0)
-        .pt((height * 0.08).clamp(22.0, 64.0))
+        .gap(14.0)
+        .pt((height * 0.11).clamp(22.0, 88.0))
         .child(
             orbit::view(
                 state.startup.seconds(state.clock) as f32,
@@ -647,6 +654,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             ActionButton::new("Choose folder")
                 .key("startup-folder-browse")
                 .icon(&glyphs::FOLDER_OPEN)
+                .finish(MetalFinish::Gunmetal)
                 .disabled(form.saving)
                 .on_press_tx(State::choose_embedded_folder)
                 .build(kit, preferences, None),
@@ -655,6 +663,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .child(
             ActionButton::new("Cancel")
                 .key("startup-folder-cancel")
+                .finish(MetalFinish::Gunmetal)
                 .disabled(form.saving)
                 .on_press_tx(State::close_embedded_folder)
                 .build(kit, preferences, None),
@@ -664,17 +673,17 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             .key("startup-folder-save")
             .busy(form.saving)
             .disabled(state.connection_profiles.busy || !ready || form.path.text.trim().is_empty())
-            .finish(MetalFinish::GoldCta)
+            .finish(MetalFinish::Fractured)
             .on_press_tx(State::save_embedded_folder)
             .build(kit, preferences, None),
     );
-    material::glass_panel(
+    material::glass(
         rune::col()
             .w_full()
             .max_w(484.0)
-            .padding(15.0)
-            .gap(9.0)
-            .radius(12.0)
+            .padding(24.0)
+            .gap(14.0)
+            .radius(16.0)
             .child(views::heading("Add a workstation folder", kit).role("heading"))
             .child(
                 TextInput::new(&form.path)
@@ -711,6 +720,7 @@ fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 _ => None,
             })
             .child(actions),
+        GlassSurface::Overlay,
         preferences,
     )
 }
@@ -728,12 +738,21 @@ fn startup_error(detail: &str, kit: &Kit) -> El {
 fn back_button(disabled: bool, preferences: ViewPreferences, kit: &Kit) -> El {
     ActionButton::new("Back")
         .key("startup-back")
+        .finish(MetalFinish::Gunmetal)
         .disabled(disabled)
         .on_press_tx(State::return_to_startup_choice)
         .build(kit, preferences, None)
         .on_key(|state: &mut State, event, tx| {
             activate_on_return(state, event, tx, State::return_to_startup_choice)
         })
+}
+
+fn check_divider() -> El {
+    rune::el()
+        .w_full()
+        .h(1.0)
+        .fill(theme::hex(theme::BORDER_SUBTLE).alpha(0.55))
+        .a11y_hidden()
 }
 
 fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'static str, El) {
@@ -802,7 +821,7 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
             .child(
                 ActionButton::new("Enter Workstation")
                     .key(ENTER_WORKSTATION)
-                    .finish(MetalFinish::GoldCta)
+                    .finish(MetalFinish::Fractured)
                     .on_press_tx(State::finish_startup)
                     .build(kit, preferences, None)
                     .on_key(|state: &mut State, event, tx| {
@@ -823,13 +842,13 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
             .child(rune::spacer())
             .children(next)
     });
-    let body = material::glass_panel(
+    let body = material::glass(
         rune::col()
             .w_full()
-            .max_w(510.0)
-            .padding(16.0)
-            .gap(10.0)
-            .radius(12.0)
+            .max_w(520.0)
+            .padding(24.0)
+            .gap(14.0)
+            .radius(16.0)
             .child(header)
             .children((!has_controls).then(|| {
                 views::quiet(
@@ -839,6 +858,7 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
                 .key("startup-health-folder-name")
                 .wrap_anywhere()
             }))
+            .child(check_divider())
             .child(checks)
             .children(
                 has_controls
@@ -846,6 +866,7 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
             )
             .children(footer)
             .children(detail),
+        GlassSurface::Overlay,
         preferences,
     );
     let slide = rune::col()
@@ -903,6 +924,7 @@ fn connection_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
         "startup-wiring-connection-checks",
         "Embedded connection checks",
     )
+    .gap(8.0)
     .child(startup_checks::row(
         "startup-wiring-check-companion",
         "Companion executable",
@@ -910,6 +932,7 @@ fn connection_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
         preferences,
         kit,
     ))
+    .child(check_divider())
     .child(startup_checks::row(
         "startup-wiring-check-connection",
         "Private backend connection",
@@ -930,6 +953,7 @@ fn registration_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -
         "startup-wiring-registration-checks",
         "Workstation registration checks",
     )
+    .gap(8.0)
     .child(startup_checks::row(
         "startup-wiring-check-connected",
         "Embedded backend connection",
@@ -937,6 +961,7 @@ fn registration_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -
         preferences,
         kit,
     ))
+    .child(check_divider())
     .child(startup_checks::row(
         "startup-wiring-check-registration",
         "Registered workstation access",
@@ -955,7 +980,7 @@ fn connection_actions(
         ActionButton::new(title)
             .key("connect-local")
             .disabled(state.local_backend.stopping || state.resource_save_pending())
-            .finish(MetalFinish::GoldCta)
+            .finish(MetalFinish::Fractured)
             .on_press(State::connect_local)
             .build(kit, preferences, None)
     };
@@ -995,7 +1020,7 @@ fn registration_actions(
             state.can_register().then(|| {
                 ActionButton::new("Retry registration")
                     .key("workstation-register")
-                    .finish(MetalFinish::GoldCta)
+                    .finish(MetalFinish::Fractured)
                     .on_press(State::ensure_registration)
                     .build(kit, preferences, None)
             }),

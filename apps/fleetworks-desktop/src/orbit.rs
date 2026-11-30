@@ -367,26 +367,28 @@ pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, hei
     let mut shape = Shape::new();
 
     // Soft multi-step radial nebula washes (molten gold right-of-center + cool cyan upper-left).
-    // Six thin concentric steps keep the glow smooth without hard disc edges or fragment shaders.
+    // 16/14 ultra-low-alpha overlapping steps preserve the same total optical density while
+    // eliminating visible concentric step rings without fragment shaders.
     let molten_center = [w * 0.64, h * 0.36];
     let cyan_center = [w * 0.28, h * 0.24];
     let base_radius = w.min(h);
-    for (factor, alpha) in [
-        (0.62, 0.009),
-        (0.50, 0.011),
-        (0.40, 0.013),
-        (0.31, 0.015),
-        (0.23, 0.017),
-        (0.15, 0.019),
-    ] {
+    const MOLTEN_STEPS: usize = 16;
+    for step in 0..MOLTEN_STEPS {
+        let u = step as f32 / (MOLTEN_STEPS - 1) as f32;
+        let factor = 0.66 - 0.56 * u;
+        let alpha = 0.0030 + 0.0045 * u;
         shape = shape.fill(
-            circle(molten_center, base_radius * factor, 40),
+            circle(molten_center, base_radius * factor, 48),
             theme::hex(theme::MOLTEN_ACCENT).alpha(alpha),
         );
     }
-    for (factor, alpha) in [(0.56, 0.008), (0.44, 0.010), (0.33, 0.012), (0.22, 0.014)] {
+    const CYAN_STEPS: usize = 14;
+    for step in 0..CYAN_STEPS {
+        let u = step as f32 / (CYAN_STEPS - 1) as f32;
+        let factor = 0.60 - 0.48 * u;
+        let alpha = 0.0020 + 0.0024 * u;
         shape = shape.fill(
-            circle(cyan_center, base_radius * factor, 36),
+            circle(cyan_center, base_radius * factor, 44),
             theme::hex(theme::ACCENT).alpha(alpha),
         );
     }

@@ -2316,16 +2316,18 @@ fn answer_observations(findings: &[QaFinding], reply: &str, kit: &Kit) -> Option
         rune::col()
             .w_full()
             .min_w(0.0)
-            .gap(3.0)
+            .pt(6.0)
+            .gap(4.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
             .label("Workstation observations")
             .child(
                 rune::text("Workstation observations")
-                    .font(kit.ty.small_medium)
+                    .font(kit.ty.text_xsmall_medium)
                     .color(kit.c.text_muted),
             )
             .children(findings.iter().map(|finding| {
                 rune::text(finding.text.as_str())
-                    .font(kit.ty.small)
+                    .font(kit.ty.small.lh(16.0))
                     .color(kit.c.std_text)
                     .wrap_anywhere()
             }))
@@ -2405,25 +2407,28 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
         })
         .build(kit)
         .key(SOURCES_BACK);
-    let header = rune::row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .py(4.0)
-        .fill(theme::hex(theme::SURFACE_RAISED))
-        .border(1.0, theme::hex(theme::BORDER_SUBTLE))
-        .radius(6.0)
-        .sticky_top(0.0)
-        .child(back)
-        .child(rune::spacer())
-        .child(
-            rune::text("Sources")
-                .role("heading")
-                .font(kit.ty.small_medium)
-                .color(kit.c.std_text)
-                .pr(8.0),
-        );
+    let header = material::glass(
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .px(6.0)
+            .py(4.0)
+            .radius(10.0)
+            .sticky_top(0.0)
+            .child(back)
+            .child(rune::spacer())
+            .child(
+                rune::text("Sources")
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.std_text)
+                    .pr(6.0),
+            ),
+        GlassSurface::Chrome,
+        preferences,
+    );
     let mut kinds = Vec::new();
     for finding in &turn.findings {
         if !kinds.contains(&finding.source.kind) {
@@ -2437,7 +2442,7 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
         .label("Source citations")
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(10.0)
         .child(header)
         .children(kinds.into_iter().map(|kind| {
             let label = citation_kind(kind);
@@ -2452,23 +2457,36 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                         .iter()
                         .enumerate()
                         .filter(|(_, finding)| finding.source.kind == kind)
-                        .map(|(index, finding)| {
-                            rune::col()
+                        .enumerate()
+                        .map(|(group_index, (index, finding))| {
+                            let item = rune::col()
                                 .key(format!("chat-citation-{turn_id}-{index}"))
                                 .role("listitem")
                                 .w_full()
                                 .min_w(0.0)
-                                .gap(3.0)
+                                .gap(4.0)
                                 .child(
-                                    rune::text(finding.label.as_str())
-                                        .font(kit.ty.small_medium)
-                                        .color(kit.c.std_text)
-                                        .wrap_anywhere(),
+                                    rune::col()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            rune::text(finding.label.as_str())
+                                                .font(kit.ty.small_medium)
+                                                .color(kit.c.std_text)
+                                                .wrap_anywhere(),
+                                        )
+                                        .child(
+                                            rune::text(finding.source.id.as_str())
+                                                .font(kit.ty.mono)
+                                                .color(kit.c.text_muted)
+                                                .wrap_anywhere(),
+                                        ),
                                 )
                                 .child(
                                     rune::text(finding.text.as_str())
                                         .key(format!("inbox-qa-source-finding-{turn_id}-{index}"))
-                                        .font(kit.ty.small)
+                                        .font(kit.ty.small.lh(16.0))
                                         .color(kit.c.std_text)
                                         .wrap_anywhere(),
                                 )
@@ -2476,8 +2494,17 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                     rune::text(format!("Observed {}", finding.observed_at))
                                         .font(kit.ty.text_xsmall)
                                         .color(kit.c.text_muted)
+                                        .pt(2.0)
                                         .wrap_anywhere(),
+                                );
+                            if group_index > 0 {
+                                item.pt(8.0).border_sides(
+                                    [1.0, 0.0, 0.0, 0.0],
+                                    theme::hex(theme::BORDER_SUBTLE),
                                 )
+                            } else {
+                                item
+                            }
                         }),
                 );
             material::glass_panel(
@@ -2485,13 +2512,13 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                     .key(format!("inbox-qa-sources-group-{label}"))
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
-                    .padding(10.0)
-                    .radius(8.0)
+                    .gap(10.0)
+                    .padding(12.0)
+                    .radius(10.0)
                     .child(
                         rune::text(label)
                             .role("heading")
-                            .font(kit.ty.small_medium)
+                            .font(kit.ty.text_xsmall_medium)
                             .color(kit.c.text_muted),
                     )
                     .child(findings),
@@ -2542,7 +2569,7 @@ fn thinking_trace_view(
     min_height: f32,
 ) -> El {
     const HEADER_HEIGHT: f32 = 36.0;
-    const GAP: f32 = 6.0;
+    const GAP: f32 = 8.0;
     let back = transcript_icon(&icons::ARROW_LEFT)
         .label("Back to transcript")
         .on_press_tx(|state: &mut State, tx| {
@@ -2550,39 +2577,48 @@ fn thinking_trace_view(
         })
         .build(kit)
         .key(TRACE_BACK);
-    let header = rune::row()
-        .w_full()
-        .h(HEADER_HEIGHT)
-        .min_h(HEADER_HEIGHT)
-        .center_y()
-        .gap(8.0)
-        .py(4.0)
-        .fill(theme::hex(theme::SURFACE_RAISED))
-        .border(1.0, theme::hex(theme::BORDER_SUBTLE))
-        .radius(6.0)
-        .sticky_top(0.0)
-        .child(back)
-        .child(
-            rune::text("Thinking trace")
-                .role("heading")
-                .font(kit.ty.small_medium)
-                .color(kit.c.std_text)
-                .wrap(),
-        );
+    let header = material::glass(
+        rune::row()
+            .w_full()
+            .h(HEADER_HEIGHT)
+            .min_h(HEADER_HEIGHT)
+            .center_y()
+            .gap(8.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(10.0)
+            .sticky_top(0.0)
+            .child(back)
+            .child(
+                rune::text("Thinking trace")
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.std_text)
+                    .wrap(),
+            ),
+        GlassSurface::Chrome,
+        preferences,
+    );
     let body = rune::col()
         .w_full()
         .min_w(0.0)
         .min_h((min_height - HEADER_HEIGHT - GAP).max(0.0))
         .justify_center()
-        .px(8.0)
-        .py(6.0)
-        .child(
-            rune::text(trace.text.as_str())
-                .key("inbox-qa-trace-text")
-                .font(kit.ty.body)
-                .color(kit.c.std_text)
-                .wrap_anywhere(),
-        );
+        .child(material::glass_panel(
+            rune::col()
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .radius(10.0)
+                .child(
+                    rune::text(trace.text.as_str())
+                        .key("inbox-qa-trace-text")
+                        .font(kit.ty.body)
+                        .color(kit.c.std_text)
+                        .wrap_anywhere(),
+                ),
+            preferences,
+        ));
     transcript_slide(
         rune::col()
             .key(TRACE_CONTENT)
@@ -2605,13 +2641,14 @@ fn next_route_link(
     index: usize,
     enabled: bool,
     kit: &Kit,
+    preferences: ViewPreferences,
 ) -> El {
     let turn_id = turn_id.to_owned();
     let route_id = route.id.clone();
     let submit = move |state: &mut State, tx: &mut Tx| {
         state.submit_next_route(&turn_id, &route_id, tx);
     };
-    rune::row()
+    let link = rune::row()
         .key(format!("inbox-qa-next-{index}"))
         .role("link")
         .label(route.prompt.clone())
@@ -2619,11 +2656,11 @@ fn next_route_link(
         .disabled(!enabled)
         .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
         .hover(theme::hex(theme::SURFACE_ELEVATED))
-        .radius(6.0)
+        .radius(8.0)
         .min_w(0.0)
         .w_full()
-        .px(6.0)
-        .py(4.0)
+        .px(8.0)
+        .py(5.0)
         .on_press_tx(submit.clone())
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != Default::default() {
@@ -2646,10 +2683,11 @@ fn next_route_link(
                 .min_w(0.0)
                 .wrap_anywhere()
                 .a11y_hidden(),
-        )
+        );
+    material::glass_panel(link, preferences)
 }
 
-fn next_routes(state: &State, kit: &Kit) -> Option<El> {
+fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
     let turn = state.next_route_turn()?;
     let routes = turn.next_routes.as_ref()?;
     let enabled = state.can_send_inbox_qa();
@@ -2661,17 +2699,17 @@ fn next_routes(state: &State, kit: &Kit) -> Option<El> {
             .w_full()
             .min_w(0.0)
             .items_start()
-            .gap(4.0)
+            .gap(6.0)
             .child(
                 rune::text("Next")
-                    .font(kit.ty.small_medium)
+                    .font(kit.ty.text_xsmall_medium)
                     .color(kit.c.text_muted)
-                    .pt(4.0)
+                    .pt(5.0)
                     .a11y_hidden(),
             )
-            .child(rune::col().min_w(0.0).grow(1.0).gap(2.0).children(
+            .child(rune::col().min_w(0.0).grow(1.0).gap(4.0).children(
                 routes.iter().enumerate().map(|(index, route)| {
-                    next_route_link(&turn.turn_id, route, index, enabled, kit)
+                    next_route_link(&turn.turn_id, route, index, enabled, kit, preferences)
                 }),
             )),
     )
@@ -2755,6 +2793,137 @@ fn message_row(message: El, key: &str) -> El {
             .instant_changes()
             .transition(rune::Transition::none()),
     )
+}
+
+fn qa_turn_state_chip(state: &chat_ui::TurnState, kit: &Kit) -> Option<El> {
+    let (label, tone) = match state {
+        chat_ui::TurnState::Queued => ("Queued".to_owned(), StatusTone::Neutral),
+        chat_ui::TurnState::Running => ("Working".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Thinking => ("Thinking".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Writing => ("Writing".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Streaming => ("Draft · unverified".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Retrying { attempt } => {
+            (format!("Retrying, attempt {attempt}"), StatusTone::Warn)
+        }
+        chat_ui::TurnState::Final => return None,
+        chat_ui::TurnState::Stopped => ("Stopped".to_owned(), StatusTone::Neutral),
+        chat_ui::TurnState::Unavailable { reason } => ((*reason).to_owned(), StatusTone::Warn),
+        chat_ui::TurnState::Failed { reason } => (format!("Failed: {reason}"), StatusTone::Err),
+    };
+    Some(
+        rune::row()
+            .px(7.0)
+            .py(2.0)
+            .radius(999.0)
+            .fill(tone.bg())
+            .border(1.0, tone.border())
+            .child(rune::text(label).font(kit.ty.small).color(tone.fg()).wrap()),
+    )
+}
+
+fn qa_message_bubble(
+    message: &chat_ui::ChatMessage,
+    visible_owner: Option<chat_ui::Role>,
+    trailing_header: Option<El>,
+    trailing_state: Option<El>,
+    sources: Option<El>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let operator = message.role == chat_ui::Role::Operator;
+    let key = chat_ui::message_key(&message.id);
+    let state = qa_turn_state_chip(&message.state, kit)
+        .map(|chip| chip.key(format!("chat-state-{}", message.id)));
+    let state = match trailing_state {
+        Some(action) => Some(
+            rune::row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .children(state)
+                .child(rune::spacer())
+                .child(action),
+        ),
+        None => state,
+    };
+    let header = (visible_owner.is_some()
+        || message.timestamp.is_some()
+        || trailing_header.is_some())
+    .then(|| {
+        let header = rune::row()
+            .key(format!("{key}-header"))
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .children(visible_owner.map(|role| {
+                let name = match role {
+                    chat_ui::Role::Operator => "You",
+                    chat_ui::Role::Assistant => "Assistant",
+                };
+                rune::text(name)
+                    .font(kit.ty.small_medium)
+                    .color(theme::hex(theme::TEXT_MUTED))
+                    .a11y_hidden()
+            }))
+            .children(message.timestamp.as_deref().map(|time| {
+                rune::text(time)
+                    .key(format!("{key}-time"))
+                    .font(kit.ty.text_xsmall)
+                    .color(theme::hex(theme::TEXT_MUTED))
+            }));
+        if let Some(trailing) = trailing_header {
+            header.w_full().child(rune::spacer()).child(trailing)
+        } else {
+            header
+        }
+    });
+    let mut body = rune::col().w_full().gap(6.0).children(header);
+    if !message.text.is_empty() {
+        body = body.child(
+            rune::text(message.text.as_str())
+                .font(kit.ty.small.lh(16.0))
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .wrap_anywhere(),
+        );
+    }
+    let label = if message.text.is_empty() && !operator {
+        "Assistant status".to_owned()
+    } else if operator {
+        "You message".to_owned()
+    } else {
+        "Assistant message".to_owned()
+    };
+    let base = rune::col()
+        .key(key)
+        .label(label)
+        .max_w(assistant::DOCK_WIDTH * 0.86)
+        .px(12.0)
+        .py(10.0)
+        .radius(12.0)
+        .child(body.children(state).children(sources));
+    let surface = if operator {
+        let (fill, border) = if preferences.matte() {
+            (
+                theme::hex(theme::SELECTION_SURFACE),
+                theme::hex(theme::ACCENT_DEEP),
+            )
+        } else {
+            (
+                theme::hex(theme::SELECTION_SURFACE).alpha(0.86),
+                theme::hex(theme::ACCENT).alpha(0.38),
+            )
+        };
+        base.fill(fill).border(1.0, border)
+    } else {
+        material::glass_panel(base, preferences)
+    };
+    let row = rune::row().w_full();
+    if operator {
+        row.child(rune::spacer()).child(surface)
+    } else {
+        row.child(surface).child(rune::spacer())
+    }
 }
 
 fn history_arrow_slot(
@@ -3029,18 +3198,37 @@ fn conversation(
         .instant_changes()
         .transition(rune::Transition::none())
         .child(crate::inbox::enter_from_below(
-            message_row(chat_ui::bubble(&question, kit), QUESTION_ROW),
+            message_row(
+                qa_message_bubble(
+                    &question,
+                    Some(question.role),
+                    None,
+                    None,
+                    None,
+                    kit,
+                    preferences,
+                ),
+                QUESTION_ROW,
+            ),
             preferences,
         ))
         .child(crate::inbox::enter_from_below(
             message_row(
-                chat_ui::inbox_answer(&answer, observations, timing, recovery, kit),
+                qa_message_bubble(
+                    &answer,
+                    None,
+                    timing,
+                    recovery,
+                    observations,
+                    kit,
+                    preferences,
+                ),
                 ANSWER_ROW,
             )
             .live_region(live_region),
             preferences,
         ))
-        .children(next_routes(state, kit));
+        .children(next_routes(state, kit, preferences));
     // Admission and streaming keep the same request key as the queued draft.
     let turn = rune::col()
         .key(format!("inbox-qa-turn-{request_id}"))
@@ -3162,9 +3350,9 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
     let header = rune::row()
         .key(key)
         .w_full()
-        .min_h(32.0)
+        .min_h(36.0)
         .px(12.0)
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .children((threaded && !collapsed).then(|| threads::toggle_button(state, kit)))
         .children((threaded && collapsed).then(|| threads::collapsed_button(state, kit)))
@@ -3203,6 +3391,8 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
             .label("Collapsed Assistant transcript")
     } else {
         header
+            .py(4.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
     }
 }
 
@@ -3269,6 +3459,7 @@ pub(crate) fn transcript_footer(
             .px(12.0)
             .gap(6.0)
             .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
             // Equal side slots center Thinking independently of Sources and context widths.
             .child(actions)
             .children(trace)
@@ -3415,7 +3606,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
                 .pl(8.0)
                 .pr(2.0)
                 .gap(6.0)
-                .radius(6.0)
+                .radius(8.0)
                 .child(
                     rune::icon(&icons::PAPERCLIP, 14.0)
                         .color(kit.c.icon_muted)
@@ -6912,5 +7103,19 @@ mod tests {
         assert!(state.inbox_qa.draft.text.is_empty());
         assert!(state.inbox_qa.latest.is_none());
         assert!(!state.inbox_qa_visible());
+    }
+
+    #[test]
+    fn shared_chat_ui_inbox_answer_helper_builds_without_panicking() {
+        let kit = theme::kit();
+        let message = chat_ui::ChatMessage {
+            id: "inbox-qa-answer".into(),
+            role: chat_ui::Role::Assistant,
+            timestamp: Some("10:00 AM".into()),
+            state: chat_ui::TurnState::Final,
+            text: "Ready".into(),
+            citations: Vec::new(),
+        };
+        let _ = chat_ui::inbox_answer(&message, None, None, None, &kit);
     }
 }

@@ -56,7 +56,7 @@ const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
 const FLOATING_DRAWER_GAP: f32 = 12.0;
 const FLOATING_DRAWER_RADIUS: f32 = 16.0;
 const SHORT_DRAWER_HEIGHT: f32 = 520.0;
-const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 94.0;
+const SHORT_DRAWER_NOTIFICATION_LIMIT: f32 = 90.0;
 pub(crate) const NOTIFICATIONS_SCROLL: &str = "inbox-notifications-scroll";
 pub(crate) const SCROLL: &str = "inbox-scroll";
 pub(crate) const CLOSE_TOGGLE: &str = "inbox-toggle-close";
@@ -1211,7 +1211,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
         .label("Inbox views")
         .w_full()
         .px(12.0)
-        .py(4.0)
+        .py(2.0)
         .gap(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
     for tab in DrawerTab::ALL {
@@ -1636,7 +1636,7 @@ fn body(
         .key("inbox-header")
         .w_full()
         .px(14.0)
-        .py(6.0)
+        .py(5.0)
         .gap(4.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
         .child(
@@ -1719,14 +1719,20 @@ fn body(
                     stick_bottom: false,
                 })
                 .scroll_anchor()
-                .child(rows.px(12.0).py(8.0));
+                .child(rows.px(12.0).py(6.0));
             let transcript = (state.inbox_qa_visible()
                 && !layout.transcript_collapsed
                 && !layout.popout_active)
                 .then(|| {
-                    const PADDING: f32 = 12.0;
+                    let padding = if layout.max_notifications_height
+                        <= SHORT_DRAWER_NOTIFICATION_LIMIT + 0.5
+                    {
+                        6.0
+                    } else {
+                        12.0
+                    };
                     let reply_min_height = cx
-                        .layout_with(SCROLL, |rect| (rect[3] - 2.0 * PADDING).max(0.0))
+                        .layout_with(SCROLL, |rect| (rect[3] - 2.0 * padding).max(0.0))
                         .unwrap_or(0.0);
                     let chat = crate::inbox_qa::exchange(state, kit, preferences, reply_min_height);
                     rune::col()
@@ -1740,7 +1746,7 @@ fn body(
                                 .a11y_hidden()
                         }))
                         .child(crate::inbox_qa::transcript_header(state, kit))
-                        .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
+                        .child(crate::inbox_qa::transcript_scroll(state, chat, padding))
                         .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
                 });
             let content = rune::col()
@@ -1819,9 +1825,9 @@ fn group_view(group: &Group<'_>, state: &State, kit: &Kit, preferences: ViewPref
         .expanded(expanded)
         .grow(1.0)
         .min_w(0.0)
-        .min_h(36.0)
+        .min_h(34.0)
         .px(10.0)
-        .py(5.0)
+        .py(4.0)
         .gap(8.0)
         .center_y()
         .radius(8.0)

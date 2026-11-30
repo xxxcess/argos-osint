@@ -68,6 +68,7 @@ use crate::chat_ui;
 use crate::connection::GatewayEffects;
 use crate::connection::RequestTask;
 use crate::icons;
+use crate::inbox;
 use crate::material::{self, GlassSurface, MetalFinish};
 use crate::theme;
 use crate::theme::StatusTone;
@@ -1010,23 +1011,27 @@ impl State {
         self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
         if self.inbox.transcript_collapsed {
             self.inbox_qa.threads.returning = false;
-            self.refresh_collapsed_inbox_threads(tx);
+            self.refresh_inbox_thread_list(tx);
         } else {
-            let qa = &self.inbox_qa;
-            if self.inbox_threads_open() {
-                tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
-            } else if self.displayed_trace_open()
-                || self.displayed_sources_open()
-                || qa.explanation().is_some()
-            {
-                tx.scroll_to_y(crate::inbox::SCROLL, qa.disclosure_scroll_offset.get());
-            } else if self.inbox.transcript_at_bottom {
-                tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
-            } else {
-                tx.scroll_to_y(crate::inbox::SCROLL, qa.reply_scroll_offset.get());
-            }
+            self.restore_inbox_transcript_scroll(tx);
         }
         tx.focus(TRANSCRIPT_TOGGLE, tx.focus_visible());
+    }
+
+    pub(crate) fn restore_inbox_transcript_scroll(&self, tx: &mut Tx) {
+        let qa = &self.inbox_qa;
+        if self.inbox_threads_open() {
+            tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
+        } else if self.displayed_trace_open()
+            || self.displayed_sources_open()
+            || qa.explanation().is_some()
+        {
+            tx.scroll_to_y(inbox::SCROLL, qa.disclosure_scroll_offset.get());
+        } else if self.inbox.transcript_at_bottom {
+            tx.scroll_to_bottom_instant(inbox::SCROLL);
+        } else {
+            tx.scroll_to_y(inbox::SCROLL, qa.reply_scroll_offset.get());
+        }
     }
 
     fn displayed_sources_open(&self) -> bool {
@@ -1463,6 +1468,7 @@ impl State {
                 request_revision: self.inbox_qa.request_revision.wrapping_add(1),
                 ..InboxQa::default()
             };
+            self.inbox.clear_chat_popout();
             changed = true;
         }
         if self.inbox_qa.binding.is_none() && self.supports_inbox_qa() {
@@ -1570,11 +1576,12 @@ impl State {
         qa.detach();
         qa.retire();
         qa.settings_refresh_required = true;
+        self.inbox.clear_chat_popout();
         if !self.inbox.open {
             return;
         }
         if let Some(tx) = tx {
-            tx.focus("inbox-close", tx.focus_visible());
+            tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
         }
     }
 
@@ -3522,6 +3529,9 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .disabled(editing_disabled)
         .on_edit(|state: &mut State| &mut state.inbox_qa.draft)
         .on_key(|state: &mut State, event: &KeyEvent, tx| {
+            if state.dismiss_docked_inbox_on_escape(event, tx) {
+                return true;
+            }
             if event.key != Key::Enter {
                 return false;
             }
@@ -3837,7 +3847,7 @@ pub(crate) fn assistant_tab_panel(
                 "Check Assistant status".to_owned()
             };
             let card = rune::row()
-                .key("inbox-assistant-workstation-qa")
+                .key(inbox::WORKSTATION_QA_TRIGGER)
                 .role("button")
                 .label("Workstation QA")
                 .focusable(true)
@@ -3851,9 +3861,10 @@ pub(crate) fn assistant_tab_panel(
                 .gap(8.0)
                 .center_y()
                 .radius(12.0)
-                .on_press(|state: &mut State| {
+                .on_press_tx(|state: &mut State, tx| {
                     state.inbox.transcript_collapsed = false;
-                    state.open_inbox_chat_popout();
+                    state.open_inbox_chat_popout(inbox::ChatPopoutOpener::WorkstationQa, tx);
+                    state.restore_inbox_transcript_scroll(tx);
                 })
                 .child(
                     rune::icon(&icons::CHAT_THREADS, 14.0)
@@ -3967,9 +3978,9 @@ pub(crate) fn chat_popout(
                 .variant(IconButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .label("Close Assistant chat")
-                .on_press(|state: &mut State| state.close_inbox_chat_popout())
+                .on_press_tx(State::close_inbox_chat_popout)
                 .build(kit)
-                .key("inbox-chat-popout-close"),
+                .key(inbox::CHAT_POPOUT_CLOSE),
         );
     const PADDING: f32 = 10.0;
     let reply_min_height = cx
@@ -7345,9 +7356,29 @@ mod tests {
         let _ = chat_ui::inbox_answer(&message, None, None, None, &kit);
     }
 
+    fn popout_key(runtime: &mut Runtime<State>, key: Key, now: f64) {
+        runtime.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        runtime.frame(now);
+    }
+
+    fn assert_popout_focus(runtime: &Runtime<State>, key: &str) {
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.focused && !element.exiting
+            }),
+            "expected keyboard focus on {key}"
+        );
+    }
+
     #[test]
-    fn wide_assistant_tab_opens_and_closes_side_docked_chat_popout() {
-        let mut runtime = qa_drawer((1280.0, 800.0), Some(turn(QaTurnState::Answered, 2)));
+    fn wide_assistant_tab_restores_focus_after_keyboard_close_and_escape() {
+        const OPENER: &str = "inbox-qa-thread-job-fixture-popout-job";
+        const SERVICES_TAB: &str = "inbox-tab-services";
+        let mut runtime = qa_drawer((1440.0, 800.0), Some(turn(QaTurnState::Answered, 2)));
+        runtime.on_key = crate::app::spec().on_key;
         let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-popout-job".into())
             .expect("fixture job");
         let scope = QaThreadScope::Source { source };
@@ -7370,7 +7401,9 @@ mod tests {
         assert!(runtime.find("inbox-assistant-tab").is_some());
         assert!(runtime.find("inbox-qa-threads").is_some());
 
-        press_disclosure(&mut runtime, "inbox-qa-thread-job-fixture-popout-job", 1.5);
+        press_disclosure(&mut runtime, OPENER, 1.5);
+        assert!(runtime.find("inbox-scrim").is_none());
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
         let (popout, _) = runtime
             .presented("inbox-chat-popout")
             .expect("side-docked chat popout should mount");
@@ -7401,8 +7434,67 @@ mod tests {
         assert!(inside(scroll, popout));
         assert!(inside(composer, popout));
 
-        press_disclosure(&mut runtime, "inbox-chat-popout-close", 2.0);
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.0);
         assert!(runtime.find("inbox-chat-popout").is_none());
         assert!(runtime.state.inbox.open);
+        assert_popout_focus(&runtime, OPENER);
+
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.25);
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
+        popout_key(&mut runtime, Key::Escape, 2.5);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert_popout_focus(&runtime, OPENER);
+
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.75);
+        press_disclosure(&mut runtime, SERVICES_TAB, 3.0);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        popout_key(&mut runtime, Key::Escape, 3.5);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.state.inbox.open);
+        assert_popout_focus(&runtime, SERVICES_TAB);
+    }
+
+    #[test]
+    fn compact_resize_keeps_inline_chat_and_retires_the_popout() {
+        const WIDE: (f32, f32) = (1180.0, 800.0);
+        const COMPACT: (f32, f32) = (640.0, 480.0);
+        const DRAFT: &str = "Retain this follow-up across resize";
+        let mut runtime = qa_drawer(WIDE, Some(turn(QaTurnState::Answered, 2)));
+        runtime.on_key = crate::app::spec().on_key;
+        press_disclosure(&mut runtime, "inbox-tab-assistant", 1.0);
+        press_disclosure(&mut runtime, inbox::WORKSTATION_QA_TRIGGER, 1.5);
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
+        popout_key(&mut runtime, Key::Escape, 2.0);
+        assert_popout_focus(&runtime, inbox::WORKSTATION_QA_TRIGGER);
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.25);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        runtime.update(|_, tx| tx.focus(COMPOSER, true));
+        runtime.frame(2.5);
+        popout_key(&mut runtime, Key::Text(DRAFT.into()), 2.75);
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(COMPACT, 1.0);
+        runtime.frame(3.0);
+        runtime.frame(3.25);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.find(COMPOSER).is_some());
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(WIDE, 1.0);
+        runtime.frame(3.5);
+        runtime.frame(3.75);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.find(inbox::WORKSTATION_QA_TRIGGER).is_some());
+        press_disclosure(&mut runtime, inbox::WORKSTATION_QA_TRIGGER, 4.0);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(COMPACT, 1.0);
+        runtime.frame(4.5);
+        runtime.frame(4.75);
+        popout_key(&mut runtime, Key::Escape, 5.0);
+        assert!(!runtime.state.inbox.open);
+        assert_popout_focus(&runtime, "inbox-toggle");
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
     }
 }

@@ -517,6 +517,7 @@ impl State {
         self.models_role_dialog = false;
         self.selected_readiness = None;
         self.confirm_maintenance_dialog = false;
+        self.inbox.clear_focus_return();
         self.page = if self.connected() || page == Page::Workstation {
             page
         } else {
@@ -1425,9 +1426,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    if state.inbox.open {
+    if state.inbox_modal_visible() {
         if event.key == Key::Escape {
-            state.dismiss_inbox(tx);
+            if !tx.key_repeat() {
+                state.dismiss_inbox(tx);
+            }
             return true;
         }
         return false;
@@ -1462,6 +1465,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             }
             state.setup_gateway = false;
             tx.focus(state.shell_focus_anchor(), false);
+            return true;
+        }
+        if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
     }
@@ -1612,24 +1618,39 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .build(&kit)
     });
 
-    let scope = if state.page.is_backend() {
-        "Backend-wide".to_owned()
-    } else if state.registration.context.is_some() {
-        "Workstation activity".to_owned()
-    } else {
-        "Workstation activity: registration required".to_owned()
-    };
-    // The chat aux panel stays off until the typed chat contract lands. The original context
-    // rail keeps its place meanwhile.
+    let main_width = cx.layout_size("main-area").map(|size| size[0]);
+    let inbox_docked = state.inbox.is_docked() && !state.has_active_confirmation();
+    let workspace_room = main_width.map(|width| {
+        if inbox_docked {
+            width - crate::inbox::DRAWER_WIDTH
+        } else {
+            width
+        }
+    });
     let assistant_room = if state.assistant.enabled && state.connected() && !state.setup_gateway {
-        cx.layout_with("main-area", |rect| rect[2])
+        workspace_room
     } else {
         None
     };
-    let assistant_placement = assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
-        state.assistant.preference.placement(room)
-    });
-    let toolbar = workstation_toolbar(state, cx, &kit, preferences, assistant_placement);
+    // A floating Assistant would intercept workspace input next to an open Inbox.
+    let inbox_limits_assistant = inbox_docked
+        && assistant_room
+            .is_some_and(|room| room < crate::assistant::MIN_CENTER + crate::assistant::DOCK_WIDTH);
+    let assistant_placement = if inbox_limits_assistant {
+        crate::assistant::Placement::Hidden
+    } else {
+        assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
+            state.assistant.preference.placement(room)
+        })
+    };
+    let toolbar = workstation_toolbar(
+        state,
+        cx,
+        &kit,
+        preferences,
+        assistant_placement,
+        inbox_limits_assistant,
+    );
 
     let any_busy = state.connection.status == ConnectionStatus::Connecting
         || state.pairing.busy()
@@ -1646,7 +1667,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0);
+    // At the wide-shell breakpoint an expanded sidebar can still leave too little
+    // space for the strip and its separate health indicator.
+    let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0)
+        && main_width.is_some_and(|width| width >= 600.0);
     let mut route_tabs_band: Option<El> = None;
     if !state.setup_gateway && state.connected() {
         // Connection health never changes with request activity. A reserved slot holds a small
@@ -1659,42 +1683,57 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else {
             rune::el()
         };
-        if show_route_tabs {
-            // Keep the centered floating route tabs mathematically fixed across every page
-            // (0px horizontal/vertical jitter) by mounting the band above the content + rail row
-            // and pinning the right status cluster independently.
-            let mut top_band = rune::el().key("route-tabs-bar").w_full().h(48.0).child(
+        let connection = rune::row()
+            .key("connection-health")
+            .gap(10.0)
+            .center_y()
+            .child(
                 rune::row()
+                    .key("activity-slot")
+                    .w(13.0)
+                    .h(13.0)
+                    .a11y_hidden()
+                    .child(activity),
+            )
+            .child(ui_components::status_pill(
+                "Online",
+                None,
+                connection_tone,
+                &kit,
+            ));
+
+        let scope = || {
+            let label = if state.page.is_backend() {
+                "Backend-wide"
+            } else if state.registration.context.is_some() {
+                "Workstation activity"
+            } else {
+                "Workstation activity: registration required"
+            };
+            rune::text(label)
+                .key("resource-scope")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_accent)
+        };
+        if show_route_tabs {
+            // The navigation band spans the workspace and docks. Keep route-specific scope
+            // inside the page so either rail can resize without moving the destination buttons.
+            route_tabs_band = Some(
+                rune::el()
+                    .key("route-tabs-bar")
                     .w_full()
-                    .h_full()
-                    .px(20.0)
-                    .justify_center()
-                    .center_y()
-                    .child(floating_route_tabs(state, &kit, preferences)),
+                    .h(48.0)
+                    .child(
+                        rune::row()
+                            .w_full()
+                            .h_full()
+                            .justify_center()
+                            .center_y()
+                            .child(floating_route_tabs(state, &kit, preferences)),
+                    )
+                    .child(connection.pin(None, Some(0.0), Some(20.0), Some(0.0))),
             );
             if state.page != Page::Workstation {
-                top_band = top_band.child(
-                    rune::row()
-                        .pin(None, Some(0.0), Some(20.0), Some(0.0))
-                        .gap(10.0)
-                        .center_y()
-                        .child(
-                            rune::row()
-                                .key("activity-slot")
-                                .w(13.0)
-                                .h(13.0)
-                                .a11y_hidden()
-                                .child(activity),
-                        )
-                        .child(ui_components::status_pill(
-                            "Online",
-                            None,
-                            connection_tone,
-                            &kit,
-                        )),
-                );
-                // Keep the resource scope / registration cue visible at wide widths without
-                // shifting the centered route strip.
                 content = content.child(
                     rune::row()
                         .w_full()
@@ -1702,15 +1741,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .pt(2.0)
                         .pb(6.0)
                         .center_y()
-                        .child(
-                            rune::text(scope)
-                                .key("resource-scope")
-                                .font(kit.ty.small_medium)
-                                .color(kit.c.text_accent),
-                        ),
+                        .child(scope()),
                 );
             }
-            route_tabs_band = Some(top_band);
         } else if state.page != Page::Workstation {
             let scope_bar = rune::row()
                 .w_full()
@@ -1718,27 +1751,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .py(10.0)
                 .gap(10.0)
                 .center_y()
-                .child(
-                    rune::text(scope)
-                        .key("resource-scope")
-                        .font(kit.ty.small_medium)
-                        .color(kit.c.text_accent),
-                )
+                .child(scope())
                 .child(rune::spacer())
-                .child(
-                    rune::row()
-                        .key("activity-slot")
-                        .w(13.0)
-                        .h(13.0)
-                        .a11y_hidden()
-                        .child(activity),
-                )
-                .child(ui_components::status_pill(
-                    "Online",
-                    None,
-                    connection_tone,
-                    &kit,
-                ));
+                .child(connection);
             content = content.child(
                 material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
             );
@@ -1778,7 +1793,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         screen
     };
     let content = content.child(screen);
-    let mut main = rune::row().key("main-area").w_full().h_full().min_h(0.0);
+    let mut main = rune::row()
+        .key("main-area")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_layout_tx(State::track_inbox_dock_room);
     if compact_rail {
         main = main.child(chrome(compact_icon_rail(
             state,
@@ -1789,6 +1809,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         )));
     }
     let mut workspace_body = rune::row()
+        .key("workspace-body")
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -1798,9 +1819,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         && state.connected()
         && !state.setup_gateway
         && !matches!(state.page, Page::Tools | Page::Vault | Page::Workstation)
-        && cx
-            .layout_with("main-area", |rect| rect[2] >= 1120.0)
-            .unwrap_or(false)
+        && workspace_room.is_some_and(|room| room >= 1120.0)
     {
         workspace_body =
             workspace_body.child(context_rail(state, &kit, connection_tone, preferences));
@@ -1845,7 +1864,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         crate::assistant::Placement::Hidden => {}
     }
-    let mut workspace_shell = rune::col().grow(1.0).h_full().min_w(0.0).min_h(0.0);
+    if inbox_docked {
+        workspace_body = workspace_body.child(crate::inbox::dock(state, cx, &kit, preferences));
+    }
+    let mut workspace_shell = rune::col()
+        .key("workspace-shell")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0);
     if let Some(top_band) = route_tabs_band {
         workspace_shell = workspace_shell.child(top_band);
     }
@@ -1909,7 +1936,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(mark) = crate::startup::rail_handoff(state, cx, preferences) {
         layers.insert(0, mark);
     }
-    rune_kit::root(base, layers).on_window_focus(State::log_window_focus)
+    rune_kit::root(base, layers)
+        .on_layout_tx(State::track_inbox_popout_room)
+        .on_window_focus(State::log_window_focus)
 }
 
 fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
@@ -1935,6 +1964,7 @@ fn workstation_toolbar(
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
+    inbox_limits_assistant: bool,
 ) -> Toolbar {
     let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
     let bell_width = if state.inbox.unread() == 0 {
@@ -1944,12 +1974,22 @@ fn workstation_toolbar(
     };
     let mut trailing = rune::row().gap(6.0).center_y();
     if show_assistant {
-        let toggle = crate::assistant::toggle(
-            assistant_placement != crate::assistant::Placement::Hidden,
-            kit,
-        )
-        .w(24.0);
-        trailing = trailing.child(material::glass_control(toggle, preferences));
+        let toggle = if inbox_limits_assistant {
+            let reason = "Close Inbox to show Assistant";
+            IconButton::new(&icons::ASSISTANT)
+                .variant(IconButtonVariant::Ghost)
+                .label(reason)
+                .help(reason)
+                .disabled(true)
+                .build(kit)
+                .key("assistant-toggle")
+        } else {
+            crate::assistant::toggle(
+                assistant_placement != crate::assistant::Placement::Hidden,
+                kit,
+            )
+        };
+        trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
     if state.connected() {
         // Leave room for the other controls and native window chrome in narrow bands.
@@ -2136,11 +2176,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
             })
             .child(
                 rune::text(label)
-                    .font(if active {
-                        kit.ty.small_medium
-                    } else {
-                        kit.ty.small
-                    })
+                    .font(kit.ty.small_medium)
                     .color(if active {
                         theme::hex(theme::MOLTEN_ACCENT)
                     } else {

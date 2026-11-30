@@ -1,5 +1,8 @@
 //! The threaded Inbox view and its scoped metadata requests.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::QaDeleteThreadRequest;
 use fleetworks_contracts::chat::QaOpenThreadRequest;
@@ -46,6 +49,7 @@ pub(super) const THREAD_TOGGLE: &str = "inbox-qa-threads-toggle";
 pub(super) const COLLAPSED_THREADS: &str = "inbox-qa-collapsed-threads";
 pub(super) const THREAD_TITLE: &str = "inbox-qa-thread-title";
 pub(super) const THREADS_SCROLL: &str = "inbox-qa-threads-scroll";
+const ASSISTANT_THREADS_SCROLL: &str = "inbox-assistant-threads-scroll";
 const GENERAL_TITLE: &str = "General";
 const GENERAL_ROW: &str = "inbox-qa-thread-general";
 
@@ -95,6 +99,7 @@ pub(super) struct Threads {
     pub(super) returning: bool,
     pub(super) preview: Preview,
     saved_reply_offset: f32,
+    assistant_list_scroll: Rc<Cell<f32>>,
     entries: Vec<QaThread>,
     fixture_turns: Vec<QaTurn>,
     inventory_loaded: bool,
@@ -120,6 +125,7 @@ impl Default for Threads {
             returning: false,
             preview: Preview::Closed,
             saved_reply_offset: 0.0,
+            assistant_list_scroll: Rc::default(),
             entries: Vec::new(),
             fixture_turns: Vec::new(),
             inventory_loaded: false,
@@ -232,6 +238,38 @@ impl State {
         self.supports_inbox_threads() && self.inbox_qa.threads.list_open
     }
 
+    pub(crate) fn visible_inbox_chat_opener(
+        &self,
+        opener: &inbox::ChatPopoutOpener,
+    ) -> Option<String> {
+        if !self.inbox_qa_visible() {
+            return None;
+        }
+        match opener {
+            inbox::ChatPopoutOpener::WorkstationQa if !self.supports_inbox_threads() => {
+                Some(inbox::WORKSTATION_QA_TRIGGER.to_owned())
+            }
+            inbox::ChatPopoutOpener::Thread(scope) if self.supports_inbox_threads() => {
+                let visible = *scope == QaThreadScope::General
+                    || self
+                        .inbox_qa
+                        .threads
+                        .entries
+                        .iter()
+                        .any(|entry| &entry.scope == scope);
+                visible.then(|| thread_row_key(scope)).flatten()
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn restore_inbox_assistant_list_scroll(&self, tx: &mut Tx) {
+        tx.scroll_to_y(
+            ASSISTANT_THREADS_SCROLL,
+            self.inbox_qa.threads.assistant_list_scroll.get(),
+        );
+    }
+
     pub(crate) fn dismiss_inbox_threads(&mut self, tx: &mut Tx) -> bool {
         if !self.inbox_threads_open() {
             return false;
@@ -265,7 +303,7 @@ impl State {
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
-    pub(super) fn refresh_collapsed_inbox_threads(&mut self, tx: &mut Tx) {
+    pub(crate) fn refresh_inbox_thread_list(&mut self, tx: &mut Tx) {
         if self.supports_inbox_threads() {
             self.inbox_qa.threads.list_read = ReadState::Needed;
             self.poll_inbox_threads(tx.clock(), tx);
@@ -341,7 +379,8 @@ impl State {
             if open_popout {
                 self.inbox_qa.threads.close_list();
                 self.inbox.transcript_collapsed = false;
-                self.open_inbox_chat_popout();
+                self.open_inbox_chat_popout(inbox::ChatPopoutOpener::Thread(scope.clone()), tx);
+                self.restore_inbox_transcript_scroll(tx);
             } else {
                 self.dismiss_inbox_threads(tx);
             }
@@ -356,7 +395,7 @@ impl State {
         }
         self.select_inbox_thread(scope.clone(), source, None, tx);
         if open_popout {
-            self.open_inbox_chat_popout();
+            self.open_inbox_chat_popout(inbox::ChatPopoutOpener::Thread(scope.clone()), tx);
         }
     }
 
@@ -473,14 +512,10 @@ impl State {
         }
     }
 
-    fn retry_inbox_threads(&mut self, tx: &mut Tx) {
+    fn retry_inbox_thread_history(&mut self, tx: &mut Tx) {
         let threads = &mut self.inbox_qa.threads;
-        if threads.list_open {
-            threads.list_read = ReadState::Needed;
-        } else {
-            threads.open_failed = false;
-            threads.history_read = ReadState::Needed;
-        }
+        threads.open_failed = false;
+        threads.history_read = ReadState::Needed;
         self.poll_inbox_threads(tx.clock(), tx);
     }
 
@@ -504,31 +539,41 @@ impl State {
         };
         self.inbox_qa.threads.delete_error = None;
         if let Some(row) = thread_row_key(&target.scope) {
-            tx.focus(format!("{row}-delete"), tx.focus_visible());
+            let trigger = format!("{row}-delete");
+            tx.scroll_into_view(trigger.clone());
+            tx.focus(trigger, tx.by_keys() || tx.focus_visible());
         }
         true
     }
 
-    fn handle_thread_delete(&mut self, target: DeleteTarget, tx: &mut Tx) {
-        if !self.inbox.open || !self.can_delete_inbox_thread(&target.scope) {
+    fn inbox_thread_delete_available(&self, target: &DeleteTarget) -> bool {
+        let threads = &self.inbox_qa.threads;
+        self.inbox.open
+            && self.can_delete_inbox_thread(&target.scope)
+            && threads.deleting.is_none()
+            && threads.entries.iter().any(|entry| target.matches(entry))
+    }
+
+    fn request_inbox_thread_delete(&mut self, target: DeleteTarget, tx: &mut Tx) {
+        if !self.inbox_thread_delete_available(&target) {
             return;
         }
-        let qa = &mut self.inbox_qa;
-        if qa.threads.deleting.is_some()
-            || !qa.threads.entries.iter().any(|entry| target.matches(entry))
+        if let Some(row) = thread_row_key(&target.scope) {
+            let cancel = format!("{row}-delete-cancel");
+            tx.scroll_into_view(cancel.clone());
+            tx.focus(cancel, tx.by_keys() || tx.focus_visible());
+        }
+        self.inbox_qa.threads.delete_error = None;
+        self.inbox_qa.threads.confirming_delete = Some(target);
+    }
+
+    fn confirm_inbox_thread_delete(&mut self, target: DeleteTarget, tx: &mut Tx) {
+        if !self.inbox_thread_delete_available(&target)
+            || self.inbox_qa.threads.confirming_delete.as_ref() != Some(&target)
         {
             return;
         }
-        qa.threads.delete_error = None;
-        if qa.threads.confirming_delete.as_ref() != Some(&target) {
-            if let Some(row) = thread_row_key(&target.scope) {
-                let button = format!("{row}-delete");
-                tx.focus(button.clone(), tx.focus_visible());
-                tx.keep_on_screen(button);
-            }
-            qa.threads.confirming_delete = Some(target);
-            return;
-        }
+        let qa = &mut self.inbox_qa;
         if qa
             .active()
             .is_some_and(|turn| turn.thread.as_ref() == Some(&target.scope))
@@ -537,7 +582,9 @@ impl State {
                 .as_ref()
                 .is_some_and(|pending| pending.request.thread.as_ref() == Some(&target.scope))
         {
-            qa.threads.delete_error = Some("Stop the answer in this thread before deleting it.");
+            self.dismiss_inbox_thread_delete_confirmation(tx);
+            self.inbox_qa.threads.delete_error =
+                Some("Stop the answer in this thread before deleting it.");
             return;
         }
         let Some(context) = self.registration.context.as_ref() else {
@@ -570,7 +617,9 @@ impl State {
                 })
         };
         if task.is_none() && !(cfg!(test) && self.fixture) {
-            qa.threads.delete_error = Some("Could not delete this chat thread. Try again.");
+            self.dismiss_inbox_thread_delete_confirmation(tx);
+            self.inbox_qa.threads.delete_error =
+                Some("Could not delete this chat thread. Try again.");
             return;
         }
         if let Some(row) = thread_row_key(&target.scope) {
@@ -648,7 +697,9 @@ impl State {
             }
             _ => "Could not delete this chat thread. Try again.",
         });
-        if self.inbox.open && !self.inbox.transcript_collapsed && keep_list && focus_on_target {
+        let visible_list = self.inbox.shows_assistant_thread_list()
+            || (self.inline_inbox_transcript_visible() && keep_list);
+        if self.inbox.open && visible_list && focus_on_target {
             if remove {
                 tx.focus(GENERAL_ROW, tx.focus_visible());
                 tx.keep_on_screen(GENERAL_ROW);
@@ -665,17 +716,19 @@ impl State {
         }
         let qa = &self.inbox_qa;
         let threads = &qa.threads;
+        let transcript_list_open = threads.list_open || self.inbox.transcript_collapsed;
         let request = if let Some(opening) =
             threads.opening.as_ref().filter(|_| !threads.open_failed)
         {
             Request::Open(threads.scope.clone(), opening.clone())
         } else if !self.inbox.open {
             return false;
-        } else if threads.list_open || self.inbox.transcript_collapsed {
-            if threads.list_read != ReadState::Needed {
-                return false;
-            }
+        } else if (transcript_list_open || self.inbox.shows_assistant_thread_list())
+            && threads.list_read == ReadState::Needed
+        {
             Request::List
+        } else if transcript_list_open {
+            return false;
         } else if threads.opening.is_none()
             && (threads.history_read == ReadState::Needed
                 || (threads.history_read == ReadState::Ready && now >= qa.history.next_refresh_at))
@@ -903,16 +956,26 @@ pub(super) fn tab_thread_list(
     preferences: ViewPreferences,
     open_popout_on_select: bool,
 ) -> El {
-    let disclosure_offset = std::rc::Rc::clone(&state.inbox_qa.disclosure_scroll_offset);
+    let (key, offset) = if open_popout_on_select {
+        (
+            ASSISTANT_THREADS_SCROLL,
+            Rc::clone(&state.inbox_qa.threads.assistant_list_scroll),
+        )
+    } else {
+        (
+            THREADS_SCROLL,
+            Rc::clone(&state.inbox_qa.disclosure_scroll_offset),
+        )
+    };
     rune::col()
-        .key(THREADS_SCROLL)
+        .key(key)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         })
-        .on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]))
+        .on_scroll_offset(move |position| offset.set(position.offset[1]))
         .child(
             thread_list_content(state, kit, preferences, Some(open_popout_on_select)).padding(12.0),
         )
@@ -973,10 +1036,14 @@ fn thread_list_content(
                     )
                 }),
         )
-        .children(
-            (threads.list_read == ReadState::Failed)
-                .then(|| retry_notice("Could not load chat threads.", kit)),
-        )
+        .children((threads.list_read == ReadState::Failed).then(|| {
+            retry_notice(
+                "Could not load chat threads.",
+                "inbox-qa-thread-list-retry",
+                State::refresh_inbox_thread_list,
+                kit,
+            )
+        }))
         .children(
             (threads.list_read == ReadState::Needed && threads.entries.is_empty()).then(|| {
                 hint("Loading chat threads", kit)
@@ -1170,12 +1237,7 @@ fn delete_confirmation_card(
         .focusable(!disabled)
         .disabled(disabled)
         .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
-        .child(
-            rune::text("delete")
-                .key(confirm_key)
-                .font(kit.ty.ui_medium)
-                .color(ink),
-        );
+        .child(rune::text("delete").font(kit.ty.ui_medium).color(ink));
     let tiles = material::texture_tiles(Some(&delete_key));
     let mut confirm = material::apply_liquid_metal(
         confirm_content,
@@ -1186,10 +1248,10 @@ fn delete_confirmation_card(
         None,
         tiles,
     )
-    .key(delete_key);
+    .key(confirm_key);
     if !disabled {
         confirm = confirm.on_press_tx(move |state: &mut State, tx| {
-            state.handle_thread_delete(target.clone(), tx)
+            state.confirm_inbox_thread_delete(target.clone(), tx)
         });
     }
     rune::col()
@@ -1234,9 +1296,6 @@ fn delete_thread_button(
             .control_size(ControlSize::Regular)
             .label_with(move |font, ink| rune::text("Deleting…").font(font).color(ink))
             .disabled(disabled)
-            .on_press_tx(move |state: &mut State, tx| {
-                state.handle_thread_delete(target.clone(), tx)
-            })
             .build(kit)
             .key(key)
     } else {
@@ -1247,7 +1306,7 @@ fn delete_thread_button(
             .help("Delete chat thread")
             .disabled(disabled)
             .on_press_tx(move |state: &mut State, tx| {
-                state.handle_thread_delete(target.clone(), tx)
+                state.request_inbox_thread_delete(target.clone(), tx)
             })
             .build(kit)
             .key(key)
@@ -1260,7 +1319,12 @@ pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
     }
     let threads = &state.inbox_qa.threads;
     if threads.open_failed {
-        Some(retry_notice("Could not open this chat thread.", kit))
+        Some(retry_notice(
+            "Could not open this chat thread.",
+            "inbox-qa-thread-retry",
+            State::retry_inbox_thread_history,
+            kit,
+        ))
     } else if threads.opening.is_some() {
         Some(
             hint("Opening chat thread", kit)
@@ -1268,13 +1332,18 @@ pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
                 .live_region(LiveRegion::Polite),
         )
     } else if threads.history_read == ReadState::Failed {
-        Some(retry_notice("Could not load this conversation.", kit))
+        Some(retry_notice(
+            "Could not load this conversation.",
+            "inbox-qa-thread-retry",
+            State::retry_inbox_thread_history,
+            kit,
+        ))
     } else {
         None
     }
 }
 
-fn retry_notice(message: &str, kit: &Kit) -> El {
+fn retry_notice(message: &str, key: &'static str, retry: fn(&mut State, &mut Tx), kit: &Kit) -> El {
     rune::row()
         .w_full()
         .min_w(0.0)
@@ -1289,9 +1358,9 @@ fn retry_notice(message: &str, kit: &Kit) -> El {
         .child(
             rune_kit::Button::new("Retry")
                 .variant(rune_kit::ButtonVariant::Ghost)
-                .on_press_tx(State::retry_inbox_threads)
+                .on_press_tx(retry)
                 .build(kit)
-                .key("inbox-qa-thread-retry"),
+                .key(key),
         )
 }
 
@@ -1496,6 +1565,7 @@ mod tests {
         const JOB: &str = "inbox-qa-thread-job-fixture-deletion-job";
         const JOB_ARROW: &str = "inbox-qa-thread-job-fixture-deletion-job-current-arrow";
         const JOB_DELETE: &str = "inbox-qa-thread-job-fixture-deletion-job-delete";
+        const CANCEL: &str = "inbox-qa-thread-job-fixture-deletion-job-delete-cancel";
         const CONFIRM: &str = "inbox-qa-thread-job-fixture-deletion-job-delete-confirm";
         const ERROR: &str = "inbox-qa-thread-delete-error";
         const READINESS: &str = "inbox-qa-thread-readiness-actor_search";
@@ -1507,23 +1577,24 @@ mod tests {
             source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
                 .unwrap(),
         };
-        let press = |runtime: &mut Runtime<State>, key: &'static str| {
-            runtime.update(|_, tx| {
-                tx.focus(key, true);
-                tx.scroll_into_view(key);
-            });
-            runtime.frame(0.25);
-            assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some(key)
-                    && element.focused
-                    && element.visible == element.rect
-            }));
+        let assert_focused = |runtime: &Runtime<State>, key: &str| {
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some(key)
+                        && element.focused
+                        && element.visible == element.rect
+                }),
+                "expected visible focus on {key}"
+            );
+        };
+        let press = |runtime: &mut Runtime<State>, key| {
             runtime.key(rune::KeyEvent {
-                key: rune::Key::Text(" ".into()),
+                key,
                 mods: rune::Mods::default(),
             });
             runtime.frame(0.25);
         };
+        let space = || rune::Key::Text(" ".into());
         let receive_delete = |runtime: &mut Runtime<State>, revision, result| {
             runtime.update(|state, tx| {
                 let ticket = Ticket {
@@ -1535,7 +1606,11 @@ mod tests {
             });
             runtime.frame(0.25);
         };
-        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+        for (size, assistant_tab) in [
+            ((640.0, 480.0), false),
+            ((1440.0, 800.0), false),
+            ((1440.0, 800.0), true),
+        ] {
             let mut state = crate::tests::registered_fixture();
             state.backend_kind = BackendKind::Local;
             state.connection.origin = TextEdit::new("local://embedded");
@@ -1568,6 +1643,10 @@ mod tests {
                 job.clone(),
             );
             state.fixture_show_inbox_threads();
+            if assistant_tab {
+                state.inbox_qa.close_thread_list();
+                state.inbox.tab = inbox::DrawerTab::Assistant;
+            }
             state.fixture = false;
             assert!(state.sync_inbox_qa_binding());
             state.fixture = true;
@@ -1580,6 +1659,7 @@ mod tests {
                     scale: 1.0,
                 },
             );
+            runtime.on_key = crate::app::spec().on_key;
             runtime.reduced_motion = true;
             runtime.frame(0.0);
             runtime.frame(0.25);
@@ -1587,22 +1667,43 @@ mod tests {
             assert!(runtime.find(JOB_ARROW).is_some());
             assert!(runtime.find(&format!("{GENERAL_ROW}-delete")).is_none());
             assert!(runtime.find(&format!("{READINESS}-delete")).is_some());
-            press(&mut runtime, JOB_DELETE);
-            assert!(runtime.state.inbox_threads_open());
+            runtime.update(|_, tx| {
+                tx.focus(JOB_DELETE, true);
+                tx.scroll_into_view(JOB_DELETE);
+            });
+            runtime.frame(0.25);
+            assert_focused(&runtime, JOB_DELETE);
+            press(&mut runtime, space());
+            assert_focused(&runtime, CANCEL);
+            assert_eq!(runtime.state.inbox_threads_open(), !assistant_tab);
             assert!(runtime.state.inbox_qa.threads.deleting.is_none());
             assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some(CONFIRM) && element.text.as_deref() == Some("delete")
+                element.key.as_deref() == Some(CONFIRM)
+                    && element.label.as_deref() == Some("Confirm delete thread: Index Job")
             }));
-            runtime.key(rune::KeyEvent {
-                key: rune::Key::Escape,
+            runtime.repeat_key(rune::KeyEvent {
+                key: space(),
                 mods: rune::Mods::default(),
             });
             runtime.frame(0.25);
+            assert_focused(&runtime, CANCEL);
+            assert!(runtime.state.inbox_qa.threads.deleting.is_none());
+            press(&mut runtime, space());
             assert!(runtime.find(CONFIRM).is_none());
-            assert!(runtime.state.inbox_threads_open());
+            assert_focused(&runtime, JOB_DELETE);
 
-            press(&mut runtime, JOB_DELETE);
-            press(&mut runtime, JOB_DELETE);
+            press(&mut runtime, space());
+            assert_focused(&runtime, CANCEL);
+            press(&mut runtime, rune::Key::Escape);
+            assert!(runtime.find(CONFIRM).is_none());
+            assert_focused(&runtime, JOB_DELETE);
+            assert_eq!(runtime.state.inbox_threads_open(), !assistant_tab);
+
+            press(&mut runtime, space());
+            assert_focused(&runtime, CANCEL);
+            press(&mut runtime, rune::Key::Tab);
+            assert_focused(&runtime, CONFIRM);
+            press(&mut runtime, space());
             let old_revision = runtime.state.inbox_qa.threads.delete_revision;
             let pending = runtime.state.inbox_qa.threads.deleting.as_ref().unwrap();
             assert_eq!(pending.target.scope, job);
@@ -1613,6 +1714,7 @@ mod tests {
             assert!(runtime.state.inbox_qa.threads.list_read == ReadState::Needed);
             assert!(runtime.find(JOB).is_some());
             assert_eq!(runtime.state.inbox_qa.threads.scope, job);
+            assert_focused(&runtime, JOB_DELETE);
 
             runtime.update(|state, tx| {
                 let ticket = Ticket {
@@ -1624,8 +1726,11 @@ mod tests {
                 state.receive_inbox_threads(ticket, Reply::List(Ok(vec![updated, other])), tx);
             });
             runtime.frame(0.25);
-            press(&mut runtime, JOB_DELETE);
-            press(&mut runtime, JOB_DELETE);
+            press(&mut runtime, space());
+            assert_focused(&runtime, CANCEL);
+            press(&mut runtime, rune::Key::Tab);
+            assert_focused(&runtime, CONFIRM);
+            press(&mut runtime, space());
             let revision = runtime.state.inbox_qa.threads.delete_revision;
             let pending = runtime.state.inbox_qa.threads.deleting.as_ref().unwrap();
             assert_eq!(pending.target.updated_at, 1_767_225_602_000);
@@ -1633,7 +1738,7 @@ mod tests {
             assert!(runtime.state.inbox_qa.threads.deleting.is_some());
             assert!(runtime.find(JOB).is_some());
             receive_delete(&mut runtime, revision, Ok(()));
-            assert!(runtime.state.inbox_threads_open());
+            assert_eq!(runtime.state.inbox_threads_open(), !assistant_tab);
             assert!(runtime.find(JOB).is_none());
             assert!(runtime.find(READINESS).is_some());
             assert!(runtime

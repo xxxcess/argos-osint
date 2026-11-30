@@ -13,6 +13,8 @@ use fleetworks_contracts::search::IndexState;
 use fleetworks_workstation::native::BackendKind;
 use rune::Cx;
 use rune::El;
+use rune::Key;
+use rune::Mods;
 use rune::ScrollSpec;
 use rune::Transition;
 use rune_kit::Collapsible;
@@ -1173,11 +1175,9 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     let active_card = material::glass_panel(
         rune::row()
             .key("workstation-hub-active-card")
-            .role("button")
+            .role("group")
             .label(active_title.clone())
             .description(active_subtitle.clone())
-            .focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
             .min_w(240.0)
             .grow(1.0)
             .px(16.0)
@@ -1185,8 +1185,6 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             .gap(12.0)
             .center_y()
             .radius(12.0)
-            .hover(theme::hex(theme::SURFACE_ELEVATED))
-            .on_press(|state: &mut State| state.navigate(Page::Workspaces))
             .child(
                 rune::col()
                     .grow(1.0)
@@ -1212,47 +1210,46 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     );
 
     let switch_card = material::glass_panel(
-        rune::row()
-            .key("workstation-hub-switch-card")
-            .role("button")
-            .label("Workstations & Connection")
-            .description("Switch folder or distributed backend")
-            .focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .min_w(240.0)
-            .grow(1.0)
-            .px(16.0)
-            .py(14.0)
-            .gap(12.0)
-            .center_y()
-            .radius(12.0)
-            .hover(theme::hex(theme::SURFACE_ELEVATED))
-            .on_press(State::open_connection_settings)
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        rune::text("Workstations & Connection")
-                            .font(kit.ty.body_medium)
-                            .color(kit.c.text_base)
-                            .wrap()
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        rune::text("Switch folder or distributed backend")
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted)
-                            .wrap()
-                            .a11y_hidden(),
-                    ),
-            )
-            .child(
-                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                    .color(kit.c.icon_faint)
-                    .a11y_hidden(),
-            ),
+        workstation_hub_action(
+            rune::row()
+                .key("workstation-hub-switch-card")
+                .label("Workstations & Connection")
+                .description("Switch folder or distributed backend")
+                .min_w(240.0)
+                .grow(1.0)
+                .px(16.0)
+                .py(14.0)
+                .gap(12.0)
+                .center_y()
+                .radius(12.0)
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            rune::text("Workstations & Connection")
+                                .font(kit.ty.body_medium)
+                                .color(kit.c.text_base)
+                                .wrap()
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            rune::text("Switch folder or distributed backend")
+                                .font(kit.ty.small)
+                                .color(kit.c.text_muted)
+                                .wrap()
+                                .a11y_hidden(),
+                        ),
+                )
+                .child(
+                    rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                        .color(kit.c.icon_faint)
+                        .a11y_hidden(),
+                ),
+            State::open_connection_settings,
+            kit,
+        ),
         preferences,
     );
 
@@ -1330,7 +1327,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                     .a11y_hidden(),
             );
         }
-        module_list = module_list.child(
+        module_list = module_list.child(workstation_hub_action(
             rune::row()
                 .key(key)
                 .w_full()
@@ -1338,13 +1335,8 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                 .py(13.0)
                 .gap(12.0)
                 .center_y()
-                .role("button")
                 .label(title)
                 .description(subtitle.clone())
-                .focusable(true)
-                .focus_ring(2.0, 2.0, kit.c.border_focus)
-                .hover(theme::hex(theme::SURFACE_ELEVATED))
-                .on_press(move |state: &mut State| state.navigate(page))
                 .child(
                     rune::col()
                         .grow(1.0)
@@ -1370,7 +1362,9 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .color(kit.c.icon_faint)
                         .a11y_hidden(),
                 ),
-        );
+            move |state| state.navigate(page),
+            kit,
+        ));
     }
 
     let modules_section = rune::col()
@@ -1385,10 +1379,28 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         .child(material::glass_panel(module_list, preferences));
 
     rune::col()
+        .key("workstation-hub")
         .w_full()
         .gap(18.0)
         .child(workstations_section)
         .child(modules_section)
+}
+
+fn workstation_hub_action(row: El, action: impl Fn(&mut State) + Copy + 'static, kit: &Kit) -> El {
+    row.role("button")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .hover(theme::hex(theme::SURFACE_ELEVATED))
+        .on_press(action)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != Mods::default() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                action(state);
+            }
+            true
+        })
 }
 
 fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

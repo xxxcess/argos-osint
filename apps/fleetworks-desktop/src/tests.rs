@@ -38,6 +38,160 @@ fn wide_and_compact_sidebar_headers_show_the_symbol_alone() {
 }
 
 #[test]
+fn primary_navigation_stays_anchored_across_destinations_and_rails() {
+    for assistant in [false, true] {
+        let mut state = registered_fixture();
+        state.assistant.enabled = assistant;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (1600.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        let initial = runtime.elements();
+        let anchors: Vec<_> = initial
+            .iter()
+            .filter(|el| {
+                el.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("top-tab-"))
+            })
+            .map(|el| (el.key.as_deref().expect("destination key"), el.rect))
+            .collect();
+        assert_eq!(anchors.len(), 6);
+        let health = runtime.presented("connection-health").expect("health slot");
+        assert_eq!(runtime.find("assistant-dock").is_some(), assistant);
+        runtime.update(|_, tx| tx.focus("top-tab-workstation", true));
+        runtime.frame(0.2);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.3);
+        assert!(status_check_element(&runtime, "top-tab-brain").focused);
+        let mut now = 0.3;
+        for page in [
+            Page::Brain,
+            Page::Tools,
+            Page::Brain,
+            Page::Jobs,
+            Page::Workstation,
+        ] {
+            let key = format!("top-tab-{}", page.key());
+            runtime.update(|_, tx| tx.focus(key.clone(), true));
+            now += 0.1;
+            runtime.frame(now);
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::default(),
+            });
+            now += 0.1;
+            runtime.frame(now);
+            assert_eq!(runtime.state.page, page, "{key} activates by keyboard");
+            let selected = status_check_element(&runtime, &key);
+            assert_eq!(selected.role, "button");
+            assert!(selected.focused && selected.item_selected, "{selected:?}");
+            assert_eq!(
+                runtime.find("context-rail").is_some(),
+                !assistant && matches!(page, Page::Brain | Page::Jobs),
+            );
+            for (key, rect) in &anchors {
+                assert_eq!(
+                    runtime.presented(key).as_ref(),
+                    Some(rect),
+                    "{key} moved on {page:?}"
+                );
+            }
+            assert_eq!(runtime.presented("connection-health"), Some(health));
+        }
+    }
+}
+
+#[test]
+fn resource_scope_is_visible_with_and_without_primary_navigation() {
+    for width in [859.0, 860.0] {
+        let mut state = registered_fixture();
+        state.registration.context = None;
+        state.page = Page::Tools;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (width, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime.find("floating-route-tabs").is_some(),
+            width >= 860.0
+        );
+        let scope = status_check_element(&runtime, "resource-scope");
+        assert_eq!(scope.text.as_deref(), Some("Backend-wide"));
+        assert_eq!(scope.rect, scope.visible);
+        runtime.update(|state, _| state.navigate(Page::Jobs));
+        runtime.frame(0.2);
+        let scope = status_check_element(&runtime, "resource-scope");
+        assert_eq!(
+            scope.text.as_deref(),
+            Some("Workstation activity: registration required")
+        );
+        assert_eq!(scope.rect, scope.visible);
+    }
+}
+
+#[test]
+fn workstation_modules_keep_keyboard_focus_when_the_workspace_narrows() {
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (1440.0, 860.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    runtime.frame(0.1);
+    let summary = status_check_element(&runtime, "workstation-hub-active-card");
+    assert_eq!(summary.role, "group");
+    assert!(!summary.focusable, "active workstation is a summary");
+    const DATA: &str = "workstation-module-brain";
+    runtime.update(|_, tx| {
+        tx.scroll_center_in_instant("workstation-body", DATA);
+        tx.focus(DATA, true);
+    });
+    runtime.frame(0.2);
+    let wide = status_check_element(&runtime, DATA);
+    assert!(wide.focused);
+    runtime.set_viewport((640.0, 480.0), 1.0);
+    runtime.frame(0.3);
+    runtime.frame(0.4);
+    let compact = status_check_element(&runtime, DATA);
+    assert_eq!(compact.path, wide.path);
+    assert!(compact.focused, "the same module keeps keyboard focus");
+    for key in ["brain", "tools", "vault", "models", "jobs"] {
+        assert!(status_check_element(&runtime, &format!("workstation-module-{key}")).focusable);
+    }
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.5);
+    assert_eq!(runtime.state.page, Page::Brain);
+}
+
+#[test]
 fn real_shell_navigation_works_offline_without_boundary_effects() {
     let default_state = State::default();
     assert_eq!(default_state.page, Page::Workstation);

@@ -191,8 +191,9 @@ def prompt_source():
             print(error)
 
 
-def git_at(checkout, *args):
-    return subprocess.check_output(["git", "-C", str(checkout), *args], text=True, timeout=180).strip()
+def git_at(checkout, *args, env=None):
+    return subprocess.check_output(["git", "-C", str(checkout), *args],
+                                   text=True, timeout=180, env=env).strip()
 
 
 def fetch_build_revision(shared, ref, *, remote="origin"):
@@ -245,6 +246,41 @@ def build_revision(shared, source):
         return revision
 
 
+def remove_missing_build_worktree(shared, checkout):
+    worktrees = git_path(shared, "--git-common-dir") / "worktrees"
+    registered = []
+    # The back-pointer identifies the exact path even when another worktree has
+    # the same basename. Git 2.30 has no NUL-delimited worktree listing.
+    for gitdir in worktrees.glob("*/gitdir"):
+        if not gitdir.is_file():
+            continue
+        target = Path(os.fsdecode(gitdir.read_bytes().removesuffix(b"\n")))
+        if not target.is_absolute():
+            target = (gitdir.parent / target).resolve()
+        if target == checkout / ".git":
+            registered.append(gitdir.parent)
+    if not registered:
+        return
+    require(len(registered) == 1, "Multiple Git worktrees are registered at the Quick Start path")
+    admin = registered[0]
+    require(not os.path.lexists(admin / "locked"), "The missing Quick Start worktree is locked")
+    require(git_at(shared, "--git-dir", str(admin), "rev-parse", "--abbrev-ref", "HEAD") == "HEAD",
+            "The missing Quick Start worktree is attached to a branch")
+    index = admin / "index"
+    require(index.is_file() and not index.is_symlink() and not os.path.lexists(admin / "index.lock"),
+            "The missing Quick Start worktree needs an intact saved Git index")
+    try:
+        git_at(shared, "--git-dir", str(admin), "diff-index", "--cached", "--quiet", "--no-ext-diff",
+               "--ignore-submodules=none", "HEAD", "--", env={**os.environ, "GIT_INDEX_FILE": str(index)})
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            raise ValueError("The missing Quick Start worktree has staged changes") from error
+        raise ValueError("Could not verify the missing Quick Start worktree's saved Git index") from error
+    require(not os.path.lexists(checkout) and checkout.resolve() == checkout,
+            "The Quick Start worktree path changed while recovering its registration")
+    git_at(shared, "worktree", "remove", "--", str(checkout))
+
+
 def checkout_build_source(shared, source):
     revision = build_revision(shared, source)
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "Build source must resolve to an exact Git commit")
@@ -261,6 +297,7 @@ def checkout_build_source(shared, source):
             git_at(checkout, "switch", "--detach", revision)
     else:
         checkout.parent.mkdir(parents=True, exist_ok=True)
+        remove_missing_build_worktree(shared, checkout)
         git_at(shared, "worktree", "add", "--detach", str(checkout), revision)
     require_clean_build_source(checkout)
     print(f"Building {source} at {revision} in {checkout}", flush=True)

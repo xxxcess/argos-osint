@@ -420,11 +420,21 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         "workstation-diagnostics/trigger",
         "workstation-stop-local-backend",
     ] {
-        runtime.update(|_, tx| tx.scroll_into_view(key));
+        runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", key));
         clock += 1.0 / 60.0;
         runtime.frame(clock);
         let (x, y) = runtime.find(key).expect("visible Workstation control");
-        assert!((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y));
+        let [left, top, width, height] = runtime
+            .presented("workstation-body")
+            .expect("Workstation scroll viewport");
+        assert!(
+            (left..left + width).contains(&x) && (top..top + height).contains(&y),
+            "{key} center ({x}, {y}) is outside the Workstation scroll viewport"
+        );
+        assert!(
+            runtime.element_at_in(key, x, y).is_some(),
+            "{key} is clipped at its center"
+        );
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         clock += 1.0 / 60.0;

@@ -1,5 +1,6 @@
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import type { RegisteredWebContext } from "@argos/api-client";
+export const LONG_FIXTURE_CONNECT_ID: string;
 export function startConnectGateway(options?: {
   apiToken?: string;
   dataHandler?: (

@@ -396,7 +396,7 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
 }
 
 #[test]
-fn workstation_modules_keep_keyboard_focus_when_the_workspace_narrows() {
+fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -411,34 +411,32 @@ fn workstation_modules_keep_keyboard_focus_when_the_workspace_narrows() {
     let summary = status_check_element(&runtime, "workstation-hub-active-card");
     assert_eq!(summary.role, "group");
     assert!(!summary.focusable, "active workstation is a summary");
-    const DATA: &str = "workstation-module-brain";
+    const SWITCH: &str = "workstation-hub-switch-card";
     runtime.update(|_, tx| {
-        tx.scroll_center_in_instant("workstation-body", DATA);
-        tx.focus(DATA, true);
+        tx.scroll_center_in_instant("workstation-body", SWITCH);
+        tx.focus(SWITCH, true);
     });
     runtime.frame(0.2);
-    let wide = status_check_element(&runtime, DATA);
+    let wide = status_check_element(&runtime, SWITCH);
     assert!(wide.focused);
     runtime.set_viewport((640.0, 480.0), 1.0);
     runtime.frame(0.3);
     runtime.frame(0.4);
-    let compact = status_check_element(&runtime, DATA);
+    let compact = status_check_element(&runtime, SWITCH);
     assert_eq!(compact.path, wide.path);
-    assert!(compact.focused, "the same module keeps keyboard focus");
-    for key in ["brain", "tools", "vault", "models", "jobs"] {
-        assert!(status_check_element(&runtime, &format!("workstation-module-{key}")).focusable);
-    }
+    assert!(compact.focused, "the switch card keeps keyboard focus");
+    assert!(runtime.find("workstation-hub-modules").is_none());
     runtime.key(rune::KeyEvent {
         key: rune::Key::Enter,
         mods: rune::Mods::default(),
     });
     runtime.frame(0.5);
-    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.state.startup.active());
 }
 
 #[test]
-fn workstation_shortcuts_stay_in_place_when_diagnostics_changes() {
-    const ACTION: &str = "workstation-module-brain";
+fn workstation_controls_stay_in_place_when_diagnostics_changes() {
+    const ACTION: &str = "workstation-hub-switch-card";
     const DISCLOSURE: &str = "workstation-diagnostics/trigger";
     for size in [(640.0, 480.0), (1440.0, 860.0)] {
         let mut runtime = Runtime::new(registered_fixture(), app::view, size, Env::new(true, 1.0));

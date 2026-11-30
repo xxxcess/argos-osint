@@ -3768,12 +3768,13 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
             .key("inbox-qa-settings")
             .finish(MetalFinish::Gunmetal)
             .on_press_tx(|state: &mut State, tx| {
+                let return_focus = state.inbox_focus_return();
                 state.close_inbox(tx);
                 if state.connected() {
                     state.open_computer_settings();
                     tx.focus("settings-section-title", true);
                 } else {
-                    state.open_workstation_setup(tx);
+                    state.open_workstation_setup_from(Some(return_focus), tx);
                 }
                 state.inbox_qa.next_settings_at = 0.0;
             })
@@ -4870,6 +4871,7 @@ mod tests {
     fn disconnected_inbox_opens_guided_workstation_setup() {
         const ACTION: &str = "inbox-qa-settings";
         let mut runtime = active_drawer((640.0, 480.0));
+        runtime.on_key = crate::app::spec().on_key;
         runtime.update(|state, _| {
             state.connection.status = crate::connection::ConnectionStatus::Disconnected;
         });
@@ -4888,6 +4890,17 @@ mod tests {
             .elements()
             .iter()
             .any(|element| { element.key.as_deref() == Some("startup-local") && element.focused }));
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.6);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("inbox-toggle")
+                && element.focused
+                && element.rect == element.visible
+        }));
     }
 
     #[test]

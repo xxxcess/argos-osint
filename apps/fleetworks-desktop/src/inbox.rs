@@ -799,7 +799,7 @@ impl State {
         self.inbox_qa.request_resume();
     }
 
-    fn inbox_focus_return(&self) -> &'static str {
+    pub(crate) fn inbox_focus_return(&self) -> &'static str {
         self.inbox.focus_return.unwrap_or("inbox-toggle")
     }
 

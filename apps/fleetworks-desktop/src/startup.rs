@@ -961,10 +961,18 @@ fn activate_on_return(
 
 impl State {
     pub(crate) fn open_workstation_setup(&mut self, tx: &mut Tx) {
+        let return_focus = (tx.focused() == Some("nav-setup")).then_some("nav-setup");
+        self.open_workstation_setup_from(return_focus, tx);
+    }
+
+    pub(crate) fn open_workstation_setup_from(
+        &mut self,
+        return_focus: Option<&'static str>,
+        tx: &mut Tx,
+    ) {
         if self.startup.active() {
             return;
         }
-        let return_focus = (tx.focused() == Some("nav-setup")).then_some("nav-setup");
         self.startup = Startup {
             active: true,
             reentry: true,
@@ -992,9 +1000,10 @@ impl State {
             return false;
         }
         let focus = match (self.page, self.connected(), self.startup.return_focus) {
+            (_, _, Some("inbox-toggle")) => "inbox-toggle",
             (_, false, Some("nav-setup")) => "nav-setup",
-            (app::Page::Workstation, true, _) => "workstation-hub-switch-card",
-            (app::Page::Workstation, false, _) => "workstation-setup-gateway",
+            (app::Page::Workstation, true, None) => "workstation-hub-switch-card",
+            (app::Page::Workstation, false, None) => "workstation-setup-gateway",
             _ => self.shell_focus_anchor(),
         };
         self.startup.finish();

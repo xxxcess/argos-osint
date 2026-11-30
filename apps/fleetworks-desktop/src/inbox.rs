@@ -3498,6 +3498,65 @@ mod tests {
     }
 
     #[test]
+    fn job_notice_uses_the_jobs_slide_only_within_the_destination() {
+        use crate::accessibility::FixtureAccessibility;
+        use crate::app::Page;
+        use crate::logs::ActivityTab;
+
+        const ACTION: &str = "inbox-item-3-action";
+        const SCREEN: &str = "screen-jobs";
+        const DETAIL: &str = "jobs-detail-view";
+        for page in [Page::Jobs, Page::Tools] {
+            for reduced_motion in [false, true] {
+                let mut state = crate::tests::registered_fixture();
+                state.page = page;
+                state.accessibility.fixture_override = Some(FixtureAccessibility {
+                    reduced_motion,
+                    ..Default::default()
+                });
+                seed_drawer(&mut state.inbox, 900.0);
+                let mut runtime = runtime(state, (640.0, 480.0));
+                assert_eq!(runtime.find("jobs-list-view").is_some(), page == Page::Jobs);
+                runtime.update(|_, tx| tx.scroll_into_view(ACTION));
+                runtime.frame(0.3);
+                click_notification(&mut runtime, ACTION, 0.0);
+
+                assert!(!runtime.state.inbox.open);
+                assert_eq!(runtime.state.page, Page::Jobs);
+                assert_eq!(runtime.state.activity_tab, ActivityTab::Logs);
+                assert!(runtime.find("jobs-list-view").is_none());
+                let elements = runtime.elements();
+                let element = |key| {
+                    elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+                        .unwrap_or_else(|| panic!("missing {key}"))
+                };
+                let screen = element(SCREEN);
+                let detail = element(DETAIL);
+                assert_eq!(screen.rect, screen.target);
+                if reduced_motion {
+                    assert_eq!(screen.opacity, 1.0);
+                    assert_eq!(detail.opacity, 1.0);
+                    assert_eq!(detail.rect, detail.target);
+                } else if page == Page::Jobs {
+                    assert_eq!(screen.opacity, 1.0);
+                    assert!(detail.rect[0] > detail.target[0] + 1.0, "{detail:?}");
+                } else {
+                    assert!((0.87..1.0).contains(&screen.opacity), "{screen:?}");
+                    assert_eq!(detail.opacity, screen.opacity);
+                    assert_eq!(detail.rect, detail.target);
+                }
+                let settled_rect = detail.target;
+                runtime.frame(0.5);
+                let (rect, opacity) = runtime.presented(DETAIL).expect("settled job logs");
+                assert_eq!(rect, settled_rect);
+                assert!(opacity >= 0.999);
+            }
+        }
+    }
+
+    #[test]
     fn drawer_actions_update_badges_and_keep_the_selected_notification_on_screen() {
         let mut state = crate::tests::registered_fixture();
         seed_drawer(&mut state.inbox, 900.0);

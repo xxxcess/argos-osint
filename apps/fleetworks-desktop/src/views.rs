@@ -1211,11 +1211,7 @@ fn workstation_hero_banner(
                             kit,
                         )),
                 )
-                .child(
-                    rune::text("Workstation Hub")
-                        .font(kit.ty.heading_lg)
-                        .color(kit.c.text_base),
-                )
+                .child(heading("Workstation Hub", kit))
                 .child(
                     rune::text(subtitle)
                         .font(kit.ty.small)

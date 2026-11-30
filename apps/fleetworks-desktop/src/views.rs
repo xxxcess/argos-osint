@@ -1093,17 +1093,13 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .build(kit, preferences, pointer_ref),
         );
     }
-    body = body.child(crate::readiness_cards::workstation_section(
-        state,
-        preferences,
-        kit,
-    ));
-    if state.connected() && !state.setup_gateway {
-        body = body.child(workstation_hub(state, preferences, kit));
-    }
-
-    let scroller = scroll(
-        body.child(
+    body = body
+        .child(crate::readiness_cards::workstation_section(
+            state,
+            preferences,
+            kit,
+        ))
+        .child(
             rune::col()
                 .key("workstation-diagnostics")
                 .w_full()
@@ -1123,9 +1119,12 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                         .workstation_diagnostics_open
                         .then(|| workstation_diagnostics(state, preferences, kit)),
                 ),
-        ),
-        "workstation-body",
-    );
+        );
+    if state.connected() && !state.setup_gateway {
+        body = body.child(workstation_hub(state, preferences, kit));
+    }
+
+    let scroller = scroll(body, "workstation-body");
 
     let particle_seconds = ((state.clock * 2.0).floor() / 2.0) as f32;
 

@@ -1083,9 +1083,6 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                     .build(kit, layers);
             }
         }
-        if !state.setup_gateway {
-            body = body.child(workstation_hub(state, preferences, kit));
-        }
     } else {
         body = body.child(
             ActionButton::new("Setup Gateway")
@@ -1101,6 +1098,9 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         preferences,
         kit,
     ));
+    if state.connected() && !state.setup_gateway {
+        body = body.child(workstation_hub(state, preferences, kit));
+    }
 
     let scroller = scroll(
         body.child(

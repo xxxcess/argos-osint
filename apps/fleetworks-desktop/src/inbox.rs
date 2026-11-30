@@ -1118,6 +1118,7 @@ pub(crate) fn dock(state: &State, cx: &Cx<State>, kit: &Kit, preferences: ViewPr
         .role("complementary")
         .label("Inbox")
         .focus_return(state.inbox_focus_return())
+        .on_key(State::dismiss_docked_inbox_on_escape)
         .w(DRAWER_WIDTH)
         .h_full()
         .min_h(0.0)

@@ -415,16 +415,16 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
     runtime.frame(0.0);
     assert!(runtime.find("workstation-stop-local-backend").is_none());
     let mut clock = 0.0;
-    for key in [
-        "workstation-diagnostics/trigger",
-        "workstation-stop-local-backend",
+    for (viewport, key) in [
+        ("workstation-body", "workstation-hub-switch-card"),
+        ("startup-choice-controls", "workstation-stop-local-backend"),
     ] {
-        runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", key));
+        runtime.update(|_, tx| tx.scroll_center_in_instant(viewport, key));
         clock += 1.0 / 60.0;
         runtime.frame(clock);
         let (x, y) = runtime.find(key).expect("visible Workstation control");
         let ([left, top, width, height], _) = runtime
-            .presented("workstation-body")
+            .presented(viewport)
             .expect("Workstation scroll viewport");
         assert!(
             (left..left + width).contains(&x) && (top..top + height).contains(&y),
@@ -442,6 +442,13 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         runtime.pointer_up(x, y);
         clock += 1.0 / 60.0;
         runtime.frame(clock);
+        if key == "workstation-hub-switch-card" {
+            assert!(
+                runtime.state.connected(),
+                "opening setup keeps the running backend"
+            );
+            assert_eq!(runtime.state.connection.epoch, epoch);
+        }
     }
     assert!(!runtime.state.connected());
     assert!(runtime.state.client.is_none());

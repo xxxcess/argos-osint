@@ -1328,7 +1328,7 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     state.clock = now;
     let mut changed = false;
-    if state.startup.active() && !state.setup_gateway {
+    if state.startup.active() && !state.setup_gateway && !state.connected() {
         return state.poll_startup_default(tx);
     }
     changed |= state.poll_startup_wiring(now, tx);
@@ -1404,6 +1404,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         if event.key == Key::Escape && state.setup_gateway {
             state.return_to_startup_choice(tx);
             return true;
+        }
+        if event.key == Key::Escape && !tx.key_repeat() {
+            return state.dismiss_workstation_setup(tx);
         }
         return false;
     }
@@ -1586,9 +1589,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         } else {
             sidebar = sidebar.child(
-                SidebarRow::new("Setup Gateway")
+                SidebarRow::new("Workstation Setup")
                     .icon(&icons::SERVER)
-                    .on_select(|state: &mut State, _| state.open_connection_settings())
+                    .on_select(State::open_workstation_setup)
                     .build(&kit)
                     .key("nav-setup"),
             );
@@ -2248,8 +2251,8 @@ fn compact_icon_rail(
         }
     } else {
         rail = rail.child(
-            nav_icon(&icons::SERVER, "Setup Gateway", state.setup_gateway)
-                .on_press(State::open_connection_settings)
+            nav_icon(&icons::SERVER, "Workstation Setup", state.setup_gateway)
+                .on_press_tx(State::open_workstation_setup)
                 .key("nav-setup"),
         );
     }

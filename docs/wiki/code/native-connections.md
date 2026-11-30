@@ -6,7 +6,7 @@
 
 ## Cold-launch startup
 
-The **Choose a workstation folder** grid fades in beneath [Quiet Orbit](../../design/matte-canvas/motion.md). Select **Default folder** for `~/.fleetworks/local-backend/embedded` or select a saved folder by its name and path. Selecting the tile starts the bundled Embedded companion in that folder over a private Unix socket.
+The full-screen **Choose a workstation folder** grid fades in beneath the Fleetworks mark. Select **Default folder** for `~/.fleetworks/local-backend/embedded` or select a saved folder by its name and path. Selecting a folder tile starts its bundled Embedded companion over a private Unix socket. Select **Distributed** to enter a gateway URL and pair with an operator-managed backend. [Quiet Orbit](../../design/matte-canvas/motion.md) · [Pairing and Keychain](#pairing-and-keychain-agreed-target)
 
 If macOS reports a new device number for an existing APFS settings directory, select **Retry folder access** to keep the installation and reopen its saved folders. Then select the folder you want to open. [Protected settings boundary](native-workspaces.md#protected-settings-boundary)
 
@@ -16,7 +16,9 @@ Select a folder to start the companion and open setup immediately. **Embedded co
 
 The final health slide displays the selected workstation folder name and the latest observations for the registered workstation. If the read fails or takes longer than ten seconds, the slide shows unavailable checks. After the hold, **Enter Workstation** becomes available and the slide stays open for review. Select the button or press Enter to open Workstation Status. Actor seeding and index building are actions on the **Actor catalog** and **Actor search** rows of **Status checks**. Turn on **Assistant** under **Settings → Computer** to use Embedded inference.
 
-After startup, use **Settings → Connection** to start or stop Embedded or to switch to Distributed and pair with a gateway. **Workstation Status → Diagnostics** contains transport, companion, and capability details. A launch with `--api-origin` or `--api-token-file` bypasses the folder picker. The `backend-choice` fixture renders the folder grid with synthetic data.
+After startup, select **Workstation Status → Workstations & Connection** to reopen the chooser. From disconnected Status or the command panel, select **Workstation Setup**. A running Embedded companion adds a red power-icon **Stop Embedded** tile for graceful shutdown. An explicit switch away from the running companion also uses its shutdown handoff. Closing the chooser without a backend selection returns to the current session.
+
+A launch with `--api-origin` or `--api-token-file` bypasses the chooser. The `backend-choice` fixture renders the same grid with synthetic data.
 
 The **Actor catalog** action opens Actor maintenance for a registered workstation with maintenance permission. Use the bundled catalog or select a local CSV using a path on Linux or the native picker where available. Validation shows the row count before you confirm **Seed actors**. The **Actor search** row can start an index build once the catalog is ready. Open active work from its check or from **Jobs**.
 
@@ -36,14 +38,14 @@ Embedded seeding uses the companion’s memory and disk guard. A resource interr
 
 | Backend type | Setup and ownership |
 | --- | --- |
-| **Embedded** | **Start Embedded Backend** starts the bundled companion with a private state directory. The app uses a private Unix socket. **Stop Embedded Backend** stops the companion after its shutdown handoff. |
-| **Distributed** | **Connect** authenticates to the selected operator-managed gateway over HTTP(S). This type also covers a Compose gateway on the same machine. The operator owns the service lifecycle, deployment credentials and persistent stores. |
+| **Embedded** | Select a workstation folder to start the bundled companion with a private state directory. The app uses a private Unix socket. While it runs, **Stop Embedded** in the chooser initiates shutdown. |
+| **Distributed** | Select **Distributed** in the chooser to open gateway setup. **Connect** authenticates to the selected operator-managed gateway over HTTP(S). This type also covers a Compose gateway on the same machine. The operator owns the service lifecycle, deployment credentials and persistent stores. |
 
 Both types use the shared native contract for registered identity, readiness, actor CSV seeding and search, and scoped jobs and logs. Equivalent operations use the same permission, revision, acceptance and recovery rules. Availability comes from the selected backend's capabilities and readiness. Embedded startup readiness reflects its bundled engine probes. Distributed readiness reflects its configured service probes and worker owners. Atlas collection uses the Distributed Atlas overlay’s worker, private NLP and Rust-BERT runtime. Intel Web uses a Distributed relay credential and its own session boundary. The app fences requests and clears state when the backend context changes. Existing saved profiles keep the `local` and `remote` transport identifiers. Embedded uses the `local://` profile origin and the `local-ipc` companion role. The desktop gives the verified companion one endpoint of an unnamed Unix socket pair. The handshake negotiates protocol 2, framed control messages, and a window of four raw dataset chunks up to 256 KiB each. The companion acknowledges the cumulative bytes received and handles control requests while uploads are in flight. The socket is inherited by the child process and has no listener address. The companion restores close-on-exec before it starts helpers, bounds control frames and queued work, and uses a private single-writer state directory. Distributed uses the saved HTTP(S) origin.
 
 **Status checks** follows the connected backend. Embedded checks the IPC gateway, datastore, workstation registration, bundled language service, actor catalog and serving search index. Distributed also reports its standalone Jobs, Brain, Control and Classifier service checks and the verified Atlas BERT inference state. A Distributed service check shows Unknown when a configured or verified observation is missing. Embedded marks those standalone checks as inapplicable so they stay outside the checklist and its totals.
 
-Open **Diagnostics** below **Status checks** to see connection mode, health, transport and the current registration and deployment identifiers. Distributed shows its gateway origin. Embedded shows its private state directory, advertised capabilities and operational warnings. Use **Stop Embedded Backend** in Diagnostics to stop a connected companion.
+Open **Diagnostics** below **Status checks** to see connection mode, health, transport and the current registration and deployment identifiers. Distributed shows its gateway origin. Embedded shows its private state directory, advertised capabilities and operational warnings.
 
 The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) uses a real HTTP gateway and the Embedded companion with disposable storage. It verifies shared actor maintenance behavior and records transport-specific authority and shutdown behavior. Distributed Compose and installed GUI evidence are tracked as separate journeys. The [Linux CI guide](ci.md#nightly-gsd-order) describes how parity and visual evidence fit into the first pass.
 
@@ -65,7 +67,7 @@ The toolbar **Inbox** bell shows the unread count and opens a full-height drawer
 
 Filter this workstation’s observed notifications by text. Groups collect related job, service, or connection changes and show time headings. The group with the latest notification appears first. Expand a group to read its newest notifications first. The list scrolls independently and uses at most half the drawer height. Opening the drawer leaves items unread. An unread dot disappears after you close an opened item. Use the check icon on a group header to mark that group read. **Open job** goes to a tracked job and **View status** opens the matching readiness details on Workstation Status. Background actor indexing is a readiness update and leaves the Jobs count unchanged. A hairline divides notifications from the Inbox transcript. New notifications and submitted turns enter with a short upward slide. Reduced Motion shows them directly.
 
-When Brain is on, an Embedded companion with the Assistant capability shows the **Explain in Assistant** icon in the header of an eligible private job in Jobs. In Inbox, the status and Assistant icons sit beside the notification timestamp. **View status** opens the matching readiness check. **Explain in Assistant** opens Inbox with an empty question field and a preview of the attached job or notification. The generator uses fresh readiness or scoped job activity when the operator sends the question. [Assistant triage](assistant-chat-contract.md#jobs-and-inbox-triage)
+When **Assistant** is enabled, an Embedded companion with the Assistant capability shows the **Explain in Assistant** icon in the header of an eligible private job in Jobs. In Inbox, the status and Assistant icons sit beside the notification timestamp. **View status** opens the matching readiness check. **Explain in Assistant** opens Inbox with an empty question field and a preview of the attached job or notification. The generator uses fresh readiness or scoped job activity when the operator sends the question. [Assistant triage](assistant-chat-contract.md#jobs-and-inbox-triage)
 
 The app keeps at most 50 items and clears them when the connection authority changes. Notifications cover visible job completion, readiness transitions, and connection success or failure. Item text uses fixed wording and bounded titles without exposing error text, URLs, or credentials.
 
@@ -73,7 +75,7 @@ The contextual **Assistant** dock is disabled by default (`Assistant::enabled` i
 
 ## Command panel
 
-Cmd/Ctrl+K opens a fixed list of navigation actions for pages, Connection settings, Inbox and the contextual Assistant when enabled. Typing filters the list. Arrow keys move, Enter opens the selection, and Escape returns focus to Settings, or to Inbox when the sidebar is collapsed. Actions that could accept work, such as seed or index, only open their page, where the existing review step still applies. While the panel is open it is the only overlay.
+Cmd/Ctrl+K opens a fixed list of navigation actions for pages, **Workstation Setup**, **Settings**, **Inbox** and the contextual Assistant when enabled. **Workstation Setup** opens the workstation chooser. Typing filters the list. Arrow keys move, Enter opens the selection, and Escape returns focus to Settings, or to Inbox when the sidebar is collapsed. Actions that could accept work, such as seed or index, only open their page, where the existing review step still applies. While the panel is open it is the only overlay.
 
 <a id="pairing-and-keychain-agreed-target"></a>
 

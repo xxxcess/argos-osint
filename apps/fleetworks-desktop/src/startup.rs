@@ -1,12 +1,15 @@
-//! Cold-launch folder selection and readiness checks before entering the workstation.
+//! Guided backend selection and readiness checks before entering the workstation.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use fleetworks_contracts::Client;
 use fleetworks_workstation::native::BackendKind;
 use rune::El;
 use rune::Key;
 use rune::KeyEvent;
 use rune::Mods;
+use rune::TextEdit;
 use rune::Transition;
 use rune::Tx;
 use rune_kit::glyphs;
@@ -17,12 +20,15 @@ use crate::accessibility::ViewPreferences;
 use crate::app;
 use crate::app::Load;
 use crate::connection::ConnectionStatus;
+use crate::connection::RequestTask;
+use crate::connection_profiles::EmbeddedTarget;
 use crate::icons;
 use crate::local_backend::BinaryDiscoveryStatus;
 use crate::material;
 use crate::material::GlassSurface;
 use crate::material::MetalFinish;
 use crate::orbit;
+use crate::pairing::PairingFailure;
 use crate::startup_checks;
 use crate::startup_checks::CheckStatus;
 use crate::theme;
@@ -34,6 +40,10 @@ use crate::State;
 
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
+const DISTRIBUTED: &str = "startup-distributed";
+const STOP_EMBEDDED: &str = "workstation-stop-local-backend";
+const BACK: &str = "startup-back";
+const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
 const RAIL_SLOT: &str = "startup-rail-mark-slot";
 const WIRING_HOLD_SECONDS: f64 = 4.0;
@@ -43,6 +53,17 @@ const ENTER_WORKSTATION: &str = "startup-enter-workstation";
 const CONNECTION_DOT: &str = "startup-wiring-step-connection";
 const REGISTRATION_DOT: &str = "startup-wiring-step-registration";
 const HEALTH_CHECKS_DOT: &str = "startup-wiring-step-health-checks";
+const SWITCH_STATUS: &str = "startup-switch-status";
+
+enum Destination {
+    Embedded(Option<String>),
+    Distributed(String),
+}
+
+struct FolderValidation {
+    attempt: Arc<()>,
+    _request: RequestTask,
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum WiringStage {
@@ -72,13 +93,21 @@ impl Wiring {
     }
 }
 
-/// Cold-launch presentation state. Scripted launches and ordinary fixtures skip it by default.
+/// Presentation state for cold launch and Workstation Setup.
 #[derive(Default)]
 pub struct Startup {
     active: bool,
+    reentry: bool,
+    return_focus: Option<&'static str>,
     start_default_embedded: bool,
     wiring: Option<Wiring>,
     target_id: Option<String>,
+    pending_destination: Option<Destination>,
+    folder_validation: Option<FolderValidation>,
+    folder_validation_error: Option<String>,
+    pub(crate) distributed_origin_editing: bool,
+    pub(crate) distributed_origin: TextEdit,
+    pub(crate) distributed_origin_error: Option<String>,
 }
 
 impl Startup {
@@ -100,13 +129,15 @@ impl Startup {
     }
 
     pub(crate) fn finish(&mut self) {
-        self.active = false;
-        self.reset_setup();
+        *self = Self::default();
     }
 
     fn reset_setup(&mut self) {
         self.start_default_embedded = false;
         self.wiring = None;
+        self.distributed_origin_editing = false;
+        self.distributed_origin = TextEdit::default();
+        self.distributed_origin_error = None;
     }
 }
 
@@ -142,7 +173,8 @@ pub(crate) fn view(
         root = root.instant_changes();
     }
     if state.setup_gateway {
-        let (stage, body) = if state.is_local_backend() {
+        let embedded = state.is_local_backend() && !state.startup.distributed_origin_editing;
+        let (stage, body) = if embedded {
             embedded_stage(state, preferences, kit)
         } else {
             (
@@ -155,24 +187,29 @@ pub(crate) fn view(
                         rune::row()
                             .px(20.0)
                             .gap(8.0)
-                            .child(back_button(state.connected(), preferences, kit))
+                            .child(back_button(
+                                !state.can_return_to_startup_choice(),
+                                preferences,
+                                kit,
+                            ))
                             .child(rune::spacer())
                             .children(
-                                (state.connected() && state.registration.context.is_some()).then(
-                                    || {
-                                        ActionButton::new("Open Workstation")
-                                            .key("startup-open-workstation")
-                                            .finish(MetalFinish::Fractured)
-                                            .on_press_tx(State::finish_startup)
-                                            .build(kit, preferences, None)
-                                    },
-                                ),
+                                (state.connected()
+                                    && !state.startup.distributed_origin_editing
+                                    && state.registration.context.is_some())
+                                .then(|| {
+                                    ActionButton::new("Open Workstation")
+                                        .key("startup-open-workstation")
+                                        .finish(MetalFinish::Fractured)
+                                        .on_press_tx(State::finish_startup)
+                                        .build(kit, preferences, None)
+                                }),
                             ),
                     )
                     .child(views::setup_gateway(state, cx, kit)),
             )
         };
-        let top_inset = if state.is_local_backend() {
+        let top_inset = if embedded {
             ((bg_h - 440.0) * 0.42).clamp(20.0, 168.0)
         } else {
             20.0
@@ -212,7 +249,8 @@ pub(crate) fn view(
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {
     let [width, height] = window.unwrap_or([640.0, 480.0]);
-    let [_, orbit_height] = orbit::display_size(Some([width, height - 210.0]));
+    let controls_height = if state.startup.reentry { 276.0 } else { 210.0 };
+    let [_, orbit_height] = orbit::display_size(Some([width, height - controls_height]));
     let creating = state.connection_profiles.embedded_folder.open;
     let controls = if creating {
         folder_form(state, preferences, kit)
@@ -227,6 +265,7 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         .items_center()
         .gap(14.0)
         .pt((height * 0.11).clamp(22.0, 88.0))
+        .pb(if state.startup.reentry { 18.0 } else { 0.0 })
         .child(orbit::static_mark("startup-orbit", orbit_height))
         .child(
             rune::col()
@@ -255,6 +294,29 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
                         .child(controls),
                 ),
         )
+        .children((state.startup.reentry && !creating).then(|| {
+            ActionButton::new("Back to Workstation")
+                .key(BACK)
+                .finish(MetalFinish::Gunmetal)
+                .disabled(state.startup.pending_destination.is_some())
+                .on_press_tx(|state: &mut State, tx| {
+                    state.dismiss_workstation_setup(tx);
+                })
+                .build(kit, preferences, None)
+                .on_key(|state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, |state, tx| {
+                        state.dismiss_workstation_setup(tx);
+                    })
+                })
+        }))
+}
+
+#[derive(Clone, Copy)]
+enum Choice<'a> {
+    Embedded(&'a EmbeddedTarget),
+    AddFolder,
+    Distributed,
+    StopEmbedded,
 }
 
 fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
@@ -263,38 +325,73 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     let available = (width - 32.0).max(20.0);
     let columns = (((available + GAP) / (TILE_WIDTH + GAP)).floor() as usize).clamp(1, 4);
     let tile_width = TILE_WIDTH.min(available);
-    let can_select =
-        (state.fixture || state.workspaces.container.is_some()) && !state.local_backend.stopping;
+    let can_select = state.can_choose_startup_destination();
     let targets = state.embedded_targets();
+    let choices: Vec<_> = targets
+        .iter()
+        .map(Choice::Embedded)
+        .chain([Choice::AddFolder, Choice::Distributed])
+        .chain(
+            state
+                .active_embedded_backend()
+                .then_some(Choice::StopEmbedded),
+        )
+        .collect();
     let mut grid = rune::col()
         .key("startup-folder-grid")
         .w_full()
         .gap(GAP)
         .child(
-            rune::row()
-                .center()
-                .child(views::heading("Choose a workstation folder", kit).role("heading")),
+            rune::row().center().child(
+                views::heading(
+                    if state.startup.reentry {
+                        "Workstation Setup"
+                    } else {
+                        "Choose a workstation folder"
+                    },
+                    kit,
+                )
+                .role("heading"),
+            ),
         );
-    let mut row = rune::row().center().gap(GAP);
-    for (index, target) in targets
-        .iter()
-        .map(Some)
-        .chain(std::iter::once(None))
-        .enumerate()
-    {
-        row = row.child(folder_tile(
-            target,
-            can_select,
-            tile_width,
-            preferences,
-            kit,
-        ));
-        if (index + 1) % columns == 0 || index == targets.len() {
-            grid = grid.child(row.key(format!("startup-folder-row-{}", index / columns)));
-            row = rune::row().center().gap(GAP);
+    for (index, row_choices) in choices.chunks(columns).enumerate() {
+        let mut row = rune::row().center().gap(GAP);
+        for &choice in row_choices {
+            let enabled = can_select
+                && match choice {
+                    Choice::Embedded(target) => {
+                        state.can_choose_embedded_target(target.id.as_deref())
+                    }
+                    Choice::AddFolder => state.fixture || state.workspaces.container.is_some(),
+                    Choice::Distributed | Choice::StopEmbedded => true,
+                };
+            row = row.child(choice_tile(choice, enabled, tile_width, preferences, kit));
         }
+        grid = grid.child(row.key(format!("startup-folder-row-{index}")));
     }
     let status = match &state.workspaces.snapshot {
+        _ if state.local_backend.stopping || state.startup.folder_validation.is_some() => {
+            let label = if state.local_backend.stopping {
+                "Stopping the Embedded backend…"
+            } else {
+                "Checking access to the workstation folder…"
+            };
+            Some(
+                views::quiet(label, kit)
+                    .key(SWITCH_STATUS)
+                    .role("status")
+                    .focusable(true)
+                    .tab_index(-1),
+            )
+        }
+        _ if state.startup.folder_validation_error.is_some() => Some(startup_error(
+            state
+                .startup
+                .folder_validation_error
+                .as_deref()
+                .unwrap_or_default(),
+            kit,
+        )),
         Load::Failed(error) => Some(
             rune::col().gap(7.0).child(startup_error(error, kit)).child(
                 ActionButton::new("Retry folder access")
@@ -305,12 +402,6 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
         ),
         Load::Pending | Load::Loading => Some(ui_components::skeleton_text_value(
             "Opening workstation folders",
-            150.0,
-            StatusTone::Info,
-            preferences,
-        )),
-        _ if state.local_backend.stopping => Some(ui_components::skeleton_text_value(
-            "Stopping the previous Embedded backend",
             150.0,
             StatusTone::Info,
             preferences,
@@ -341,23 +432,50 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     }))
 }
 
-fn folder_tile(
-    target: Option<&crate::connection_profiles::EmbeddedTarget>,
+fn choice_tile(
+    choice: Choice<'_>,
     enabled: bool,
     width: f32,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let (key, glyph, title, path) = match target {
-        Some(target) => (
+    let (key, glyph, title, path, tone) = match choice {
+        Choice::Embedded(target) => (
             folder_key(target.id.as_deref()),
             &glyphs::FOLDER,
             target.name.as_str(),
             Some(target.path.as_str()),
+            StatusTone::Accent,
         ),
-        None => (ADD_FOLDER.to_owned(), &icons::PLUS, "Add folder", None),
+        Choice::AddFolder => (
+            ADD_FOLDER.to_owned(),
+            &icons::PLUS,
+            "Add folder",
+            None,
+            StatusTone::Accent,
+        ),
+        Choice::Distributed => (
+            DISTRIBUTED.to_owned(),
+            &icons::SERVER,
+            "Distributed",
+            None,
+            StatusTone::Cyan,
+        ),
+        Choice::StopEmbedded => (
+            STOP_EMBEDDED.to_owned(),
+            &icons::POWER,
+            "Stop Embedded",
+            None,
+            StatusTone::Err,
+        ),
     };
     let label = path.map_or_else(|| title.to_owned(), |path| format!("Open {title}. {path}"));
+    let help = match choice {
+        Choice::Embedded(_) => path.unwrap_or_default(),
+        Choice::AddFolder => "Choose a folder or enter its path",
+        Choice::Distributed => "Connect to a managed gateway",
+        Choice::StopEmbedded => "Shut down the running Embedded backend",
+    };
     let tile = rune::col()
         .key(key)
         .size(width, 108.0)
@@ -372,15 +490,15 @@ fn folder_tile(
         .disabled(!enabled)
         .focusable(enabled)
         .label(label)
-        .help(path.unwrap_or("Choose a folder or enter its path"))
+        .help(help)
         .child(
             rune::row()
                 .size(44.0, 44.0)
                 .radius(22.0)
                 .center()
-                .fill(StatusTone::Accent.bg())
-                .border(1.0, StatusTone::Accent.border())
-                .child(rune::icon(glyph, 21.0).color(StatusTone::Accent.fg()))
+                .fill(tone.bg())
+                .border(1.0, tone.border())
+                .child(rune::icon(glyph, 21.0).color(tone.fg()))
                 .a11y_hidden(),
         )
         .child(
@@ -399,23 +517,36 @@ fn folder_tile(
                 .truncate_middle()
                 .a11y_hidden()
         }));
-    let tile = if let Some(target) = target {
-        let pointer_id = target.id.clone();
-        let keyboard_id = target.id.clone();
-        tile.on_press_tx(move |state: &mut State, tx| {
-            state.open_startup_target(pointer_id.as_deref(), tx);
-        })
-        .on_key(move |state: &mut State, event, tx| {
-            activate_on_return(state, event, tx, |state, tx| {
-                state.open_startup_target(keyboard_id.as_deref(), tx);
-            })
-        })
-    } else {
-        tile.on_press_tx(State::open_embedded_folder)
-            .on_key(|state: &mut State, event, tx| {
-                activate_on_return(state, event, tx, State::open_embedded_folder)
-            })
-    };
+    let tile =
+        match choice {
+            Choice::Embedded(target) => {
+                let pointer_id = target.id.clone();
+                let keyboard_id = target.id.clone();
+                tile.on_press_tx(move |state: &mut State, tx| {
+                    state.open_startup_target(pointer_id.as_deref(), tx);
+                })
+                .on_key(move |state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, |state, tx| {
+                        state.open_startup_target(keyboard_id.as_deref(), tx);
+                    })
+                })
+            }
+            Choice::AddFolder => tile.on_press_tx(State::open_embedded_folder).on_key(
+                |state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::open_embedded_folder)
+                },
+            ),
+            Choice::Distributed => tile.on_press_tx(State::open_distributed_setup).on_key(
+                |state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::open_distributed_setup)
+                },
+            ),
+            Choice::StopEmbedded => tile.on_press_tx(State::stop_startup_embedded).on_key(
+                |state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::stop_startup_embedded)
+                },
+            ),
+        };
     material::glass_control(tile, preferences)
 }
 
@@ -517,7 +648,7 @@ fn startup_error(detail: &str, kit: &Kit) -> El {
 
 fn back_button(disabled: bool, preferences: ViewPreferences, kit: &Kit) -> El {
     ActionButton::new("Back")
-        .key("startup-back")
+        .key(BACK)
         .finish(MetalFinish::Gunmetal)
         .disabled(disabled)
         .on_press_tx(State::return_to_startup_choice)
@@ -824,8 +955,220 @@ fn activate_on_return(
 }
 
 impl State {
+    pub(crate) fn open_workstation_setup(&mut self, tx: &mut Tx) {
+        if self.startup.active() {
+            return;
+        }
+        let return_focus = (tx.focused() == Some("nav-setup")).then_some("nav-setup");
+        self.startup = Startup {
+            active: true,
+            reentry: true,
+            return_focus,
+            ..Startup::default()
+        };
+        self.settings_open = false;
+        self.setup_gateway = false;
+        tx.instant();
+        let first =
+            if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
+                LOCAL
+            } else {
+                BACK
+            };
+        tx.focus(first, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn dismiss_workstation_setup(&mut self, tx: &mut Tx) -> bool {
+        if !self.startup.reentry
+            || self.setup_gateway
+            || self.startup.pending_destination.is_some()
+            || self.connection_profiles.embedded_folder.open
+        {
+            return false;
+        }
+        let focus = match (self.page, self.connected(), self.startup.return_focus) {
+            (_, false, Some("nav-setup")) => "nav-setup",
+            (app::Page::Workstation, true, _) => "workstation-hub-switch-card",
+            (app::Page::Workstation, false, _) => "workstation-setup-gateway",
+            _ => self.shell_focus_anchor(),
+        };
+        self.startup.finish();
+        tx.instant();
+        tx.focus(focus, tx.by_keys() || tx.focus_visible());
+        tx.scroll_into_view(focus);
+        true
+    }
+
+    fn can_choose_startup_destination(&self) -> bool {
+        self.startup.active()
+            && !self.setup_gateway
+            && self.startup.folder_validation.is_none()
+            && !self.connection_profiles.embedded_folder.open
+            && self.connection.status != ConnectionStatus::Connecting
+            && !self.local_backend.stopping
+    }
+
+    fn active_embedded_backend(&self) -> bool {
+        self.is_local_backend() && (self.local_backend.active() || self.fixture && self.connected())
+    }
+
+    fn stop_startup_embedded(&mut self, tx: &mut Tx) {
+        if !self.can_choose_startup_destination() || !self.active_embedded_backend() {
+            return;
+        }
+        self.startup.folder_validation_error = None;
+        self.stop_local_backend();
+        let focus = if self.local_backend.stopping {
+            SWITCH_STATUS
+        } else {
+            LOCAL
+        };
+        tx.focus(focus, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
+        self.open_workstation_setup(tx);
+        if !self.can_choose_startup_destination() {
+            return;
+        }
+        self.startup.folder_validation_error = None;
+        if self.connected() || self.active_embedded_backend() {
+            let origin = if self.is_local_backend() {
+                self.pairing
+                    .saved_startup_origin()
+                    .unwrap_or(fleetworks_contracts::DEFAULT_API_ORIGIN)
+            } else {
+                self.connection.origin.text.as_str()
+            };
+            self.startup.distributed_origin = TextEdit::new(origin);
+            self.startup.distributed_origin_editing = true;
+            self.startup.start_default_embedded = false;
+            self.setup_gateway = true;
+        } else {
+            self.choose_startup_destination(BackendKind::Remote);
+        }
+        tx.instant();
+        tx.focus(GATEWAY_ORIGIN_INPUT, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn change_startup_distributed_origin(&mut self, tx: &mut Tx) {
+        if !self.startup.distributed_origin_editing {
+            return;
+        }
+        let draft = &self.startup.distributed_origin.text;
+        let Some(origin) = Client::canonical_origin(draft)
+            .ok()
+            .filter(|origin| origin.len() <= 2048)
+        else {
+            self.startup.distributed_origin_error =
+                Some(PairingFailure::InvalidOrigin.message().into());
+            tx.focus(GATEWAY_ORIGIN_INPUT, tx.by_keys() || tx.focus_visible());
+            return;
+        };
+        self.startup.reset_setup();
+        self.setup_gateway = false;
+        if !self.is_local_backend()
+            && self.connected()
+            && Client::canonical_origin(&self.connection.origin.text).as_ref() == Ok(&origin)
+        {
+            self.page = app::Page::Workstation;
+            self.dismiss_workstation_setup(tx);
+            return;
+        }
+        self.begin_startup_destination(Destination::Distributed(origin), tx);
+    }
+
     fn open_startup_target(&mut self, id: Option<&str>, tx: &mut Tx) {
+        if !self.can_choose_startup_destination() || !self.can_choose_embedded_target(id) {
+            return;
+        }
+        if self.startup.reentry && self.embedded_target_is_active(id) {
+            self.page = app::Page::Workstation;
+            self.dismiss_workstation_setup(tx);
+            return;
+        }
+        self.startup.folder_validation_error = None;
+        if !self.fixture && (self.connected() || self.active_embedded_backend()) {
+            let attempt = Arc::new(());
+            if let Some(request) = self.validate_embedded_target(id, Arc::clone(&attempt)) {
+                self.startup.folder_validation = Some(FolderValidation {
+                    attempt,
+                    _request: request,
+                });
+                tx.focus(SWITCH_STATUS, tx.by_keys() || tx.focus_visible());
+            } else {
+                self.startup.folder_validation_error =
+                    Some("Could not check the workstation folder. Try again.".into());
+            }
+            return;
+        }
+        self.begin_startup_destination(Destination::Embedded(id.map(str::to_owned)), tx);
+    }
+
+    pub(crate) fn complete_startup_folder_validation(
+        &mut self,
+        id: Option<String>,
+        attempt: &Arc<()>,
+        result: Result<(), String>,
+        tx: &mut Tx,
+    ) {
+        if !self
+            .startup
+            .folder_validation
+            .as_ref()
+            .is_some_and(|validation| Arc::ptr_eq(&validation.attempt, attempt))
+        {
+            return;
+        }
+        self.startup.folder_validation = None;
+        let result = result.and_then(|()| {
+            self.can_choose_embedded_target(id.as_deref())
+                .then_some(())
+                .ok_or_else(|| "That workstation folder is no longer available.".into())
+        });
+        if let Err(error) = result {
+            self.startup.folder_validation_error = Some(error);
+            tx.focus(
+                folder_key(id.as_deref()),
+                tx.by_keys() || tx.focus_visible(),
+            );
+            return;
+        }
+        self.begin_startup_destination(Destination::Embedded(id), tx);
+    }
+
+    fn begin_startup_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        if self.connected() || self.local_backend.session.is_some() {
+            self.disconnect();
+        }
+        if self.local_backend.stopping {
+            self.startup.pending_destination = Some(destination);
+            tx.instant();
+            tx.focus(SWITCH_STATUS, tx.by_keys() || tx.focus_visible());
+            return;
+        }
+        self.start_startup_destination(destination, tx);
+    }
+
+    fn start_startup_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        match destination {
+            Destination::Embedded(id) => self.start_embedded_target(id.as_deref(), tx),
+            Destination::Distributed(origin) => {
+                self.set_backend_kind(BackendKind::Remote);
+                self.connection.origin = TextEdit::new(&origin);
+                self.profile_editor_changed(true);
+                self.setup_gateway = true;
+                self.connect();
+                tx.instant();
+                tx.focus(BACK, tx.by_keys() || tx.focus_visible());
+            }
+        }
+    }
+
+    fn start_embedded_target(&mut self, id: Option<&str>, tx: &mut Tx) {
         if !self.select_embedded_target(id) {
+            self.startup.folder_validation_error =
+                Some("That workstation folder is no longer available.".into());
             return;
         }
         self.startup.target_id = id.map(str::to_owned);
@@ -838,7 +1181,17 @@ impl State {
     }
 
     pub(crate) fn poll_startup_default(&mut self, tx: &mut Tx) -> bool {
-        if !self.startup.start_default_embedded || self.workspaces.container.is_none() {
+        if self.local_backend.stopping {
+            return false;
+        }
+        if let Some(destination) = self.startup.pending_destination.take() {
+            self.start_startup_destination(destination, tx);
+            return true;
+        }
+        if !self.startup.start_default_embedded
+            || self.workspaces.container.is_none()
+            || !self.can_choose_startup_destination()
+        {
             return false;
         }
         self.startup.start_default_embedded = false;
@@ -847,7 +1200,10 @@ impl State {
     }
 
     pub(crate) fn poll_startup_wiring(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if !self.setup_gateway || !self.is_local_backend() {
+        if !self.setup_gateway
+            || !self.is_local_backend()
+            || self.startup.distributed_origin_editing
+        {
             return false;
         }
         let connected = self.connected();
@@ -996,25 +1352,38 @@ impl State {
         self.prefill_startup_distributed_url();
     }
 
+    fn can_return_to_startup_choice(&self) -> bool {
+        self.startup.active()
+            && self.setup_gateway
+            && (self.startup.reentry || self.is_local_backend() || !self.connected())
+    }
+
     pub(crate) fn return_to_startup_choice(&mut self, tx: &mut Tx) {
-        if !self.startup.active()
-            || !self.setup_gateway
-            || self.connected() && !self.is_local_backend()
-        {
+        if !self.can_return_to_startup_choice() {
             return;
         }
+        let draft = self.startup.distributed_origin_editing;
+        let distributed = draft || !self.is_local_backend();
         // Leaving a pending attempt uses the same cancellation and stale-response fence as setup.
-        if self.is_local_backend()
-            || self.connection.status == ConnectionStatus::Connecting
-            || self.pairing.busy()
-            || self.pairing.paused
+        if !draft
+            && (self.is_local_backend()
+                || self.connection.status == ConnectionStatus::Connecting
+                || self.pairing.busy()
+                || self.pairing.paused)
         {
             self.disconnect();
         }
         self.setup_gateway = false;
         self.startup.reset_setup();
         tx.instant();
-        tx.focus(folder_key(self.startup.target_id.as_deref()), tx.by_keys());
+        let key = if self.local_backend.stopping {
+            SWITCH_STATUS.to_owned()
+        } else if distributed {
+            DISTRIBUTED.to_owned()
+        } else {
+            folder_key(self.startup.target_id.as_deref())
+        };
+        tx.focus(key, tx.by_keys() || tx.focus_visible());
     }
 
     pub(crate) fn finish_gateway_setup(&mut self, tx: &mut Tx) {
@@ -1030,7 +1399,11 @@ impl State {
     }
 
     pub(crate) fn finish_startup(&mut self, tx: &mut Tx) {
-        if !self.startup.active() || !self.connected() || self.registration.context.is_none() {
+        if !self.startup.active()
+            || !self.connected()
+            || self.registration.context.is_none()
+            || self.startup.distributed_origin_editing
+        {
             return;
         }
         if self.is_local_backend()
@@ -1042,11 +1415,16 @@ impl State {
         {
             return;
         }
+        let focus = if self.startup.reentry {
+            "workstation-hub-switch-card"
+        } else {
+            "nav-workstation"
+        };
         self.startup.finish();
         self.setup_gateway = false;
         self.page = app::Page::Workstation;
         tx.instant();
-        tx.focus("nav-workstation", tx.by_keys() || tx.focus_visible());
+        tx.focus(focus, tx.by_keys() || tx.focus_visible());
     }
 }
 
@@ -1141,7 +1519,11 @@ mod tests {
                 orbit_y + orbit_h <= controls_y,
                 "controls backing must leave the full orbit visible"
             );
-            for (choice, name) in [(LOCAL, "Open Default folder"), (ADD_FOLDER, "Add folder")] {
+            for (choice, name) in [
+                (LOCAL, "Open Default folder"),
+                (ADD_FOLDER, "Add folder"),
+                (DISTRIBUTED, "Distributed"),
+            ] {
                 let ([x, y, w, h], alpha) = runtime.presented(choice).expect("first-frame tile");
                 assert_eq!(
                     alpha, 1.0,
@@ -1156,7 +1538,7 @@ mod tests {
                             .is_some_and(|v| v.starts_with(name))
                 }));
             }
-            assert!(runtime.find("startup-remote").is_none());
+            assert!(runtime.find(STOP_EMBEDDED).is_none());
             assert!(!runtime.state.intents.contains(&Intent::Connect));
 
             tick(&mut runtime, 0.7);
@@ -1204,6 +1586,157 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn workstation_setup_exit_and_active_folder_keep_the_embedded_connection() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin =
+            TextEdit::new(fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN);
+        let epoch = state.connection.epoch;
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.on_key = crate::app::spec().on_key;
+        runtime.frame(0.0);
+        let opener = "workstation-hub-switch-card";
+        for (time, exit_key) in [(0.1, Key::Escape), (1.1, Key::Enter)] {
+            runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", opener));
+            runtime.frame(time);
+            click(&mut runtime, opener);
+            runtime.frame(time + 0.1);
+            assert!(runtime.find(STOP_EMBEDDED).is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(LOCAL) && element.focused && !element.exiting
+            }));
+            key(&mut runtime, exit_key);
+            runtime.frame(time + 0.2);
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+            assert!(runtime.state.registration.context.is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(opener) && element.focused && !element.exiting
+            }));
+        }
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+        assert!(!runtime.state.intents.contains(&Intent::StopLocalBackend));
+    }
+
+    #[test]
+    fn editing_distributed_origin_keeps_active_backends_until_valid_submission() {
+        use crate::pairing::PairingStage;
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        for (kind, active_origin) in [
+            (BackendKind::Local, DEFAULT_LOCAL_ORIGIN),
+            (BackendKind::Remote, "https://existing.example.test/"),
+        ] {
+            let mut state = crate::tests::registered_fixture();
+            state.backend_kind = kind;
+            state.connection.origin = TextEdit::new(active_origin);
+            state.pairing.fixture_enabled = true;
+            let epoch = state.connection.epoch;
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::app::view,
+                (1280.0, 800.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.frame(0.0);
+            runtime.update(State::open_workstation_setup);
+            runtime.frame(0.1);
+            assert_eq!(
+                runtime.find(STOP_EMBEDDED).is_some(),
+                kind == BackendKind::Local
+            );
+            click(&mut runtime, DISTRIBUTED);
+            runtime.frame(0.2);
+            assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
+            assert!(runtime.find("startup-open-workstation").is_none());
+            runtime.update(|state, _| {
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("http://gateway.example.test");
+            });
+            runtime.frame(0.3);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.4);
+            assert!(runtime.state.startup.distributed_origin_error.is_some());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+            assert_eq!(runtime.state.connection.origin.text, active_origin);
+
+            key(&mut runtime, Key::Escape);
+            runtime.frame(0.5);
+            assert!(runtime.find(DISTRIBUTED).is_some());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+
+            click(&mut runtime, DISTRIBUTED);
+            runtime.frame(0.6);
+            runtime.update(|state, _| {
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("https://replacement.example.test");
+            });
+            runtime.frame(0.7);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.8);
+            assert!(runtime.state.setup_gateway);
+            assert!(!runtime.state.startup.distributed_origin_editing);
+            assert_ne!(runtime.state.connection.epoch, epoch);
+            assert!(runtime.state.registration.context.is_none());
+            assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
+            assert_eq!(
+                runtime.state.connection.origin.text,
+                "https://replacement.example.test/"
+            );
+            assert!(matches!(
+                runtime.state.pairing.stage,
+                PairingStage::Working(_)
+            ));
+            assert!(runtime.state.intents.contains(&Intent::PairingConnect));
+        }
+    }
+
+    #[test]
+    fn selecting_a_new_embedded_folder_waits_for_shutdown_before_starting() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.update(|state, tx| {
+            state.backend_kind = BackendKind::Local;
+            state.local_backend.state_dir = Some("/fixture/old-folder".into());
+            state.local_backend.stopping = true;
+            state.begin_startup_destination(Destination::Embedded(None), tx);
+        });
+        tick(&mut runtime, 0.1);
+        assert!(runtime.find(SWITCH_STATUS).is_some());
+        assert!(!runtime.state.setup_gateway);
+        assert!(runtime.state.local_backend.state_dir.is_some());
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        runtime.update(|state, _| state.local_backend.stopping = false);
+        tick(&mut runtime, 0.2);
+        assert!(runtime.state.setup_gateway);
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert_eq!(
+            runtime.state.connection.status,
+            ConnectionStatus::Connecting
+        );
+        assert!(runtime.state.intents.contains(&Intent::Connect));
     }
 
     fn tick(runtime: &mut rune::Runtime<State>, clock: f64) {

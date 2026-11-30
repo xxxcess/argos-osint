@@ -9,6 +9,7 @@ use rune::Key;
 use rune::KeyEvent;
 use rune::TextEdit;
 use rune::Transition;
+use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
@@ -56,7 +57,7 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
     out.push(Entry {
         command: Command::SetupGateway,
         group: "Connection",
-        label: "Setup Gateway".to_owned(),
+        label: "Workstation Setup".to_owned(),
     });
     out.push(Entry {
         command: Command::OpenSettings,
@@ -92,6 +93,7 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
                 Command::Go(Page::Brain) => haystack.push_str(" search"),
                 Command::Go(Page::Tools) => haystack.push_str(" box"),
                 Command::Go(Page::Jobs) => haystack.push_str(" logs"),
+                Command::SetupGateway => haystack.push_str(" gateway backend folder"),
                 _ => {}
             }
             words.iter().all(|word| haystack.contains(word))
@@ -161,11 +163,11 @@ impl State {
         self.commands.open = true;
     }
 
-    pub(crate) fn run_command(&mut self, command: Command) {
+    fn run_command(&mut self, command: Command, tx: &mut Tx) {
         self.commands.close();
         match command {
             Command::Go(page) => self.navigate(page),
-            Command::SetupGateway => self.open_connection_settings(),
+            Command::SetupGateway => self.open_workstation_setup(tx),
             Command::OpenSettings => self.settings_open = true,
             Command::OpenInbox => self.open_inbox(),
             Command::ToggleAssistant => {
@@ -179,21 +181,21 @@ impl State {
         }
     }
 
-    fn run_active_command(&mut self) {
+    fn run_active_command(&mut self, tx: &mut Tx) {
         let entries = self.command_entries();
         if let Some(entry) = entries.get(self.commands.active) {
-            self.run_command(entry.command);
+            self.run_command(entry.command, tx);
         }
     }
 }
 
 /// Keys inside the search field: arrows move, Enter runs the highlighted row.
-fn on_field_key(state: &mut State, event: &KeyEvent) -> bool {
+fn on_field_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let len = state.command_entries().len();
     match event.key {
         Key::Down => state.commands.step(1, len),
         Key::Up => state.commands.step(-1, len),
-        Key::Enter => state.run_active_command(),
+        Key::Enter => state.run_active_command(tx),
         _ => return false,
     }
     true
@@ -218,7 +220,7 @@ pub(crate) fn view(
         .placeholder("Type to filter")
         .on_edit(|state: &mut State| &mut state.commands.query)
         .on_change(|state: &mut State, _| state.commands.active = 0)
-        .on_key(|state: &mut State, event: &KeyEvent, _| on_field_key(state, event))
+        .on_key(on_field_key)
         .build(kit)
         .key("command-search")
         .w_full();
@@ -251,7 +253,7 @@ pub(crate) fn view(
                 })
                 .hover(theme::hex(theme::SURFACE_ELEVATED))
                 .press(theme::hex(theme::SELECTION_SURFACE))
-                .on_press(move |state: &mut State| state.run_command(command))
+                .on_press_tx(move |state: &mut State, tx| state.run_command(command, tx))
                 .child(
                     rune::text(entry.label.clone())
                         .font(kit.ty.small_medium)
@@ -370,7 +372,7 @@ mod tests {
         assert!(all
             .iter()
             .all(|entry| !matches!(entry.command, Command::Go(page) if page != Page::Workstation)));
-        assert!(labels(&all).contains(&"Setup Gateway"));
+        assert!(labels(&all).contains(&"Workstation Setup"));
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
     }
 
@@ -477,13 +479,15 @@ mod tests {
         let mut state = crate::tests::registered_fixture();
         state.open_command_panel();
         assert!(state.commands.open);
-        state.run_command(Command::Go(Page::Seed));
+        state.run_command(Command::Go(Page::Seed), &mut Tx::default());
         assert!(!state.commands.open);
         assert_eq!(state.page, Page::Seed);
         assert!(state.maintenance.confirmation.is_none());
         state.open_command_panel();
-        state.run_command(Command::SetupGateway);
-        assert!(state.settings_open);
+        state.run_command(Command::SetupGateway, &mut Tx::default());
+        assert!(state.startup.active());
+        assert!(state.connected());
+        assert!(!state.settings_open);
     }
 
     #[test]

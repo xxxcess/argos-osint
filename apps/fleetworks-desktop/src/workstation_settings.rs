@@ -6,7 +6,6 @@ use rune::Cx;
 use rune::El;
 use rune::Icon;
 use rune::ScrollSpec;
-use rune::Tx;
 use rune_kit::Kit;
 use rune_kit::SegmentedControl;
 
@@ -14,7 +13,6 @@ use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
-use crate::connection::ConnectionStatus;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
@@ -32,17 +30,15 @@ pub(crate) enum SettingsSection {
     #[default]
     General,
     Resources,
-    Connection,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 3] = [Self::General, Self::Connection, Self::Resources];
+    const ALL: [Self; 2] = [Self::General, Self::Resources];
 
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Resources => "Computer",
-            Self::Connection => "Connection",
         }
     }
 
@@ -50,7 +46,6 @@ impl SettingsSection {
         match self {
             Self::General => "settings-category-general",
             Self::Resources => "settings-category-resources",
-            Self::Connection => "settings-category-connection",
         }
     }
 
@@ -58,7 +53,6 @@ impl SettingsSection {
         match self {
             Self::General => &icons::SETTINGS,
             Self::Resources => &icons::WORKSTATION,
-            Self::Connection => &icons::SERVER,
         }
     }
 
@@ -66,7 +60,6 @@ impl SettingsSection {
         match self {
             Self::General => Some("About and workstation readiness"),
             Self::Resources => None,
-            Self::Connection => Some("Backend setup and pairing"),
         }
     }
 }
@@ -74,7 +67,6 @@ impl SettingsSection {
 impl State {
     pub(crate) fn connection_setup_active(&self) -> bool {
         self.setup_gateway
-            || (self.settings_open && self.settings_section == SettingsSection::Connection)
     }
 
     pub(crate) fn open_workstation_settings(&mut self) {
@@ -83,48 +75,19 @@ impl State {
     }
 
     pub(crate) fn close_workstation_settings(&mut self) {
-        if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
-            self.disconnect();
-        }
         self.settings_open = false;
     }
 
     pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
-        if self.settings_open
-            && self.settings_section == SettingsSection::Connection
-            && section != SettingsSection::Connection
-            && (self.pairing.busy() || self.pairing.paused)
-        {
-            self.disconnect();
-        }
         self.settings_section = section;
         if section == SettingsSection::Resources && !self.resource_settings.saving {
             self.read_resource_settings();
         }
     }
 
-    pub(crate) fn open_connection_settings(&mut self) {
-        self.setup_gateway = false;
-        self.settings_section = SettingsSection::Connection;
-        self.settings_open = true;
-    }
-
     pub(crate) fn open_computer_settings(&mut self) {
-        self.setup_gateway = false;
         self.settings_open = true;
         self.select_settings_section(SettingsSection::Resources);
-    }
-
-    pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
-        self.set_backend_kind(BackendKind::Remote);
-        if self.startup.active() {
-            self.setup_gateway = true;
-        } else {
-            self.open_connection_settings();
-        }
-        self.prefill_startup_distributed_url();
-        tx.scroll_into_view("gateway-origin");
-        tx.focus("gateway-origin", tx.by_keys());
     }
 
     /// Open Settings in the synthetic review session.
@@ -299,79 +262,6 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
     body
 }
 
-fn embedded_connection_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
-    let connected = state.connected();
-    let connecting = state.connection.status == ConnectionStatus::Connecting;
-    let stopping = state.local_backend.stopping;
-    let saving_resources = state.resource_save_pending();
-    let status = if connecting || stopping {
-        ui_components::skeleton_text_value(
-            if connecting {
-                "Starting Embedded"
-            } else {
-                "Stopping Embedded"
-            },
-            52.0,
-            StatusTone::Info,
-            preferences,
-        )
-        .w(52.0)
-    } else {
-        let (label, tone) = match &state.connection.status {
-            ConnectionStatus::Connected => ("Running", StatusTone::Ok),
-            ConnectionStatus::Failed(_) => ("Failed", StatusTone::Err),
-            _ => ("Stopped", StatusTone::Neutral),
-        };
-        ui_components::status_pill(label, None, tone, kit)
-    };
-    let action = if connected {
-        ActionButton::new("Stop Embedded Backend")
-            .key("stop-local-backend")
-            .finish(MetalFinish::Gunmetal)
-            .disabled(stopping)
-            .on_press(|state: &mut State| state.stop_local_backend())
-    } else {
-        ActionButton::new("Start Embedded Backend")
-            .key("connect-local")
-            .icon(&icons::WORKSTATION)
-            .finish(MetalFinish::GoldCta)
-            .busy(connecting || saving_resources)
-            .disabled(stopping)
-            .on_press(|state: &mut State| state.connect_local())
-    };
-    let mut controls = rune::col()
-        .key("embedded-connection-settings")
-        .gap(12.0)
-        .child(ui_components::section_header(
-            &icons::WORKSTATION,
-            "Embedded backend",
-            None,
-            Some(status),
-            None,
-            kit,
-        ))
-        .child(
-            rune::row()
-                .w_full()
-                .flex_wrap()
-                .gap(8.0)
-                .center_y()
-                .child(action.build(kit, preferences, pointer))
-                .child(
-                    ActionButton::new("Switch to Distributed")
-                        .key("switch-remote-gateway")
-                        .disabled(connecting || stopping)
-                        .on_press_tx(State::open_distributed_setup)
-                        .build(kit, preferences, pointer),
-                ),
-        );
-    if let ConnectionStatus::Failed(error) = &state.connection.status {
-        controls = controls.child(crate::views::quiet(error.clone(), kit).role("alert"));
-    }
-    material::responsive_card(controls, true, preferences)
-}
-
 fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     rune::col()
         .w_full()
@@ -388,7 +278,6 @@ fn section_content(
     section: SettingsSection,
     preferences: ViewPreferences,
     kit: &Kit,
-    connection_size: Option<[f32; 2]>,
 ) -> El {
     match section {
         SettingsSection::General => rune::col()
@@ -467,12 +356,6 @@ fn section_content(
                 kit,
             )),
         SettingsSection::Resources => computer_settings(state, preferences, kit),
-        SettingsSection::Connection if state.is_local_backend() => {
-            embedded_connection_settings(state, preferences, kit)
-        }
-        SettingsSection::Connection => {
-            crate::views::setup_gateway_content(state, kit, preferences, connection_size)
-        }
     }
 }
 
@@ -488,11 +371,6 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .map(|size| (size[1] - 62.0).clamp(290.0, 580.0))
         .unwrap_or(370.0);
     let content_padding = if compact { 12.0 } else { 20.0 };
-    let connection_size = Some(
-        cx.layout_size("settings-scroll")
-            .map(|size| [(size[0] - 2.0 * content_padding).max(0.0), size[1]])
-            .unwrap_or([400.0, height]),
-    );
 
     let mut rail = rune::col()
         .key("settings-category-rail")
@@ -594,7 +472,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    section_content(state, current_section, preferences, kit, connection_size)
+                    section_content(state, current_section, preferences, kit)
                         .padding(content_padding),
                 ),
         );
@@ -623,7 +501,6 @@ mod tests {
     use rune::Runtime;
 
     use crate::app;
-    use crate::app::Intent;
     use crate::app::Page;
     use crate::app::State;
     use crate::local_backend::BinaryDiscoveryStatus;
@@ -648,7 +525,6 @@ mod tests {
         let elements = runtime.elements();
         for (key, label) in [
             ("settings-category-general", "General"),
-            ("settings-category-connection", "Connection"),
             ("settings-category-resources", "Computer"),
         ] {
             let tab = elements
@@ -672,6 +548,7 @@ mod tests {
             assert!(text[0] + text[2] <= tab.rect[0] + tab.rect[2] + 0.5);
         }
         assert!(runtime.find("settings-category-appearance").is_none());
+        assert!(runtime.find("settings-category-connection").is_none());
         assert!(runtime
             .accessibility_json()
             .to_string()
@@ -714,7 +591,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_keeps_standard_dismissal_and_sidebar_model_assignments() {
+    fn settings_keeps_standard_dismissal_and_roles_navigation() {
         let mut state = crate::tests::registered_fixture();
         state.settings_open = true;
         let current_page = state.page;
@@ -730,7 +607,7 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("settings-category-rail").is_some());
         assert!(runtime.find("settings-category-general").is_some());
-        assert!(runtime.find("settings-category-connection").is_some());
+        assert!(runtime.find("settings-category-connection").is_none());
         assert!(runtime.find("settings-category-resources").is_some());
         assert!(runtime.find("settings-category-models").is_none());
         assert!(runtime.find("settings-close").is_none());
@@ -755,7 +632,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.settings_open);
 
-        let (x, y) = runtime.find("nav-models").expect("Roles in the sidebar");
+        let (x, y) = runtime.find("nav-models").expect("Roles in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
@@ -764,66 +641,17 @@ mod tests {
     }
 
     #[test]
-    fn connection_settings_keeps_both_backend_actions_on_a_compact_window() {
-        let mut state = State::fixture();
-        state.fixture_show_workstation_settings();
-        let mut runtime = Runtime::new(
-            state,
-            app::view,
-            (640.0, 480.0),
-            Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        runtime.frame(0.0);
-        runtime.frame(1.0 / 60.0);
-        let (x, y) = runtime
-            .find("settings-category-connection")
-            .expect("Connection in Settings");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(2.0 / 60.0);
-        assert_eq!(runtime.state.settings_section, SettingsSection::Connection);
-        assert!(runtime.find("gateway-setup-stepper").is_some());
-        assert!(runtime.find("gateway-origin").is_some());
-        assert!(runtime.find("connect").is_some());
-
-        runtime.update(|_, tx| tx.scroll_into_view("backend-mode-local"));
-        runtime.frame(3.0 / 60.0);
-        let (x, y) = runtime
-            .find("backend-mode-local")
-            .expect("Embedded backend choice");
-        let settings = runtime
-            .elements()
-            .into_iter()
-            .find(|el| el.key.as_deref() == Some("settings-scroll"))
-            .expect("Settings scroll area");
-        assert!((settings.rect[0]..settings.rect[0] + settings.rect[2]).contains(&x));
-        assert!((settings.rect[1]..settings.rect[1] + settings.rect[3]).contains(&y));
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(4.0 / 60.0);
-        assert_eq!(runtime.state.backend_kind, BackendKind::Local);
-        assert!(runtime.find("connect-local").is_some());
-        assert!(runtime.find("switch-remote-gateway").is_some());
-        assert!(runtime.find("gateway-setup-stepper").is_none());
-        assert!(runtime.find("gateway-origin").is_none());
-        assert!(runtime.state.settings_open);
-        assert!(!runtime.state.setup_gateway);
-    }
-
-    #[test]
-    fn embedded_connection_settings_keeps_controls_without_diagnostics() {
+    fn compact_settings_keeps_inference_in_computer() {
         let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
         state.backend_kind = BackendKind::Local;
         state.connection.origin = rune::TextEdit::new("local://embedded");
         state.local_backend.state_dir = Some("/fixture/embedded".into());
         state.local_backend.binary_status =
             BinaryDiscoveryStatus::Ready("/fixture/api-host".into());
-        state.setup_advanced_open = true;
         state.seed_inbox_qa_fixture(QaSettings::new(false, QaPhase::Off, 1, 1, true), None);
-        state.open_connection_settings();
+        state.open_workstation_settings();
+        let connection_epoch = state.connection.epoch;
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -833,16 +661,31 @@ mod tests {
                 scale: 1.0,
             },
         );
+        runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(1.0 / 60.0);
 
-        assert!(runtime.find("embedded-connection-settings").is_some());
+        assert_eq!(runtime.state.settings_section, SettingsSection::General);
+        assert!(runtime.find("settings-about-app").is_some());
         assert!(runtime.find("inbox-qa-toggle").is_none());
+        let (x, y) = runtime
+            .find("settings-category-resources")
+            .expect("Computer in Settings");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.settings_section, SettingsSection::Resources);
+        assert!(runtime.find("inbox-qa-toggle").is_some());
+        assert!(runtime.find("settings-computer-resources").is_some());
         for key in [
+            "settings-category-connection",
+            "embedded-connection-settings",
+            "connect-local",
+            "stop-local-backend",
+            "gateway-origin",
             "local-state-dir",
             "local-binary-status",
-            "connection-status",
-            "workstation-registered",
             "setup-advanced-toggle",
         ] {
             assert!(runtime.find(key).is_none(), "{key} leaked into Settings");
@@ -851,15 +694,8 @@ mod tests {
         for detail in ["local://embedded", "/fixture/", "Advertised Capabilities"] {
             assert!(!tree.contains(detail), "{detail} leaked into Settings");
         }
-
-        let (x, y) = runtime
-            .find("stop-local-backend")
-            .expect("stop action in Connection settings");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(2.0 / 60.0);
-        assert!(runtime.state.intents.contains(&Intent::StopLocalBackend));
-        assert!(runtime.find("connect-local").is_some());
-        assert!(runtime.state.settings_open);
+        assert!(runtime.state.connected());
+        assert_eq!(runtime.state.connection.epoch, connection_epoch);
+        assert!(!runtime.state.connection_setup_active());
     }
 }

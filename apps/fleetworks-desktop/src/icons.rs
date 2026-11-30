@@ -121,6 +121,13 @@ pub static SERVER: Icon = Icon {
     body: r#"<rect x="2.5" y="2.5" width="11" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><rect x="2.5" y="9" width="11" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.35" fill="none"/><circle cx="5" cy="4.75" r="0.75" fill="currentColor"/><circle cx="5" cy="11.25" r="0.75" fill="currentColor"/>"#,
 };
 
+/// Power control for the supervised Embedded companion.
+pub static POWER: Icon = Icon {
+    name: "fw-power",
+    view: 16.0,
+    body: r#"<path d="M8 2v5.5M4.6 3.8a5.5 5.5 0 1 0 6.8 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
 /// Refresh / sync arrows.
 pub static REFRESH: Icon = Icon {
     name: "fw-refresh",

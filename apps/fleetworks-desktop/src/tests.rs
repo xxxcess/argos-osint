@@ -420,6 +420,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
             scale: 1.0,
         },
     );
+    disconnected.on_key = app::spec().on_key;
     disconnected.frame(0.0);
     assert_eq!(disconnected.state.page, Page::Workstation);
     assert!(!disconnected.state.setup_gateway);
@@ -445,17 +446,20 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
 
     let (x, y) = disconnected
         .find("workstation-setup-gateway")
-        .expect("Workstation Status Setup Gateway CTA");
+        .expect("Workstation Status setup action");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
     disconnected.frame(1.0 / 60.0);
-    assert!(disconnected.state.settings_open);
+    assert!(disconnected.state.startup.active());
+    assert!(!disconnected.state.settings_open);
+    assert!(disconnected.find("startup-folder-grid").is_some());
     assert!(!disconnected.state.setup_gateway);
     disconnected.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
     disconnected.frame(1.5 / 60.0);
+    assert!(!disconnected.state.startup.active());
 
     let (x, y) = disconnected
         .find("nav-workstation")

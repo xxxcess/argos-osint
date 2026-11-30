@@ -612,7 +612,7 @@ impl Inbox {
                         Topic::Connection,
                         "Connection".into(),
                         "Connection failed".into(),
-                        "The last connection attempt did not succeed. Open Setup Gateway for details."
+                        "The last connection attempt did not succeed. Open Workstation Setup for details."
                             .into(),
                         now,
                         StatusTone::Err,

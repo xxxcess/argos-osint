@@ -736,11 +736,18 @@ fn focus_pause_and_destination_change_fence_pending_pairing_callbacks() {
 }
 
 #[test]
-fn settings_connection_pairing_resumes_on_focus_and_fences_on_dismiss() {
+fn workstation_setup_pairing_resumes_on_focus_and_fences_back_and_cancel() {
+    const ORIGIN: &str = "http://127.0.0.1:18092/";
     let mut state = State::fixture();
-    state.open_connection_settings();
+    let mut tx = rune::Tx::default();
+    state.open_workstation_setup(&mut tx);
+    assert!(state.startup.active());
+    assert!(!state.connection_setup_active());
+    assert!(!state.settings_open);
+
+    state.open_distributed_setup(&mut tx);
     assert!(state.connection_setup_active());
-    assert!(!state.setup_gateway);
+    state.connection.origin = rune::TextEdit::new(ORIGIN);
     state.pairing.fixture_enabled = true;
     state.connect();
     let old = state.connection.epoch;
@@ -750,19 +757,11 @@ fn settings_connection_pairing_resumes_on_focus_and_fences_on_dismiss() {
         expires_at_ms: 1,
         poll_after_ms: 2000,
     };
-    state.pairing_progress(
-        old,
-        "http://127.0.0.1:18092/",
-        PairingStage::Waiting(challenge.clone()),
-    );
+    state.pairing_progress(old, ORIGIN, PairingStage::Waiting(challenge.clone()));
 
     state.pairing_focus(false);
     assert!(state.pairing.paused && !state.pairing.busy());
-    state.pairing_progress(
-        old,
-        "http://127.0.0.1:18092/",
-        PairingStage::Failed(PairingFailure::Denied),
-    );
+    state.pairing_progress(old, ORIGIN, PairingStage::Failed(PairingFailure::Denied));
     state.complete_pairing_connection(old, Err(PairingFailure::Authentication));
     assert_eq!(state.pairing.stage, PairingStage::Waiting(challenge));
 
@@ -774,18 +773,23 @@ fn settings_connection_pairing_resumes_on_focus_and_fences_on_dismiss() {
     );
 
     let resumed = state.connection.epoch;
-    state.select_settings_section(crate::workstation_settings::SettingsSection::General);
+    state.return_to_startup_choice(&mut tx);
+    assert!(state.startup.active());
     assert!(!state.connection_setup_active());
+    assert!(state.connection.epoch > resumed);
     state.complete_pairing_connection(resumed, Err(PairingFailure::Denied));
     assert_eq!(state.pairing.stage, PairingStage::Idle);
     assert!(!state.connected() && state.client.is_none());
 
-    state.open_connection_settings();
-    state.connect();
-    let closing = state.connection.epoch;
-    state.close_workstation_settings();
+    assert!(state.dismiss_workstation_setup(&mut tx));
+    assert!(!state.startup.active());
+    assert!(!state.connection_setup_active());
     assert!(!state.settings_open);
-    state.complete_pairing_connection(closing, Err(PairingFailure::Denied));
+    state.pairing_progress(
+        resumed,
+        ORIGIN,
+        PairingStage::Failed(PairingFailure::Denied),
+    );
     assert_eq!(state.pairing.stage, PairingStage::Idle);
     assert!(!state.connected() && state.client.is_none());
 }

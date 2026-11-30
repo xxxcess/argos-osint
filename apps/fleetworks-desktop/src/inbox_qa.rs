@@ -2265,7 +2265,7 @@ pub(crate) fn settings_assistant_card(
 
 const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable backend inference.";
 const UNAVAILABLE_NUDGE: &str =
-    "Embedded inference is unavailable. Check Connection settings for backend status.";
+    "Embedded inference is unavailable. Check the backend in Workstation Status.";
 
 fn model_phase(phase: QaPhase) -> (&'static str, StatusTone) {
     match phase {
@@ -3763,7 +3763,7 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
             ActionButton::new(if state.connected() {
                 "Computer settings"
             } else {
-                "Connection settings"
+                "Workstation setup"
             })
             .key("inbox-qa-settings")
             .finish(MetalFinish::Gunmetal)
@@ -3771,11 +3771,11 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 state.close_inbox(tx);
                 if state.connected() {
                     state.open_computer_settings();
+                    tx.focus("settings-section-title", true);
                 } else {
-                    state.open_connection_settings();
+                    state.open_workstation_setup(tx);
                 }
                 state.inbox_qa.next_settings_at = 0.0;
-                tx.focus("settings-section-title", true);
             })
             .build(kit, preferences, None),
         );
@@ -4867,6 +4867,30 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_inbox_opens_guided_workstation_setup() {
+        const ACTION: &str = "inbox-qa-settings";
+        let mut runtime = active_drawer((640.0, 480.0));
+        runtime.update(|state, _| {
+            state.connection.status = crate::connection::ConnectionStatus::Disconnected;
+        });
+        runtime.frame(0.5);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(ACTION)
+                && element.label.as_deref() == Some("Workstation setup")
+        }));
+        press_disclosure(&mut runtime, ACTION, 0.5);
+        assert!(runtime.state.startup.active());
+        assert!(!runtime.state.connection_setup_active());
+        assert!(!runtime.state.settings_open);
+        assert!(!runtime.state.inbox.open);
+        assert!(runtime.find("startup-distributed").is_some());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("startup-local") && element.focused }));
+    }
+
+    #[test]
     fn computer_assistant_switch_reports_checked_and_pending_states() {
         let assert_switch = |runtime: &Runtime<State>, checked, disabled| {
             let tree = runtime.accessibility_json();
@@ -4883,7 +4907,7 @@ mod tests {
         let mut runtime = active_drawer((640.0, 480.0));
         runtime.update(|state, _| {
             state.inbox.close();
-            state.open_connection_settings();
+            state.open_workstation_settings();
             state.seed_inbox_qa_fixture(
                 model_settings(QaGeneratorPreference::Gpt2Small, 2, 2),
                 None,

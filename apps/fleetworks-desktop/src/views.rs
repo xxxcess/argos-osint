@@ -554,6 +554,41 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
+    if state.startup.distributed_origin_editing {
+        let origin = TextInput::new(&state.startup.distributed_origin)
+            .label("Gateway URL")
+            .placeholder("https://gateway.example.test")
+            .width(None)
+            .on_edit(|state: &mut State| &mut state.startup.distributed_origin)
+            .on_change(|state: &mut State, _| state.startup.distributed_origin_error = None)
+            .on_submit(State::change_startup_distributed_origin)
+            .build(kit)
+            .key("gateway-origin");
+        let draft = rune::col()
+            .w_full()
+            .padding(14.0)
+            .gap(10.0)
+            .child(heading("Distributed gateway", kit).role("heading"))
+            .child(origin)
+            .children(
+                state
+                    .startup
+                    .distributed_origin_error
+                    .as_deref()
+                    .map(|error| line(error, kit).role("alert")),
+            )
+            .child(
+                ActionButton::new("Continue to pairing")
+                    .key("gateway-change-origin")
+                    .finish(MetalFinish::GoldCta)
+                    .on_press_tx(State::change_startup_distributed_origin)
+                    .build(kit, preferences, None),
+            );
+        return scroll(
+            material::glass_panel(draft, preferences),
+            "gateway-setup-body",
+        );
+    }
     let size = if state.startup.active() {
         cx.layout_size("startup").or(Some([640.0, 480.0]))
     } else {
@@ -575,7 +610,7 @@ fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit)
         .build(kit, preferences, None)
 }
 
-pub(crate) fn setup_gateway_content(
+fn setup_gateway_content(
     state: &State,
     kit: &Kit,
     preferences: ViewPreferences,
@@ -1096,11 +1131,11 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         }
     } else {
         body = body.child(
-            ActionButton::new("Setup Gateway")
+            ActionButton::new("Workstation Setup")
                 .key("workstation-setup-gateway")
                 .icon(&icons::KEY)
                 .finish(MetalFinish::Gunmetal)
-                .on_press(State::open_connection_settings)
+                .on_press_tx(State::open_workstation_setup)
                 .build(kit, preferences, pointer_ref),
         );
     }
@@ -1232,7 +1267,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             rune::row()
                 .key("workstation-hub-switch-card")
                 .label("Workstations & Connection")
-                .description("Switch folder or distributed backend")
+                .description("Choose a folder or manage the backend")
                 .min_w(170.0)
                 .grow(1.0)
                 .px(16.0)
@@ -1253,7 +1288,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                                 .a11y_hidden(),
                         )
                         .child(
-                            rune::text("Switch folder or distributed backend")
+                            rune::text("Choose a folder or manage the backend")
                                 .font(kit.ty.small)
                                 .color(kit.c.text_muted)
                                 .wrap()
@@ -1265,7 +1300,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .color(kit.c.icon_faint)
                         .a11y_hidden(),
                 ),
-            |state, _| state.open_connection_settings(),
+            State::open_workstation_setup,
             kit,
         ),
         preferences,
@@ -1551,22 +1586,6 @@ fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Ki
             }
         }
         body = body.children(local_runtime_diagnostics(state, preferences, kit));
-        if state.connected() {
-            body = body.child(
-                rune::row().child(
-                    ActionButton::new("Stop Embedded Backend")
-                        .key("workstation-stop-local-backend")
-                        .finish(MetalFinish::Gunmetal)
-                        .disabled(state.local_backend.stopping)
-                        .on_press(State::stop_local_backend)
-                        .build(
-                            kit,
-                            preferences,
-                            (!preferences.matte()).then_some(&state.pointer_offset),
-                        ),
-                ),
-            );
-        }
     }
     body
 }
@@ -3631,7 +3650,7 @@ mod tests {
         );
         assert!(setup_rt.find("gateway-backend-card").is_some());
         assert!(setup_rt.find("workstation-local-state-dir").is_some());
-        assert!(setup_rt.find("workstation-stop-local-backend").is_some());
+        assert!(setup_rt.find("workstation-stop-local-backend").is_none());
         assert!(setup_rt.find("local-pressure-paused-alert").is_some());
         assert!(setup_rt.find("local-capability-warnings").is_some());
     }

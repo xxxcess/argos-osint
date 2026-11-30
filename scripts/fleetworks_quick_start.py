@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
 
 sys.dont_write_bytecode = True
@@ -200,15 +201,32 @@ def fetch_build_revision(shared, ref, *, remote="origin"):
     return git_at(shared, "rev-parse", "--verify", f"{BUILD_SOURCE_REF}^{{commit}}")
 
 
+def is_upstream_branch(branch):
+    return (branch["repo"] or {}).get("full_name", "").lower() == REPO.lower()
+
+
+def has_open_nightly_parent(branch):
+    owner, _ = REPO.split("/", 1)
+    query = urlencode({"state": "open", "base": NIGHTLY, "head": f"{owner}:{branch}"})
+    return any(
+        parent["state"] == "open"
+        and parent["base"]["ref"] == NIGHTLY and is_upstream_branch(parent["base"])
+        and parent["head"]["ref"] == branch and is_upstream_branch(parent["head"])
+        for parent in gh_json(f"pulls?{query}")
+    )
+
+
 def build_revision(shared, source):
     if source == NIGHTLY:
         return fetch_build_revision(shared, f"refs/heads/{NIGHTLY}")
     if source.startswith("#"):
         number = pull_request_number(source[1:])
         pull = gh_json(f"pulls/{number}")
-        require(pull["number"] == number and pull["state"] == "open"
-                and pull["base"]["ref"] == NIGHTLY and pull["base"]["repo"]["full_name"].lower() == REPO.lower(),
-                f"PR #{number} must be open and target {REPO}:{NIGHTLY}")
+        require(pull["number"] == number and pull["state"] == "open" and is_upstream_branch(pull["base"]),
+                f"PR #{number} must be open and target a branch in {REPO}")
+        base = pull["base"]["ref"]
+        require(base == NIGHTLY or has_open_nightly_parent(base),
+                f"PR #{number} must target {REPO}:{NIGHTLY} or the head branch of an open PR targeting {NIGHTLY}")
         expected = pull["head"]["sha"]
         require(re.fullmatch(r"[0-9a-f]{40}", expected), f"PR #{number} has no valid head commit")
         revision = fetch_build_revision(shared, f"refs/pull/{number}/head", remote=f"https://github.com/{REPO}.git")
@@ -1074,7 +1092,7 @@ def main():
     source.add_argument("--source-dir", type=Path, help="Use a local worktree and include its uncommitted changes")
     source.add_argument("--nightly", action="store_true", help="Build the latest origin/nightly without prompting")
     source.add_argument("--pr", type=pull_request_number, metavar="NUMBER",
-                        help="Build the head of this open PR targeting nightly without prompting")
+                        help="Build an open PR targeting nightly directly or through one open parent PR")
     source.add_argument("--commit", type=commit_sha, metavar="SHA", help="Build this Git commit without prompting")
     parser.add_argument("--profile", choices=tuple(APP_ARTIFACT_FAMILIES), default="debug",
                         help="Use the debug or optimized release build profile (default: debug)")

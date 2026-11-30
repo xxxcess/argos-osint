@@ -40,10 +40,11 @@ The approved [matte canvas target](../../design/matte-canvas/README.md) uses coo
 
 | Surface | Presentation |
 | --- | --- |
-| Home/shell | Authenticated readiness admits Home; bottom connection/metrics/clock/taskbar. Server returns Home with retained feed/filter/article state |
+| Home/shell | Authenticated readiness admits Home. **Open Bulletin** and **Explore Topology** open their respective destinations. Browser Back returns to Home. The footer carries connection state, metrics, and the clock. The server action returns Home with retained feed, filter, and article selection. |
 | Bulletin | Category and search stay visible; Day, Sort and Refresh group on narrow screens. Each article is one open action with a contained thumbnail when available |
 | Brief | One scroll shell, reading/context columns stacked below 900px; source images preserve intrinsic ratio with 520px cap |
 | Navigation | Selected/pressed state and independent visible focus; scroll-to-end appears when reading content overflows |
+| Background jobs | The footer opens a side pane with the current Intel activity and retained Focus Brief jobs. When both are present, use **All activity** and **Focus Brief** to filter the list. The pane docks on wide screens and overlays the reading view on compact screens. Destination navigation remains available, and the selected content and scroll position are retained. **Close background jobs** or Escape returns focus to the footer trigger. Reduced motion removes the panel transition. |
 
 [Components](react-ui.md#current-web-components) · [Reading order](react-ui.md#focus-brief-column-order)
 

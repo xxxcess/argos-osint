@@ -1,81 +1,97 @@
 "use client";
-import React, { useState } from "react";
+import React from "react";
 import { View, Text, Pressable, StyleSheet } from "react-native";
 import {
+  colors,
   FleetworksMark,
   RockTexture,
-  actionIntents,
   glassProps,
   textureOpacity,
 } from "@argos/ui";
 import { Globe } from "./desk-ui";
-import { intelColors as c, intelRadius, intelType } from "../shell/intel-theme";
+import { intelColors as c, intelRadius } from "../shell/intel-theme";
 import { intelFonts } from "../shell/intel-fonts";
 
-export function HomeView({ onOpen }: { onOpen: () => void }) {
-  const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
-
+export function HomeView({
+  onOpenBulletin,
+  onExploreTopology,
+}: {
+  onOpenBulletin: () => void;
+  onExploreTopology: () => void;
+}) {
   return (
     <View nativeID="intel-home" style={s.home}>
-      <Pressable
-        nativeID="intel-home-launcher"
-        accessibilityRole="button"
-        accessibilityLabel="Open Intel"
-        onPress={onOpen}
-        onHoverIn={() => setHovered(true)}
-        onHoverOut={() => setHovered(false)}
-        onFocus={() => setFocused(true)}
-        onBlur={() => setFocused(false)}
-        style={s.launcher}
-      >
-        {({ pressed }) => (
-          <View
-            testID="intel-launcher-tile"
-            {...glassProps.panel}
-            style={[
-              s.tile,
-              (hovered || focused) && {
-                borderColor: c.accentBorder,
-                transform: [{ translateY: -2 }],
-              },
-              pressed && s.pressed,
-            ]}
-          >
-            <View style={s.markRow}>
-              <FleetworksMark size={80} />
-              <Globe size={30} />
-            </View>
-
-            <Text style={s.title}>Intel</Text>
-            <Text style={s.subtitle}>
-              Bulletin, Focus Briefs, and Brain topology.
-            </Text>
-
-            <View
-              style={[
-                s.primaryCta,
-                (hovered || focused) && !pressed && s.primaryCtaHover,
-                pressed && s.primaryCtaPressed,
-              ]}
-            >
-              <RockTexture
-                opacity={
-                  pressed
-                    ? textureOpacity.pressed
-                    : hovered || focused
-                      ? textureOpacity.hover
-                      : textureOpacity.rest
-                }
-              />
-              <Text style={s.primaryCtaText}>Open Bulletin</Text>
-            </View>
-
-            <Text style={s.label}>INTEL</Text>
-          </View>
-        )}
-      </Pressable>
+      <View nativeID="intel-home-launcher" style={s.launcher}>
+        <View
+          testID="intel-launcher-tile"
+          {...glassProps.panel}
+          aria-hidden
+          pointerEvents="none"
+          style={s.tile}
+        />
+        <View style={s.markRow}>
+          <FleetworksMark size={80} />
+          <Globe size={30} />
+        </View>
+        <Text accessibilityRole="header" style={s.title}>
+          Intel
+        </Text>
+        <Text style={s.subtitle}>
+          Bulletin, Focus Briefs, and Brain topology.
+        </Text>
+        <View style={s.actions}>
+          <LauncherAction
+            label="Open Bulletin"
+            onPress={onOpenBulletin}
+            primary
+          />
+          <LauncherAction
+            label="Explore Topology"
+            onPress={onExploreTopology}
+          />
+        </View>
+      </View>
     </View>
+  );
+}
+
+function LauncherAction({
+  label,
+  onPress,
+  primary = false,
+}: {
+  label: string;
+  onPress: () => void;
+  primary?: boolean;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={label}
+      onPress={onPress}
+      {...(!primary && glassProps.control)}
+      style={({ pressed }) => [
+        s.action,
+        primary && s.primary,
+        pressed && (primary ? s.primaryPressed : s.secondaryPressed),
+      ]}
+    >
+      {({ pressed }) => (
+        <>
+          {primary ? (
+            <RockTexture
+              opacity={pressed ? textureOpacity.pressed : textureOpacity.rest}
+            />
+          ) : null}
+          <Text
+            {...{ dataSet: { launcherPressed: String(pressed) } }}
+            style={[s.actionText, primary && s.primaryText]}
+          >
+            {label}
+          </Text>
+        </>
+      )}
+    </Pressable>
   );
 }
 
@@ -90,20 +106,18 @@ const s = StyleSheet.create({
   },
   launcher: {
     alignItems: "center",
-    justifyContent: "center",
     width: "100%",
     maxWidth: 460,
+    paddingHorizontal: 24,
+    paddingVertical: 26,
+    gap: 14,
   },
   tile: {
-    width: "100%",
+    ...StyleSheet.absoluteFillObject,
     borderRadius: intelRadius.card,
     borderWidth: 1,
-    borderColor: c.border,
-    backgroundColor: c.inset,
-    paddingHorizontal: 28,
-    paddingVertical: 26,
-    alignItems: "center",
-    gap: 14,
+    borderColor: c.borderStrong,
+    backgroundColor: c.panel,
   },
   markRow: {
     flexDirection: "row",
@@ -128,36 +142,40 @@ const s = StyleSheet.create({
     textAlign: "center",
     maxWidth: 360,
   },
-  primaryCta: {
-    position: "relative",
-    overflow: "hidden",
+  actions: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    alignItems: "center",
+    gap: 8,
     marginTop: 4,
-    paddingHorizontal: 22,
+  },
+  action: {
+    justifyContent: "center",
+    alignItems: "center",
+    minHeight: 44,
+    paddingHorizontal: 16,
     paddingVertical: 10,
-    borderRadius: 10,
-    backgroundColor: actionIntents.submit.rest,
+    borderRadius: intelRadius.control,
     borderWidth: 1,
-    borderColor: "rgba(36, 220, 227, 0.45)",
-    boxShadow:
-      "inset 0 1px 0 var(--fleetworks-specular-rim, rgba(213, 220, 229, 0.2))",
+    borderColor: c.borderStrong,
+    backgroundColor: c.panelRaised,
   },
-  primaryCtaHover: {
-    backgroundColor: actionIntents.submit.hover,
-    borderColor: "rgba(36, 220, 227, 0.72)",
+  primary: {
+    overflow: "hidden",
+    backgroundColor: colors.moltenSurface,
+    borderColor: colors.molten,
+    boxShadow: "inset 0 1px 0 var(--fleetworks-specular-rim)",
   },
-  primaryCtaPressed: {
-    backgroundColor: actionIntents.submit.pressed,
-    borderColor: "rgba(36, 220, 227, 0.6)",
-  },
-  primaryCtaText: {
+  primaryPressed: { backgroundColor: c.bg },
+  secondaryPressed: { borderColor: c.select },
+  actionText: {
     fontFamily: intelFonts.body,
     fontSize: 13,
     lineHeight: 18,
-    fontWeight: "500",
+    fontWeight: "600",
     color: c.text,
+    textAlign: "center",
   },
-  pressed: {
-    transform: [{ scale: 0.98 }],
-  },
-  label: { ...intelType.launcher, fontFamily: intelFonts.body, color: c.dim },
+  primaryText: { color: colors.molten },
 });

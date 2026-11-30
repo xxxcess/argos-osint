@@ -7,7 +7,8 @@ import userEvent from "@testing-library/user-event";
 import {
   IntelScrollFab,
   IntelStatusBar,
-  JobDropUp,
+  JobsPanel,
+  JobsTrigger,
 } from "../src/shell/IntelShell";
 import { fontFamilies } from "../src/shell/intel-fonts";
 import { intelStatus, intelMetricColors } from "../src/shell/intel-theme";
@@ -263,14 +264,16 @@ describe("background job indicator", () => {
     "failed",
     "stale",
   ] as const)(
-    "shows %s status with matte paint and keyboard-accessible details",
-    async (state) => {
+    "shows %s status with matte paint and exposes a jobs region when open",
+    (state) => {
+      const jobs = [
+        { id: "job", label: "Inferences", state, detail: "Model stage" },
+      ];
       render(
-        <JobDropUp
-          jobs={[
-            { id: "job", label: "Inferences", state, detail: "Model stage" },
-          ]}
-        />,
+        <>
+          <JobsTrigger jobs={jobs} open onPress={() => {}} />
+          <JobsPanel viewJobs={jobs} briefJobs={[]} open onClose={() => {}} />
+        </>,
       );
       const trigger = screen.getByRole("button", { name: "Background jobs" });
       const dot = trigger.firstElementChild!;
@@ -278,25 +281,25 @@ describe("background job indicator", () => {
         intelStatus[state].color.toLowerCase(),
       );
       expect(getComputedStyle(dot).boxShadow).toBe("none");
-      const user = userEvent.setup();
-      act(() => trigger.focus());
-      await user.keyboard("{Enter}");
       expect(trigger).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getByRole("menu")).toHaveTextContent("Inferences");
-      expect(screen.getByRole("menu")).toHaveTextContent("Model stage");
-      await user.keyboard(" ");
-      expect(trigger).toHaveAttribute("aria-expanded", "false");
-      expect(screen.queryByRole("menu")).toBeNull();
+      expect(trigger).toHaveAttribute("aria-controls", "intel-jobs-pane");
+      const panel = screen.getByRole("complementary", {
+        name: "Background jobs",
+      });
+      expect(panel).toHaveTextContent("Inferences");
+      expect(panel).toHaveTextContent("Model stage");
     },
   );
   it("keeps a background failure visible when another job succeeds, then updates its tone on recovery", () => {
     const { rerender } = render(
-      <JobDropUp
+      <JobsTrigger
         jobs={[
           { id: "ready", label: "Full article", state: "succeeded" },
           { id: "broken", label: "Links", state: "failed" },
           { id: "active", label: "Inferences", state: "running" },
         ]}
+        open={false}
+        onPress={() => {}}
       />,
     );
     const dot = () =>
@@ -306,8 +309,10 @@ describe("background job indicator", () => {
       intelStatus.failed.color.toLowerCase(),
     );
     rerender(
-      <JobDropUp
+      <JobsTrigger
         jobs={[{ id: "ready", label: "All stages", state: "succeeded" }]}
+        open={false}
+        onPress={() => {}}
       />,
     );
     expect(paint(dot(), "backgroundColor")).toBe(

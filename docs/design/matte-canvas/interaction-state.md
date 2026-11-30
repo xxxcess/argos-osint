@@ -18,6 +18,8 @@ Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gatewa
 
 Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs & Logs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, present the Inbox as a modal overlay with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
 
+Use **Services**, **Assistant**, and **Notifications** to switch content within the Inbox. When space permits, a chat can open beside the list and close independently. Closing the chat returns focus to its opening action when visible, or to the selected Inbox tab. Compact layouts show the conversation inline and keep the current thread and draft. Reduce Motion removes the panel transition.
+
 ## Current mechanisms and selected changes
 
 Native paths below are under `apps/fleetworks-desktop/src/`.

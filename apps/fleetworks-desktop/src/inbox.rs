@@ -1262,7 +1262,7 @@ pub(crate) fn drawer(
     } else {
         (0.0, 0.0, 0.0)
     };
-    let mut panel = panel(
+    let panel = panel(
         state,
         cx,
         kit,
@@ -1270,22 +1270,25 @@ pub(crate) fn drawer(
         window_height - top_inset - edge_inset,
         corner_radius,
     );
-    for shadow in kit.shadow_layers(&kit.elevation.overlay) {
-        panel = panel.box_shadow(shadow);
-    }
-    let panel = material::glass(panel, GlassSurface::Overlay, preferences);
+    let panel = material::inbox_surface(panel, false, preferences);
     let position = rune::row()
         .key("inbox-panel-position")
         .pin(Some(0.0), Some(top_inset), Some(0.0), Some(edge_inset))
         .child(dismiss_area("inbox-backdrop-left").grow(1.0).h_full())
         .child(panel)
         .children(floating.then(|| dismiss_area("inbox-backdrop-right").w(edge_inset).h_full()));
+    let scrim_alpha = match (preferences.matte(), wide) {
+        (true, true) => 0.28,
+        (true, false) => 0.44,
+        (false, true) => 0.12,
+        (false, false) => 0.20,
+    };
     let scrim = rune::el()
         .key("inbox-scrim")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(theme::hex(theme::BACKGROUND).alpha(if wide { 0.28 } else { 0.44 }))
+        .fill(theme::hex(theme::BACKGROUND).alpha(scrim_alpha))
         .a11y_hidden();
     let popout = state
         .chat_popout_active()
@@ -1324,8 +1327,7 @@ pub(crate) fn dock(state: &State, cx: &Cx<State>, kit: &Kit, preferences: ViewPr
         .layout_with("main-area", |rect| rect[3])
         .unwrap_or(MIN_DOCK_HEIGHT);
     let panel = panel(state, cx, kit, preferences, height, 0.0);
-    let panel = material::glass(panel, GlassSurface::Overlay, preferences)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
+    let panel = material::inbox_surface(panel, true, preferences);
     rune::col()
         .key("inbox-layer")
         .transition(rune::Transition::none())
@@ -1352,7 +1354,7 @@ fn chat_popout(
     preferences: ViewPreferences,
     edge_inset: f32,
 ) -> El {
-    let mut frame = rune::col()
+    let frame = rune::col()
         .key("inbox-chat-popout")
         .role("region")
         .label("Assistant chat")
@@ -1367,10 +1369,7 @@ fn chat_popout(
         .radius(FLOATING_DRAWER_RADIUS)
         .on_press(|_: &mut State| {})
         .child(crate::inbox_qa::chat_popout(state, cx, kit, preferences));
-    for shadow in kit.shadow_layers(&kit.elevation.overlay) {
-        frame = frame.box_shadow(shadow);
-    }
-    material::glass(frame, GlassSurface::Overlay, preferences)
+    material::inbox_surface(frame, false, preferences)
 }
 
 fn panel(
@@ -1965,11 +1964,14 @@ fn body(
             let bottom = if layout.popout_active {
                 None
             } else if layout.transcript_collapsed {
-                Some(material::glass(
-                    crate::inbox_qa::transcript_header(state, kit),
-                    GlassSurface::Composer,
-                    preferences,
-                ))
+                Some(
+                    material::glass(
+                        crate::inbox_qa::transcript_header(state, kit),
+                        GlassSurface::Composer,
+                        preferences,
+                    )
+                    .backdrop_blur(0.0),
+                )
             } else {
                 crate::inbox_qa::footer(state, kit, preferences)
             };
@@ -3115,9 +3117,17 @@ mod tests {
                         ..Default::default()
                     });
                 let mut runtime = runtime(state, size);
+                let rail = |runtime: &rune::Runtime<State>| {
+                    runtime
+                        .presented("compact-icon-rail")
+                        .or_else(|| runtime.presented("sidebar-pane"))
+                        .expect("navigation rail")
+                };
+                let rail_at_rest = rail(&runtime);
                 click(&mut runtime, "inbox-toggle", 0.0);
                 let panel = runtime.presented("inbox-body").expect("Inbox panel");
                 let tabs = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
+                assert_eq!(rail(&runtime), rail_at_rest);
                 runtime.frame(0.3);
                 assert_eq!(runtime.presented("inbox-body"), Some(panel));
                 assert_eq!(runtime.presented("inbox-tab-strip"), Some(tabs));
@@ -3149,7 +3159,35 @@ mod tests {
                 );
                 click(&mut runtime, CLOSE_TOGGLE, 0.0);
                 assert!(runtime.find("inbox-body").is_none());
+                assert!(runtime
+                    .presented("inbox-body")
+                    .is_none_or(|(_, opacity)| opacity == 0.0));
+                assert_eq!(rail(&runtime), rail_at_rest);
                 assert!(focused(&runtime, "inbox-toggle"));
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_blends_with_the_canvas_and_respects_reduced_transparency() {
+        for size in [(640.0, 480.0), (1280.0, 800.0), (1440.0, 800.0)] {
+            for reduced_transparency in [false, true] {
+                let mut state = crate::tests::registered_fixture();
+                state.inbox.open = true;
+                state.accessibility.fixture_override =
+                    Some(crate::accessibility::FixtureAccessibility {
+                        reduced_transparency,
+                        ..Default::default()
+                    });
+                let runtime = runtime(state, size);
+                let elements = runtime.elements();
+                let find = |key| elements.iter().find(|el| el.key.as_deref() == Some(key));
+                let tint = find("inbox-body").expect("Inbox panel").fill;
+                assert_eq!(tint.alpha(1.0), theme::hex(theme::SURFACE));
+                assert_eq!(tint.a == 1.0, reduced_transparency);
+                if let Some(scrim) = find("inbox-scrim") {
+                    assert_eq!(scrim.fill.a > 0.25, reduced_transparency);
+                }
             }
         }
     }

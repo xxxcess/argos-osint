@@ -141,6 +141,30 @@ pub(crate) fn glass_panel(el: El, preferences: ViewPreferences) -> El {
     glass(el, GlassSurface::Panel, preferences).backdrop_blur(0.0)
 }
 
+/// The Inbox dock shares the window canvas. Floating panes frost the workspace below them.
+pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) -> El {
+    let matte = preferences.matte();
+    let alpha = match (matte, docked) {
+        (true, _) => 1.0,
+        (false, true) => 0.58,
+        (false, false) => 0.86,
+    };
+    let edge = if matte {
+        theme::hex(theme::BORDER_CONTROL)
+    } else {
+        theme::hex(theme::BORDER_SUBTLE).alpha(0.62)
+    };
+    let pane = el.fill(theme::hex(theme::SURFACE).alpha(alpha));
+    if docked {
+        pane.border_sides([0.0, 0.0, 0.0, 1.0], edge)
+    } else if matte {
+        pane.border(1.0, edge)
+    } else {
+        pane.border_gradient(1.0, rim_color(0.11), edge)
+            .backdrop_blur(10.0)
+    }
+}
+
 /// A routine control keeps a crisp functional outline in both appearances.
 pub(crate) fn glass_control(el: El, preferences: ViewPreferences) -> El {
     glass(el, GlassSurface::Control, preferences).border(1.0, theme::hex(theme::BORDER_CONTROL))

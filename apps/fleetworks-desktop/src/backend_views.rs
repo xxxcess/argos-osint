@@ -1333,7 +1333,7 @@ fn log_job_confirmation(
     let resuming = action.action == JobAction::Resume;
     let keep = ActionButton::new(if resuming { "Stay paused" } else { "Keep job" })
         .key(KEEP_JOB_KEY)
-        .finish(MetalFinish::Fractured)
+        .finish(MetalFinish::Gunmetal)
         .disabled(pending)
         .on_press_tx(move |state: &mut State, tx| action.dismiss(state, tx))
         .build(kit, preferences, pointer_ref);
@@ -1533,7 +1533,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .on_press(|state: &mut State| state.confirm_job_action())
                     .build(kit, preferences, pointer_ref);
                 let cancel_button = ActionButton::new("Keep current job state")
-                    .finish(MetalFinish::Fractured)
+                    .finish(MetalFinish::Gunmetal)
                     .on_press(|state: &mut State| {
                         state.job_actions.confirmation = None;
                     })

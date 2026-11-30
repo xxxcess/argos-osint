@@ -1645,6 +1645,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.0)
         .min_h(0.0);
     let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0);
+    let mut route_tabs_band: Option<El> = None;
     if !state.setup_gateway && state.connected() {
         // Connection health never changes with request activity. A reserved slot holds a small
         // spinner while any read is in flight, so the pill and the bar keep their size.
@@ -1658,7 +1659,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         };
         if show_route_tabs {
             // Keep the centered floating route tabs mathematically fixed across every page
-            // (0px horizontal/vertical jitter) by pinning the right status cluster independently.
+            // (0px horizontal/vertical jitter) by mounting the band above the content + rail row
+            // and pinning the right status cluster independently.
             let mut top_band = rune::el().key("route-tabs-bar").w_full().h(48.0).child(
                 rune::row()
                     .w_full()
@@ -1689,8 +1691,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             &kit,
                         )),
                 );
+                // Keep the resource scope / registration cue visible at wide widths without
+                // shifting the centered route strip.
+                content = content.child(
+                    rune::row()
+                        .w_full()
+                        .px(20.0)
+                        .pt(2.0)
+                        .pb(6.0)
+                        .center_y()
+                        .child(
+                            rune::text(scope)
+                                .key("resource-scope")
+                                .font(kit.ty.small_medium)
+                                .color(kit.c.text_accent),
+                        ),
+                );
             }
-            content = content.child(top_band);
+            route_tabs_band = Some(top_band);
         } else if state.page != Page::Workstation {
             let scope_bar = rune::row()
                 .w_full()
@@ -1777,7 +1795,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             preferences,
         )));
     }
-    main = main.child(content);
+    let mut workspace_body = rune::row()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(content);
     if !state.assistant.enabled
         && state.connected()
         && !state.setup_gateway
@@ -1786,11 +1809,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .layout_with("main-area", |rect| rect[2] >= 1120.0)
             .unwrap_or(false)
     {
-        main = main.child(context_rail(state, &kit, connection_tone));
+        workspace_body =
+            workspace_body.child(context_rail(state, &kit, connection_tone, preferences));
     }
     match assistant_placement {
         crate::assistant::Placement::Docked => {
-            main = main.child(crate::assistant::dock(state, &kit, preferences));
+            workspace_body = workspace_body.child(crate::assistant::dock(state, &kit, preferences));
         }
         crate::assistant::Placement::Overlay => {
             // Too narrow to share the window: float the dock over the right edge.
@@ -1827,6 +1851,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         crate::assistant::Placement::Hidden => {}
     }
+    let mut workspace_shell = rune::col().grow(1.0).h_full().min_w(0.0).min_h(0.0);
+    if let Some(top_band) = route_tabs_band {
+        workspace_shell = workspace_shell.child(top_band);
+    }
+    workspace_shell = workspace_shell.child(workspace_body);
+    main = main.child(workspace_shell);
 
     if state.settings_open {
         let width = cx
@@ -2059,7 +2089,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
 
     let mut pill = rune::row()
         .key("floating-route-tabs")
-        .role("tablist")
+        .role("navigation")
         .label("Primary destinations")
         .px(4.0)
         .py(3.0)
@@ -2079,7 +2109,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
             };
         let tab = rune::row()
             .key(format!("top-tab-{}", page.key()))
-            .role("tab")
+            .role("button")
             .label(label)
             .focusable(true)
             .focus_selected(active)
@@ -2243,7 +2273,12 @@ fn compact_icon_rail(
     )
 }
 
-fn context_rail(state: &State, kit: &rune_kit::Kit, connection_tone: StatusTone) -> El {
+fn context_rail(
+    state: &State,
+    kit: &rune_kit::Kit,
+    connection_tone: StatusTone,
+    preferences: ViewPreferences,
+) -> El {
     let page = state.page;
     let scope = if page.is_backend() {
         "Shared backend resources"
@@ -2288,15 +2323,13 @@ fn context_rail(state: &State, kit: &rune_kit::Kit, connection_tone: StatusTone)
                 .color(kit.c.text_muted),
         );
     }
-    rune::col()
+    let rail = rune::col()
         .key("context-rail")
         .w(236.0)
         .h_full()
         .px(14.0)
         .py(18.0)
         .gap(18.0)
-        .fill(theme::hex(theme::SURFACE))
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
         .child(
             rune::col()
                 .w_full()
@@ -2341,7 +2374,10 @@ fn context_rail(state: &State, kit: &rune_kit::Kit, connection_tone: StatusTone)
             activity
                 .pt(14.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE)),
-        )
+        );
+    material::glass(rail, GlassSurface::Chrome, preferences)
+        .backdrop_blur(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
 }
 
 fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {

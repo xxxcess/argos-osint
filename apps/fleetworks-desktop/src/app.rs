@@ -538,8 +538,8 @@ impl State {
 
     pub(crate) fn navigate_destination(&mut self, page: Page, tx: &mut Tx) {
         self.navigate(page);
-        // Land the new content and its context rail in the same input frame.
-        tx.instant();
+        // Land the new layout on this frame while the center pane runs its entrance.
+        tx.motion(Spring::NONE);
     }
 
     /// Drop ephemeral reads only. Accepted backend work has an independent lifetime.
@@ -1742,6 +1742,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 content = content.child(
                     rune::row()
                         .w_full()
+                        .transition(Transition::none())
                         .px(20.0)
                         .pt(2.0)
                         .pb(6.0)
@@ -1752,6 +1753,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else if state.page != Page::Workstation {
             let scope_bar = rune::row()
                 .w_full()
+                .transition(Transition::none())
                 .px(20.0)
                 .py(10.0)
                 .gap(10.0)
@@ -1782,8 +1784,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             surface_transition(preferences.reduced_motion, Transition::offset(0.0, 5.0));
         transition.springs.exit = Spring::NONE;
         transition
-    } else {
+    } else if preferences.reduced_motion {
         Transition::none()
+    } else {
+        let mut transition = Transition::opacity();
+        transition.insertion.opacity = 0.88;
+        transition.springs(SpringPair::new(Spring::new(0.08, 0.0), Spring::NONE))
     };
     let screen = rune::col()
         .key(screen_key)
@@ -2353,6 +2359,7 @@ fn context_rail(
     }
     let rail = rune::col()
         .key("context-rail")
+        .transition(Transition::none())
         .w(236.0)
         .h_full()
         .px(14.0)

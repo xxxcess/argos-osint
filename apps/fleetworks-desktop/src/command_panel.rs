@@ -613,16 +613,17 @@ mod tests {
                 }
             };
             let stable_shell = runtime.presented("app-shell").expect("connected shell");
-            runtime.update(|state, _| {
-                state.navigate(Page::Brain);
+            runtime.update(|state, tx| {
+                state.navigate_destination(Page::Brain, tx);
                 state.brain.results =
                     crate::app::Load::Ready(crate::tests::brain_search_response_fixture());
             });
             runtime.frame(0.0);
-            assert_eq!(
-                runtime.presented("screen-brain").expect("destination").1,
-                1.0,
-                "destination is fully visible on the input frame"
+            assert_entrance(&runtime, "screen-brain");
+            let (x, y) = runtime.find("actor-hit-first").expect("incoming result");
+            assert!(
+                runtime.element_at_in("actor-hit-first", x, y).is_some(),
+                "the incoming page accepts pointer input during its entrance"
             );
             assert!(
                 runtime

@@ -52,7 +52,7 @@ The [verifier notes](../../../assets/brand/reference/quiet-orbit/source/clearanc
 
 ## In-app transitions
 
-Destination navigation lands the new page and its context rail on the input frame. Brain details open from the selected result with a four-point shift. Jobs & Logs slides the selected job’s logs in from the right and brings the list back from the left. The Inbox dock reserves space to the right of the current destination. The compact Inbox slides over a dimmed workspace. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
+Destination navigation lands the new page and its context rail on the input frame. The center pane starts at 88% opacity and fades in place with an 80 ms spring when motion is enabled. The outgoing page is removed from pointer and keyboard interaction immediately. Brain details open from the selected result with a four-point shift. Jobs & Logs slides the selected job’s logs in from the right and brings the list back from the left. The Inbox dock reserves space to the right of the current destination. The compact Inbox slides over a dimmed workspace. Assistant and Commands enter with short four- to six-point slides and fades. Chat threads slide in from the left. Returning to a conversation fades it in place. Refreshes keep the same view identity, scroll and selection. With reduced motion the views swap directly and keep focus and status cues.
 
 ## Acceptance
 

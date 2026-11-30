@@ -75,7 +75,6 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
         });
         runtime.frame(0.3);
         assert!(status_check_element(&runtime, "top-tab-brain").focused);
-        let mut now = 0.3;
         for page in [
             Page::Brain,
             Page::Tools,
@@ -85,20 +84,24 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
         ] {
             let key = format!("top-tab-{}", page.key());
             runtime.update(|_, tx| tx.focus(key.clone(), true));
-            now += 0.1;
-            runtime.frame(now);
+            runtime.frame(1.0 / 60.0);
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Enter,
                 mods: rune::Mods::default(),
             });
-            now += 0.1;
-            runtime.frame(now);
+            runtime.frame(0.0);
             assert_eq!(runtime.state.page, page, "{key} activates by keyboard");
             let screen = format!("screen-{}", page.key());
-            assert_eq!(
-                runtime.presented(&screen).expect("destination screen").1,
-                1.0
-            );
+            let incoming = status_check_element(&runtime, &screen);
+            assert_eq!(incoming.rect, incoming.target, "layout lands immediately");
+            if reduced_motion {
+                assert_eq!(incoming.opacity, 1.0);
+            } else {
+                assert!(
+                    (0.87..1.0).contains(&incoming.opacity),
+                    "motion-enabled destination enters visibly: {incoming:?}"
+                );
+            }
             assert!(
                 runtime.elements().iter().all(|el| {
                     !el.exiting
@@ -124,6 +127,15 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                 );
             }
             assert_eq!(runtime.presented("connection-health"), Some(health));
+            for _ in 0..7 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let settled = status_check_element(&runtime, &screen);
+            assert!(
+                settled.opacity >= 0.999,
+                "the entrance is brief: {settled:?}"
+            );
+            assert_eq!(settled.rect, incoming.rect, "only opacity changes");
         }
     }
 }

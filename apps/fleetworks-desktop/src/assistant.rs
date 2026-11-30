@@ -602,9 +602,9 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
         .child(send);
 
     let mut panel = rune::col()
-        .key("assistant-dock")
+        .key("assistant-dock-surface")
         .w_full()
-        .h_full()
+        .grow(1.0)
         .min_h(0.0)
         .px(16.0)
         .py(14.0)
@@ -625,6 +625,7 @@ pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El
     let panel = material::glass(panel, GlassSurface::Overlay, preferences);
 
     rune::col()
+        .key("assistant-dock")
         .w(DOCK_WIDTH)
         .h_full()
         .min_h(0.0)

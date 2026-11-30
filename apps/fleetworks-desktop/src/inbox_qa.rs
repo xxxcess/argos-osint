@@ -2442,7 +2442,7 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
         .label("Source citations")
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
+        .gap(6.0)
         .child(header)
         .children(kinds.into_iter().map(|kind| {
             let label = citation_kind(kind);
@@ -2451,7 +2451,7 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                 .min_w(0.0)
                 .role("list")
                 .label(format!("{label} sources"))
-                .gap(8.0)
+                .gap(6.0)
                 .children(
                     turn.findings
                         .iter()
@@ -2464,12 +2464,14 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                 .role("listitem")
                                 .w_full()
                                 .min_w(0.0)
-                                .gap(4.0)
+                                .gap(2.0)
                                 .child(
-                                    rune::col()
+                                    rune::row()
                                         .w_full()
                                         .min_w(0.0)
-                                        .gap(2.0)
+                                        .gap(6.0)
+                                        .flex_wrap()
+                                        .center_y()
                                         .child(
                                             rune::text(finding.label.as_str())
                                                 .font(kit.ty.small_medium)
@@ -2486,7 +2488,7 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                 .child(
                                     rune::text(finding.text.as_str())
                                         .key(format!("inbox-qa-source-finding-{turn_id}-{index}"))
-                                        .font(kit.ty.small.lh(16.0))
+                                        .font(kit.ty.small)
                                         .color(kit.c.std_text)
                                         .wrap_anywhere(),
                                 )
@@ -2494,11 +2496,10 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                     rune::text(format!("Observed {}", finding.observed_at))
                                         .font(kit.ty.text_xsmall)
                                         .color(kit.c.text_muted)
-                                        .pt(2.0)
                                         .wrap_anywhere(),
                                 );
                             if group_index > 0 {
-                                item.pt(8.0).border_sides(
+                                item.pt(6.0).border_sides(
                                     [1.0, 0.0, 0.0, 0.0],
                                     theme::hex(theme::BORDER_SUBTLE),
                                 )
@@ -2512,8 +2513,8 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                     .key(format!("inbox-qa-sources-group-{label}"))
                     .w_full()
                     .min_w(0.0)
-                    .gap(10.0)
-                    .padding(12.0)
+                    .gap(6.0)
+                    .padding(8.0)
                     .radius(10.0)
                     .child(
                         rune::text(label)
@@ -2898,8 +2899,8 @@ fn qa_message_bubble(
         .key(key)
         .label(label)
         .max_w(assistant::DOCK_WIDTH * 0.86)
-        .px(12.0)
-        .py(10.0)
+        .px(10.0)
+        .py(6.0)
         .radius(12.0)
         .child(body.children(state).children(sources));
     let surface = if operator {
@@ -3350,9 +3351,9 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
     let header = rune::row()
         .key(key)
         .w_full()
-        .min_h(36.0)
+        .min_h(HEADER_HEIGHT)
         .px(12.0)
-        .gap(8.0)
+        .gap(6.0)
         .center_y()
         .children((threaded && !collapsed).then(|| threads::toggle_button(state, kit)))
         .children((threaded && collapsed).then(|| threads::collapsed_button(state, kit)))
@@ -3390,9 +3391,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
             .role("region")
             .label("Collapsed Assistant transcript")
     } else {
-        header
-            .py(4.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        header.border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
     }
 }
 

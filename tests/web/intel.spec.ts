@@ -1905,11 +1905,25 @@ for (const width of [1440, 390]) {
     await expect(trigger).toBeFocused();
     expect(await list.evaluate((element) => element.scrollTop)).toBe(scrollTop);
 
+    const resizedWidth = width === 1440 ? 390 : 1440;
+    await page.setViewportSize({ width: resizedWidth, height: 900 });
+    await expect(nav).toHaveText(resizedWidth < 600 ? "Intel" : "intelligence");
+    await expect(trigger).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(close).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+
     const search = page.getByRole("textbox", {
       name: "Search articles and actors",
     });
+    await search.focus();
+    await page.setViewportSize({ width, height: 900 });
+    await expect(nav).toHaveText(width < 600 ? "Intel" : "intelligence");
+    await expect(search).toBeFocused();
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
     await search.fill("retained workspace");
     await expect(jobs).toBeVisible();
     await expect(search).toHaveValue("retained workspace");

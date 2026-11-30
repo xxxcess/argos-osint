@@ -1,6 +1,8 @@
 "use client";
 import React, {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
@@ -47,6 +49,7 @@ import {
   JobsTrigger,
   type StatusJob,
 } from "./shell/IntelShell";
+import { hasBrowserFocus } from "./shell/focus.web";
 import { intelLoadingTints } from "./shell/intel-theme";
 import { ActorDossierView } from "./views/actor/ActorDossierView";
 import { Topology } from "./topology/Topology";
@@ -640,6 +643,24 @@ function WorkspaceShell({
   const hasJobs = jobs.screen !== "home";
   const [jobsOpen, setJobsOpen] = useState(false);
   const jobsTrigger = useRef<React.ComponentRef<typeof Pressable>>(null);
+  const restoreJobsFocus = useRef(false);
+  const bindJobsTrigger = useCallback(
+    (button: React.ComponentRef<typeof Pressable> | null) => {
+      // A resize changes the trigger's footer group. React detaches its ref
+      // before removing the focused element from the document.
+      if (!button)
+        restoreJobsFocus.current = hasBrowserFocus(jobsTrigger.current);
+      jobsTrigger.current = button;
+      if (button && restoreJobsFocus.current) {
+        restoreJobsFocus.current = false;
+        button.focus();
+      }
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    if (!hasJobs) restoreJobsFocus.current = false;
+  }, [hasJobs]);
   const { viewJobs, briefJobs } = usePageJobs(jobs);
   if (!hasJobs && jobsOpen) setJobsOpen(false);
   function closeJobs() {
@@ -681,7 +702,7 @@ function WorkspaceShell({
               jobs={[...viewJobs, ...briefJobs]}
               open={jobsOpen}
               onPress={jobsOpen ? closeJobs : () => setJobsOpen(true)}
-              triggerRef={jobsTrigger}
+              triggerRef={bindJobsTrigger}
             />
           ) : undefined
         }

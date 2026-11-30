@@ -145,6 +145,7 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "flex-end",
     flexWrap: "wrap",
     gap: 8,
     paddingHorizontal: 12,
@@ -154,8 +155,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   context: {
-    flex: 1,
-    minWidth: 180,
     color: colors.dim,
     fontFamily: fonts.mono,
     fontSize: 12,

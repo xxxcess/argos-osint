@@ -2015,105 +2015,74 @@ fn workstation_toolbar(
 }
 
 fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
-    let metrics = match &state.host_metrics {
-        Load::Ready(metrics) => Some(metrics),
-        _ => None,
-    };
+    let readings = state.host_resource_readings();
+    let [cpu, memory, disk] = readings;
     let samples = [
-        (
-            "CPU",
-            &icons::CPU,
-            metrics.and_then(|value| value.cpu_percent),
-            theme::ACCENT,
-        ),
-        (
-            "MEM",
-            &icons::MEMORY,
-            metrics.and_then(|value| value.memory_percent),
-            "#BA77F2",
-        ),
-        (
-            "DSK",
-            &icons::DISK,
-            metrics.and_then(|value| value.disk_percent),
-            "#35AFFF",
-        ),
-    ]
-    .map(|(name, icon, sample, hue)| {
-        (
-            name,
-            icon,
-            sample.filter(|value| (0.0..=100.0).contains(value)),
-            hue,
-        )
-    });
+        ("CPU", &icons::CPU, cpu),
+        ("MEM", &icons::MEMORY, memory),
+        ("DSK", &icons::DISK, disk),
+    ];
     let stale = state.host_metrics_error.is_some();
-    let percent =
-        |sample: Option<f64>| sample.map_or_else(|| "—".into(), |value| format!("{value:.0}%"));
-    let [cpu, memory, disk] = samples.map(|(_, _, sample, _)| percent(sample));
     let freshness = if stale { ", stale" } else { "" };
-    let description =
-        format!("Gateway telemetry, CPU {cpu}, memory {memory}, disk {disk}{freshness}");
+    let description = format!(
+        "Gateway telemetry, CPU {}, memory {}, disk {}{freshness}",
+        cpu.percentage(),
+        memory.percentage(),
+        disk.percentage()
+    );
     let help = state.host_metrics_stale_notice().map_or_else(
         || description.clone(),
         |notice| format!("{description}. {notice}"),
     );
-    let ink = |sample, hue: &'static str| {
-        theme::hex(match sample {
-            Some(_) if stale => theme::TEXT_MUTED,
-            Some(value) if value >= 95.0 => theme::STATUS_ERR,
-            Some(value) if value >= 85.0 => theme::STATUS_WARN,
-            Some(_) => hue,
-            None => theme::TEXT_MUTED,
-        })
-    };
-    let badge = |key, icon, label: String, sample, hue: &'static str| {
+    let badge = |key: &str, icon, label: String, color| {
         rune::row()
             .key(key)
             .gap(4.0)
             .center_y()
             .a11y_hidden()
-            .child(rune::icon(icon, 12.0).color(ink(sample, hue)))
+            .child(rune::icon(icon, 12.0).color(color))
             .child(
                 rune::text(label)
+                    .key(format!("{key}-value"))
                     .font(kit.ty.small_medium)
-                    .color(ink(sample, hue)),
+                    .color(color),
             )
     };
     let mut strip = rune::row()
         .key("toolbar-telemetry")
         .label(description)
+        .description(crate::workstation_dashboard::host_pressure_description(
+            readings,
+        ))
         .help(help)
         .role("group")
         .h(28.0)
         .px(8.0)
         .gap(9.0)
         .center_y()
+        .motion(Spring::NONE)
         .radius(999.0);
     if compact {
         let busiest = samples
-            .iter()
-            .filter_map(|(_, icon, sample, hue)| sample.map(|value| (*icon, value, *hue)))
-            .max_by(|(_, left, _), (_, right, _)| left.total_cmp(right));
-        let (icon, sample, hue) = busiest.map_or(
-            (&icons::WORKSTATION, None, theme::TEXT_PRIMARY),
-            |(icon, value, hue)| (icon, Some(value), hue),
-        );
+            .into_iter()
+            .filter_map(|(_, icon, reading)| reading.value.map(|value| (icon, reading, value)))
+            .max_by(|(_, _, left), (_, _, right)| left.total_cmp(right));
+        let (icon, reading) = busiest.map_or((&icons::WORKSTATION, cpu), |(icon, reading, _)| {
+            (icon, reading)
+        });
         strip.child(badge(
             "telemetry-summary",
             icon,
-            percent(sample),
-            sample,
-            hue,
+            reading.percentage(),
+            reading.color(),
         ))
     } else {
-        for (name, icon, sample, hue) in samples {
+        for (name, icon, reading) in samples {
             strip = strip.child(badge(
                 name,
                 icon,
-                format!("{name} {}", percent(sample)),
-                sample,
-                hue,
+                format!("{name} {}", reading.percentage()),
+                reading.color(),
             ));
         }
         strip

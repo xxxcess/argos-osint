@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use crate::app::{Load, State};
 use crate::connection::RequestTask;
+use crate::theme::StatusTone;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct HostMetrics {
@@ -13,6 +14,42 @@ pub struct HostMetrics {
     pub network_kbps: Option<f64>,
     pub platform: Option<String>,
     pub chipset: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct HostResourceReading {
+    pub(crate) value: Option<f64>,
+    stale: bool,
+}
+
+impl HostResourceReading {
+    pub(crate) fn percentage(self) -> String {
+        self.value
+            .map_or_else(|| "—".to_owned(), |value| format!("{value:.0}%"))
+    }
+
+    fn pressure(self) -> (StatusTone, &'static str) {
+        match self.value {
+            None => (StatusTone::Neutral, "unavailable"),
+            Some(_) if self.stale => (StatusTone::Neutral, "stale"),
+            Some(value) if value >= 95.0 => (StatusTone::Err, "critical pressure"),
+            Some(value) if value >= 85.0 => (StatusTone::Warn, "elevated pressure"),
+            Some(_) => (StatusTone::Ok, "normal pressure"),
+        }
+    }
+
+    pub(crate) fn color(self) -> rune::Color {
+        self.pressure().0.fg()
+    }
+}
+
+pub(crate) fn host_pressure_description([cpu, memory, disk]: [HostResourceReading; 3]) -> String {
+    format!(
+        "CPU {}, memory {}, disk {}",
+        cpu.pressure().1,
+        memory.pressure().1,
+        disk.pressure().1
+    )
 }
 
 fn format_metrics_age(seconds: f64) -> String {
@@ -27,6 +64,21 @@ fn format_metrics_age(seconds: f64) -> String {
 }
 
 impl State {
+    pub(crate) fn host_resource_readings(&self) -> [HostResourceReading; 3] {
+        let values = match &self.host_metrics {
+            Load::Ready(metrics) => [
+                metrics.cpu_percent,
+                metrics.memory_percent,
+                metrics.disk_percent,
+            ],
+            _ => [None; 3],
+        };
+        values.map(|sample| HostResourceReading {
+            value: sample.filter(|value| (0.0..=100.0).contains(value)),
+            stale: self.host_metrics_error.is_some(),
+        })
+    }
+
     pub(crate) fn apply_host_metrics(&mut self, result: Result<HostMetrics, String>) {
         match result {
             Ok(metrics) => {
@@ -45,7 +97,7 @@ impl State {
         }
     }
 
-    /// Observation age and refresh error for retained toolbar telemetry.
+    /// Observation age and refresh error for retained host telemetry.
     pub fn host_metrics_stale_notice(&self) -> Option<String> {
         let error = self.host_metrics_error.as_ref()?;
         let age = self
@@ -94,6 +146,29 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_host_readings_remain_unavailable_and_measured_zero_is_normal() {
+        let mut state = State::fixture();
+        state.apply_host_metrics(Ok(HostMetrics {
+            cpu_percent: Some(0.0),
+            memory_percent: Some(f64::NAN),
+            disk_percent: Some(100.1),
+            ..HostMetrics::default()
+        }));
+        let readings = state.host_resource_readings();
+        let [cpu, memory, disk] = readings;
+        assert_eq!(cpu.percentage(), "0%");
+        assert_eq!(cpu.color(), StatusTone::Ok.fg());
+        assert_eq!(memory.percentage(), "—");
+        assert_eq!(memory.color(), StatusTone::Neutral.fg());
+        assert_eq!(disk.percentage(), "—");
+        assert_eq!(disk.color(), StatusTone::Neutral.fg());
+        assert_eq!(
+            host_pressure_description(readings),
+            "CPU normal pressure, memory unavailable, disk unavailable"
+        );
+    }
 
     #[test]
     fn host_metrics_keep_last_values_and_flag_them_stale_until_recovery() {

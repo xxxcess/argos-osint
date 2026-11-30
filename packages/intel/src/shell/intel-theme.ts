@@ -35,13 +35,14 @@ export const intelColors = {
   warning: "#F1C84B",
   fab: "#121820",
 };
-/** Channel identifiers, not severity, confidence or API-health indicators. */
-export const intelMetricColors = {
-  cpu: "#24DCE3",
-  memory: "#BA77F2",
-  disk: "#35AFFF",
-  network: "#F28C65",
+export const intelHostPressureColors = {
+  normal: intelColors.success,
+  elevated: intelColors.warning,
+  critical: intelColors.danger,
+  unavailable: intelColors.muted,
 };
+/** Network throughput has no utilization ceiling. */
+export const intelNetworkThroughputColor = "#F28C65";
 export const intelKindColors = {
   actor: "#FFB347",
   claim: "#21D9EE",

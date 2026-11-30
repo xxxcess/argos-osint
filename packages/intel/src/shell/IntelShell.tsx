@@ -16,8 +16,9 @@ import {
 } from "react-native";
 import {
   intelColors as c,
+  intelHostPressureColors,
   intelLoadingTints,
-  intelMetricColors,
+  intelNetworkThroughputColor,
   intelRadius,
   intelStatus,
 } from "./intel-theme";
@@ -78,6 +79,54 @@ function metric(value: number | null | undefined, suffix: string) {
     : "—";
 }
 
+export function isHostPercentage(
+  value: number | null | undefined,
+): value is number {
+  return typeof value === "number" && value >= 0 && value <= 100;
+}
+
+function HostPercentage({
+  id,
+  label,
+  name,
+  value,
+  unsynced,
+}: {
+  id: string;
+  label: string;
+  name: string;
+  value: number | null | undefined;
+  unsynced: boolean;
+}) {
+  const measured = isHostPercentage(value);
+  const reading = measured ? metric(value, "%") : "—";
+  const pressure =
+    !measured || unsynced
+      ? "unavailable"
+      : value >= 95
+        ? "critical"
+        : value >= 85
+          ? "elevated"
+          : "normal";
+  const description = !measured
+    ? "unavailable"
+    : unsynced
+      ? `${reading}, last reported`
+      : `${reading}, ${pressure} pressure`;
+  return (
+    <Text
+      nativeID={id}
+      accessibilityLabel={`${name} ${description}`}
+      style={s.telemetry}
+    >
+      {label}{" "}
+      <Text style={{ color: intelHostPressureColors[pressure] }}>
+        {reading}
+      </Text>
+    </Text>
+  );
+}
+
 /** Caller owns metrics and clock; missing telemetry never implies a healthy value. */
 export function IntelStatusBar({
   connected,
@@ -125,6 +174,7 @@ export function IntelStatusBar({
   const navSize = width >= 600 ? 18 : 13;
   const networkValue = metric(metrics?.networkKBps, "");
   const networkAvailable = networkValue !== "—";
+  const unsynced = Boolean(metricsUnsynced);
   const serverLabel = backendName?.trim() || "Backend";
   return (
     <View nativeID="intel-status-bar" style={s.bar}>
@@ -187,24 +237,27 @@ export function IntelStatusBar({
       >
         {wide ? (
           <>
-            <Text nativeID="intel-status-metric-cpu" style={s.telemetry}>
-              CPU{" "}
-              <Text style={{ color: intelMetricColors.cpu }}>
-                {metric(metrics?.cpuPercent, "%")}
-              </Text>
-            </Text>
-            <Text nativeID="intel-status-metric-memory" style={s.telemetry}>
-              MEM{" "}
-              <Text style={{ color: intelMetricColors.memory }}>
-                {metric(metrics?.memoryPercent, "%")}
-              </Text>
-            </Text>
-            <Text nativeID="intel-status-metric-disk" style={s.telemetry}>
-              DSK{" "}
-              <Text style={{ color: intelMetricColors.disk }}>
-                {metric(metrics?.diskPercent, "%")}
-              </Text>
-            </Text>
+            <HostPercentage
+              id="intel-status-metric-cpu"
+              label="CPU"
+              name="CPU"
+              value={metrics?.cpuPercent}
+              unsynced={unsynced}
+            />
+            <HostPercentage
+              id="intel-status-metric-memory"
+              label="MEM"
+              name="Memory"
+              value={metrics?.memoryPercent}
+              unsynced={unsynced}
+            />
+            <HostPercentage
+              id="intel-status-metric-disk"
+              label="DSK"
+              name="Disk"
+              value={metrics?.diskPercent}
+              unsynced={unsynced}
+            />
             <View
               nativeID="intel-status-metric-network"
               role="group"
@@ -218,7 +271,13 @@ export function IntelStatusBar({
                 numberOfLines={1}
                 style={[
                   s.telemetry,
-                  { color: intelMetricColors.network, flexShrink: 0 },
+                  {
+                    color:
+                      networkAvailable && !unsynced
+                        ? intelNetworkThroughputColor
+                        : c.muted,
+                    flexShrink: 0,
+                  },
                 ]}
               >
                 {networkValue}

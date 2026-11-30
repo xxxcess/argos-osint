@@ -2302,7 +2302,7 @@ test("brief source image fits its full aspect ratio and bulletin has no details 
   }
 });
 
-test("Rust host metrics reach the status bar and refresh failures remain honest", async ({
+test("Rust host metrics update status bar pressure colors and clear unavailable samples", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -2310,34 +2310,56 @@ test("Rust host metrics reach the status bar and refresh failures remain honest"
   const live = await installLiveFixture(page);
   live.metrics({
     cpu_percent: 37,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 85,
+    disk_percent: 95,
     network_kbps: 0,
   });
   await gotoBulletin(page);
   const bar = page.locator("#intel-status-bar");
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 37%");
-  await expect(bar.locator("#intel-status-metric-memory")).toHaveText(
-    "MEM 62%",
+  const cpu = bar.locator("#intel-status-metric-cpu");
+  const memory = bar.locator("#intel-status-metric-memory");
+  const disk = bar.locator("#intel-status-metric-disk");
+  await expect(cpu).toHaveText("CPU 37%");
+  await expect(memory).toHaveText("MEM 85%");
+  await expect(disk).toHaveText("DSK 95%");
+  await expect(cpu.getByText("37%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
   );
-  await expect(bar.locator("#intel-status-metric-disk")).toHaveText("DSK 48%");
+  await expect(memory.getByText("85%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(241, 200, 75)",
+  );
+  await expect(disk.getByText("95%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(242, 128, 160)",
+  );
   await expect(
     bar.getByRole("group", { name: "NET 0 KB/s", exact: true }),
   ).toBeVisible();
   await bar.screenshot({ path: `${captureDir}/host-metrics-status.png` });
   live.metrics({
     cpu_percent: 0,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 91,
+    disk_percent: 81,
     network_kbps: 0,
   });
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 0%", {
-    timeout: 12000,
-  });
+  await expect(cpu).toHaveText("CPU 0%", { timeout: 12000 });
+  await expect(cpu.getByText("0%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
+  await expect(disk.getByText("81%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
   live.disconnect();
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU —", {
-    timeout: 15000,
-  });
+  await expect(cpu).toHaveText("CPU —", { timeout: 15000 });
+  for (const metric of [cpu, memory, disk])
+    await expect(metric.getByText("—", { exact: true })).toHaveCSS(
+      "color",
+      "rgb(129, 146, 164)",
+    );
   await expect(bar.getByLabel("API connected")).toBeVisible();
 });
 

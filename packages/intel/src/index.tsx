@@ -45,6 +45,7 @@ import {
 import { OrbitScene } from "./landing/OrbitScene";
 import {
   IntelStatusBar,
+  isHostPercentage,
   JobsPanel,
   JobsTrigger,
   type StatusJob,
@@ -138,12 +139,12 @@ function WorkspaceStatusBar(
   const host = props.connected ? metrics.data : undefined;
   const hasSample =
     host != null &&
-    [
-      host.cpu_percent,
-      host.memory_percent,
-      host.disk_percent,
-      host.network_kbps,
-    ].some((value) => value != null && Number.isFinite(value));
+    ([host.cpu_percent, host.memory_percent, host.disk_percent].some(
+      isHostPercentage,
+    ) ||
+      (host.network_kbps != null &&
+        Number.isFinite(host.network_kbps) &&
+        host.network_kbps >= 0));
   const metricsUnsynced =
     props.connected && hasSample && (metrics.isError || b.stale)
       ? {

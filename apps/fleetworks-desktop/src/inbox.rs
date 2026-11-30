@@ -1794,49 +1794,44 @@ fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         }
     }
 
-    let metrics = match &state.host_metrics {
-        crate::app::Load::Ready(metrics) => Some(metrics),
-        _ => None,
+    let readings = state.host_resource_readings();
+    let [cpu, memory, disk] = readings.map(|reading| reading.percentage());
+    let freshness = if state.host_metrics_error.is_some() {
+        ", stale"
+    } else {
+        ""
     };
-    let fmt_pct = |sample: Option<f64>| {
-        sample
-            .filter(|value| (0.0..=100.0).contains(value))
-            .map_or_else(|| "—".to_owned(), |value| format!("{value:.0}%"))
-    };
-    let cpu = fmt_pct(metrics.and_then(|value| value.cpu_percent));
-    let mem = fmt_pct(metrics.and_then(|value| value.memory_percent));
-    let dsk = fmt_pct(metrics.and_then(|value| value.disk_percent));
-    let telemetry = rune::row()
+    let mut telemetry = rune::row()
         .key("inbox-services-telemetry")
         .role("group")
         .label(format!(
-            "Host telemetry, CPU {cpu}, memory {mem}, disk {dsk}"
+            "Host telemetry, CPU {cpu}, memory {memory}, disk {disk}{freshness}"
+        ))
+        .description(crate::workstation_dashboard::host_pressure_description(
+            readings,
         ))
         .w_full()
         .pt(10.0)
         .gap(8.0)
         .center_y()
+        .motion(rune::Spring::NONE)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-        .child(
-            rune::text(format!("CPU {cpu}"))
-                .font(kit.ty.mono)
-                .color(theme::hex(theme::ACCENT))
-                .grow(1.0)
-                .a11y_hidden(),
-        )
-        .child(
-            rune::text(format!("MEM {mem}"))
-                .font(kit.ty.mono)
-                .color(theme::hex(theme::ENTITY_GRAPH))
-                .grow(1.0)
-                .a11y_hidden(),
-        )
-        .child(
-            rune::text(format!("DSK {dsk}"))
-                .font(kit.ty.mono)
-                .color(theme::hex(theme::STATUS_INFO))
-                .a11y_hidden(),
+        .children(
+            [("CPU", cpu), ("MEM", memory), ("DSK", disk)]
+                .into_iter()
+                .zip(readings)
+                .map(|((name, value), reading)| {
+                    rune::text(format!("{name} {value}"))
+                        .key(format!("inbox-{name}-value"))
+                        .font(kit.ty.mono)
+                        .color(reading.color())
+                        .grow(1.0)
+                        .a11y_hidden()
+                }),
         );
+    if let Some(notice) = state.host_metrics_stale_notice() {
+        telemetry = telemetry.help(notice);
+    }
 
     rune::col()
         .key(SERVICES_SCROLL)
@@ -3785,8 +3780,8 @@ mod tests {
         state.readiness_received_at = Some(0.0);
         state.host_metrics = crate::app::Load::Ready(HostMetrics {
             cpu_percent: Some(22.0),
-            memory_percent: Some(48.0),
-            disk_percent: Some(61.0),
+            memory_percent: Some(85.0),
+            disk_percent: Some(95.0),
             ..HostMetrics::default()
         });
         state.inbox.open = true;
@@ -3813,9 +3808,34 @@ mod tests {
             .and_then(|element| element.label)
             .expect("services telemetry label");
         assert!(
-            telemetry_label.contains("CPU 22%, memory 48%, disk 61%"),
+            telemetry_label.contains("CPU 22%, memory 85%, disk 95%"),
             "{telemetry_label}"
         );
+        let assert_telemetry_colors = |runtime: &rune::Runtime<State>, colors| {
+            let elements = runtime.elements();
+            for (name, color) in ["CPU", "MEM", "DSK"].into_iter().zip(colors) {
+                let toolbar = format!("{name}-value");
+                let inbox = format!("inbox-{name}-value");
+                for key in [toolbar, inbox] {
+                    let element = elements
+                        .iter()
+                        .find(|element| element.key.as_deref() == Some(key.as_str()))
+                        .expect("host telemetry value");
+                    assert_eq!(element.text_color, Some(theme::hex(color)), "{key}");
+                }
+            }
+        };
+        assert_telemetry_colors(
+            &runtime,
+            [theme::STATUS_OK, theme::STATUS_WARN, theme::STATUS_ERR],
+        );
+        runtime.update(|state, _| state.apply_host_metrics(Err("fixture timed out".into())));
+        runtime.frame(0.1);
+        assert_telemetry_colors(&runtime, [theme::STATUS_NEUTRAL; 3]);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("CPU 22%, memory 85%, disk 95%, stale"));
 
         runtime.update(|state, _| {
             state.inbox.services_query = TextEdit::new("actor");

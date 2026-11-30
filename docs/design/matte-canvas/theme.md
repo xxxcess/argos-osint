@@ -61,7 +61,8 @@ Use `#E5B869` molten-gold ink and `#241D12` warm tint on active navigation, unre
 | Information | `#53BAF5` | Informational state, not success |
 | Pending / selected | `#24DCE3` | Truthful pending label or selected affordance |
 | Unavailable / neutral | `#95A4B5` | Unavailable label, never invented zero |
-| CPU / memory / disk / network | `#24DCE3` / `#BA77F2` / `#35AFFF` / `#F28C65` | Distinct flat metric series |
+| Host CPU, memory and disk pressure | `#23DFA0` / `#F1C84B` / `#F280A0` | Normal below 85%, elevated from 85%, critical from 95%. Muted ink for missing and stale readings. |
+| Network throughput | `#F28C65` | Flat series ink for a current measurement |
 | Additional categorical series | `#63D2BD`, `#B599EA`, `#F28BA8`, `#A0BBC9` | Stable category mapping with labels/legend |
 
 Retain existing evidence, entity, severity and metric meanings when mapping `StatusTone`, `intelStatus`, metric/kind colors and topology tokens. Do not assign colors by row position on each refresh. Charts use solid strokes/fills, with no glow, sheen, textured arcs or decorative gradients. Threshold warnings remain explicit through their existing state cues; a measured category color alone is not a health claim.

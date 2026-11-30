@@ -1,4 +1,4 @@
-//! Native Inbox question answering over authenticated HTTP and private IPC.
+//! Native Inbox question answering over Embedded private IPC.
 
 use std::collections::BTreeSet;
 use std::fmt;

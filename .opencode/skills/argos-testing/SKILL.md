@@ -1,3 +1,8 @@
+---
+name: argos-testing
+description: Apply Argos OSINT testing guidelines for test design, changes, review, and execution across Rust, storage, native Rune, and React/browser suites.
+---
+
 # Agent Testing Guidelines — Argos OSINT
 
 Applies to test design, changes, review and execution. Follow root `AGENTS.md`, [contributor workflow](../../../docs/wiki/code/contributing.md), relevant [conventions](../../../docs/wiki/code/conventions.md), and the canonical [scope and finish-line policy](../../../docs/wiki/code/agent-workflow.md#scope-and-finish-line). OpenCode role boundaries apply only when that profile is selected.

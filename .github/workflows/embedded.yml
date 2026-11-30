@@ -43,7 +43,7 @@ jobs:
       matrix:
         platform: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.head == '' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-15"},{"name":"macOS Intel","os":"macos-15-intel"}]' || inputs.arch == 'amd64' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || inputs.arch == 'arm64' && '[{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]' || '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 120 || 90 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

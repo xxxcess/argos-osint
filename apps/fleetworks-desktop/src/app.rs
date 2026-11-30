@@ -1817,7 +1817,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             workspace_body = workspace_body.child(crate::assistant::dock(state, &kit, preferences));
         }
         crate::assistant::Placement::Overlay => {
-            // Too narrow to share the window: float the dock over the right edge.
+            // Float the dock over the workspace while keeping the toolbar reachable.
+            let toolbar_bottom = cx
+                .layout_with("toolbar", |rect| rect[1] + rect[3])
+                .unwrap_or(TOOLBAR_HEIGHT);
             layers.push(
                 rune::row()
                     .key("assistant-overlay")
@@ -1826,9 +1829,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     } else {
                         Transition::identity()
                     })
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
+                    .pin(Some(0.0), Some(toolbar_bottom), Some(0.0), Some(0.0))
                     .child(
                         rune::el()
                             .key("assistant-scrim")

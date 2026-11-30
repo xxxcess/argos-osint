@@ -3352,7 +3352,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
     let header = rune::row()
         .key(key)
         .w_full()
-        .min_h(HEADER_HEIGHT)
+        .min_h(36.0)
         .px(12.0)
         .gap(6.0)
         .center_y()

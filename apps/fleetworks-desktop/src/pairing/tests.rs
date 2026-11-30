@@ -736,6 +736,61 @@ fn focus_pause_and_destination_change_fence_pending_pairing_callbacks() {
 }
 
 #[test]
+fn settings_connection_pairing_resumes_on_focus_and_fences_on_dismiss() {
+    let mut state = State::fixture();
+    state.open_connection_settings();
+    assert!(state.connection_setup_active());
+    assert!(!state.setup_gateway);
+    state.pairing.fixture_enabled = true;
+    state.connect();
+    let old = state.connection.epoch;
+    let challenge = PairingChallenge {
+        pairing_id: "c".repeat(32),
+        approval_code: "d".repeat(32),
+        expires_at_ms: 1,
+        poll_after_ms: 2000,
+    };
+    state.pairing_progress(
+        old,
+        "http://127.0.0.1:18092/",
+        PairingStage::Waiting(challenge.clone()),
+    );
+
+    state.pairing_focus(false);
+    assert!(state.pairing.paused && !state.pairing.busy());
+    state.pairing_progress(
+        old,
+        "http://127.0.0.1:18092/",
+        PairingStage::Failed(PairingFailure::Denied),
+    );
+    state.complete_pairing_connection(old, Err(PairingFailure::Authentication));
+    assert_eq!(state.pairing.stage, PairingStage::Waiting(challenge));
+
+    state.pairing_focus(true);
+    assert!(!state.pairing.paused && state.connection.epoch > old);
+    assert_eq!(
+        state.intents,
+        vec![Intent::PairingConnect, Intent::PairingConnect]
+    );
+
+    let resumed = state.connection.epoch;
+    state.select_settings_section(crate::workstation_settings::SettingsSection::General);
+    assert!(!state.connection_setup_active());
+    state.complete_pairing_connection(resumed, Err(PairingFailure::Denied));
+    assert_eq!(state.pairing.stage, PairingStage::Idle);
+    assert!(!state.connected() && state.client.is_none());
+
+    state.open_connection_settings();
+    state.connect();
+    let closing = state.connection.epoch;
+    state.close_workstation_settings();
+    assert!(!state.settings_open);
+    state.complete_pairing_connection(closing, Err(PairingFailure::Denied));
+    assert_eq!(state.pairing.stage, PairingStage::Idle);
+    assert!(!state.connected() && state.client.is_none());
+}
+
+#[test]
 fn destination_edit_drops_explicit_operator_file_authority() {
     let mut state = State::fixture();
     state.pairing.fixture_enabled = true;

@@ -457,11 +457,9 @@ impl State {
             && self
                 .inbox_qa_settings()
                 .is_some_and(|settings| settings.supports_thread_deletion)
-            && scope.source().is_some_and(|source| match source.kind {
-                ChatSourceKind::Job => self.permission(Permission::ReadWorkstationActivity),
-                ChatSourceKind::Readiness => self.permission(Permission::ReadBackend),
-                _ => false,
-            })
+            && scope
+                .source()
+                .is_some_and(|source| self.permits_chat_source(source))
     }
 
     pub(crate) fn dismiss_inbox_thread_delete_confirmation(&mut self, tx: &mut Tx) -> bool {

@@ -26,7 +26,7 @@ impl State {
             && self.permission(Permission::SubmitInteractive)
     }
 
-    fn permits_triage_source(&self, source: &ChatSourceReference) -> bool {
+    pub(crate) fn permits_chat_source(&self, source: &ChatSourceReference) -> bool {
         match source.kind {
             ChatSourceKind::Job => self.permission(Permission::ReadWorkstationActivity),
             ChatSourceKind::Readiness => self.permission(Permission::ReadBackend),
@@ -56,7 +56,7 @@ impl State {
             return None;
         }
         let source = ChatSourceReference::new(ChatSourceKind::Job, detail.job.id.clone()).ok()?;
-        self.permits_triage_source(&source).then_some(source)
+        self.permits_chat_source(&source).then_some(source)
     }
 
     fn explain_notice_source(&self, notice_id: u64) -> Option<(ChatSourceReference, &str)> {
@@ -64,8 +64,7 @@ impl State {
             return None;
         }
         let (source, title) = self.notification_source(notice_id)?;
-        self.permits_triage_source(&source)
-            .then_some((source, title))
+        self.permits_chat_source(&source).then_some((source, title))
     }
 
     pub(crate) fn triage_job_is_shared(&self, id: &str) -> bool {

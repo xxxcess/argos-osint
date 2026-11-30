@@ -947,7 +947,7 @@ fn status_icon(status: CheckStatus, key: String) -> El {
         .a11y_hidden()
 }
 
-fn title(check: ReadinessCheckId) -> &'static str {
+pub(crate) fn title(check: ReadinessCheckId) -> &'static str {
     match check {
         ReadinessCheckId::Gateway => "Gateway",
         ReadinessCheckId::Datastore => "Datastore",

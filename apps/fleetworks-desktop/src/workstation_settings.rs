@@ -55,12 +55,31 @@ impl SettingsSection {
 }
 
 impl State {
+    pub(crate) fn connection_setup_active(&self) -> bool {
+        self.setup_gateway
+            || (self.settings_open && self.settings_section == SettingsSection::Connection)
+    }
+
     pub(crate) fn open_workstation_settings(&mut self) {
         self.settings_open = true;
         self.select_settings_section(self.settings_section);
     }
 
-    fn select_settings_section(&mut self, section: SettingsSection) {
+    pub(crate) fn close_workstation_settings(&mut self) {
+        if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
+            self.disconnect();
+        }
+        self.settings_open = false;
+    }
+
+    pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
+        if self.settings_open
+            && self.settings_section == SettingsSection::Connection
+            && section != SettingsSection::Connection
+            && (self.pairing.busy() || self.pairing.paused)
+        {
+            self.disconnect();
+        }
         self.settings_section = section;
         if section == SettingsSection::Resources && !self.resource_settings.saving {
             self.read_resource_settings();
@@ -163,7 +182,7 @@ fn readiness_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> E
         .key("settings-readiness-open")
         .finish(MetalFinish::ObsidianPill)
         .on_press(|state: &mut State| {
-            state.settings_open = false;
+            state.close_workstation_settings();
             state.navigate(Page::Workstation);
         })
         .build(kit, preferences, pointer)

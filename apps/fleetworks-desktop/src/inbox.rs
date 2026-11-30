@@ -554,7 +554,7 @@ impl Inbox {
                 };
                 self.push(
                     Topic::Readiness(*id),
-                    name.clone(),
+                    name.to_owned(),
                     title,
                     format!(
                         "{name} changed from {} to {}.",
@@ -611,22 +611,9 @@ fn readiness_word(state: ReadinessState) -> &'static str {
     }
 }
 
-/// Split a camel-case id such as `ActorSearch` into `Actor search`.
-fn readiness_name(id: ReadinessCheckId) -> String {
-    humanize(&format!("{id:?}"))
-}
-
-fn humanize(id: &str) -> String {
-    let mut out = String::new();
-    for (index, ch) in id.chars().enumerate() {
-        if ch.is_uppercase() && index > 0 {
-            out.push(' ');
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
+/// Canonical human-readable title shared with Workstation Status readiness cards.
+fn readiness_name(id: ReadinessCheckId) -> &'static str {
+    crate::readiness_cards::title(id)
 }
 
 pub(crate) fn age_label(now: f64, at: f64) -> String {
@@ -715,7 +702,7 @@ impl State {
             let name = readiness_name(check);
             self.inbox.push(
                 Topic::Readiness(check),
-                name.clone(),
+                name.to_owned(),
                 format!("{name} is ready"),
                 format!("{name} completed its readiness check."),
                 self.clock,
@@ -2014,8 +2001,17 @@ mod tests {
 
     #[test]
     fn humanizes_check_ids_and_ages() {
-        assert_eq!(humanize("ActorSearch"), "Actor search");
-        assert_eq!(humanize("Jobs"), "Jobs");
+        assert_eq!(
+            readiness_name(ReadinessCheckId::ActorSearch),
+            "Actor search"
+        );
+        assert_eq!(readiness_name(ReadinessCheckId::Jobs), "Jobs");
+        assert_eq!(readiness_name(ReadinessCheckId::Nlp), "Language service");
+        assert_eq!(readiness_name(ReadinessCheckId::Control), "Backend control");
+        assert_eq!(
+            readiness_name(ReadinessCheckId::ClassifierInference),
+            "Atlas BERT inference"
+        );
         assert_eq!(age_label(100.0, 99.0), "just now");
         assert_eq!(age_label(100.0, 70.0), "30s ago");
         assert_eq!(age_label(400.0, 100.0), "5m ago");

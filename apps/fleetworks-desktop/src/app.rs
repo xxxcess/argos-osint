@@ -469,7 +469,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
-        if self.setup_gateway && self.pairing.busy() {
+        if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
             self.disconnect();
         }
         self.setup_gateway = false;
@@ -1414,11 +1414,14 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if state.settings_open {
-            state.settings_open = false;
+            state.close_workstation_settings();
             tx.focus("open-workstation-settings", false);
             return true;
         }
         if state.setup_gateway {
+            if state.pairing.busy() || state.pairing.paused {
+                state.disconnect();
+            }
             state.setup_gateway = false;
             tx.focus(state.shell_focus_anchor(), false);
             return true;
@@ -1752,7 +1755,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             width,
             crate::workstation_settings::page(state, cx, &kit),
             true,
-            |state: &mut State| state.settings_open = false,
+            |state: &mut State| state.close_workstation_settings(),
             preferences,
             &kit,
         ));

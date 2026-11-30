@@ -427,7 +427,7 @@ impl State {
             self.pairing.paused = true;
             self.connection.epoch = self.connection.epoch.wrapping_add(1);
             self.connection.status = ConnectionStatus::Disconnected;
-        } else if focused && self.pairing.paused && self.setup_gateway {
+        } else if focused && self.pairing.paused && self.connection_setup_active() {
             self.pairing.paused = false;
             self.resume_paused_pairing();
         }

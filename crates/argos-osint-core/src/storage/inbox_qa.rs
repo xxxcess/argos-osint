@@ -3135,6 +3135,9 @@ mod tests {
         )
         .await
         .unwrap();
+        let deployment = crate::storage::connect_registry::initialize_control(repo.db())
+            .await
+            .unwrap();
         let scope = fleetworks_contracts::chat::QaThreadScope::General;
         let scope_json = serde_json::to_string(&scope).unwrap();
         let stale = super::threads::record_id("owner-a", 2, &scope).unwrap();
@@ -3143,12 +3146,13 @@ mod tests {
         repo.db()
             .query(
                 "UPSERT inbox_qa_settings:current
-                   SET enabled=true, revision=1, generation=3, epoch='epoch-1', history_generation=3 RETURN NONE;
+                   SET enabled=true, revision=1, generation=3, epoch=$epoch, history_generation=3 RETURN NONE;
                  CREATE $stale SET owner='owner-a', generation=2, scope=$scope, updated_at=100 RETURN NONE;
                  CREATE inbox_qa_thread_turn:stale_1 SET thread=$stale, completed_at=100, payload='{}' RETURN NONE;
                  CREATE $current SET owner='owner-a', generation=3, scope=$scope, updated_at=200 RETURN NONE;
                  CREATE inbox_qa_thread_turn:current_1 SET thread=$current, completed_at=200, payload='{}' RETURN NONE;",
             )
+            .bind(("epoch", deployment.configuration_epoch))
             .bind(("stale", stale))
             .bind(("current", current))
             .bind(("scope", scope_json))

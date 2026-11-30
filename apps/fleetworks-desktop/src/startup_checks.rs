@@ -150,7 +150,7 @@ pub(crate) fn embedded_content(
                 rune::el()
                     .w_full()
                     .h(1.0)
-                    .fill(theme::hex(theme::BORDER_SUBTLE).with_alpha(0.45))
+                    .fill(theme::hex(theme::BORDER_SUBTLE).alpha(0.45))
                     .a11y_hidden(),
             );
         }

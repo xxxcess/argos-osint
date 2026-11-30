@@ -1579,15 +1579,6 @@ fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     let scroll_offset = Rc::clone(&state.inbox.services_scroll);
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
-    let filter = rune_kit::TextInput::new(&state.inbox.services_query)
-        .label("Filter jobs and services")
-        .placeholder("Filter jobs & services…")
-        .on_edit(|state: &mut State| &mut state.inbox.services_query)
-        .on_key(State::dismiss_docked_inbox_on_escape)
-        .build(kit)
-        .key("inbox-services-filter")
-        .w_full();
-
     let active_jobs: Vec<_> = state
         .scoped_jobs
         .iter_rows()
@@ -1794,45 +1785,6 @@ fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         }
     }
 
-    let readings = state.host_resource_readings();
-    let [cpu, memory, disk] = readings.map(|reading| reading.percentage());
-    let freshness = if state.host_metrics_error.is_some() {
-        ", stale"
-    } else {
-        ""
-    };
-    let mut telemetry = rune::row()
-        .key("inbox-services-telemetry")
-        .role("group")
-        .label(format!(
-            "Host telemetry, CPU {cpu}, memory {memory}, disk {disk}{freshness}"
-        ))
-        .description(crate::workstation_dashboard::host_pressure_description(
-            readings,
-        ))
-        .w_full()
-        .pt(10.0)
-        .gap(8.0)
-        .center_y()
-        .motion(rune::Spring::NONE)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-        .children(
-            [("CPU", cpu), ("MEM", memory), ("DSK", disk)]
-                .into_iter()
-                .zip(readings)
-                .map(|((name, value), reading)| {
-                    rune::text(format!("{name} {value}"))
-                        .key(format!("inbox-{name}-value"))
-                        .font(kit.ty.mono)
-                        .color(reading.color())
-                        .grow(1.0)
-                        .a11y_hidden()
-                }),
-        );
-    if let Some(notice) = state.host_metrics_stale_notice() {
-        telemetry = telemetry.help(notice);
-    }
-
     rune::col()
         .key(SERVICES_SCROLL)
         .role("region")
@@ -1850,10 +1802,8 @@ fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                 .px(14.0)
                 .py(10.0)
                 .gap(12.0)
-                .child(material::glass_control(filter, preferences))
                 .child(jobs_section)
-                .child(checks_section)
-                .child(telemetry),
+                .child(checks_section),
         )
 }
 
@@ -1865,17 +1815,35 @@ fn body(
     layout: DrawerLayout,
 ) -> El {
     let inbox = &state.inbox;
-    let notifications_tab = inbox.tab == DrawerTab::Notifications;
-    let filter = notifications_tab.then(|| {
-        let input = rune_kit::TextInput::new(&inbox.query)
-            .label("Filter notifications")
-            .placeholder("Search Inbox")
-            .on_edit(|state: &mut State| &mut state.inbox.query)
+    let filter = match inbox.tab {
+        DrawerTab::Notifications => Some((
+            rune_kit::TextInput::new(&inbox.query)
+                .label("Filter notifications")
+                .placeholder("Search Inbox")
+                .on_edit(|state: &mut State| &mut state.inbox.query),
+            "inbox-filter",
+        )),
+        DrawerTab::Services => Some((
+            rune_kit::TextInput::new(&inbox.services_query)
+                .label("Filter jobs and services")
+                .placeholder("Filter jobs & services…")
+                .on_edit(|state: &mut State| &mut state.inbox.services_query),
+            "inbox-services-filter",
+        )),
+        DrawerTab::Assistant => None,
+    }
+    .map(|(input, key)| {
+        let input = input
             .on_key(State::dismiss_docked_inbox_on_escape)
             .build(kit)
-            .key("inbox-filter")
+            .key(key)
             .w_full();
-        material::glass_control(input, preferences)
+        rune::col()
+            .w_full()
+            .px(14.0)
+            .pt(8.0)
+            .pb(4.0)
+            .child(material::glass_control(input, preferences))
     });
     let header = rune::col()
         .key("inbox-header")
@@ -1896,15 +1864,7 @@ fn body(
                         .wrap(),
                 )
                 .child(tray(state, kit, CLOSE_TOGGLE, preferences).autofocus()),
-        )
-        .child(
-            rune::text("Only changes observed by this workstation.")
-                .key("inbox-helper")
-                .font(kit.ty.small)
-                .color(theme::hex(theme::TEXT_MUTED))
-                .wrap(),
-        )
-        .children(filter);
+        );
 
     let (content, bottom) = match inbox.tab {
         DrawerTab::Notifications => {
@@ -2026,6 +1986,7 @@ fn body(
                 .min_h(0.0)
                 .child(header)
                 .child(tab_strip(state, kit, preferences))
+                .children(filter)
                 .child(content),
         )
         .children(has_bottom.then(|| {
@@ -2952,6 +2913,7 @@ mod tests {
             assert!(!runtime.elements().iter().any(|element| {
                 element.path.contains("inbox-header") && element.text.as_deref() == Some("Close")
             }));
+            assert!(runtime.find("inbox-helper").is_none());
             assert!(runtime.find("assistant-dock").is_some());
             assert!(runtime.find("screen-workstation").is_some());
             let (panel, _) = runtime.presented("inbox-body").expect("drawer geometry");
@@ -2965,7 +2927,7 @@ mod tests {
             for key in [
                 CLOSE_TOGGLE,
                 "inbox-group-connection-mark-read",
-                "inbox-helper",
+                "inbox-header",
                 "inbox-filter",
                 NOTIFICATIONS_SCROLL,
             ] {
@@ -3697,13 +3659,19 @@ mod tests {
 
         assert_eq!(runtime.state.inbox.tab, DrawerTab::Notifications);
         assert!(runtime.find("inbox-tab-strip").is_some());
-        assert!(runtime.find("inbox-filter").is_some());
+        let assert_filter_below_tabs = |runtime: &rune::Runtime<State>, key| {
+            let (tabs, _) = runtime.presented("inbox-tab-strip").expect("Inbox tabs");
+            let (filter, _) = runtime.presented(key).expect("active Inbox filter");
+            assert!(filter[1] >= tabs[1] + tabs[3] - 0.5);
+        };
+        assert_filter_below_tabs(&runtime, "inbox-filter");
         assert!(runtime.find("inbox-tab-notifications-badge").is_some());
 
         click(&mut runtime, "inbox-tab-services", 1.0);
         assert_eq!(runtime.state.inbox.tab, DrawerTab::Services);
         assert!(runtime.find("inbox-services-scroll").is_some());
         assert!(runtime.find("inbox-filter").is_none());
+        assert_filter_below_tabs(&runtime, "inbox-services-filter");
 
         click(&mut runtime, "inbox-tab-assistant", 1.25);
         assert_eq!(runtime.state.inbox.tab, DrawerTab::Assistant);
@@ -3746,7 +3714,7 @@ mod tests {
     }
 
     #[test]
-    fn services_tab_renders_live_jobs_readiness_checks_and_host_telemetry() {
+    fn services_tab_shows_jobs_and_readiness_with_metrics_in_the_toolbar() {
         use fleetworks_contracts::context::ActivityScope;
         use fleetworks_contracts::readiness::ReadinessCheck;
         use fleetworks_contracts::readiness::WorkstationReadiness;
@@ -3860,28 +3828,18 @@ mod tests {
         assert!(runtime
             .find("inbox-service-check-classifier_training")
             .is_none());
-        let telemetry_label = runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some("inbox-services-telemetry"))
-            .and_then(|element| element.label)
-            .expect("services telemetry label");
-        assert!(
-            telemetry_label.contains("CPU 22%, memory 85%, disk 95%"),
-            "{telemetry_label}"
-        );
+        assert!(runtime.find("inbox-services-telemetry").is_none());
         let assert_telemetry_colors = |runtime: &rune::Runtime<State>, colors| {
             let elements = runtime.elements();
-            for (name, color) in ["CPU", "MEM", "DSK"].into_iter().zip(colors) {
-                let toolbar = format!("{name}-value");
-                let inbox = format!("inbox-{name}-value");
-                for key in [toolbar, inbox] {
-                    let element = elements
-                        .iter()
-                        .find(|element| element.key.as_deref() == Some(key.as_str()))
-                        .expect("host telemetry value");
-                    assert_eq!(element.text_color, Some(theme::hex(color)), "{key}");
-                }
+            for (key, color) in ["CPU-value", "MEM-value", "DSK-value"]
+                .into_iter()
+                .zip(colors)
+            {
+                let element = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .expect("toolbar telemetry value");
+                assert_eq!(element.text_color, Some(theme::hex(color)), "{key}");
             }
         };
         assert_telemetry_colors(

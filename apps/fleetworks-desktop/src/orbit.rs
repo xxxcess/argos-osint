@@ -2,9 +2,8 @@
 //!
 //! The mark is a 144 × 176 envelope with a fractured obsidian crescent and a smoky
 //! glass sphere. The core uses the approved texture, cropped by the asset tooling
-//! and uploaded as raw pixels. Two texture layers drift at the reference pace. The
-//! crescent, rim and envelope stay fixed while the core moves and the mark docks.
-//! See `docs/design/matte-canvas/motion.md` for the startup and handoff timings.
+//! and uploaded as raw pixels. The mark uses one still pose across the startup
+//! and workspace surfaces. Only the distant background particles can animate.
 
 use std::f32::consts::TAU;
 
@@ -314,28 +313,15 @@ fn stack(seconds: f32, width: f32, height: f32) -> El {
         )
 }
 
-/// The crescent and core at rest, `height` points tall, for chrome such as the sidebar.
-pub(crate) fn mark(height: f32) -> El {
-    stack(STILL_SECONDS, height * ENVELOPE[0] / ENVELOPE[1], height)
-        .key("brand-mark")
-        .label("Fleetworks")
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn handoff_pose(seconds: f32, settle: f32) -> f32 {
-    seconds * (1.0 - settle) + STILL_SECONDS * settle
-}
-
-/// Draw the mark in flight at its static pose while docking into the setup header or rail.
-pub(crate) fn handoff(_seconds: f32, _settle: f32, width: f32, height: f32) -> El {
-    stack(STILL_SECONDS, width, height)
-}
-
-/// The mark in the chooser or setup. Always renders the static pose.
-pub(crate) fn view(_seconds: f32, _animated: bool, width: f32, height: f32) -> El {
-    stack(STILL_SECONDS, width, height)
-        .key("startup-orbit")
-        .label("Fleetworks")
+/// Keep the fixed artwork and its geometry across redraws at the same size.
+pub(crate) fn static_mark(key: &'static str, height: f32) -> El {
+    rune::memo(key, height.to_bits(), move || {
+        stack(STILL_SECONDS, height * ENVELOPE[0] / ENVELOPE[1], height)
+            .label("Fleetworks")
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .inert()
+    })
 }
 
 const NEBULA_WIDTH: u32 = 160;
@@ -393,9 +379,9 @@ thread_local! {
     };
 }
 
-/// Deterministic sparse starfield in normalized `[0, 1]` viewport coordinates: `(x, y, radius, tint)`.
+/// Sparse starfield in normalized `[0, 1]` viewport coordinates: `(x, y, radius, tint)`.
 /// Tint `0` = cool primary star, `1` = warm molten star, `2` = cyan star.
-const SPACE_STARS: [(f32, f32, f32, u8); 18] = [
+const SPACE_STARS: [(f32, f32, f32, u8); 20] = [
     (0.09, 0.19, 1.1, 0),
     (0.18, 0.12, 1.4, 0),
     (0.27, 0.27, 0.9, 0),
@@ -414,103 +400,62 @@ const SPACE_STARS: [(f32, f32, f32, u8); 18] = [
     (0.22, 0.73, 1.0, 0),
     (0.64, 0.81, 1.2, 0),
     (0.94, 0.78, 1.1, 2),
+    (0.68, 0.22, 1.8, 1),
+    (0.34, 0.62, 1.5, 2),
 ];
 
-/// Build the distant particle overlay for Workstation Entry and hero banners.
-///
-/// Uses only two subtle accent drift dots and a sparse starfield; the soft nebula glow is
-/// pre-baked once into [`NEBULA_PIXELS`] as a single GPU quad underneath.
-pub(crate) fn space_backdrop_shape(seconds: f32, animated: bool, width: f32, height: f32) -> Shape {
+/// The backdrop uses one retained nebula image and paint-only particle cycles.
+pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
     let w = width.max(1.0);
     let h = height.max(1.0);
-    let t = if animated { seconds } else { STILL_SECONDS };
-    let mut shape = Shape::new();
-    let base_radius = w.min(h);
-
-    // Two subtle accent drifting dots orbiting gently in open space (no hairline ring strokes).
-    let orbit_center = [w * 0.50, h * 0.32];
-    let inner_radius = base_radius * 0.28;
-    let outer_radius = base_radius * 0.41;
-    let angle_a = TAU * (t / 96.0).fract() - 0.6;
-    let angle_b = -TAU * (t / 140.0).fract() + 2.1;
-    let dot_a = [
-        orbit_center[0] + inner_radius * angle_a.cos(),
-        orbit_center[1] + inner_radius * angle_a.sin(),
-    ];
-    let dot_b = [
-        orbit_center[0] + outer_radius * angle_b.cos(),
-        orbit_center[1] + outer_radius * angle_b.sin(),
-    ];
-    shape = shape
-        .fill(
-            circle(dot_a, 2.4, 10),
-            theme::hex(theme::MOLTEN_ACCENT).alpha(0.85),
-        )
-        .fill(
-            circle(dot_b, 2.0, 10),
-            theme::hex(theme::ACCENT).alpha(0.70),
-        );
-
-    // Sparse crisp stars with subtle sinusoidal floating drift and gentle alpha breathing when
-    // animated; completely static and deterministic under Reduced Motion.
-    for (index, &(nx, ny, radius, tint)) in SPACE_STARS.iter().enumerate() {
-        let color = match tint {
-            1 => theme::hex(theme::MOLTEN_ACCENT),
-            2 => theme::hex(theme::ACCENT),
-            _ => theme::hex(theme::TEXT_PRIMARY),
-        };
-        let (dx, dy, alpha) = if animated {
-            let i = index as f32;
-            let amp_x = 4.0 + ((index * 5) % 7) as f32;
-            let amp_y = 3.0 + ((index * 3 + 2) % 6) as f32;
-            let period_x = 28.0 + ((index * 7) % 15) as f32 * 2.0;
-            let period_y = 28.0 + ((index * 11 + 5) % 15) as f32 * 2.0;
-            let phase_x = i * 1.73;
-            let phase_y = i * 2.41 + 0.85;
-            let dx = amp_x * (TAU * (t / period_x) + phase_x).sin();
-            let dy = amp_y * (TAU * (t / period_y) + phase_y).cos();
-            let alpha_period = 14.0 + ((index * 5 + 3) % 10) as f32 * 2.0;
-            let wave = 0.5 + 0.5 * (TAU * (t / alpha_period) + i * 1.37).sin();
-            let alpha = 0.22 + 0.46 * wave;
-            (dx, dy, alpha)
-        } else {
-            (0.0, 0.0, 0.38)
-        };
-        shape = shape.fill(
-            circle([nx * w + dx, ny * h + dy], radius, 8),
-            color.alpha(alpha),
-        );
-    }
-
-    shape.view_box(w, h)
-}
-
-/// Render the low-energy deep-space backdrop behind Workstation Entry and hero banners.
-pub(crate) fn space_backdrop(seconds: f32, animated: bool, width: f32, height: f32) -> El {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
-    let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
-    el().key("space-backdrop")
-        .absolute(0.0, 0.0)
-        .w(w)
-        .h(h)
-        .paint_order(-1)
-        .inert()
-        .a11y_hidden()
-        .child(
-            el().key("space-backdrop-nebula")
-                .absolute(0.0, 0.0)
+    rune::memo(
+        "space-backdrop",
+        (w.to_bits(), h.to_bits(), animated),
+        move || {
+            let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
+            let particles = SPACE_STARS
+                .iter()
+                .enumerate()
+                .map(|(i, &(x, y, radius, tint))| {
+                    let color = match tint {
+                        1 => theme::hex(theme::MOLTEN_ACCENT),
+                        2 => theme::hex(theme::ACCENT),
+                        _ => theme::hex(theme::TEXT_PRIMARY),
+                    };
+                    let dot = el()
+                        .key(format!("space-particle-{i}"))
+                        .absolute(x * w - radius, y * h - radius)
+                        .size(2.0 * radius, 2.0 * radius)
+                        .radius(radius)
+                        .fill(color);
+                    if animated && i.is_multiple_of(4) {
+                        dot.cycle(rune::Cycle {
+                            period: 18.0 + (i % 5) as f32 * 3.0,
+                            phase: i as f32 / SPACE_STARS.len() as f32,
+                            stops: &[(0.0, 0.23), (0.5, 0.50), (1.0, 0.23)],
+                            still: 0.38,
+                            fps: 4.0,
+                        })
+                    } else {
+                        dot.opacity(0.38)
+                    }
+                });
+            el().absolute(0.0, 0.0)
                 .size(w, h)
-                .pixels(&nebula)
-                .a11y_hidden(),
-        )
-        .child(
-            canvas(space_backdrop_shape(seconds, animated, w, h))
-                .key("space-backdrop-stars")
-                .absolute(0.0, 0.0)
-                .size(w, h)
-                .a11y_hidden(),
-        )
+                .paint_order(-1)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .inert()
+                .a11y_hidden()
+                .child(
+                    el().key("space-backdrop-nebula")
+                        .absolute(0.0, 0.0)
+                        .size(w, h)
+                        .pixels(&nebula),
+                )
+                .children(particles)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -548,15 +493,6 @@ mod tests {
             )
             .view_box(ENVELOPE[0], ENVELOPE[1]);
         assert_eq!(foreground, rim);
-    }
-
-    #[test]
-    fn the_handoff_preserves_the_selected_core_pose_until_settling_into_the_rail() {
-        for seconds in [0.0, STILL_SECONDS, 3.0] {
-            assert_eq!(handoff_pose(seconds, 0.0), seconds);
-            assert_eq!(handoff_pose(seconds, 1.0), STILL_SECONDS);
-        }
-        assert_ne!(handoff_pose(3.0, 0.5), STILL_SECONDS);
     }
 
     #[test]
@@ -659,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_matches_the_playback_manifest() {
+    fn the_reference_period_and_canvas_match_the_playback_manifest() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../assets/brand/reference/quiet-orbit/playback.json"
         ))
@@ -668,23 +604,39 @@ mod tests {
             manifest["reference"]["seconds"].as_f64(),
             Some(f64::from(LOOP_SECONDS))
         );
-        let startup = &manifest["startup"];
-        let ms = |key: &str| startup[key].as_f64().unwrap();
-        assert!((ms("duration_ms") - crate::startup::INTRO_SECONDS * 1000.0).abs() < 1e-6);
-        assert!((ms("folder_fade_ms") - crate::startup::FOLDER_FADE_SECONDS * 1000.0).abs() < 1e-6);
         assert_eq!(manifest["canvas"]["color"].as_str(), Some("#060709"));
         assert_eq!(crate::theme::BACKGROUND, "#060709");
     }
 
     #[test]
-    fn space_backdrop_is_deterministic_and_static_under_reduced_motion() {
-        let reduced_a = space_backdrop_shape(0.2, false, 1180.0, 780.0);
-        let reduced_b = space_backdrop_shape(2.8, false, 1180.0, 780.0);
-        assert!(!reduced_a.is_empty());
-        assert_eq!(reduced_a, reduced_b);
+    fn only_distant_particles_animate_without_committing_the_view() {
+        fn view(reduced: &bool, cx: &mut rune::Cx<bool>) -> El {
+            cx.reduced_motion(*reduced);
+            rune::col()
+                .child(space_backdrop(!reduced, 640.0, 480.0))
+                .child(static_mark("brand-mark", 72.0))
+        }
 
-        let anim_a = space_backdrop_shape(0.2, true, 1180.0, 780.0);
-        let anim_b = space_backdrop_shape(2.8, true, 1180.0, 780.0);
-        assert_ne!(anim_a, anim_b);
+        for reduced in [false, true] {
+            let mut runtime =
+                rune::Runtime::new(reduced, view, (640.0, 480.0), rune::Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let mark = runtime.presented("brand-mark").expect("static brand");
+            let core = runtime.presented("orbit-core-front").expect("static core");
+            let particle = runtime
+                .presented("space-particle-0")
+                .expect("distant particle");
+            let commits = runtime.stats.commits;
+            runtime.frame(7.0);
+            assert_eq!(runtime.presented("brand-mark"), Some(mark));
+            assert_eq!(runtime.presented("orbit-core-front"), Some(core));
+            assert_eq!(
+                runtime.stats.commits, commits,
+                "ambient frames must not rerender the view"
+            );
+            let later = runtime.presented("space-particle-0").unwrap();
+            assert_eq!(particle.0, later.0);
+            assert_eq!(particle.1 == later.1, reduced);
+        }
     }
 }

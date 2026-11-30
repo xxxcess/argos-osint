@@ -1,6 +1,5 @@
-//! Cold-launch Embedded folder selection and the Quiet Orbit handoff into the workstation.
+//! Cold-launch folder selection and readiness checks before entering the workstation.
 
-use std::cell::Cell;
 use std::time::Duration;
 
 use fleetworks_workstation::native::BackendKind;
@@ -33,15 +32,10 @@ use crate::ui_components::ActionButton;
 use crate::views;
 use crate::State;
 
-/// The opening samples three seconds at the reference pace, then holds the final pose.
-pub(crate) const INTRO_SECONDS: f64 = 3.0;
-pub(crate) const FOLDER_FADE_SECONDS: f64 = 0.44;
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
 const SETUP_MARK: &str = "startup-setup-mark";
 const RAIL_SLOT: &str = "startup-rail-mark-slot";
-const SETUP_SECONDS: f64 = 0.22;
-const RAIL_SECONDS: f64 = 0.21;
 const WIRING_HOLD_SECONDS: f64 = 4.0;
 const HEALTH_CHECK_WAIT_SECONDS: f64 = 10.0;
 const EMBEDDED_STAGE: &str = "startup-embedded-stage";
@@ -49,46 +43,6 @@ const ENTER_WORKSTATION: &str = "startup-enter-workstation";
 const CONNECTION_DOT: &str = "startup-wiring-step-connection";
 const REGISTRATION_DOT: &str = "startup-wiring-step-registration";
 const HEALTH_CHECKS_DOT: &str = "startup-wiring-step-health-checks";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dock {
-    Setup,
-    Rail,
-}
-
-impl Dock {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Setup => SETUP_MARK,
-            Self::Rail => RAIL_SLOT,
-        }
-    }
-
-    fn duration(self) -> f64 {
-        match self {
-            Self::Setup => SETUP_SECONDS,
-            Self::Rail => RAIL_SECONDS,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Flight {
-    from: [f32; 4],
-    started_at: f64,
-    dock: Dock,
-}
-
-impl Flight {
-    fn progress(self, now: f64) -> f32 {
-        ((now - self.started_at) / self.dock.duration()).clamp(0.0, 1.0) as f32
-    }
-
-    fn rect(self, to: [f32; 4], progress: f32) -> [f32; 4] {
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        std::array::from_fn(|axis| self.from[axis] + (to[axis] - self.from[axis]) * eased)
-    }
-}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum WiringStage {
@@ -124,14 +78,7 @@ pub struct Startup {
     active: bool,
     start_default_embedded: bool,
     wiring: Option<Wiring>,
-    started_at: Option<f64>,
-    settled: bool,
-    awaiting_intro: bool,
-    reduced_motion: Cell<bool>,
-    mark_rect: Cell<Option<[f32; 4]>>,
     target_id: Option<String>,
-    docked_pose: f32,
-    flight: Option<Flight>,
 }
 
 impl Startup {
@@ -159,143 +106,16 @@ impl Startup {
 
     fn reset_setup(&mut self) {
         self.start_default_embedded = false;
-        self.awaiting_intro = false;
         self.wiring = None;
     }
-
-    /// Start the orbit clock once, at the first visible frame.
-    pub(crate) fn begin(&mut self, now: f64) {
-        self.started_at.get_or_insert(now);
-    }
-
-    fn seconds(&self, now: f64) -> f64 {
-        if self.settled {
-            return INTRO_SECONDS;
-        }
-        self.started_at
-            .map_or(0.0, |started| (now - started).clamp(0.0, INTRO_SECONDS))
-    }
-
-    /// Continue drawing through the folder-tile fade, then sleep until the intro settles.
-    pub(crate) fn next_wake(&self, now: f64) -> Option<f64> {
-        if self.reduced_motion.get() {
-            return None;
-        }
-        let elapsed = self.seconds(now);
-        let remaining = INTRO_SECONDS - elapsed;
-        if remaining <= 0.0 {
-            return None;
-        }
-        if elapsed >= FOLDER_FADE_SECONDS + 0.14 {
-            Some(remaining)
-        } else {
-            Some(remaining.min(1.0 / 60.0))
-        }
-    }
-
-    fn start_flight(&mut self, dock: Dock, now: f64) {
-        self.flight = self.mark_rect.get().and_then(|from| {
-            (!self.reduced_motion.get()).then_some(Flight {
-                from,
-                started_at: now,
-                dock,
-            })
-        });
-    }
-
-    fn dock_setup(&mut self, now: f64) {
-        self.awaiting_intro = false;
-        self.docked_pose = self.seconds(now) as f32;
-        self.start_flight(Dock::Setup, now);
-        self.settled = true;
-    }
-
-    pub(crate) fn poll_flight(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let Some(flight) = self.flight else {
-            return false;
-        };
-        let remaining = flight.started_at + flight.dock.duration() - now;
-        if self.reduced_motion.get() || remaining <= 0.0 {
-            self.flight = None;
-            if flight.dock == Dock::Rail {
-                // The first layout may change from the wide pane to the compact rail. Land
-                // any presence tracks from that change as the floating mark is replaced.
-                tx.settle();
-            } else {
-                tx.focus(EMBEDDED_STAGE, tx.focus_visible());
-            }
-        } else {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                remaining.min(1.0 / 60.0),
-            ));
-        }
-        true
-    }
-
-    fn flying_to(&self, dock: Dock, preferences: ViewPreferences) -> bool {
-        !preferences.reduced_motion && self.flight.is_some_and(|flight| flight.dock == dock)
-    }
 }
 
-fn remember_mark(state: &State, cx: &rune::Cx<State>, key: &str) {
-    if let Some(rect) = cx.layout(key) {
-        state.startup.mark_rect.set(Some(rect));
-    }
-}
-
-fn moving_mark(
-    state: &State,
-    cx: &rune::Cx<State>,
-    dock: Dock,
-    preferences: ViewPreferences,
-    root: Option<[f32; 4]>,
-) -> Option<El> {
-    let flight = state.startup.flight?;
-    if !state.startup.flying_to(dock, preferences) {
-        return None;
-    }
-    let to = cx.layout(dock.key()).unwrap_or(flight.from);
-    let progress = flight.progress(state.clock);
-    let rect = flight.rect(to, progress);
-    state.startup.mark_rect.set(Some(rect));
-    let [x, y, width, height] = rect;
-    let [root_x, root_y, _, _] = root.unwrap_or_default();
-    let settle = if dock == Dock::Rail {
-        ((progress - 0.55) / 0.45).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    Some(
-        orbit::handoff(state.startup.docked_pose, settle, width, height)
-            .key("startup-orbit-flight")
-            .absolute(x - root_x, y - root_y)
-            .transition(Transition::none())
-            .instant_changes()
-            .inert()
-            .a11y_hidden(),
-    )
-}
-
-/// Keep the rail mark's layout slot while the pointer-transparent orbit moves toward it.
-pub(crate) fn rail_mark(state: &State, height: f32, preferences: ViewPreferences) -> El {
-    let slot = rune::el()
+pub(crate) fn rail_mark(height: f32) -> El {
+    rune::el()
         .key(RAIL_SLOT)
         .size(height * orbit::ENVELOPE[0] / orbit::ENVELOPE[1], height)
-        .transition(Transition::none());
-    if state.startup.flying_to(Dock::Rail, preferences) {
-        slot
-    } else {
-        slot.child(orbit::mark(height).transition(Transition::none()))
-    }
-}
-
-pub(crate) fn rail_handoff(
-    state: &State,
-    cx: &rune::Cx<State>,
-    preferences: ViewPreferences,
-) -> Option<El> {
-    state.startup.reduced_motion.set(preferences.reduced_motion);
-    moving_mark(state, cx, Dock::Rail, preferences, None)
+        .transition(Transition::none())
+        .child(orbit::static_mark("brand-mark", height))
 }
 
 /// Folder selection and setup stages share the same canvas and mark.
@@ -305,7 +125,6 @@ pub(crate) fn view(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    state.startup.reduced_motion.set(preferences.reduced_motion);
     let [bg_w, bg_h] = cx.layout_size("startup").unwrap_or([1180.0, 780.0]);
     let mut root = rune::col()
         .key("startup")
@@ -315,7 +134,6 @@ pub(crate) fn view(
         .fill(theme::hex(theme::BACKGROUND))
         .transition(Transition::none())
         .child(orbit::space_backdrop(
-            state.startup.seconds(state.clock) as f32,
             !preferences.reduced_motion,
             bg_w,
             bg_h,
@@ -323,21 +141,7 @@ pub(crate) fn view(
     if preferences.reduced_motion {
         root = root.instant_changes();
     }
-    if state.setup_gateway && !state.startup.awaiting_intro {
-        remember_mark(state, cx, SETUP_MARK);
-        let docking = state.startup.flying_to(Dock::Setup, preferences);
-        let setup_mark_height = 47.0;
-        let setup_mark = orbit::view(
-            state.startup.docked_pose,
-            !preferences.reduced_motion,
-            setup_mark_height * orbit::ENVELOPE[0] / orbit::ENVELOPE[1],
-            setup_mark_height,
-        )
-        .key(SETUP_MARK)
-        .transition(Transition::none())
-        .instant_changes()
-        .opacity(if docking { 0.0 } else { 1.0 })
-        .inert();
+    if state.setup_gateway {
         let (stage, body) = if state.is_local_backend() {
             embedded_stage(state, preferences, kit)
         } else {
@@ -387,9 +191,9 @@ pub(crate) fn view(
                     .instant_changes()
                     .w_full()
                     .center()
-                    .child(setup_mark),
+                    .child(orbit::static_mark(SETUP_MARK, 47.0)),
             )
-            .children((!docking).then(|| {
+            .child(
                 rune::col()
                     .key(stage)
                     .transition(app::surface_transition(
@@ -399,21 +203,16 @@ pub(crate) fn view(
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(body)
-            }));
-        root = root.child(setup);
-        if let Some(mark) = moving_mark(state, cx, Dock::Setup, preferences, cx.layout("startup")) {
-            root = root.child(mark);
-        }
-        return root;
+                    .child(body),
+            );
+        return root.child(setup);
     }
-    remember_mark(state, cx, "startup-orbit");
     root.child(choose(state, preferences, kit, cx.layout_size("startup")))
 }
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {
     let [width, height] = window.unwrap_or([640.0, 480.0]);
-    let [orbit_width, orbit_height] = orbit::display_size(Some([width, height - 210.0]));
+    let [_, orbit_height] = orbit::display_size(Some([width, height - 210.0]));
     let creating = state.connection_profiles.embedded_folder.open;
     let controls = if creating {
         folder_form(state, preferences, kit)
@@ -428,16 +227,7 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         .items_center()
         .gap(14.0)
         .pt((height * 0.11).clamp(22.0, 88.0))
-        .child(
-            orbit::view(
-                state.startup.seconds(state.clock) as f32,
-                !preferences.reduced_motion,
-                orbit_width,
-                orbit_height,
-            )
-            .transition(Transition::none())
-            .inert(),
-        )
+        .child(orbit::static_mark("startup-orbit", orbit_height))
         .child(
             rune::col()
                 .key("startup-choice-controls")
@@ -467,36 +257,23 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         )
 }
 
-fn reveal_opacity(state: &State, preferences: ViewPreferences, delay: f64) -> f32 {
-    if preferences.reduced_motion {
-        return 1.0;
-    }
-    let phase =
-        ((state.startup.seconds(state.clock) - delay) / FOLDER_FADE_SECONDS).clamp(0.0, 1.0) as f32;
-    0.02 + 0.98 * (phase * phase * (3.0 - 2.0 * phase))
-}
-
 fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
     const TILE_WIDTH: f32 = 172.0;
     const GAP: f32 = 10.0;
     let available = (width - 32.0).max(20.0);
     let columns = (((available + GAP) / (TILE_WIDTH + GAP)).floor() as usize).clamp(1, 4);
     let tile_width = TILE_WIDTH.min(available);
-    let can_select = !state.startup.awaiting_intro
-        && (state.fixture || state.workspaces.container.is_some())
-        && !state.local_backend.stopping;
+    let can_select =
+        (state.fixture || state.workspaces.container.is_some()) && !state.local_backend.stopping;
     let targets = state.embedded_targets();
     let mut grid = rune::col()
         .key("startup-folder-grid")
         .w_full()
         .gap(GAP)
         .child(
-            rune::row().center().child(
-                views::heading("Choose a workstation folder", kit)
-                    .role("heading")
-                    .instant_changes()
-                    .opacity(reveal_opacity(state, preferences, 0.01)),
-            ),
+            rune::row()
+                .center()
+                .child(views::heading("Choose a workstation folder", kit).role("heading")),
         );
     let mut row = rune::row().center().gap(GAP);
     for (index, target) in targets
@@ -505,24 +282,19 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
         .chain(std::iter::once(None))
         .enumerate()
     {
-        let opacity = reveal_opacity(state, preferences, 0.04 + 0.035 * index.min(4) as f64);
-        row = row.child(
-            folder_tile(target, can_select, tile_width, preferences, kit)
-                .instant_changes()
-                .opacity(opacity),
-        );
+        row = row.child(folder_tile(
+            target,
+            can_select,
+            tile_width,
+            preferences,
+            kit,
+        ));
         if (index + 1) % columns == 0 || index == targets.len() {
             grid = grid.child(row.key(format!("startup-folder-row-{}", index / columns)));
             row = rune::row().center().gap(GAP);
         }
     }
     let status = match &state.workspaces.snapshot {
-        _ if state.startup.awaiting_intro => Some(ui_components::skeleton_text_value(
-            "Opening workstation",
-            150.0,
-            StatusTone::Cyan,
-            preferences,
-        )),
         Load::Failed(error) => Some(
             rune::col().gap(7.0).child(startup_error(error, kit)).child(
                 ActionButton::new("Retry folder access")
@@ -1060,43 +832,22 @@ impl State {
         self.choose_startup_destination(BackendKind::Local);
         self.startup.wiring = Some(Wiring::default());
         self.connect_local();
-        if !self.startup.awaiting_intro {
-            self.wake_for_setup_dock(tx);
-        }
+        tx.instant();
+        tx.focus(EMBEDDED_STAGE, tx.by_keys() || tx.focus_visible());
+        tx.wake_after(Duration::ZERO);
     }
 
-    fn wake_for_setup_dock(&self, tx: &mut Tx) {
-        if self.startup.reduced_motion.get() {
-            tx.settle();
-        }
-        if self.startup.flight.is_some() {
-            tx.wake_after(Duration::from_secs_f64(1.0 / 60.0));
-        } else {
-            tx.focus(EMBEDDED_STAGE, tx.by_keys() || tx.focus_visible());
-            tx.wake_after(Duration::ZERO);
-        }
-    }
-
-    pub(crate) fn poll_startup_intro(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if !self.startup.active() || (self.setup_gateway && !self.startup.awaiting_intro) {
+    pub(crate) fn poll_startup_default(&mut self, tx: &mut Tx) -> bool {
+        if !self.startup.start_default_embedded || self.workspaces.container.is_none() {
             return false;
         }
-        self.startup.begin(now);
-        if self.startup.start_default_embedded && self.workspaces.container.is_some() {
-            self.open_startup_target(None, tx);
-        }
-        if let Some(wait) = self.startup.next_wake(now) {
-            tx.wake_after(Duration::from_secs_f64(wait));
-        } else if self.startup.awaiting_intro {
-            self.startup.dock_setup(now);
-            self.wake_for_setup_dock(tx);
-        }
-        // Render the final pose even when no subsequent frame is needed.
+        self.startup.start_default_embedded = false;
+        self.open_startup_target(None, tx);
         true
     }
 
     pub(crate) fn poll_startup_wiring(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if !self.setup_gateway || !self.is_local_backend() || self.startup.flight.is_some() {
+        if !self.setup_gateway || !self.is_local_backend() {
             return false;
         }
         let connected = self.connected();
@@ -1199,7 +950,6 @@ impl State {
     pub fn fixture_show_backend_choice(&mut self) {
         if self.fixture {
             self.startup = Startup::cold_launch();
-            self.startup.settled = true;
         }
     }
 
@@ -1233,7 +983,7 @@ impl State {
         }
     }
 
-    /// Move the mark into the setup pane after a user or fixture chooses a target.
+    /// Open setup after a user or fixture chooses a target.
     pub(crate) fn choose_startup_destination(&mut self, kind: BackendKind) {
         if !self.startup.active() || self.setup_gateway {
             return;
@@ -1241,11 +991,6 @@ impl State {
         // An outstanding profile read can populate the catalog but must respect the explicit choice.
         self.connection_profiles.initial_selection_applied = true;
         self.startup.start_default_embedded = false;
-        self.startup.awaiting_intro =
-            kind == BackendKind::Local && self.startup.next_wake(self.clock).is_some();
-        if !self.startup.awaiting_intro {
-            self.startup.dock_setup(self.clock);
-        }
         self.set_backend_kind(kind);
         self.setup_gateway = true;
         self.prefill_startup_distributed_url();
@@ -1267,11 +1012,8 @@ impl State {
             self.disconnect();
         }
         self.setup_gateway = false;
-        self.startup.flight = None;
         self.startup.reset_setup();
-        if self.startup.reduced_motion.get() {
-            tx.settle();
-        }
+        tx.instant();
         tx.focus(folder_key(self.startup.target_id.as_deref()), tx.by_keys());
     }
 
@@ -1300,14 +1042,9 @@ impl State {
         {
             return;
         }
-        self.startup.start_flight(Dock::Rail, self.clock);
-        if self.startup.flight.is_some() {
-            tx.wake_after(std::time::Duration::from_secs_f64(1.0 / 60.0));
-        }
         self.startup.finish();
         self.setup_gateway = false;
         self.page = app::Page::Workstation;
-        // Mount the shell on this commit, so it does not animate over the mark's own flight.
         tx.instant();
         tx.focus("nav-workstation", tx.by_keys() || tx.focus_visible());
     }
@@ -1324,19 +1061,6 @@ mod tests {
     use fleetworks_contracts::readiness::ReadinessCheckId;
     use fleetworks_contracts::readiness::ReadinessState;
     use fleetworks_contracts::readiness::WorkstationReadiness;
-
-    #[test]
-    fn opening_clock_runs_once_and_holds_the_last_pose() {
-        let mut startup = Startup::cold_launch();
-        startup.begin(10.0);
-        startup.begin(15.0);
-        assert_eq!(startup.seconds(11.5), 1.5);
-        assert!(startup.next_wake(11.5).is_some());
-        assert_eq!(startup.seconds(15.0), INTRO_SECONDS);
-        assert_eq!(startup.next_wake(15.0), None);
-        startup.reduced_motion.set(true);
-        assert_eq!(startup.next_wake(11.5), None);
-    }
 
     fn runtime(size: (f32, f32), reduced_motion: bool) -> rune::Runtime<State> {
         let mut state = State::fixture();
@@ -1397,7 +1121,7 @@ mod tests {
     }
 
     #[test]
-    fn folder_tiles_fade_in_and_return_does_not_replay_the_opening() {
+    fn folder_tiles_and_static_mark_are_visible_immediately_on_open_and_return() {
         for (size, reduced) in [
             ((640.0, 480.0), false),
             ((640.0, 480.0), true),
@@ -1419,7 +1143,10 @@ mod tests {
             );
             for (choice, name) in [(LOCAL, "Open Default folder"), (ADD_FOLDER, "Add folder")] {
                 let ([x, y, w, h], alpha) = runtime.presented(choice).expect("first-frame tile");
-                assert_eq!(alpha == 1.0, reduced);
+                assert_eq!(
+                    alpha, 1.0,
+                    "folder choices must be ready on the first frame"
+                );
                 assert!(x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1);
                 assert!(runtime.elements().iter().any(|element| {
                     element.key.as_deref() == Some(choice)
@@ -1451,14 +1178,10 @@ mod tests {
             assert!(runtime.state.intents.contains(&Intent::Connect));
 
             click(&mut runtime, "startup-back");
-            if reduced {
-                runtime.frame(0.0);
-                assert_opaque(&runtime, LOCAL);
-                assert_opaque(&runtime, ADD_FOLDER);
-                assert_opaque(&runtime, "startup-orbit");
-            }
             runtime.frame(0.60);
-            assert_eq!(runtime.state.startup.seconds(0.6), INTRO_SECONDS);
+            assert_opaque(&runtime, LOCAL);
+            assert_opaque(&runtime, ADD_FOLDER);
+            assert_opaque(&runtime, "startup-orbit");
             assert!(runtime.find("startup-orbit").is_some());
             assert!(runtime.find(ADD_FOLDER).is_some());
 
@@ -1486,10 +1209,10 @@ mod tests {
     fn tick(runtime: &mut rune::Runtime<State>, clock: f64) {
         runtime.update(|state, tx| {
             state.clock = clock;
-            state.startup.begin(0.0);
-            if !state.poll_startup_intro(clock, tx) {
-                state.startup.poll_flight(clock, tx);
+            if state.setup_gateway {
                 state.poll_startup_wiring(clock, tx);
+            } else {
+                state.poll_startup_default(tx);
             }
         });
         runtime.frame(0.02);
@@ -1549,7 +1272,6 @@ mod tests {
         ] {
             let mut runtime = runtime(size, reduced);
             tick(&mut runtime, 1.0);
-            let (chooser, _) = runtime.presented("startup-orbit").expect("chooser mark");
             click(&mut runtime, LOCAL);
             runtime.frame(0.02);
             assert_eq!(
@@ -1557,16 +1279,11 @@ mod tests {
                 ConnectionStatus::Connecting
             );
             assert!(runtime.state.intents.contains(&Intent::Connect));
-            if reduced {
-                assert!(runtime.find("startup-stage-starting").is_some());
-                assert_opaque(&runtime, "startup-embedded-stage");
-            } else {
-                assert!(runtime.find("startup-choose").is_some());
-                assert!(runtime.find("startup-stage-starting").is_none());
-                assert!(runtime.find("startup-orbit-flight").is_none());
-            }
+            assert!(runtime.find("startup-stage-starting").is_some());
+            assert_opaque(&runtime, SETUP_MARK);
+            assert!(runtime.find("startup-orbit-flight").is_none());
+            let stable_setup_mark = runtime.presented(SETUP_MARK);
 
-            // Embedded can complete both requests while the intro is still visible.
             runtime.update(|state, _| {
                 state.page = app::Page::Brain;
                 state.connection.status = ConnectionStatus::Connected;
@@ -1589,27 +1306,9 @@ mod tests {
                 );
                 observe_health_checks(state, receipt, ReadinessState::Ready);
             });
-            let checklist_at = if reduced {
-                1.05
-            } else {
-                tick(&mut runtime, 2.99);
-                assert!(runtime.find("startup-choose").is_some());
-                assert!(runtime.find("startup-orbit-flight").is_none());
-                assert!(runtime.find("startup-wiring-connection-checks").is_none());
-                tick(&mut runtime, 3.0);
-                assert_eq!(runtime.state.startup.docked_pose, INTRO_SECONDS as f32);
-                tick(&mut runtime, 3.11);
-                let (dock, _) = runtime.presented(SETUP_MARK).expect("setup mark slot");
-                let (in_flight, _) = runtime
-                    .presented("startup-orbit-flight")
-                    .expect("handoff frame");
-                assert!(in_flight[2] > dock[2] && in_flight[2] < chooser[2]);
-                assert!((in_flight[2] / in_flight[3] - chooser[2] / chooser[3]).abs() < 0.01);
-                assert!(runtime.find("startup-wiring-connection-checks").is_none());
-                3.23
-            };
+            let checklist_at = 1.05;
             tick(&mut runtime, checklist_at);
-            assert_eq!(runtime.presented(SETUP_MARK).unwrap().1, 1.0);
+            assert_eq!(runtime.presented(SETUP_MARK), stable_setup_mark);
             assert!(runtime
                 .accessibility_json()
                 .to_string()
@@ -1659,7 +1358,8 @@ mod tests {
             assert_eq!(runtime.state.page, app::Page::Workstation);
             assert!(runtime.find("screen-workstation").is_some());
             assert!(runtime.find("inbox-qa-toggle").is_none());
-            assert_eq!(runtime.find("startup-orbit-flight").is_some(), !reduced);
+            assert!(runtime.find("startup-orbit-flight").is_none());
+            assert_opaque(&runtime, "brand-mark");
             tick(&mut runtime, workstation_at + 0.24);
             assert!(runtime.find("startup-orbit-flight").is_none());
             let (rail, opacity) = runtime.presented("brand-mark").expect("landed rail mark");

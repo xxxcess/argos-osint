@@ -536,6 +536,12 @@ impl State {
         }
     }
 
+    pub(crate) fn navigate_destination(&mut self, page: Page, tx: &mut Tx) {
+        self.navigate(page);
+        // Land the new content and its context rail in the same input frame.
+        tx.instant();
+    }
+
     /// Drop ephemeral reads only. Accepted backend work has an independent lifetime.
     pub fn cancel_requests(&mut self) {
         self.inbox_qa.detach();
@@ -1346,10 +1352,9 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     state.clock = now;
     let mut changed = false;
-    if state.poll_startup_intro(now, tx) {
-        return true;
+    if state.startup.active() && !state.setup_gateway {
+        return state.poll_startup_default(tx);
     }
-    changed |= state.startup.poll_flight(now, tx);
     changed |= state.poll_startup_wiring(now, tx);
     changed |= state.observe_inbox();
     changed |= state.poll_inbox_qa(now, tx);
@@ -1480,7 +1485,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             .into_iter()
             .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
         {
-            state.navigate(page);
+            state.navigate_destination(page, tx);
             return true;
         }
     }
@@ -1572,7 +1577,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
-                    .child(workstation_home(state, 34.0, preferences, &kit))
+                    .child(workstation_home(state, 34.0, &kit))
                     .child(rune::spacer())
                     .child(ui_components::status_dot(connection_tone, preferences)),
             );
@@ -1583,7 +1588,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 let mut row_builder = SidebarRow::new(page.title())
                     .icon(page.icon())
                     .selected(selected)
-                    .on_select(move |state: &mut State, _| state.navigate(page));
+                    .on_select(move |state: &mut State, tx| state.navigate_destination(page, tx));
                 if let Some(status) = sidebar_row_status(state, page) {
                     row_builder = row_builder.status(status);
                 }
@@ -1773,13 +1778,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
     let page_transition = if state.setup_gateway {
-        Transition::offset(0.0, 5.0)
+        let mut transition =
+            surface_transition(preferences.reduced_motion, Transition::offset(0.0, 5.0));
+        transition.springs.exit = Spring::NONE;
+        transition
     } else {
-        Transition::identity()
+        Transition::none()
     };
-    let mut page_transition = surface_transition(preferences.reduced_motion, page_transition);
-    // Discard the old page immediately, including when its connection scope just changed.
-    page_transition.springs.exit = Spring::NONE;
     let screen = rune::col()
         .key(screen_key)
         .w_full()
@@ -1933,9 +1938,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .key("app-shell")
         .child(toolbar_glass);
     let base = mark_fixture(state, &kit, base);
-    if let Some(mark) = crate::startup::rail_handoff(state, cx, preferences) {
-        layers.insert(0, mark);
-    }
     rune_kit::root(base, layers)
         .on_layout_tx(State::track_inbox_popout_room)
         .on_window_focus(State::log_window_focus)
@@ -2162,13 +2164,13 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
             } else {
                 kit.c.layer_02
             })
-            .on_press(move |state: &mut State| state.navigate(page))
+            .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
             .on_key(move |state: &mut State, event, tx| {
                 let activate =
                     event.key == Key::Enter || matches!(&event.key, Key::Text(text) if text == " ");
                 if activate && event.mods == rune::Mods::default() {
                     if !tx.key_repeat() {
-                        state.navigate(page);
+                        state.navigate_destination(page, tx);
                     }
                     return true;
                 }
@@ -2190,19 +2192,15 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
     material::glass(pill, GlassSurface::Control, preferences)
 }
 
-fn workstation_home(
-    state: &State,
-    mark_height: f32,
-    preferences: ViewPreferences,
-    kit: &rune_kit::Kit,
-) -> El {
+fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El {
     let selected = !state.setup_gateway
         && (!state.connected()
             || matches!(
                 state.page,
                 Page::Workstation | Page::Profile | Page::Workspaces
             ));
-    let go_home = |state: &mut State| state.navigate(Page::Workstation);
+    let go_home =
+        |state: &mut State, tx: &mut Tx| state.navigate_destination(Page::Workstation, tx);
     rune::row()
         .key("nav-workstation")
         .role("button")
@@ -2221,14 +2219,14 @@ fn workstation_home(
             rune::Color::TRANSPARENT
         })
         .hover(kit.c.pressed)
-        .child(crate::startup::rail_mark(state, mark_height, preferences).a11y_hidden())
-        .on_press(go_home)
+        .child(crate::startup::rail_mark(mark_height).a11y_hidden())
+        .on_press_tx(go_home)
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != rune::Mods::default() {
                 return false;
             }
             if !tx.key_repeat() {
-                go_home(state);
+                go_home(state, tx);
             }
             true
         })
@@ -2269,7 +2267,7 @@ fn compact_icon_rail(
         .px(6.0)
         .gap(6.0)
         .items_center()
-        .child(workstation_home(state, 28.0, preferences, kit))
+        .child(workstation_home(state, 28.0, kit))
         .child(
             rune::col()
                 .py(4.0)
@@ -2284,7 +2282,7 @@ fn compact_icon_rail(
                     page.title(),
                     !state.setup_gateway && state.page == page,
                 )
-                .on_press(move |state: &mut State| state.navigate(page))
+                .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
                 .shortcut_hint(page.shortcut_hint())
                 .key(format!("nav-{}", page.key())),
             );

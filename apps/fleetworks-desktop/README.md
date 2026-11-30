@@ -180,6 +180,6 @@ Pairing tests use injected Keychain stores. Installed-app launch, real Keychain 
 
 ## Startup, utilities and materials
 
-A cold launch fades in the Embedded folder grid beneath Quiet Orbit. Choose a folder to start Embedded and proceed through registration, data setup, optional inference, and workstation checks. **Back** returns to the grid with the settled mark. Launches with `--api-origin` or `--api-token-file` bypass the folder picker. The `backend-choice` fixture shows the same grid with synthetic data. [Startup and connection guide](../../docs/wiki/code/native-connections.md#cold-launch-startup)
+A cold launch shows the Embedded folder grid and static Fleetworks mark immediately. Choose a folder to start Embedded and proceed through registration, data setup, optional inference, and workstation checks. **Back** returns focus to the selected folder tile. Launches with `--api-origin` or `--api-token-file` bypass the folder picker. The `backend-choice` fixture shows the same grid with synthetic data. [Startup and connection guide](../../docs/wiki/code/native-connections.md#cold-launch-startup)
 
 Glass surfaces (the Assistant composer and the command panel) use a same-window blur. They draw opaque, with the same bounds, when macOS Reduce Transparency is on or when `FLEETWORKS_OPAQUE_MATERIALS` is `1`, `true`, `yes` or `on`. Linux no longer forces the opaque mode.

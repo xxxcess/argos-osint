@@ -619,7 +619,11 @@ mod tests {
                     crate::app::Load::Ready(crate::tests::brain_search_response_fixture());
             });
             runtime.frame(0.0);
-            assert_entrance(&runtime, "screen-brain");
+            assert_eq!(
+                runtime.presented("screen-brain").expect("destination").1,
+                1.0,
+                "destination is fully visible on the input frame"
+            );
             assert!(
                 runtime
                     .presented("screen-workstation")

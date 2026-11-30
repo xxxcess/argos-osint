@@ -1039,7 +1039,16 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .key("workstation-status-content")
         .role("region")
         .label("Workstation Status")
-        .gap(12.0);
+        .gap(12.0)
+        .child(
+            rune::text("Workstation Status")
+                .role("heading")
+                .font(rune::TextStyle {
+                    size: 20.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base),
+        );
     if state.connected() {
         if state.registration.context.is_none() {
             if state.can_register() {
@@ -1095,57 +1104,64 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .build(kit, preferences, pointer_ref),
         );
     }
-    body = body
-        .child(crate::readiness_cards::workstation_section(
-            state,
-            preferences,
-            kit,
-        ))
-        .child(
-            rune::col()
-                .key("workstation-diagnostics")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    crate::readiness_cards::section_disclosure_trigger(
-                        "Diagnostics",
-                        state.workstation_diagnostics_open,
-                        kit,
-                    )
-                    .on_press_tx(|state: &mut State, tx| {
-                        state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
-                        // Move the module actions before the expanded controls can receive input.
-                        tx.instant();
-                    }),
+    let readiness = crate::readiness_cards::workstation_section(state, preferences, kit);
+    let overview = if state.connected() && !state.setup_gateway {
+        rune::row()
+            .key("workstation-overview")
+            .w_full()
+            .gap(14.0)
+            .items_start()
+            .flex_wrap()
+            .child(
+                material::glass_panel(readiness, preferences)
+                    .min_w(386.0)
+                    .grow(1.0)
+                    .padding(8.0)
+                    .radius(12.0),
+            )
+            .child(
+                workstation_hub(state, preferences, kit)
+                    .min_w(356.0)
+                    .grow(1.0),
+            )
+    } else {
+        readiness
+    };
+    body = body.child(overview).child(
+        rune::col()
+            .key("workstation-diagnostics")
+            .w_full()
+            .gap(6.0)
+            .child(
+                crate::readiness_cards::section_disclosure_trigger(
+                    "Diagnostics",
+                    state.workstation_diagnostics_open,
+                    kit,
                 )
-                .children(
-                    state
-                        .workstation_diagnostics_open
-                        .then(|| workstation_diagnostics(state, preferences, kit)),
-                ),
-        );
-    if state.connected() && !state.setup_gateway {
-        body = body.child(workstation_hub(state, preferences, kit));
-    }
-
+                .on_press_tx(|state: &mut State, tx| {
+                    state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
+                    // Commit the disclosure before the new controls can receive input.
+                    tx.instant();
+                }),
+            )
+            .children(
+                state
+                    .workstation_diagnostics_open
+                    .then(|| workstation_diagnostics(state, preferences, kit)),
+            ),
+    );
     let scroller = scroll(body, "workstation-body");
-
-    let particle_seconds = ((state.clock * 2.0).floor() / 2.0) as f32;
 
     rune::col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .clip_rounded(0.0)
-        .child(
-            orbit::space_backdrop(
-                particle_seconds,
-                !preferences.reduced_motion,
-                bg_width,
-                bg_height,
-            )
-            .paint_order(-1),
-        )
+        .child(orbit::space_backdrop(
+            !preferences.reduced_motion,
+            bg_width,
+            bg_height,
+        ))
         .child(scroller)
 }
 
@@ -1180,7 +1196,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             .role("group")
             .label(active_title.clone())
             .description(active_subtitle.clone())
-            .min_w(240.0)
+            .min_w(170.0)
             .grow(1.0)
             .px(16.0)
             .py(14.0)
@@ -1217,7 +1233,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                 .key("workstation-hub-switch-card")
                 .label("Workstations & Connection")
                 .description("Switch folder or distributed backend")
-                .min_w(240.0)
+                .min_w(170.0)
                 .grow(1.0)
                 .px(16.0)
                 .py(14.0)
@@ -1249,7 +1265,7 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .color(kit.c.icon_faint)
                         .a11y_hidden(),
                 ),
-            State::open_connection_settings,
+            |state, _| state.open_connection_settings(),
             kit,
         ),
         preferences,
@@ -1333,38 +1349,39 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
             rune::row()
                 .key(key)
                 .w_full()
-                .px(16.0)
-                .py(13.0)
-                .gap(12.0)
+                .min_h(44.0)
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
                 .center_y()
                 .label(title)
                 .description(subtitle.clone())
                 .child(
-                    rune::col()
+                    rune::icon(page.icon(), 14.0)
+                        .color(kit.c.icon_accent)
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::text(title)
                         .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            rune::text(title)
-                                .font(kit.ty.body_medium)
-                                .color(kit.c.text_base)
-                                .wrap()
-                                .a11y_hidden(),
-                        )
-                        .child(
-                            rune::text(subtitle)
-                                .font(kit.ty.small)
-                                .color(subtitle_color)
-                                .wrap()
-                                .a11y_hidden(),
-                        ),
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base)
+                        .wrap()
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::text(subtitle)
+                        .font(kit.ty.small)
+                        .color(subtitle_color)
+                        .wrap()
+                        .a11y_hidden(),
                 )
                 .child(
                     rune::icon(&icons::CHEVRON_RIGHT, 14.0)
                         .color(kit.c.icon_faint)
                         .a11y_hidden(),
                 ),
-            move |state| state.navigate(page),
+            move |state, tx| state.navigate_destination(page, tx),
             kit,
         ));
     }
@@ -1388,18 +1405,22 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         .child(modules_section)
 }
 
-fn workstation_hub_action(row: El, action: impl Fn(&mut State) + Copy + 'static, kit: &Kit) -> El {
+fn workstation_hub_action(
+    row: El,
+    action: impl Fn(&mut State, &mut rune::Tx) + Copy + 'static,
+    kit: &Kit,
+) -> El {
     row.role("button")
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .hover(theme::hex(theme::SURFACE_ELEVATED))
-        .on_press(action)
+        .on_press_tx(action)
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != Mods::default() {
                 return false;
             }
             if !tx.key_repeat() {
-                action(state);
+                action(state, tx);
             }
             true
         })

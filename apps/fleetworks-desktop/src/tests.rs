@@ -94,6 +94,21 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
             now += 0.1;
             runtime.frame(now);
             assert_eq!(runtime.state.page, page, "{key} activates by keyboard");
+            let screen = format!("screen-{}", page.key());
+            assert_eq!(
+                runtime.presented(&screen).expect("destination screen").1,
+                1.0
+            );
+            assert!(
+                runtime.elements().iter().all(|el| {
+                    !el.exiting
+                        || !el
+                            .key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("screen-"))
+                }),
+                "the previous destination must leave on the input frame"
+            );
             let selected = status_check_element(&runtime, &key);
             assert_eq!(selected.role, "button");
             assert!(selected.focused && selected.item_selected, "{selected:?}");
@@ -188,6 +203,29 @@ fn workstation_modules_keep_keyboard_focus_when_the_workspace_narrows() {
     });
     runtime.frame(0.5);
     assert_eq!(runtime.state.page, Page::Brain);
+}
+
+#[test]
+fn workstation_shortcuts_stay_in_place_when_diagnostics_changes() {
+    const ACTION: &str = "workstation-module-brain";
+    const DISCLOSURE: &str = "workstation-diagnostics/trigger";
+    for size in [(640.0, 480.0), (1440.0, 860.0)] {
+        let mut runtime = Runtime::new(registered_fixture(), app::view, size, Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", DISCLOSURE));
+        runtime.frame(0.2);
+        let anchor = status_check_element(&runtime, ACTION).target;
+        for (frame, open) in [(0.3, true), (0.4, false)] {
+            let (x, y) = runtime.find(DISCLOSURE).expect("Diagnostics");
+            assert!(runtime.element_at_in(DISCLOSURE, x, y).is_some());
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(frame);
+            assert_eq!(runtime.state.workstation_diagnostics_open, open);
+            assert_eq!(status_check_element(&runtime, ACTION).target, anchor);
+        }
+    }
 }
 
 #[test]

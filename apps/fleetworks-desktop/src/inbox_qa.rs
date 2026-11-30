@@ -2908,6 +2908,7 @@ fn qa_message_bubble(
     let base = rune::col()
         .key(key)
         .label(label)
+        .shrink()
         .max_w(assistant::DOCK_WIDTH * 0.86)
         .px(10.0)
         .py(6.0)
@@ -7384,6 +7385,11 @@ mod tests {
         let scope = QaThreadScope::Source { source };
         let mut thread_turn = turn(QaTurnState::Answered, 2);
         thread_turn.thread = Some(scope.clone());
+        thread_turn.reply = Some(
+            "The actor catalog seed job is running. It has processed 250 of 1,000 actor rows."
+                .into(),
+        );
+        thread_turn.response_time_ms = Some(1_625);
         runtime.update(|state, _| {
             state.seed_inbox_threads_fixture(
                 vec![fleetworks_contracts::chat::QaThread::new(
@@ -7433,6 +7439,13 @@ mod tests {
         };
         assert!(inside(scroll, popout));
         assert!(inside(composer, popout));
+        let (answer, _) = runtime
+            .presented("chat-message-inbox-qa-answer")
+            .expect("answer bubble should mount inside popout");
+        assert!(
+            inside(answer, scroll),
+            "the reply exceeds the narrower side transcript: {answer:?} vs {scroll:?}",
+        );
 
         popout_key(&mut runtime, Key::Text(" ".into()), 2.0);
         assert!(runtime.find("inbox-chat-popout").is_none());

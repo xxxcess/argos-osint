@@ -38,7 +38,7 @@ fn wide_and_compact_sidebar_headers_show_the_symbol_alone() {
 }
 
 #[test]
-fn primary_navigation_stays_anchored_across_destinations_and_rails() {
+fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
     for (assistant, reduced_motion) in [(false, false), (true, false), (true, true)] {
         let mut state = registered_fixture();
         state.assistant.enabled = assistant;
@@ -64,23 +64,36 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
             })
             .map(|el| (el.key.as_deref().expect("destination key"), el.rect))
             .collect();
-        assert_eq!(anchors.len(), 6);
-        let health = runtime.presented("connection-health").expect("health slot");
+        let labels: Vec<_> = initial
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("top-tab-"))
+            })
+            .map(|element| element.label.as_deref().expect("destination label"))
+            .collect();
+        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs"]);
+        let status = runtime
+            .presented("workstation-status-controls")
+            .expect("workstation status controls");
         assert_eq!(runtime.find("assistant-dock").is_some(), assistant);
-        runtime.update(|_, tx| tx.focus("top-tab-workstation", true));
+        runtime.update(|_, tx| tx.focus("top-tab-brain", true));
         runtime.frame(0.2);
         runtime.key(rune::KeyEvent {
             key: rune::Key::Tab,
             mods: rune::Mods::default(),
         });
         runtime.frame(0.3);
-        assert!(status_check_element(&runtime, "top-tab-brain").focused);
+        assert!(status_check_element(&runtime, "top-tab-vault").focused);
         for page in [
             Page::Brain,
+            Page::Vault,
+            Page::Models,
             Page::Tools,
             Page::Brain,
             Page::Jobs,
-            Page::Workstation,
         ] {
             let key = format!("top-tab-{}", page.key());
             runtime.update(|_, tx| tx.focus(key.clone(), true));
@@ -123,10 +136,7 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
             let selected = status_check_element(&runtime, &key);
             assert_eq!(selected.role, "button");
             assert!(selected.focused && selected.item_selected, "{selected:?}");
-            assert_eq!(
-                runtime.find("context-rail").is_some(),
-                !assistant && matches!(page, Page::Brain | Page::Jobs),
-            );
+            assert!(runtime.find("context-rail").is_none());
             for (key, rect) in &anchors {
                 assert_eq!(
                     runtime.presented(key).map(|(bounds, _)| bounds),
@@ -134,7 +144,10 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                     "{key} moved on {page:?}"
                 );
             }
-            assert_eq!(runtime.presented("connection-health"), Some(health));
+            assert_eq!(
+                runtime.presented("workstation-status-controls"),
+                Some(status)
+            );
             for _ in 0..7 {
                 runtime.frame(1.0 / 60.0);
             }
@@ -168,6 +181,127 @@ fn primary_navigation_stays_anchored_across_destinations_and_rails() {
                 );
             }
         }
+        let (x, y) = runtime.find("nav-workstation").expect("Home avatar");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.page, Page::Workstation);
+        assert!(runtime.find("screen-workstation").is_some());
+    }
+}
+
+#[test]
+fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
+    use crate::workstation_dashboard::HostMetrics;
+
+    for (width, in_navigation, values_shown) in [
+        (640.0, false, true),
+        (859.0, false, true),
+        (860.0, true, false),
+        (1010.0, true, true),
+        (1180.0, true, true),
+        (1440.0, true, true),
+    ] {
+        let mut state = registered_fixture();
+        state.seed_inbox_drawer_fixture();
+        state.inbox.open = false;
+        state.apply_host_metrics(Ok(HostMetrics {
+            cpu_percent: Some(100.0),
+            memory_percent: Some(88.0),
+            disk_percent: Some(96.0),
+            ..HostMetrics::default()
+        }));
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (width, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+
+        let metrics = status_check_element(&runtime, "toolbar-telemetry");
+        let bell = status_check_element(&runtime, "inbox-toggle");
+        assert_eq!(metrics.rect, metrics.visible, "metrics at {width}");
+        assert_eq!(bell.rect, bell.visible, "bell at {width}");
+        assert!(bell
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains("unread")));
+        assert_eq!(
+            metrics.label.as_deref(),
+            Some("Gateway telemetry, CPU 100%, memory 88%, disk 96%")
+        );
+        for key in ["CPU", "MEM", "DSK"] {
+            let badge = status_check_element(&runtime, key);
+            assert_eq!(badge.rect, badge.visible, "resource {key} at {width}");
+            assert_eq!(
+                runtime.find(&format!("{key}-value")).is_some(),
+                values_shown
+            );
+        }
+        let owner = if in_navigation {
+            "route-tabs-bar"
+        } else {
+            "toolbar"
+        };
+        assert!(metrics.path.split('/').any(|part| part == owner));
+        assert!(bell.path.split('/').any(|part| part == owner));
+        if in_navigation {
+            let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
+            let band = status_check_element(&runtime, "route-tabs-bar").rect;
+            let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
+            assert!(
+                (center(tabs, 0) - center(band, 0)).abs() < 0.5,
+                "tabs centered at {width}"
+            );
+            assert!(
+                (center(tabs, 1) - center(bell.rect, 1)).abs() < 0.5,
+                "controls on the tab row at {width}"
+            );
+            assert!(
+                tabs[0] + tabs[2] + 6.0 <= metrics.rect[0],
+                "tabs and metrics fit at {width}"
+            );
+            assert!(!runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Online")));
+        }
+    }
+}
+
+#[test]
+fn moving_the_inbox_bell_to_the_navigation_row_keeps_keyboard_focus() {
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (859.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.frame(0.1);
+    runtime.update(|_, tx| tx.focus("inbox-toggle", true));
+    runtime.frame(0.2);
+    assert!(status_check_element(&runtime, "inbox-toggle").focused);
+    for (step, width) in [860.0, 859.0].into_iter().enumerate() {
+        runtime.set_viewport((width, 800.0), 1.0);
+        let now = 1.0 + step as f64;
+        runtime.frame(now);
+        runtime.frame(now + 0.2);
+        let bell = status_check_element(&runtime, "inbox-toggle");
+        assert!(
+            bell.focused && bell.focus_visible,
+            "Inbox focus at {width}: {bell:?}"
+        );
     }
 }
 
@@ -371,9 +505,10 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(!connected_tree.contains("synthetic-registration"));
     for (key, title) in [
         ("nav-brain", "Data"),
-        ("nav-tools", "Tool Box"),
         ("nav-vault", "Vault"),
         ("nav-models", "Roles"),
+        ("nav-tools", "Tools"),
+        ("nav-jobs", "Jobs"),
     ] {
         assert!(connected.elements().iter().any(|element| {
             element.key.as_deref() == Some(key) && element.label.as_deref() == Some(title)
@@ -657,7 +792,7 @@ fn cross_page_job_link_uses_registered_activity_and_exact_job_detail() {
 }
 
 #[test]
-fn provider_key_is_masked_in_real_accessibility_tree_and_confirmation() {
+fn roles_keeps_provider_drafts_out_of_its_accessibility_tree() {
     let mut state = registered_fixture();
     state.page = Page::Models;
     state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
@@ -702,22 +837,10 @@ fn provider_key_is_masked_in_real_accessibility_tree_and_confirmation() {
         },
     );
     runtime.frame(0.0);
-    assert!(
-        runtime.find("account-api-key/value/input").is_some(),
-        "the shared production input participates in the rendered view"
-    );
-    fn named_secure_editor(node: &serde_json::Value) -> bool {
-        (node["role"] == "password-input" && node["name"] == "API key")
-            || node["children"]
-                .as_array()
-                .is_some_and(|children| children.iter().any(named_secure_editor))
-    }
-    let tree = runtime.accessibility_json();
-    assert!(
-        named_secure_editor(&tree),
-        "the production password editor must retain its API key accessible name: {tree}"
-    );
-    let accessibility = tree.to_string();
+    assert!(runtime.find("account-api-key/value/input").is_none());
+    assert!(runtime.find("account-preview").is_none());
+    let accessibility = runtime.accessibility_json().to_string();
+    assert!(!accessibility.contains("Providers & Keys"));
     assert!(
         !accessibility.contains("synthetic-secret-that-must-stay-masked"),
         "assistive output must not expose the entered key"
@@ -1437,7 +1560,6 @@ fn press_status_check(runtime: &mut Runtime<State>, frame: &mut u32) {
 
 #[test]
 fn seed_button_preflight_status_shimmer_and_progressive_disclosure_reflect_state() {
-    use crate::app::ModelsTab;
     use crate::app::SeedStage;
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_contracts::readiness::ReadinessActionId;
@@ -1548,16 +1670,9 @@ fn seed_button_preflight_status_shimmer_and_progressive_disclosure_reflect_state
         state.backend.profile = Load::Idle;
     });
     runtime.frame(3.0 / 60.0);
-    assert!(runtime
-        .accessibility_json()
-        .to_string()
-        .contains("Role assignments have not been observed."));
-
-    runtime.update(|state, _| state.models_tab = ModelsTab::Providers);
-    runtime.frame(4.0 / 60.0);
-    let providers_tree = runtime.accessibility_json().to_string();
-    assert!(providers_tree.contains("Provider metadata has not been observed."));
-    assert!(!providers_tree.contains("Role assignments have not been observed."));
+    let roles_tree = runtime.accessibility_json().to_string();
+    assert!(roles_tree.contains("Role assignments have not been observed."));
+    assert!(!roles_tree.contains("Providers & Keys"));
 }
 
 #[test]

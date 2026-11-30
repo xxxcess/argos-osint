@@ -186,8 +186,8 @@ jobs:
             --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
             --scene logs-export-partial --scene logs-cohort-unavailable \
             --scene models-edit-preview --scene redesign-models --scene tools-catalog-ready --scene tool-provider-keys \
-            --script "redesign-models=$scripts/models-providers-open.json" \
-            --script-expect-key redesign-models=account-preview \
+            --script "redesign-models=$scripts/models-role-open.json" \
+            --script-expect-key redesign-models=model-primary-provider-trigger \
             --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
             --script-expect-key jobs-grouped-list=scoped-logs-table \
             --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \

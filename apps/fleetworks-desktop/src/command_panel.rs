@@ -88,8 +88,11 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     all.into_iter()
         .filter(|entry| {
             let mut haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
-            if entry.command == Command::Go(Page::Brain) {
-                haystack.push_str(" search");
+            match entry.command {
+                Command::Go(Page::Brain) => haystack.push_str(" search"),
+                Command::Go(Page::Tools) => haystack.push_str(" box"),
+                Command::Go(Page::Jobs) => haystack.push_str(" logs"),
+                _ => {}
             }
             words.iter().all(|word| haystack.contains(word))
         })
@@ -678,7 +681,7 @@ mod tests {
     }
 
     #[test]
-    fn right_toolbar_controls_keep_the_leading_band_empty_at_supported_widths() {
+    fn shell_controls_fit_and_keep_the_leading_toolbar_empty_at_supported_widths() {
         use crate::app::Load;
         use crate::workstation_dashboard::HostMetrics;
 
@@ -746,19 +749,21 @@ mod tests {
             assert!(elements
                 .iter()
                 .all(|element| !element.path.starts_with(&leading)));
-            assert!(
-                assistant[0] + assistant[2] <= telemetry[0],
-                "{width} / {sidebar}"
-            );
+            if runtime.find("route-tabs-bar").is_some() {
+                assert!(
+                    assistant[1] + assistant[3] <= telemetry[1],
+                    "{width} / {sidebar}"
+                );
+            } else {
+                assert!(
+                    assistant[0] + assistant[2] <= telemetry[0],
+                    "{width} / {sidebar}"
+                );
+            }
             assert!(telemetry[0] + telemetry[2] <= bell[0]);
             assert!(bell[0] + bell[2] <= width + 0.5);
             assert!(runtime.find("command-open").is_none());
-            let telemetry_key = if runtime.find("toolbar-telemetry/CPU").is_some() {
-                "toolbar-telemetry/CPU"
-            } else {
-                "telemetry-summary"
-            };
-            click(&mut runtime, telemetry_key, now + 0.6);
+            click(&mut runtime, "toolbar-telemetry/CPU", now + 0.6);
             assert!(
                 !runtime.state.commands.open,
                 "telemetry opened Commands at {width}"

@@ -497,7 +497,7 @@ impl Inbox {
                     Topic::Job(id.clone()),
                     title.to_owned(),
                     format!("Job {state_label}"),
-                    format!("{title} is now {state_label}. Open Jobs & Logs for details."),
+                    format!("{title} is now {state_label}. Open Jobs for details."),
                     now,
                     tone,
                 );
@@ -1163,8 +1163,9 @@ impl State {
     }
 }
 
-pub(crate) fn toolbar_item(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
-    tray(state, kit, "inbox-toggle", preferences)
+pub(crate) fn bell(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+    // The bell moves between the toolbar and navigation row as the window resizes.
+    tray(state, kit, "inbox-toggle", preferences).focus_return("inbox-toggle")
 }
 
 fn tray(state: &State, kit: &Kit, key: &'static str, preferences: ViewPreferences) -> El {
@@ -1247,12 +1248,9 @@ pub(crate) fn drawer(
     let wide = window_width >= 820.0;
     let floating = wide && window_height >= FLOATING_DRAWER_MIN_HEIGHT;
     let (edge_inset, top_inset, corner_radius) = if floating {
-        let toolbar_bottom = cx
-            .layout_with("toolbar", |rect| rect[1] + rect[3])
-            .unwrap_or(TOOLBAR_HEIGHT);
         (
             FLOATING_DRAWER_GAP,
-            toolbar_bottom + FLOATING_DRAWER_GAP,
+            crate::app::workspace_header_bottom(cx) + FLOATING_DRAWER_GAP,
             FLOATING_DRAWER_RADIUS,
         )
     } else {
@@ -2345,7 +2343,7 @@ fn seed_drawer(inbox: &mut Inbox, now: f64) {
         job.clone(),
         job_title.into(),
         "Job completed".into(),
-        format!("{job_title} is complete. Open Jobs & Logs for details."),
+        format!("{job_title} is complete. Open Jobs for details."),
         now - 120.0,
         StatusTone::Ok,
     );
@@ -2996,10 +2994,13 @@ mod tests {
             ((1180.0, 800.0), true),
         ] {
             let mut runtime = runtime(crate::tests::registered_fixture(), size);
-            let (toolbar, _) = runtime.presented("toolbar").expect("toolbar geometry");
+            let (header, _) = runtime
+                .presented("route-tabs-bar")
+                .or_else(|| runtime.presented("toolbar"))
+                .expect("shell controls geometry");
             let (top, edge) = if floating {
                 (
-                    toolbar[1] + toolbar[3] + FLOATING_DRAWER_GAP,
+                    header[1] + header[3] + FLOATING_DRAWER_GAP,
                     FLOATING_DRAWER_GAP,
                 )
             } else {

@@ -106,7 +106,7 @@ An authorized registered maintenance request to
 Reindex Job. Its consumer is enabled only with the configured real index pump.
 Status, query and readiness reads do not start work. Workstation Status, Inbox,
 and the shared **Status checks** table label automatic catch-up as background
-indexing. The Jobs & Logs rail badge follows the registered workstation’s active
+indexing. The Jobs rail badge follows the registered workstation’s active
 tracked jobs, including a
 queued, running or retrying actor reindex, while another destination is open.
 In Workstation Status, the **Actor search** row’s **Build actor index** icon

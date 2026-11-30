@@ -8,7 +8,7 @@ Workstation Status keeps its deterministic warnings and diagnostic checks availa
 
 ## Verified offline packs
 
-Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Brain** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
+Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Assistant** in **Settings → Computer** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
 
 For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 

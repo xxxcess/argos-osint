@@ -203,13 +203,13 @@ pub fn tools(state: &mut State) {
 
 pub fn tool_provider_keys(state: &mut State) {
     tools(state);
+    state.page = Page::Vault;
     state.configuration.tool_provider = rune::TextEdit::new("newsapi");
     state.tool_key_dialog = true;
 }
 
 pub fn models(state: &mut State) {
     base(state);
-    super::profile_ready(state);
     super::models_ready(state);
     state.page = Page::Models;
 }

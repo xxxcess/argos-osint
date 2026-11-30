@@ -162,7 +162,7 @@ Measure **available content width**, after sidebar/rail/insets. With gap `g=16px
 | Native Client / Gateway Backend | 280px | 2 |
 | Readiness / compact options | 200px | 3 |
 
-Allow taller cells for wrapping; never shrink labels to preserve a column count. Preserve source/keyboard order as columns collapse. Below the minimum required width, use one column; hide only the existing optional context rail, not required actions. Native retains **640×480** support; web checks remain **1440/768/390/320px**. At large text scaling, reduce columns before clipping. Do not force every short status into its own bordered card.
+Allow taller cells for wrapping. Preserve source and keyboard order as columns collapse. Below the minimum required width, use one column with all required actions. Native supports **640×480** and web checks cover **1440/768/390/320px**. At large text scaling, reduce columns before clipping. Group related short statuses when they describe the same surface.
 
 Use the existing native Kit and web font families. Target native logical sizes: page heading **26/32px**, section **18/24px**, body/control **15/22px**, supporting **13/18px**, metric value **28/32px**; weights 600 for headings/metrics and 400–500 for prose. Use existing web density/type mappings rather than adding global zoom or replacing its navigation/prose font roles. Machine IDs/logs use the current mono family; changing metrics use tabular numerals and reserved width. No text glow, blur, letter animation or rolling digits on live refresh. Keep labels short, diagnostics local and necessary details available without permanent explanatory paragraphs.
 

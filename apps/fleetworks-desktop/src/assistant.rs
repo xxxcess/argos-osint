@@ -945,18 +945,16 @@ mod render_tests {
     }
 
     #[test]
-    fn the_chat_panel_is_off_by_default_and_brain_keeps_the_wide_context_rail() {
+    fn the_chat_panel_is_off_by_default_and_inbox_stays_available() {
         assert!(!Assistant::default().enabled);
         for width in [1440.0, 1180.0] {
             let mut rt = runtime(width, false, Preference::Open);
             assert!(rt.find("assistant-dock").is_none());
             assert!(rt.find("assistant-overlay").is_none());
             assert!(rt.find("assistant-toggle").is_none());
-            assert!(rt.find("context-rail").is_none());
             rt.update(|state, _| state.navigate(Page::Brain));
             rt.frame(2.0 / 60.0);
             rt.frame(3.0 / 60.0);
-            assert_eq!(rt.find("context-rail").is_some(), width >= 1440.0);
             // The Inbox is independent of the Assistant.
             assert!(rt.find("inbox-toggle").is_some());
         }
@@ -966,7 +964,6 @@ mod render_tests {
     fn when_enabled_it_docks_with_room_and_floats_only_when_asked() {
         let wide = runtime(1600.0, true, Preference::Auto);
         assert!(wide.find("assistant-dock").is_some());
-        assert!(wide.find("context-rail").is_none());
         let narrow = runtime(1180.0, true, Preference::Auto);
         assert!(narrow.find("assistant-dock").is_none());
         assert!(narrow.find("assistant-toggle").is_some());

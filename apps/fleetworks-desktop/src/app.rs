@@ -104,9 +104,9 @@ impl Page {
     pub const ALL: [Self; 6] = [
         Self::Seed,
         Self::Brain,
-        Self::Tools,
         Self::Vault,
         Self::Models,
+        Self::Tools,
         Self::Jobs,
     ];
 
@@ -114,13 +114,13 @@ impl Page {
         match self {
             Self::Seed => "Actor Maintenance",
             Self::Brain => "Data",
-            Self::Tools => "Tool Box",
+            Self::Tools => "Tools",
             Self::Vault => "Vault",
             Self::Models => "Roles",
             Self::Profile => "Profile",
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
-            Self::Jobs => "Jobs & Logs",
+            Self::Jobs => "Jobs",
         }
     }
 
@@ -173,21 +173,6 @@ impl Page {
             .map_or_else(String::new, |digit| format!("{modifier}{digit}"))
     }
 
-    /// Concise description for the selected destination's context rail.
-    pub fn summary_hint(self) -> &'static str {
-        match self {
-            Self::Seed => "Stage seeds, classifier runs & maintenance",
-            Self::Brain => "Search actors and articles",
-            Self::Tools => "Browse available tools",
-            Self::Vault => "Manage provider API keys",
-            Self::Models => "Assign routing models & verify accounts",
-            Self::Profile | Self::Workstation | Self::Workspaces => {
-                "Inspect backend services and registration"
-            }
-            Self::Jobs => "Monitor live queue execution & workstation logs",
-        }
-    }
-
     pub fn is_backend(self) -> bool {
         matches!(
             self,
@@ -202,14 +187,6 @@ pub enum SeedStage {
     #[default]
     Seed,
     Maintenance,
-}
-
-/// Active view mode on `Roles`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ModelsTab {
-    #[default]
-    Roles,
-    Providers,
 }
 
 /// Active dossier tab on `Search`.
@@ -305,7 +282,6 @@ pub struct State {
     pub(crate) workstation_diagnostics_open: bool,
     pub workstation_status_checks_open: bool,
     pub seed_stage: SeedStage,
-    pub models_tab: ModelsTab,
     pub models_provider_dialog: bool,
     pub models_role_dialog: bool,
     pub brain_facet: DossierFacet,
@@ -327,9 +303,7 @@ pub struct State {
     pub brain: Brain,
     pub(crate) search_category: Option<SearchCategory>,
     pub(crate) actor_catalog: ActorCatalog,
-    pub search_articles: crate::search_articles::ArticlesSearch,
-    pub(crate) article_browse: crate::search_articles::ArticlesSearch,
-    pub(crate) article_browse_day: TextEdit,
+    pub(crate) article_browse: crate::article_browse::ArticleBrowse,
     pub backend: Backend,
     pub maintenance: Maintenance,
     pub configuration: Configuration,
@@ -394,7 +368,6 @@ impl Default for State {
             workstation_diagnostics_open: false,
             workstation_status_checks_open: true,
             seed_stage: SeedStage::Seed,
-            models_tab: ModelsTab::Roles,
             models_provider_dialog: false,
             models_role_dialog: false,
             brain_facet: DossierFacet::Overview,
@@ -414,9 +387,7 @@ impl Default for State {
             brain: Brain::default(),
             search_category: None,
             actor_catalog: ActorCatalog::default(),
-            search_articles: crate::search_articles::ArticlesSearch::default(),
-            article_browse: crate::search_articles::ArticlesSearch::default(),
-            article_browse_day: TextEdit::new(chrono::Utc::now().date_naive().to_string()),
+            article_browse: crate::article_browse::ArticleBrowse::default(),
             backend: Backend::default(),
             maintenance: Maintenance::default(),
             configuration: Configuration::default(),
@@ -559,7 +530,6 @@ impl State {
         self.search_request = None;
         self.actor_catalog.reset();
         self.search_category = None;
-        self.search_articles.cancel_pending();
         self.article_browse.reset();
         self.dossier_request = None;
         self.registration.request = None;
@@ -1143,7 +1113,6 @@ impl State {
     pub fn query_edited(&mut self, tx: &mut Tx) {
         self.brain.edited(tx.clock());
         self.dossier_request = None;
-        self.edit_article_search(&self.brain.query.text.clone(), tx.clock());
         if self.brain.pending_at.is_some() {
             tx.wake_after(Duration::from_millis(200));
         }
@@ -1222,6 +1191,7 @@ impl State {
     pub(crate) fn close_search_category(&mut self) {
         if self.search_category.take() == Some(SearchCategory::Articles) {
             self.article_browse.reset();
+            return;
         }
         self.actor_catalog.reset();
         self.brain.highlighted = None;
@@ -1391,7 +1361,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_jobs(state, now, tx);
     if state.page == Page::Brain {
-        changed |= state.poll_article_search(now);
+        changed |= state.poll_article_browse();
     }
     if state.page == Page::Workstation
         && !state.fixture
@@ -1541,6 +1511,12 @@ pub(crate) fn surface_transition(reduced_motion: bool, mut transition: Transitio
     ))
 }
 
+pub(crate) fn workspace_header_bottom(cx: &Cx<State>) -> f32 {
+    cx.layout_with("route-tabs-bar", |rect| rect[1] + rect[3])
+        .or_else(|| cx.layout_with("toolbar", |rect| rect[1] + rect[3]))
+        .unwrap_or(TOOLBAR_HEIGHT)
+}
+
 /// Shared view used unchanged by the production executable and native fixture example.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let preferences = state
@@ -1654,15 +1630,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             state.assistant.preference.placement(room)
         })
     };
-    let toolbar = workstation_toolbar(
-        state,
-        cx,
-        &kit,
-        preferences,
-        assistant_placement,
-        inbox_limits_assistant,
-    );
-
     let any_busy = state.connection.status == ConnectionStatus::Connecting
         || state.pairing.busy()
         || matches!(state.readiness, Load::Pending | Load::Loading)
@@ -1678,40 +1645,38 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    // At the wide-shell breakpoint an expanded sidebar can still leave too little
-    // space for the strip and its separate health indicator.
-    let show_route_tabs = shell_width.is_some_and(|width| width >= 860.0)
-        && main_width.is_some_and(|width| width >= 600.0);
+    // Leave room beside the centered tabs for the three metric icons and Inbox badge.
+    let route_status_density = main_width
+        .filter(|width| {
+            *width >= 600.0
+                && shell_width.is_some_and(|width| width >= 860.0)
+                && state.connected()
+                && !state.setup_gateway
+        })
+        .map(TelemetryDensity::for_route_width);
+    let toolbar = workstation_toolbar(
+        state,
+        &kit,
+        preferences,
+        assistant_placement,
+        inbox_limits_assistant,
+        route_status_density.is_none(),
+    );
     let mut route_tabs_band: Option<El> = None;
     if !state.setup_gateway && state.connected() {
-        // Connection health never changes with request activity. A reserved slot holds a small
-        // spinner while any read is in flight, so the pill and the bar keep their size.
-        let activity = if any_busy {
-            rune_kit::Spinner::new()
-                .size(13.0)
-                .color(theme::hex(theme::TEXT_MUTED))
-                .build(&kit)
-        } else {
-            rune::el()
+        let activity_slot = || {
+            rune::row()
+                .key("activity-slot")
+                .w(13.0)
+                .h(13.0)
+                .a11y_hidden()
+                .children(any_busy.then(|| {
+                    rune_kit::Spinner::new()
+                        .size(13.0)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                        .build(&kit)
+                }))
         };
-        let connection = rune::row()
-            .key("connection-health")
-            .gap(10.0)
-            .center_y()
-            .child(
-                rune::row()
-                    .key("activity-slot")
-                    .w(13.0)
-                    .h(13.0)
-                    .a11y_hidden()
-                    .child(activity),
-            )
-            .child(ui_components::status_pill(
-                "Online",
-                None,
-                connection_tone,
-                &kit,
-            ));
 
         let scope = || {
             let label = if state.page.is_backend() {
@@ -1726,7 +1691,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_accent)
         };
-        if show_route_tabs {
+        if let Some(density) = route_status_density {
             // The navigation band spans the workspace and docks. Keep route-specific scope
             // inside the page so either rail can resize without moving the destination buttons.
             route_tabs_band = Some(
@@ -1742,7 +1707,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                             .center_y()
                             .child(floating_route_tabs(state, &kit, preferences)),
                     )
-                    .child(connection.pin(None, Some(0.0), Some(20.0), Some(0.0))),
+                    .child(
+                        rune::row()
+                            .pin(Some(20.0), Some(0.0), None, Some(0.0))
+                            .center_y()
+                            .child(activity_slot()),
+                    )
+                    .child(
+                        workstation_status_controls(state, &kit, preferences, density).pin(
+                            None,
+                            Some(0.0),
+                            Some(12.0),
+                            Some(0.0),
+                        ),
+                    ),
             );
             if state.page != Page::Workstation {
                 content = content.child(
@@ -1766,7 +1744,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .center_y()
                 .child(scope())
                 .child(rune::spacer())
-                .child(connection);
+                .child(activity_slot())
+                .child(ui_components::status_pill(
+                    "Online",
+                    None,
+                    connection_tone,
+                    &kit,
+                ));
             content = content.child(
                 material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
             );
@@ -1832,24 +1816,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .child(content);
-    if !state.assistant.enabled
-        && state.connected()
-        && !state.setup_gateway
-        && !matches!(state.page, Page::Tools | Page::Vault | Page::Workstation)
-        && workspace_room.is_some_and(|room| room >= 1120.0)
-    {
-        workspace_body =
-            workspace_body.child(context_rail(state, &kit, connection_tone, preferences));
-    }
     match assistant_placement {
         crate::assistant::Placement::Docked => {
             workspace_body = workspace_body.child(crate::assistant::dock(state, &kit, preferences));
         }
         crate::assistant::Placement::Overlay => {
-            // Float the dock over the workspace while keeping the toolbar reachable.
-            let toolbar_bottom = cx
-                .layout_with("toolbar", |rect| rect[1] + rect[3])
-                .unwrap_or(TOOLBAR_HEIGHT);
+            // Float the dock below the shell controls.
+            let header_bottom = workspace_header_bottom(cx);
             layers.push(
                 rune::row()
                     .key("assistant-overlay")
@@ -1858,7 +1831,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     } else {
                         Transition::identity()
                     })
-                    .pin(Some(0.0), Some(toolbar_bottom), Some(0.0), Some(0.0))
+                    .pin(Some(0.0), Some(header_bottom), Some(0.0), Some(0.0))
                     .child(
                         rune::el()
                             .key("assistant-scrim")
@@ -1974,18 +1947,13 @@ fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
 
 fn workstation_toolbar(
     state: &State,
-    cx: &Cx<State>,
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
     inbox_limits_assistant: bool,
+    show_status_controls: bool,
 ) -> Toolbar {
     let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
-    let bell_width = if state.inbox.unread() == 0 {
-        38.0
-    } else {
-        66.0
-    };
     let mut trailing = rune::row().gap(6.0).center_y();
     if show_assistant {
         let toggle = if inbox_limits_assistant {
@@ -2005,21 +1973,60 @@ fn workstation_toolbar(
         };
         trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
-    if state.connected() {
-        // Leave room for the other controls and native window chrome in narrow bands.
-        let compact = cx.layout_size("toolbar").is_none_or(|size| size[0] < 420.0);
-        let width = if compact { 76.0 } else { 244.0 };
-        trailing = trailing.child(material::glass(
-            toolbar_telemetry(state, kit, compact).w(width),
-            GlassSurface::Control,
-            preferences,
-        ));
-    }
-    Toolbar::new()
-        .trailing(trailing.child(crate::inbox::toolbar_item(state, kit, preferences).w(bell_width)))
+    Toolbar::new().trailing(trailing.children(
+        show_status_controls.then(|| {
+            workstation_status_controls(state, kit, preferences, TelemetryDensity::Labeled)
+        }),
+    ))
 }
 
-fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
+#[derive(Clone, Copy)]
+enum TelemetryDensity {
+    Labeled,
+    Values,
+    Icons,
+}
+
+impl TelemetryDensity {
+    fn for_route_width(width: f32) -> Self {
+        // Leave space around the centered tabs, including the widest Inbox badge.
+        if width >= 980.0 {
+            Self::Labeled
+        } else if width >= 812.0 {
+            Self::Values
+        } else {
+            Self::Icons
+        }
+    }
+}
+
+fn workstation_status_controls(
+    state: &State,
+    kit: &rune_kit::Kit,
+    preferences: ViewPreferences,
+    density: TelemetryDensity,
+) -> El {
+    let band = rune::row()
+        .key("workstation-status-controls")
+        .gap(6.0)
+        .center_y();
+    let telemetry = state.connected().then(|| {
+        material::glass(
+            toolbar_telemetry(state, kit, density),
+            GlassSurface::Control,
+            preferences,
+        )
+    });
+    let bell_width = if state.inbox.unread() == 0 {
+        38.0
+    } else {
+        66.0
+    };
+    band.children(telemetry)
+        .child(crate::inbox::bell(state, kit, preferences).w(bell_width))
+}
+
+fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, density: TelemetryDensity) -> El {
     let readings = state.host_resource_readings();
     let [cpu, memory, disk] = readings;
     let samples = [
@@ -2039,21 +2046,12 @@ fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
         || description.clone(),
         |notice| format!("{description}. {notice}"),
     );
-    let badge = |key: &str, icon, label: String, color| {
-        rune::row()
-            .key(key)
-            .gap(4.0)
-            .center_y()
-            .a11y_hidden()
-            .child(rune::icon(icon, 12.0).color(color))
-            .child(
-                rune::text(label)
-                    .key(format!("{key}-value"))
-                    .font(kit.ty.small_medium)
-                    .color(color),
-            )
+    let (width, padding, gap) = match density {
+        TelemetryDensity::Labeled => (244.0, 8.0, 9.0),
+        TelemetryDensity::Values => (164.0, 8.0, 7.0),
+        TelemetryDensity::Icons => (60.0, 7.0, 5.0),
     };
-    let mut strip = rune::row()
+    rune::row()
         .key("toolbar-telemetry")
         .label(description)
         .description(crate::workstation_dashboard::host_pressure_description(
@@ -2061,49 +2059,36 @@ fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
         ))
         .help(help)
         .role("group")
+        .w(width)
         .h(28.0)
-        .px(8.0)
-        .gap(9.0)
+        .px(padding)
+        .gap(gap)
         .center_y()
         .motion(Spring::NONE)
-        .radius(999.0);
-    if compact {
-        let busiest = samples
-            .into_iter()
-            .filter_map(|(_, icon, reading)| reading.value.map(|value| (icon, reading, value)))
-            .max_by(|(_, _, left), (_, _, right)| left.total_cmp(right));
-        let (icon, reading) = busiest.map_or((&icons::WORKSTATION, cpu), |(icon, reading, _)| {
-            (icon, reading)
-        });
-        strip.child(badge(
-            "telemetry-summary",
-            icon,
-            reading.percentage(),
-            reading.color(),
-        ))
-    } else {
-        for (name, icon, reading) in samples {
-            strip = strip.child(badge(
-                name,
-                icon,
-                format!("{name} {}", reading.percentage()),
-                reading.color(),
-            ));
-        }
-        strip
-    }
+        .radius(999.0)
+        .children(samples.into_iter().map(|(key, icon, reading)| {
+            let label = match density {
+                TelemetryDensity::Labeled => Some(format!("{key} {}", reading.percentage())),
+                TelemetryDensity::Values => Some(reading.percentage()),
+                TelemetryDensity::Icons => None,
+            };
+            let color = reading.color();
+            rune::row()
+                .key(key)
+                .gap(4.0)
+                .center_y()
+                .a11y_hidden()
+                .child(rune::icon(icon, 12.0).color(color))
+                .children(label.map(|label| {
+                    rune::text(label)
+                        .key(format!("{key}-value"))
+                        .font(kit.ty.small_medium)
+                        .color(color)
+                }))
+        }))
 }
 
 fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
-    const DESTINATIONS: [(&str, Page); 6] = [
-        ("Status", Page::Workstation),
-        ("Data", Page::Brain),
-        ("Tool Box", Page::Tools),
-        ("Vault", Page::Vault),
-        ("Roles", Page::Models),
-        ("Jobs & Logs", Page::Jobs),
-    ];
-
     let mut pill = rune::row()
         .key("floating-route-tabs")
         .role("navigation")
@@ -2114,16 +2099,9 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
         .center_y()
         .radius(12.0);
 
-    for (label, page) in DESTINATIONS {
-        let active = !state.setup_gateway
-            && if page == Page::Workstation {
-                matches!(
-                    state.page,
-                    Page::Workstation | Page::Profile | Page::Workspaces
-                )
-            } else {
-                state.page == page
-            };
+    for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
+        let label = page.title();
+        let active = state.page == page;
         let tab = rune::row()
             .key(format!("top-tab-{}", page.key()))
             .role("button")
@@ -2280,114 +2258,6 @@ fn compact_icon_rail(
             .on_press(State::open_workstation_settings)
             .key("open-workstation-settings"),
     )
-}
-
-fn context_rail(
-    state: &State,
-    kit: &rune_kit::Kit,
-    connection_tone: StatusTone,
-    preferences: ViewPreferences,
-) -> El {
-    let page = state.page;
-    let scope = if page.is_backend() {
-        "Shared backend resources"
-    } else {
-        "Registered workstation activity"
-    };
-    let working = sidebar_row_status(state, page).is_some();
-    let mut activity = rune::col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            rune::text("ACTIVITY")
-                .font(kit.ty.text_xsmall_medium)
-                .color(kit.c.text_faint),
-        )
-        .child(ui_components::status_pill(
-            if working { "Working" } else { "Ready" },
-            None,
-            if working {
-                StatusTone::Accent
-            } else {
-                connection_tone
-            },
-            kit,
-        ));
-    if let Some(count) = sidebar_row_badge(state, page) {
-        let count_num = count.parse::<usize>().unwrap_or(0);
-        let records = if page == Page::Jobs {
-            if count_num == 1 {
-                "1 job in progress".to_owned()
-            } else {
-                format!("{count} jobs in progress")
-            }
-        } else if count_num == 1 {
-            "1 visible record".to_owned()
-        } else {
-            format!("{count} visible records")
-        };
-        activity = activity.child(
-            rune::text(records)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        );
-    }
-    let rail = rune::col()
-        .key("context-rail")
-        .transition(Transition::none())
-        .w(236.0)
-        .h_full()
-        .px(14.0)
-        .py(18.0)
-        .gap(18.0)
-        .child(
-            rune::col()
-                .w_full()
-                .gap(9.0)
-                .child(
-                    rune::text("OVERVIEW")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(kit.c.text_faint),
-                )
-                .child(
-                    rune::text(page.title())
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    rune::text(page.summary_hint())
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .child(
-            rune::col()
-                .w_full()
-                .pt(14.0)
-                .gap(8.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-                .child(
-                    rune::text("SCOPE")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(kit.c.text_faint),
-                )
-                .child(
-                    rune::text(scope)
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .child(
-            activity
-                .pt(14.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE)),
-        );
-    material::glass(rail, GlassSurface::Chrome, preferences)
-        .backdrop_blur(0.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
 }
 
 fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {

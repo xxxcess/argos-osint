@@ -99,7 +99,7 @@ The live turn store keeps up to 16 turns per registration for 15 minutes. Reusab
 
 ### Jobs and Inbox triage
 
-In Inbox, **View status** on a readiness notification opens the current check. **Open Job Logs** on a job notification opens the selected job and its log view in **Jobs & Logs**. Navigation uses the ordinary destination authorization.
+In Inbox, **View status** on a readiness notification opens the current check. **Open Job Logs** on a job notification opens the selected job and its log view in **Jobs**. Navigation uses the ordinary destination authorization.
 
 The native Inbox retains notifications for jobs it observes running or failing. They return when the same registered workstation reconnects to that backend. Select the **X** in a notification’s action area to delete that saved notification permanently.
 

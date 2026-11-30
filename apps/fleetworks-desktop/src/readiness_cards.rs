@@ -450,7 +450,7 @@ fn workstation_row_action(state: &State, row: &StatusCheckRow<'_>, kit: &Kit) ->
             )
         }
         ReadinessCheckId::Jobs if row.status == CheckStatus::Ready && can_read_jobs => Some(
-            row_icon(&icons::JOBS, "Open Jobs & Logs")
+            row_icon(&icons::JOBS, "Open Jobs")
                 .on_press(|state: &mut State| {
                     if state.registration.context.is_some()
                         && state.permission(Permission::ReadWorkstationActivity)

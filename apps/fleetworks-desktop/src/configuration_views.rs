@@ -30,7 +30,7 @@ fn model_choice(
         .label(label)
         .placeholder(label)
         .width(260.0)
-        .current(current)
+        .current(current.filter(|value| !value.is_empty()))
         .open(state.configuration.model_picker.as_deref() == Some(key))
         .disabled(options.is_empty() || !state.permission(Permission::ManageConfiguration))
         .on_toggle(move |state: &mut State| {

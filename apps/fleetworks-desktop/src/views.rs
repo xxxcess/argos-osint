@@ -38,7 +38,6 @@ use crate::material::MetalFinish;
 use crate::orbit;
 use crate::pairing::PairingFailure;
 use crate::pairing::PairingStage;
-use crate::search_articles::ArticleList;
 use crate::search_catalog::SearchCategory;
 use crate::theme;
 use crate::theme::StatusTone;
@@ -1300,35 +1299,30 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     let modules = [
         (
             "workstation-module-brain",
-            "Data",
             "Actors & articles".to_owned(),
             kit.c.text_muted,
             Page::Brain,
         ),
         (
-            "workstation-module-tools",
-            "Tool Box",
-            "Backend tools & modules".to_owned(),
-            kit.c.text_muted,
-            Page::Tools,
-        ),
-        (
             "workstation-module-vault",
-            "Vault",
             "Provider keys & secrets".to_owned(),
             kit.c.text_muted,
             Page::Vault,
         ),
         (
             "workstation-module-models",
-            "Roles",
             "Model routing & profiles".to_owned(),
             kit.c.text_muted,
             Page::Models,
         ),
         (
+            "workstation-module-tools",
+            "Backend tools & modules".to_owned(),
+            kit.c.text_muted,
+            Page::Tools,
+        ),
+        (
             "workstation-module-jobs",
-            "Jobs & Logs",
             jobs_subtitle,
             jobs_subtitle_color,
             Page::Jobs,
@@ -1336,7 +1330,8 @@ fn workstation_hub(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
     ];
 
     let mut module_list = rune::col().w_full().radius(12.0).clip_rounded(12.0);
-    for (index, (key, title, subtitle, subtitle_color, page)) in modules.into_iter().enumerate() {
+    for (index, (key, subtitle, subtitle_color, page)) in modules.into_iter().enumerate() {
+        let title = page.title();
         if index > 0 {
             module_list = module_list.child(
                 rune::el()
@@ -1739,9 +1734,7 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             .build(kit, preferences, None);
         let records = match category {
             SearchCategory::Actors => actor_catalog_records(state, preferences, kit),
-            SearchCategory::Articles => {
-                article_records(state, ArticleList::Browse, preferences, kit)
-            }
+            SearchCategory::Articles => article_records(state, preferences, kit),
         };
         let body = rune::col()
             .child(
@@ -1769,8 +1762,8 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     }
 
     let search = TextInput::new(&state.brain.query)
-        .label("Search")
-        .placeholder("Search actors and articles")
+        .label("Search actors")
+        .placeholder("Search actors")
         .width(None)
         .on_edit(|state: &mut State| &mut state.brain.query)
         .on_change(|state: &mut State, tx| state.query_edited(tx))
@@ -1782,7 +1775,6 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         ActionButton::new("Browse by date")
             .key(ARTICLE_BROWSE_TRIGGER)
             .on_press_tx(|state: &mut State, tx| {
-                state.close_search_category();
                 state.search_category = Some(SearchCategory::Articles);
                 state.browse_articles();
                 tx.focus("search-back", tx.focus_visible());
@@ -1810,20 +1802,6 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .gap(8.0)
                 .child(heading("Actors", kit).role("heading"))
                 .child(actor_search_results(state, preferences, kit)),
-        );
-    }
-    if !matches!(state.search_articles.status, Load::Idle) {
-        results = results.child(
-            rune::col()
-                .w_full()
-                .gap(8.0)
-                .child(heading("Articles", kit).role("heading"))
-                .child(article_records(
-                    state,
-                    ArticleList::Search,
-                    preferences,
-                    kit,
-                )),
         );
     }
     let offset = Rc::clone(&state.brain.results_scroll);
@@ -2069,23 +2047,18 @@ fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit)
     list
 }
 
-fn article_records(
-    state: &State,
-    source: ArticleList,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let articles = state.article_list(source);
-    let browse = source == ArticleList::Browse;
-    let mut list = rune::col().w_full().gap(8.0);
-    if browse {
-        let day = TextInput::new(&state.article_browse_day)
-            .label("Article date (UTC)")
-            .placeholder("YYYY-MM-DD")
-            .on_edit(|state: &mut State| &mut state.article_browse_day)
-            .on_submit(|state: &mut State, _| state.browse_articles())
-            .build(kit);
-        list = list.child(
+fn article_records(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let articles = &state.article_browse;
+    let day = TextInput::new(&articles.day)
+        .label("Article date (UTC)")
+        .placeholder("YYYY-MM-DD")
+        .on_edit(|state: &mut State| &mut state.article_browse.day)
+        .on_submit(|state: &mut State, _| state.browse_articles())
+        .build(kit);
+    let mut list = rune::col()
+        .w_full()
+        .gap(8.0)
+        .child(
             rune::row()
                 .gap(8.0)
                 .center_y()
@@ -2097,15 +2070,12 @@ fn article_records(
                         .on_press(State::browse_articles)
                         .build(kit, preferences, None),
                 ),
-        );
-    }
-    if browse {
-        list = list.children(
+        )
+        .children(
             articles
                 .applied_day()
                 .map(|day| quiet(format!("UTC date · {day}"), kit)),
         );
-    }
     match &articles.status {
         Load::Idle => {}
         Load::Pending | Load::Loading => {
@@ -2146,20 +2116,13 @@ fn article_records(
                 ActionButton::new("Retry articles")
                     .disabled(!articles.can_retry())
                     .finish(MetalFinish::Gunmetal)
-                    .on_press(move |state: &mut State| state.retry_articles(source))
+                    .on_press(State::retry_articles)
                     .build(kit, preferences, None),
             );
         }
         Load::Ready(results) => {
             if results.rows.is_empty() {
-                return list.child(quiet(
-                    if browse {
-                        "No articles for this date."
-                    } else {
-                        "No matching articles."
-                    },
-                    kit,
-                ));
+                return list.child(quiet("No articles for this date.", kit));
             }
             for article in &results.rows {
                 let mut entry = rune::col()
@@ -2182,10 +2145,7 @@ fn article_records(
             if let Some(error) = articles.tail_error() {
                 list = list.child(line(error, kit).role("alert"));
             } else if results.truncated {
-                list = list.child(quiet(
-                    "Article results are bounded. Narrow the search to see other matches.",
-                    kit,
-                ));
+                list = list.child(quiet("Article results are bounded for this date.", kit));
             }
             if articles.tail_loading()
                 || articles.can_load_more()
@@ -2201,12 +2161,11 @@ fn article_records(
                     .finish(MetalFinish::Gunmetal)
                     .busy(articles.tail_loading())
                     .disabled(articles.tail_loading())
-                    .on_press(move |state: &mut State| state.load_more_articles(source))
+                    .on_press(State::load_more_articles)
                     .build(kit, preferences, None),
                 );
             }
-            if browse
-                && articles.can_load_more()
+            if articles.can_load_more()
                 && articles.tail_error().is_none()
                 && !articles.tail_loading()
             {
@@ -2220,7 +2179,7 @@ fn article_records(
                                 && state.search_category == Some(SearchCategory::Articles)
                                 && state.article_browse.tail_error().is_none()
                             {
-                                state.load_more_articles(ArticleList::Browse);
+                                state.load_more_articles();
                             }
                         }),
                 );
@@ -2425,6 +2384,10 @@ mod tests {
     use fleetworks_contracts::pairing::PairingChallenge;
     use fleetworks_contracts::readiness::ReadinessCheckId;
     use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::search::ActorSearchHit;
+    use fleetworks_contracts::search::ActorSearchResponse;
+    use fleetworks_contracts::search::IndexState;
+    use fleetworks_contracts::search::IndexStatus;
     use rune::Env;
     use rune::Key;
     use rune::KeyEvent;
@@ -2437,6 +2400,7 @@ mod tests {
     use crate::app::Page;
     use crate::app::SeedStage;
     use crate::app::State;
+    use crate::brain::ActorDossier;
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;
     use crate::search_catalog::SearchCategory;
@@ -2444,6 +2408,7 @@ mod tests {
     use super::ACTOR_CATALOG_TRIGGER;
     use super::ACTOR_SEARCH;
     use super::ARTICLE_BROWSE_TRIGGER;
+    use super::DATA_RESULTS;
 
     fn runtime(page: Page, setup: bool, size: (f32, f32)) -> Runtime<State> {
         let mut state = State::fixture();
@@ -2462,11 +2427,25 @@ mod tests {
         runtime
     }
 
+    fn press_data_key(runtime: &mut Runtime<State>, key: Key) {
+        runtime.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.02);
+    }
+
+    fn data_key_focused(runtime: &Runtime<State>, key: &str) -> bool {
+        runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(key) && element.focused && element.focus_visible
+        })
+    }
+
     #[test]
     fn data_browses_by_date_from_an_empty_query_with_the_keyboard() {
         let mut state = crate::tests::registered_fixture();
         state.page = Page::Brain;
-        state.article_browse_day.replace_text("2026-11-01");
+        state.article_browse.day.replace_text("2026-11-01");
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -2476,31 +2455,23 @@ mod tests {
                 scale: 1.0,
             },
         );
-        runtime.reduced_motion = true;
+        runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         assert!(runtime.find(ACTOR_SEARCH).is_some());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("input")
+                && element.label.as_deref() == Some("Search actors")
+        }));
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
         assert!(runtime.find("search-category-articles").is_none());
         assert!(runtime.state.brain.query.text.is_empty());
 
         runtime.update(|_, tx| tx.focus(ACTOR_SEARCH, true));
         runtime.frame(0.02);
-        let press = |runtime: &mut Runtime<State>, key| {
-            runtime.key(KeyEvent {
-                key,
-                mods: Mods::default(),
-            });
-            runtime.frame(0.02);
-        };
-        press(&mut runtime, Key::Tab);
-        press(&mut runtime, Key::Tab);
-        let browse_focused = |runtime: &Runtime<State>| {
-            runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some(ARTICLE_BROWSE_TRIGGER) && element.focused
-            })
-        };
-        assert!(browse_focused(&runtime));
-        press(&mut runtime, Key::Text(" ".into()));
+        press_data_key(&mut runtime, Key::Tab);
+        press_data_key(&mut runtime, Key::Tab);
+        assert!(data_key_focused(&runtime, ARTICLE_BROWSE_TRIGGER));
+        press_data_key(&mut runtime, Key::Text(" ".into()));
         assert_eq!(
             runtime.state.search_category,
             Some(SearchCategory::Articles)
@@ -2509,10 +2480,103 @@ mod tests {
             runtime.state.article_browse.applied_day(),
             Some("2026-11-01")
         );
-        press(&mut runtime, Key::Text(" ".into()));
+        assert!(data_key_focused(&runtime, "search-back"));
+        press_data_key(&mut runtime, Key::Text(" ".into()));
         assert_eq!(runtime.state.search_category, None);
-        assert!(browse_focused(&runtime));
+        assert!(data_key_focused(&runtime, ARTICLE_BROWSE_TRIGGER));
         assert!(runtime.state.brain.query.text.is_empty());
+    }
+
+    #[test]
+    fn data_date_browse_round_trip_preserves_the_scrolled_actor_dossier() {
+        const ACTOR_INDEX: usize = 12;
+        const ACTOR_ID: &str = "dispatch-12";
+        const ACTOR_KEY: &str = "actor-hit-dispatch-12";
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
+        state.brain.query.replace_text("dispatch");
+        state.article_browse.day.replace_text("2026-11-27");
+        let mut index = IndexStatus::unknown("2026-11-27T12:00:00Z".into());
+        index.state = IndexState::Ready;
+        let rows = (0..24)
+            .map(|number| {
+                ActorSearchHit::new(
+                    format!("dispatch-{number}"),
+                    format!("Dispatch Office {number}"),
+                    1,
+                    "test-generation".into(),
+                )
+            })
+            .collect();
+        state.brain.results = Load::Ready(ActorSearchResponse::new(rows, index));
+        state.toggle_actor(ACTOR_INDEX);
+        state.brain.complete_dossier(
+            state.brain.detail_revision,
+            Ok(ActorDossier {
+                id: ACTOR_ID.into(),
+                display_name: "Dispatch Office 12".into(),
+                subtype: "Organization".into(),
+                identity_state: "active".into(),
+                description: None,
+                aliases: Vec::new(),
+                metadata: Vec::new(),
+                claims: Vec::new(),
+                briefs: Vec::new(),
+                inferences: Vec::new(),
+                gaps: Vec::new(),
+                truncated: false,
+            }),
+        );
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.update(|_, tx| {
+            tx.scroll_center_in_instant(DATA_RESULTS, ACTOR_KEY);
+            tx.focus(ARTICLE_BROWSE_TRIGGER, true);
+        });
+        runtime.frame(0.02);
+        let expanded_row = |runtime: &Runtime<State>| {
+            let row = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(ACTOR_KEY))
+                .expect("selected actor result");
+            assert!(row.visible[3] > 0.0);
+            assert_eq!(row.expanded, Some(true));
+            assert!(runtime.find("dossier-name").is_some());
+            row
+        };
+        let before = expanded_row(&runtime);
+        assert!(before.scrolled[1] > 100.0);
+
+        press_data_key(&mut runtime, Key::Text(" ".into()));
+        assert_eq!(
+            runtime.state.search_category,
+            Some(SearchCategory::Articles)
+        );
+        assert!(data_key_focused(&runtime, "search-back"));
+        assert!(runtime.find(DATA_RESULTS).is_none());
+        press_data_key(&mut runtime, Key::Text(" ".into()));
+
+        assert_eq!(runtime.state.search_category, None);
+        assert_eq!(runtime.state.brain.query.text, "dispatch");
+        assert_eq!(
+            runtime.state.brain.selected_actor.as_deref(),
+            Some(ACTOR_ID)
+        );
+        assert_eq!(runtime.state.brain.highlighted, Some(ACTOR_INDEX));
+        assert!(data_key_focused(&runtime, ARTICLE_BROWSE_TRIGGER));
+        let after = expanded_row(&runtime);
+        assert!((after.scrolled[1] - before.scrolled[1]).abs() < 0.5);
+        assert!((after.rect[1] - before.rect[1]).abs() < 0.5);
     }
 
     #[test]

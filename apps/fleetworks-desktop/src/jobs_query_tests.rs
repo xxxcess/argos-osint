@@ -1134,7 +1134,7 @@ fn workstation_jobs_status_action_opens_the_jobs_tab() {
         .find(|element| element.key.as_deref() == Some(ACTION) && !element.exiting)
         .expect("Jobs status action");
     assert_eq!(action.role, "button");
-    assert_eq!(action.label.as_deref(), Some("Open Jobs & Logs"));
+    assert_eq!(action.label.as_deref(), Some("Open Jobs"));
     assert_eq!(action.visible, action.rect);
     assert!(action.focused);
     runtime.key(rune::KeyEvent {
@@ -1227,7 +1227,7 @@ async fn actor_reindex_is_listed_and_updates_the_jobs_badge_from_workstation() {
         runtime.frame((2 * step + 1) as f64 / 60.0);
         assert!(
             runtime.find("activity-job-fixture-job-1").is_some(),
-            "tracked actor reindex must be present in Jobs & Logs for {job_state}",
+            "tracked actor reindex must be present in Jobs for {job_state}",
         );
         assert!(runtime
             .accessibility_json()

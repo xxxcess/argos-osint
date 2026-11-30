@@ -1,6 +1,0 @@
-{
-  "events": [
-    { "t": 0.15, "type": "click", "key": "segment1" },
-    { "t": 0.45, "type": "click", "key": "account-key-edit-synthetic-account" }
-  ]
-}

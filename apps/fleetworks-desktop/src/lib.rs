@@ -7,6 +7,7 @@
 pub mod accessibility;
 mod activity_triage;
 pub mod app;
+mod article_browse;
 pub mod assistant;
 pub mod backend;
 mod backend_views;
@@ -42,7 +43,6 @@ pub mod rebind;
 pub mod registration;
 mod resource_settings;
 mod rock;
-pub mod search_articles;
 mod search_catalog;
 pub mod startup;
 mod startup_checks;

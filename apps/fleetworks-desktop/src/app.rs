@@ -1353,7 +1353,6 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(2));
     }
     changed |= poll_jobs(state, now, tx);
-    if state.page == Page::Brain {}
     if state.page == Page::Workstation
         && !state.fixture
         && state.connected()

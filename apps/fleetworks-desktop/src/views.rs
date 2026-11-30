@@ -1711,6 +1711,10 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
         .child(rune::col().key(bar_key).w_frac(0.5).child(search))
 }
 
+const ACTOR_SEARCH: &str = "actor-search";
+const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
+const ARTICLE_BROWSE_TRIGGER: &str = "search-articles-browse";
+
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
@@ -1722,8 +1726,18 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
             .finish(MetalFinish::Gunmetal)
             .on_press_tx(move |state: &mut State, tx| {
                 state.close_search_category();
+                let trigger = match category {
+                    SearchCategory::Actors => ACTOR_CATALOG_TRIGGER,
+                    SearchCategory::Articles
+                        if matches!(state.search_articles.status, Load::Idle) =>
+                    {
+                        ACTOR_SEARCH
+                    }
+                    SearchCategory::Articles => ARTICLE_BROWSE_TRIGGER,
+                };
                 tx.wake_after(std::time::Duration::from_millis(200));
-                tx.focus(search_category_key(category), tx.focus_visible());
+                tx.focus(trigger, tx.focus_visible());
+                tx.scroll_into_view(trigger);
             })
             .build(kit, preferences, None);
         let records = match category {
@@ -1764,18 +1778,8 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_key(|state: &mut State, event, tx| state.search_key(event, tx.key_repeat()))
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
-        .key("actor-search");
-    let mut landing = search_landing(search, "search-landing-bar").child(
-        rune::row()
-            .gap(20.0)
-            .justify_center()
-            .child(category_avatar(SearchCategory::Actors, &icons::BRAIN, kit))
-            .child(category_avatar(
-                SearchCategory::Articles,
-                &icons::SOURCES,
-                kit,
-            )),
-    );
+        .key(ACTOR_SEARCH);
+    let mut landing = search_landing(search, "search-landing-bar").child(actor_catalog_avatar(kit));
     if !matches!(state.brain.results, Load::Idle) {
         landing = landing.child(
             rune::col()
@@ -1786,11 +1790,27 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         );
     }
     if !matches!(state.search_articles.status, Load::Idle) {
+        let browse = ActionButton::new("Browse by date")
+            .key(ARTICLE_BROWSE_TRIGGER)
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(|state: &mut State, tx| {
+                state.close_search_category();
+                state.search_category = Some(SearchCategory::Articles);
+                state.browse_articles();
+                tx.focus("search-back", tx.focus_visible());
+            })
+            .build(kit, preferences, None);
         landing = landing.child(
             rune::col()
                 .w_full()
                 .gap(8.0)
-                .child(heading("Articles", kit).role("heading"))
+                .child(
+                    rune::row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(heading("Articles", kit).role("heading").grow(1.0))
+                        .child(browse),
+                )
                 .child(article_records(state, false, preferences, kit)),
         );
     }
@@ -1804,19 +1824,11 @@ fn search_category_title(category: SearchCategory) -> &'static str {
     }
 }
 
-fn search_category_key(category: SearchCategory) -> &'static str {
-    match category {
-        SearchCategory::Actors => "search-category-actors",
-        SearchCategory::Articles => "search-category-articles",
-    }
-}
-
-fn category_avatar(category: SearchCategory, icon: &'static rune::Icon, kit: &Kit) -> El {
-    let title = search_category_title(category);
+fn actor_catalog_avatar(kit: &Kit) -> El {
     rune::col()
-        .key(search_category_key(category))
+        .key(ACTOR_CATALOG_TRIGGER)
         .role("button")
-        .label(title)
+        .label("Actors")
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .items_center()
@@ -1833,19 +1845,16 @@ fn category_avatar(category: SearchCategory, icon: &'static rune::Icon, kit: &Ki
                 .fill(kit.c.layer_01)
                 .border(1.0, StatusTone::Accent.border())
                 .child(
-                    rune::icon(icon, 20.0)
+                    rune::icon(&icons::BRAIN, 20.0)
                         .color(StatusTone::Accent.fg())
                         .a11y_hidden(),
                 ),
         )
-        .child(heading(title, kit).a11y_hidden())
-        .on_press_tx(move |state: &mut State, tx| {
+        .child(heading("Actors", kit).a11y_hidden())
+        .on_press_tx(|state: &mut State, tx| {
             state.close_search_category();
-            state.search_category = Some(category);
-            match category {
-                SearchCategory::Actors => state.load_actor_catalog(),
-                SearchCategory::Articles => state.browse_articles(),
-            }
+            state.search_category = Some(SearchCategory::Actors);
+            state.load_actor_catalog();
             tx.focus("search-back", tx.focus_visible());
         })
 }
@@ -2403,6 +2412,13 @@ mod tests {
     use crate::app::State;
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;
+    use crate::search_articles::ArticleResults;
+    use crate::search_articles::ArticleRow;
+    use crate::search_catalog::SearchCategory;
+
+    use super::ACTOR_CATALOG_TRIGGER;
+    use super::ACTOR_SEARCH;
+    use super::ARTICLE_BROWSE_TRIGGER;
 
     fn runtime(page: Page, setup: bool, size: (f32, f32)) -> Runtime<State> {
         let mut state = State::fixture();
@@ -2419,6 +2435,69 @@ mod tests {
         );
         runtime.frame(0.0);
         runtime
+    }
+
+    #[test]
+    fn data_shows_article_browse_with_search_results_and_restores_focus() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        runtime.frame(0.0);
+        assert!(runtime.find(ACTOR_SEARCH).is_some());
+        assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
+        assert!(runtime.find("search-category-articles").is_none());
+        assert!(runtime.find(ARTICLE_BROWSE_TRIGGER).is_none());
+
+        runtime.update(|state, tx| {
+            state.brain.query.replace_text("Synthetic dispatch");
+            state.search_articles.browse_day.replace_text("2026-11-01");
+            state.search_articles.status = Load::Ready(ArticleResults {
+                rows: vec![ArticleRow {
+                    id: "dispatch".into(),
+                    run_id: "fixture".into(),
+                    title: "Synthetic dispatch".into(),
+                    source_name: "Fixture".into(),
+                    published_at: "2026-11-01T12:00:00Z".into(),
+                    excerpt: None,
+                }],
+                truncated: false,
+            });
+            tx.focus(ARTICLE_BROWSE_TRIGGER, true);
+        });
+        runtime.frame(0.02);
+        assert!(runtime.find("search-article-fixture-dispatch").is_some());
+        assert!(runtime.find("search-category-articles").is_none());
+
+        let activate = |runtime: &mut Runtime<State>| {
+            runtime.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.02);
+        };
+        activate(&mut runtime);
+        assert_eq!(
+            runtime.state.search_category,
+            Some(SearchCategory::Articles)
+        );
+        assert_eq!(
+            runtime.state.search_articles.applied_day(),
+            Some("2026-11-01")
+        );
+        activate(&mut runtime);
+        assert_eq!(runtime.state.search_category, None);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(ARTICLE_BROWSE_TRIGGER) && element.focused
+        }));
     }
 
     #[test]

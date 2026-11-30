@@ -583,7 +583,7 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                     .build(kit, preferences, None),
             );
         return scroll(
-            material::glass_panel(draft, preferences),
+            distributed_setup_surface(draft, preferences),
             "gateway-setup-body",
         );
     }
@@ -596,6 +596,20 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         setup_gateway_content(state, kit, preferences, size),
         "gateway-setup-body",
     )
+}
+
+fn distributed_setup_surface(content: El, preferences: ViewPreferences) -> El {
+    if preferences.matte() {
+        material::glass_panel(content, preferences)
+    } else {
+        content
+            .fill(theme::hex(theme::SURFACE).alpha(0.56))
+            .border_gradient(
+                1.0,
+                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.07),
+                theme::hex(theme::BORDER_SUBTLE).alpha(0.48),
+            )
+    }
 }
 
 fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -734,9 +748,10 @@ fn setup_gateway_content(
             .build(kit)
             .key("gateway-origin");
 
-        let url_card = material::luminous_card(
+        let url_card = distributed_setup_surface(
             rune::col()
-                .padding(16.0)
+                .padding(24.0)
+                .radius(20.0)
                 .gap(10.0)
                 .child(ui_components::section_header(
                     &icons::SERVER,
@@ -751,15 +766,7 @@ fn setup_gateway_content(
                     kit,
                 ))
                 .child(origin),
-            if state.connected() {
-                StatusTone::Ok
-            } else {
-                StatusTone::Accent
-            },
-            false,
             preferences,
-            pointer_ref,
-            shadow_ref,
         )
         .key("gateway-url-card");
         let access = pairing_status(
@@ -796,9 +803,9 @@ fn pairing_status(
     kit: &Kit,
 ) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let mut body = rune::col()
-        .padding(16.0)
+        .padding(24.0)
+        .radius(20.0)
         .gap(12.0)
         .key("pairing-status-card")
         .child(
@@ -895,7 +902,7 @@ fn pairing_status(
                     preferences,
                     kit,
                 ))
-                .child(material::glass_panel(
+                .child(distributed_setup_surface(
                     rune::col()
                         .padding(12.0)
                         .gap(6.0)
@@ -1023,14 +1030,7 @@ fn pairing_status(
                 .build(kit, preferences, pointer_ref),
         );
     }
-    let card_tone = if state.connected() {
-        StatusTone::Ok
-    } else if matches!(state.pairing.stage, PairingStage::Failed(_)) {
-        StatusTone::Err
-    } else {
-        StatusTone::Accent
-    };
-    material::luminous_card(body, card_tone, false, preferences, pointer_ref, shadow_ref)
+    distributed_setup_surface(body, preferences)
 }
 
 fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -2332,6 +2332,40 @@ mod tests {
         runtime.frame(0.0);
         runtime.frame(1.0 / 60.0);
         runtime
+    }
+
+    #[test]
+    fn distributed_setup_cards_let_the_canvas_through_with_an_opaque_fallback() {
+        use crate::accessibility::FixtureAccessibility;
+
+        let mut runtime = pairing_runtime(PairingStage::Idle, (640.0, 480.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.02);
+        let card_keys = ["gateway-url-card", "pairing-status-card"];
+        let surfaces = |runtime: &Runtime<State>| {
+            let elements = runtime.elements();
+            card_keys.map(|key| {
+                let card = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .expect("setup card");
+                assert_eq!(card.opacity, 1.0);
+                (card.rect, card.fill.a)
+            })
+        };
+        let glass = surfaces(&runtime);
+        assert!(glass.iter().all(|(_, alpha)| *alpha > 0.0 && *alpha < 0.65));
+        let tree = runtime.accessibility_json();
+
+        runtime.update(|state, _| {
+            state.accessibility.fixture_override = Some(FixtureAccessibility {
+                reduced_transparency: true,
+                ..Default::default()
+            });
+        });
+        runtime.frame(0.5);
+        assert_eq!(surfaces(&runtime), glass.map(|(rect, _)| (rect, 1.0)));
+        assert_eq!(runtime.accessibility_json(), tree);
     }
 
     fn assert_setup_visible(runtime: &Runtime<State>, key: &str) {

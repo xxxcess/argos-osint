@@ -1847,9 +1847,15 @@ for (const width of [1440, 390]) {
     const navBox = await nav.boundingBox();
     const frame = page.locator("#intel-content-frame");
     const initialFrame = (await frame.boundingBox())!;
-    const trigger = page.getByRole("button", { name: "Background jobs" });
+    const trigger = statusBar.getByRole("button", {
+      name: "Background jobs",
+      exact: true,
+    });
     const jobs = page.getByRole("complementary", { name: "Background jobs" });
-    const close = jobs.getByRole("button", { name: "Close background jobs" });
+    const close = jobs.getByRole("button", {
+      name: "Close background jobs",
+      exact: true,
+    });
     await trigger.focus();
     await page.keyboard.press("Enter");
     await expect(close).toBeFocused();

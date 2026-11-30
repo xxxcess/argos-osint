@@ -4,6 +4,8 @@
 //! Membership alone never grants control. Audit receipts do not replace or
 //! rewrite immutable creator/request provenance.
 
+use std::time::Duration as Timeout;
+
 use chrono::Duration;
 use chrono::Utc;
 use fleetworks_contracts::context::RegisteredContext;
@@ -14,6 +16,7 @@ use sha2::Sha256;
 use surrealdb::types::SurrealValue;
 
 use super::connect_registry;
+use super::event_log;
 use super::job_context::InteractiveAdmission;
 use super::job_dispatch;
 use super::job_dispatch::SeedCancelSource;
@@ -802,20 +805,21 @@ pub async fn perform(
                         .await?;
                         "Cancelled before first execution"
                     };
-                    ("cancelled", message, 1)
+                    ("cancelled", message.to_owned(), 1)
                 }
                 Action::Stop if availability.can_stop => {
                     let tree = tree_in(&tx, admission, job_id, Action::Stop, false).await?;
                     if availability.stop_pauses {
-                        if !job_dispatch::pause_actor_seed_in(&tx, job_id, &head.task_id, now)
+                        let Some(message) =
+                            job_dispatch::pause_actor_seed_in(&tx, job_id, &head.task_id, now)
                             .await?
-                        {
+                        else {
                             return Err(abort("unsupported"));
-                        }
-                        ("paused", "Paused by user", 1)
+                        };
+                        ("paused", message, 1)
                     } else {
                         jobs::cancel_jobs_in(&tx, &tree.active_job_ids, &at).await?;
-                        ("cancelled", "Stopped by user", tree.affected_tasks)
+                        ("cancelled", "Stopped by user".to_owned(), tree.affected_tasks)
                     }
                 }
                 Action::Resume if availability.can_resume => {
@@ -824,7 +828,7 @@ pub async fn perform(
                     {
                         return Err(abort("unsupported"));
                     }
-                    ("queued", "Queued to resume", 1)
+                    ("queued", "Queued to resume".to_owned(), 1)
                 }
                 Action::Retry if availability.can_retry => {
                     let pool =
@@ -847,7 +851,7 @@ pub async fn perform(
                     {
                         return Err(abort("unsupported"));
                     }
-                    ("queued", "Queued for retry", 1)
+                    ("queued", "Queued for retry".to_owned(), 1)
                 }
                 _ => return Err(abort("unsupported")),
             };
@@ -858,7 +862,7 @@ pub async fn perform(
                 job_id,
                 &receipt.action_id,
                 &format!("job.{}", action.as_str()),
-                message,
+                &message,
                 &at,
             )
             .await?;
@@ -866,7 +870,18 @@ pub async fn perform(
         }
     })
     .await?;
-    Ok(committed.value)
+    let receipt = committed.value;
+    if action == Action::Stop && receipt.state == "paused" {
+        // Replaying the action also retries delivery of its original log.
+        let publish = event_log::publish_job_transition(repo.db(), job_id, &receipt.action_id);
+        if !matches!(
+            tokio::time::timeout(Timeout::from_secs(1), publish).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(job_id, "Paused job progress log could not be published");
+        }
+    }
+    Ok(receipt)
 }
 
 async fn canonical_delete_in(

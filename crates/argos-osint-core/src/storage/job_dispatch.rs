@@ -11,6 +11,7 @@ use super::actor_catalog::SeedCheckpoint;
 use super::jobs::{self, ClaimedTask, NewJob, NewTask};
 use super::setup_jobs;
 use super::tx::{run_tx, RetryPolicy, Tx, TxError};
+use crate::jobs_view::progress_percentage;
 
 /// Apply after the job schema and storage metadata.
 pub const SCHEMA: &str = r#"
@@ -1051,17 +1052,18 @@ pub(super) async fn refine_seed_availability_db(
 
 /// Join Stop to the caller's authorized job-guard transaction. The guard also
 /// protects each source batch, so the cursor includes the last committed batch.
+/// Returns the pause log message if the transition was applied.
 pub(super) async fn pause_actor_seed_in(
     tx: &Tx,
     job_id: &str,
     task_id: &str,
     now: DateTime<Utc>,
-) -> Result<bool, TxError> {
+) -> Result<Option<String>, TxError> {
     let Some(head) = seed_action_head_in(tx, job_id, task_id, SeedTaskState::Running).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(cursor) = seed_cursor_in(tx, job_id, &head, SeedTaskState::Running).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if let SeedCursor::Saved(checkpoint) = &cursor {
         checkpoint.pause_in(tx, job_id, now).await?;
@@ -1092,7 +1094,16 @@ pub(super) async fn pause_actor_seed_in(
     )
     .await?;
     jobs::rollup_in(tx, job_id).await?;
-    Ok(true)
+    let message = done
+        .zip(total)
+        .and_then(|(done, total)| {
+            let percent = progress_percentage(done as u64, total as u64)?;
+            Some(format!(
+                "Paused by user after processing {done} of {total} actor rows ({percent}%)."
+            ))
+        })
+        .unwrap_or_else(|| "Paused by user".to_owned());
+    Ok(Some(message))
 }
 
 /// Resume the same pinned source and task by emitting a new outbox revision.

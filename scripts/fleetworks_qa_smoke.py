@@ -140,6 +140,13 @@ def authorize(registration):
     }
 
 
+def actor_seed_fixture_csv(count):
+    header = embedded.DEFAULT_CSV.splitlines(keepends=True)[0]
+    rows = "".join(f"qa-running-{row},Fixture Actor {row},organization,[],fixture actor {row}\n"
+                   for row in range(count))
+    return header + rows.encode()
+
+
 def start_actor_seed(session, registration, csv, rows, request_id):
     def call(operation, args):
         value, _ = session.request_json({"op": operation, "args": args}, registration=registration)
@@ -184,10 +191,16 @@ def record_failed_seed_checkpoint(session, registration, job_id, evidence):
             message = entry["message"]
             if re.fullmatch(r"Validated actor catalog dataset \([0-9]+ records\)", message):
                 evidence["seed_dataset_validated"] = True
-            failure = re.fullmatch(r"Actor seed stopped at ([0-9]+) / ([0-9]+) committed rows: ([a-z_]+)", message)
-            if failure and failure[3] in SAFE_CATALOG_FAILURES:
-                evidence["failed_seed_checkpoint"] = {"processed": int(failure[1]), "total": int(failure[2])}
-                evidence["seed_failure"] = failure[3]
+            failure = re.fullmatch(
+                r"Actor seed stopped at ([0-9]+) / ([0-9]+) committed rows(?: \(([0-9]+)%\))?: ([a-z_]+)",
+                message,
+            )
+            if failure and failure[4] in SAFE_CATALOG_FAILURES:
+                checkpoint = {"processed": int(failure[1]), "total": int(failure[2])}
+                if failure[3] is not None:
+                    checkpoint["percent"] = int(failure[3])
+                evidence["failed_seed_checkpoint"] = checkpoint
+                evidence["seed_failure"] = failure[4]
 
 
 def until(probe, ready, description, *, timeout=90, interval=0.25):
@@ -545,11 +558,8 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     require(len(workers) == 1, "Expected one verified worker for the attached-job fixture")
     worker, = workers
 
-    header = embedded.DEFAULT_CSV.splitlines(keepends=True)[0]
-    rows = "".join(f"qa-running-{row},Fixture Actor {row},organization,[],fixture actor {row}\n"
-                   for row in range(RUNNING_SEED_ROWS))
-    job_id = start_actor_seed(session, registration, header + rows.encode(), RUNNING_SEED_ROWS,
-                              "qa-live-seed-with-notification")
+    job_id = start_actor_seed(session, registration, actor_seed_fixture_csv(RUNNING_SEED_ROWS),
+                              RUNNING_SEED_ROWS, "qa-live-seed-with-notification")
     source = {"kind": "job", "id": job_id}
 
     def job():
@@ -601,13 +611,16 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
 
     def check_progress(turn, before, after):
         finding = cited_finding(turn, "job", job_id)
-        progress = re.search(r"\bis (running|completed)\. Recorded progress: ([0-9]+) of ([0-9]+) actor rows processed\.",
-                             finding["text"])
+        progress = re.search(
+            r"\bis (running|completed)\. Recorded progress is ([0-9]+) of ([0-9]+) actor rows processed \(([0-9]+)%\)\.",
+            finding["text"],
+        )
         require(progress is not None and int(progress[3]) == RUNNING_SEED_ROWS and after is not None
                 and before["progress_done"] <= int(progress[2]) <= after["progress_done"]
+                and int(progress[4]) == int(progress[2]) * 100 // RUNNING_SEED_ROWS
                 and progress[1] in {before["state"], after["state"]}
                 and finding.get("provenance") == {"kind": "current"} and finding["text"] in turn["reply"],
-                "The current reply did not use the exact recorded job status and counters in its source")
+                "The current reply did not use the exact job status, counters, and percentage from its source")
         return finding, int(progress[2])
 
     with release_isolated_gate(model, worker) as release:

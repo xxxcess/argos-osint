@@ -9,11 +9,14 @@ use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 
+use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::Page;
 use crate::icons;
 use crate::inbox_qa::ExplainOrigin;
 use crate::logs::ActivityTab;
+use crate::material::MetalFinish;
+use crate::ui_components::ActionButton;
 use crate::State;
 
 pub(crate) const JOB_EXPLAIN: &str = "triage-explain";
@@ -98,10 +101,17 @@ pub(crate) fn explain_notice_button(state: &State, notice_id: u64, kit: &Kit) ->
     )
 }
 
-pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
+pub(crate) fn explain_job_button(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> Option<El> {
     let source = state.triage_job_source()?;
     Some(
-        explain_icon(state)
+        ActionButton::icon_only("Ask Assistant", &icons::ASSISTANT_EXPLAIN)
+            .key(JOB_EXPLAIN)
+            .finish(MetalFinish::Fractured)
+            .disabled(!state.can_start_inbox_explanation())
             .on_press_tx(move |state: &mut State, tx| {
                 let Load::Ready(detail) = &state.backend.detail else {
                     return;
@@ -111,8 +121,12 @@ pub(crate) fn explain_job_button(state: &State, kit: &Kit) -> Option<El> {
                     state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
                 }
             })
-            .build(kit)
-            .key(JOB_EXPLAIN),
+            .build(
+                kit,
+                preferences,
+                (!preferences.matte()).then_some(&state.pointer_offset),
+            )
+            .help(THREAD_TOOLTIP),
     )
 }
 

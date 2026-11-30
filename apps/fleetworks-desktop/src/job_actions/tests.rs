@@ -203,6 +203,32 @@ fn job_fixture(job_state: &str) -> State {
     state
 }
 
+fn assert_job_toolbar_action(runtime: &Runtime<State>, key: &str) {
+    let elements = runtime.elements();
+    let element = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
+            .unwrap_or_else(|| panic!("expected {key}"))
+    };
+    let bounds = |key: &str| element(key).target;
+    let [back_left, back_top, back_width, back_height] = bounds("jobs-back-to-list");
+    let [action_left, action_top, action_width, action_height] = bounds(key);
+    let [toolbar_left, toolbar_top, toolbar_width, toolbar_height] = bounds("job-logs-toolbar");
+    let [group_left, _, group_width, _] = bounds("job-logs-actions");
+    let [_, logs_top, _, _] = bounds("jobs-logs-body");
+    assert!(back_left + back_width <= action_left);
+    assert!((action_top + action_height / 2.0 - back_top - back_height / 2.0).abs() <= 1.0);
+    assert!(action_left + action_width <= group_left + group_width + 1.0);
+    assert!((group_left + group_width - toolbar_left - toolbar_width).abs() <= 1.0);
+    assert!(toolbar_top + toolbar_height <= logs_top + 1.0);
+    assert_eq!(action_height, 44.0);
+    let action_path = format!("{}/", element(key).path);
+    assert!(elements.iter().any(|element| {
+        element.key.as_deref() == Some("rock-texture") && element.path.starts_with(&action_path)
+    }));
+}
+
 #[test]
 fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() {
     const CONFIRM: &str = "job-action-confirm";
@@ -262,6 +288,7 @@ fn selected_job_log_actions_confirm_with_safe_focus_and_reconcile_the_receipt() 
             }
             assert!(runtime.find(CONFIRM).is_none());
             assert!(runtime.find("job-retry-preview").is_none());
+            assert_job_toolbar_action(&runtime, preview);
 
             click(&mut runtime, preview, &mut clock);
             assert!(runtime.state.intents.is_empty());
@@ -393,8 +420,8 @@ fn actor_seed_stop_and_resume_keep_progress_logs_and_only_authorized_actions() {
         runtime.update(|state, _| observe_seed_state(state, "paused"));
         clock += 1.0 / 60.0;
         runtime.frame(clock);
-        assert!(runtime.find(RESUME).is_some());
-        assert!(runtime.find(CANCEL).is_some());
+        assert_job_toolbar_action(&runtime, RESUME);
+        assert_job_toolbar_action(&runtime, CANCEL);
         assert!(runtime.find(STOP).is_none());
         assert!(runtime.find("job-delete-preview").is_none());
         assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
@@ -514,7 +541,7 @@ fn paused_actions_use_independent_permission_and_availability_and_keep_logs_on_c
     });
     clock += 1.0 / 60.0;
     runtime.frame(clock);
-    assert!(runtime.find("job-delete-preview").is_some());
+    assert_job_toolbar_action(&runtime, "job-delete-preview");
     assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
 }
 
@@ -591,7 +618,8 @@ fn failed_retryable_job_exposes_confirmed_native_retry_flow() {
         "failed retryable job exposes native retry button"
     );
 
-    assert!(runtime.find("job-delete-preview").is_some());
+    assert_job_toolbar_action(&runtime, "job-retry-preview");
+    assert_job_toolbar_action(&runtime, "job-delete-preview");
 
     click(&mut runtime, "job-retry-preview", &mut clock);
     assert!(runtime.state.job_actions.confirmation.is_some());
@@ -666,6 +694,8 @@ fn actor_seed_retry_replaces_the_button_and_keeps_one_row_through_preparation() 
         assert_eq!(cancel.role, "button");
         assert_eq!(cancel.label.as_deref(), Some("Cancel retry"));
         assert!(confirm.text.is_none() && cancel.text.is_none());
+        assert_eq!((confirm.target[2], confirm.target[3]), (44.0, 44.0));
+        assert_eq!((cancel.target[2], cancel.target[3]), (44.0, 44.0));
         assert!(confirm.focused);
         assert!(copy.target[0] + copy.target[2] <= confirm.target[0]);
         assert!(confirm.target[0] < cancel.target[0]);
@@ -762,6 +792,7 @@ fn uncertain_job_action_replays_the_exact_request_identity() {
         assert!(runtime.state.backend.selected_job.is_some());
         assert_eq!(runtime.state.scoped_logs.rows.len(), 1);
         assert!(runtime.find(control).is_none());
+        assert_job_toolbar_action(&runtime, "job-action-retry-exact");
         let request = runtime
             .state
             .job_actions

@@ -40,7 +40,7 @@ The native Models page reads and saves the selected backend's configured role de
 
 | Boundary | Owner and rule |
 | --- | --- |
-| Native controls | Model Assignments edits configured keys/routes; Tools is cards/key modal; no Profile, manual execution or portable configuration screen. [Control allowlist](native-design-system.md) |
+| Native controls | Roles edits model-provider settings and routes. Tool Box shows the tool catalog, and Vault edits tool-provider keys. Profile, manual execution, and portable configuration are operator workflows. [Control allowlist](native-design-system.md) |
 | Workstation identity | Contract 2 uses authenticated scope + installation marker; opaque workstation ID is Connect ID, IP is optional metadata. New requests have no workspace narrowing. [Registry](../../diagrams/connect-registry.html) |
 | Historical authority | Atomic migration keeps IDs/mappings/origins, fences legacy admission and revokes old sessions. Original request/context is recovered read-only; no replacement submission. [Connections](native-connections.md) |
 | Local settings | Origin-bound Keychain references and durable pairing recovery, not token bytes. URL-only setup creates no default child; preserved folders/journals are historical. [Identity](native-workspaces.md) |

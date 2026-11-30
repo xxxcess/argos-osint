@@ -135,9 +135,16 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(!connected_tree.contains("Connect ID"));
     assert!(!connected_tree.contains("Gateway connected"));
     assert!(!connected_tree.contains("synthetic-registration"));
-    assert!(connected.elements().iter().any(|element| {
-        element.key.as_deref() == Some("nav-brain") && element.label.as_deref() == Some("Search")
-    }));
+    for (key, title) in [
+        ("nav-brain", "Data"),
+        ("nav-tools", "Tool Box"),
+        ("nav-vault", "Vault"),
+        ("nav-models", "Roles"),
+    ] {
+        assert!(connected.elements().iter().any(|element| {
+            element.key.as_deref() == Some(key) && element.label.as_deref() == Some(title)
+        }));
+    }
     let hidden_connect_id = connected
         .state
         .registration
@@ -196,10 +203,10 @@ fn native_destination_shortcuts_select_only_current_pages_at_both_widths() {
         let destinations = [
             ('1', Page::Seed),
             ('2', Page::Brain),
-            ('6', Page::Brain),
             ('3', Page::Tools),
             ('4', Page::Models),
             ('5', Page::Jobs),
+            ('6', Page::Vault),
         ];
         for (index, (digit, page)) in destinations.into_iter().enumerate() {
             runtime.key(rune::KeyEvent {
@@ -217,15 +224,46 @@ fn native_destination_shortcuts_select_only_current_pages_at_both_widths() {
 }
 
 #[test]
+fn tool_box_and_vault_load_their_own_catalogs() {
+    let mut state = registered_fixture();
+    state.tool_search = TextEdit::new("domain");
+    state.vault_search = TextEdit::new("search provider");
+
+    for (page, expected) in [
+        (Page::Tools, ReadKind::Tools),
+        (Page::Vault, ReadKind::Profile),
+    ] {
+        state.intents.clear();
+        state.navigate(page);
+        let reads: Vec<_> = state
+            .intents
+            .iter()
+            .filter_map(|intent| match intent {
+                Intent::BackendRead { kind } => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reads, [expected]);
+    }
+
+    assert_eq!(state.tool_search.text, "domain");
+    assert_eq!(state.vault_search.text, "search provider");
+}
+
+#[test]
 fn destination_change_clears_old_gateway_data_and_rejects_queued_reply() {
     let mut state = State::fixture();
     state.connection.status = ConnectionStatus::Connected;
     state.brain.query = TextEdit::new("sensitive old query");
+    state.tool_search = TextEdit::new("old tool query");
+    state.vault_search = TextEdit::new("old provider query");
     let previous_epoch = state.connection.epoch;
     state.disconnect();
     state.complete_connection(previous_epoch, Err("stale reply".into()));
     assert_eq!(state.connection.status, ConnectionStatus::Disconnected);
     assert!(state.brain.query.text.is_empty());
+    assert!(state.tool_search.text.is_empty());
+    assert!(state.vault_search.text.is_empty());
     assert!(state.client.is_none());
     assert!(state.connection.capabilities.is_none());
 }

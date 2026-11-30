@@ -155,16 +155,17 @@ pub(crate) fn bubble(message: &ChatMessage, kit: &Kit) -> El {
             )
             .child(citation_rows(&message.id, &message.citations, kit))
     });
-    bubble_with_sources(message, sources, Some(message.role), None, kit)
+    bubble_with_sources(message, sources, Some(message.role), None, None, kit)
 }
 
 pub(crate) fn inbox_answer(
     message: &ChatMessage,
     sources: Option<El>,
     response_time: Option<El>,
+    recovery: Option<El>,
     kit: &Kit,
 ) -> El {
-    bubble_with_sources(message, sources, None, response_time, kit)
+    bubble_with_sources(message, sources, None, response_time, recovery, kit)
 }
 
 fn bubble_with_sources(
@@ -172,12 +173,25 @@ fn bubble_with_sources(
     sources: Option<El>,
     visible_owner: Option<Role>,
     trailing_header: Option<El>,
+    trailing_state: Option<El>,
     kit: &Kit,
 ) -> El {
     let state = message
         .state
         .chip()
         .map(|(label, tone)| chip(label, tone, kit).key(format!("chat-state-{}", message.id)));
+    let state = match trailing_state {
+        Some(action) => Some(
+            rune::row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .children(state)
+                .child(rune::spacer())
+                .child(action),
+        ),
+        None => state,
+    };
     let key = message_key(&message.id);
     let header = (visible_owner.is_some()
         || message.timestamp.is_some()

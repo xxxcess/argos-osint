@@ -43,7 +43,7 @@ The offline package smoke uses a 2,048 MiB ceiling and verifies Small without ne
 
 The local generator answers general questions. For mixed questions, exact workstation observations appear alongside the model's separate explanation. Inbox notification answers preserve the priority and counts supplied by the desktop. These capabilities require a compatible worker pack. Quick Start selects a compatible smoke-verified pack when available.
 
-The question mark with the `goto thread` tooltip opens a saved conversation for an authorized job or notification. **Chat threads** in the transcript header opens the saved list. General questions start independently on each send. “How far along is it?” in a job thread cites the job's recorded progress or reports missing counters. A job explanation can cite up to two short excerpts from its newest authorized log entries. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
+The question mark with the `goto thread` tooltip opens a saved conversation for an authorized job or notification. **Chat threads** in the transcript header opens the saved list. General questions start independently on each send. “How far along is it?” in a job thread cites the job's lifecycle state and recorded counts, with a whole percentage when the total is known. A job explanation can cite up to two short excerpts from its newest authorized log entries. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
 
 The Embedded companion writes allowlisted observations to `context/workstation-context.sqlite3` under the selected `--state-dir`. Ordinary authorized readiness and job reads can contribute while Brain is off. The journal adds no polling, and entries reflect observed changes. Assistant history can be incomplete due to retention, collection gaps or resource visibility changes.
 
@@ -52,6 +52,10 @@ Keep the journal and its sidecars inside the owner-only Embedded state directory
 ## Workstation question benchmark
 
 Run the headless workstation benchmark through a packaged Embedded companion with private state, home and temporary directories. The benchmark checks the bundle target and companion SHA-256 against the app manifest before launch. It checks the GPT-2 Small default, then enables Assistant inference. Use the pack directory and manifest SHA-256 from a verified installation or artifact receipt. Match the app revision, platform and pack to your intended measurement.
+
+For a local worker rebuild, use an isolated Python environment with the pinned CPU Torch wheel and `setuptools<81`. Torch 2.1 imports `pkg_resources` during its Rust build. Check the environment with `python -c 'import torch.utils.cpp_extension'` before compiling.
+
+If a newer macOS SDK rejects the pinned Torch header's `std::is_arithmetic` specialization, select a compatible SDK for the worker build. The macOS 15.4 SDK is a verified option on Intel Macs.
 
 ```sh
 mkdir -p .agent-scratch
@@ -62,7 +66,7 @@ python3 -B scripts/fleetworks_workstation_bench.py \
 
 Use `--inference-profile profile.json` to override token budgets for an isolated run. The JSON accepts `thinking_input_target`, `thinking_input_max`, `writing_input_target`, `writing_input_max`, `trace_target` and `trace_max`. Omitted properties use the shipped defaults. The benchmark validates the profile before launch. Use the same revision, pack, host, questions and warmup count for each comparison. Change one setting at a time after the packaged default flow passes CI.
 
-The questions cover workstation readiness, resource usage, job counts, corrections and greetings. The benchmark runs two tiny synthetic Actor Seed jobs through registered IPC and checks the answer against each job's committed counters. It sends the same progress question with a different job attached and checks that every citation belongs to that job. A bare follow-up must cite just the fresh observation. An explicit comparison must cite the previous reading separately. The run submits more than 16 sequential questions to catch an idle admission limit.
+The questions cover workstation readiness, resource usage, job counts, corrections and greetings. The benchmark completes one synthetic Actor Seed and pauses another after a partial checkpoint through registered IPC. It checks alternate progress phrasings against each job's committed counters and percentage. After restarting the companion, it verifies that the saved thread still cites the selected job and its pause log. If shutting down the reopened companion times out, the benchmark writes the completed report with the timeout and exits with an error. A bare follow-up must cite just the fresh observation. An explicit comparison must cite the previous reading separately. The run submits more than 16 sequential questions to catch an idle admission limit.
 
 The JSON records both passes' actual token counts and timing, first-answer median and p95, terminal latency, citations, correction outcomes and unsupported claims. Post-admission latency includes execution and IPC polling. On Linux the report also records peak resident worker memory observed from the kernel. Inspect failed cases by question, returned state, citations and admission versus generation timing.
 

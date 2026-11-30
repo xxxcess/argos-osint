@@ -24,6 +24,7 @@ use rune::KeyEvent;
 use rune::Live;
 use rune::Spring;
 use rune::SpringPair;
+use rune::TextEdit;
 use rune::Transition;
 use rune::Tx;
 use rune_kit::shell;
@@ -90,6 +91,7 @@ pub enum Page {
     Seed,
     Brain,
     Tools,
+    Vault,
     Models,
     Profile,
     #[default]
@@ -99,10 +101,11 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Seed,
         Self::Brain,
         Self::Tools,
+        Self::Vault,
         Self::Models,
         Self::Jobs,
     ];
@@ -110,9 +113,10 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Self::Seed => "Actor Maintenance",
-            Self::Brain => "Search",
+            Self::Brain => "Data",
             Self::Tools => "Tool Box",
-            Self::Models => "Model Assignments",
+            Self::Vault => "Vault",
+            Self::Models => "Roles",
             Self::Profile => "Profile",
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
@@ -125,6 +129,7 @@ impl Page {
             Self::Seed => "seed",
             Self::Brain => "brain",
             Self::Tools => "tools",
+            Self::Vault => "vault",
             Self::Models => "models",
             Self::Profile => "profile",
             Self::Workstation => "workstation",
@@ -137,12 +142,35 @@ impl Page {
     pub fn icon(self) -> &'static rune::Icon {
         match self {
             Self::Seed => &icons::SEED,
-            Self::Brain => &icons::BRAIN,
+            Self::Brain => &icons::DATA,
             Self::Tools => &icons::TOOLS,
-            Self::Models => &icons::MODELS,
+            Self::Vault => &icons::VAULT,
+            Self::Models => &icons::ROLES,
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
         }
+    }
+
+    fn shortcut(self) -> Option<char> {
+        match self {
+            Self::Seed => Some('1'),
+            Self::Brain => Some('2'),
+            Self::Tools => Some('3'),
+            Self::Models => Some('4'),
+            Self::Jobs => Some('5'),
+            Self::Vault => Some('6'),
+            Self::Profile | Self::Workstation | Self::Workspaces => None,
+        }
+    }
+
+    fn shortcut_hint(self) -> String {
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        self.shortcut()
+            .map_or_else(String::new, |digit| format!("{modifier}{digit}"))
     }
 
     /// Concise description for the selected destination's context rail.
@@ -150,7 +178,8 @@ impl Page {
         match self {
             Self::Seed => "Stage seeds, classifier runs & maintenance",
             Self::Brain => "Search actors and articles",
-            Self::Tools => "Configure API tool providers & credentials",
+            Self::Tools => "Browse available tools",
+            Self::Vault => "Manage provider API keys",
             Self::Models => "Assign routing models & verify accounts",
             Self::Profile | Self::Workstation | Self::Workspaces => {
                 "Inspect backend services and registration"
@@ -162,7 +191,7 @@ impl Page {
     pub fn is_backend(self) -> bool {
         matches!(
             self,
-            Self::Seed | Self::Brain | Self::Tools | Self::Models | Self::Profile
+            Self::Seed | Self::Brain | Self::Tools | Self::Vault | Self::Models | Self::Profile
         )
     }
 }
@@ -175,7 +204,7 @@ pub enum SeedStage {
     Maintenance,
 }
 
-/// Active view mode on `Model Assignments`.
+/// Active view mode on `Roles`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ModelsTab {
     #[default]
@@ -270,6 +299,8 @@ pub struct State {
     pub(crate) settings_section: crate::workstation_settings::SettingsSection,
     pub(crate) resource_settings: crate::resource_settings::ResourceSettings,
     pub tool_key_dialog: bool,
+    pub tool_search: TextEdit,
+    pub vault_search: TextEdit,
     pub setup_advanced_open: bool,
     pub(crate) workstation_diagnostics_open: bool,
     pub workstation_status_checks_open: bool,
@@ -355,6 +386,8 @@ impl Default for State {
             settings_section: Default::default(),
             resource_settings: Default::default(),
             tool_key_dialog: false,
+            tool_search: TextEdit::new(""),
+            vault_search: TextEdit::new(""),
             setup_advanced_open: false,
             workstation_diagnostics_open: false,
             workstation_status_checks_open: true,
@@ -476,6 +509,7 @@ impl State {
         self.settings_open = false;
         if self.tool_key_dialog {
             self.tool_key_dialog = false;
+            self.configuration.tool_provider.replace_text("");
             self.clear_tool_credential_draft();
             self.configuration_edited();
         }
@@ -658,6 +692,8 @@ impl State {
         self.workstation_status_checks_open = true;
         self.setup_advanced_open = false;
         self.tool_key_dialog = false;
+        self.tool_search = TextEdit::new("");
+        self.vault_search = TextEdit::new("");
         self.expanded_readiness.clear();
         self.selected_readiness = None;
         self.invalidate_origin();
@@ -1432,19 +1468,29 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if state.connected() {
-        for (index, page) in Page::ALL.into_iter().enumerate() {
-            if event.is_command(char::from(b'1' + index as u8)) {
-                state.navigate(page);
-                return true;
-            }
+        if let Some(page) = Page::ALL
+            .into_iter()
+            .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
+        {
+            state.navigate(page);
+            return true;
         }
     }
-    if event.is_command('f') && state.page == Page::Brain {
-        if state.search_category.is_some() {
-            state.close_search_category();
+    if event.is_command('f') && !state.settings_open && !state.tool_key_dialog {
+        if let Some(input) = match state.page {
+            Page::Brain => {
+                if state.search_category.is_some() {
+                    state.close_search_category();
+                }
+                Some("actor-search/value/input")
+            }
+            Page::Tools => Some("tool-search/value/input"),
+            Page::Vault => Some("vault-search/value/input"),
+            _ => None,
+        } {
+            tx.focus(input, true);
+            return true;
         }
-        tx.focus("actor-search/value/input", true);
-        return true;
     }
     false
 }
@@ -1539,13 +1585,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 sidebar = sidebar.child(
                     row_builder
                         .build(row_kit(selected))
+                        .shortcut_hint(page.shortcut_hint())
                         .key(format!("nav-{}", page.key())),
                 );
             }
         } else {
             sidebar = sidebar.child(
                 SidebarRow::new("Setup Gateway")
-                    .icon(&icons::KEY)
+                    .icon(&icons::SERVER)
                     .on_select(|state: &mut State, _| state.open_connection_settings())
                     .build(&kit)
                     .key("nav-setup"),
@@ -1555,7 +1602,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .footer(
                 Button::new("Settings")
                     .variant(ButtonVariant::Ghost)
-                    .icon(&icons::WORKSTATION)
+                    .icon(&icons::SETTINGS)
                     .on_press(State::open_workstation_settings)
                     .build(&kit)
                     .key("open-workstation-settings"),
@@ -1697,7 +1744,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if !state.assistant.enabled
         && state.connected()
         && !state.setup_gateway
-        && !matches!(state.page, Page::Tools | Page::Workstation)
+        && !matches!(state.page, Page::Tools | Page::Vault | Page::Workstation)
         && cx
             .layout_with("main-area", |rect| rect[2] >= 1120.0)
             .unwrap_or(false)
@@ -2046,18 +2093,19 @@ fn compact_icon_rail(
                     !state.setup_gateway && state.page == page,
                 )
                 .on_press(move |state: &mut State| state.navigate(page))
+                .shortcut_hint(page.shortcut_hint())
                 .key(format!("nav-{}", page.key())),
             );
         }
     } else {
         rail = rail.child(
-            nav_icon(&icons::KEY, "Setup Gateway", state.setup_gateway)
+            nav_icon(&icons::SERVER, "Setup Gateway", state.setup_gateway)
                 .on_press(State::open_connection_settings)
                 .key("nav-setup"),
         );
     }
     rail.child(rune::spacer()).child(
-        nav_icon(&icons::WORKSTATION, "Settings", state.settings_open)
+        nav_icon(&icons::SETTINGS, "Settings", state.settings_open)
             .on_press(State::open_workstation_settings)
             .key("open-workstation-settings"),
     )
@@ -2168,7 +2216,10 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
     let busy = match page {
         Page::Seed => state.maintenance.busy(),
         Page::Brain => state.brain.in_flight,
-        Page::Tools => state.backend.busy(),
+        Page::Tools => state.backend.in_flight(ReadKind::Tools),
+        Page::Vault => {
+            state.backend.in_flight(ReadKind::Profile) || state.configuration.request.is_some()
+        }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
         Page::Profile | Page::Workstation | Page::Workspaces => false,

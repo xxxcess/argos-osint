@@ -259,31 +259,65 @@ mod native {
 
     fn tools_ready(state: &mut State) {
         registered(state);
+        state.backend.tools = Load::Ready(ToolCatalog {
+            tools: vec![
+                ToolDefinition {
+                    id: "synthetic-tool".into(),
+                    name: "Company Registration and Address Lookup".into(),
+                    category: "Company".into(),
+                    description: "Find a company by its registered name and view the registry identifiers, addresses, and available filing details for the matching company.".into(),
+                    inputs: vec!["name".into()],
+                    restrictions: "Fixture only".into(),
+                    timeout_seconds: 30,
+                },
+                ToolDefinition {
+                    id: "synthetic-news".into(),
+                    name: "News Article Lookup".into(),
+                    category: "News".into(),
+                    description: "Find articles by title or keyword.".into(),
+                    inputs: vec!["title".into()],
+                    restrictions: "Fixture only".into(),
+                    timeout_seconds: 30,
+                },
+                ToolDefinition {
+                    id: "synthetic-domain".into(),
+                    name: "Domain Registration Lookup".into(),
+                    category: "Domain".into(),
+                    description: "Read registration and expiry dates for a domain.".into(),
+                    inputs: vec!["domain".into()],
+                    restrictions: "Fixture only".into(),
+                    timeout_seconds: 30,
+                },
+            ],
+        });
+        state.backend.selected_tool = Some("synthetic-tool".into());
+        state.page = Page::Tools;
+    }
+
+    fn vault_ready(state: &mut State) {
+        registered(state);
         state.backend.profile = Load::Ready(ProfileSnapshot {
             configuration_revision: 1,
             configuration_format: 4,
             accounts: Vec::new(),
-            tool_credentials: vec![ToolCredentialMetadata {
-                provider: "newsdata".into(),
-                primary_present: true,
-                fallback_present: false,
-            }],
+            tool_credentials: [
+                ("newsdata", true, false),
+                ("gnews", false, false),
+                ("newsapi", true, true),
+            ]
+            .into_iter()
+            .map(
+                |(provider, primary_present, fallback_present)| ToolCredentialMetadata {
+                    provider: provider.into(),
+                    primary_present,
+                    fallback_present,
+                },
+            )
+            .collect(),
             setup_required: false,
             portable_schema_version: 4,
         });
-        state.backend.tools = Load::Ready(ToolCatalog {
-            tools: vec![ToolDefinition {
-                id: "synthetic-tool".into(),
-                name: "Synthetic lookup".into(),
-                category: "Fixture".into(),
-                description: "A synthetic catalog entry; no provider call is made.".into(),
-                inputs: vec!["email".into()],
-                restrictions: "Fixture only".into(),
-                timeout_seconds: 30,
-            }],
-        });
-        state.backend.selected_tool = Some("synthetic-tool".into());
-        state.page = Page::Tools;
+        state.page = Page::Vault;
     }
 
     fn jobs_ready(state: &mut State) {
@@ -887,7 +921,11 @@ mod native {
         state.fixture_show_inbox_qa_busy(1, "What is the current status of this job?");
     }
 
-    fn inbox_qa_job_expired(state: &mut State, worker_failed: bool) {
+    fn inbox_qa_job_recovery(
+        state: &mut State,
+        limitation: Option<QaTurnLimitation>,
+        worker_failed: bool,
+    ) {
         registered(state);
         let phase = if worker_failed {
             QaPhase::Unavailable
@@ -913,7 +951,7 @@ mod native {
             "status?".into(),
         );
         turn.state = QaTurnState::InsufficientContext;
-        turn.limitation = Some(QaTurnLimitation::ObservationExpired);
+        turn.limitation = limitation;
         turn.cursor = 3;
         turn.accepted_at = Some(1_767_225_600);
         turn.completed_at = Some(1_767_225_605);
@@ -1004,8 +1042,9 @@ mod native {
                 format!("fixture-{id}"),
                 question.into(),
             );
+            let percent = rows / 10;
             let text = format!(
-                "Actor catalog seed job is running. Recorded progress: {rows} of 1000 actor rows processed."
+                "Actor catalog seed job is running. Recorded progress is {rows} of 1000 actor rows processed ({percent}%)."
             );
             turn.state = QaTurnState::Answered;
             turn.cursor = 6;
@@ -1318,10 +1357,13 @@ mod native {
                 }),
                 ("inbox-qa-busy-retry", inbox_qa_busy_retry),
                 ("inbox-qa-job-expired-worker-failed", |state| {
-                    inbox_qa_job_expired(state, true);
+                    inbox_qa_job_recovery(state, Some(QaTurnLimitation::ObservationExpired), true);
                 }),
                 ("inbox-qa-job-expired-retry", |state| {
-                    inbox_qa_job_expired(state, false);
+                    inbox_qa_job_recovery(state, Some(QaTurnLimitation::ObservationExpired), false);
+                }),
+                ("inbox-qa-job-unverified-retry", |state| {
+                    inbox_qa_job_recovery(state, None, false);
                 }),
                 ("inbox-qa-thread-preview", |state| {
                     inbox_qa_thread_scene(state, true, false);
@@ -1492,6 +1534,10 @@ mod native {
                 ),
                 ("atlas-provider-keys", redesign_scenes::tool_provider_keys),
                 ("tool-provider-keys", redesign_scenes::tool_provider_keys),
+                ("data-landing", |state| {
+                    registered(state);
+                    state.page = Page::Brain;
+                }),
                 ("brain-search-ready", brain_ready),
                 ("brain-dossier", brain_dossier),
                 ("brain-search-indexing", |state| {
@@ -1508,6 +1554,7 @@ mod native {
                 }),
                 ("tools-offline", |state| state.page = Page::Tools),
                 ("tools-catalog-ready", tools_ready),
+                ("vault-keys-ready", vault_ready),
                 ("tools-submit-preview", submission_scenes::tools_preview),
                 ("tools-result-ready", submission_scenes::tools_result),
                 ("tools-submission-shared", submission_scenes::tools_shared),

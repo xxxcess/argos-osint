@@ -1,5 +1,6 @@
 """Offline regression coverage for the packaged workstation benchmark."""
 
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -99,18 +100,22 @@ class WorkstationBenchTests(unittest.TestCase):
         self.assertEqual(bench.factual_errors(turn, "comparison", {}, prior), [])
 
     def test_reattached_job_progress_rejects_prior_job_evidence(self):
-        text = "Actor catalog seed job is completed. Recorded progress: 3 of 3 actor rows processed."
+        text = "Actor catalog seed job is paused. Recorded progress is 1 of 3 actor rows processed (33%)."
         current = {"source": {"kind": "job", "id": "second-seed"}, "text": text,
                    "observed_at": "2026-11-25T18:01:00Z", "start": 0, "end": len(text),
                    "provenance": {"kind": "current"}}
         prior = {**current, "source": {"kind": "job", "id": "first-seed"},
                  "observed_at": "2026-11-25T18:00:00Z"}
-        oracle = {"job": {"id": "second-seed", "state": "completed", "progress_done": 3, "progress_total": 3}}
+        oracle = {"job": {"id": "second-seed", "state": "paused", "progress_done": 1, "progress_total": 3}}
         turn = {"state": "answered", "findings": [current], "reply": text}
         self.assertEqual(bench.factual_errors(turn, "job_progress", oracle, prior), [])
         turn["findings"].append(prior)
-        self.assertIn("progress did not cite the current status and counts of the selected job",
-                      bench.factual_errors(turn, "job_progress", oracle, prior))
+        error = "progress did not cite the selected job's current status, counts, and percentage"
+        self.assertIn(error, bench.factual_errors(turn, "job_progress", oracle, prior))
+
+        wrong_percent = text.replace("33%", "34%")
+        turn = {"state": "answered", "findings": [{**current, "text": wrong_percent}], "reply": wrong_percent}
+        self.assertIn(error, bench.factual_errors(turn, "job_progress", oracle, None))
 
     def test_sequential_busy_is_reported_as_a_failed_case(self):
         case = ("busy-1", "How far along is it?", "job_progress")
@@ -126,6 +131,20 @@ class WorkstationBenchTests(unittest.TestCase):
             "source": source, "job_notification": True,
         }, expected=(200, 201, 202, 429))
 
+    def test_attached_greeting_rejects_job_details_and_previous_exchange(self):
+        case = next(case for case in bench.CASES if case[0] == "paused-job-greeting")
+        greeting = {"state": "answered", "notice": "greeting", "reply": "Hello!", "findings": [],
+                    "context": {"model_windows": 1}, "thinking_trace": {"text": "Greet the operator briefly."}}
+        self.assertTrue(bench.result_row(case, greeting, {}, True, {}, None)["checks_passed"])
+        for change, error in (
+            ({"reply": "Hello! Your seed job paused."}, "standalone greeting included job or workstation details"),
+            ({"used_previous_exchange": True}, "standalone greeting reused a previous exchange"),
+        ):
+            with self.subTest(change=change):
+                row = bench.result_row(case, {**greeting, **change}, {}, True, {}, None)
+                self.assertFalse(row["checks_passed"])
+                self.assertIn(error, row["errors"])
+
     def test_invalid_profile_fails_before_starting_an_iteration(self):
         profile = self.root / "profile.json"
         profile.write_text(json.dumps({"writing_input_max": 400, "writing_input_target": 512}),
@@ -134,6 +153,20 @@ class WorkstationBenchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid GPT-2 writing input budget"):
                 bench.benchmark(SimpleNamespace(app=self.app, inference_profile=profile))
             run.assert_not_called()
+
+    def test_shutdown_timeout_keeps_the_report_and_fails_the_run(self):
+        args = ["bench", "--app", str(self.app), "--pack-dir", str(self.root),
+                "--manifest-sha256", self.digest]
+        evidence = {"paused_job_thread_survived_restart": True, "restart_shutdown": "timed_out"}
+        with (mock.patch.object(bench, "benchmark", return_value=evidence),
+              mock.patch.object(bench.sys, "argv", args),
+              mock.patch.object(bench.sys, "stdout", io.StringIO()) as stdout,
+              mock.patch.object(bench.sys, "stderr", io.StringIO()) as stderr):
+            with self.assertRaises(SystemExit) as result:
+                bench.main()
+            self.assertEqual(result.exception.code, 1)
+            self.assertEqual(json.loads(stdout.getvalue()), evidence)
+            self.assertIn("restarted companion shutdown timed out", stderr.getvalue())
 
 
 if __name__ == "__main__":

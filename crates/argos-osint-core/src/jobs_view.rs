@@ -131,6 +131,16 @@ impl JobFilter {
     }
 }
 
+/// Returns the whole percentage of recorded work, rounded down. A zero total
+/// or a completed count above the total cannot support a percentage.
+#[must_use]
+pub fn progress_percentage(done: u64, total: u64) -> Option<u8> {
+    if total == 0 || done > total {
+        return None;
+    }
+    Some((u128::from(done) * 100 / u128::from(total)) as u8)
+}
+
 /// One row of the Jobs table (and the head of the detail panel).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobRow {

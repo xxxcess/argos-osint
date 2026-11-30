@@ -126,7 +126,7 @@ Inbox QA batches alongside its startup, accessibility and settings captures.
 | Workstation Status, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, modal focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
 | Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
 | Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
-| Tool Box and Model Assignments | Catalog and provider-key editor, masked drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
+| Tool Box, Vault, and Roles | Tool and key filtering, full tool names and description previews, masked key drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
 | Jobs & Logs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |
 | Inbox and Assistant | Notification and job thread entry, attachment preview, independent General turns grounded in current workstation facts, saved thread restore and deletion, scoped history recovery, collapsed thread shortcuts, draft retention, Thinking context, Sources, and return to the reply. [Activity actions](../../../apps/fleetworks-desktop/src/activity_triage.rs) · [Assistant Runtime tests](../../../apps/fleetworks-desktop/src/inbox_qa.rs) · [Saved thread tests](../../../apps/fleetworks-desktop/src/inbox_qa/threads.rs) |
 
@@ -134,6 +134,8 @@ Record the run and commit with each result. Use the real packaged Assistant
 benchmark for intent, evidence freshness and inference performance. Verify native
 folder dialogs, system keyring access and installed app lifecycle on matching
 hardware when those OS integrations are in scope. [Assistant verification](../../../deploy/inbox-qa.md)
+
+For affected Inbox Assistant changes, the user can choose scoped local checks and the packaged workstation benchmark followed by installed-app testing on their machine. Hand off the matching app, benchmark report and exact steps, then wait for user feedback. Record installed-app testing and broader gates as pending at this handoff. [Verification choices](contributing.md#choose-a-verification-scope)
 
 ## macOS second pass
 

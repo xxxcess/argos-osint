@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use argos_osint_core::jobs_view::progress_percentage;
 use argos_osint_core::jobs_view::JobFilter;
 use argos_osint_core::jobs_view::JobRow;
 use argos_osint_core::storage::inbox_qa as store;
@@ -44,23 +45,37 @@ pub(super) struct ActivityFact<'a> {
 
 struct JobProgress {
     done: u64,
-    total: Option<u64>,
+    measured: Option<MeasuredProgress>,
+    unit: &'static str,
+}
+
+struct MeasuredProgress {
+    total: u64,
+    percent: u8,
 }
 
 impl JobProgress {
     fn from_job(job: &JobRow) -> Option<Self> {
         let done = u64::try_from(job.progress_done?).ok()?;
-        let total = match job.progress_total {
+        let measured = match job.progress_total {
             Some(total) => {
                 let total = u64::try_from(total).ok()?;
-                if total == 0 || done > total {
-                    return None;
-                }
-                Some(total)
+                let percent = progress_percentage(done, total)?;
+                Some(MeasuredProgress { total, percent })
             }
             None => None,
         };
-        Some(Self { done, total })
+        let unit = match job.operation.as_str() {
+            "actor_seed" => " actor rows processed",
+            "actor_reindex" => " actor rows scanned",
+            "index_actor_catalog" => " actor projection events acknowledged",
+            _ => "",
+        };
+        Some(Self {
+            done,
+            measured,
+            unit,
+        })
     }
 }
 
@@ -82,22 +97,23 @@ impl ActivityFact<'_> {
 
     pub(super) fn progress_explanation(&self, report_missing_progress: bool) -> String {
         let status = format!("{} is {}.", self.label, self.status);
-        let Some(JobProgress { done, total }) = self.progress.as_ref() else {
+        let Some(JobProgress {
+            done,
+            measured,
+            unit,
+        }) = self.progress.as_ref()
+        else {
             return if report_missing_progress {
                 format!("{status} No verified progress has been recorded for this job.")
             } else {
                 status
             };
         };
-        match (self.check, total) {
-            (Some(ReadinessCheckId::ActorCatalog), Some(total)) => {
-                format!("{status} Recorded progress: {done} of {total} actor rows processed.")
+        match measured {
+            Some(MeasuredProgress { total, percent }) => {
+                format!("{status} Recorded progress is {done} of {total}{unit} ({percent}%).")
             }
-            (Some(ReadinessCheckId::ActorCatalog), None) => {
-                format!("{status} Recorded progress: {done} actor rows processed. Total is unavailable.")
-            }
-            (_, Some(total)) => format!("{status} Recorded progress: {done} of {total}."),
-            (_, None) => format!("{status} Recorded progress: {done}. Total is unavailable."),
+            None => format!("{status} Recorded progress is {done}{unit}. Total is unavailable."),
         }
     }
 
@@ -146,6 +162,7 @@ pub(super) async fn activity(
     } else {
         match row.job.operation.as_str() {
             "actor_reindex" => "Actor indexing job",
+            "index_actor_catalog" => "Actor index projection job",
             "actor_seed" => "Actor catalog seed job",
             "classifier_train" => "Classifier training job",
             _ => "Selected job",
@@ -465,24 +482,20 @@ mod tests {
         let progress = |job: &JobRow| {
             activity_projection(job, "Actor catalog seed job").progress_explanation(true)
         };
-        assert_eq!(
-            progress(&job),
-            "Actor catalog seed job is running. Recorded progress: 7 of 21 actor rows processed."
-        );
-
-        job.progress_done = Some(14);
-        assert_eq!(
-            progress(&job),
-            "Actor catalog seed job is running. Recorded progress: 14 of 21 actor rows processed."
-        );
-
+        for (state, done, percent) in [("running", 7, 33), ("paused", 14, 66), ("failed", 20, 95)] {
+            job.state = state.into();
+            job.progress_done = Some(done);
+            assert_eq!(progress(&job), format!(
+                "Actor catalog seed job is {state}. Recorded progress is {done} of 21 actor rows processed ({percent}%)."
+            ));
+        }
         job.progress_total = None;
         assert_eq!(
             progress(&job),
-            "Actor catalog seed job is running. Recorded progress: 14 actor rows processed. Total is unavailable."
+            "Actor catalog seed job is failed. Recorded progress is 20 actor rows processed. Total is unavailable."
         );
 
-        let unavailable = "Actor catalog seed job is running. No verified progress has been recorded for this job.";
+        let unavailable = "Actor catalog seed job is failed. No verified progress has been recorded for this job.";
         for (done, total) in [
             (None, Some(21)),
             (Some(-1), Some(21)),
@@ -494,5 +507,31 @@ mod tests {
             job.progress_total = total;
             assert_eq!(progress(&job), unavailable);
         }
+    }
+
+    #[test]
+    fn indexing_progress_keeps_the_unit_and_known_total_separate() {
+        let project = |operation: &str, state: &str, done, total| {
+            let job = JobRow {
+                operation: operation.into(),
+                state: state.into(),
+                progress_done: Some(done),
+                progress_total: total,
+                ..JobRow::default()
+            };
+            activity_projection(&job, "Index job").progress_explanation(true)
+        };
+        assert_eq!(
+            project("actor_reindex", "failed", 257, None),
+            "Index job is failed. Recorded progress is 257 actor rows scanned. Total is unavailable."
+        );
+        assert_eq!(
+            project("actor_reindex", "completed", 257, Some(257)),
+            "Index job is completed. Recorded progress is 257 of 257 actor rows scanned (100%)."
+        );
+        assert_eq!(
+            project("index_actor_catalog", "running", i64::MAX - 1, Some(i64::MAX)),
+            format!("Index job is running. Recorded progress is {} of {} actor projection events acknowledged (99%).", i64::MAX - 1, i64::MAX)
+        );
     }
 }

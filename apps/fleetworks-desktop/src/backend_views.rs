@@ -10,9 +10,6 @@ use rune::ScrollSpec;
 use rune::TextEdit;
 use rune::Tx;
 use rune_kit::Cell;
-use rune_kit::ControlSize;
-use rune_kit::IconButton;
-use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 use rune_kit::Progress;
 use rune_kit::RollingText;
@@ -27,6 +24,8 @@ use crate::app::ModelsTab;
 use crate::app::Page;
 use crate::app::SeedStage;
 use crate::app::State;
+use crate::backend::ToolCredentialMetadata;
+use crate::backend::ToolDefinition;
 use crate::icons;
 use crate::job_actions::JobAction;
 use crate::job_actions::JobActionConfirmation;
@@ -42,6 +41,11 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 use crate::views::scroll;
+use crate::views::search_landing;
+
+const TOOL_TILE_WIDTH: f32 = 168.0;
+const VAULT_TILE_WIDTH: f32 = 138.0;
+const TOOL_DESCRIPTION_LIMIT: usize = 96;
 
 fn card(state: &State, preferences: ViewPreferences, tone: StatusTone, body: El) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
@@ -147,10 +151,10 @@ fn job_error_summary(job: &crate::backend::ActivityJob) -> &str {
         return &job.error_summary;
     }
     match job.error_summary.as_str() {
-        "atlas_gnews_key_missing" => "GNews API key missing. Save a key in Tool Box.",
-        "atlas_newsdata_key_missing" => "NewsData.io API key missing. Save a key in Tool Box.",
-        "atlas_newsapi_key_missing" => "NewsAPI API key missing. Save a key in Tool Box.",
-        "atlas_currents_key_missing" => "Currents API key missing. Save a key in Tool Box.",
+        "atlas_gnews_key_missing" => "GNews API key missing. Save a key in Vault.",
+        "atlas_newsdata_key_missing" => "NewsData.io API key missing. Save a key in Vault.",
+        "atlas_newsapi_key_missing" => "NewsAPI API key missing. Save a key in Vault.",
+        "atlas_currents_key_missing" => "Currents API key missing. Save a key in Vault.",
         "atlas_classifier_unavailable" | "atlas_classifier_service_unavailable" => {
             "Rust-BERT worker unavailable. Check the Distributed gateway."
         }
@@ -173,7 +177,8 @@ pub(crate) fn page(
         .for_view(state.fixture, cx.is_reduced_motion());
     match state.page {
         Page::Seed => scroll(maintenance(state, preferences, kit, layers), "seed-body"),
-        Page::Tools => tools(state, cx, preferences, kit, layers),
+        Page::Tools => tools(state, preferences, kit),
+        Page::Vault => vault(state, preferences, kit, layers),
         Page::Models => models(state, cx, preferences, kit, layers),
         Page::Jobs => jobs(state, preferences, kit, log_width),
         _ => rune::col(),
@@ -191,7 +196,7 @@ fn reset_tool_key_editor(state: &mut State) {
 }
 
 fn open_tool_credential_editor(state: &mut State, provider: &str) {
-    if state.page != Page::Tools || !state.permission(Permission::ManageConfiguration) {
+    if state.page != Page::Vault || !state.permission(Permission::ManageConfiguration) {
         return;
     }
     reset_tool_key_editor(state);
@@ -199,212 +204,208 @@ fn open_tool_credential_editor(state: &mut State, provider: &str) {
     state.tool_key_dialog = true;
 }
 
-fn tools(
-    state: &State,
-    cx: &Cx<State>,
-    preferences: ViewPreferences,
-    kit: &Kit,
-    layers: &mut Vec<El>,
-) -> El {
-    let width = cx.layout_size("page-content").map_or(0.0, |size| size[0]);
-    let separate_overview = width >= 760.0;
-    let title = ui_components::section_header(&icons::TOOLS, "Tool Box", None, None, None, kit);
-    let catalog = tool_catalog(state, width >= 1100.0, preferences, kit);
-    let overview = tools_overview(state, preferences, kit);
-    tool_key_dialog(state, preferences, kit, layers);
-    if separate_overview {
-        rune::row()
-            .key("tool-box-layout")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .h_full()
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .child(scroll(
-                        rune::col().child(title).child(catalog),
-                        "tools-body",
-                    )),
-            )
-            .child(
-                rune::col()
-                    .w(300.0)
-                    .h_full()
-                    .min_h(0.0)
-                    .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-                    .child(scroll(overview, "tool-box-overview-scroll")),
-            )
-    } else {
-        scroll(
-            rune::col().child(title).child(overview).child(catalog),
-            "tools-body",
-        )
-    }
-}
-
-fn tool_catalog(state: &State, wide: bool, preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut body = rune::col().w_full().min_w(0.0).gap(10.0);
+fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let search = TextInput::new(&state.tool_search)
+        .label("Search tools")
+        .placeholder("Search tools")
+        .width(None)
+        .on_edit(|state: &mut State| &mut state.tool_search)
+        .build(kit)
+        .key("tool-search");
+    let mut landing = search_landing(search, "tool-search-bar");
     if let Some(message) = load_view(
         &state.backend.tools,
         "Tool availability has not been observed.",
-        || ui_components::skeleton_tool_catalog(preferences, kit),
+        || {
+            ui_components::skeleton_catalog_avatars(
+                "tools-loading",
+                "Loading tools",
+                TOOL_TILE_WIDTH,
+                preferences,
+            )
+        },
         kit,
     ) {
-        body = body.child(message);
+        landing = landing.child(message);
     }
     if let Load::Ready(catalog) = &state.backend.tools {
-        if catalog.tools.is_empty() {
-            body = body.child(quiet("No services are advertised by this gateway.", kit));
-        }
-        let mut grid = if wide {
-            rune::row().flex_wrap()
+        let query = state.tool_search.text.trim().to_lowercase();
+        let mut tools = catalog
+            .tools
+            .iter()
+            .filter(|tool| {
+                query.is_empty()
+                    || [&tool.name, &tool.description, &tool.category, &tool.id]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&query))
+            })
+            .peekable();
+        let catalog = if tools.peek().is_some() {
+            ui_components::catalog_avatar_grid()
+                .key("tool-box-grid")
+                .label("Tool catalog")
+                .children(tools.map(|tool| tool_avatar(tool, kit)))
+        } else if catalog.tools.is_empty() {
+            quiet("No tools are advertised by this gateway.", kit)
         } else {
-            rune::col()
-        }
-        .w_full()
-        .gap(10.0);
-        for tool in &catalog.tools {
-            let tile = material::canvas_tile(
-                rune::col()
-                    .min_w(0.0)
-                    .padding(10.0)
-                    .gap(6.0)
-                    .key(format!("tool-{}", tool.id))
-                    .child(
-                        rune::row()
-                            .w_full()
-                            .flex_wrap()
-                            .center_y()
-                            .gap(8.0)
-                            .child(
-                                rune::icon(&icons::TOOLS, 15.0)
-                                    .color(theme::hex(theme::ENTITY_TECH))
-                                    .a11y_hidden(),
-                            )
-                            .child(heading(tool.name.clone(), kit).min_w(0.0).shrink())
-                            .child(rune::spacer())
-                            .child(ui_components::status_pill(
-                                tool.category.clone(),
-                                None,
-                                StatusTone::Cyan,
-                                kit,
-                            )),
-                    )
-                    .child(line(tool.description.clone(), kit))
-                    .child(quiet(tool.restrictions.clone(), kit)),
-                false,
-                preferences,
-            );
-            grid = grid.child(if wide { tile.w_frac(0.48) } else { tile });
-        }
-        if !catalog.tools.is_empty() {
-            body = body.child(grid);
-        }
+            quiet("No tools match your search.", kit).role("status")
+        };
+        landing = landing.child(catalog);
     }
-    body
+    scroll(landing, "tools-body")
 }
 
-fn tools_overview(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let mut body = rune::col()
-        .key("tool-box-overview")
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
+fn tool_description_preview(description: &str) -> String {
+    let description = description.trim();
+    if description.chars().take(TOOL_DESCRIPTION_LIMIT + 1).count() <= TOOL_DESCRIPTION_LIMIT {
+        return description.to_owned();
+    }
+    let prefix: String = description
+        .chars()
+        .take(TOOL_DESCRIPTION_LIMIT - 3)
+        .collect();
+    format!("{}...", prefix.trim_end())
+}
+
+fn catalog_avatar(glyph: &'static rune::Icon, tone: StatusTone, kit: &Kit) -> El {
+    let size = ui_components::CATALOG_AVATAR_SIZE;
+    rune::row()
+        .size(size, size)
+        .radius(size / 2.0)
+        .center()
+        .fill(kit.c.layer_01)
+        .border(1.0, tone.border())
+        .child(rune::icon(glyph, 20.0).color(tone.fg()))
+        .a11y_hidden()
+}
+
+fn tool_avatar(tool: &ToolDefinition, kit: &Kit) -> El {
+    let details = [&tool.description, &tool.restrictions]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    ui_components::catalog_avatar_tile(TOOL_TILE_WIDTH)
+        .key(format!("tool-{}", tool.id))
+        .role("group")
+        .label(tool.name.clone())
+        .description(details.clone())
+        .help(details)
+        .child(catalog_avatar(Page::Tools.icon(), StatusTone::Accent, kit))
         .child(
-            heading("Overview", kit)
-                .role("heading")
-                .key("tool-box-overview-title"),
+            heading(&tool.name, kit)
+                .key(format!("tool-{}-name", tool.id))
+                .w_full()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+                .a11y_hidden(),
         )
-        .child(quiet("Provider API keys", kit));
+        .child(
+            quiet(tool_description_preview(&tool.description), kit)
+                .key(format!("tool-{}-description", tool.id))
+                .w_full()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+                .a11y_hidden(),
+        )
+}
+
+fn vault(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let search = TextInput::new(&state.vault_search)
+        .label("Search provider keys")
+        .placeholder("Search provider keys")
+        .width(None)
+        .on_edit(|state: &mut State| &mut state.vault_search)
+        .build(kit)
+        .key("vault-search");
+    let mut landing = search_landing(search, "vault-search-bar");
     if let Some(message) = load_view(
         &state.backend.profile,
         "Credential availability has not been observed.",
-        || ui_components::skeleton_tool_credentials(preferences, kit),
+        || {
+            ui_components::skeleton_catalog_avatars(
+                "tool-credentials-loading",
+                "Loading provider credentials",
+                VAULT_TILE_WIDTH,
+                preferences,
+            )
+        },
         kit,
     ) {
-        body = body.child(message);
+        landing = landing.child(message);
     }
     if let Load::Ready(profile) = &state.backend.profile {
-        if profile.tool_credentials.is_empty() {
-            body = body.child(quiet("No tool credential slots are configured.", kit));
-        }
-        for credential in &profile.tool_credentials {
-            let provider = credential.provider.clone();
-            let configured = credential.primary_present || credential.fallback_present;
-            let tone = if configured {
-                StatusTone::Ok
-            } else {
-                StatusTone::Warn
-            };
-            body = body.child(material::canvas_tile(
-                rune::col()
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(10.0)
-                    .gap(8.0)
-                    .key(format!("tool-provider-{}", credential.provider))
-                    .child(
-                        rune::row()
-                            .center_y()
-                            .gap(8.0)
-                            .child(ui_components::status_dot(tone, preferences))
-                            .child(heading(credential.provider.clone(), kit).min_w(0.0)),
-                    )
-                    .child(
-                        rune::row()
-                            .flex_wrap()
-                            .gap(6.0)
-                            .child(ui_components::status_pill(
-                                if credential.primary_present {
-                                    "Primary configured"
-                                } else {
-                                    "Primary empty"
-                                },
-                                Some(&icons::KEY),
-                                if credential.primary_present {
-                                    StatusTone::Ok
-                                } else {
-                                    StatusTone::Neutral
-                                },
-                                kit,
-                            ))
-                            .child(ui_components::status_pill(
-                                if credential.fallback_present {
-                                    "Fallback configured"
-                                } else {
-                                    "Fallback empty"
-                                },
-                                None,
-                                if credential.fallback_present {
-                                    StatusTone::Info
-                                } else {
-                                    StatusTone::Neutral
-                                },
-                                kit,
-                            )),
-                    )
-                    .child(
-                        ActionButton::new("Configure API keys")
-                            .key(format!("tool-key-open-{}", credential.provider))
-                            .icon(&icons::KEY)
-                            .finish(MetalFinish::Gunmetal)
-                            .disabled(!state.permission(Permission::ManageConfiguration))
-                            .on_press(move |state: &mut State| {
-                                open_tool_credential_editor(state, &provider);
-                            })
-                            .build(kit, preferences, pointer_ref)
-                            .label(format!("Configure API keys for {}", credential.provider)),
-                    ),
-                false,
-                preferences,
-            ));
-        }
+        let query = state.vault_search.text.trim().to_lowercase();
+        let mut credentials = profile
+            .tool_credentials
+            .iter()
+            .filter(|credential| {
+                query.is_empty() || credential.provider.to_lowercase().contains(&query)
+            })
+            .peekable();
+        let can_configure = state.permission(Permission::ManageConfiguration);
+        let grid = if credentials.peek().is_some() {
+            ui_components::catalog_avatar_grid()
+                .key("vault-grid")
+                .label("Provider keys")
+                .children(
+                    credentials
+                        .map(|credential| provider_key_avatar(credential, can_configure, kit)),
+                )
+        } else if profile.tool_credentials.is_empty() {
+            quiet("No provider key slots are advertised by this gateway.", kit)
+        } else {
+            quiet("No provider keys match your search.", kit).role("status")
+        };
+        landing = landing.child(grid);
     }
-    body
+    tool_key_dialog(state, preferences, kit, layers);
+    scroll(landing, "vault-body")
+}
+
+fn provider_key_avatar(credential: &ToolCredentialMetadata, can_configure: bool, kit: &Kit) -> El {
+    let provider = &credential.provider;
+    let primary = if credential.primary_present {
+        "Primary configured"
+    } else {
+        "Primary empty"
+    };
+    let fallback = if credential.fallback_present {
+        "Fallback configured"
+    } else {
+        "Fallback empty"
+    };
+    let tone = if credential.primary_present || credential.fallback_present {
+        StatusTone::Ok
+    } else {
+        StatusTone::Neutral
+    };
+    let tile = ui_components::catalog_avatar_tile(VAULT_TILE_WIDTH)
+        .key(format!("tool-key-open-{provider}"))
+        .role("button")
+        .label(format!("Configure API keys for {provider}"))
+        .description(format!("{primary}. {fallback}."))
+        .disabled(!can_configure)
+        .child(catalog_avatar(&icons::KEY, tone, kit))
+        .child(
+            heading(provider, kit)
+                .w_full()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+                .a11y_hidden(),
+        )
+        .child(quiet(primary, kit).a11y_hidden())
+        .child(quiet(fallback, kit).a11y_hidden());
+    if can_configure {
+        let provider = provider.clone();
+        tile.focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .hover(kit.c.layer_02)
+            .on_press(move |state: &mut State| open_tool_credential_editor(state, &provider))
+    } else {
+        tile
+    }
 }
 
 fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Vec<El>) {
@@ -420,7 +421,7 @@ fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layer
         rune::col()
             .key("provider-key-editor")
             .w_full()
-            .max_h(316.0)
+            .max_h(384.0)
             .min_h(0.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -551,8 +552,8 @@ fn models(
         .build(kit);
 
     let mut body = rune::col().gap(12.0).child(ui_components::section_header(
-        &icons::MODELS,
-        "Model Assignments",
+        Page::Models.icon(),
+        Page::Models.title(),
         Some("Switch between routing roles and provider account credentials"),
         None,
         Some(tabs),
@@ -769,7 +770,7 @@ fn models(
                         row = row.child(
                             ActionButton::new("Edit assignment")
                                 .key(format!("model-role-edit-{role}"))
-                                .icon(&icons::MODELS)
+                                .icon(Page::Models.icon())
                                 .finish(MetalFinish::Gunmetal)
                                 .disabled(!state.permission(Permission::ManageConfiguration))
                                 .on_press(move |state: &mut State| state.edit_model_role(&edited))
@@ -958,8 +959,8 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         None
     };
     let mut body = rune::col().gap(12.0).child(ui_components::section_header(
-        &icons::JOBS,
-        "Jobs & Logs",
+        Page::Jobs.icon(),
+        Page::Jobs.title(),
         None,
         count_pill,
         None,
@@ -1147,6 +1148,7 @@ fn actor_seed_retry_confirmation(
     state: &State,
     confirmation: &JobActionConfirmation,
     kit: &Kit,
+    preferences: ViewPreferences,
 ) -> El {
     let pending = matches!(state.job_actions.response, Load::Loading);
     let disabled_reason = (!pending)
@@ -1164,24 +1166,22 @@ fn actor_seed_retry_confirmation(
             .as_deref()
             .unwrap_or("The failed task resumes from its saved checkpoint.")
     };
-    let confirm = IconButton::new(kit.glyph.check)
-        .variant(IconButtonVariant::Submit)
-        .control_size(ControlSize::ExtraLarge)
-        .label("Confirm retry")
-        .help("Confirm retry")
-        .disabled(pending || disabled_reason.is_some())
+    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    let confirm = ActionButton::icon_only("Confirm retry", kit.glyph.check)
+        .key(JOB_RETRY_CONFIRM_KEY)
+        .finish(MetalFinish::FracturedConfirm)
+        .busy(pending)
+        .disabled(disabled_reason.is_some())
         .on_press(State::confirm_job_action)
-        .build(kit)
-        .key(JOB_RETRY_CONFIRM_KEY);
-    let cancel = IconButton::new(kit.glyph.close)
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::ExtraLarge)
-        .label("Cancel retry")
-        .help("Cancel retry")
+        .build(kit, preferences, pointer_ref)
+        .help("Confirm retry");
+    let cancel = ActionButton::icon_only("Cancel retry", kit.glyph.close)
+        .key("job-action-cancel")
+        .finish(MetalFinish::Fractured)
         .disabled(pending)
         .on_press_tx(dismiss_actor_seed_retry)
-        .build(kit)
-        .key("job-action-cancel");
+        .build(kit, preferences, pointer_ref)
+        .help("Cancel retry");
     rune::row()
         .key("job-action-confirmation")
         .w_full()
@@ -1196,7 +1196,7 @@ fn actor_seed_retry_confirmation(
                 .child(heading(format!("Confirm retry for {title}"), kit))
                 .child(quiet(description, kit)),
         )
-        .child(rune::row().w(80.0).gap(8.0).child(confirm).child(cancel))
+        .child(rune::row().gap(8.0).child(confirm).child(cancel))
         .on_key(|state: &mut State, event, tx| {
             if event.key != Key::Escape {
                 return false;
@@ -1289,7 +1289,11 @@ impl LogJobAction {
     fn button(self, state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
         ActionButton::new(format!("{} job", self.verb))
             .key(self.key)
-            .finish(MetalFinish::ObsidianPill)
+            .finish(if self.action == JobAction::Resume {
+                MetalFinish::FracturedConfirm
+            } else {
+                MetalFinish::FracturedDanger
+            })
             .on_press_tx(move |state: &mut State, tx| {
                 state.preview_job_action(self.action);
                 if state.job_actions.confirmation.is_some() {
@@ -1310,7 +1314,6 @@ fn log_job_confirmation(
     action: LogJobAction,
     kit: &Kit,
     preferences: ViewPreferences,
-    detail_width: f32,
 ) -> El {
     let pending = matches!(state.job_actions.response, Load::Loading);
     let unavailable = (!pending)
@@ -1330,6 +1333,7 @@ fn log_job_confirmation(
     let resuming = action.action == JobAction::Resume;
     let keep = ActionButton::new(if resuming { "Stay paused" } else { "Keep job" })
         .key(KEEP_JOB_KEY)
+        .finish(MetalFinish::Fractured)
         .disabled(pending)
         .on_press_tx(move |state: &mut State, tx| action.dismiss(state, tx))
         .build(kit, preferences, pointer_ref);
@@ -1347,11 +1351,7 @@ fn log_job_confirmation(
             state.restore_deleted_job_focus(tx);
         })
         .build(kit, preferences, pointer_ref);
-    let buttons = if detail_width < 420.0 {
-        rune::col()
-    } else {
-        rune::row().center_y()
-    };
+    let buttons = rune::row().w_full().center_y().flex_wrap().justify_end();
     card(
         state,
         preferences,
@@ -1401,6 +1401,8 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             }
         })
         .build(kit, preferences, pointer_ref);
+    let mut actions = rune::row().key("job-logs-actions").gap(8.0).center_y();
+    let mut action_feedback = Vec::new();
     let mut detail_col = rune::col().gap(12.0);
     if let Some(message) = load_view(
         &state.backend.detail,
@@ -1415,7 +1417,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         let tone = state_tone(&detail.job.state);
         let error_summary = job_error_summary(&detail.job);
         let mut details = rune::col().gap(10.0).child(ui_components::section_header(
-            &icons::JOBS,
+            Page::Jobs.icon(),
             detail_title,
             Some(&format!(
                 "{} · {} · {}",
@@ -1427,7 +1429,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 tone,
                 kit,
             )),
-            crate::activity_triage::explain_job_button(state, kit),
+            None,
             kit,
         ));
         if let Some((done, total)) = detail
@@ -1490,48 +1492,35 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             let is_actor_seed =
                 matches!(detail.job.operation.as_str(), "actor_seed" | "seed_actors");
             if let Some(confirmation) = retry_confirmation.filter(|_| is_actor_seed) {
-                details = details.child(actor_seed_retry_confirmation(state, confirmation, kit));
+                action_feedback.push(actor_seed_retry_confirmation(
+                    state,
+                    confirmation,
+                    kit,
+                    preferences,
+                ));
             } else if detail.job.state == "failed"
                 && detail.job.can_retry
                 && (confirmation.is_none() || retry_confirmation.is_some())
             {
                 let retry_reason = state.job_action_disabled_reason(JobAction::Retry);
                 let retry_busy = matches!(state.job_actions.response, Load::Loading);
-                details = details.child(
-                    rune::row().w_full().center_y().gap(8.0).child(
-                        ActionButton::new("Retry job")
-                            .key(JOB_RETRY_KEY)
-                            .icon(&icons::REFRESH)
-                            .finish(MetalFinish::GoldCta)
-                            .status(
-                                if retry_busy {
-                                    "Retrying…"
-                                } else if retry_reason.is_none() {
-                                    "Ready"
-                                } else {
-                                    "Unavailable"
-                                },
-                                if retry_busy {
-                                    StatusTone::Accent
-                                } else if retry_reason.is_none() {
-                                    StatusTone::Ok
-                                } else {
-                                    StatusTone::Warn
-                                },
-                            )
-                            .busy(retry_busy)
-                            .disabled(retry_reason.is_some())
-                            .on_press_tx(move |state: &mut State, tx| {
-                                state.preview_job_action(JobAction::Retry);
-                                if is_actor_seed && state.job_actions.confirmation.is_some() {
-                                    tx.focus(JOB_RETRY_CONFIRM_KEY, tx.focus_visible());
-                                }
-                            })
-                            .build(kit, preferences, pointer_ref),
-                    ),
+                actions = actions.child(
+                    ActionButton::new("Retry job")
+                        .key(JOB_RETRY_KEY)
+                        .icon(&icons::REFRESH)
+                        .finish(MetalFinish::Fractured)
+                        .busy(retry_busy)
+                        .disabled(retry_reason.is_some())
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.preview_job_action(JobAction::Retry);
+                            if is_actor_seed && state.job_actions.confirmation.is_some() {
+                                tx.focus(JOB_RETRY_CONFIRM_KEY, tx.focus_visible());
+                            }
+                        })
+                        .build(kit, preferences, pointer_ref),
                 );
                 if let Some(reason) = retry_reason {
-                    details = details.child(quiet(reason, kit));
+                    action_feedback.push(quiet(reason, kit));
                 }
             }
             if let Some(confirmation) = retry_confirmation.filter(|_| !is_actor_seed) {
@@ -1540,36 +1529,24 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .key(JOB_RETRY_CONFIRM_KEY)
                     .icon(&icons::SHIELD_CHECK)
                     .finish(MetalFinish::FracturedConfirm)
-                    .status(
-                        if confirming { "Queuing…" } else { "Ready" },
-                        if confirming {
-                            StatusTone::Accent
-                        } else {
-                            StatusTone::Ok
-                        },
-                    )
                     .busy(confirming)
-                    .disabled(confirming)
                     .on_press(|state: &mut State| state.confirm_job_action())
                     .build(kit, preferences, pointer_ref);
                 let cancel_button = ActionButton::new("Keep current job state")
-                    .finish(MetalFinish::Gunmetal)
+                    .finish(MetalFinish::Fractured)
                     .on_press(|state: &mut State| {
                         state.job_actions.confirmation = None;
                     })
                     .build(kit, preferences, pointer_ref);
-                let action_buttons = if detail_width < 420.0 {
-                    rune::col()
-                        .gap(8.0)
-                        .child(confirm_button)
-                        .child(cancel_button)
-                } else {
-                    rune::row()
-                        .gap(8.0)
-                        .child(confirm_button)
-                        .child(cancel_button)
-                };
-                details = details.child(card(
+                let action_buttons = rune::row()
+                    .w_full()
+                    .center_y()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(confirm_button)
+                    .child(cancel_button);
+                action_feedback.push(card(
                     state,
                     preferences,
                     StatusTone::Accent,
@@ -1605,7 +1582,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         Some(JobAction::Delete) => "Deleting job and logs…",
                         _ => "Submitting retry…",
                     };
-                    details = details.child(ui_components::async_status_strip(
+                    action_feedback.push(ui_components::async_status_strip(
                         "job-action-loading",
                         label,
                         "Waiting for the backend receipt",
@@ -1625,7 +1602,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         JobAction::Delete => "Job and logs deleted",
                         _ => "Job action completed",
                     };
-                    details = details.child(
+                    action_feedback.push(
                         ui_components::async_status_strip(
                             "job-action-receipt",
                             label,
@@ -1642,11 +1619,12 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     );
                 }
                 Load::Failed(error) if matching_attempt.is_some() => {
-                    details = details.child(line(error.clone(), kit).role("alert")).child(
+                    action_feedback.push(line(error.clone(), kit).role("alert"));
+                    actions = actions.child(
                         ActionButton::new("Retry exact request")
                             .key("job-action-retry-exact")
                             .icon(&icons::REFRESH)
-                            .finish(MetalFinish::GoldCta)
+                            .finish(MetalFinish::Fractured)
                             .on_press_tx(|state: &mut State, tx| {
                                 state.retry_exact_job_action();
                                 state.restore_deleted_job_focus(tx);
@@ -1655,12 +1633,12 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     );
                 }
                 Load::Failed(error) if state.job_actions.attempt.is_none() => {
-                    details = details.child(line(error.clone(), kit).role("alert"));
+                    action_feedback.push(line(error.clone(), kit).role("alert"));
                 }
                 _ => {}
             }
             if let Some(message) = &state.job_actions.message {
-                details = details.child(line(message.clone(), kit).role("status"));
+                action_feedback.push(line(message.clone(), kit).role("status"));
             }
             if let Some(result) = &detail.maintenance_result {
                 details = details.child(result.view(kit));
@@ -1674,6 +1652,14 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 })
                 .filter_map(|action| LogJobAction::from_action(action, &detail.job))
                 .map(|action| action.button(state, kit, preferences));
+            actions =
+                actions
+                    .children(log_actions)
+                    .children(crate::activity_triage::explain_job_button(
+                        state,
+                        kit,
+                        preferences,
+                    ));
             details = details.child(
                 rune::row()
                     .w_full()
@@ -1693,26 +1679,24 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                         None,
                         tone,
                         kit,
-                    ))
-                    .children(log_actions),
+                    )),
             );
             if detail.job.action_reason_code == "actor_index_settling"
                 && state.permission(Permission::DeleteJob)
             {
-                details = details.children(
+                action_feedback.extend(
                     state
                         .job_action_disabled_reason(JobAction::Delete)
                         .map(|reason| quiet(reason, kit).role("status")),
                 );
             }
             if let Some((confirmation, action)) = log_confirmation {
-                details = details.child(log_job_confirmation(
+                action_feedback.push(log_job_confirmation(
                     state,
                     confirmation,
                     action,
                     kit,
                     preferences,
-                    detail_width,
                 ));
             }
             // One status strip with one key. Its title follows the job and the live toggle, never
@@ -1833,7 +1817,24 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(rune::row().w_full().px(20.0).pt(12.0).child(back))
+        .child(
+            rune::col()
+                .w_full()
+                .px(20.0)
+                .pt(12.0)
+                .gap(8.0)
+                .child(
+                    rune::row()
+                        .key("job-logs-toolbar")
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(back)
+                        .child(rune::spacer())
+                        .child(actions),
+                )
+                .children(action_feedback),
+        )
         .child(scroll(detail_col, "jobs-logs-body"))
 }
 
@@ -2275,8 +2276,8 @@ pub(crate) fn maintenance(
     let mut body = rune::col()
         .gap(12.0)
         .child(ui_components::section_header(
-            &icons::SEED,
-            "Actor Maintenance",
+            Page::Seed.icon(),
+            Page::Seed.title(),
             Some("Seed the actor catalog, then make it searchable."),
             readiness_unsynced,
             Some(refresh_btn),
@@ -3041,6 +3042,7 @@ fn jobs_tail(
 
 #[cfg(test)]
 mod workflow_tests {
+    use fleetworks_contracts::context::Permission;
     use rune::Env;
     use rune::Runtime;
 
@@ -3057,31 +3059,53 @@ mod workflow_tests {
     use crate::configuration::ConfigurationAction;
     use crate::configuration::ConfigurationChange;
 
-    fn tools_fixture() -> State {
+    use super::TOOL_DESCRIPTION_LIMIT;
+
+    const TOOL_NAME: &str = "Fixture News Intake and Source Verification Tool";
+
+    fn tool_vault_fixture(page: Page) -> State {
         let mut state = crate::tests::registered_fixture();
-        state.page = Page::Tools;
+        state.page = page;
         state.backend.profile = Load::Ready(ProfileSnapshot {
             configuration_revision: 1,
             configuration_format: 4,
             accounts: Vec::new(),
-            tool_credentials: vec![ToolCredentialMetadata {
-                provider: "newsdata".into(),
-                primary_present: true,
-                fallback_present: true,
-            }],
+            tool_credentials: vec![
+                ToolCredentialMetadata {
+                    provider: "newsdata".into(),
+                    primary_present: true,
+                    fallback_present: true,
+                },
+                ToolCredentialMetadata {
+                    provider: "gnews".into(),
+                    primary_present: false,
+                    fallback_present: false,
+                },
+            ],
             setup_required: false,
             portable_schema_version: 4,
         });
         state.backend.tools = Load::Ready(ToolCatalog {
-            tools: vec![ToolDefinition {
-                id: "fixture".into(),
-                name: "Fixture tool".into(),
-                category: "News".into(),
-                description: "Synthetic tool".into(),
-                inputs: Vec::new(),
-                restrictions: String::new(),
-                timeout_seconds: 1,
-            }],
+            tools: vec![
+                ToolDefinition {
+                    id: "fixture".into(),
+                    name: TOOL_NAME.into(),
+                    category: "News".into(),
+                    description: "Find résumés and sources. ".repeat(6),
+                    inputs: Vec::new(),
+                    restrictions: "Synthetic data only".into(),
+                    timeout_seconds: 1,
+                },
+                ToolDefinition {
+                    id: "other".into(),
+                    name: "Other tool".into(),
+                    category: "Sources".into(),
+                    description: "Synthetic tool".into(),
+                    inputs: Vec::new(),
+                    restrictions: String::new(),
+                    timeout_seconds: 1,
+                },
+            ],
         });
         state
     }
@@ -3122,34 +3146,84 @@ mod workflow_tests {
     }
 
     #[test]
-    fn tool_box_keeps_provider_controls_in_the_responsive_overview() {
-        for (size, wide) in [((640.0, 480.0), false), ((1440.0, 860.0), true)] {
-            let mut runtime = render(tools_fixture(), size);
+    fn tool_box_filters_avatars_with_full_names_and_bounded_previews() {
+        for size in [(640.0, 480.0), (1440.0, 860.0)] {
+            let mut runtime = render(tool_vault_fixture(Page::Tools), size);
 
-            let overview = runtime.find("tool-box-overview-title").unwrap();
-            let catalog = runtime.find("tool-fixture").unwrap();
-            assert_eq!(runtime.find("tool-box-overview-scroll").is_some(), wide);
-            if wide {
-                assert!(overview.0 > catalog.0);
-            } else {
-                assert!(overview.1 < catalog.1);
-            }
-            let (x, y) = runtime.find("tool-key-open-newsdata").unwrap();
-            assert!((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y));
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(2.0 / 60.0);
-            assert!(runtime.state.tool_key_dialog);
-            assert_eq!(runtime.state.configuration.tool_provider.text, "newsdata");
-            assert!(runtime.find("tool-key-primary").is_some());
-            assert!(runtime.find("tool-key-fallback").is_some());
+            assert!(runtime.find("tool-fixture").is_some());
+            assert!(runtime.find("tool-other").is_some());
+            assert!(runtime.find("tool-key-open-newsdata").is_none());
+            let elements = runtime.elements();
+            let displayed = |key| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .and_then(|element| element.text.as_deref())
+                    .expect("rendered catalog text")
+            };
+            assert_eq!(displayed("tool-fixture-name"), TOOL_NAME);
+            let preview = displayed("tool-fixture-description");
+            assert!(preview.starts_with("Find résumés"));
+            assert!(preview.ends_with("..."));
+            assert!(preview.chars().count() <= TOOL_DESCRIPTION_LIMIT);
+            assert_eq!(displayed("tool-other-description"), "Synthetic tool");
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Synthetic data only"));
+
+            click(&mut runtime, "tool-search/value/input");
+            runtime.paste("vErIfIcAtIoN");
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("tool-fixture").is_some());
+            assert!(runtime.find("tool-other").is_none());
         }
     }
 
     #[test]
-    fn tool_box_reviews_explicit_key_slot_changes_before_sending() {
+    fn vault_filters_provider_keys_and_opens_the_selected_editor() {
+        for size in [(640.0, 480.0), (1440.0, 860.0)] {
+            let mut runtime = render(tool_vault_fixture(Page::Vault), size);
+            assert!(runtime.find("tool-fixture").is_none());
+            assert!(runtime.find("tool-key-open-newsdata").is_some());
+            assert!(runtime.find("tool-key-open-gnews").is_some());
+
+            click(&mut runtime, "vault-search/value/input");
+            runtime.paste("NEWSdata");
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("tool-key-open-gnews").is_none());
+            click(&mut runtime, "tool-key-open-newsdata");
+            assert!(runtime.state.tool_key_dialog);
+            assert_eq!(runtime.state.configuration.tool_provider.text, "newsdata");
+            assert!(runtime.find("tool-key-primary").is_some());
+            assert!(runtime.find("tool-key-fallback").is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("tool-credentials-preview")
+                    && element.visible == element.rect
+            }));
+        }
+    }
+
+    #[test]
+    fn vault_key_avatars_require_configuration_permission() {
+        let mut state = tool_vault_fixture(Page::Vault);
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .permissions
+            .retain(|permission| *permission != Permission::ManageConfiguration);
+        let mut runtime = render(state, (640.0, 480.0));
+        click(&mut runtime, "tool-key-open-newsdata");
+        assert!(!runtime.state.tool_key_dialog);
+        assert!(runtime.state.configuration.tool_provider.text.is_empty());
+    }
+
+    #[test]
+    fn vault_reviews_explicit_key_slot_changes_before_sending() {
         const DRAFT: &str = "synthetic-primary-rotation";
-        let mut runtime = render(tools_fixture(), (640.0, 480.0));
+        let mut runtime = render(tool_vault_fixture(Page::Vault), (640.0, 480.0));
         let action = ConfigurationAction::ToolCredentials;
         click(&mut runtime, "tool-key-open-newsdata");
         click(&mut runtime, "tool-key-primary/value/input");

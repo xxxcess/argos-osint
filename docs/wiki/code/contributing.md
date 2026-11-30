@@ -4,11 +4,21 @@
 
 Detailed agent rules, loaded before editing or running checks.
 
+## Choose a verification scope
+
+Ask the user once unless they have already authorized the scope. Offer the applicable choices and confirm where builds and tests run.
+
+1. **Scoped checks and native review.** Run static checks and targeted feature tests through the affected code paths. Agree on local or GitHub CI execution and include the requested native review.
+2. **Local checks and workstation benchmark, then pause for user review.** Offer this for changes that affect the Inbox Assistant. Run scoped static and feature checks locally, then run the [packaged workstation benchmark](../../../deploy/inbox-qa.md#workstation-question-benchmark) against a matching app and verified worker pack in isolated state. Hand off the app path, benchmark report, and exact installed-app review steps. Stop for the user to test locally and provide feedback before starting any further checks.
+3. **All applicable gates through resolution.** Run the affected checks under the resource and platform rules below. Resolve implementation failures and record remaining blockers.
+
+For either scoped choice, report the executed checks and outcomes alongside any pending native, Docker, embedded, or platform evidence. Carry the selected scope and handoff into the named plan. Reuse that authorization for affected retries.
+
+When the user selects GitHub CI, push a task branch and inspect checks for its exact revision. Reserve local compilation for a requested native review that the hosted artifact cannot support.
+
 ## Build and test
 
 For Nightly GSD, use [GitHub Actions first](../../../.agents/skills/gsd/SKILL.md#github-ci-first). Apply this to scoped checks and retries as well as full gates. Prefer building in GitHub CI over slow local full builds; if opening the app locally on this computer, pull down the CI package matching the exact host platform/architecture and replace only the changed files in the locally synced shared cache under the repository root `target/` folder. Use the local recipes below only for necessary host-specific evidence within the authorized scope.
-
-Before running verification tests, ask the user to choose the scope once unless it is already authorized in the session: (1) verify feature functionality through scoped checks, then hand off native review on the user's local machine, or (2) run all applicable verification checks until implementation issues are resolved. Scope (1) has three phases: static formatting/contract checks, targeted feature tests through the real affected code path, and a handoff listing exact native review steps plus any unrun Docker, embedded, installed-app or platform gates. Confirm where builds and tests run. When the user selects GitHub CI, push a task branch and inspect checks for its exact revision; do not compile locally until a requested native review requires it. Scope (2) continues through all applicable gates under the resource and platform rules below. The gate commands below describe authorized verification; they do not override this scope choice.
 
 For first-pass native UI changes, review the exact-head Linux app package and inspect the Rune captures in the CI artifact. Record the visual verdict on the PR. The [visual review workflow](native-verification.md#dispatchable-ui-visual-review) supplies additional selected captures after the first pass. Record durable evidence in the affected docs or an exact-head release.
 
@@ -27,7 +37,7 @@ Rust 1.95.0 is pinned. Agents build through `python3 scripts/agent_cargo.py … 
 
 Run `cargo fmt --all -- --check` before costly Rust checks. If it fails, inspect the dirty diff, format the affected task-owned files under the existing authorization, preserve semantics and unrelated work, then rerun the check. Formatting failure must be resolved or reported; never silently waive the gate.
 
-For Fleetworks client, service, deployment or web work, start with the [scope planner](ci.md#fleetworksyml--scoped-branch-checks). `local` runs the selected host-native iteration checks and includes working-tree paths. Native client contract and workstation unit tests need no datastore. Run the selected hosted checks for platform, server and packaged evidence. Use the embedded gate for affected compatibility and embedded-storage behavior.
+For Fleetworks client, service, deployment or web work, start with the [scope planner](ci.md#fleetworksyml--scoped-branch-checks). `local` runs the selected host-native iteration checks and includes working-tree paths. Native client contract and workstation unit tests need no datastore. Run the selected hosted checks for platform, server and packaged evidence within the authorized scope. Use the embedded gate when verification reaches affected compatibility and embedded-storage behavior.
 
 <a id="development-loops-local-cli-and-docker"></a>
 

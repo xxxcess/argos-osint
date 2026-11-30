@@ -2798,6 +2798,7 @@ mod tests {
         let unrelated =
             ChatSourceReference::new(ChatSourceKind::Job, "another-job".into()).unwrap();
         for prompt in [
+            "what happened?",
             "What happened with this job?",
             "Why did the attached job fail?",
             "Show any warnings in the selected job's logs",

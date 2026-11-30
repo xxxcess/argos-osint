@@ -709,9 +709,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.settings_open);
 
-        let (x, y) = runtime
-            .find("nav-models")
-            .expect("Model Assignments in the sidebar");
+        let (x, y) = runtime.find("nav-models").expect("Roles in the sidebar");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);

@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -37,6 +38,7 @@ use fleetworks_contracts::chat::QA_HISTORY_FEATURE;
 use fleetworks_contracts::chat::QA_INBOX_NOTIFICATIONS_FEATURE;
 use fleetworks_contracts::chat::QA_JOB_NOTIFICATION_LOGS_FEATURE;
 use fleetworks_contracts::chat::QA_MAX_RETAINED_TURNS;
+use fleetworks_contracts::chat::QA_MAX_THREADS;
 use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
 use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
 use fleetworks_contracts::context::MutationContext;
@@ -79,6 +81,8 @@ const SETTINGS_REFRESH: f64 = 5.0;
 const HISTORY_REFRESH: f64 = 15.0;
 const STARTUP_REFRESH: f64 = 1.0;
 const MIN_EVENT_INTERVAL: f64 = 0.2;
+const QUESTION_RETRY_DELAY: f64 = 0.5;
+const QUESTION_RETRY_LIMIT: u8 = 2;
 const QUESTION_ROW: &str = "inbox-qa-question-row";
 const ANSWER_ROW: &str = "inbox-qa-live-answer";
 const COMPOSER: &str = "inbox-qa-composer";
@@ -100,6 +104,7 @@ const TRANSCRIPT_FOOTER: &str = "inbox-qa-transcript-footer";
 const TRANSCRIPT_METRICS: &str = "inbox-qa-transcript-metrics";
 const RESPONSE_TIME: &str = "inbox-qa-response-time";
 const RETRY_QUESTION: &str = "inbox-qa-retry-question";
+const QUESTION_RECOVERY_STATUS: &str = "inbox-qa-question-recovery-status";
 const PREVIOUS_EXCHANGE_USED: &str = "inbox-qa-previous-exchange-used";
 const EXPLAIN_PREVIEW: &str = "inbox-qa-explain-preview";
 const EXPLAIN_SOURCE_ROW: &str = "inbox-qa-explain-source-row";
@@ -145,10 +150,22 @@ struct SubmittedAttachment {
     draft_text: String,
 }
 
-// The turn reply does not echo the attachment. Keep it only for this admission.
-struct AdmittedAttachment {
+// Legacy turns do not echo the question's source. Keep the admitted request for recovery.
+struct AdmittedQuestion {
     turn_id: String,
-    attachment: SubmittedAttachment,
+    request: QaTurnRequest,
+}
+
+struct QuestionRecovery {
+    request: QaTurnRequest,
+    attempts: u8,
+    retry_at: Option<f64>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RecoveryOutcome {
+    Retried,
+    Exhausted,
 }
 
 impl Pending {
@@ -166,6 +183,7 @@ impl Pending {
 enum SubmissionOrigin {
     Composer,
     NextRoute,
+    Recovery,
 }
 
 struct TraceView {
@@ -304,7 +322,9 @@ pub(crate) struct InboxQa {
     history: TranscriptHistory,
     threads: threads::Threads,
     pending: Option<Pending>,
-    admitted_attachment: Option<AdmittedAttachment>,
+    admitted_question: Option<AdmittedQuestion>,
+    recovery: Option<QuestionRecovery>,
+    recovery_outcomes: VecDeque<(String, RecoveryOutcome)>,
     draft: TextEdit,
     source: Option<SelectedSource>,
     status: Option<QaStatus>,
@@ -334,7 +354,9 @@ impl Default for InboxQa {
             history: TranscriptHistory::default(),
             threads: threads::Threads::default(),
             pending: None,
-            admitted_attachment: None,
+            admitted_question: None,
+            recovery: None,
+            recovery_outcomes: VecDeque::new(),
             draft: TextEdit::new(""),
             source: None,
             status: None,
@@ -400,6 +422,9 @@ impl InboxQa {
     }
 
     fn begin_submission(&mut self, request: QaTurnRequest, origin: SubmissionOrigin) {
+        if origin != SubmissionOrigin::Recovery {
+            self.recovery = None;
+        }
         let mut pending = Pending::new(request, origin);
         if origin == SubmissionOrigin::Composer {
             let source = if self.selected_thread().is_some() {
@@ -427,6 +452,7 @@ impl InboxQa {
     /// An ordinary disconnect hides the exchange until the same authority is confirmed again.
     pub(crate) fn detach(&mut self) {
         self.request = None;
+        self.recovery = None;
         self.request_revision = self.request_revision.wrapping_add(1);
         self.settings_loaded = false;
         self.history = TranscriptHistory::default();
@@ -441,7 +467,9 @@ impl InboxQa {
         self.threads.retire();
         self.reset_transcript_view();
         self.pending = None;
-        self.admitted_attachment = None;
+        self.admitted_question = None;
+        self.recovery = None;
+        self.recovery_outcomes.clear();
         self.draft = TextEdit::new("");
         self.source = None;
     }
@@ -454,6 +482,7 @@ impl InboxQa {
         self.reset_sources_view();
         self.trace_view = None;
         self.trace_returning = false;
+        self.threads.returning = false;
     }
 
     pub(crate) fn close_thread_list(&mut self) {
@@ -493,13 +522,13 @@ impl InboxQa {
                 return;
             }
         }
-        if self.admitted_attachment.as_ref().is_some_and(|admitted| {
+        if self.admitted_question.as_ref().is_some_and(|admitted| {
             turn.as_ref().is_none_or(|turn| {
                 turn.turn_id != admitted.turn_id
-                    || (turn.state.is_terminal() && !observation_expired(turn))
+                    || (turn.state.is_terminal() && !recoverable_question(turn))
             })
         }) {
-            self.admitted_attachment = None;
+            self.admitted_question = None;
         }
         let previous = self
             .latest
@@ -680,18 +709,17 @@ impl InboxQa {
 
     fn accept_pending(&mut self, turn: &QaTurn) -> Option<SubmissionOrigin> {
         let same_thread = self.matches_thread(turn.thread.as_ref());
-        let pending = self.pending.as_mut().filter(|pending| {
+        if !self.pending.as_ref().is_some_and(|pending| {
             pending.request.request_id == turn.request_id && pending.request.thread == turn.thread
-        })?;
+        }) {
+            return None;
+        }
+        let pending = self.pending.take()?;
         let origin = pending.origin;
-        self.admitted_attachment = pending
-            .attachment
-            .take()
-            .map(|attachment| AdmittedAttachment {
-                turn_id: turn.turn_id.clone(),
-                attachment,
-            });
-        self.pending = None;
+        self.admitted_question = Some(AdmittedQuestion {
+            turn_id: turn.turn_id.clone(),
+            request: pending.request,
+        });
         if same_thread {
             self.history.select(None);
             if origin == SubmissionOrigin::Composer {
@@ -701,6 +729,18 @@ impl InboxQa {
         }
         self.resume = false;
         Some(origin)
+    }
+
+    fn record_recovery(&mut self, request_id: String, outcome: RecoveryOutcome) {
+        self.recovery_outcomes.push_front((request_id, outcome));
+        self.recovery_outcomes
+            .truncate(QA_MAX_THREADS * QA_MAX_RETAINED_TURNS);
+    }
+
+    fn recovery_outcome(&self, request_id: &str) -> Option<RecoveryOutcome> {
+        self.recovery_outcomes
+            .iter()
+            .find_map(|(id, outcome)| (id == request_id).then_some(*outcome))
     }
 
     fn reject_submission(&mut self, error: ClientError, now: f64) -> Option<SubmissionOrigin> {
@@ -752,9 +792,12 @@ fn active(state: QaTurnState) -> bool {
     matches!(state, QaTurnState::Queued | QaTurnState::Running)
 }
 
-fn observation_expired(turn: &QaTurn) -> bool {
+fn recoverable_question(turn: &QaTurn) -> bool {
     turn.state == QaTurnState::InsufficientContext
-        && turn.limitation == Some(QaTurnLimitation::ObservationExpired)
+        && !matches!(
+            turn.limitation,
+            Some(QaTurnLimitation::CapabilityUnavailable | QaTurnLimitation::QuestionTooLong)
+        )
 }
 
 fn denied(error: ClientError) -> bool {
@@ -965,6 +1008,7 @@ impl State {
         }
         self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
         if self.inbox.transcript_collapsed {
+            self.inbox_qa.threads.returning = false;
             self.refresh_collapsed_inbox_threads(tx);
         } else {
             let qa = &self.inbox_qa;
@@ -1020,6 +1064,7 @@ impl State {
         {
             return;
         }
+        self.inbox_qa.threads.returning = false;
         self.inbox_qa.trace_returning = false;
         self.inbox_qa.trace_view = Some(TraceView {
             turn_id: turn_id.to_owned(),
@@ -1036,6 +1081,7 @@ impl State {
         let Some(view) = self.inbox_qa.trace_view.take() else {
             return false;
         };
+        self.inbox_qa.threads.returning = false;
         self.inbox_qa.trace_returning = true;
         tx.scroll_to_y(crate::inbox::SCROLL, view.reply_offset);
         tx.focus(TRACE_TOGGLE, tx.focus_visible());
@@ -1053,6 +1099,7 @@ impl State {
             return;
         }
         self.inbox_qa.sources_turn_id = Some(turn_id.to_owned());
+        self.inbox_qa.threads.returning = false;
         self.inbox_qa.trace_returning = false;
         tx.focus(SOURCES_BACK, tx.focus_visible());
         tx.scroll_into_view(SOURCES_BACK);
@@ -1069,6 +1116,7 @@ impl State {
             return false;
         }
         self.inbox_qa.reset_sources_view();
+        self.inbox_qa.threads.returning = false;
         tx.focus(SOURCES_TOGGLE, tx.focus_visible());
         tx.scroll_into_view(SOURCES_TOGGLE);
         true
@@ -1242,45 +1290,139 @@ impl State {
                 || (!self.inbox_threads_open() && self.inbox_qa.threads.can_submit()))
     }
 
-    fn can_retry_inbox_question(&self) -> bool {
+    fn can_retry_inbox_question(&self, turn: &QaTurn) -> bool {
         let qa = &self.inbox_qa;
         self.inbox.open
             && self.can_send_inbox_qa()
-            && self.browsed_inbox_qa_turn().is_none()
-            && qa.draft.text.is_empty()
-            && !qa.draft.is_composing()
-            && qa
-                .latest
-                .as_ref()
-                .zip(qa.admitted_attachment.as_ref())
-                .is_some_and(|(turn, admitted)| {
-                    qa.matches_thread(turn.thread.as_ref())
-                        && turn.turn_id == admitted.turn_id
-                        && observation_expired(turn)
-                        && qa.source.as_ref().is_none_or(|source| {
-                            qa.selected_thread().is_some()
-                                && source.reference == admitted.attachment.source.reference
-                        })
-                })
+            && qa.recovery.is_none()
+            && recoverable_question(turn)
+            && qa.recovery_outcome(&turn.request_id).is_none()
+            && (turn.thread.is_some()
+                || qa
+                    .admitted_question
+                    .as_ref()
+                    .is_some_and(|admitted| admitted.turn_id == turn.turn_id))
     }
 
-    fn restore_inbox_question(&mut self, tx: &mut Tx) {
-        if !self.can_retry_inbox_question() {
-            return;
-        }
-        let Some(admitted) = self.inbox_qa.admitted_attachment.take() else {
+    fn retry_inbox_question(&mut self, turn_id: &str, tx: &mut Tx) {
+        let Some(turn) = self
+            .displayed_inbox_qa_turn()
+            .filter(|turn| turn.turn_id == turn_id && self.can_retry_inbox_question(turn))
+        else {
             return;
         };
-        let attachment = admitted.attachment;
-        self.inbox_qa.draft = TextEdit::new(attachment.draft_text);
-        self.inbox_qa.source = Some(attachment.source);
-        if self.supports_inbox_threads() {
-            self.inbox_qa.threads.preview = threads::Preview::Retry;
+        let Some(request) = self.inbox_question_to_retry(turn) else {
+            return;
+        };
+        self.inbox_qa.recovery = Some(QuestionRecovery {
+            request,
+            attempts: 0,
+            retry_at: Some(tx.clock() + QUESTION_RETRY_DELAY),
+        });
+        tx.wake_after(Duration::from_secs_f64(QUESTION_RETRY_DELAY));
+    }
+
+    fn inbox_question_to_retry(&self, turn: &QaTurn) -> Option<QaTurnRequest> {
+        if let Some(admitted) = self
+            .inbox_qa
+            .admitted_question
+            .as_ref()
+            .filter(|admitted| admitted.turn_id == turn.turn_id)
+        {
+            return Some(admitted.request.clone());
         }
-        self.inbox_qa.status = None;
-        self.inbox_qa.reset_transcript_view();
-        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
-        tx.focus(COMPOSER, true);
+        let scope = turn.thread.clone()?;
+        let context = self.registration.context.as_ref()?;
+        QaTurnRequest::new(
+            turn.request_id.clone(),
+            MutationContext::new(context),
+            turn.question.clone(),
+            scope.source().cloned(),
+        )
+        .and_then(|request| request.with_thread(scope))
+        .ok()
+    }
+
+    fn retry_target_visible(&self, request_id: &str) -> bool {
+        self.inbox.open
+            && self.can_send_inbox_qa()
+            && self.inbox_qa.explanation().is_none()
+            && self
+                .displayed_inbox_qa_turn()
+                .is_some_and(|turn| turn.request_id == request_id && recoverable_question(turn))
+    }
+
+    fn poll_inbox_question_recovery(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let qa = &self.inbox_qa;
+        let Some(recovery) = &qa.recovery else {
+            return false;
+        };
+        let request_id = &recovery.request.request_id;
+        if let Some(retry_at) = recovery.retry_at {
+            if !self.retry_target_visible(request_id) {
+                self.inbox_qa.recovery = None;
+                return true;
+            }
+            if now < retry_at {
+                tx.wake_after(Duration::from_secs_f64(retry_at - now));
+                return false;
+            }
+            return self.dispatch_inbox_question_retry(tx);
+        }
+        let response = qa
+            .latest
+            .as_ref()
+            .filter(|turn| turn.request_id == *request_id);
+        if qa
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.request.request_id == *request_id)
+            || response.is_some_and(|turn| !turn.state.is_terminal())
+        {
+            return false;
+        }
+        if response.is_some_and(recoverable_question) {
+            if recovery.attempts == QUESTION_RETRY_LIMIT {
+                let request_id = request_id.clone();
+                self.inbox_qa
+                    .record_recovery(request_id, RecoveryOutcome::Exhausted);
+            } else if self.retry_target_visible(request_id) {
+                let delay = QUESTION_RETRY_DELAY * f64::from(1 << recovery.attempts);
+                if let Some(recovery) = &mut self.inbox_qa.recovery {
+                    recovery.retry_at = Some(now + delay);
+                }
+                tx.wake_after(Duration::from_secs_f64(delay));
+                return true;
+            }
+        }
+        self.inbox_qa.recovery = None;
+        true
+    }
+
+    fn dispatch_inbox_question_retry(&mut self, tx: &mut Tx) -> bool {
+        let Some(mut recovery) = self.inbox_qa.recovery.take() else {
+            return false;
+        };
+        let Some(context) = self.registration.context.as_ref() else {
+            return true;
+        };
+        let Ok(request_id) = crate::platform::request_id() else {
+            self.inbox_qa.status = Some(QaStatus::Composer("Could not prepare the retry."));
+            return true;
+        };
+        let original = std::mem::replace(&mut recovery.request.request_id, request_id);
+        recovery.request.context = MutationContext::new(context);
+        if recovery.request.inbox_notifications.is_some() {
+            recovery.request.inbox_notifications = Some(self.inbox.assistant_notifications());
+        }
+        if self.submit_inbox_request(recovery.request.clone(), SubmissionOrigin::Recovery, tx) {
+            self.inbox_qa
+                .record_recovery(original, RecoveryOutcome::Retried);
+            recovery.attempts += 1;
+            recovery.retry_at = None;
+            self.inbox_qa.recovery = Some(recovery);
+        }
+        true
     }
 
     fn next_route_turn(&self) -> Option<&QaTurn> {
@@ -1343,6 +1485,7 @@ impl State {
             changed = true;
         }
         changed |= self.poll_inbox_threads(now, tx);
+        changed |= self.poll_inbox_question_recovery(now, tx);
         if self.fixture || !self.supports_inbox_qa() || self.inbox_qa.request.is_some() {
             return changed;
         }
@@ -1740,7 +1883,7 @@ impl State {
         // Runtime tests replace transport with an explicit admission reply.
         let simulated = cfg!(test)
             && self.fixture
-            && (origin == SubmissionOrigin::NextRoute
+            && (origin != SubmissionOrigin::Composer
                 || self.inbox_qa.explanation().is_some()
                 || self.supports_inbox_threads());
         if !dispatched && !simulated {
@@ -2153,9 +2296,7 @@ fn answer_state(turn: &QaTurn, has_text: bool) -> chat_ui::TurnState {
                 Some(QaTurnLimitation::QuestionTooLong) => {
                     "Question exceeds the model context window"
                 }
-                Some(QaTurnLimitation::ObservationExpired) => {
-                    "Workstation data expired. Ask again."
-                }
+                Some(QaTurnLimitation::ObservationExpired) => "Workstation data expired",
                 _ => "Verified answer unavailable",
             },
         },
@@ -2189,6 +2330,44 @@ fn answer_observations(findings: &[QaFinding], reply: &str, kit: &Kit) -> Option
                     .wrap_anywhere()
             }))
     })
+}
+
+fn question_recovery_view(
+    state: &State,
+    turn: Option<&QaTurn>,
+    request_id: &str,
+    kit: &Kit,
+) -> Option<El> {
+    let qa = &state.inbox_qa;
+    let status = if let Some(recovery) = qa
+        .recovery
+        .as_ref()
+        .filter(|recovery| recovery.request.request_id == request_id)
+    {
+        let attempt = recovery.attempts + u8::from(recovery.retry_at.is_some());
+        Some(format!("Retrying {attempt} of {QUESTION_RETRY_LIMIT}"))
+    } else if qa.recovery_outcome(request_id) == Some(RecoveryOutcome::Exhausted) {
+        Some("Retry limit reached".to_owned())
+    } else {
+        None
+    };
+    let content = if let Some(status) = status {
+        rune::text(status)
+            .key(QUESTION_RECOVERY_STATUS)
+            .font(kit.ty.text_xsmall)
+            .color(kit.c.text_muted)
+    } else {
+        let turn_id = turn
+            .filter(|turn| state.can_retry_inbox_question(turn))?
+            .turn_id
+            .clone();
+        rune_kit::Button::new("Retry")
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .on_press_tx(move |state: &mut State, tx| state.retry_inbox_question(&turn_id, tx))
+            .build(kit)
+            .key(RETRY_QUESTION)
+    };
+    Some(content)
 }
 
 fn transcript_icon(glyph: &'static Icon) -> IconButton {
@@ -2322,11 +2501,14 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
 }
 
 fn transcript_slide(view: El, offset: f32, preferences: ViewPreferences) -> El {
+    transcript_entrance(view, rune::Transition::offset(offset, 0.0), preferences)
+}
+
+fn transcript_entrance(view: El, transition: rune::Transition, preferences: ViewPreferences) -> El {
     if preferences.reduced_motion {
         return view;
     }
-    let mut transition =
-        crate::app::surface_transition(false, rune::Transition::offset(offset, 0.0));
+    let mut transition = crate::app::surface_transition(false, transition);
     transition.springs.exit = rune::Spring::NONE;
     view.animated_changes()
         .motion(rune::Spring::NONE)
@@ -2728,10 +2910,27 @@ pub(crate) fn exchange(
     if !state.inbox_qa_visible() {
         return None;
     }
-    let qa = &state.inbox_qa;
     if state.inbox_threads_open() {
         return Some(threads::library(state, kit, preferences));
     }
+    if state.inbox_qa.threads.returning {
+        let content_preferences = ViewPreferences {
+            reduced_motion: true,
+            ..preferences
+        };
+        return conversation(state, kit, content_preferences, min_height)
+            .map(|view| transcript_entrance(view, rune::Transition::opacity(), preferences));
+    }
+    conversation(state, kit, preferences, min_height)
+}
+
+fn conversation(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    min_height: f32,
+) -> Option<El> {
+    let qa = &state.inbox_qa;
     if let Some((source, origin)) = qa.explanation() {
         return Some(explanation_preview(
             source,
@@ -2812,6 +3011,7 @@ pub(crate) fn exchange(
         citations: Vec::new(),
     };
     let observations = answer_observations(findings, &answer.text, kit);
+    let recovery = question_recovery_view(state, displayed_turn, request_id, kit);
     let timing = displayed_turn
         .filter(|turn| turn.state.is_terminal())
         .and_then(|turn| turn.response_time_ms)
@@ -2832,7 +3032,7 @@ pub(crate) fn exchange(
         ))
         .child(crate::inbox::enter_from_below(
             message_row(
-                chat_ui::inbox_answer(&answer, observations, timing, kit),
+                chat_ui::inbox_answer(&answer, observations, timing, recovery, kit),
                 ANSWER_ROW,
             )
             .live_region(live_region),
@@ -2859,9 +3059,7 @@ pub(crate) fn exchange(
         .children(
             show_arrows.then(|| history_arrow_slot(qa, HistoryDirection::Next, kit, preferences)),
         );
-    let transcript = if qa.threads.returning {
-        transcript_slide(transcript, 24.0, preferences)
-    } else if qa.trace_returning {
+    let transcript = if qa.trace_returning {
         transcript_slide(transcript, -24.0, preferences)
     } else {
         transcript
@@ -3021,13 +3219,6 @@ pub(crate) fn transcript_footer(
         return None;
     }
     let transcript_actions = !state.displayed_sources_open() && !state.displayed_trace_open();
-    let retry = (transcript_actions && state.can_retry_inbox_question()).then(|| {
-        rune_kit::Button::new("Retry question")
-            .variant(rune_kit::ButtonVariant::Ghost)
-            .on_press_tx(State::restore_inbox_question)
-            .build(kit)
-            .key(RETRY_QUESTION)
-    });
     let sources = displayed_turn
         .filter(|turn| transcript_actions && !turn.findings.is_empty())
         .map(|turn| sources_button(turn, kit));
@@ -3067,7 +3258,6 @@ pub(crate) fn transcript_footer(
         .center_y()
         .flex_wrap()
         .children(sources)
-        .children(retry)
         .children(attachment);
     Some(
         rune::row()
@@ -3085,8 +3275,14 @@ pub(crate) fn transcript_footer(
 }
 
 pub(crate) fn footer(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
-    (state.is_local_backend() && !state.inbox_threads_open())
-        .then(|| footer_content(state, kit, preferences))
+    (state.is_local_backend() && !state.inbox_threads_open()).then(|| {
+        let footer = footer_content(state, kit, preferences);
+        if state.inbox_qa.threads.returning {
+            transcript_entrance(footer, rune::Transition::opacity(), preferences)
+        } else {
+            footer
+        }
+    })
 }
 
 fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
@@ -5564,10 +5760,10 @@ mod tests {
     }
 
     #[test]
-    fn expired_job_question_can_be_restored_after_worker_recovery() {
+    fn expired_job_question_retries_twice_inline_after_worker_recovery() {
         const DRAFT: &str = "status? ";
         const VERIFYING: &str = "Verifying Assistant files";
-        const EXPIRED: &str = "Workstation data expired. Ask again.";
+        const EXPIRED: &str = "Workstation data expired";
         const WORKER_FAILED: &str = "Embedded inference worker could not start";
         const SEND: &str = "inbox-qa-send";
         let assert_visible_exchange = |runtime: &Runtime<State>| {
@@ -5684,6 +5880,12 @@ mod tests {
             assert!(runtime.accessibility_json().to_string().contains(EXPIRED));
             assert!(runtime.find(RETRY_QUESTION).is_some());
             assert_visible_exchange(&runtime);
+            let bubble = runtime.presented(REPLY).unwrap().0;
+            let retry = runtime.presented(RETRY_QUESTION).unwrap().0;
+            assert!(retry[0] + retry[2] <= bubble[0] + bubble[2]);
+            assert!(retry[1] + retry[3] * 0.5 > bubble[1] + bubble[3] * 0.5);
+            assert!(retry[1] + retry[3] <= bubble[1] + bubble[3]);
+            assert!(bubble[0] + bubble[2] - retry[0] - retry[2] < 12.0);
 
             runtime.update(|_, tx| tx.focus(COMPOSER, true));
             runtime.frame(0.25);
@@ -5693,27 +5895,140 @@ mod tests {
             });
             runtime.frame(0.25);
             assert_eq!(runtime.state.inbox_qa.draft.text, "A new question");
-            assert!(runtime.find(RETRY_QUESTION).is_none());
-            runtime.update(|state, _| state.inbox_qa.draft = TextEdit::new(""));
-            runtime.frame(0.25);
-
             press_disclosure(&mut runtime, RETRY_QUESTION, 0.25);
-            assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
-            assert!(runtime.state.inbox_qa.draft.focused);
+            let mut retry_at = runtime
+                .state
+                .inbox_qa
+                .recovery
+                .as_ref()
+                .unwrap()
+                .retry_at
+                .unwrap();
+            let mut previous_id = submitted.request_id.clone();
+            for attempt in 1..=QUESTION_RETRY_LIMIT {
+                assert!(runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains(&format!("Retrying {attempt} of {QUESTION_RETRY_LIMIT}")));
+                assert!(runtime.find(RETRY_QUESTION).is_none());
+                runtime.update(|state, tx| {
+                    assert!(!state.poll_inbox_qa(retry_at - 0.001, tx));
+                    assert!(state.inbox_qa.pending.is_none());
+                    assert!(state.poll_inbox_qa(retry_at, tx));
+                });
+                let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+                assert_ne!(retry.request_id, previous_id);
+                previous_id = retry.request_id.clone();
+                assert_eq!(retry.question, submitted.question);
+                assert_eq!(retry.source, submitted.source);
+                assert!(retry.job_notification && submitted.job_notification);
+                assert!(retry.next_route.is_none());
+                assert_eq!(runtime.state.inbox_qa.draft.text, "A new question");
+                let mut failed_retry = QaTurn::queued(
+                    format!("fixture-retry-{attempt}"),
+                    retry.request_id.clone(),
+                    retry.question.clone(),
+                );
+                failed_retry.state = QaTurnState::InsufficientContext;
+                failed_retry.notice = Some(QaTurnNotice::ObservationUnavailable);
+                receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(failed_retry)));
+                let failed_at = retry_at + 0.25;
+                runtime.update(|state, tx| assert!(state.poll_inbox_qa(failed_at, tx)));
+                runtime.frame(0.0);
+                if attempt < QUESTION_RETRY_LIMIT {
+                    retry_at += 0.25 + 2.0 * QUESTION_RETRY_DELAY;
+                    assert_eq!(
+                        runtime.state.inbox_qa.recovery.as_ref().unwrap().retry_at,
+                        Some(retry_at)
+                    );
+                }
+            }
+            assert!(runtime.state.inbox_qa.recovery.is_none());
             assert!(runtime.state.inbox_qa.pending.is_none());
-            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
-            assert!(runtime.accessibility_json().to_string().contains(&format!(
-                "Attached evidence: Job · {}",
-                fleetworks_contracts::job_display_name("actor_seed", "Actor catalog seed job")
-            )));
-            press_disclosure(&mut runtime, SEND, 0.25);
-            let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
-            assert_ne!(retry.request_id, submitted.request_id);
-            assert_eq!(retry.question, submitted.question);
-            assert_eq!(retry.source, submitted.source);
-            assert!(retry.job_notification && submitted.job_notification);
-            assert!(retry.next_route.is_none());
+            assert!(runtime.find(RETRY_QUESTION).is_none());
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Verified answer unavailable"));
+            assert!(tree.contains("Retry limit reached"));
         }
+    }
+
+    #[test]
+    fn saved_job_failure_retries_in_its_thread_and_stops_after_a_reply() {
+        use fleetworks_contracts::chat::QaThread;
+
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "saved-job".into()).unwrap();
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        let mut failed = QaTurn::queued(
+            "saved-failure".into(),
+            "saved-question".into(),
+            "What happened?".into(),
+        );
+        failed.thread = Some(scope.clone());
+        failed.state = QaTurnState::InsufficientContext;
+        failed.notice = Some(QaTurnNotice::ObservationUnavailable);
+        failed.completed_at = Some(1_767_225_600);
+        let mut latest = turn(QaTurnState::Answered, 3);
+        latest.thread = Some(scope.clone());
+        latest.completed_at = Some(1_767_225_605);
+        let mut runtime = qa_drawer((1280.0, 800.0), Some(latest.clone()));
+        runtime.update(|state, _| {
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.seed_inbox_threads_fixture(
+                vec![QaThread::new(
+                    scope.clone(),
+                    "Seed Actor Catalog".into(),
+                    1_767_225_605_000,
+                )],
+                vec![latest, failed.clone()],
+                scope.clone(),
+            );
+        });
+        runtime.frame(0.25);
+        press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.0);
+        press_disclosure(&mut runtime, RETRY_QUESTION, 0.0);
+        runtime.update(|state, tx| {
+            let due = state.inbox_qa.recovery.as_ref().unwrap().retry_at.unwrap();
+            state.inbox.open = false;
+            assert!(state.poll_inbox_qa(due, tx));
+            assert!(state.inbox_qa.pending.is_none());
+            state.inbox.open = true;
+        });
+        runtime.frame(0.0);
+        press_disclosure(&mut runtime, RETRY_QUESTION, 0.0);
+        runtime.update(|state, tx| {
+            let due = state.inbox_qa.recovery.as_ref().unwrap().retry_at.unwrap();
+            assert!(state.poll_inbox_qa(due, tx));
+        });
+        let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_ne!(retry.request_id, failed.request_id);
+        assert_eq!(retry.question, failed.question);
+        assert_eq!(retry.thread.as_ref(), Some(&scope));
+        assert_eq!(retry.source.as_ref(), Some(&source));
+        let mut answered = QaTurn::queued(
+            "fixture-recovered".into(),
+            retry.request_id.clone(),
+            retry.question.clone(),
+        );
+        answered.thread = Some(scope);
+        answered.state = QaTurnState::Answered;
+        answered.reply = Some("The seed job paused at its recorded checkpoint.".into());
+        answered.completed_at = Some(1_767_225_610);
+        receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(answered)));
+        runtime.update(|state, tx| {
+            assert!(state.poll_inbox_qa(tx.clock(), tx));
+            assert!(!state.poll_inbox_qa(tx.clock() + 2.0, tx));
+            assert!(state.inbox_qa.pending.is_none());
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find(RETRY_QUESTION).is_none());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("The seed job paused at its recorded checkpoint."));
     }
 
     #[test]
@@ -5832,6 +6147,83 @@ mod tests {
                 qa.source.as_ref().map(|attachment| &attachment.reference),
                 new_attachment.as_ref()
             );
+        }
+    }
+
+    #[test]
+    fn inbox_thread_list_slides_and_conversation_views_fade_in_place() {
+        use fleetworks_contracts::chat::QaThread;
+
+        let job = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Job, "fixture-job".into()).unwrap(),
+        };
+        let readiness = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+                .unwrap(),
+        };
+        let mut answer = turn(QaTurnState::Answered, 2);
+        answer.thread = Some(job.clone());
+        let press = |runtime: &mut Runtime<State>, key: &str| {
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(key);
+                tx.focus(key, true);
+            });
+            runtime.frame(0.0);
+            runtime.key(KeyEvent {
+                key: Key::Text(" ".into()),
+                mods: Mods::default(),
+            });
+            runtime.frame(0.0);
+        };
+        for reduced_motion in [false, true] {
+            let mut runtime = qa_drawer((1280.0, 800.0), Some(answer.clone()));
+            runtime.update(|state, _| {
+                state
+                    .accessibility
+                    .fixture_override
+                    .as_mut()
+                    .unwrap()
+                    .reduced_motion = reduced_motion;
+                state.seed_inbox_threads_fixture(
+                    vec![
+                        QaThread::new(job.clone(), "Index Job".into(), 2),
+                        QaThread::new(readiness.clone(), "Actor Search".into(), 1),
+                    ],
+                    vec![answer.clone()],
+                    QaThreadScope::General,
+                );
+            });
+            runtime.frame(0.75);
+
+            for (thread, view) in [
+                ("inbox-qa-thread-job-fixture-job", ANSWER_ROW),
+                ("inbox-qa-thread-general", COMPOSER),
+                ("inbox-qa-thread-readiness-actor_search", EXPLAIN_PREVIEW),
+            ] {
+                press(&mut runtime, threads::THREAD_TOGGLE);
+                let entering = runtime.presented("inbox-qa-threads").unwrap();
+                runtime.frame(0.5);
+                let settled = runtime.presented("inbox-qa-threads").unwrap();
+                assert_eq!(entering.0[1..], settled.0[1..]);
+                if reduced_motion {
+                    assert_eq!(entering, settled);
+                } else {
+                    assert!(entering.0[0] + 1.0 < settled.0[0]);
+                }
+
+                press(&mut runtime, thread);
+                assert!(!runtime.state.inbox_threads_open());
+                let entering = runtime.presented(view).unwrap();
+                runtime.frame(0.5);
+                let settled = runtime.presented(view).unwrap();
+                assert_eq!(entering.0, settled.0, "{view} must fade in place");
+                assert_eq!(settled.1, 1.0, "{view} must settle fully opaque");
+                if reduced_motion {
+                    assert_eq!(entering.1, settled.1);
+                } else {
+                    assert!(entering.1 < settled.1, "{view} must fade in");
+                }
+            }
         }
     }
 

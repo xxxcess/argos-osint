@@ -92,7 +92,7 @@ struct Group<'a> {
 
 impl Group<'_> {
     fn latest_item(&self) -> &Item {
-        self.items[self.items.len() - 1]
+        self.items[0]
     }
 }
 
@@ -233,10 +233,10 @@ impl Inbox {
         let mut groups: Vec<_> = grouped
             .into_iter()
             .map(|(topic, mut items)| {
-                items.sort_by(|left, right| item_order(left, right));
+                items.sort_by(|left, right| item_order(right, left));
                 Group {
                     topic,
-                    title: &items[items.len() - 1].group_title,
+                    title: &items[0].group_title,
                     unread: items.iter().filter(|item| !item.read).count(),
                     items,
                 }
@@ -1795,11 +1795,12 @@ mod tests {
             [&actor, &job, &Topic::Connection],
         );
         assert_eq!(groups[0].unread, 2);
-        let [earliest, latest] = groups[0].items.as_slice() else {
+        let [latest, earliest] = groups[0].items.as_slice() else {
             panic!("two ordered actor notifications");
         };
         assert!(earliest.at < latest.at);
-        assert_eq!(earliest.at, groups[1].items[0].at);
+        let earliest_at = earliest.at;
+        assert_eq!(earliest_at, groups[1].items[0].at);
         let earliest_id = earliest.id;
         let latest_id = latest.id;
         inbox.toggle_group(&actor);
@@ -1809,7 +1810,7 @@ mod tests {
         assert_eq!(groups[0].topic, &actor);
         assert_eq!(groups[1].topic, &job);
         assert_eq!(groups[0].unread, 1);
-        assert!(!groups[0].items[1].read);
+        assert!(!groups[0].latest_item().read);
 
         inbox.toggle_group(&actor);
         inbox.select(latest_id);
@@ -1839,7 +1840,7 @@ mod tests {
             "Actor index".into(),
             "Job completed".into(),
             "The actor index is ready.".into(),
-            latest_at - 1.0,
+            earliest_at,
             StatusTone::Ok,
         );
         let groups = inbox.groups();
@@ -1849,6 +1850,12 @@ mod tests {
         );
         assert_eq!(groups[0].unread, 0);
         assert_eq!(groups[2].unread, 1);
+        let [newer, older] = groups[2].items.as_slice() else {
+            panic!("two actor index notifications at the same time");
+        };
+        assert_eq!(newer.at, older.at);
+        assert!(newer.id > older.id);
+        assert_eq!(groups[2].title, "Actor index");
     }
 
     #[test]
@@ -2066,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn new_notification_rises_in_its_slot_without_moving_existing_rows() {
+    fn new_notification_rises_above_older_notifications() {
         for reduced_motion in [false, true] {
             let mut state = crate::tests::registered_fixture();
             state.accessibility.fixture_override =
@@ -2077,7 +2084,6 @@ mod tests {
             state.seed_inbox_qa_drawer_fixture();
             state.inbox.expanded.insert(Topic::Connection);
             let mut runtime = runtime(state, (640.0, 480.0));
-            let first = runtime.presented("inbox-item-1-row").unwrap().0;
             runtime.update(|state, _| {
                 state.inbox.push(
                     Topic::Connection,
@@ -2090,10 +2096,11 @@ mod tests {
             });
             runtime.frame(0.0);
             let entering = runtime.presented("inbox-item-2-row").unwrap().0;
-            assert_eq!(runtime.presented("inbox-item-1-row").unwrap().0, first);
+            let older = runtime.presented("inbox-item-1-row").unwrap().0;
             runtime.frame(0.5);
             let settled = runtime.presented("inbox-item-2-row").unwrap().0;
-            assert_eq!(runtime.presented("inbox-item-1-row").unwrap().0, first);
+            assert_eq!(runtime.presented("inbox-item-1-row").unwrap().0, older);
+            assert!(settled[1] < older[1]);
             if reduced_motion {
                 assert_eq!(entering, settled);
             } else {

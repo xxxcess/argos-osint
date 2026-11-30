@@ -95,7 +95,7 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     match state.page {
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
         Page::Brain => brain(state, cx, kit),
-        Page::Seed | Page::Jobs | Page::Tools | Page::Models => {
+        Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
                 .layout_size("scoped-logs-table")
                 .map(|size| size[0])
@@ -1399,12 +1399,21 @@ fn index_state_label(state: IndexState) -> (&'static str, StatusTone) {
     }
 }
 
+pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
+    rune::col()
+        .w_full()
+        .items_center()
+        .pt(32.0)
+        .gap(18.0)
+        .child(rune::col().key(bar_key).w_frac(0.5).child(search))
+}
+
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     if let Some(category) = state.search_category {
-        let back = ActionButton::new("Back to search")
+        let back = ActionButton::new("Back to Data")
             .key("search-back")
             .icon(&icons::CHEVRON_LEFT)
             .finish(MetalFinish::Gunmetal)
@@ -1453,28 +1462,17 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
         .key("actor-search");
-    let mut landing = rune::col()
-        .w_full()
-        .items_center()
-        .pt(32.0)
-        .gap(18.0)
-        .child(
-            rune::col()
-                .key("search-landing-bar")
-                .w_frac(0.5)
-                .child(search),
-        )
-        .child(
-            rune::row()
-                .gap(20.0)
-                .justify_center()
-                .child(category_avatar(SearchCategory::Actors, &icons::BRAIN, kit))
-                .child(category_avatar(
-                    SearchCategory::Articles,
-                    &icons::SOURCES,
-                    kit,
-                )),
-        );
+    let mut landing = search_landing(search, "search-landing-bar").child(
+        rune::row()
+            .gap(20.0)
+            .justify_center()
+            .child(category_avatar(SearchCategory::Actors, &icons::BRAIN, kit))
+            .child(category_avatar(
+                SearchCategory::Articles,
+                &icons::SOURCES,
+                kit,
+            )),
+    );
     if !matches!(state.brain.results, Load::Idle) {
         landing = landing.child(
             rune::col()

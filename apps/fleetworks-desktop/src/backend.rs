@@ -430,10 +430,8 @@ impl State {
                 self.backend_read(ReadRequest::Models);
                 self.backend_read(ReadRequest::Profile);
             }
-            Page::Tools => {
-                self.backend_read(ReadRequest::Tools);
-                self.backend_read(ReadRequest::Profile);
-            }
+            Page::Tools => self.backend_read(ReadRequest::Tools),
+            Page::Vault => self.backend_read(ReadRequest::Profile),
             Page::Models => {
                 self.backend_read(ReadRequest::Models);
                 self.backend_read(ReadRequest::Profile);

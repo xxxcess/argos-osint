@@ -9,9 +9,16 @@ pub static WORKSTATION: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M3.5 7.5h2.2l1.2-2.2 1.8 4 1.3-1.8h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M5.5 13.5h5M8 11.5v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
 };
 
-/// Seed & classifier stacked database strata.
+/// Actor maintenance sprout and seed bed.
 pub static SEED: Icon = Icon {
     name: "fw-seed",
+    view: 16.0,
+    body: r#"<path d="M2.8 13.2h10.4M8 13.2V8.1M8 9.4C4.6 9.4 3.3 7.7 3.3 5c3.1 0 4.7 1.6 4.7 4.4ZM8 8.1c0-3.3 1.9-5 5-5 0 3.1-1.9 5-5 5Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Data catalog storage strata.
+pub static DATA: Icon = Icon {
+    name: "fw-data",
     view: 16.0,
     body: r#"<ellipse cx="8" cy="4" rx="5.2" ry="2" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M2.8 4v4c0 1.1 2.3 2 5.2 2s5.2-.9 5.2-2V4" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M2.8 8v4c0 1.1 2.3 2 5.2 2s5.2-.9 5.2-2V8" stroke="currentColor" stroke-width="1.4" fill="none"/>"#,
 };
@@ -23,11 +30,25 @@ pub static BRAIN: Icon = Icon {
     body: r#"<circle cx="8" cy="3.2" r="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="3.4" cy="11.2" r="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="12.6" cy="11.2" r="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M7.1 4.6 4.3 9.7M8.9 4.6l2.8 5.1M5.1 11.2h5.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
-/// OSINT tool connectors & keys.
+/// Tool Box case and handle.
 pub static TOOLS: Icon = Icon {
     name: "fw-tools",
     view: 16.0,
-    body: r#"<path d="M10.8 2.6a3.2 3.2 0 0 0-4.1 4.1l-4 4a1.2 1.2 0 0 0 1.7 1.7l4-4a3.2 3.2 0 0 0 4.1-4.1l-1.6 1.6-1.5-.3-.3-1.5 1.7-1.5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/>"#,
+    body: r#"<rect x="2.1" y="5.4" width="11.8" height="8.1" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.6 5.4V4.1c0-.6.5-1.1 1.1-1.1h2.6c.6 0 1.1.5 1.1 1.1v1.3M2.1 8.8h11.8m-7.1 0v1.3m2.4-1.3v1.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Vault door with a combination dial.
+pub static VAULT: Icon = Icon {
+    name: "fw-vault",
+    view: 16.0,
+    body: r#"<rect x="2.3" y="2.3" width="11.4" height="11.4" rx="1.7" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="7.4" cy="8" r="2.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M7.4 6.8V8l1.1.6m3.6-3.8h1.6m-1.6 6.4h1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Roles assigned to routing lanes.
+pub static ROLES: Icon = Icon {
+    name: "fw-roles",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.8" width="12" height="10.4" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="5.7" cy="6.6" r="1.35" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M3.8 10.4a2.1 2.1 0 0 1 3.8 0m2-3.6h2.7m-2.7 2.7h1.9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
 /// Model routing layers.
@@ -37,11 +58,18 @@ pub static MODELS: Icon = Icon {
     body: r#"<path d="M8 2.2 13.8 5.2 8 8.2 2.2 5.2 8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round" fill="none"/><path d="M2.2 8 8 11l5.8-3M2.2 10.8 8 13.8l5.8-3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
-/// Jobs & activity pulse waveform.
+/// Jobs & Logs clipboard and records.
 pub static JOBS: Icon = Icon {
     name: "fw-jobs",
     view: 16.0,
-    body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.8" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M4.2 8.2h2l1.2-2.6 1.6 4.8 1.2-2.2h1.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+    body: r#"<path d="M10.5 3.3h1c.9 0 1.5.7 1.5 1.5v7.4c0 .9-.6 1.5-1.5 1.5h-7c-.8 0-1.5-.6-1.5-1.5V4.8c0-.8.7-1.5 1.5-1.5h1m.2 4.6h4.6m-4.6 2.7h3.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><rect x="5.5" y="2" width="5" height="2.6" rx="1.1" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+/// Workstation settings sliders.
+pub static SETTINGS: Icon = Icon {
+    name: "fw-settings",
+    view: 16.0,
+    body: r#"<path d="M2.5 4h3m3.1 0h4.9m-11 4h6.8m3.1 0h1.1m-11 4h1.2m3.1 0h6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="7" cy="4" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="10.9" cy="8" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/><circle cx="5.2" cy="12" r="1.45" fill="none" stroke="currentColor" stroke-width="1.25"/>"#,
 };
 
 /// Processor / CPU core.

@@ -57,6 +57,7 @@ const LEGACY_OUTPUT_TOKENS: u16 = 48;
 const OPERATIONAL_DECODE_BUDGET: Duration = Duration::from_millis(2500);
 const CHOICE_PREFIX: &str = "Choice:";
 const OPTION_LABELS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+const GREETING_REPLIES: [&str; 3] = ["Hello!", "Hi there!", "Hey there!"];
 
 #[derive(Deserialize)]
 struct AssetPin {
@@ -297,22 +298,23 @@ fn knowledge_prompt(request: &DecodeRequest<'_>, causal: bool) -> Result<String>
     Ok(text)
 }
 
-fn input_ids(
+fn prepare_conversation(
     tokenizer: &TokenizerOption,
     input_limit: u16,
     request: &DecodeRequest<'_>,
     eos: Option<i64>,
-) -> Result<Vec<i64>> {
+) -> Result<PreparedInput> {
     let dialogue = request.dialogue;
     let min_history = usize::from(dialogue.kind == QaDialogueKind::Recall);
     if dialogue.history.len() < min_history {
-        return Ok(Vec::new());
+        return Ok(PreparedInput::Unavailable);
     }
+    let causal = is_gpt2(request.target);
     let prompt = prompt(
         dialogue.kind,
         request.question,
         &dialogue.history,
-        is_gpt2(request.target),
+        causal,
         request.plan,
         request.writing,
     )?;
@@ -322,10 +324,21 @@ fn input_ids(
     for skip in 0..=discardable_history {
         let candidate = prompt.candidate(skip, &mut scratch);
         if let Some(ids) = bounded_ids(tokenizer, candidate, input_limit, eos) {
-            return Ok(ids);
+            // A freeform greeting can stop before a complete sentence is generated.
+            // GPT-2 still chooses the reply from complete greetings with no workstation claims.
+            if causal && dialogue.kind == QaDialogueKind::Greeting {
+                return Ok(constrained_input(
+                    tokenizer,
+                    request,
+                    candidate,
+                    ids,
+                    &GREETING_REPLIES,
+                ));
+            }
+            return Ok(PreparedInput::Ready(ids, ReplyDecoding::Freeform));
         }
     }
-    Ok(Vec::new())
+    Ok(PreparedInput::Unavailable)
 }
 
 fn bounded_ids(
@@ -927,12 +940,7 @@ fn prepare_input(
         };
         Ok(constrained_input(tokenizer, request, &prompt, ids, replies))
     } else {
-        let ids = input_ids(tokenizer, window_tokens, request, eos)?;
-        Ok(if ids.is_empty() {
-            PreparedInput::Unavailable
-        } else {
-            PreparedInput::Ready(ids, ReplyDecoding::Freeform)
-        })
+        prepare_conversation(tokenizer, window_tokens, request, eos)
     }
 }
 

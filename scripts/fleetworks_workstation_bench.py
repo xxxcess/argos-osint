@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import secrets
 import stat
 import statistics
 import subprocess
@@ -39,8 +40,10 @@ CASES = (
     ("scope-boundary", "Can you reboot this workstation for me?", "unsupported"),
     ("job-progress", "How far along is it?", "job_progress"),
     ("job-progress-follow-up", "And now?", "job_progress"),
-    ("job-progress-reattached", "How far along is it?", "job_progress"),
     ("workstation-status", "What is the current workstation status?", "overview"),
+    ("job-progress-reattached", "What percentage of this job is complete?", "job_progress"),
+    ("paused-job-logs", "Show the logs for this job.", "job_logs"),
+    ("paused-job-greeting", "hello?", "greeting"),
 )
 
 READINESS_PHRASES = {
@@ -59,9 +62,14 @@ REPLY_INTRODUCTIONS = ("Here are the current checks.", "Here is the current stat
                        "Here are the recorded observations.")
 CATALOG_GUIDANCE = "Open the Actor catalog diagnostic in Workstation Status to review the Seed actors action."
 GREETING = re.compile(r"\b(?:hi|hello|hey|welcome|greetings|how (?:can|may) i help)\b", re.IGNORECASE)
+JOB_GREETING_SUBJECTS = re.compile(
+    r"\b(?:jobs?|actors?|catalog|seed(?:ing)?|index(?:ing)?|workstation|gateway|cpu|memory|disk)\b",
+    re.IGNORECASE,
+)
 PROMPT_MARKERS = ("earlier user", "earlier assistant", "current user", "approved observations:", "reply:")
 SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)")
 MAX_APP_MANIFEST_BYTES = 1024 * 1024
+PAUSED_SEED_ROWS = 8_192
 # Adjacent follow-ups use the same registration. The measured run crosses its history limit.
 MAX_WARMUP_TURNS = 3
 MAX_ITERATIONS = 10
@@ -86,29 +94,64 @@ def observe_oracle(session, registration):
     return {"checks": checks, "jobs": jobs["counts"]}
 
 
-def seed_actor_fixture(session, registration, *, second=False):
-    csv = qa.embedded.DEFAULT_CSV
-    if second:
-        csv += b"actor-smoke-3,West Market Association,organization,[],west market association\n"
-    expected_rows = 3 if second else 2
-
-    job_id = qa.start_actor_seed(session, registration, csv, expected_rows, f"workstation-bench-seed-{expected_rows}")
+def seed_actor_fixture(session, registration):
+    job_id = qa.start_actor_seed(session, registration, qa.embedded.DEFAULT_CSV, 2, "workstation-bench-seed")
     job = qa.until(lambda: qa.observe_job(session, registration, job_id),
                    lambda row: row and row["state"] in qa.TERMINAL_JOB_STATES,
                    "The benchmark actor seed did not settle", timeout=45)
     qa.require(job["operation"] == "actor_seed" and job["state"] == "completed"
-               and job.get("progress_done") == job.get("progress_total") == expected_rows,
+               and job.get("progress_done") == job.get("progress_total") == 2,
                "The benchmark seed did not expose its committed progress")
-    return {key: job[key] for key in ("id", "state", "progress_done", "progress_total")}
+    return job
 
 
-def read_turn(request, context, case, question, *, source=None, job_notification=False):
+def paused_seed_fixture(session, registration):
+    total = PAUSED_SEED_ROWS
+    job_id = qa.start_actor_seed(session, registration, qa.actor_seed_fixture_csv(total), total,
+                                 "workstation-bench-paused-seed")
+
+    def pause_available(job):
+        return job and (job["state"] in qa.TERMINAL_JOB_STATES
+                        or (job["state"] == "running" and job["stop_pauses"]
+                            and 0 < (job.get("progress_done") or 0) < total))
+
+    running = qa.until(lambda: qa.observe_job(session, registration, job_id), pause_available,
+                       "The benchmark seed did not reach a pausable checkpoint", timeout=60, interval=0.1)
+    qa.require(running["state"] == "running" and running.get("progress_total") == total,
+               "The benchmark seed settled before it exposed a pausable checkpoint")
+    stop_request = {"op": "job_stop", "args": {
+        "id": job_id, "request_id": "workstation-bench-pause-seed",
+    }}
+    stopped, _ = session.request_json(stop_request, registration=registration)
+    receipt = stopped["receipt"]
+    qa.require(receipt["job_id"] == job_id and receipt["state"] == "paused",
+               "The registered Stop did not pause the selected benchmark seed")
+    replay, _ = session.request_json(stop_request, registration=registration)
+    qa.require(replay["receipt"] == receipt, "Replaying Stop changed its committed pause receipt")
+    job = qa.observe_job(session, registration, job_id)
+    done = job.get("progress_done") if job else None
+    qa.require(job and job["state"] == "paused" and job.get("progress_total") == total
+               and done is not None and running["progress_done"] <= done < total,
+               "The paused seed did not retain a partial committed checkpoint")
+
+    page, _ = session.request_json({"op": "logs_page", "args": {"job_id": job_id, "limit": 12}},
+                                   registration=registration)
+    expected = f"Paused by user after processing {done} of {total} actor rows ({done * 100 // total}%)."
+    logs = [entry for entry in page["rows"] if entry["event_type"] == "job.stop"]
+    qa.require(len(logs) == 1 and logs[0]["job_id"] == job_id and logs[0]["message"] == expected,
+               "The scoped pause log did not record the job's committed counts and percentage")
+    return job, logs[0]
+
+
+def read_turn(request, context, case, question, *, source=None, job_notification=False, thread=None):
     started = time.monotonic()
     payload = {"request_id": f"workstation-bench-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
     if job_notification:
         payload["job_notification"] = True
+    if thread is not None:
+        payload["thread"] = thread
     accepted = request("turns", payload, expected=(200, 201, 202, 429))
     admitted_at = time.monotonic()
     if accepted is None:
@@ -219,15 +262,26 @@ def factual_errors(turn, kind, oracle, previous_reading):
             or findings[1].get("measurement") != previous_reading.get("measurement")
         ):
             errors.append("comparison did not cite the immediately preceding memory reading separately")
-    elif kind == "job_progress":
+    elif kind in {"job_progress", "job_logs"}:
         job = oracle["job"]
-        expected = (f'Actor catalog seed job is {job["state"]}. Recorded progress: '
-                    f'{job["progress_done"]} of {job["progress_total"]} actor rows processed.')
-        if (sources != [("job", job["id"])] or findings[0]["text"] != expected
-                or findings[0].get("provenance", {}).get("kind") != "current"):
-            errors.append("progress did not cite the current status and counts of the selected job")
+        done, total = job["progress_done"], job["progress_total"]
+        expected = (f'Actor catalog seed job is {job["state"]}. Recorded progress is '
+                    f"{done} of {total} actor rows processed ({done * 100 // total}%).")
+        if (any(source != ("job", job["id"]) for source in sources) or findings[0]["text"] != expected
+                or any(finding.get("provenance", {}).get("kind") != "current" for finding in findings)
+                or (kind == "job_progress" and len(findings) != 1)):
+            errors.append("progress did not cite the selected job's current status, counts, and percentage")
         if previous_reading and timestamp(findings[0]["observed_at"]) <= timestamp(previous_reading["observed_at"]):
             errors.append("progress reused its earlier observation timestamp")
+        if kind == "job_logs":
+            log = oracle["pause_log"]
+            recorded = timestamp(log["ts"])
+            excerpt = f'Job log entry (info): {log["message"]}'
+            log_label = "Job log recorded "
+            if not any(finding["text"] == excerpt and finding["label"].startswith(log_label)
+                       and timestamp(finding["label"].removeprefix(log_label)) == recorded
+                       for finding in findings[1:]):
+                errors.append("the log answer did not cite the pause event and its recorded time")
     elif kind in JOB_COUNTS:
         expected = oracle["jobs"][JOB_COUNTS[kind]]
         measurement = findings[0].get("measurement") or {}
@@ -270,6 +324,11 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_reading
     errors = factual_errors(turn, kind, oracle, previous_reading)
     if key == "job-progress-follow-up" and not turn.get("used_previous_exchange"):
         errors.append("progress follow-up did not retain the selected job")
+    if key == "paused-job-greeting":
+        if turn.get("used_previous_exchange"):
+            errors.append("standalone greeting reused a previous exchange")
+        if JOB_GREETING_SUBJECTS.search(reply):
+            errors.append("standalone greeting included job or workstation details")
     trace = turn.get("thinking_trace") or {}
     if route == "generated_reply" and not trace.get("text"):
         errors.append("generated reply omitted its verified Thinking trace")
@@ -371,8 +430,10 @@ def run_iteration(args, binary, target, profile_overrides):
         state.mkdir(mode=0o700)
         prepare_pack(args, state, target)
         memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
+        installation_marker = secrets.token_hex(32)
         with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
                                     isolated_root=root,
+                                    installation_marker=installation_marker,
                                     inference_profile=profile_overrides or None
                                     ) as (session, registration, request):
             context = qa.authorize(registration)
@@ -397,27 +458,57 @@ def run_iteration(args, binary, target, profile_overrides):
             previous_memory = None
             previous_job_reading = None
             job = None
+            pause_log = None
+            paused_scope = None
+            paused_turns = []
             rows = []
             peak_rss = None
             for case in CASES:
                 key, question, kind = case
                 case_oracle = oracle
                 source = None
+                thread = None
                 previous_reading = previous_memory
-                if kind == "job_progress":
-                    if key != "job-progress-follow-up":
-                        job = seed_actor_fixture(session, registration, second=job is not None)
-                        source = {"kind": "job", "id": job["id"]}
-                    case_oracle = {**oracle, "job": job}
+                if key == "job-progress":
+                    job = seed_actor_fixture(session, registration)
+                    source = {"kind": "job", "id": job["id"]}
+                elif key == "job-progress-reattached":
+                    job, pause_log = paused_seed_fixture(session, registration)
+                    source = {"kind": "job", "id": job["id"]}
+                    paused_scope = {"kind": "source", "source": source}
+                    opened = request("open_thread", {"source": source})
+                    qa.require(opened["scope"] == paused_scope, "The paused seed opened the wrong thread")
+                    thread = paused_scope
+                elif key in {"paused-job-logs", "paused-job-greeting"}:
+                    source = paused_scope["source"]
+                    thread = paused_scope
+                if kind in {"job_progress", "job_logs"}:
+                    case_oracle = {**oracle, "job": job, "pause_log": pause_log}
                     previous_reading = previous_job_reading
                 if kind in {"catalog", "overview"}:
                     case_oracle = {**oracle, "checks": observe_readiness(session, registration)}
                 turn, timings, admitted_to_worker = read_turn(
-                    request, context, key, question, source=source, job_notification=source is not None,
+                    request, context, key, question, source=source, job_notification=source is not None, thread=thread,
                 )
                 if kind in {"catalog", "overview"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
                 row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
+                if thread is not None:
+                    paused_turns.insert(0, turn)
+                    row["thread"] = turn.get("thread")
+                    if row["thread"] != paused_scope:
+                        row["errors"].append("the answer did not belong to the paused job thread")
+                    if kind == "job_logs":
+                        row["job_log_id"] = pause_log["id"]
+                    if kind in {"job_logs", "greeting"}:
+                        archived = request("thread_history", paused_scope)
+                        fields = ("turn_id", "thread", "reply", "findings", "notice")
+                        if len(archived) != len(paused_turns) or any(
+                            saved.get(field) != original.get(field)
+                            for saved, original in zip(archived, paused_turns) for field in fields
+                        ):
+                            row["errors"].append("the saved job thread changed one of its replies or citations")
+                    row["checks_passed"] = not row["errors"]
                 rows.append(row)
                 if key in {"memory", "memory-follow-up"}:
                     previous_memory = next((finding for finding in turn["findings"]
@@ -437,10 +528,32 @@ def run_iteration(args, binary, target, profile_overrides):
             workers = qa.embedded_tree(session.proc.pid)
             rss = qa.embedded.read_process_rss_bytes(workers[0]) if len(workers) == 1 else None
 
+        restart_root = root / "restart"
+        restart_root.mkdir(mode=0o700)
+        restart_verified = False
+        restart_shutdown = "checkpointed"
+        try:
+            with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
+                                        isolated_root=restart_root, installation_marker=installation_marker,
+                                        inference_profile=profile_overrides or None
+                                        ) as (_, reopened, request):
+                qa.require(qa.authorize(reopened) == context,
+                           "The benchmark restart did not recover the registration")
+                qa.ready_model(request, model)
+                reopened_turns = request("thread_history", paused_scope)
+                qa.require(reopened_turns == archived,
+                           "The paused job thread did not retain its scoped replies after restart")
+                restart_verified = True
+        except (TimeoutError, subprocess.TimeoutExpired):
+            if not restart_verified:
+                raise
+            restart_shutdown = "timed_out"
+
     return {"transport": transport, "generator": generator, "related_activity": related_activity,
             "operator_memory_limit_mib": memory_limit,
             "warmup_ms": warm_ms, "worker_rss_bytes": rss, "worker_peak_rss_bytes": peak_rss,
-            "oracle": oracle, "retained_turns": len(retained), "cases": rows}
+            "oracle": oracle, "retained_turns": len(retained), "cases": rows,
+            "paused_job_thread_survived_restart": restart_verified, "restart_shutdown": restart_shutdown}
 
 
 def summarize(rows):
@@ -463,7 +576,8 @@ def summarize(rows):
         "missed_corrections": sum(row["case"] == "correction" and not row["checks_passed"] for row in rows),
         "unsupported_claim_cases": sum(
             any(error in ("published reply differs from its complete cited passages",
-                          "greeting made a workstation claim without evidence") for error in row["errors"])
+                          "greeting made a workstation claim without evidence",
+                          "standalone greeting included job or workstation details") for error in row["errors"])
             for row in generated
         ),
         "median_first_answer_text_ms": statistics.median(first_text) if first_text else None,
@@ -513,6 +627,8 @@ def main():
         print(json.dumps(result, indent=2))
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"fleetworks-workstation-bench: {error}\n")
+    if any(run["restart_shutdown"] == "timed_out" for run in result.get("iterations", [result])):
+        parser.exit(1, "fleetworks-workstation-bench: restarted companion shutdown timed out\n")
     if args.fail_on_error and any(
         not row["checks_passed"] or not row["route_passed"] or row["style_issues"] for row in result["cases"]
     ):

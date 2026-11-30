@@ -18,6 +18,7 @@ DEFINE FIELD IF NOT EXISTS base_checkpoint ON actor_search_rebuild TYPE int DEFA
 DEFINE FIELD IF NOT EXISTS visible_checkpoint ON actor_search_rebuild TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS scan_after ON actor_search_rebuild TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS scanned ON actor_search_rebuild TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS scan_expected_total ON actor_search_rebuild TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS scan_complete ON actor_search_rebuild TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS scan_streak ON actor_search_rebuild TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS barrier ON actor_search_rebuild TYPE int DEFAULT 0;

@@ -129,6 +129,15 @@ delta catch-up a turn after three scan pages. Ongoing source writes remain in th
 outbox. The active writer closes before the shadow writer opens, sharing the
 same writer/merge budget; queries continue against the last verified reader.
 
+At the start of a shadow scan, the coordinator counts the canonical `brain_actor`
+keys in its scan range and saves the expected total with the rebuild. The count
+includes actors retained from earlier seeds. Existing scans without that field
+measure the remaining keys once and add the acknowledged rows. Logs and Assistant
+threads report the percentage of rows scanned while that total supports it. If
+the catalog grows past the expected count, the next verified scan end supplies
+the actual total. The job continues through catch-up and promotion after the
+scan reaches 100%.
+
 After scan and delta catch-up, an explicit complete barrier must be committed and
 visible in the replacement. Promotion atomically publishes a synced manifest
 switch; the database serving cursor and causal completion advance only after its

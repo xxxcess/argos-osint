@@ -789,11 +789,12 @@ mod tests {
     #[test]
     fn a_standalone_greeting_drops_the_job_attachment_even_without_parsing() {
         let job = ChatSourceReference::new(ChatSourceKind::Job, "missing-job".into()).unwrap();
+        let prompt = "hello?";
         for status in [Status::Complete, Status::Disabled] {
             let greeting = resolve(
-                "hi",
+                prompt,
                 Some(&job),
-                question::classify("hi"),
+                question::classify_with_source(prompt, Some(job.kind)),
                 &Features::terminal(status),
                 None,
                 None,

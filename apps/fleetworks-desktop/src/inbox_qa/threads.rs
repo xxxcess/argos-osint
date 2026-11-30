@@ -86,6 +86,7 @@ pub(super) struct Threads {
     pub(super) scope: QaThreadScope,
     pub(super) title: String,
     pub(super) list_open: bool,
+    /// The conversation entrance follows a return from the thread list.
     pub(super) returning: bool,
     pub(super) preview: Preview,
     saved_reply_offset: f32,

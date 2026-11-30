@@ -1677,6 +1677,16 @@ mod tests {
                 Question::JobProgress,
             ),
             (
+                "What percentage of this paused job is complete?",
+                ChatSourceKind::Job,
+                Question::JobProgress,
+            ),
+            (
+                "How far along was the failed job?",
+                ChatSourceKind::Job,
+                Question::JobProgress,
+            ),
+            (
                 "Could you explain why the attached job failed?",
                 ChatSourceKind::Job,
                 Question::ExplainSelected,

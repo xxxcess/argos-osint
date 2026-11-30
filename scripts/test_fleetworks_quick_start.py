@@ -620,6 +620,83 @@ class BuildSelectionTest(unittest.TestCase):
                 self.assertEqual((checkout / "source.txt").read_text(), "worktree edit")
 
 
+class StaleManagedWorktreeTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name).resolve()
+        self.repository = self.directory / "editing checkout"
+        self.repository.mkdir()
+        self.checkout = self.repository / ".agent-scratch" / "worktrees" / "quick-start-source"
+        self.git = launcher.git_at
+        self.git(self.repository, "init", "--quiet", "-b", "editing")
+        self.git(self.repository, "config", "user.name", "Quick Start Fixture")
+        self.git(self.repository, "config", "user.email", "fixture@example.invalid")
+        self.git(self.repository, "config", "commit.gpgsign", "false")
+        self.git(self.repository, "config", "core.hooksPath", "/dev/null")
+        (self.repository / "source.txt").write_text("committed source")
+        self.git(self.repository, "add", "source.txt")
+        self.git(self.repository, "commit", "--quiet", "-m", "source")
+        self.revision = self.git(self.repository, "rev-parse", "HEAD")
+
+    def add_worktree(self, checkout, *flags):
+        self.git(self.repository, "worktree", "add", "--quiet", *flags, str(checkout), "HEAD")
+        return launcher.git_path(checkout, "--absolute-git-dir")
+
+    def select(self):
+        with redirect_stdout(StringIO()):
+            return launcher.checkout_build_source(self.repository, self.revision)
+
+    def test_recreates_only_the_exact_missing_detached_worktree(self):
+        unrelated = self.directory / "another worktree" / self.checkout.name
+        unrelated_admin = self.add_worktree(unrelated, "--detach")
+        unrelated_pointer = (unrelated_admin / "gitdir").read_bytes()
+        self.add_worktree(self.checkout, "--detach")
+        shutil.rmtree(unrelated)
+        shutil.rmtree(self.checkout)
+
+        self.assertEqual(self.select(), self.checkout)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.revision)
+        self.assertEqual(self.git(self.checkout, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD")
+        self.assertEqual((self.checkout / "source.txt").read_text(), "committed source")
+        self.assertEqual((unrelated_admin / "gitdir").read_bytes(), unrelated_pointer)
+        self.assertFalse(unrelated.exists())
+
+    def test_preserves_a_locked_missing_worktree(self):
+        admin = self.add_worktree(self.checkout, "--detach")
+        self.git(self.repository, "worktree", "lock", "--reason", "Keep this checkout", str(self.checkout))
+        saved_lock = (admin / "locked").read_bytes()
+        shutil.rmtree(self.checkout)
+
+        with self.assertRaisesRegex(ValueError, "worktree is locked"):
+            self.select()
+        self.assertEqual((admin / "locked").read_bytes(), saved_lock)
+        self.assertFalse(self.checkout.exists())
+
+    def test_preserves_a_branched_missing_worktree(self):
+        admin = self.add_worktree(self.checkout, "-b", "held-branch")
+        saved_head = (admin / "HEAD").read_bytes()
+        shutil.rmtree(self.checkout)
+
+        with self.assertRaisesRegex(ValueError, "attached to a branch"):
+            self.select()
+        self.assertEqual((admin / "HEAD").read_bytes(), saved_head)
+        self.assertFalse(self.checkout.exists())
+
+    def test_preserves_staged_changes_even_with_an_inherited_clean_index(self):
+        admin = self.add_worktree(self.checkout, "--detach")
+        (self.checkout / "source.txt").write_text("saved staged work")
+        self.git(self.checkout, "add", "source.txt")
+        saved_index = (admin / "index").read_bytes()
+        shutil.rmtree(self.checkout)
+
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": str(self.repository / ".git" / "index")}):
+            with self.assertRaisesRegex(ValueError, "has staged changes"):
+                self.select()
+        self.assertEqual((admin / "index").read_bytes(), saved_index)
+        self.assertFalse(self.checkout.exists())
+
+
 class CachedBundleLaunchTest(unittest.TestCase):
     target = "x86_64-apple-darwin"
     revision = "a" * 40

@@ -3,7 +3,7 @@ import { BackendProvider } from "@argos/api-client";
 import type { RegisteredWebContext } from "@argos/api-client";
 import { IntelApp } from "@argos/intel";
 import { useEffect, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View, type TextStyle } from "react-native";
 import { Button, colors, fonts, glassProps, Notice } from "@argos/ui";
 import { createWebBackendSettings } from "./backend-settings";
 import { createWebNavigation } from "./navigation";
@@ -145,6 +145,7 @@ const styles = StyleSheet.create({
   bar: {
     flexDirection: "row",
     alignItems: "center",
+    justifyContent: "flex-end",
     flexWrap: "wrap",
     gap: 8,
     paddingHorizontal: 12,
@@ -154,13 +155,15 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   context: {
-    flex: 1,
-    minWidth: 180,
     color: colors.dim,
     fontFamily: fonts.mono,
     fontSize: 12,
     lineHeight: 18,
-  },
+    flexShrink: 1,
+    minWidth: 0,
+    maxWidth: "100%",
+    overflowWrap: "anywhere",
+  } as TextStyle,
   reconnect: {
     minHeight: "100%",
     alignItems: "center",

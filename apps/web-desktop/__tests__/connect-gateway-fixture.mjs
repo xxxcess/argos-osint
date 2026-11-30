@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { randomBytes } from "node:crypto";
 import { parseConnectId } from "../connect-id.mjs";
 
+export const LONG_FIXTURE_CONNECT_ID = "Ab34".repeat(32);
+
 /** External synthetic gateway, never imported by production app/server modules. */
 export async function startConnectGateway({
   dataHandler,
@@ -32,6 +34,7 @@ export async function startConnectGateway({
     "fixture-workstation-review",
     "fixture-workstation-default",
     "fixture-workstation-other",
+    LONG_FIXTURE_CONNECT_ID,
   ]);
   const revoked = new Set();
   const received = [];

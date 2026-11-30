@@ -3135,6 +3135,9 @@ mod tests {
         )
         .await
         .unwrap();
+        crate::storage::bootstrap::ensure_network_identity(repo.db())
+            .await
+            .unwrap();
         let deployment = crate::storage::connect_registry::initialize_control(repo.db())
             .await
             .unwrap();

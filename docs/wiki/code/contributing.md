@@ -232,7 +232,7 @@ The seed corpus resolution order for the classifier is:
 2. `ARGOS_CLASSIFIER_CSV` environment variable — **authoritative**: an invalid or missing env selection is an error, never a silent fallback to the next candidate
 3. Saved Profile `[data_paths].article_csv` — relative to `ARGOS_HOME`; a missing saved selection is an error.
 4. Repo `dataset/` (**singular** directory) — the resolver looks for `dataset/argos_atlas_strategic_domains_v2.csv` **inside it**.
-5. Repo `datasets/` (**plural** directory, the customer's directory) — the default seed CSV is `datasets/argos_atlas_strategic_domains_v2.csv`; 1,020 distinct synthetic scenarios with Train/Calibration/Development/Test partitions. The original unversioned CSV remains the frozen v1 fixture and is selectable explicitly. The seed corpus is **synthetic development material** and is never ingested into live Atlas/Brain evidence. Do not mix with `datasets/argos_actors.csv` or the old seven-topic corpus
+5. Repo `datasets/` (**plural** directory, the customer's directory) — the default seed CSV is `datasets/argos_atlas_strategic_domains_v2.csv`, with 1,020 distinct synthetic scenarios in the Train, Calibration, Development, and Test partitions. A separately retained v1 CSV can be selected explicitly. The seed corpus is **synthetic development material** for classifier evaluation. Keep it separate from live Atlas/Brain evidence, `datasets/argos_actors.csv`, and the old seven-topic corpus.
 6. `<ARGOS_HOME>/dataset/` (runtime default)
 
 **Rust dataset resolver (unit U4) rules:**

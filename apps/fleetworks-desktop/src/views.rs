@@ -1327,7 +1327,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
         .center_y()
         .gap(6.0)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
-        .transition(app::surface_transition(
+        .transition(crate::app::surface_transition(
             preferences.reduced_motion,
             rune::Transition::offset(-22.0, 0.0).combined(rune::Transition::opacity()),
         ))

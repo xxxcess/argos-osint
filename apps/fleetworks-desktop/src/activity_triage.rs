@@ -204,11 +204,16 @@ mod tests {
         runtime.frame(now + 0.1);
     }
 
-    fn assert_submitted_question(runtime: &Runtime<State>, question: &str) {
+    fn assert_shortcut_response(runtime: &Runtime<State>, question: &str) {
         assert!(runtime.find("inbox-qa-exchange").is_some());
-        assert!(runtime.find("inbox-qa-question-row").is_some());
+        assert!(runtime.find("inbox-qa-live-answer").is_some());
+        assert!(runtime.find("inbox-qa-question-row").is_none());
         assert!(runtime.find("inbox-qa-explain-preview").is_none());
-        assert!(runtime.accessibility_json().to_string().contains(question));
+        assert!(!runtime
+            .elements()
+            .iter()
+            .any(|element| { !element.exiting && element.text.as_deref() == Some(question) }));
+        assert!(!runtime.accessibility_json().to_string().contains(question));
     }
 
     #[test]
@@ -241,7 +246,7 @@ mod tests {
                 && element.help.as_deref() == Some("goto thread")
         }));
         press(&mut runtime, EXPLAIN, 1.0);
-        assert_submitted_question(&runtime, QUESTION);
+        assert_shortcut_response(&runtime, QUESTION);
         assert!(runtime.find("inbox-item-1-detail").is_none());
         assert_eq!(runtime.state.inbox.unread(), unread);
     }
@@ -302,7 +307,7 @@ mod tests {
         assert!((button.rect[2] - button.rect[3]).abs() < 0.5);
 
         press(&mut runtime, JOB_EXPLAIN, 0.5);
-        assert_submitted_question(&runtime, "How far along is it?");
+        assert_shortcut_response(&runtime, "How far along is it?");
 
         runtime.key(KeyEvent {
             key: Key::Escape,

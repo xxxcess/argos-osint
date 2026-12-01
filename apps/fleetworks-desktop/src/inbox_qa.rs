@@ -89,6 +89,7 @@ const MIN_EVENT_INTERVAL: f64 = 0.2;
 const QUESTION_RETRY_DELAY: f64 = 0.5;
 const QUESTION_RETRY_LIMIT: u8 = 2;
 const QUESTION_ROW: &str = "inbox-qa-question-row";
+const SHORTCUT_REQUEST_ID_PREFIX: &str = "goto-thread-";
 const ANSWER_ROW: &str = "inbox-qa-live-answer";
 const COMPOSER: &str = "inbox-qa-composer";
 const SOURCES_TOGGLE: &str = "inbox-qa-sources-toggle";
@@ -190,6 +191,15 @@ enum SubmissionOrigin {
     Shortcut,
     NextRoute,
     Recovery,
+}
+
+fn question_request_id(from_shortcut: bool) -> anyhow::Result<String> {
+    let mut request_id = crate::platform::request_id()?;
+    // Turn history preserves request IDs, so the renderer can recognize shortcut questions.
+    if from_shortcut {
+        request_id.insert_str(0, SHORTCUT_REQUEST_ID_PREFIX);
+    }
+    Ok(request_id)
 }
 
 struct TraceView {
@@ -1600,7 +1610,11 @@ impl State {
         let Some(context) = self.registration.context.as_ref() else {
             return true;
         };
-        let Ok(request_id) = crate::platform::request_id() else {
+        let from_shortcut = recovery
+            .request
+            .request_id
+            .starts_with(SHORTCUT_REQUEST_ID_PREFIX);
+        let Ok(request_id) = question_request_id(from_shortcut) else {
             self.inbox_qa.status = Some(QaStatus::Composer("Could not prepare the retry."));
             return true;
         };
@@ -2117,7 +2131,7 @@ impl State {
         }
         self.inbox_qa.cancel_queued_explanation();
         let request = self.registration.context.as_ref().and_then(|context| {
-            let request_id = crate::platform::request_id().ok()?;
+            let request_id = question_request_id(true).ok()?;
             self.inbox_question_request(request_id, context, question)
                 .ok()
         });
@@ -3496,14 +3510,31 @@ fn conversation(
         } else {
             return None;
         };
-    let question = chat_ui::ChatMessage {
-        id: "inbox-qa-question".into(),
-        role: chat_ui::Role::Operator,
-        timestamp: local_message_time(accepted_at),
-        state: chat_ui::TurnState::Final,
-        text: question.to_owned(),
-        citations: Vec::new(),
-    };
+    let question_row = (!request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX)).then(|| {
+        let question = chat_ui::ChatMessage {
+            id: "inbox-qa-question".into(),
+            role: chat_ui::Role::Operator,
+            timestamp: local_message_time(accepted_at),
+            state: chat_ui::TurnState::Final,
+            text: question.to_owned(),
+            citations: Vec::new(),
+        };
+        crate::inbox::enter_from_below(
+            message_row(
+                qa_message_bubble(
+                    &question,
+                    Some(question.role),
+                    None,
+                    None,
+                    None,
+                    kit,
+                    preferences,
+                ),
+                QUESTION_ROW,
+            ),
+            preferences,
+        )
+    });
     let answer = chat_ui::ChatMessage {
         id: "inbox-qa-answer".into(),
         role: chat_ui::Role::Assistant,
@@ -3528,21 +3559,7 @@ fn conversation(
         .gap(8.0)
         .instant_changes()
         .transition(rune::Transition::none())
-        .child(crate::inbox::enter_from_below(
-            message_row(
-                qa_message_bubble(
-                    &question,
-                    Some(question.role),
-                    None,
-                    None,
-                    None,
-                    kit,
-                    preferences,
-                ),
-                QUESTION_ROW,
-            ),
-            preferences,
-        ))
+        .children(question_row)
         .child(crate::inbox::enter_from_below(
             message_row(
                 qa_message_bubble(
@@ -5151,10 +5168,10 @@ mod tests {
             );
 
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
-            assert!(runtime.find(QUESTION_ROW).is_some());
+            assert!(runtime.find(QUESTION_ROW).is_none());
             assert!(runtime.find(ANSWER_ROW).is_some());
             let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains(expected));
+            assert!(!tree.contains(expected));
             assert!(tree.contains("Queued"));
             let follow_up = runtime
                 .state
@@ -6778,13 +6795,12 @@ mod tests {
                 .unwrap()
                 .0;
             assert!(notifications[3] > 0.0);
-            for key in [QUESTION_ROW, ANSWER_ROW] {
-                let row = runtime.presented(key).unwrap().0;
-                assert!(
-                    row[1] >= scroll[1] - 0.5 && row[1] + row[3] <= scroll[1] + scroll[3] + 0.5,
-                    "exchange row {key} {row:?} is clipped by transcript {scroll:?}"
-                );
-            }
+            assert!(runtime.find(QUESTION_ROW).is_none());
+            let row = runtime.presented(ANSWER_ROW).unwrap().0;
+            assert!(
+                row[1] >= scroll[1] - 0.5 && row[1] + row[3] <= scroll[1] + scroll[3] + 0.5,
+                "answer {row:?} is clipped by transcript {scroll:?}"
+            );
         };
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = qa_drawer(size, Some(turn(QaTurnState::Answered, 3)));
@@ -6917,6 +6933,7 @@ mod tests {
                 });
                 let retry = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
                 assert_ne!(retry.request_id, previous_id);
+                assert!(retry.request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX));
                 previous_id = retry.request_id.clone();
                 assert_eq!(retry.question, submitted.question);
                 assert_eq!(retry.source, submitted.source);
@@ -6934,6 +6951,7 @@ mod tests {
                 let failed_at = retry_at + 0.25;
                 runtime.update(|state, tx| assert!(state.poll_inbox_qa(failed_at, tx)));
                 runtime.frame(0.0);
+                assert!(runtime.find(QUESTION_ROW).is_none());
                 if attempt < QUESTION_RETRY_LIMIT {
                     retry_at += 0.25 + 2.0 * QUESTION_RETRY_DELAY;
                     assert_eq!(
@@ -7683,7 +7701,7 @@ mod tests {
                 let mut retained = QaTurn::queued(
                     "fixture-retained-job-turn".into(),
                     "fixture-retained-job-request".into(),
-                    "How much progress was recorded earlier?".into(),
+                    "How far along is it?".into(),
                 );
                 retained.thread = Some(scope.clone());
                 retained.state = QaTurnState::Answered;
@@ -7723,8 +7741,13 @@ mod tests {
             accepted.state = QaTurnState::Answered;
             accepted.cursor = 3;
             accepted.reply = Some(NOTICE_REPLY.into());
-            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted)));
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted.clone())));
+            runtime.update(|state, tx| {
+                state.inbox_qa.adopt(None);
+                state.inbox_qa.replace_history(vec![accepted], tx.clock());
+            });
             runtime.frame(0.25);
+            assert!(runtime.find(QUESTION_ROW).is_none());
             assert!(runtime
                 .accessibility_json()
                 .to_string()
@@ -7735,9 +7758,11 @@ mod tests {
             press_disclosure(&mut runtime, JOB_EXPLAIN, 0.25);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains(&heading));
-            assert!(tree.contains("How far along is it?"));
+            assert!(!tree.contains("How far along is it?"));
+            assert!(runtime.find(ANSWER_ROW).is_some());
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.25);
+            assert!(runtime.find(QUESTION_ROW).is_some());
             assert!(runtime
                 .accessibility_json()
                 .to_string()

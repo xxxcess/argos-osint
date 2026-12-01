@@ -24,11 +24,13 @@ use rune::TextEdit;
 use super::local_message_time;
 use super::threads::COLLAPSED_THREADS;
 use super::threads::THREAD_TITLE;
+use super::ANSWER_ROW;
 use super::COMPOSER;
 use super::CONTEXT_DIAL;
 use super::QUESTION_ROW;
 use super::REPLY;
 use super::RESPONSE_TIME;
+use super::SHORTCUT_REQUEST_ID_PREFIX;
 use super::SOURCES_TOGGLE;
 use super::TRACE_CONTENT;
 use super::TRACE_TOGGLE;
@@ -349,8 +351,10 @@ fn assert_transcript_controls(runtime: &Runtime<State>) {
 
 #[test]
 fn compact_ask_assistant_reopens_a_collapsed_transcript_and_focuses_its_composer() {
+    const QUESTION: &str = "What happened with this job?";
+    let source = actor_seed_source();
     let scope = QaThreadScope::Source {
-        source: actor_seed_source(),
+        source: source.clone(),
     };
     let title = actor_seed_title();
     let heading = format!("{title}: {JOB_ID}");
@@ -372,13 +376,17 @@ fn compact_ask_assistant_reopens_a_collapsed_transcript_and_focuses_its_composer
         visible(&runtime, THREAD_TITLE).label.as_deref(),
         Some(heading.as_str())
     );
-    assert!(runtime.find(QUESTION_ROW).is_some());
+    assert!(runtime.find(ANSWER_ROW).is_some());
+    assert!(runtime.find(QUESTION_ROW).is_none());
+    assert!(!runtime.accessibility_json().to_string().contains(QUESTION));
     assert!(runtime.find(COMPOSER).is_some());
     assert!(runtime
         .elements()
         .iter()
         .any(|element| element.focused && element.path.contains(COMPOSER)));
     let submitted = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
-    assert_eq!(submitted.question, "What happened with this job?");
+    assert_eq!(submitted.question, QUESTION);
     assert_eq!(submitted.thread.as_ref(), Some(&scope));
+    assert_eq!(submitted.source.as_ref(), Some(&source));
+    assert!(submitted.request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX));
 }

@@ -264,9 +264,9 @@ jobs:
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
             --script-expect-key inbox-qa-job-expired-retry=inbox-qa-question-recovery-status \
             --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
-            --script-expect-key jobs-assistant-explain=inbox-qa-question-row \
+            --script-expect-key jobs-assistant-explain=inbox-qa-live-answer \
             --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
-            --script-expect-key inbox-qa-explain-notification=inbox-qa-question-row \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-live-answer \
             --size 1280x800 --size 640x480 --scale 1
       - name: Select the exact Inbox QA pack for this Mac
         id: inbox_pack

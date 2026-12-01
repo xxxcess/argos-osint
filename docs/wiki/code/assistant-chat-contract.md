@@ -105,7 +105,7 @@ In Inbox, **View status** on a readiness notification opens the current check. *
 
 The native Inbox retains notifications for jobs it observes running or failing. They return when the same registered workstation reconnects to that backend. Select the **X** in a notification’s action area to delete that saved notification permanently.
 
-The `goto thread` question mark opens and expands the conversation for the selected source. Once Assistant is ready, it automatically submits one question based on where the shortcut was selected.
+The `goto thread` question mark opens and expands the conversation for the selected source. Once Assistant is ready, it automatically submits one question based on where the shortcut was selected. The transcript shows only the Assistant response for shortcut turns, including when you reopen the thread. Questions you enter in the composer appear with their replies.
 
 | Shortcut location | Question |
 | --- | --- |

@@ -443,7 +443,7 @@ fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layer
                 kit,
             )),
         false,
-        |state: &mut State| {
+        |state: &mut State, _tx| {
             state.tool_key_dialog = false;
             reset_tool_key_editor(state);
         },

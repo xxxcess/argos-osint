@@ -94,6 +94,7 @@ impl Wiring {
 pub struct Startup {
     active: bool,
     reentry: bool,
+    distributed_dialog: bool,
     return_focus: Option<&'static str>,
     start_default_embedded: bool,
     wiring: Option<Wiring>,
@@ -119,9 +120,17 @@ impl Startup {
         self.start_default_embedded = true;
     }
 
-    /// Whether startup still owns the window.
+    /// Whether a startup or reentry flow is active.
     pub fn active(&self) -> bool {
         self.active
+    }
+
+    pub(crate) fn distributed_dialog_open(&self) -> bool {
+        self.distributed_dialog
+    }
+
+    pub(crate) fn distributed_switch_pending(&self) -> bool {
+        self.distributed_dialog && self.pending_destination.is_some()
     }
 
     pub(crate) fn finish(&mut self) {
@@ -1026,6 +1035,76 @@ impl State {
         self.is_local_backend() && (self.local_backend.active() || self.fixture && self.connected())
     }
 
+    pub(crate) fn showing_gateway_setup_page(&self) -> bool {
+        self.setup_gateway && !self.startup.distributed_dialog_open()
+    }
+
+    fn can_open_workstation_backend_dialog(&self) -> bool {
+        !self.startup.active()
+            && !self.has_active_confirmation()
+            && !self.settings_open
+            && !self.commands.open
+            && !self.local_backend.stopping
+            && self.connection.status != ConnectionStatus::Connecting
+    }
+
+    pub(crate) fn open_distributed_dialog(&mut self, tx: &mut Tx) {
+        if !self.can_open_workstation_backend_dialog() {
+            return;
+        }
+        self.open_workstation_setup_from(Some(views::WORKSTATION_CONNECTION_TOGGLE), tx);
+        self.open_distributed_setup(tx);
+        self.startup.distributed_dialog = self.setup_gateway;
+    }
+
+    pub(crate) fn dismiss_distributed_dialog(&mut self, tx: &mut Tx) {
+        if !self.startup.distributed_dialog_open() {
+            return;
+        }
+        // An explicit backend switch can already be draining Embedded. Closing only drops the
+        // future connection attempt, while the companion finishes the requested shutdown.
+        self.startup.pending_destination = None;
+        if self.setup_gateway {
+            self.return_to_startup_choice(tx);
+        } else {
+            self.dismiss_workstation_setup(tx);
+        }
+    }
+
+    pub(crate) fn request_stop_embedded_confirmation(&mut self, tx: &mut Tx) {
+        if !self.can_open_workstation_backend_dialog() || !self.active_embedded_backend() {
+            return;
+        }
+        self.stop_embedded_confirmation = Some(self.connection.epoch);
+        tx.focus(
+            views::STOP_EMBEDDED_CANCEL,
+            tx.by_keys() || tx.focus_visible(),
+        );
+    }
+
+    pub(crate) fn dismiss_stop_embedded_confirmation(&mut self, tx: &mut Tx) {
+        if self.stop_embedded_confirmation.take().is_some() {
+            tx.focus(views::CONNECT_EMBEDDED, tx.by_keys() || tx.focus_visible());
+        }
+    }
+
+    pub(crate) fn confirm_stop_embedded(&mut self, tx: &mut Tx) {
+        let Some(epoch) = self.stop_embedded_confirmation.take() else {
+            return;
+        };
+        if self.connection.epoch == epoch
+            && self.active_embedded_backend()
+            && !self.local_backend.stopping
+            && self.connection.status != ConnectionStatus::Connecting
+        {
+            self.stop_local_backend();
+        }
+        tx.focus(
+            views::WORKSTATION_CONNECTION_TOGGLE,
+            tx.by_keys() || tx.focus_visible(),
+        );
+    }
+
     fn stop_startup_embedded(&mut self, tx: &mut Tx) {
         if !self.can_choose_startup_destination() || !self.active_embedded_backend() {
             return;
@@ -1174,7 +1253,9 @@ impl State {
                 self.setup_gateway = true;
                 self.connect();
                 tx.instant();
-                tx.focus(BACK, tx.by_keys() || tx.focus_visible());
+                if !self.startup.distributed_dialog_open() {
+                    tx.focus(BACK, tx.by_keys() || tx.focus_visible());
+                }
             }
         }
     }
@@ -1688,8 +1769,18 @@ mod tests {
             runtime.frame(0.1);
             click(&mut runtime, views::CONNECT_DISTRIBUTED);
             runtime.frame(0.2);
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find("workstation-status").is_some());
             assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
-            assert!(runtime.find("startup-open-workstation").is_none());
+            assert!(runtime.find("gateway-setup-done").is_none());
+            let continue_button = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("gateway-change-origin"))
+                .expect("Continue to pairing");
+            assert!(continue_button.rect[3] > 0.0);
+            assert_eq!(continue_button.visible, continue_button.rect);
+            let registration = runtime.state.registration.context.clone();
             runtime.update(|state, _| {
                 state
                     .startup
@@ -1707,6 +1798,7 @@ mod tests {
             key(&mut runtime, Key::Escape);
             runtime.frame(0.5);
             assert!(!runtime.state.startup.active());
+            assert!(runtime.find("distributed-connection-dialog").is_none());
             assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_some());
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
@@ -1725,6 +1817,8 @@ mod tests {
             click(&mut runtime, "gateway-change-origin");
             runtime.frame(0.8);
             assert!(runtime.state.setup_gateway);
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find("workstation-status").is_some());
             assert!(!runtime.state.startup.distributed_origin_editing);
             assert_ne!(runtime.state.connection.epoch, epoch);
             assert!(runtime.state.registration.context.is_none());
@@ -1738,6 +1832,19 @@ mod tests {
                 PairingStage::Working(_)
             ));
             assert!(runtime.state.intents.contains(&Intent::PairingConnect));
+
+            runtime.update(|state, _| {
+                state.connection.status = ConnectionStatus::Connected;
+                state.pairing.stage = PairingStage::Connected;
+                state.registration.context = registration;
+            });
+            runtime.frame(0.9);
+            click(&mut runtime, "gateway-setup-done");
+            runtime.frame(1.0);
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.find("distributed-connection-dialog").is_none());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
         }
     }
 
@@ -1758,12 +1865,79 @@ mod tests {
         click(&mut runtime, views::CONNECT_DISTRIBUTED);
         runtime.frame(0.3);
         assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
+        assert!(runtime.find("distributed-connection-dialog").is_some());
+        assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.find("startup-folder-grid").is_none());
         assert!(!runtime.state.intents.contains(&Intent::PairingConnect));
-        click(&mut runtime, BACK);
+        key(&mut runtime, Key::Escape);
         runtime.frame(0.4);
         assert!(!runtime.state.startup.active());
         assert!(runtime.find("screen-workstation").is_some());
+    }
+
+    #[test]
+    fn distributed_dialog_stays_open_while_embedded_shuts_down() {
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        for cancel in [false, true] {
+            let mut state = crate::tests::registered_fixture();
+            state.backend_kind = BackendKind::Local;
+            state.connection.origin = TextEdit::new(DEFAULT_LOCAL_ORIGIN);
+            state.pairing.fixture_enabled = true;
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::app::view,
+                (640.0, 480.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+            runtime.frame(0.1);
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
+            runtime.frame(0.2);
+            runtime.update(|state, _| {
+                state.local_backend.stopping = true;
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("https://gateway.example.test");
+            });
+            runtime.frame(0.3);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.4);
+            assert!(runtime.state.startup.distributed_switch_pending());
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find(SWITCH_STATUS).is_some());
+            assert!(!runtime.state.intents.contains(&Intent::PairingConnect));
+
+            if cancel {
+                key(&mut runtime, Key::Escape);
+                runtime.frame(0.5);
+                assert!(!runtime.state.startup.active());
+                assert!(!runtime.state.startup.distributed_switch_pending());
+            }
+            runtime.update(|state, _| state.local_backend.stopping = false);
+            tick(&mut runtime, 0.6);
+            assert_eq!(
+                runtime.find("distributed-connection-dialog").is_some(),
+                !cancel
+            );
+            assert_eq!(
+                runtime.state.intents.contains(&Intent::PairingConnect),
+                !cancel
+            );
+            if !cancel {
+                key(&mut runtime, Key::Escape);
+                runtime.frame(0.7);
+                assert!(!runtime.state.startup.active());
+                assert!(!runtime.state.pairing.busy());
+                assert!(!runtime.state.connected());
+            }
+        }
     }
 
     #[test]

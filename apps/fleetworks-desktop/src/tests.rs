@@ -552,6 +552,8 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
 
 #[test]
 fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
+    use fleetworks_contracts::readiness::ReadinessAction;
+    use fleetworks_contracts::readiness::ReadinessActionId;
     use fleetworks_contracts::readiness::ReadinessCheck;
     use fleetworks_contracts::readiness::ReadinessCheckId;
     use fleetworks_contracts::readiness::ReadinessState;
@@ -560,19 +562,53 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
     const ACTIONS: &str = "workstation-status-actions";
     const CONNECTION: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     const OPTIONS: &str = "workstation-connection-options";
-    for size in [(640.0, 480.0), (1440.0, 860.0)] {
+    const CLOUD: &str = crate::views::CONNECT_DISTRIBUTED;
+    const POWER: &str = "workstation-connection-embedded";
+    const SEED: &str = "workstation-connection-seed";
+    const OBSERVED: &str = "2026-01-01T00:00:00Z";
+    for (size, needs_seed) in [((640.0, 480.0), true), ((1440.0, 860.0), false)] {
         let mut state = registered_fixture();
-        state.complete_readiness(Ok(WorkstationReadiness::new(
+        let mut checks = vec![ReadinessCheck::new(
+            ReadinessCheckId::Jobs,
+            ReadinessState::Ready,
+            "synthetic_check".into(),
+            "Checked the current jobs read. ".repeat(300),
+            OBSERVED.into(),
+        )];
+        if needs_seed {
+            state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
+                configuration_revision: 1,
+                configuration_format: 4,
+                accounts: Vec::new(),
+                tool_credentials: Vec::new(),
+                setup_required: false,
+                portable_schema_version: 4,
+            });
+            let mut catalog = ReadinessCheck::new(
+                ReadinessCheckId::ActorCatalog,
+                ReadinessState::NotReady,
+                "database_catalog_empty".into(),
+                "The catalog is empty at the current checkpoint.".into(),
+                OBSERVED.into(),
+            );
+            catalog.fresh_for_ms = 60_000;
+            catalog.actions.push(ReadinessAction::new(
+                ReadinessActionId::SeedActors,
+                Permission::MaintainBackend,
+                true,
+            ));
+            checks.push(catalog);
+        }
+        let mut readiness =
+            WorkstationReadiness::new("synthetic-deployment".into(), OBSERVED.into(), checks);
+        readiness.registration = Some(RegistrationReceipt::new(
             "synthetic-deployment".into(),
-            "2026-01-01T00:00:00Z".into(),
-            vec![ReadinessCheck::new(
-                ReadinessCheckId::Jobs,
-                ReadinessState::Ready,
-                "synthetic_check".into(),
-                "Checked the current jobs read. ".repeat(300),
-                "2026-01-01T00:00:00Z".into(),
-            )],
-        )));
+            "synthetic-node".into(),
+            "synthetic-registration".into(),
+            None,
+            1,
+        ));
+        state.complete_readiness(Ok(readiness));
         state.expanded_readiness.insert(ReadinessCheckId::Jobs);
         let mut runtime = Runtime::new(state, app::view, size, Env::new(true, 1.0));
         runtime.on_key = app::spec().on_key;
@@ -582,6 +618,13 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let controls = status_check_element(&runtime, ACTIONS);
         let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
         assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
+        assert_eq!(avatar.role, "button");
+        assert_eq!(avatar.expanded, Some(false));
+        let [left, top, width, height] = status_check_element(&runtime, "workstation-status").rect;
+        let right_gap = left + width - avatar.rect[0] - avatar.rect[2];
+        let bottom_gap = top + height - avatar.rect[1] - avatar.rect[3];
+        assert!((0.0..=36.0).contains(&right_gap));
+        assert!((0.0..=36.0).contains(&bottom_gap));
         let folder = status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
         assert_eq!(controls.rect, controls.visible);
         assert!(controls.fill.a < 1.0);
@@ -600,10 +643,33 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         focus_status_check(&mut runtime, CONNECTION, &mut frame);
         press_status_check(&mut runtime, &mut frame);
         let options = assert_status_check_fully_visible(&runtime, OPTIONS).rect;
-        assert!(options[0] >= avatar.rect[0] + avatar.rect[2]);
-        assert_eq!(options[1], avatar.rect[1]);
-        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
-        assert!(runtime.find("workstation-connection-seed").is_none());
+        assert!(options[1] + options[3] <= avatar.rect[1] + 0.5);
+        let expanded_avatar = status_check_element(&runtime, CONNECTION);
+        assert_eq!(expanded_avatar.rect, avatar.rect);
+        assert_eq!(expanded_avatar.expanded, Some(true));
+        let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
+        let power = assert_status_check_fully_visible(&runtime, POWER);
+        for action in [&cloud, &power] {
+            assert_eq!((action.rect[2], action.rect[3]), (44.0, 44.0));
+            assert_eq!(action.rect[0], avatar.rect[0]);
+            assert_eq!(action.role, "button");
+            assert!(action.focusable);
+        }
+        let connect_label = Some("Connect to a Distributed backend");
+        assert_eq!(cloud.label.as_deref(), connect_label);
+        assert_eq!(cloud.help.as_deref(), connect_label);
+        assert_eq!(power.label.as_deref(), Some("Start Embedded"));
+        assert!(cloud.rect[1] + cloud.rect[3] <= power.rect[1]);
+        assert!(power.rect[1] + power.rect[3] <= avatar.rect[1]);
+        if needs_seed {
+            let seed = assert_status_check_fully_visible(&runtime, SEED);
+            assert_eq!(seed.label.as_deref(), Some("Seed actors"));
+            assert!(seed.focusable);
+            assert!(cloud.rect[1] + cloud.rect[3] <= seed.rect[1]);
+            assert!(seed.rect[1] + seed.rect[3] <= power.rect[1]);
+        } else {
+            assert!(runtime.find(SEED).is_none());
+        }
         assert_eq!(
             status_check_element(&runtime, "readiness-status-table").scrolled,
             table.scrolled
@@ -615,30 +681,102 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         });
         tick_status_checks(&mut runtime, &mut frame);
         assert!(runtime.find(OPTIONS).is_none());
-        assert!(status_check_element(&runtime, CONNECTION).focus_visible);
+        let collapsed_avatar = status_check_element(&runtime, CONNECTION);
+        assert_eq!(collapsed_avatar.rect, avatar.rect);
+        assert_eq!(collapsed_avatar.expanded, Some(false));
+        assert!(collapsed_avatar.focus_visible);
     }
 }
 
 #[test]
-fn connect_power_stops_the_active_embedded_backend() {
+fn connect_power_requires_confirmation_before_stopping_embedded() {
     use fleetworks_workstation::native::BackendKind;
 
     const AVATAR: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     const POWER: &str = "workstation-connection-embedded";
+    const DIALOG: &str = "stop-embedded-dialog";
+    const CANCEL: &str = "stop-embedded-cancel";
+    const CONFIRM: &str = "stop-embedded-confirm";
     let mut state = registered_fixture();
     state.backend_kind = BackendKind::Local;
+    let epoch = state.connection.epoch;
+    let registration = state.registration.context.clone();
     let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
+    runtime.on_key = app::spec().on_key;
     runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
+
+    let assert_running = |runtime: &Runtime<State>| {
+        assert!(runtime.state.connected());
+        assert_eq!(runtime.state.connection.epoch, epoch);
+        assert_eq!(runtime.state.registration.context, registration);
+        assert!(!runtime.state.local_backend.stopping);
+        assert!(!runtime.state.intents.contains(&Intent::StopLocalBackend));
+    };
+    let assert_confirmation = |runtime: &Runtime<State>| {
+        assert_running(runtime);
+        assert_eq!(
+            assert_status_check_fully_visible(runtime, DIALOG).role,
+            "dialog"
+        );
+        let cancel = assert_status_check_fully_visible(runtime, CANCEL);
+        let confirm = assert_status_check_fully_visible(runtime, CONFIRM);
+        assert_eq!(cancel.label.as_deref(), Some("Cancel"));
+        assert!(cancel.focused);
+        assert_eq!(confirm.label.as_deref(), Some("Stop Embedded"));
+        assert!(runtime.elements().iter().any(|element| {
+            !element.exiting
+                && element.path.starts_with(&confirm.path)
+                && element.text.as_deref() == Some("Stop Embedded")
+                && element.text_color == Some(crate::theme::StatusTone::Err.fg())
+        }));
+    };
+
     let mut frame = 0;
     focus_status_check(&mut runtime, AVATAR, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     let power = assert_status_check_fully_visible(&runtime, POWER);
     assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
-    focus_status_check(&mut runtime, POWER, &mut frame);
+    let [x, y, width, height] = power.rect;
+    let (x, y) = (x + width / 2.0, y + height / 2.0);
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    tick_status_checks(&mut runtime, &mut frame);
+    assert_confirmation(&runtime);
+
     press_status_check(&mut runtime, &mut frame);
-    assert!(runtime.state.intents.contains(&Intent::StopLocalBackend));
+    assert!(runtime.find(DIALOG).is_none());
+    assert_running(&runtime);
+    assert!(status_check_element(&runtime, POWER).focused);
+
+    press_status_check(&mut runtime, &mut frame);
+    assert_confirmation(&runtime);
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find(DIALOG).is_none());
+    assert_running(&runtime);
+    assert!(status_check_element(&runtime, POWER).focused);
+
+    press_status_check(&mut runtime, &mut frame);
+    assert_confirmation(&runtime);
+    focus_status_check(&mut runtime, CONFIRM, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find(DIALOG).is_none());
+    assert_eq!(
+        runtime
+            .state
+            .intents
+            .iter()
+            .filter(|intent| matches!(intent, Intent::StopLocalBackend))
+            .count(),
+        1
+    );
     assert!(!runtime.state.connected());
+    assert_ne!(runtime.state.connection.epoch, epoch);
+    assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
     assert!(status_check_element(&runtime, AVATAR).focused);
     assert!(runtime.find(POWER).is_none());
@@ -686,15 +824,29 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     let (x, y) = disconnected
         .find("workstation-connection-toggle")
         .expect("Connection control");
+    let avatar = disconnected
+        .presented("workstation-connection-toggle")
+        .unwrap()
+        .0;
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(1.0 / 60.0);
+    for step in 1..=18 {
+        disconnected.frame(f64::from(step) / 60.0);
+        assert_eq!(
+            disconnected
+                .presented("workstation-connection-toggle")
+                .unwrap()
+                .0,
+            avatar
+        );
+    }
+    assert_status_check_fully_visible(&disconnected, "workstation-connection-embedded");
     let (x, y) = disconnected
         .find("workstation-connection-embedded")
         .expect("Embedded setup option");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(1.0 / 60.0);
+    disconnected.frame(0.31);
     assert!(disconnected.state.startup.active());
     assert!(!disconnected.state.settings_open);
     assert!(disconnected.find("startup-folder-grid").is_some());
@@ -703,7 +855,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
-    disconnected.frame(1.5 / 60.0);
+    disconnected.frame(0.32);
     assert!(!disconnected.state.startup.active());
 
     let (x, y) = disconnected
@@ -711,12 +863,12 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .expect("Workstation Home logo");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(2.0 / 60.0);
+    disconnected.frame(0.33);
     assert!(!disconnected.state.setup_gateway);
     assert_eq!(disconnected.state.page, Page::Workstation);
 
     disconnected.update(|state, _| state.navigate(Page::Brain));
-    disconnected.frame(3.0 / 60.0);
+    disconnected.frame(0.34);
     assert_eq!(
         disconnected.state.page,
         Page::Workstation,

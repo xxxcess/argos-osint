@@ -66,10 +66,13 @@ pub(crate) fn heading(value: impl Into<String>, kit: &Kit) -> El {
 }
 
 pub(crate) fn scroll(body: El, key: &str) -> El {
+    scroll_contents(body, key).grow(1.0)
+}
+
+fn scroll_contents(body: El, key: &str) -> El {
     rune::col()
         .key(key.to_owned())
         .w_full()
-        .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
@@ -87,7 +90,7 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
             .for_view(state.fixture, cx.is_reduced_motion());
         return crate::catalog::view(kit, preferences);
     }
-    if state.setup_gateway {
+    if state.showing_gateway_setup_page() {
         return setup_gateway(state, cx, kit);
     }
     if !state.connected() {
@@ -578,50 +581,168 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if state.startup.distributed_origin_editing {
-        let origin = TextInput::new(&state.startup.distributed_origin)
-            .label("Gateway URL")
-            .placeholder("https://gateway.example.test")
-            .width(None)
-            .on_edit(|state: &mut State| &mut state.startup.distributed_origin)
-            .on_change(|state: &mut State, _| state.startup.distributed_origin_error = None)
-            .on_submit(State::change_startup_distributed_origin)
-            .build(kit)
-            .key("gateway-origin");
-        let draft = rune::col()
-            .w_full()
-            .padding(14.0)
-            .gap(10.0)
-            .child(heading("Distributed gateway", kit).role("heading"))
-            .child(origin)
-            .children(
-                state
-                    .startup
-                    .distributed_origin_error
-                    .as_deref()
-                    .map(|error| line(error, kit).role("alert")),
-            )
-            .child(
-                ActionButton::new("Continue to pairing")
-                    .key("gateway-change-origin")
-                    .finish(MetalFinish::GoldCta)
-                    .on_press_tx(State::change_startup_distributed_origin)
-                    .build(kit, preferences, None),
-            );
-        return scroll(
-            distributed_setup_surface(draft, preferences),
-            "gateway-setup-body",
-        );
-    }
     let size = if state.startup.active() {
         cx.layout_size("startup").or(Some([640.0, 480.0]))
     } else {
         cx.layout_size("page-content")
     };
-    scroll(
-        setup_gateway_content(state, kit, preferences, size),
-        "gateway-setup-body",
-    )
+    let body = if state.startup.distributed_origin_editing {
+        distributed_origin_editor(state, kit, preferences, false)
+    } else {
+        setup_gateway_content(state, kit, preferences, size, false)
+    };
+    scroll(body, "gateway-setup-body")
+}
+
+pub(crate) fn workstation_backend_dialogs(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    layers: &mut Vec<El>,
+) {
+    if state.startup.distributed_dialog_open() {
+        let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
+        let width = (width - 32.0).clamp(0.0, 640.0);
+        let switching = state.startup.distributed_switch_pending();
+        let editing_origin = state.startup.distributed_origin_editing;
+        let can_open = !switching
+            && !editing_origin
+            && !state.is_local_backend()
+            && state.connected()
+            && state.registration.context.is_some();
+        // Keep the heading and completion action visible while the gateway form scrolls.
+        let reserved_height = if can_open { 140.0 } else { 88.0 };
+        let max_height = (height - reserved_height).clamp(0.0, 620.0);
+        let content = if switching {
+            ui_components::async_status_strip(
+                "startup-switch-status",
+                "Stopping the Embedded backend…",
+                "Pairing will continue when the backend has stopped.",
+                true,
+                StatusTone::Info,
+                preferences,
+                kit,
+            )
+            .role("status")
+            .focusable(true)
+            .tab_index(-1)
+        } else if editing_origin {
+            distributed_origin_editor(state, kit, preferences, true)
+        } else {
+            setup_gateway_content(state, kit, preferences, Some([width, max_height]), true)
+        };
+        let body = rune::col()
+            .w_full()
+            .min_h(0.0)
+            .child(scroll_contents(content, "gateway-setup-body").max_h(max_height))
+            .children(can_open.then(|| {
+                rune::row()
+                    .w_full()
+                    .padding(12.0)
+                    .justify_end()
+                    .child(workstation_button(
+                        ActionButton::new("Open Workstation")
+                            .key("gateway-setup-done")
+                            .icon(&icons::WORKSTATION)
+                            .finish(MetalFinish::GoldCta),
+                        preferences,
+                        kit,
+                        State::finish_gateway_setup,
+                    ))
+            }));
+        layers.extend(ui_components::glass_dialog(
+            "distributed-connection",
+            "Connect to a Distributed backend",
+            width,
+            body,
+            false,
+            State::dismiss_distributed_dialog,
+            preferences,
+            kit,
+        ));
+    }
+
+    if state.stop_embedded_confirmation.is_some() {
+        let actions = rune::row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .justify_end()
+            .child(workstation_button(
+                ActionButton::new("Cancel").key(STOP_EMBEDDED_CANCEL),
+                preferences,
+                kit,
+                State::dismiss_stop_embedded_confirmation,
+            ))
+            .child(workstation_button(
+                ActionButton::new("Stop Embedded")
+                    .key("stop-embedded-confirm")
+                    .icon(&icons::POWER)
+                    .finish(MetalFinish::CrimsonDanger),
+                preferences,
+                kit,
+                State::confirm_stop_embedded,
+            ));
+        let body = rune::col()
+            .w_full()
+            .padding(16.0)
+            .gap(14.0)
+            .child(line(
+                "This disconnects the workstation while Embedded shuts down.",
+                kit,
+            ))
+            .child(actions);
+        layers.extend(ui_components::glass_dialog(
+            "stop-embedded",
+            "Stop Embedded?",
+            416.0,
+            body,
+            true,
+            State::dismiss_stop_embedded_confirmation,
+            preferences,
+            kit,
+        ));
+    }
+}
+
+fn distributed_origin_editor(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    in_dialog: bool,
+) -> El {
+    let origin = TextInput::new(&state.startup.distributed_origin)
+        .label("Gateway URL")
+        .placeholder("https://gateway.example.test")
+        .width(None)
+        .on_edit(|state: &mut State| &mut state.startup.distributed_origin)
+        .on_change(|state: &mut State, _| state.startup.distributed_origin_error = None)
+        .on_submit(State::change_startup_distributed_origin)
+        .build(kit)
+        .key("gateway-origin");
+    let draft = rune::col()
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .children((!in_dialog).then(|| heading("Distributed gateway", kit).role("heading")))
+        .child(origin)
+        .children(
+            state
+                .startup
+                .distributed_origin_error
+                .as_deref()
+                .map(|error| line(error, kit).role("alert")),
+        )
+        .child(workstation_button(
+            ActionButton::new("Continue to pairing")
+                .key("gateway-change-origin")
+                .finish(MetalFinish::GoldCta),
+            preferences,
+            kit,
+            State::change_startup_distributed_origin,
+        ));
+    distributed_setup_surface(draft, preferences)
 }
 
 fn distributed_setup_surface(content: El, preferences: ViewPreferences) -> El {
@@ -654,6 +775,7 @@ fn setup_gateway_content(
     kit: &Kit,
     preferences: ViewPreferences,
     size: Option<[f32; 2]>,
+    in_dialog: bool,
 ) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
@@ -724,7 +846,7 @@ fn setup_gateway_content(
 
     let mut body = rune::col()
         .gap(14.0)
-        .child(header)
+        .children((!in_dialog).then_some(header))
         .child(ui_components::stage_stepper(
             "gateway-setup-stepper",
             if state.is_local_backend() {
@@ -743,7 +865,7 @@ fn setup_gateway_content(
             kit,
         ));
     }
-    let backend_mode = (!state.startup.active()).then(|| {
+    let backend_mode = (!in_dialog && !state.startup.active()).then(|| {
         backend_mode_card(state, compact, busy, preferences, kit).key("gateway-backend-type-card")
     });
 
@@ -799,6 +921,7 @@ fn setup_gateway_content(
             state,
             compact,
             pairing_first.then_some(state.connection.origin.text.as_str()),
+            in_dialog,
             preferences,
             kit,
         );
@@ -825,6 +948,7 @@ fn pairing_status(
     state: &State,
     compact: bool,
     gateway_origin: Option<&str>,
+    in_dialog: bool,
     preferences: crate::accessibility::ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -866,7 +990,7 @@ fn pairing_status(
                 preferences,
                 kit,
             ));
-        if !state.startup.active() && state.registration.context.is_some() {
+        if !in_dialog && !state.startup.active() && state.registration.context.is_some() {
             body = body.child(
                 ActionButton::new("Done")
                     .key("gateway-setup-done")
@@ -1093,8 +1217,9 @@ const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const ADD_WORKSTATION_FOLDER: &str = "workstation-folder-add";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
-const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
+pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
+pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkstationMenu {
@@ -1121,11 +1246,6 @@ impl State {
                 WorkstationMenu::Folder => CHOOSE_WORKSTATION_FOLDER,
                 WorkstationMenu::Connection if self.connection_action_pending() => {
                     WORKSTATION_CONNECTION_TOGGLE
-                }
-                WorkstationMenu::Connection
-                    if crate::readiness_cards::can_seed_actor_catalog(self) =>
-                {
-                    CONNECT_SEED_ACTORS
                 }
                 WorkstationMenu::Connection => CONNECT_DISTRIBUTED,
             };
@@ -1162,20 +1282,9 @@ impl State {
             return;
         }
         if self.active_embedded_backend() {
-            self.stop_local_backend();
-            tx.focus(
-                WORKSTATION_CONNECTION_TOGGLE,
-                tx.by_keys() || tx.focus_visible(),
-            );
+            self.request_stop_embedded_confirmation(tx);
         } else {
             self.open_workstation_setup_from(Some(WORKSTATION_CONNECTION_TOGGLE), tx);
-        }
-    }
-
-    fn connect_distributed_from_status(&mut self, tx: &mut rune::Tx) {
-        if !self.connection_action_pending() {
-            self.open_workstation_setup_from(Some(WORKSTATION_CONNECTION_TOGGLE), tx);
-            self.open_distributed_setup(tx);
         }
     }
 
@@ -1193,7 +1302,7 @@ impl State {
 
 pub(crate) fn shows_workstation_status(state: &State) -> bool {
     !state.fixture_catalog
-        && !state.setup_gateway
+        && !state.showing_gateway_setup_page()
         && (!state.connected()
             || matches!(
                 state.page,
@@ -1314,17 +1423,17 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
     )
     .help(label)
     .expanded(expanded);
-    let controls = rune::row()
+    let controls = rune::col()
         .key("workstation-status-actions")
         .role("group")
         .label("Connection controls")
-        .pin(Some(20.0), None, None, Some(14.0))
+        .pin(None, None, Some(20.0), Some(14.0))
         .padding(6.0)
         .gap(6.0)
-        .center_y()
+        .items_end()
         .radius(28.0)
-        .child(avatar)
-        .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)));
+        .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
+        .child(avatar);
     let controls =
         material::glass(controls, material::GlassSurface::Chrome, preferences).backdrop_blur(0.0);
     if preferences.matte() {
@@ -1335,6 +1444,7 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
 }
 
 fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let distributed_label = "Connect to a Distributed backend";
     let busy = state.connection_action_pending();
     let (power_label, power_tone) = if state.local_backend.stopping {
         ("Stopping Embedded", StatusTone::Err)
@@ -1343,17 +1453,29 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
     } else {
         ("Start Embedded", StatusTone::Ok)
     };
-    rune::row()
+    rune::col()
         .key("workstation-connection-options")
         .role("group")
         .label("Backend and actor actions")
-        .center_y()
+        .items_end()
         .gap(6.0)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
         .transition(crate::app::surface_transition(
             preferences.reduced_motion,
-            rune::Transition::offset(-22.0, 0.0).combined(rune::Transition::opacity()),
+            rune::Transition::offset(0.0, 12.0).combined(rune::Transition::opacity()),
         ))
+        .child(
+            workstation_button(
+                ActionButton::icon_only(distributed_label, &icons::CLOUD)
+                    .key(CONNECT_DISTRIBUTED)
+                    .finish(MetalFinish::FracturedAvatar(StatusTone::Accent))
+                    .disabled(busy),
+                preferences,
+                kit,
+                State::open_distributed_dialog,
+            )
+            .help(distributed_label),
+        )
         .children(
             crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
                 workstation_button(
@@ -1372,19 +1494,6 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                 )
                 .focus_return(WORKSTATION_CONNECTION_TOGGLE)
             }),
-        )
-        .child(
-            workstation_button(
-                ActionButton::new("Connect")
-                    .key(CONNECT_DISTRIBUTED)
-                    .icon(&icons::CLOUD)
-                    .finish(MetalFinish::Fractured)
-                    .disabled(busy),
-                preferences,
-                kit,
-                State::connect_distributed_from_status,
-            )
-            .description("Connect to a Distributed backend"),
         )
         .child(
             workstation_button(

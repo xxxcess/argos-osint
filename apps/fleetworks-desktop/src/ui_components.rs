@@ -337,7 +337,7 @@ pub(crate) fn glass_dialog<S: 'static>(
     width: f32,
     body: El,
     dismiss_outside: bool,
-    close: impl Fn(&mut S) + Clone + 'static,
+    close: impl Fn(&mut S, &mut Tx) + Clone + 'static,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> [El; 2] {
@@ -351,7 +351,7 @@ pub(crate) fn glass_dialog<S: 'static>(
     let dismiss = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .label("Close")
-        .on_press(close.clone())
+        .on_press_tx(close.clone())
         .build(kit)
         .key("close");
     let panel = col()
@@ -381,8 +381,7 @@ pub(crate) fn glass_dialog<S: 'static>(
                 .child(dismiss),
         )
         .child(col().key("body").w_full().child(body))
-        .modal(true, close)
-        .modal_click_outside(dismiss_outside);
+        .modal_tx(dismiss_outside, close);
     let panel = material::glass(panel, material::GlassSurface::Overlay, preferences);
     let (scrim, panel) = if preferences.reduced_motion {
         (scrim, panel)

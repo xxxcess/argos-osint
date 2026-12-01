@@ -281,6 +281,7 @@ pub struct State {
     pub vault_search: TextEdit,
     pub setup_advanced_open: bool,
     pub(crate) workstation_menu: Option<crate::views::WorkstationMenu>,
+    pub(crate) stop_embedded_confirmation: Option<u64>,
     pub(crate) workstation_scroll: Rc<Cell<f32>>,
     pub workstation_status_checks_open: bool,
     pub seed_stage: SeedStage,
@@ -367,6 +368,7 @@ impl Default for State {
             vault_search: TextEdit::new(""),
             setup_advanced_open: false,
             workstation_menu: None,
+            stop_embedded_confirmation: None,
             workstation_scroll: Rc::default(),
             workstation_status_checks_open: true,
             seed_stage: SeedStage::Seed,
@@ -475,9 +477,13 @@ impl State {
         if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
             self.disconnect();
         }
+        if self.startup.distributed_dialog_open() {
+            self.startup.finish();
+        }
         self.setup_gateway = false;
         self.settings_open = false;
         self.workstation_menu = None;
+        self.stop_embedded_confirmation = None;
         if self.tool_key_dialog {
             self.tool_key_dialog = false;
             self.configuration.tool_provider.replace_text("");
@@ -667,6 +673,7 @@ impl State {
         self.cancel_requests();
         self.activity_tab = ActivityTab::Jobs;
         self.workstation_menu = None;
+        self.stop_embedded_confirmation = None;
         self.workstation_scroll.set(0.0);
         self.workstation_status_checks_open = true;
         self.setup_advanced_open = false;
@@ -980,7 +987,8 @@ impl State {
     }
 
     pub(crate) fn has_active_confirmation(&self) -> bool {
-        self.maintenance.actor_seed_wizard_open()
+        self.stop_embedded_confirmation.is_some()
+            || self.maintenance.actor_seed_wizard_open()
             || self.confirm_maintenance_dialog
             || self.maintenance.confirmation.is_some()
             || self.configuration.confirmation.is_some()
@@ -1389,6 +1397,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.startup.distributed_dialog_open() || state.stop_embedded_confirmation.is_some() {
+        return false;
+    }
     if state.startup.active() {
         if event.key == Key::Escape && state.connection_profiles.embedded_folder.open {
             state.close_embedded_folder(tx);
@@ -1536,14 +1547,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut kit = theme::kit();
     let mut layers = Vec::new();
     crate::material::configure_kit(&mut kit, preferences);
-    if state.startup.active() {
+    if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
         return native_canvas(mark_fixture(state, &kit, startup), cx, preferences);
     }
     let shell_width = cx.layout_size("app-shell").map(|size| size[0]);
     let compact_shell = shell_width.is_some_and(|width| width < 820.0);
     let main_width = cx.layout_size("main-area").map(|size| size[0]);
-    let connected_routes = state.connected() && !state.setup_gateway;
+    let gateway_page = state.showing_gateway_setup_page();
+    let connected_routes = state.connected() && !gateway_page;
     let show_workstation_folder = views::shows_workstation_status(state);
     // Leave room beside the centered tabs for the three metric icons and Inbox badge.
     let route_status_density = main_width
@@ -1603,7 +1615,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
 
         if state.connected() {
             for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
-                let selected = !state.setup_gateway && state.page == page;
+                let selected = !gateway_page && state.page == page;
                 let mut row_builder = SidebarRow::new(page.title())
                     .icon(page.icon())
                     .selected(selected)
@@ -1650,7 +1662,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             width
         }
     });
-    let assistant_room = if state.assistant.enabled && state.connected() && !state.setup_gateway {
+    let assistant_room = if state.assistant.enabled && state.connected() && !gateway_page {
         workspace_room
     } else {
         None
@@ -1793,7 +1805,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
 
-    let screen_key = if state.setup_gateway {
+    let screen_key = if gateway_page {
         "screen-setup".to_owned()
     } else if !state.connected() {
         format!("screen-{}", Page::Workstation.key())
@@ -1805,7 +1817,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
-    let page_transition = if state.setup_gateway {
+    let page_transition = if gateway_page {
         let mut transition =
             surface_transition(preferences.reduced_motion, Transition::offset(0.0, 5.0));
         transition.springs.exit = Spring::NONE;
@@ -1919,7 +1931,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             width,
             crate::workstation_settings::page(state, cx, &kit),
             true,
-            |state: &mut State| state.close_workstation_settings(),
+            |state: &mut State, _| state.close_workstation_settings(),
             preferences,
             &kit,
         ));
@@ -1932,6 +1944,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(drawer) = crate::inbox::drawer(state, cx, &kit, preferences) {
         layers.push(drawer);
     }
+    views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
 
     let mut split = SplitView::new(main)
         .toolbar(toolbar)
@@ -2010,7 +2023,8 @@ fn workstation_toolbar(
     status_density: Option<TelemetryDensity>,
     show_workstation_folder: bool,
 ) -> Toolbar {
-    let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
+    let show_assistant =
+        state.assistant.enabled && state.connected() && !state.showing_gateway_setup_page();
     let mut trailing = rune::row().gap(6.0).center_y();
     if show_assistant {
         let toggle = if inbox_limits_assistant {
@@ -2213,7 +2227,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
 }
 
 fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El {
-    let selected = !state.setup_gateway
+    let selected = !state.showing_gateway_setup_page()
         && (!state.connected()
             || matches!(
                 state.page,
@@ -2300,7 +2314,7 @@ fn compact_icon_rail(
                 nav_icon(
                     page.icon(),
                     page.title(),
-                    !state.setup_gateway && state.page == page,
+                    !state.showing_gateway_setup_page() && state.page == page,
                 )
                 .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
                 .shortcut_hint(page.shortcut_hint())
@@ -2310,9 +2324,13 @@ fn compact_icon_rail(
         }
     } else {
         rail = rail.child(
-            nav_icon(&icons::SERVER, "Workstation Setup", state.setup_gateway)
-                .on_press_tx(State::open_workstation_setup)
-                .key("nav-setup"),
+            nav_icon(
+                &icons::SERVER,
+                "Workstation Setup",
+                state.showing_gateway_setup_page(),
+            )
+            .on_press_tx(State::open_workstation_setup)
+            .key("nav-setup"),
         );
     }
     rail.child(rune::spacer()).child(

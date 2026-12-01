@@ -41,7 +41,6 @@ use crate::State;
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
 const CONTINUE_OFFLINE: &str = "startup-continue-offline";
-const STOP_EMBEDDED: &str = "workstation-stop-local-backend";
 const BACK: &str = "startup-back";
 const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
@@ -324,7 +323,6 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
 enum Choice<'a> {
     Embedded(&'a EmbeddedTarget),
     AddFolder,
-    StopEmbedded,
 }
 
 fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
@@ -344,11 +342,6 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
         .iter()
         .map(Choice::Embedded)
         .chain([Choice::AddFolder])
-        .chain(
-            state
-                .active_embedded_backend()
-                .then_some(Choice::StopEmbedded),
-        )
         .collect();
     let mut grid = rune::col()
         .key("startup-folder-grid")
@@ -376,7 +369,6 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                         state.can_choose_embedded_target(target.id.as_deref())
                     }
                     Choice::AddFolder => state.fixture || state.workspaces.container.is_some(),
-                    Choice::StopEmbedded => true,
                 };
             row = row.child(choice_tile(choice, enabled, tile_width, preferences, kit));
         }
@@ -452,35 +444,21 @@ fn choice_tile(
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let (key, glyph, title, path, tone) = match choice {
+    let (key, glyph, title, path) = match choice {
         Choice::Embedded(target) => (
             folder_key(target.id.as_deref()),
             &glyphs::FOLDER,
             target.name.as_str(),
             Some(target.path.as_str()),
-            StatusTone::Accent,
         ),
-        Choice::AddFolder => (
-            ADD_FOLDER.to_owned(),
-            &icons::PLUS,
-            "Add folder",
-            None,
-            StatusTone::Accent,
-        ),
-        Choice::StopEmbedded => (
-            STOP_EMBEDDED.to_owned(),
-            &icons::POWER,
-            "Stop Embedded",
-            None,
-            StatusTone::Err,
-        ),
+        Choice::AddFolder => (ADD_FOLDER.to_owned(), &icons::PLUS, "Add folder", None),
     };
     let label = path.map_or_else(|| title.to_owned(), |path| format!("Open {title}. {path}"));
     let help = match choice {
         Choice::Embedded(_) => path.unwrap_or_default(),
         Choice::AddFolder => "Choose a folder or enter its path",
-        Choice::StopEmbedded => "Shut down the running Embedded backend",
     };
+    let tone = StatusTone::Accent;
     let tile = rune::col()
         .key(key)
         .size(width, 108.0)
@@ -522,31 +500,26 @@ fn choice_tile(
                 .truncate_middle()
                 .a11y_hidden()
         }));
-    let tile =
-        match choice {
-            Choice::Embedded(target) => {
-                let pointer_id = target.id.clone();
-                let keyboard_id = target.id.clone();
-                tile.on_press_tx(move |state: &mut State, tx| {
-                    state.open_startup_target(pointer_id.as_deref(), tx);
+    let tile = match choice {
+        Choice::Embedded(target) => {
+            let pointer_id = target.id.clone();
+            let keyboard_id = target.id.clone();
+            tile.on_press_tx(move |state: &mut State, tx| {
+                state.open_startup_target(pointer_id.as_deref(), tx);
+            })
+            .on_key(move |state: &mut State, event, tx| {
+                activate_on_return(state, event, tx, |state, tx| {
+                    state.open_startup_target(keyboard_id.as_deref(), tx);
                 })
-                .on_key(move |state: &mut State, event, tx| {
-                    activate_on_return(state, event, tx, |state, tx| {
-                        state.open_startup_target(keyboard_id.as_deref(), tx);
-                    })
-                })
-            }
-            Choice::AddFolder => tile.on_press_tx(State::open_embedded_folder).on_key(
-                |state: &mut State, event, tx| {
+            })
+        }
+        Choice::AddFolder => {
+            tile.on_press_tx(State::open_embedded_folder)
+                .on_key(|state: &mut State, event, tx| {
                     activate_on_return(state, event, tx, State::open_embedded_folder)
-                },
-            ),
-            Choice::StopEmbedded => tile.on_press_tx(State::stop_startup_embedded).on_key(
-                |state: &mut State, event, tx| {
-                    activate_on_return(state, event, tx, State::stop_startup_embedded)
-                },
-            ),
-        };
+                })
+        }
+    };
     material::glass_control(tile, preferences)
 }
 
@@ -1105,20 +1078,6 @@ impl State {
         );
     }
 
-    fn stop_startup_embedded(&mut self, tx: &mut Tx) {
-        if !self.can_choose_startup_destination() || !self.active_embedded_backend() {
-            return;
-        }
-        self.startup.folder_validation_error = None;
-        self.stop_local_backend();
-        let focus = if self.local_backend.stopping {
-            SWITCH_STATUS
-        } else {
-            LOCAL
-        };
-        tx.focus(focus, tx.by_keys() || tx.focus_visible());
-    }
-
     pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
         self.open_workstation_setup(tx);
         if !self.can_choose_startup_destination() {
@@ -1638,7 +1597,6 @@ mod tests {
                 }));
             }
             assert!(runtime.find("startup-distributed").is_none());
-            assert!(runtime.find(STOP_EMBEDDED).is_none());
             assert!(!runtime.state.intents.contains(&Intent::Connect));
 
             tick(&mut runtime, 0.7);
@@ -1713,15 +1671,12 @@ mod tests {
             runtime.frame(time);
             click(&mut runtime, "workstation-folder-choose");
             runtime.frame(time + 0.1);
-            let stop = runtime
-                .elements()
-                .into_iter()
-                .find(|element| element.key.as_deref() == Some(STOP_EMBEDDED))
-                .expect("Stop Embedded avatar");
-            assert_eq!(
-                stop.rect, stop.visible,
-                "the power action fits at minimum size"
-            );
+            assert!(runtime.find("workstation-stop-local-backend").is_none());
+            assert!(runtime.find(ADD_FOLDER).is_some());
+            assert!(!runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Stop Embedded"));
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some(LOCAL) && element.focused && !element.exiting
             }));

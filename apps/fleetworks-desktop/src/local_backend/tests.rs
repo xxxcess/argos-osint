@@ -393,6 +393,7 @@ async fn window_close_preserves_local_backend_while_quit_requests_graceful_shutd
 
 #[tokio::test]
 async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
+    const CONFIRM: &str = "stop-embedded-confirm";
     let temp = tempfile::tempdir().expect("tempdir");
     let state_dir = temp.path().canonicalize().expect("canonical tempdir");
     let (process, server) = local_shutdown_fixture(state_dir).await;
@@ -412,32 +413,16 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
             scale: 1.0,
         },
     );
+    runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
-    assert!(runtime.find("workstation-stop-local-backend").is_none());
-    let mut clock = 0.0;
-    for (viewport, key) in [
-        (None, crate::views::WORKSTATION_FOLDER_TOGGLE),
-        (None, "workstation-folder-choose"),
-        (
-            Some("startup-choice-controls"),
-            "workstation-stop-local-backend",
-        ),
-    ] {
-        if let Some(viewport) = viewport {
-            runtime.update(|_, tx| tx.scroll_center_in_instant(viewport, key));
-            clock += 1.0 / 60.0;
-            runtime.frame(clock);
-        }
-        let (x, y) = runtime.find(key).expect("visible Workstation control");
-        let [left, top, width, height] = viewport.map_or([0.0, 0.0, size.0, size.1], |viewport| {
-            runtime
-                .presented(viewport)
-                .expect("Workstation scroll viewport")
-                .0
-        });
+    assert!(runtime.find(CONFIRM).is_none());
+    let click = |runtime: &mut Runtime<State>, key: &str, clock: f64| {
+        let (x, y) = runtime
+            .find(key)
+            .expect("visible Workstation Status control");
         assert!(
-            (left..left + width).contains(&x) && (top..top + height).contains(&y),
-            "{key} center ({x}, {y}) is outside the Workstation scroll viewport"
+            (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+            "{key} center ({x}, {y}) is outside the window"
         );
         let within = runtime
             .element_at_in(key, x, y)
@@ -449,21 +434,38 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         );
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        clock += 1.0 / 60.0;
         runtime.frame(clock);
-        if key == "workstation-folder-choose" {
-            assert!(
-                runtime.state.connected(),
-                "opening setup keeps the running backend"
-            );
-            assert_eq!(runtime.state.connection.epoch, epoch);
-        }
-    }
+    };
+
+    click(
+        &mut runtime,
+        crate::views::WORKSTATION_CONNECTION_TOGGLE,
+        0.1,
+    );
+    click(&mut runtime, crate::views::CONNECT_EMBEDDED, 0.2);
+    assert!(runtime.find("stop-embedded-dialog").is_some());
+    assert!(runtime.state.connected());
+    assert_eq!(runtime.state.connection.epoch, epoch);
+    assert!(runtime
+        .state
+        .local_backend
+        .session
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, &process)));
+    assert!(!runtime.state.local_backend.stopping);
+    tokio::task::yield_now().await;
+    assert!(!process.is_closed());
+    assert!(
+        !server.is_finished(),
+        "shutdown arrived before confirmation"
+    );
+
+    click(&mut runtime, CONFIRM, 0.3);
     assert!(!runtime.state.connected());
     assert!(runtime.state.client.is_none());
     assert!(runtime.state.local_backend.session.is_none());
     assert!(runtime.state.registration.context.is_none());
-    assert!(runtime.find("workstation-stop-local-backend").is_none());
+    assert!(runtime.find("stop-embedded-dialog").is_none());
     assert_ne!(runtime.state.connection.epoch, epoch);
     runtime.update(|state, _| {
         state.apply_local_backend_event(

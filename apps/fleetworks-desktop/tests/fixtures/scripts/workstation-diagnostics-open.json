@@ -1,7 +1,6 @@
 {
   "events": [
-    { "t": 0.08, "type": "scroll", "key": "workstation-body", "dy": -640, "dur": 0.18 },
-    { "t": 0.55, "type": "click", "key": "workstation-diagnostics-toggle" },
-    { "t": 0.75, "type": "click", "key": "workstation-diagnostics-connection" }
+    { "t": 0.2, "type": "click", "key": "open-workstation-settings" },
+    { "t": 0.55, "type": "scroll", "key": "settings-scroll", "dy": -240, "dur": 0.18 }
   ]
 }

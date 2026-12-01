@@ -163,6 +163,22 @@ pub(crate) fn embedded_content(
             kit,
         ));
     }
+    if let Some(assistant) = crate::inbox_qa::assistant_health_row(
+        state,
+        "startup-wiring-health-check-assistant",
+        kit,
+        preferences,
+    ) {
+        list = list
+            .child(
+                rune::el()
+                    .w_full()
+                    .h(1.0)
+                    .fill(theme::hex(theme::BORDER_SUBTLE).alpha(0.45))
+                    .a11y_hidden(),
+            )
+            .child(assistant.role("listitem"));
+    }
     list
 }
 

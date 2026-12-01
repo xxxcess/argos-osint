@@ -42,15 +42,6 @@ pub(crate) struct EmbeddedFolderForm {
 }
 
 impl State {
-    pub(crate) fn embedded_folder_name(&self) -> &str {
-        let name = self.connection_profiles.name.text.trim();
-        if name.is_empty() {
-            DEFAULT_FOLDER_NAME
-        } else {
-            name
-        }
-    }
-
     pub(crate) fn embedded_targets(&self) -> Vec<EmbeddedTarget> {
         let default = self.embedded_folder_path("embedded");
         let mut targets = vec![EmbeddedTarget {

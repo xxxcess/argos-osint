@@ -1394,17 +1394,13 @@ mod native {
                     state.fixture_show_gateway_qa_details();
                 }),
                 ("workstation-status-checks-mixed", workstation_status),
-                ("workstation-diagnostics-options", |state| {
+                ("workstation-settings-backend", |state| {
                     workstation_status(state);
-                    state.fixture_show_workstation_diagnostics_options();
+                    state.fixture_show_workstation_settings();
                 }),
-                ("workstation-diagnostics-options-matte", |state| {
+                ("workstation-settings-backend-matte", |state| {
                     review_appearance(state, workstation_status, ReviewAppearance::Matte);
-                    state.fixture_show_workstation_diagnostics_options();
-                }),
-                ("workstation-diagnostics-details", |state| {
-                    workstation_status(state);
-                    state.fixture_show_workstation_diagnostics();
+                    state.fixture_show_workstation_settings();
                 }),
                 ("actor-seed-wizard", |state| {
                     redesign_scenes::seed(state);

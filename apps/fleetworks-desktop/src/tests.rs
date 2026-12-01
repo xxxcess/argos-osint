@@ -272,6 +272,8 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
 
         let metrics = status_check_element(&runtime, "toolbar-telemetry");
         let bell = status_check_element(&runtime, "inbox-toggle");
+        let folder =
+            assert_status_check_fully_visible(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
         assert_eq!(metrics.rect, metrics.visible, "metrics at {width}");
         assert_eq!(bell.rect, bell.visible, "bell at {width}");
         assert!(bell
@@ -297,10 +299,13 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
         };
         assert!(metrics.path.split('/').any(|part| part == owner));
         assert!(bell.path.split('/').any(|part| part == owner));
+        assert!(folder.path.split('/').any(|part| part == owner));
+        let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
+        assert!((center(folder.rect, 1) - center(bell.rect, 1)).abs() < 0.5);
         if in_navigation {
             let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
             let band = status_check_element(&runtime, "route-tabs-bar").rect;
-            let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
+            assert!(folder.rect[0] + folder.rect[2] + 6.0 <= tabs[0]);
             assert!(
                 (center(tabs, 0) - center(band, 0)).abs() < 0.5,
                 "tabs centered at {width}"
@@ -317,6 +322,8 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref() == Some("Online")));
+        } else {
+            assert!(folder.rect[0] + folder.rect[2] + 6.0 <= metrics.rect[0]);
         }
     }
 }
@@ -517,17 +524,20 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     runtime.frame(0.2);
     let wide = status_check_element(&runtime, SWITCH);
     assert!(wide.focused);
+    assert!(wide.path.split('/').any(|part| part == "route-tabs-bar"));
     runtime.set_viewport((640.0, 480.0), 1.0);
     runtime.frame(0.3);
     runtime.frame(0.4);
     let compact = status_check_element(&runtime, SWITCH);
-    assert_eq!(compact.path, wide.path);
+    assert!(compact.path.split('/').any(|part| part == "toolbar"));
     assert!(
         compact.focus_visible,
         "the Workstation control keeps keyboard focus"
     );
     let mut frame = 24;
     press_status_check(&mut runtime, &mut frame);
+    let popover = status_check_element(&runtime, "workstation-folder-options");
+    assert!(popover.rect[1] > compact.rect[1] + compact.rect[3]);
     assert!(status_check_element(&runtime, "workstation-folder-choose").focus_visible);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.state.startup.active());
@@ -548,8 +558,8 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
     use fleetworks_contracts::readiness::WorkstationReadiness;
 
     const ACTIONS: &str = "workstation-status-actions";
-    const DIAGNOSTICS: &str = "workstation-diagnostics-toggle";
-    const OPTIONS: &str = "workstation-diagnostics-options";
+    const CONNECTION: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
+    const OPTIONS: &str = "workstation-connection-options";
     for size in [(640.0, 480.0), (1440.0, 860.0)] {
         let mut state = registered_fixture();
         state.complete_readiness(Ok(WorkstationReadiness::new(
@@ -569,6 +579,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.frame(0.0);
         runtime.frame(0.1);
         let controls = status_check_element(&runtime, ACTIONS);
+        let folder = status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
         assert_eq!(controls.rect, controls.visible);
         assert!(controls.fill.a < 1.0);
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
@@ -577,12 +588,16 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert!(table.scrolled[1] > 1.0);
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
+        assert_eq!(
+            status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE).rect,
+            folder.rect
+        );
 
         let mut frame = 12;
-        focus_status_check(&mut runtime, DIAGNOSTICS, &mut frame);
+        focus_status_check(&mut runtime, CONNECTION, &mut frame);
         press_status_check(&mut runtime, &mut frame);
         let popover = status_check_element(&runtime, OPTIONS).rect;
-        assert!(popover[1] + popover[3] < status_check_element(&runtime, DIAGNOSTICS).rect[1]);
+        assert!(popover[1] + popover[3] < status_check_element(&runtime, CONNECTION).rect[1]);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
         assert_eq!(
             status_check_element(&runtime, "readiness-status-table").scrolled,
@@ -595,7 +610,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         });
         tick_status_checks(&mut runtime, &mut frame);
         assert!(runtime.find(OPTIONS).is_none());
-        assert!(status_check_element(&runtime, DIAGNOSTICS).focus_visible);
+        assert!(status_check_element(&runtime, CONNECTION).focus_visible);
     }
 }
 
@@ -745,7 +760,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
                     .accessibility_json()
                     .to_string()
                     .contains("synthetic-deployment"),
-                "deployment ID stays restricted to Workstation Status Gateway Backend"
+                "deployment ID stays restricted to Settings General's Backend group"
             );
         }
     }
@@ -1892,7 +1907,7 @@ fn seed_button_preflight_status_shimmer_and_progressive_disclosure_reflect_state
 }
 
 #[test]
-fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_toolbar() {
+fn settings_backend_exposes_current_registration_and_keeps_metrics_in_the_shell() {
     use crate::workstation_dashboard::HostMetrics;
     use fleetworks_workstation::native::BackendKind;
 
@@ -1911,6 +1926,7 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
             scale: 1.0,
         },
     );
+    runtime.on_key = app::spec().on_key;
     runtime.reduced_motion = true;
     let mut frame = 0;
     tick_status_checks(&mut runtime, &mut frame);
@@ -1924,8 +1940,8 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
     assert!(runtime.find("workstation-jobs-counts").is_none());
     assert!(runtime.find("backend-readiness-checks").is_some());
     assert!(runtime.find("status-checks-toggle/trigger").is_some());
-    const DIAGNOSTICS: &str = "workstation-diagnostics-toggle";
-    assert!(runtime.find(DIAGNOSTICS).is_some());
+    const SETTINGS: &str = "open-workstation-settings";
+    assert!(runtime.find("workstation-diagnostics-toggle").is_none());
     assert!(runtime.find("host-resources-card").is_none());
     assert!(!runtime
         .accessibility_json()
@@ -1964,13 +1980,14 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
         .unwrap()
         .contains("Latest refresh failed: gateway timed out"));
 
-    focus_status_check(&mut runtime, DIAGNOSTICS, &mut frame);
+    focus_status_check(&mut runtime, SETTINGS, &mut frame);
     press_status_check(&mut runtime, &mut frame);
-    assert!(status_check_element(&runtime, "workstation-diagnostics-connection").focus_visible);
-    press_status_check(&mut runtime, &mut frame);
-    assert!(runtime.find("workstation-diagnostics-details").is_some());
-    assert!(runtime.find("status-checks-toggle/trigger").is_none());
-    assert!(status_check_element(&runtime, "workstation-diagnostics-back").focus_visible);
+    assert!(runtime.state.settings_open);
+    assert!(runtime.find("settings-backend").is_some());
+    assert!(runtime.find("status-checks-toggle/trigger").is_some());
+    runtime.update(|_, tx| tx.scroll_into_view("workstation-registration-id"));
+    tick_status_checks(&mut runtime, &mut frame);
+    assert_status_check_fully_visible(&runtime, "workstation-registration-id");
     let details = runtime.accessibility_json().to_string();
     assert!(details.contains("Registration ID") && details.contains("synthetic-registration"));
 
@@ -1994,9 +2011,15 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
     assert!(offline.contains("Unregistered"));
     assert!(!offline.contains("synthetic-registration"));
     assert!(runtime.find("toolbar-telemetry").is_none());
-    press_status_check(&mut runtime, &mut frame);
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(!runtime.state.settings_open);
+    assert!(runtime.find("workstation-connection-details").is_none());
     assert!(runtime.find("status-checks-toggle/trigger").is_some());
-    assert!(status_check_element(&runtime, DIAGNOSTICS).focus_visible);
+    assert!(status_check_element(&runtime, SETTINGS).focused);
 }
 
 pub(crate) fn brain_search_response_fixture() -> ActorSearchResponse {

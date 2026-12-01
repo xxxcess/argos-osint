@@ -64,6 +64,7 @@ use rune_kit::ProgressCircle;
 use rune_kit::Switch;
 
 use crate::accessibility::ViewPreferences;
+use crate::app::Page;
 use crate::assistant;
 use crate::chat_ui;
 use crate::connection::GatewayEffects;
@@ -73,6 +74,7 @@ use crate::inbox;
 use crate::material::{self, GlassSurface, MetalFinish};
 use crate::theme;
 use crate::theme::StatusTone;
+use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::State;
 
@@ -318,6 +320,65 @@ impl QaStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AssistantHealth {
+    Checking,
+    Starting,
+    Startup(QaStartupStage),
+    Ready,
+    Waiting,
+    Busy,
+    Stopping,
+    Off,
+    Failed(QaAvailabilityReason),
+    Unavailable,
+    Unreachable,
+}
+
+impl AssistantHealth {
+    pub(crate) fn caption(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking",
+            Self::Starting => "Starting",
+            Self::Startup(stage) => startup_captions(stage).0,
+            Self::Ready => "Ready",
+            Self::Waiting => "Waiting",
+            Self::Busy => "Busy",
+            Self::Stopping => "Stopping",
+            Self::Off => "Off",
+            Self::Failed(reason) => match reason {
+                QaAvailabilityReason::PackMissing => "Files missing",
+                QaAvailabilityReason::PackInvalid => "Files invalid",
+                QaAvailabilityReason::SandboxUnsupported => "Unsupported host",
+                QaAvailabilityReason::WorkerStartFailed => "Worker failed",
+                QaAvailabilityReason::InsufficientResources => "Low resources",
+                QaAvailabilityReason::ModelProvisionFailed => "Model setup failed",
+                _ => "Failed",
+            },
+            Self::Unavailable => "Unavailable",
+            Self::Unreachable => "Unreachable",
+        }
+    }
+
+    pub(crate) fn tone(self) -> StatusTone {
+        match self {
+            Self::Ready => StatusTone::Ok,
+            Self::Failed(_) => StatusTone::Err,
+            Self::Stopping | Self::Unavailable | Self::Unreachable => StatusTone::Warn,
+            Self::Off => StatusTone::Neutral,
+            _ => StatusTone::Info,
+        }
+    }
+
+    pub(crate) fn detail(self) -> Option<&'static str> {
+        match self {
+            Self::Failed(reason) => problem_for_reason(reason).map(|problem| problem.status),
+            Self::Unreachable => Some("The selected backend did not respond."),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) struct InboxQa {
     binding: Option<Binding>,
     settings: Option<QaSettings>,
@@ -332,6 +393,7 @@ pub(crate) struct InboxQa {
     source: Option<SelectedSource>,
     status: Option<QaStatus>,
     settings_loaded: bool,
+    settings_read_error: Option<ClientError>,
     details_open: bool,
     sources_turn_id: Option<String>,
     trace_view: Option<TraceView>,
@@ -364,6 +426,7 @@ impl Default for InboxQa {
             source: None,
             status: None,
             settings_loaded: false,
+            settings_read_error: None,
             details_open: false,
             sources_turn_id: None,
             trace_view: None,
@@ -458,6 +521,7 @@ impl InboxQa {
         self.recovery = None;
         self.request_revision = self.request_revision.wrapping_add(1);
         self.settings_loaded = false;
+        self.settings_read_error = None;
         self.history = TranscriptHistory::default();
         self.threads.detach();
         self.reset_transcript_view();
@@ -698,10 +762,15 @@ impl InboxQa {
         }
         self.settings = Some(settings);
         self.settings_loaded = true;
+        self.settings_read_error = None;
         self.pending_inference = None;
         self.settings_refresh_required = false;
-        let tracking_startup =
-            settings.startup_stage.is_some() || settings.phase == QaPhase::Starting;
+        let transitioning = |phase| matches!(phase, QaPhase::Starting | QaPhase::Stopping);
+        let tracking_startup = settings.startup_stage.is_some()
+            || transitioning(settings.phase)
+            || settings
+                .generator
+                .is_some_and(|generator| transitioning(generator.phase));
         self.next_settings_at = now
             + if tracking_startup {
                 STARTUP_REFRESH
@@ -1170,7 +1239,76 @@ impl State {
         .flatten()
     }
 
-    fn can_manage_inbox_qa(&self) -> bool {
+    pub(crate) fn assistant_health(&self) -> Option<AssistantHealth> {
+        let qa = &self.inbox_qa;
+        // Only describe the last enablement confirmed by this registration and backend.
+        if !self.supports_inbox_qa()
+            || (!self.fixture
+                && !qa
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.matches(self)))
+        {
+            return None;
+        }
+        if !qa
+            .pending_inference
+            .or(qa.settings.map(|settings| settings.enabled))?
+        {
+            return None;
+        }
+        if let Some(error) = qa.settings_read_error {
+            return match error {
+                ClientError::Status(401 | 403) => None,
+                ClientError::Transport | ClientError::Timeout => Some(AssistantHealth::Unreachable),
+                ClientError::Status(429) => Some(AssistantHealth::Busy),
+                _ => Some(AssistantHealth::Unavailable),
+            };
+        }
+        if qa.settings_refresh_required || !qa.settings_loaded {
+            return Some(AssistantHealth::Checking);
+        }
+        if qa.pending_inference == Some(true) {
+            return Some(AssistantHealth::Starting);
+        }
+        let settings = qa.settings?;
+        if let Some(stage) = current_startup_stage(settings) {
+            return Some(AssistantHealth::Startup(stage));
+        }
+        let generator = settings.generator;
+        let health = match settings.phase {
+            QaPhase::Ready if self.inbox_generator_ready() => {
+                match qa.active().map(|turn| turn.state) {
+                    Some(QaTurnState::Queued) => AssistantHealth::Waiting,
+                    Some(QaTurnState::Running) => AssistantHealth::Busy,
+                    _ if qa.pending.is_some() => AssistantHealth::Waiting,
+                    _ => AssistantHealth::Ready,
+                }
+            }
+            QaPhase::Starting => AssistantHealth::Starting,
+            QaPhase::Stopping => AssistantHealth::Stopping,
+            QaPhase::Off => AssistantHealth::Off,
+            _ => {
+                let reason = settings
+                    .availability_reason
+                    .or(generator.and_then(|value| value.reason));
+                if let Some(reason) = reason.filter(|&reason| problem_for_reason(reason).is_some())
+                {
+                    AssistantHealth::Failed(reason)
+                } else {
+                    match generator.map(|value| value.phase) {
+                        Some(QaPhase::Starting) => AssistantHealth::Starting,
+                        Some(QaPhase::Stopping) => AssistantHealth::Stopping,
+                        Some(QaPhase::Off) => AssistantHealth::Off,
+                        _ => AssistantHealth::Unavailable,
+                    }
+                }
+            }
+        };
+        Some(health)
+    }
+
+    pub(crate) fn can_manage_inbox_qa(&self) -> bool {
         self.permission(Permission::ManageConfiguration)
             && self
                 .inbox_qa_settings()
@@ -1499,10 +1637,15 @@ impl State {
         }
         let generator_ready = self.inbox_generator_ready();
         let qa = &self.inbox_qa;
+        let health_visible = self.scoped_logs.window_focused
+            && (self.showing_embedded_health_checks()
+                || (!self.startup.active()
+                    && (self.page == Page::Workstation || self.setup_gateway)));
         let watch_settings = !qa.settings_loaded
             || qa.settings_change_pending()
             || self.inbox.open
             || self.settings_open
+            || health_visible
             || qa.pending.is_some()
             || qa.active().is_some();
         if watch_settings && now >= qa.next_settings_at {
@@ -1577,6 +1720,7 @@ impl State {
         qa.detach();
         qa.retire();
         qa.settings_refresh_required = true;
+        qa.settings_read_error = Some(ClientError::Status(403));
         self.inbox.clear_chat_popout();
         if !self.inbox.open {
             return;
@@ -1608,7 +1752,11 @@ impl State {
             Reply::Settings(Ok(mut settings)) => {
                 let qa = &mut self.inbox_qa;
                 settings.supports_threads &= allow_threads;
-                if !qa.settings_loaded {
+                if !qa.settings_loaded
+                    || qa.settings_read_error.is_some_and(|error| {
+                        matches!(qa.status, Some(QaStatus::Settings(message)) if message == status_message(error))
+                    })
+                {
                     qa.status = None;
                 }
                 qa.apply_settings(settings, now);
@@ -1626,6 +1774,7 @@ impl State {
                     self.retire_inbox_access(Some(tx));
                     self.inbox_qa.retry_count = retry_count;
                 }
+                self.inbox_qa.settings_read_error = Some(error);
                 self.inbox_qa.next_settings_at = self.inbox_qa.retry_after(now);
             }
             Reply::Update(Err(error)) => {
@@ -2020,6 +2169,9 @@ fn phase_label(state: &State) -> Option<(&'static str, StatusTone)> {
     if let Some(label) = startup_label(state) {
         return Some((label, StatusTone::Info));
     }
+    if let Some(health) = state.assistant_health() {
+        return Some((health.caption(), health.tone()));
+    }
     match state.inbox_qa_settings() {
         Some(settings) => Some(model_phase(settings.phase)),
         None if state.supports_inbox_qa() => None,
@@ -2047,19 +2199,27 @@ fn inference_loading(key: &'static str, label: &'static str, preferences: ViewPr
 }
 
 fn startup_label(state: &State) -> Option<&'static str> {
-    if state.inbox_qa.pending_inference.is_some() {
-        return None;
+    if let AssistantHealth::Startup(stage) = state.assistant_health()? {
+        return Some(startup_captions(stage).1);
     }
-    let settings = state.inbox_qa_settings()?;
-    if !settings.enabled || matches!(settings.phase, QaPhase::Ready | QaPhase::Stopping) {
-        return None;
+    None
+}
+
+fn current_startup_stage(settings: QaSettings) -> Option<QaStartupStage> {
+    if settings.enabled && !matches!(settings.phase, QaPhase::Ready | QaPhase::Stopping) {
+        settings.startup_stage
+    } else {
+        None
     }
-    match settings.startup_stage? {
-        QaStartupStage::DownloadingPack => Some("Downloading Assistant files"),
-        QaStartupStage::VerifyingPack => Some("Verifying Assistant files"),
-        QaStartupStage::LoadingModel => Some("Loading Assistant model"),
-        QaStartupStage::Activating => Some("Activating Assistant model"),
-        _ => None,
+}
+
+fn startup_captions(stage: QaStartupStage) -> (&'static str, &'static str) {
+    match stage {
+        QaStartupStage::DownloadingPack => ("Downloading files", "Downloading Assistant files"),
+        QaStartupStage::VerifyingPack => ("Verifying files", "Verifying Assistant files"),
+        QaStartupStage::LoadingModel => ("Loading model", "Loading Assistant model"),
+        QaStartupStage::Activating => ("Activating model", "Activating Assistant model"),
+        _ => ("Starting", "Starting Assistant"),
     }
 }
 
@@ -2077,17 +2237,10 @@ struct EmbeddedProblem {
 }
 
 fn embedded_problem(state: &State) -> Option<EmbeddedProblem> {
-    if !state.is_local_backend()
-        || state.inbox_qa.pending_inference.is_some()
-        || startup_label(state).is_some()
-    {
-        return None;
+    if let AssistantHealth::Failed(reason) = state.assistant_health()? {
+        return problem_for_reason(reason);
     }
-    let settings = state.inbox_qa_settings()?;
-    if !settings.enabled || settings.phase != QaPhase::Unavailable {
-        return None;
-    }
-    problem_for_reason(settings.availability_reason?)
+    None
 }
 
 fn problem_for_reason(reason: QaAvailabilityReason) -> Option<EmbeddedProblem> {
@@ -2156,6 +2309,45 @@ fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
                 .details_open
                 .then(|| hint(problem.details, kit).key(DETAILS)),
         )
+}
+
+pub(crate) fn assistant_health_row(
+    state: &State,
+    key: &'static str,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> Option<El> {
+    let health = state.assistant_health()?;
+    let mut row = rune::row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .role("status")
+        .label(format!("Assistant: {}", health.caption()))
+        .live_region(LiveRegion::Polite)
+        .child(ui_components::status_dot(health.tone(), preferences).a11y_hidden())
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .a11y_hidden()
+                .child(
+                    rune::text("Assistant")
+                        .font(kit.ty.small_medium)
+                        .color(kit.c.text_base),
+                )
+                .children(health.detail().map(|detail| hint(detail, kit))),
+        )
+        .child(
+            ui_components::status_pill(health.caption(), None, health.tone(), kit).a11y_hidden(),
+        );
+    if let Some(detail) = health.detail() {
+        row = row.description(detail);
+    }
+    Some(row)
 }
 
 pub(crate) fn settings_assistant_card(
@@ -2265,7 +2457,7 @@ pub(crate) fn settings_assistant_card(
 
 const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable backend inference.";
 const UNAVAILABLE_NUDGE: &str =
-    "Embedded inference is unavailable. Check the backend in Workstation Status.";
+    "Embedded inference is unavailable. Check Settings → General → Backend.";
 
 fn model_phase(phase: QaPhase) -> (&'static str, StatusTone) {
     match phase {
@@ -3705,11 +3897,7 @@ fn composer_availability(
             preferences,
         );
     }
-    let label = if let Some(problem) = embedded_problem(state).or_else(|| {
-        generator
-            .and_then(|generator| generator.reason)
-            .and_then(problem_for_reason)
-    }) {
+    let label = if let Some(problem) = embedded_problem(state) {
         return problem_content(state, problem, kit);
     } else if settings.is_some_and(|settings| settings.phase == QaPhase::Starting)
         || generator.is_some_and(|generator| generator.phase == QaPhase::Starting)
@@ -3805,6 +3993,15 @@ pub(crate) fn assistant_tab_panel(
     preferences: ViewPreferences,
     wide: bool,
 ) -> El {
+    let tab = rune::col()
+        .key("inbox-assistant-tab")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .children(
+            assistant_health_row(state, "inbox-assistant-health", kit, preferences)
+                .map(|row| row.px(12.0).py(7.0)),
+        );
     if !state.inbox_qa_visible() {
         let status_card = material::glass_panel(
             rune::col()
@@ -3830,11 +4027,7 @@ pub(crate) fn assistant_tab_panel(
         );
         let bottom = footer(state, kit, preferences);
         let has_bottom = bottom.is_some();
-        return rune::col()
-            .key("inbox-assistant-tab")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+        return tab
             .child(
                 rune::col()
                     .w_full()
@@ -3916,20 +4109,11 @@ pub(crate) fn assistant_tab_panel(
                 .padding(12.0)
                 .child(material::glass_panel(card, preferences))
         };
-        return rune::col()
-            .key("inbox-assistant-tab")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(content);
+        return tab.child(content);
     }
 
     if state.inbox_threads_open() {
-        return rune::col()
-            .key("inbox-assistant-tab")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+        return tab
             .child(transcript_header(state, kit))
             .child(threads::tab_thread_list(state, kit, preferences, false));
     }
@@ -3943,12 +4127,7 @@ pub(crate) fn assistant_tab_panel(
     let chat = exchange(state, kit, preferences, reply_min_height);
     let bottom = footer(state, kit, preferences);
     let has_bottom = bottom.is_some();
-    rune::col()
-        .key("inbox-assistant-tab")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(transcript_header(state, kit))
+    tab.child(transcript_header(state, kit))
         .child(transcript_scroll(state, chat, PADDING))
         .children(transcript_footer(state, kit, preferences))
         .children(has_bottom.then(|| {
@@ -6176,6 +6355,126 @@ mod tests {
         let tree = runtime.accessibility_json();
         assert_eq!(accessibility_nodes_with_key(&tree, SETTINGS_STATUS), 1);
         assert!(tree.to_string().contains("Activating Assistant model"));
+
+        runtime.update(|state, _| {
+            state.close_workstation_settings();
+            state.fixture_show_startup_setup(BackendKind::Local);
+            state.fixture_show_embedded_health_checks();
+        });
+        runtime.frame(5.5);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("startup-wiring-health-check-assistant")
+                && element.label.as_deref() == Some("Assistant: Activating model")
+        }));
+    }
+
+    #[test]
+    fn assistant_health_tracks_scoped_observations_in_status_computer_and_inbox() {
+        use fleetworks_contracts::readiness::WorkstationReadiness;
+
+        const STATUS: &str = "readiness-assistant-health";
+        const ACTION: &str = "readiness-assistant-settings";
+        const INBOX: &str = "inbox-assistant-health";
+        let mut runtime = qa_drawer((640.0, 480.0), Some(turn(QaTurnState::Queued, 1)));
+        runtime.update(|state, _| {
+            state.inbox.close();
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.readiness = crate::app::Load::Ready(WorkstationReadiness::new(
+                "synthetic-deployment".into(),
+                "2026-12-01T12:00:00Z".into(),
+                Vec::new(),
+            ));
+        });
+        let assert_label = |runtime: &Runtime<State>, key, label| {
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    !element.exiting
+                        && element.key.as_deref() == Some(key)
+                        && element.label.as_deref() == Some(label)
+                }),
+                "expected {key} with name {label}"
+            );
+        };
+        runtime.frame(1.0);
+        assert_label(&runtime, STATUS, "Assistant: Waiting");
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Status checks · 1 passed"));
+
+        receive_fixture_qa_reply(
+            &mut runtime,
+            Reply::Latest(Ok(Some(turn(QaTurnState::Running, 2)))),
+        );
+        runtime.frame(1.25);
+        assert_label(&runtime, STATUS, "Assistant: Busy");
+        press_disclosure(&mut runtime, ACTION, 1.5);
+        assert_label(&runtime, SETTINGS_STATUS, "Busy");
+
+        let mut failure = QaSettings::new(true, QaPhase::Unavailable, 2, 1, true);
+        failure.availability_reason = Some(QaAvailabilityReason::ModelProvisionFailed);
+        receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(failure)));
+        runtime.update(|state, tx| {
+            state.close_workstation_settings();
+            tx.scroll_into_view(STATUS);
+        });
+        runtime.frame(2.0);
+        assert_label(&runtime, STATUS, "Assistant: Model setup failed");
+        let status = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("readiness-status-assistant"))
+            .expect("Assistant status pill");
+        assert!(
+            status.visible[2] >= status.rect[2] - 0.5,
+            "the compact failure status is clipped"
+        );
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Status checks · 1 failed"));
+
+        runtime.update(|state, _| {
+            state.open_inbox();
+            state.inbox.tab = inbox::DrawerTab::Assistant;
+        });
+        receive_fixture_qa_reply(&mut runtime, Reply::Settings(Err(ClientError::Timeout)));
+        runtime.frame(2.25);
+        assert_label(&runtime, INBOX, "Assistant: Unreachable");
+        receive_fixture_qa_reply(
+            &mut runtime,
+            Reply::Latest(Ok(Some(turn(QaTurnState::Answered, 3)))),
+        );
+        receive_fixture_qa_reply(
+            &mut runtime,
+            Reply::Settings(Ok(QaSettings::new(true, QaPhase::Ready, 3, 1, true))),
+        );
+        runtime.frame(2.5);
+        assert_label(&runtime, INBOX, "Assistant: Ready");
+        assert!(!runtime
+            .accessibility_json()
+            .to_string()
+            .contains("The selected backend did not respond"));
+
+        receive_fixture_qa_reply(
+            &mut runtime,
+            Reply::Settings(Ok(QaSettings::new(false, QaPhase::Off, 4, 2, true))),
+        );
+        runtime.frame(2.75);
+        assert!(runtime.find(INBOX).is_none());
+        assert!(runtime.find(STATUS).is_none());
+
+        runtime.update(|state, _| {
+            state.fixture = false;
+            state.connection.origin = TextEdit::new("local://another-workstation");
+            // Even with a cached enabled observation, another target has no Assistant status.
+            state
+                .inbox_qa
+                .apply_settings(QaSettings::new(true, QaPhase::Ready, 5, 3, true), 3.0);
+            assert!(state.assistant_health().is_none());
+        });
     }
 
     #[test]

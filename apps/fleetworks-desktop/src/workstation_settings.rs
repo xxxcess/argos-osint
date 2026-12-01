@@ -21,6 +21,7 @@ use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views;
 
 pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
 
@@ -273,6 +274,37 @@ fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
         .child(resource_settings(state, preferences, kit).key("settings-computer-resources"))
 }
 
+fn backend_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut body =
+        rune::col()
+            .key("settings-backend")
+            .child(views::workstation_connection_diagnostics(
+                state,
+                preferences,
+                kit,
+            ));
+    if let Some(assistant) = crate::inbox_qa::assistant_health_row(
+        state,
+        "settings-backend-assistant-health",
+        kit,
+        preferences,
+    ) {
+        body = body
+            .child(setting_divider())
+            .child(assistant.px(16.0).py(8.0));
+    }
+    if state.is_local_backend() {
+        body = body
+            .child(setting_divider())
+            .child(views::workstation_runtime_diagnostics(
+                state,
+                preferences,
+                kit,
+            ));
+    }
+    setting_group("Backend", body, preferences, kit)
+}
+
 fn section_content(
     state: &State,
     section: SettingsSection,
@@ -331,30 +363,7 @@ fn section_content(
                 preferences,
                 kit,
             ))
-            .child(setting_group(
-                "Backend",
-                rune::col().child(setting_row(
-                    "Deployment",
-                    state.connection.deployment_label(),
-                    Some(ui_components::status_pill(
-                        if state.connected() {
-                            "Online"
-                        } else {
-                            "Offline"
-                        },
-                        None,
-                        if state.connected() {
-                            StatusTone::Ok
-                        } else {
-                            StatusTone::Neutral
-                        },
-                        kit,
-                    )),
-                    kit,
-                )),
-                preferences,
-                kit,
-            )),
+            .child(backend_settings(state, preferences, kit)),
         SettingsSection::Resources => computer_settings(state, preferences, kit),
     }
 }

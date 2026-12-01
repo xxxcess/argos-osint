@@ -281,7 +281,6 @@ pub struct State {
     pub vault_search: TextEdit,
     pub setup_advanced_open: bool,
     pub(crate) workstation_menu: Option<crate::views::WorkstationMenu>,
-    pub(crate) workstation_diagnostics: Option<crate::views::WorkstationDiagnostics>,
     pub(crate) workstation_scroll: Rc<Cell<f32>>,
     pub workstation_status_checks_open: bool,
     pub seed_stage: SeedStage,
@@ -368,7 +367,6 @@ impl Default for State {
             vault_search: TextEdit::new(""),
             setup_advanced_open: false,
             workstation_menu: None,
-            workstation_diagnostics: None,
             workstation_scroll: Rc::default(),
             workstation_status_checks_open: true,
             seed_stage: SeedStage::Seed,
@@ -458,22 +456,6 @@ impl State {
         }
     }
 
-    /// Capture Backend connection details in the synthetic native fixture.
-    pub fn fixture_show_workstation_diagnostics(&mut self) {
-        if self.fixture {
-            self.workstation_menu = None;
-            self.workstation_diagnostics = Some(crate::views::WorkstationDiagnostics::Connection);
-        }
-    }
-
-    /// Capture the Diagnostics options above their docked control in a synthetic fixture.
-    pub fn fixture_show_workstation_diagnostics_options(&mut self) {
-        if self.fixture {
-            self.workstation_diagnostics = None;
-            self.workstation_menu = Some(crate::views::WorkstationMenu::Diagnostics);
-        }
-    }
-
     /// Use a synthetic bundled actor CSV path in maintenance fixtures.
     pub fn seed_startup_bundled_dataset_fixture(&mut self) {
         if self.fixture {
@@ -496,7 +478,6 @@ impl State {
         self.setup_gateway = false;
         self.settings_open = false;
         self.workstation_menu = None;
-        self.workstation_diagnostics = None;
         if self.tool_key_dialog {
             self.tool_key_dialog = false;
             self.configuration.tool_provider.replace_text("");
@@ -686,7 +667,6 @@ impl State {
         self.cancel_requests();
         self.activity_tab = ActivityTab::Jobs;
         self.workstation_menu = None;
-        self.workstation_diagnostics = None;
         self.workstation_scroll.set(0.0);
         self.workstation_status_checks_open = true;
         self.setup_advanced_open = false;
@@ -1561,6 +1541,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let compact_shell = shell_width.is_some_and(|width| width < 820.0);
     let main_width = cx.layout_size("main-area").map(|size| size[0]);
     let connected_routes = state.connected() && !state.setup_gateway;
+    let show_workstation_folder = views::shows_workstation_status(state);
     // Leave room beside the centered tabs for the three metric icons and Inbox badge.
     let route_status_density = main_width
         .filter(|width| {
@@ -1690,6 +1671,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         assistant_placement,
         inbox_limits_assistant,
         route_status_density.is_none(),
+        show_workstation_folder,
     );
     let mut route_tabs_band: Option<El> = None;
     if connected_routes {
@@ -1743,7 +1725,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         rune::row()
                             .pin(Some(20.0), Some(0.0), None, Some(0.0))
+                            .gap(8.0)
                             .center_y()
+                            .children(show_workstation_folder.then(|| {
+                                views::workstation_folder_control(state, preferences, &kit)
+                            }))
                             .child(activity_slot()),
                     )
                     .child(
@@ -2005,6 +1991,7 @@ fn workstation_toolbar(
     assistant_placement: crate::assistant::Placement,
     inbox_limits_assistant: bool,
     show_status_controls: bool,
+    show_workstation_folder: bool,
 ) -> Toolbar {
     let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
     let mut trailing = rune::row().gap(6.0).center_y();
@@ -2026,11 +2013,15 @@ fn workstation_toolbar(
         };
         trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
-    Toolbar::new().trailing(trailing.children(
-        show_status_controls.then(|| {
+    let toolbar =
+        Toolbar::new().trailing(trailing.children(show_status_controls.then(|| {
             workstation_status_controls(state, kit, preferences, TelemetryDensity::Labeled)
-        }),
-    ))
+        })));
+    if show_status_controls && show_workstation_folder {
+        toolbar.leading(views::workstation_folder_control(state, preferences, kit))
+    } else {
+        toolbar
+    }
 }
 
 #[derive(Clone, Copy)]

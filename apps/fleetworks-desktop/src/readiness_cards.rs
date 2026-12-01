@@ -11,6 +11,7 @@ use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use rune::El;
+use rune::LiveRegion;
 use rune::Tx;
 use rune_kit::glyphs;
 use rune_kit::ControlSize;
@@ -23,6 +24,7 @@ use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::icons;
+use crate::inbox_qa::AssistantHealth;
 use crate::material::MetalFinish;
 use crate::theme::StatusTone;
 use crate::ui_components;
@@ -173,6 +175,7 @@ fn check_trigger_key(id: ReadinessCheckId) -> String {
 }
 
 fn summary_label(state: &State) -> String {
+    let assistant = state.assistant_health();
     let Load::Ready(readiness) = &state.readiness else {
         let progress = match state.readiness {
             Load::Idle => "not observed",
@@ -180,9 +183,15 @@ fn summary_label(state: &State) -> String {
             Load::Failed(_) => "refresh failed",
             Load::Ready(_) => unreachable!(),
         };
-        return format!("Status checks · {progress}");
+        return match assistant {
+            Some(health) => format!(
+                "Status checks · {progress} · Assistant {}",
+                health.caption()
+            ),
+            None => format!("Status checks · {progress}"),
+        };
     };
-    if readiness.checks.is_empty() {
+    if readiness.checks.is_empty() && assistant.is_none() {
         return "Status checks · no observations".to_owned();
     }
     let (mut passed, mut failed, mut unresolved) = (0, 0, 0);
@@ -193,6 +202,14 @@ fn summary_label(state: &State) -> String {
             CheckStatus::Failed if fresh => failed += 1,
             _ => unresolved += 1,
         }
+    }
+    match assistant {
+        Some(AssistantHealth::Ready | AssistantHealth::Waiting | AssistantHealth::Busy) => {
+            passed += 1
+        }
+        Some(AssistantHealth::Failed(_)) => failed += 1,
+        Some(_) => unresolved += 1,
+        None => {}
     }
     if passed + failed + unresolved == 0 {
         return "Status checks · none applicable".to_owned();
@@ -221,6 +238,9 @@ struct StatusCheckRow<'a> {
 }
 
 fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let assistant = state.assistant_health();
+    let assistant_row = || assistant.map(|health| assistant_check_row(state, health, kit));
+    let assistant_table = || assistant_row().map(|row| status_table([row], kit));
     let mut body = rune::col()
         .key("backend-readiness-checks")
         .w_full()
@@ -233,10 +253,13 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     "Refresh checks to inspect current backend health.",
                     kit,
                 ))
-                .child(refresh_button("readiness-retry", state, preferences, kit));
+                .child(refresh_button("readiness-retry", state, preferences, kit))
+                .children(assistant_table());
         }
         Load::Pending | Load::Loading => {
-            return body.child(ui_components::skeleton_readiness_list(preferences, kit));
+            return body
+                .child(ui_components::skeleton_readiness_list(preferences, kit))
+                .children(assistant_table());
         }
         Load::Failed(error) => {
             return body
@@ -252,7 +275,8 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     state,
                     preferences,
                     kit,
-                ));
+                ))
+                .children(assistant_table());
         }
         Load::Ready(readiness) => readiness,
     };
@@ -270,7 +294,7 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .child(refresh_button("readiness-retry", state, preferences, kit)),
         );
     }
-    if readiness.checks.is_empty() {
+    if readiness.checks.is_empty() && assistant.is_none() {
         return body.child(quiet("No check observations", kit));
     }
     let mut rows: Vec<_> = status_checks(state, readiness)
@@ -293,7 +317,7 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             }
         })
         .collect();
-    if rows.is_empty() {
+    if rows.is_empty() && assistant.is_none() {
         return body.child(quiet("No applicable status checks", kit));
     }
     rows.sort_by_key(|row| {
@@ -304,6 +328,15 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             row.check.id,
         )
     });
+    body.child(status_table(
+        rows.into_iter()
+            .map(|row| check_row(state, row, preferences, kit))
+            .chain(assistant_row()),
+        kit,
+    ))
+}
+
+fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit) -> El {
     let heading = |title: &'static str| {
         rune::text(title)
             .role("columnheader")
@@ -319,20 +352,15 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     .key("readiness-status-table-header")
     .role("row")
     .min_h(24.0);
-    body.child(
-        rune::col()
-            .key("readiness-status-table")
-            .role("table")
-            .label("Service status checks")
-            .w_full()
-            .min_w(0.0)
-            .gap(3.0)
-            .child(header)
-            .children(
-                rows.into_iter()
-                    .map(|row| check_row(state, row, preferences, kit)),
-            ),
-    )
+    rune::col()
+        .key("readiness-status-table")
+        .role("table")
+        .label("Service status checks")
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(header)
+        .children(rows)
 }
 
 fn table_cells(service: El, status: El, action: El) -> El {
@@ -344,6 +372,50 @@ fn table_cells(service: El, status: El, action: El) -> El {
         .child(service.grow(1.0).min_w(0.0))
         .child(status.w(STATUS_COLUMN_WIDTH))
         .child(rune::row().w(ACTION_COLUMN_WIDTH).child(action))
+}
+
+fn assistant_check_row(state: &State, health: AssistantHealth, kit: &Kit) -> El {
+    let service = rune::col()
+        .pl(8.0)
+        .py(4.0)
+        .gap(3.0)
+        .a11y_hidden()
+        .child(
+            rune::text("Assistant")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base),
+        )
+        .children(
+            health
+                .detail()
+                .map(|detail| quiet(detail, kit).wrap_anywhere()),
+        );
+    let status = ui_components::status_pill(health.caption(), None, health.tone(), kit)
+        .key("readiness-status-assistant")
+        .a11y_hidden();
+    let action =
+        if state.page == Page::Workstation && !state.setup_gateway && state.can_manage_inbox_qa() {
+            row_icon(&icons::SETTINGS, "Open Assistant settings")
+                .on_press_tx(|state: &mut State, tx| {
+                    if state.can_manage_inbox_qa() {
+                        state.open_computer_settings();
+                        tx.focus("settings-section-title", tx.by_keys() || tx.focus_visible());
+                    }
+                })
+                .build(kit)
+                .key("readiness-assistant-settings")
+        } else {
+            rune::el().a11y_hidden()
+        };
+    let mut row = table_cells(service, rune::row().child(status), action)
+        .key("readiness-assistant-health")
+        .role("row")
+        .label(format!("Assistant: {}", health.caption()))
+        .live_region(LiveRegion::Polite);
+    if let Some(detail) = health.detail() {
+        row = row.description(detail);
+    }
+    row
 }
 
 fn row_icon(icon: &'static rune::Icon, label: &str) -> IconButton {

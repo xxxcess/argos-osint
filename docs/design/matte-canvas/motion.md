@@ -6,7 +6,7 @@
 
 Use the approved [material source](../../../assets/brand/source/fleetworks-liquid-metal-glass.png), SHA-256 `1ae553782431da7649a1d88accdacc9076c3a039f1c2b5c0018f5998d7d70112`. Its smoky glass sphere contains a molten ivory/amber core; the crescent contains coarse fractured obsidian. The runtime and exported mark consist of the warm core and crescent. Retain the sparse faint stars within the crescent. Warm metallic highlights belong to this symbol, never to ordinary controls or reading surfaces.
 
-Brand display areas contain the symbol alone. Preserve the product name in accessibility labels, window titles, package metadata and documentation. Show functional headings, including the workstation folder picker and setup stages, below the mark.
+Brand display areas contain the symbol alone. Preserve the product name in accessibility labels, window titles, package metadata and documentation. The folder picker shows its heading below the mark. Embedded setup shows checklists and their actions below the mark.
 
 All materials are visible in the first frame. The [static SVG](../../../assets/brand/fleetworks-mark.svg) defines the settled crescent and core. The [prior GIF](../../../assets/brand/reference/fleetworks-quiet-orbit.gif), [MP4](../../../assets/brand/reference/fleetworks-quiet-orbit.mp4), [poster](../../../assets/brand/reference/fleetworks-quiet-orbit.png) and [playback manifest](../../../assets/brand/reference/quiet-orbit/playback.json) document the earlier satellite study and underlying material treatment.
 
@@ -15,10 +15,10 @@ All materials are visible in the first frame. The [static SVG](../../../assets/b
 | Item | Contract |
 | --- | --- |
 | Native folder picker | Show the complete static mark and folder tiles on the first frame. |
-| Setup | Selecting a folder starts Embedded and opens setup with the static mark in its header. Progress dots mark connection, registration, and Embedded health checks. Each resolved checklist stays visible for four seconds. Back returns focus to the selected tile. |
-| Enter workstation | Offer Enter Workstation after the health checklist hold. Activating it opens Workstation Status with the static mark in the wide or compact sidebar. |
+| Setup | Selecting a folder starts Embedded and opens setup with the static mark in its header. Progress dots mark connection, registration, and Embedded health checks. Completed connection and registration slides advance within one second. Back returns focus to the selected tile. |
+| Enter workstation | Offer Enter Workstation as soon as the final checklist opens. Activating it opens Workstation Status with the static mark in the wide or compact sidebar. |
 | Ambient motion | One distant comet layer spans the native window from folder selection through every destination. Slow comets with faint trails burn out in flight. Faster comets pass beyond the window edge. The nebula and logo stay static. |
-| Reduced motion | The background holds a still starfield and setup stages swap directly. The four-second checklist holds stay in place. |
+| Reduced motion | The background holds a still starfield and setup stages swap directly. The one-second connection and registration limit still applies. |
 
 Measure the complete scene envelope before sizing. Use a centered contain transform with uniform scale: `s = min(availableWidth / envelopeWidth, availableHeight / envelopeHeight)`. Calculate available dimensions after page insets, keep the envelope inside the measured native window, and convert logical points to physical pixels only at rasterization. Do not size by the sphere alone or stretch an 800×450 rectangle. Recheck at minimum 640×480, compact 800×1100, baseline 1180×780 and wide 1440×900, with 1×/2× scale and enlarged text. Logo scaling must not push the setup form outside the available viewport.
 

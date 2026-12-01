@@ -1,5 +1,5 @@
 {
   "events": [
-    { "t": 8.6, "type": "click", "key": "startup-enter-workstation" }
+    { "t": 1.3, "type": "click", "key": "startup-enter-workstation" }
   ]
 }

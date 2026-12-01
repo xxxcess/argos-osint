@@ -1060,13 +1060,9 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
     }
 }
 
-const DIAGNOSTICS_TOGGLE: &str = "workstation-diagnostics-toggle";
 pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
 const WORKSTATION_SCROLL: &str = "workstation-body";
-const DIAGNOSTICS_BACK: &str = "workstation-diagnostics-back";
-const DIAGNOSTICS_CONNECTION: &str = "workstation-diagnostics-connection";
-const DIAGNOSTICS_RUNTIME: &str = "workstation-diagnostics-runtime";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const ADD_WORKSTATION_FOLDER: &str = "workstation-folder-add";
 const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
@@ -1074,17 +1070,13 @@ const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkstationMenu {
-    Diagnostics,
     Folder,
     Connection,
 }
 
 impl WorkstationMenu {
-    const ALL: [Self; 3] = [Self::Diagnostics, Self::Folder, Self::Connection];
-
     fn label(self) -> &'static str {
         match self {
-            Self::Diagnostics => "Diagnostics",
             Self::Folder => "Workstation",
             Self::Connection => "Connection",
         }
@@ -1092,7 +1084,6 @@ impl WorkstationMenu {
 
     fn icon(self) -> &'static rune::Icon {
         match self {
-            Self::Diagnostics => &icons::SHIELD_CHECK,
             Self::Folder => &icons::WORKSTATION,
             Self::Connection => &icons::SERVER,
         }
@@ -1100,7 +1091,6 @@ impl WorkstationMenu {
 
     fn trigger_key(self) -> &'static str {
         match self {
-            Self::Diagnostics => DIAGNOSTICS_TOGGLE,
             Self::Folder => WORKSTATION_FOLDER_TOGGLE,
             Self::Connection => WORKSTATION_CONNECTION_TOGGLE,
         }
@@ -1108,7 +1098,6 @@ impl WorkstationMenu {
 
     fn options_key(self) -> &'static str {
         match self {
-            Self::Diagnostics => "workstation-diagnostics-options",
             Self::Folder => "workstation-folder-options",
             Self::Connection => "workstation-connection-options",
         }
@@ -1116,24 +1105,15 @@ impl WorkstationMenu {
 
     fn first_option(self) -> &'static str {
         match self {
-            Self::Diagnostics => DIAGNOSTICS_CONNECTION,
             Self::Folder => CHOOSE_WORKSTATION_FOLDER,
             Self::Connection => CONNECT_EMBEDDED,
         }
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkstationDiagnostics {
-    Connection,
-    Runtime,
-}
-
-impl WorkstationDiagnostics {
-    fn label(self) -> &'static str {
+    fn placement(self) -> rune_kit::Placement {
         match self {
-            Self::Connection => "Backend connection",
-            Self::Runtime => "Embedded runtime",
+            Self::Folder => rune_kit::Placement::BottomStart,
+            Self::Connection => rune_kit::Placement::TopStart,
         }
     }
 }
@@ -1156,32 +1136,25 @@ impl State {
         }
     }
 
-    fn show_workstation_diagnostics(&mut self, details: WorkstationDiagnostics, tx: &mut rune::Tx) {
-        self.workstation_menu = None;
-        self.workstation_diagnostics = Some(details);
-        tx.focus(DIAGNOSTICS_BACK, tx.by_keys() || tx.focus_visible());
-        tx.instant();
-    }
-
-    fn close_workstation_diagnostics(&mut self, tx: &mut rune::Tx) {
-        self.workstation_diagnostics = None;
-        self.restore_workstation_scroll(tx);
-        tx.focus(DIAGNOSTICS_TOGGLE, tx.by_keys() || tx.focus_visible());
-        tx.instant();
-    }
-
     pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
         tx.scroll_to_y(WORKSTATION_SCROLL, self.workstation_scroll.get());
     }
+}
+
+pub(crate) fn shows_workstation_status(state: &State) -> bool {
+    !state.fixture_catalog
+        && !state.setup_gateway
+        && (!state.connected()
+            || matches!(
+                state.page,
+                Page::Workstation | Page::Workspaces | Page::Profile
+            ))
 }
 
 fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if let Some(details) = state.workstation_diagnostics {
-        return workstation_diagnostics_screen(state, details, preferences, kit);
-    }
 
     if state.connected() && state.confirm_maintenance_dialog {
         if let Some(confirmation) = &state.maintenance.confirmation {
@@ -1211,23 +1184,13 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         layers.push(workstation_options(state, menu, preferences, kit));
     }
 
-    // The checklist scrolls beneath the fixed controls. Its final row can scroll clear of them.
+    // The final checklist row can scroll clear of the fixed Connection control.
     let body = rune::col()
         .key("workstation-status-content")
         .role("region")
         .label("Workstation Status")
         .w_full()
-        .gap(12.0)
         .pb(62.0)
-        .child(
-            rune::text("Workstation Status")
-                .role("heading")
-                .font(rune::TextStyle {
-                    size: 20.0,
-                    ..kit.ty.body_medium
-                })
-                .color(kit.c.text_base),
-        )
         .child(material::glass_panel(
             crate::readiness_cards::workstation_section(state, preferences, kit)
                 .padding(8.0)
@@ -1272,26 +1235,46 @@ fn workstation_button(
         })
 }
 
+fn workstation_menu_control(
+    state: &State,
+    menu: WorkstationMenu,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    workstation_button(
+        menu.label(),
+        menu.trigger_key(),
+        menu.icon(),
+        preferences,
+        kit,
+        move |state, tx| state.toggle_workstation_menu(menu, tx),
+    )
+    .expanded(state.workstation_menu == Some(menu))
+}
+
+pub(crate) fn workstation_folder_control(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    workstation_menu_control(state, WorkstationMenu::Folder, preferences, kit)
+        .focus_return(WORKSTATION_FOLDER_TOGGLE)
+}
+
 fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let controls = rune::row()
         .key("workstation-status-actions")
         .role("group")
-        .label("Workstation controls")
+        .label("Connection controls")
         .pin(Some(20.0), None, None, Some(14.0))
         .padding(6.0)
-        .gap(6.0)
         .radius(20.0)
-        .children(WorkstationMenu::ALL.into_iter().map(|menu| {
-            workstation_button(
-                menu.label(),
-                menu.trigger_key(),
-                menu.icon(),
-                preferences,
-                kit,
-                move |state, tx| state.toggle_workstation_menu(menu, tx),
-            )
-            .expanded(state.workstation_menu == Some(menu))
-        }));
+        .child(workstation_menu_control(
+            state,
+            WorkstationMenu::Connection,
+            preferences,
+            kit,
+        ));
     let controls =
         material::glass(controls, material::GlassSurface::Chrome, preferences).backdrop_blur(0.0);
     if preferences.matte() {
@@ -1321,25 +1304,6 @@ fn workstation_options(
         .focus_return(menu.trigger_key())
         .modal_tx(true, State::dismiss_workstation_menu);
     let options = match menu {
-        WorkstationMenu::Diagnostics => options
-            .child(option(
-                DIAGNOSTICS_CONNECTION,
-                WorkstationDiagnostics::Connection.label(),
-                &icons::SERVER,
-                |state, tx| {
-                    state.show_workstation_diagnostics(WorkstationDiagnostics::Connection, tx)
-                },
-            ))
-            .children(state.is_local_backend().then(|| {
-                option(
-                    DIAGNOSTICS_RUNTIME,
-                    WorkstationDiagnostics::Runtime.label(),
-                    &icons::WORKSTATION,
-                    |state, tx| {
-                        state.show_workstation_diagnostics(WorkstationDiagnostics::Runtime, tx)
-                    },
-                )
-            })),
         WorkstationMenu::Folder => options
             .child(option(
                 CHOOSE_WORKSTATION_FOLDER,
@@ -1382,56 +1346,12 @@ fn workstation_options(
         kit,
         material::glass(options, material::GlassSurface::Overlay, preferences),
         menu.trigger_key(),
-        rune_kit::Placement::TopStart,
+        menu.placement(),
         6.0,
     )
 }
 
-fn workstation_diagnostics_screen(
-    state: &State,
-    details: WorkstationDiagnostics,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    let card = match details {
-        WorkstationDiagnostics::Connection => {
-            workstation_connection_diagnostics(state, preferences, kit)
-        }
-        WorkstationDiagnostics::Runtime => workstation_runtime_diagnostics(state, preferences, kit),
-    };
-    let back = workstation_button(
-        "Back",
-        DIAGNOSTICS_BACK,
-        &icons::CHEVRON_LEFT,
-        preferences,
-        kit,
-        State::close_workstation_diagnostics,
-    )
-    .label("Back to Workstation Status");
-    let body = rune::col()
-        .key("workstation-diagnostics-details")
-        .role("region")
-        .label(details.label())
-        .child(
-            rune::row()
-                .center_y()
-                .gap(12.0)
-                .child(back)
-                .child(heading(details.label(), kit).role("heading")),
-        )
-        .child(material::glass_panel(card.radius(12.0), preferences));
-    scroll(body, "workstation-diagnostics-body").on_key(|state: &mut State, event, tx| {
-        if event.key != Key::Escape {
-            return false;
-        }
-        if !tx.key_repeat() {
-            state.close_workstation_diagnostics(tx);
-        }
-        true
-    })
-}
-
-fn workstation_connection_diagnostics(
+pub(crate) fn workstation_connection_diagnostics(
     state: &State,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -1478,6 +1398,8 @@ fn workstation_connection_diagnostics(
     };
     let mut details = rune::col()
         .key("workstation-connection-details")
+        .role("region")
+        .label("Backend connection")
         .w_full()
         .gap(3.0)
         .child(diagnostic_field("Backend", backend, kit))
@@ -1540,7 +1462,11 @@ fn workstation_connection_diagnostics(
         .child(details)
 }
 
-fn workstation_runtime_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(crate) fn workstation_runtime_diagnostics(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let runtime = local_runtime_diagnostics(state, preferences, kit);
     let capabilities = state
         .connection
@@ -1552,7 +1478,8 @@ fn workstation_runtime_diagnostics(state: &State, preferences: ViewPreferences, 
         .w_full()
         .min_w(0.0)
         .padding(8.0)
-        .gap(16.0);
+        .gap(16.0)
+        .child(heading("Embedded runtime", kit).role("heading"));
     if let Some(capabilities) = capabilities {
         let assessment = assess_local_capabilities(capabilities);
         body = body.child(
@@ -2306,8 +2233,11 @@ mod tests {
             for label in ["Workstation Status", "Status checks · offline"] {
                 assert!(tree.contains(label), "missing {label} at {size:?}");
             }
+            assert!(!runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Workstation Status")));
             for key in [
-                super::DIAGNOSTICS_TOGGLE,
                 super::WORKSTATION_FOLDER_TOGGLE,
                 super::WORKSTATION_CONNECTION_TOGGLE,
             ] {
@@ -2323,6 +2253,7 @@ mod tests {
             assert!(!tree.contains("Permitted shared backend reads"));
             for key in [
                 "gateway-origin",
+                "workstation-diagnostics-toggle",
                 "gateway-token-file",
                 "disconnect",
                 "registration-ensure",
@@ -2386,6 +2317,7 @@ mod tests {
 
             connected.update(|state, _| state.navigate(Page::Brain));
             connected.frame(1.0 / 60.0);
+            assert!(connected.find(super::WORKSTATION_FOLDER_TOGGLE).is_none());
             let elements = connected.elements();
             let home = elements
                 .iter()
@@ -2406,16 +2338,15 @@ mod tests {
             assert_eq!(connected.state.page, Page::Workstation);
             let mut clock = 3.0 / 60.0;
             assert!(connected.find("gateway-backend-card").is_none());
-            click_within(&mut connected, super::DIAGNOSTICS_TOGGLE, size, &mut clock);
-            assert!(connected.find("workstation-diagnostics-options").is_some());
             click_within(
                 &mut connected,
-                super::DIAGNOSTICS_CONNECTION,
+                "open-workstation-settings",
                 size,
                 &mut clock,
             );
             assert!(connected.find("gateway-backend-card").is_some());
-            assert!(connected.find("status-checks-toggle/trigger").is_none());
+            assert!(connected.find("status-checks-toggle/trigger").is_some());
+            assert!(connected.find("workstation-runtime-card").is_none());
             let diagnostics_tree = connected.accessibility_json().to_string();
             for label in [
                 "Backend connection",
@@ -3388,37 +3319,13 @@ mod tests {
         let mut clock = 1.0 / 60.0;
         click_within(
             &mut setup_rt,
-            super::DIAGNOSTICS_TOGGLE,
-            (1280.0, 800.0),
-            &mut clock,
-        );
-        click_within(
-            &mut setup_rt,
-            super::DIAGNOSTICS_CONNECTION,
+            "open-workstation-settings",
             (1280.0, 800.0),
             &mut clock,
         );
         assert!(setup_rt.find("gateway-backend-card").is_some());
         assert!(setup_rt.find("workstation-local-state-dir").is_some());
         assert!(setup_rt.find("workstation-stop-local-backend").is_none());
-        click_within(
-            &mut setup_rt,
-            super::DIAGNOSTICS_BACK,
-            (1280.0, 800.0),
-            &mut clock,
-        );
-        click_within(
-            &mut setup_rt,
-            super::DIAGNOSTICS_TOGGLE,
-            (1280.0, 800.0),
-            &mut clock,
-        );
-        click_within(
-            &mut setup_rt,
-            super::DIAGNOSTICS_RUNTIME,
-            (1280.0, 800.0),
-            &mut clock,
-        );
         assert!(setup_rt.find("workstation-runtime-card").is_some());
         assert!(setup_rt.find("local-pressure-paused-alert").is_some());
         assert!(setup_rt.find("local-capability-warnings").is_some());

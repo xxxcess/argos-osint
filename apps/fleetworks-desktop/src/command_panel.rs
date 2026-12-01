@@ -751,15 +751,21 @@ mod tests {
                 .find(|element| element.key.as_deref() == Some("toolbar"))
                 .expect("toolbar");
             let leading = format!("{}/leading/", toolbar.path);
-            assert!(elements
+            let folder = elements
                 .iter()
-                .all(|element| !element.path.starts_with(&leading)));
+                .find(|element| {
+                    element.key.as_deref() == Some(crate::views::WORKSTATION_FOLDER_TOGGLE)
+                })
+                .expect("Workstation folder control");
             if runtime.find("route-tabs-bar").is_some() {
+                assert!(!folder.path.starts_with(&leading));
                 assert!(
                     assistant[1] + assistant[3] <= telemetry[1],
                     "{width} / {sidebar}"
                 );
             } else {
+                assert!(folder.path.starts_with(&leading));
+                assert!(folder.rect[0] + folder.rect[2] <= assistant[0]);
                 assert!(
                     assistant[0] + assistant[2] <= telemetry[0],
                     "{width} / {sidebar}"

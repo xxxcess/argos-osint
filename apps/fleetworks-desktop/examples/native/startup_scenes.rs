@@ -1,5 +1,8 @@
 //! Scripted startup scenes with synthetic, authority-matched readiness observations.
 
+use fleetworks_contracts::chat::QaAvailabilityReason;
+use fleetworks_contracts::chat::QaPhase;
+use fleetworks_contracts::chat::QaSettings;
 use fleetworks_contracts::readiness::ReadinessCheck;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
@@ -92,6 +95,9 @@ pub(super) fn registered(state: &mut State, reduced_motion: bool) {
 
 pub(super) fn mixed_checks(state: &mut State) {
     embedded_health(state);
+    let mut assistant = QaSettings::new(true, QaPhase::Unavailable, 2, 1, true);
+    assistant.availability_reason = Some(QaAvailabilityReason::InsufficientResources);
+    state.seed_inbox_qa_fixture(assistant, None);
     set_check(
         state,
         ReadinessCheckId::Datastore,

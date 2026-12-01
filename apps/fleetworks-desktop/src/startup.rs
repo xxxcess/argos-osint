@@ -46,8 +46,7 @@ const BACK: &str = "startup-back";
 const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
 const RAIL_SLOT: &str = "startup-rail-mark-slot";
-const WIRING_HOLD_SECONDS: f64 = 4.0;
-const HEALTH_CHECK_WAIT_SECONDS: f64 = 10.0;
+const WIRING_HOLD_SECONDS: f64 = 1.0;
 const EMBEDDED_STAGE: &str = "startup-embedded-stage";
 const ENTER_WORKSTATION: &str = "startup-enter-workstation";
 const CONNECTION_DOT: &str = "startup-wiring-step-connection";
@@ -70,10 +69,7 @@ enum WiringStage {
     #[default]
     Connection,
     Registration,
-    HealthChecks {
-        wait_until: f64,
-    },
-    ReadyToEnter,
+    HealthChecks,
 }
 
 #[derive(Default)]
@@ -676,12 +672,11 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
     } else {
         WiringStage::Connection
     };
-    let (key, title, dot, checks, detail, next) = match stage {
+    let (key, dot, checks, detail, next) = match stage {
         WiringStage::Connection => {
             let (detail, next) = connection_actions(state, preferences, kit);
             (
                 "startup-stage-starting",
-                "Embedded connection",
                 CONNECTION_DOT,
                 connection_checks(state, preferences, kit),
                 detail,
@@ -692,58 +687,38 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
             let (detail, next) = registration_actions(state, preferences, kit);
             (
                 "startup-stage-registering",
-                "Workstation registration",
                 REGISTRATION_DOT,
                 registration_checks(state, preferences, kit),
                 detail,
                 next,
             )
         }
-        WiringStage::HealthChecks { .. } | WiringStage::ReadyToEnter => {
-            let pending = state.readiness_pending()
-                || (matches!(stage, WiringStage::HealthChecks { .. })
-                    && state
-                        .startup
-                        .wiring
-                        .as_ref()
-                        .is_some_and(|wiring| wiring.hold_until.is_none())
-                    && state.startup_health_checks_pending());
-            (
-                "startup-stage-embedded-health",
-                "Embedded health checks",
-                HEALTH_CHECKS_DOT,
-                startup_checks::embedded_content(state, pending, preferences, kit),
-                None,
-                None,
-            )
-        }
+        WiringStage::HealthChecks => (
+            "startup-stage-embedded-health",
+            HEALTH_CHECKS_DOT,
+            startup_checks::embedded_content(
+                state,
+                state.startup_health_checks_pending(),
+                preferences,
+                kit,
+            ),
+            None,
+            None,
+        ),
     };
-    let heading = views::heading(title, kit)
-        .key(EMBEDDED_STAGE)
-        .role("heading")
-        .focusable(true)
-        .tab_index(-1);
-    let header = if stage == WiringStage::ReadyToEnter {
-        rune::row()
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(heading.grow(1.0).min_w(0.0))
-            .child(
-                ActionButton::new("Enter Workstation")
-                    .key(ENTER_WORKSTATION)
-                    .finish(MetalFinish::Fractured)
-                    .on_press_tx(State::finish_startup)
-                    .build(kit, preferences, None)
-                    .on_key(|state: &mut State, event, tx| {
-                        activate_on_return(state, event, tx, State::finish_startup)
-                    }),
-            )
-    } else {
-        heading
-    };
-    let has_controls = matches!(stage, WiringStage::Connection | WiringStage::Registration);
-    let footer = has_controls.then(|| {
+    let enter = (stage == WiringStage::HealthChecks).then(|| {
+        rune::row().w_full().center_y().child(rune::spacer()).child(
+            ActionButton::new("Enter Workstation")
+                .key(ENTER_WORKSTATION)
+                .finish(MetalFinish::Fractured)
+                .on_press_tx(State::finish_startup)
+                .build(kit, preferences, None)
+                .on_key(|state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::finish_startup)
+                }),
+        )
+    });
+    let footer = (stage != WiringStage::HealthChecks).then(|| {
         rune::row()
             .key("startup-embedded-actions")
             .w_full()
@@ -755,26 +730,18 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
     });
     let body = material::glass(
         rune::col()
+            .key(EMBEDDED_STAGE)
+            .role("group")
+            .label("Workstation setup")
+            .focusable(true)
+            .tab_index(-1)
             .w_full()
             .max_w(520.0)
             .padding(24.0)
             .gap(14.0)
             .radius(16.0)
-            .child(header)
-            .children((!has_controls).then(|| {
-                views::quiet(
-                    format!("Workstation folder · {}", state.embedded_folder_name()),
-                    kit,
-                )
-                .key("startup-health-folder-name")
-                .wrap_anywhere()
-            }))
-            .child(check_divider())
+            .children(enter)
             .child(checks)
-            .children(
-                has_controls
-                    .then(|| views::quiet(state.local_state_dir_label(), kit).wrap_anywhere()),
-            )
             .children(footer)
             .children(detail),
         GlassSurface::Overlay,
@@ -977,7 +944,6 @@ impl State {
         self.settings_open = false;
         self.setup_gateway = false;
         self.workstation_menu = None;
-        self.workstation_diagnostics = None;
         tx.instant();
         let first =
             if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
@@ -1246,12 +1212,7 @@ impl State {
         }
         let connected = self.connected();
         let registered = self.registration.context.is_some();
-        let current_observation = self.startup_health_observed_at(now);
-        let checks_pending = !current_observation && self.startup_health_checks_pending();
-        let refresh_checks = !self.readiness_pending()
-            && self.readiness_error.is_none()
-            && !current_observation
-            && matches!(self.readiness, Load::Idle | Load::Ready(_));
+        let registration_failed = matches!(self.registration.receipt, Load::Failed(_));
         let Some(wiring) = self.startup.wiring.as_mut() else {
             return false;
         };
@@ -1264,20 +1225,16 @@ impl State {
             let changed = wiring.stage != WiringStage::Registration;
             wiring.stage = WiringStage::Registration;
             wiring.hold_until = None;
-            return changed;
-        }
-        if let WiringStage::HealthChecks { wait_until } = wiring.stage {
-            if checks_pending && wiring.hold_until.is_none() && now < wait_until {
-                tx.wake_after(Duration::from_secs_f64(wait_until - now));
-                return false;
+            if changed {
+                tx.focus(EMBEDDED_STAGE, tx.focus_visible());
             }
-        }
-        let began_hold = wiring.hold_until.is_none();
-        if wiring.hold(now, tx) {
-            return began_hold && matches!(wiring.stage, WiringStage::HealthChecks { .. });
+            return changed;
         }
         match wiring.stage {
             WiringStage::Connection => {
+                if !registration_failed && wiring.hold(now, tx) {
+                    return false;
+                }
                 wiring.stage = WiringStage::Registration;
                 wiring.hold_until = None;
                 if registered {
@@ -1288,25 +1245,21 @@ impl State {
                 tx.focus(EMBEDDED_STAGE, tx.focus_visible());
             }
             WiringStage::Registration => {
-                wiring.stage = WiringStage::HealthChecks {
-                    wait_until: now + HEALTH_CHECK_WAIT_SECONDS,
-                };
-                wiring.hold_until = None;
-                if checks_pending || refresh_checks {
-                    tx.wake_after(Duration::from_secs_f64(HEALTH_CHECK_WAIT_SECONDS));
-                } else {
-                    wiring.hold(now, tx);
+                if wiring.hold(now, tx) {
+                    return false;
                 }
-                tx.focus(EMBEDDED_STAGE, tx.focus_visible());
-                if refresh_checks {
+                wiring.stage = WiringStage::HealthChecks;
+                wiring.hold_until = None;
+                tx.focus(ENTER_WORKSTATION, tx.focus_visible());
+                if !self.readiness_pending()
+                    && self.readiness_error.is_none()
+                    && matches!(self.readiness, Load::Idle | Load::Ready(_))
+                    && !self.startup_health_observed_at(now)
+                {
                     self.refresh_readiness();
                 }
             }
-            WiringStage::HealthChecks { .. } => {
-                wiring.stage = WiringStage::ReadyToEnter;
-                tx.focus(ENTER_WORKSTATION, tx.focus_visible());
-            }
-            WiringStage::ReadyToEnter => return false,
+            WiringStage::HealthChecks => return false,
         }
         true
     }
@@ -1321,12 +1274,11 @@ impl State {
             && self.setup_gateway
             && self.is_local_backend()
             && self.registration.context.is_some()
-            && self.startup.wiring.as_ref().is_some_and(|wiring| {
-                matches!(
-                    wiring.stage,
-                    WiringStage::HealthChecks { .. } | WiringStage::ReadyToEnter
-                )
-            })
+            && self
+                .startup
+                .wiring
+                .as_ref()
+                .is_some_and(|wiring| wiring.stage == WiringStage::HealthChecks)
     }
 
     fn startup_health_observed_at(&self, now: f64) -> bool {
@@ -1369,9 +1321,7 @@ impl State {
     pub fn fixture_show_embedded_health_checks(&mut self) {
         if self.fixture {
             self.startup.wiring = Some(Wiring {
-                stage: WiringStage::HealthChecks {
-                    wait_until: self.clock + HEALTH_CHECK_WAIT_SECONDS,
-                },
+                stage: WiringStage::HealthChecks,
                 hold_until: None,
             });
         }
@@ -1449,7 +1399,7 @@ impl State {
                 .startup
                 .wiring
                 .as_ref()
-                .is_some_and(|wiring| wiring.stage == WiringStage::ReadyToEnter)
+                .is_some_and(|wiring| wiring.stage == WiringStage::HealthChecks)
         {
             return;
         }
@@ -1902,36 +1852,31 @@ mod tests {
                 .accessibility_json()
                 .to_string()
                 .contains("Private backend connection: Passed"));
-            tick(&mut runtime, checklist_at + 3.99);
+            tick(&mut runtime, checklist_at + 0.99);
             assert!(runtime.find("startup-wiring-connection-checks").is_some());
             assert!(runtime.find("startup-wiring-registration-checks").is_none());
 
-            let registering_at = checklist_at + 4.01;
+            let registering_at = checklist_at + 1.01;
             tick(&mut runtime, registering_at);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Registered workstation access: Passed"));
             assert!(tree.contains("Step 2 of 3"));
-            tick(&mut runtime, registering_at + 3.99);
+            tick(&mut runtime, registering_at + 0.99);
             assert!(runtime.find("startup-wiring-registration-checks").is_some());
             assert!(runtime.find("screen-workstation").is_none());
 
-            let health_at = registering_at + 4.01;
+            let health_at = registering_at + 1.01;
             tick(&mut runtime, health_at);
             let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains("Embedded health checks"));
-            assert!(tree.contains("Workstation folder · Default folder"));
+            assert!(!tree.contains("Embedded health checks"));
+            assert!(!tree.contains("Workstation folder · Default folder"));
             assert!(tree.contains("Gateway: Passed"));
             assert!(tree.contains("Actor catalog: Passed"));
             assert!(tree.contains("Step 3 of 3"));
             assert!(runtime.find("startup-embedded-actions").is_none());
             assert!(runtime.find("startup-back").is_none());
-            assert!(runtime.find(ENTER_WORKSTATION).is_none());
-            tick(&mut runtime, health_at + 3.99);
             assert!(runtime.find("startup-wiring-health-checklist").is_some());
             assert!(runtime.find("screen-workstation").is_none());
-            assert!(runtime.find(ENTER_WORKSTATION).is_none());
-
-            tick(&mut runtime, health_at + 4.01);
             assert!(runtime.find(ENTER_WORKSTATION).is_some());
             let workstation_at = health_at + 25.0;
             tick(&mut runtime, workstation_at);
@@ -1972,10 +1917,11 @@ mod tests {
             state.readiness = readiness;
         });
         tick(runtime, 2.0);
-        tick(runtime, 6.01);
-        tick(runtime, 10.02);
+        tick(runtime, 3.01);
+        tick(runtime, 4.02);
         assert!(runtime.find("startup-wiring-health-checklist").is_some());
         assert!(runtime.find("screen-workstation").is_none());
+        assert!(runtime.find(ENTER_WORKSTATION).is_some());
     }
 
     #[test]
@@ -2004,14 +1950,10 @@ mod tests {
             );
             observe_health_checks(state, receipt, ReadinessState::NotReady);
         });
-        tick(&mut runtime, 11.0);
+        tick(&mut runtime, 4.1);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("Actor catalog: Needs setup"));
         assert!(tree.contains("Actor search: Needs setup"));
-        tick(&mut runtime, 14.99);
-        assert!(runtime.find("screen-workstation").is_none());
-        assert!(runtime.find(ENTER_WORKSTATION).is_none());
-        tick(&mut runtime, 15.01);
         assert!(runtime.find("screen-workstation").is_none());
         click(&mut runtime, ENTER_WORKSTATION);
         runtime.frame(0.02);
@@ -2025,32 +1967,18 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_embedded_health_checks_allow_the_workstation_to_open_after_the_hold() {
-        for readiness in [Load::Failed("Checks unreachable".into()), Load::Loading] {
+    fn pending_and_failed_health_checks_leave_enter_workstation_available() {
+        for (readiness, label) in [
+            (
+                Load::Failed("Checks unreachable".into()),
+                "Gateway: Unavailable",
+            ),
+            (Load::Loading, "Gateway: Checking"),
+        ] {
             let mut runtime = runtime((640.0, 480.0), true);
-            let pending = matches!(readiness, Load::Loading);
             reach_embedded_health_checks(&mut runtime, readiness);
 
-            let unavailable_at = if pending {
-                tick(&mut runtime, 20.01);
-                assert!(runtime
-                    .accessibility_json()
-                    .to_string()
-                    .contains("Gateway: Checking"));
-                tick(&mut runtime, 20.03);
-                20.03
-            } else {
-                10.02
-            };
-            assert!(runtime
-                .accessibility_json()
-                .to_string()
-                .contains("Gateway: Unavailable"));
-            tick(&mut runtime, unavailable_at + 3.99);
-            assert!(runtime.find("startup-wiring-health-checklist").is_some());
-            assert!(runtime.find(ENTER_WORKSTATION).is_none());
-            tick(&mut runtime, unavailable_at + 4.01);
-            assert!(runtime.find("screen-workstation").is_none());
+            assert!(runtime.accessibility_json().to_string().contains(label));
             click(&mut runtime, ENTER_WORKSTATION);
             runtime.frame(0.02);
             assert!(runtime.find("screen-workstation").is_some());
@@ -2062,18 +1990,13 @@ mod tests {
         let mut runtime = runtime((640.0, 480.0), true);
         reach_embedded_health_checks(&mut runtime, Load::Failed("Checks unreachable".into()));
         runtime.state.scoped_logs.window_focused = true;
-        runtime.state.connection_profiles.name = rune::TextEdit::new("Field workstation");
-        tick(&mut runtime, 14.03);
+        tick(&mut runtime, 4.03);
         assert!(runtime.find(ENTER_WORKSTATION).is_some());
         assert!(runtime
             .accessibility_json()
             .to_string()
-            .contains("Workstation folder · Field workstation"));
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
             .contains("Gateway: Unavailable"));
-        assert!(runtime.state.maintenance_checks_due(14.03));
+        assert!(runtime.state.maintenance_checks_due(4.03));
 
         runtime.update(|state, _| {
             state.refresh_readiness();
@@ -2097,14 +2020,14 @@ mod tests {
                 check.fresh_for_ms = 3_000;
             }
         });
-        tick(&mut runtime, 14.04);
+        tick(&mut runtime, 4.04);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("Gateway: Passed"));
         assert!(tree.contains("Actor catalog: Needs setup"));
         assert!(runtime.find(ENTER_WORKSTATION).is_some());
-        assert!(!runtime.state.maintenance_checks_due(16.5));
-        assert!(runtime.state.maintenance_checks_due(17.1));
-        tick(&mut runtime, 17.1);
+        assert!(!runtime.state.maintenance_checks_due(6.5));
+        assert!(runtime.state.maintenance_checks_due(7.1));
+        tick(&mut runtime, 7.1);
         assert!(runtime
             .accessibility_json()
             .to_string()
@@ -2135,8 +2058,8 @@ mod tests {
             state.registration.receipt = Load::Loading;
         });
         tick(&mut runtime, 4.0);
-        tick(&mut runtime, 8.1);
-        tick(&mut runtime, 10.0);
+        tick(&mut runtime, 5.01);
+        tick(&mut runtime, 6.1);
         assert!(runtime
             .accessibility_json()
             .to_string()
@@ -2151,7 +2074,7 @@ mod tests {
             state.connection.capabilities = Some(capabilities);
             state.registration.receipt = Load::Failed("The workstation could not register.".into());
         });
-        tick(&mut runtime, 11.0);
+        tick(&mut runtime, 6.2);
         assert!(runtime
             .accessibility_json()
             .to_string()
@@ -2162,16 +2085,42 @@ mod tests {
 
         let registration = crate::tests::registered_fixture().registration.context;
         runtime.update(|state, _| state.registration.context = registration);
-        tick(&mut runtime, 11.2);
+        tick(&mut runtime, 6.3);
         click(&mut runtime, "startup-back");
         runtime.frame(0.02);
-        tick(&mut runtime, 11.3);
+        tick(&mut runtime, 6.4);
         assert!(runtime.find(LOCAL).is_some());
         click(&mut runtime, LOCAL);
         runtime.frame(0.02);
-        tick(&mut runtime, 12.3);
+        tick(&mut runtime, 7.4);
         assert!(runtime.find("startup-wiring-connection-checks").is_some());
         assert!(runtime.find("screen-workstation").is_none());
+    }
+
+    #[test]
+    fn registration_failure_shows_its_recovery_during_the_connection_hold() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        tick(&mut runtime, 1.0);
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.02);
+        runtime.update(|state, _| {
+            let mut capabilities = fleetworks_contracts::capabilities::Capabilities::default();
+            capabilities
+                .permissions
+                .push(fleetworks_contracts::context::Permission::RegisterWorkstation);
+            state.connection.capabilities = Some(capabilities);
+            state.connection.status = ConnectionStatus::Connected;
+            state.registration.receipt = Load::Loading;
+        });
+        tick(&mut runtime, 2.0);
+        assert!(runtime.find("startup-wiring-connection-checks").is_some());
+
+        runtime.update(|state, _| {
+            state.registration.receipt = Load::Failed("The workstation could not register.".into());
+        });
+        tick(&mut runtime, 2.1);
+        assert!(runtime.find("workstation-register").is_some());
+        assert!(runtime.find(ENTER_WORKSTATION).is_none());
     }
 
     fn observe_health_checks(

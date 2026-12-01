@@ -306,10 +306,10 @@ fn status_checks_count_only_applicable_observations_and_keep_real_failures() {
         );
         assert!(runtime.find("readiness-trigger-control").is_none());
         let assert_diagnostic_health = |runtime: &mut Runtime<State>, label: &str| {
-            runtime.update(|state, _| state.fixture_show_workstation_diagnostics());
+            runtime.update(|state, _| state.fixture_show_workstation_settings());
             runtime.frame(0.02);
             assert!(runtime.accessibility_json().to_string().contains(label));
-            runtime.update(|state, _| state.workstation_diagnostics = None);
+            runtime.update(|state, _| state.close_workstation_settings());
             runtime.frame(0.02);
         };
         assert_diagnostic_health(
@@ -393,7 +393,6 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             vec![
                 "nav-workstation",
                 "status-checks-toggle/trigger",
-                "workstation-diagnostics-toggle",
                 "workstation-folder-toggle",
                 "workstation-connection-toggle",
             ],

@@ -1450,6 +1450,13 @@ fn enter(el: El, preferences: ViewPreferences, transition: rune::Transition) -> 
 
 fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let unread = state.inbox.unread();
+    // The active bucket counts running jobs across the retained workstation scope.
+    let running = state
+        .scoped_jobs
+        .page
+        .as_ref()
+        .and_then(|page| page.counts.as_ref())
+        .map_or(0, |counts| counts.active);
     let inactive_hover =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let mut tabs = rune::row()
@@ -1461,12 +1468,27 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
         .gap(4.0);
     for tab in DrawerTab::ALL {
         let active = state.inbox.tab == tab;
-        let show_badge = tab == DrawerTab::Notifications && unread > 0;
-        let label = if show_badge {
-            format!("{}, {unread} unread", tab.label())
-        } else {
-            tab.label().to_owned()
+        let badge = match tab {
+            DrawerTab::Services if running > 0 => Some((
+                "inbox-tab-services-badge",
+                running.to_string(),
+                if running == 1 {
+                    "running job"
+                } else {
+                    "running jobs"
+                },
+            )),
+            DrawerTab::Notifications if unread > 0 => Some((
+                "inbox-tab-notifications-badge",
+                unread.to_string(),
+                "unread",
+            )),
+            _ => None,
         };
+        let label = badge.as_ref().map_or_else(
+            || tab.label().to_owned(),
+            |(_, count, purpose)| format!("{}, {count} {purpose}", tab.label()),
+        );
         let fill = if active {
             theme::hex(theme::MOLTEN_SELECTION).alpha(if preferences.matte() { 1.0 } else { 0.88 })
         } else {
@@ -1553,9 +1575,9 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                 }
             })
             .child(rune::icon(tab.icon(), 14.0).color(icon_color).a11y_hidden())
-            .children(show_badge.then(|| {
+            .children(badge.map(|(key, count, _)| {
                 rune::el()
-                    .key("inbox-tab-notifications-badge")
+                    .key(key)
                     .center()
                     .fill(theme::hex(theme::MOLTEN_BRIGHT))
                     .radius(8.0)
@@ -1563,7 +1585,7 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
                     .h(15.0)
                     .a11y_hidden()
                     .child(
-                        rune::text(unread.to_string())
+                        rune::text(count)
                             .font(kit.ty.text_xsmall_medium)
                             .color(theme::hex(theme::ON_ACCENT)),
                     )
@@ -3888,6 +3910,119 @@ mod tests {
         assert!(!runtime.state.inbox.open);
         assert_eq!(runtime.state.inbox.tab, DrawerTab::Notifications);
         assert!(runtime.state.inbox.chat_popout.is_none());
+    }
+
+    #[test]
+    fn services_tab_badge_shows_the_retained_running_total() {
+        use fleetworks_contracts::context::ActivityScope;
+        use fleetworks_contracts::ClientError;
+
+        use crate::jobs_query::JobsDashboardCounts;
+        use crate::jobs_query::JobsEvent;
+        use crate::jobs_query::JobsPage;
+
+        const BADGE: &str = "inbox-tab-services-badge";
+        let mut state = crate::tests::registered_fixture();
+        state.inbox.open = true;
+        state.inbox.push(
+            Topic::Connection,
+            "Connection".into(),
+            "Connected".into(),
+            "The workstation is connected.".into(),
+            0.0,
+            StatusTone::Ok,
+        );
+        let mut runtime = runtime(state, (640.0, 480.0));
+        let assert_badge = |runtime: &rune::Runtime<State>, label, count| {
+            let elements = runtime.elements();
+            let tab = elements
+                .iter()
+                .find(|node| {
+                    !node.exiting && node.key.as_deref() == Some(DrawerTab::Services.key())
+                })
+                .expect("Services tab");
+            assert_eq!(tab.role, "tab");
+            assert_eq!(tab.label.as_deref(), Some(label));
+            if let Some(count) = count {
+                let badge = elements
+                    .iter()
+                    .find(|node| !node.exiting && node.key.as_deref() == Some(BADGE))
+                    .expect("running jobs badge");
+                let unread = elements
+                    .iter()
+                    .find(|node| {
+                        !node.exiting
+                            && node.key.as_deref() == Some("inbox-tab-notifications-badge")
+                    })
+                    .expect("unread badge");
+                assert!(badge.rect[0] >= tab.rect[0]);
+                assert!(badge.rect[0] + badge.rect[2] <= tab.rect[0] + tab.rect[2]);
+                assert_eq!(badge.rect[3], unread.rect[3]);
+                assert_eq!(badge.fill, unread.fill);
+                assert!(elements.iter().any(|node| {
+                    !node.exiting
+                        && node.path.contains(BADGE)
+                        && node.text.as_deref() == Some(count)
+                }));
+            } else {
+                assert!(runtime.find(BADGE).is_none());
+            }
+        };
+        assert_badge(&runtime, "Services", None);
+
+        let response = |state: &mut State, active| {
+            state.request_jobs(JobsEvent::Poll);
+            let ticket = state
+                .scoped_jobs
+                .active_ticket()
+                .expect("scoped poll")
+                .clone();
+            let page = JobsPage {
+                rows: Vec::new(),
+                activity_scope: ActivityScope::for_workstation(&ticket.binding.context),
+                relation_counts_available: false,
+                activity_actions_available: false,
+                counts: Some(JobsDashboardCounts {
+                    active,
+                    queued: 7,
+                    retrying: 3,
+                    failed: 0,
+                    completed_recent: 0,
+                }),
+                dashboard_counts_scope: "unfiltered_top_level_workstation_activity".into(),
+                matched_total: Some(0),
+                observed_at: "2026-11-30T12:00:00Z".into(),
+                apps: Vec::new(),
+                apps_complete: true,
+                has_more: false,
+                page_cursor: "a".repeat(64),
+                next_cursor: None,
+            };
+            state.complete_scoped_jobs(ticket, Ok(page));
+        };
+        runtime.update(|state, _| response(state, 12));
+        runtime.frame(1.0);
+        assert_badge(&runtime, "Services, 12 running jobs", Some("12"));
+
+        runtime.update(|state, _| {
+            state.request_jobs(JobsEvent::Poll);
+            let ticket = state
+                .scoped_jobs
+                .active_ticket()
+                .expect("scoped poll")
+                .clone();
+            state.complete_scoped_jobs(ticket, Err(ClientError::Transport));
+        });
+        runtime.frame(1.25);
+        assert_badge(&runtime, "Services, 12 running jobs", Some("12"));
+
+        runtime.update(|state, _| response(state, 1));
+        runtime.frame(1.5);
+        assert_badge(&runtime, "Services, 1 running job", Some("1"));
+
+        runtime.update(|state, _| response(state, 0));
+        runtime.frame(1.75);
+        assert_badge(&runtime, "Services", None);
     }
 
     #[test]

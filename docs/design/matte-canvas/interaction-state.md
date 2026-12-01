@@ -16,7 +16,9 @@ Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gatewa
 
 ### Inbox placement
 
-Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs & Logs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, present the Inbox as a modal overlay with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
+Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, show the Inbox in place as a modal with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
+
+Use **Services**, **Assistant**, and **Notifications** to switch content within the Inbox. Close Inbox sits beside the tabs, and the Notifications and Services search fields sit directly below them while their results scroll. Only the incoming tab's results move briefly within the panel. Reduce Motion switches them immediately. Host CPU, memory, and disk usage sit beside the bell in the wide navigation row or compact toolbar. When space permits, a chat can open beside the list and close independently. Closing the chat returns focus to its opening action when visible, or to the selected Inbox tab. Compact layouts show the conversation inline and keep the current thread and draft.
 
 ## Current mechanisms and selected changes
 
@@ -24,7 +26,7 @@ Native paths below are under `apps/fleetworks-desktop/src/`.
 
 | Observed source | Required target |
 | --- | --- |
-| `app.rs::view` replaces its connection pill with **Syncing** when the aggregate `any_busy` is true; `context_rail` uses **Working/Ready** from `sidebar_row_status`. | Keep connection health separate from request activity and domain state. A periodic detail read must not rename **Online** or change the section title. |
+| The shell has a fixed slot for request activity and a connection indicator in the left rail. | Keep request activity independent of connection health and section titles. |
 | `State::refresh_readiness` retains Ready during the request, but `complete_readiness` replaces the last-good value with Failed after an error. `readiness_cards::checks` then substitutes an error strip or skeleton. | Retain usable same-scope checks on a transient refresh failure, mark them stale and preserve freshness-dependent action restrictions. |
 | `logs.rs::LogState::ticket` sets Loading for Follow; `backend_views::jobs` chooses a skeleton from `rows.is_empty() && busy()`. | Remember accepted empty snapshots. A successful empty log view remains settled while the next long poll runs. |
 | The Jobs view alternates keyed `logs-loading`/`logs-synced` strips; `async_status_strip` conditionally adds a progress row. | Use one stable section status slot. Do not replace keys, headings or height at each request boundary. |

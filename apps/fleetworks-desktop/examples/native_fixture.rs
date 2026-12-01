@@ -232,16 +232,6 @@ mod native {
         state.preview_model_role(false);
     }
 
-    fn account_edit_preview(state: &mut State) {
-        profile_ready(state);
-        state.edit_provider_account("synthetic-account");
-        state
-            .configuration
-            .account_api_key
-            .replace_text("synthetic-secret-never-rendered");
-        state.preview_provider_account();
-    }
-
     fn synthetic_portable() -> Vec<u8> {
         let roles: std::collections::BTreeMap<_, _> = [
             "recon_agent",
@@ -1160,7 +1150,6 @@ mod native {
             scenes: &[
                 ("backend-choice", startup_scenes::folders),
                 ("backend-choice-opening", |state| {
-                    // The short docking scripts sample the handoff after the intro settles.
                     state.fixture_show_backend_choice();
                 }),
                 ("backend-choice-matte", |state| {
@@ -1564,7 +1553,6 @@ mod native {
                 ("models-edit-preview", model_edit_preview),
                 ("profile-setup", |state| state.page = Page::Profile),
                 ("profile-ready", profile_ready),
-                ("profile-account-preview", account_edit_preview),
                 ("profile-export-confirm", |state| {
                     profile_ready(state);
                     state.preview_profile_export();

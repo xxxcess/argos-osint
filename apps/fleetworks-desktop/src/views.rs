@@ -13,6 +13,8 @@ use fleetworks_contracts::search::IndexState;
 use fleetworks_workstation::native::BackendKind;
 use rune::Cx;
 use rune::El;
+use rune::Key;
+use rune::Mods;
 use rune::ScrollSpec;
 use rune::Transition;
 use rune_kit::Collapsible;
@@ -35,7 +37,6 @@ use crate::material;
 use crate::material::MetalFinish;
 use crate::pairing::PairingFailure;
 use crate::pairing::PairingStage;
-use crate::search_catalog::SearchCategory;
 use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components;
@@ -551,6 +552,41 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
+    if state.startup.distributed_origin_editing {
+        let origin = TextInput::new(&state.startup.distributed_origin)
+            .label("Gateway URL")
+            .placeholder("https://gateway.example.test")
+            .width(None)
+            .on_edit(|state: &mut State| &mut state.startup.distributed_origin)
+            .on_change(|state: &mut State, _| state.startup.distributed_origin_error = None)
+            .on_submit(State::change_startup_distributed_origin)
+            .build(kit)
+            .key("gateway-origin");
+        let draft = rune::col()
+            .w_full()
+            .padding(14.0)
+            .gap(10.0)
+            .child(heading("Distributed gateway", kit).role("heading"))
+            .child(origin)
+            .children(
+                state
+                    .startup
+                    .distributed_origin_error
+                    .as_deref()
+                    .map(|error| line(error, kit).role("alert")),
+            )
+            .child(
+                ActionButton::new("Continue to pairing")
+                    .key("gateway-change-origin")
+                    .finish(MetalFinish::GoldCta)
+                    .on_press_tx(State::change_startup_distributed_origin)
+                    .build(kit, preferences, None),
+            );
+        return scroll(
+            distributed_setup_surface(draft, preferences),
+            "gateway-setup-body",
+        );
+    }
     let size = if state.startup.active() {
         cx.layout_size("startup").or(Some([640.0, 480.0]))
     } else {
@@ -560,6 +596,20 @@ pub(crate) fn setup_gateway(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         setup_gateway_content(state, kit, preferences, size),
         "gateway-setup-body",
     )
+}
+
+fn distributed_setup_surface(content: El, preferences: ViewPreferences) -> El {
+    if preferences.matte() {
+        material::glass_panel(content, preferences)
+    } else {
+        content
+            .fill(theme::hex(theme::SURFACE).alpha(0.56))
+            .border_gradient(
+                1.0,
+                theme::hex(theme::LIGHT_SURFACE_GLOW).alpha(0.07),
+                theme::hex(theme::BORDER_SUBTLE).alpha(0.48),
+            )
+    }
 }
 
 fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -572,7 +622,7 @@ fn switch_to_distributed(state: &State, preferences: ViewPreferences, kit: &Kit)
         .build(kit, preferences, None)
 }
 
-pub(crate) fn setup_gateway_content(
+fn setup_gateway_content(
     state: &State,
     kit: &Kit,
     preferences: ViewPreferences,
@@ -698,9 +748,10 @@ pub(crate) fn setup_gateway_content(
             .build(kit)
             .key("gateway-origin");
 
-        let url_card = material::luminous_card(
+        let url_card = distributed_setup_surface(
             rune::col()
-                .padding(16.0)
+                .padding(24.0)
+                .radius(20.0)
                 .gap(10.0)
                 .child(ui_components::section_header(
                     &icons::SERVER,
@@ -715,15 +766,7 @@ pub(crate) fn setup_gateway_content(
                     kit,
                 ))
                 .child(origin),
-            if state.connected() {
-                StatusTone::Ok
-            } else {
-                StatusTone::Accent
-            },
-            false,
             preferences,
-            pointer_ref,
-            shadow_ref,
         )
         .key("gateway-url-card");
         let access = pairing_status(
@@ -760,9 +803,9 @@ fn pairing_status(
     kit: &Kit,
 ) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let mut body = rune::col()
-        .padding(16.0)
+        .padding(24.0)
+        .radius(20.0)
         .gap(12.0)
         .key("pairing-status-card")
         .child(
@@ -859,7 +902,7 @@ fn pairing_status(
                     preferences,
                     kit,
                 ))
-                .child(material::glass_panel(
+                .child(distributed_setup_surface(
                     rune::col()
                         .padding(12.0)
                         .gap(6.0)
@@ -987,14 +1030,7 @@ fn pairing_status(
                 .build(kit, preferences, pointer_ref),
         );
     }
-    let card_tone = if state.connected() {
-        StatusTone::Ok
-    } else if matches!(state.pairing.stage, PairingStage::Failed(_)) {
-        StatusTone::Err
-    } else {
-        StatusTone::Accent
-    };
-    material::luminous_card(body, card_tone, false, preferences, pointer_ref, shadow_ref)
+    distributed_setup_surface(body, preferences)
 }
 
 fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1035,7 +1071,16 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .key("workstation-status-content")
         .role("region")
         .label("Workstation Status")
-        .gap(8.0);
+        .gap(12.0)
+        .child(
+            rune::text("Workstation Status")
+                .role("heading")
+                .font(rune::TextStyle {
+                    size: 20.0,
+                    ..kit.ty.body_medium
+                })
+                .color(kit.c.text_base),
+        );
     if state.connected() {
         if state.registration.context.is_none() {
             if state.can_register() {
@@ -1083,44 +1128,196 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         }
     } else {
         body = body.child(
-            ActionButton::new("Setup Gateway")
+            ActionButton::new("Workstation Setup")
                 .key("workstation-setup-gateway")
                 .icon(&icons::KEY)
                 .finish(MetalFinish::Gunmetal)
-                .on_press(State::open_connection_settings)
+                .on_press_tx(State::open_workstation_setup)
                 .build(kit, preferences, pointer_ref),
         );
     }
-    body = body.child(crate::readiness_cards::workstation_section(
-        state,
-        preferences,
-        kit,
-    ));
-
-    scroll(
-        body.child(
-            rune::col()
-                .key("workstation-diagnostics")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    crate::readiness_cards::section_disclosure_trigger(
-                        "Diagnostics",
-                        state.workstation_diagnostics_open,
-                        kit,
-                    )
-                    .on_press(|state: &mut State| {
-                        state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
-                    }),
+    let readiness = crate::readiness_cards::workstation_section(state, preferences, kit);
+    let overview = if state.connected() && !state.setup_gateway {
+        rune::row()
+            .key("workstation-overview")
+            .w_full()
+            .gap(14.0)
+            .items_start()
+            .flex_wrap()
+            .child(
+                material::glass_panel(readiness, preferences)
+                    .min_w(386.0)
+                    .grow(1.0)
+                    .padding(8.0)
+                    .radius(12.0),
+            )
+            .child(
+                workstation_controls(state, preferences, kit)
+                    .min_w(356.0)
+                    .grow(1.0),
+            )
+    } else {
+        readiness
+    };
+    body = body.child(overview).child(
+        rune::col()
+            .key("workstation-diagnostics")
+            .w_full()
+            .gap(6.0)
+            .child(
+                crate::readiness_cards::section_disclosure_trigger(
+                    "Diagnostics",
+                    state.workstation_diagnostics_open,
+                    kit,
                 )
-                .children(
-                    state
-                        .workstation_diagnostics_open
-                        .then(|| workstation_diagnostics(state, preferences, kit)),
-                ),
-        ),
-        "workstation-body",
-    )
+                .on_press_tx(|state: &mut State, tx| {
+                    state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
+                    // Commit the disclosure before the new controls can receive input.
+                    tx.instant();
+                }),
+            )
+            .children(
+                state
+                    .workstation_diagnostics_open
+                    .then(|| workstation_diagnostics(state, preferences, kit)),
+            ),
+    );
+    scroll(body, "workstation-body")
+}
+
+fn workstation_controls(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let profile_name = state.connection_profiles.name.text.trim();
+    let active_title = if !profile_name.is_empty() {
+        profile_name.to_owned()
+    } else if state.is_local_backend() {
+        "Embedded Workstation".to_owned()
+    } else {
+        "Distributed Backend".to_owned()
+    };
+    let active_subtitle = if state.is_local_backend() {
+        format!("Embedded · {}", state.local_state_dir_label())
+    } else {
+        let origin = state.connection.origin.text.trim();
+        if origin.is_empty() {
+            "Distributed · Connected".to_owned()
+        } else {
+            format!("Distributed · {origin}")
+        }
+    };
+    let active_dot_tone = if state.is_local_backend() {
+        StatusTone::Ok
+    } else {
+        StatusTone::Cyan
+    };
+
+    let active_card = material::glass_panel(
+        rune::row()
+            .key("workstation-hub-active-card")
+            .role("group")
+            .label(active_title.clone())
+            .description(active_subtitle.clone())
+            .min_w(170.0)
+            .grow(1.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(12.0)
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        rune::text(active_title)
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text(active_subtitle)
+                            .font(kit.ty.mono)
+                            .color(kit.c.text_muted)
+                            .wrap_anywhere()
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(ui_components::status_dot(active_dot_tone, preferences)),
+        preferences,
+    );
+
+    let switch_card = material::glass_panel(
+        rune::row()
+            .key("workstation-hub-switch-card")
+            .role("button")
+            .label("Workstations & Connection")
+            .description("Choose a folder or manage the backend")
+            .min_w(170.0)
+            .grow(1.0)
+            .px(16.0)
+            .py(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(12.0)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .hover(theme::hex(theme::SURFACE_ELEVATED))
+            .on_press_tx(State::open_workstation_setup)
+            .on_key(|state: &mut State, event, tx| {
+                if event.key != Key::Enter || event.mods != Mods::default() {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    state.open_workstation_setup(tx);
+                }
+                true
+            })
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(
+                        rune::text("Workstations & Connection")
+                            .font(kit.ty.body_medium)
+                            .color(kit.c.text_base)
+                            .wrap()
+                            .a11y_hidden(),
+                    )
+                    .child(
+                        rune::text("Choose a folder or manage the backend")
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .wrap()
+                            .a11y_hidden(),
+                    ),
+            )
+            .child(
+                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .color(kit.c.icon_faint)
+                    .a11y_hidden(),
+            ),
+        preferences,
+    );
+
+    rune::col()
+        .key("workstation-hub-workstations")
+        .w_full()
+        .gap(8.0)
+        .child(
+            rune::text("WORKSTATIONS")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_faint),
+        )
+        .child(
+            rune::row()
+                .w_full()
+                .gap(12.0)
+                .flex_wrap()
+                .child(active_card)
+                .child(switch_card),
+        )
 }
 
 fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1252,22 +1449,6 @@ fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Ki
             }
         }
         body = body.children(local_runtime_diagnostics(state, preferences, kit));
-        if state.connected() {
-            body = body.child(
-                rune::row().child(
-                    ActionButton::new("Stop Embedded Backend")
-                        .key("workstation-stop-local-backend")
-                        .finish(MetalFinish::Gunmetal)
-                        .disabled(state.local_backend.stopping)
-                        .on_press(State::stop_local_backend)
-                        .build(
-                            kit,
-                            preferences,
-                            (!preferences.matte()).then_some(&state.pointer_offset),
-                        ),
-                ),
-            );
-        }
     }
     body
 }
@@ -1408,73 +1589,64 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
         .child(rune::col().key(bar_key).w_frac(0.5).child(search))
 }
 
+const ACTOR_SEARCH: &str = "actor-search";
+const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
+const DATA_RESULTS: &str = "actor-results";
+
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if let Some(category) = state.search_category {
+    if state.actor_catalog_open {
         let back = ActionButton::new("Back to Data")
             .key("search-back")
             .icon(&icons::CHEVRON_LEFT)
             .finish(MetalFinish::Gunmetal)
-            .on_press_tx(move |state: &mut State, tx| {
-                state.close_search_category();
-                tx.wake_after(std::time::Duration::from_millis(200));
-                tx.focus(search_category_key(category), tx.focus_visible());
+            .on_press_tx(|state: &mut State, tx| {
+                state.close_actor_catalog();
+                tx.focus(ACTOR_CATALOG_TRIGGER, tx.focus_visible());
+                tx.scroll_to_y(DATA_RESULTS, state.brain.results_scroll.get());
             })
             .build(kit, preferences, None);
-        let records = match category {
-            SearchCategory::Actors => actor_catalog_records(state, preferences, kit),
-            SearchCategory::Articles => article_records(state, true, preferences, kit),
-        };
         let body = rune::col()
             .child(
                 rune::row()
                     .center_y()
                     .gap(12.0)
                     .child(back)
-                    .child(heading(search_category_title(category), kit).role("heading")),
+                    .child(heading("Actors", kit).role("heading")),
             )
-            .child(records);
-        let viewport = scroll(body, "search-category-results");
-        if category == SearchCategory::Actors {
-            let scrolled = Rc::new(Cell::new(false));
-            let offset = Rc::clone(&scrolled);
-            return viewport
-                .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
-                .on_at_bottom(move |state: &mut State, at_bottom| {
-                    // A page that fits may start at the bottom. It still offers Load more.
-                    if at_bottom && scrolled.get() && state.actor_catalog.continue_automatically() {
-                        state.load_actor_catalog();
-                    }
-                });
-        }
-        return viewport;
+            .child(actor_catalog_records(state, preferences, kit));
+        let scrolled = Rc::new(Cell::new(false));
+        let offset = Rc::clone(&scrolled);
+        return scroll(body, "search-category-results")
+            .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
+            .on_at_bottom(move |state: &mut State, at_bottom| {
+                // A page that fits may start at the bottom. It still offers Load more.
+                if at_bottom && scrolled.get() && state.actor_catalog.continue_automatically() {
+                    state.load_actor_catalog();
+                }
+            });
     }
 
     let search = TextInput::new(&state.brain.query)
-        .label("Search")
-        .placeholder("Search actors and articles")
+        .label("Search actors")
+        .placeholder("Search actors")
         .width(None)
         .on_edit(|state: &mut State| &mut state.brain.query)
         .on_change(|state: &mut State, tx| state.query_edited(tx))
         .on_key(|state: &mut State, event, tx| state.search_key(event, tx.key_repeat()))
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
-        .key("actor-search");
-    let mut landing = search_landing(search, "search-landing-bar").child(
-        rune::row()
-            .gap(20.0)
-            .justify_center()
-            .child(category_avatar(SearchCategory::Actors, &icons::BRAIN, kit))
-            .child(category_avatar(
-                SearchCategory::Articles,
-                &icons::SOURCES,
-                kit,
-            )),
-    );
+        .key(ACTOR_SEARCH);
+    let landing = search_landing(search, "search-landing-bar")
+        .px(20.0)
+        .pt(52.0)
+        .gap(14.0)
+        .child(actor_catalog_avatar(kit));
+    let mut results = rune::col();
     if !matches!(state.brain.results, Load::Idle) {
-        landing = landing.child(
+        results = results.child(
             rune::col()
                 .w_full()
                 .gap(8.0)
@@ -1482,38 +1654,23 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .child(actor_search_results(state, preferences, kit)),
         );
     }
-    if !matches!(state.search_articles.status, Load::Idle) {
-        landing = landing.child(
-            rune::col()
-                .w_full()
-                .gap(8.0)
-                .child(heading("Articles", kit).role("heading"))
-                .child(article_records(state, false, preferences, kit)),
-        );
-    }
-    scroll(landing, "actor-results")
-}
-
-fn search_category_title(category: SearchCategory) -> &'static str {
-    match category {
-        SearchCategory::Actors => "Actors",
-        SearchCategory::Articles => "Articles",
-    }
-}
-
-fn search_category_key(category: SearchCategory) -> &'static str {
-    match category {
-        SearchCategory::Actors => "search-category-actors",
-        SearchCategory::Articles => "search-category-articles",
-    }
-}
-
-fn category_avatar(category: SearchCategory, icon: &'static rune::Icon, kit: &Kit) -> El {
-    let title = search_category_title(category);
+    let offset = Rc::clone(&state.brain.results_scroll);
     rune::col()
-        .key(search_category_key(category))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(landing)
+        .child(
+            scroll(results, DATA_RESULTS)
+                .on_scroll_offset(move |position| offset.set(position.offset[1])),
+        )
+}
+
+fn actor_catalog_avatar(kit: &Kit) -> El {
+    rune::col()
+        .key(ACTOR_CATALOG_TRIGGER)
         .role("button")
-        .label(title)
+        .label("Actors")
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .items_center()
@@ -1530,19 +1687,16 @@ fn category_avatar(category: SearchCategory, icon: &'static rune::Icon, kit: &Ki
                 .fill(kit.c.layer_01)
                 .border(1.0, StatusTone::Accent.border())
                 .child(
-                    rune::icon(icon, 20.0)
+                    rune::icon(&icons::BRAIN, 20.0)
                         .color(StatusTone::Accent.fg())
                         .a11y_hidden(),
                 ),
         )
-        .child(heading(title, kit).a11y_hidden())
-        .on_press_tx(move |state: &mut State, tx| {
-            state.close_search_category();
-            state.search_category = Some(category);
-            match category {
-                SearchCategory::Actors => state.load_actor_catalog(),
-                SearchCategory::Articles => state.browse_articles(),
-            }
+        .child(heading("Actors", kit).a11y_hidden())
+        .on_press_tx(|state: &mut State, tx| {
+            state.close_actor_catalog();
+            state.actor_catalog_open = true;
+            state.load_actor_catalog();
             tx.focus("search-back", tx.focus_visible());
         })
 }
@@ -1732,161 +1886,6 @@ fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit)
             .on_press(State::load_actor_catalog)
             .build(kit, preferences, None),
         );
-    }
-    list
-}
-
-fn article_records(state: &State, browse: bool, preferences: ViewPreferences, kit: &Kit) -> El {
-    let articles = &state.search_articles;
-    let mut list = rune::col().w_full().gap(8.0);
-    if browse {
-        let day = TextInput::new(&articles.browse_day)
-            .label("Article date (UTC)")
-            .placeholder("YYYY-MM-DD")
-            .on_edit(|state: &mut State| &mut state.search_articles.browse_day)
-            .on_submit(|state: &mut State, _| state.browse_articles())
-            .build(kit);
-        list = list.child(
-            rune::row()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(day)
-                .child(
-                    ActionButton::new("Show date")
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press(State::browse_articles)
-                        .build(kit, preferences, None),
-                ),
-        );
-    }
-    if browse {
-        list = list.children(
-            articles
-                .applied_day()
-                .map(|day| quiet(format!("UTC date · {day}"), kit)),
-        );
-    }
-    match &articles.status {
-        Load::Idle => {}
-        Load::Pending | Load::Loading => {
-            let mut pending = rune::col()
-                .role("status")
-                .label("Loading articles")
-                .gap(8.0);
-            for _ in 0..3 {
-                pending = pending.child(
-                    rune::col()
-                        .w_full()
-                        .padding(8.0)
-                        .gap(4.0)
-                        .radius(6.0)
-                        .fill(kit.c.layer_01)
-                        .child(material::skeleton_block(
-                            Some(0.55),
-                            None,
-                            13.0,
-                            4.0,
-                            StatusTone::Accent,
-                            preferences,
-                        ))
-                        .child(material::skeleton_block(
-                            Some(0.28),
-                            None,
-                            10.0,
-                            4.0,
-                            StatusTone::Accent,
-                            preferences,
-                        )),
-                );
-            }
-            list = list.child(pending);
-        }
-        Load::Failed(error) => {
-            list = list.child(line(error, kit).role("alert")).child(
-                ActionButton::new("Retry articles")
-                    .disabled(!articles.can_retry())
-                    .finish(MetalFinish::Gunmetal)
-                    .on_press(State::retry_articles)
-                    .build(kit, preferences, None),
-            );
-        }
-        Load::Ready(results) => {
-            if results.rows.is_empty() {
-                return list.child(quiet(
-                    if browse {
-                        "No articles for this date."
-                    } else {
-                        "No matching articles."
-                    },
-                    kit,
-                ));
-            }
-            for article in &results.rows {
-                let mut entry = rune::col()
-                    .key(format!("search-article-{}-{}", article.run_id, article.id))
-                    .w_full()
-                    .padding(8.0)
-                    .gap(4.0)
-                    .radius(6.0)
-                    .fill(kit.c.layer_01)
-                    .child(heading(&article.title, kit))
-                    .child(quiet(
-                        format!("{} · {}", article.source_name, article.published_at),
-                        kit,
-                    ));
-                if let Some(excerpt) = &article.excerpt {
-                    entry = entry.child(quiet(excerpt.as_str(), kit));
-                }
-                list = list.child(entry);
-            }
-            if let Some(error) = articles.tail_error() {
-                list = list.child(line(error, kit).role("alert"));
-            } else if results.truncated {
-                list = list.child(quiet(
-                    "Article results are bounded. Narrow the search to see other matches.",
-                    kit,
-                ));
-            }
-            if articles.tail_loading()
-                || articles.can_load_more()
-                || articles.tail_error().is_some()
-            {
-                list = list.child(
-                    ActionButton::new(if articles.tail_error().is_some() {
-                        "Retry"
-                    } else {
-                        "Load more"
-                    })
-                    .key("search-articles-more")
-                    .finish(MetalFinish::Gunmetal)
-                    .busy(articles.tail_loading())
-                    .disabled(articles.tail_loading())
-                    .on_press(State::load_more_articles)
-                    .build(kit, preferences, None),
-                );
-            }
-            if browse
-                && articles.can_load_more()
-                && articles.tail_error().is_none()
-                && !articles.tail_loading()
-            {
-                list = list.child(
-                    rune::el()
-                        .key(format!("search-articles-tail-{}", results.rows.len()))
-                        .size(1.0, 1.0)
-                        .a11y_hidden()
-                        .on_visible(|state: &mut State, visible, _| {
-                            if visible
-                                && state.search_category == Some(SearchCategory::Articles)
-                                && state.search_articles.tail_error().is_none()
-                            {
-                                state.load_more_articles();
-                            }
-                        }),
-                );
-            }
-        }
     }
     list
 }
@@ -2101,6 +2100,9 @@ mod tests {
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;
 
+    use super::ACTOR_CATALOG_TRIGGER;
+    use super::ACTOR_SEARCH;
+
     fn runtime(page: Page, setup: bool, size: (f32, f32)) -> Runtime<State> {
         let mut state = State::fixture();
         state.page = page;
@@ -2116,6 +2118,47 @@ mod tests {
         );
         runtime.frame(0.0);
         runtime
+    }
+
+    #[test]
+    fn data_shows_actor_search_and_opens_the_catalog_from_the_keyboard() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.reduced_motion = true;
+        runtime.frame(0.0);
+        assert!(runtime.find(ACTOR_SEARCH).is_some());
+        assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
+        assert!(!runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Browse by date"));
+
+        runtime.update(|_, tx| tx.focus(ACTOR_SEARCH, true));
+        runtime.frame(0.02);
+        runtime.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        runtime.frame(0.02);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(ACTOR_CATALOG_TRIGGER) && element.focused
+        }));
+        runtime.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Mods::default(),
+        });
+        runtime.frame(0.02);
+        assert!(runtime.state.actor_catalog_open);
+        assert!(runtime.find("search-category-results").is_some());
     }
 
     #[test]
@@ -2289,6 +2332,40 @@ mod tests {
         runtime.frame(0.0);
         runtime.frame(1.0 / 60.0);
         runtime
+    }
+
+    #[test]
+    fn distributed_setup_cards_let_the_canvas_through_with_an_opaque_fallback() {
+        use crate::accessibility::FixtureAccessibility;
+
+        let mut runtime = pairing_runtime(PairingStage::Idle, (640.0, 480.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.02);
+        let card_keys = ["gateway-url-card", "pairing-status-card"];
+        let surfaces = |runtime: &Runtime<State>| {
+            let elements = runtime.elements();
+            card_keys.map(|key| {
+                let card = elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .expect("setup card");
+                assert_eq!(card.opacity, 1.0);
+                (card.rect, card.fill.a)
+            })
+        };
+        let glass = surfaces(&runtime);
+        assert!(glass.iter().all(|(_, alpha)| *alpha > 0.0 && *alpha < 0.65));
+        let tree = runtime.accessibility_json();
+
+        runtime.update(|state, _| {
+            state.accessibility.fixture_override = Some(FixtureAccessibility {
+                reduced_transparency: true,
+                ..Default::default()
+            });
+        });
+        runtime.frame(0.5);
+        assert_eq!(surfaces(&runtime), glass.map(|(rect, _)| (rect, 1.0)));
+        assert_eq!(runtime.accessibility_json(), tree);
     }
 
     fn assert_setup_visible(runtime: &Runtime<State>, key: &str) {
@@ -3170,7 +3247,7 @@ mod tests {
         );
         assert!(setup_rt.find("gateway-backend-card").is_some());
         assert!(setup_rt.find("workstation-local-state-dir").is_some());
-        assert!(setup_rt.find("workstation-stop-local-backend").is_some());
+        assert!(setup_rt.find("workstation-stop-local-backend").is_none());
         assert!(setup_rt.find("local-pressure-paused-alert").is_some());
         assert!(setup_rt.find("local-capability-warnings").is_some());
     }

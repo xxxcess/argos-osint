@@ -38,6 +38,528 @@ fn wide_and_compact_sidebar_headers_show_the_symbol_alone() {
 }
 
 #[test]
+fn one_backdrop_spans_setup_and_the_native_shell() {
+    let size = (1180.0, 800.0);
+    let mut state = registered_fixture();
+    state.startup = crate::startup::Startup::cold_launch();
+    let mut runtime = Runtime::new(
+        state,
+        app::view,
+        size,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let backdrop = |runtime: &Runtime<State>| {
+        let mut elements = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.key.as_deref() == Some("space-backdrop-nebula"));
+        let nebula = elements.next().expect("window backdrop");
+        assert!(elements.next().is_none());
+        assert_eq!(nebula.rect, [0.0, 0.0, size.0, size.1]);
+        nebula.path
+    };
+
+    runtime.frame(0.0);
+    assert!(runtime.find("startup").is_some());
+    let setup_path = backdrop(&runtime);
+    runtime.update(|state, tx| {
+        state.startup.finish();
+        state.navigate(Page::Brain);
+        tx.instant();
+    });
+    runtime.frame(1.0);
+    assert!(runtime.find("app-shell").is_some());
+    assert_eq!(backdrop(&runtime), setup_path);
+    runtime.update(|state, _| state.navigate(Page::Jobs));
+    runtime.frame(1.2);
+    runtime.frame(1.7);
+    assert_eq!(backdrop(&runtime), setup_path);
+    let commits = runtime.stats.commits;
+    runtime.frame(2.0);
+    runtime.frame(2.5);
+    assert_eq!(runtime.stats.commits, commits);
+}
+
+#[test]
+fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
+    for (assistant, reduced_motion) in [(false, false), (true, false), (true, true)] {
+        let mut state = registered_fixture();
+        state.assistant.enabled = assistant;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (1600.0, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(reduced_motion);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        let initial = runtime.elements();
+        let anchors: Vec<_> = initial
+            .iter()
+            .filter(|el| {
+                el.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("top-tab-"))
+            })
+            .map(|el| (el.key.as_deref().expect("destination key"), el.rect))
+            .collect();
+        let labels: Vec<_> = initial
+            .iter()
+            .filter(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("top-tab-"))
+            })
+            .map(|element| element.label.as_deref().expect("destination label"))
+            .collect();
+        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs"]);
+        let status = runtime
+            .presented("workstation-status-controls")
+            .expect("workstation status controls");
+        assert_eq!(runtime.find("assistant-dock").is_some(), assistant);
+        runtime.update(|_, tx| tx.focus("top-tab-brain", true));
+        runtime.frame(0.2);
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.3);
+        assert!(status_check_element(&runtime, "top-tab-vault").focused);
+        for page in [
+            Page::Brain,
+            Page::Vault,
+            Page::Models,
+            Page::Tools,
+            Page::Brain,
+            Page::Jobs,
+        ] {
+            let key = format!("top-tab-{}", page.key());
+            runtime.update(|_, tx| tx.focus(key.clone(), true));
+            runtime.frame(1.0 / 60.0);
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Enter,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.0);
+            assert_eq!(runtime.state.page, page, "{key} activates by keyboard");
+            let screen = format!("screen-{}", page.key());
+            let incoming = status_check_element(&runtime, &screen);
+            assert_eq!(incoming.rect, incoming.target, "layout lands immediately");
+            if reduced_motion {
+                assert_eq!(incoming.opacity, 1.0);
+            } else {
+                assert!(
+                    (0.87..1.0).contains(&incoming.opacity),
+                    "motion-enabled destination enters visibly: {incoming:?}"
+                );
+            }
+            if page == Page::Jobs {
+                let list = status_check_element(&runtime, "jobs-list-view");
+                assert_eq!(
+                    list.rect, list.target,
+                    "Jobs enters with its layout in place"
+                );
+                assert_eq!(list.opacity, incoming.opacity, "Jobs uses the pane fade");
+            }
+            assert!(
+                runtime.elements().iter().all(|el| {
+                    !el.exiting
+                        || !el
+                            .key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("screen-"))
+                }),
+                "the previous destination must leave on the input frame"
+            );
+            let selected = status_check_element(&runtime, &key);
+            assert_eq!(selected.role, "button");
+            assert!(selected.focused && selected.item_selected, "{selected:?}");
+            assert!(runtime.find("context-rail").is_none());
+            for (key, rect) in &anchors {
+                assert_eq!(
+                    runtime.presented(key).map(|(bounds, _)| bounds),
+                    Some(*rect),
+                    "{key} moved on {page:?}"
+                );
+            }
+            assert_eq!(
+                runtime.presented("workstation-status-controls"),
+                Some(status)
+            );
+            for _ in 0..7 {
+                runtime.frame(1.0 / 60.0);
+            }
+            let settled = status_check_element(&runtime, &screen);
+            assert!(
+                settled.opacity >= 0.999,
+                "the entrance is brief: {settled:?}"
+            );
+            assert_eq!(settled.rect, incoming.rect, "only opacity changes");
+            if page == Page::Jobs {
+                runtime.update(|state, _| state.open_job("synthetic-job"));
+                runtime.frame(0.0);
+                let logs = status_check_element(&runtime, "jobs-detail-view");
+                assert_eq!(
+                    logs.rect == logs.target,
+                    reduced_motion,
+                    "a log opens within Jobs: {logs:?}"
+                );
+                for _ in 0..16 {
+                    runtime.frame(1.0 / 60.0);
+                }
+                let (x, y) = runtime.find("jobs-back-to-list").expect("Back to jobs");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.0);
+                let list = status_check_element(&runtime, "jobs-list-view");
+                assert_eq!(
+                    list.rect == list.target,
+                    reduced_motion,
+                    "Back returns to the list within Jobs: {list:?}"
+                );
+            }
+        }
+        let (x, y) = runtime.find("nav-workstation").expect("Home avatar");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.page, Page::Workstation);
+        assert!(runtime.find("screen-workstation").is_some());
+    }
+}
+
+#[test]
+fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
+    use crate::workstation_dashboard::HostMetrics;
+
+    for (width, in_navigation, values_shown) in [
+        (640.0, false, true),
+        (859.0, false, true),
+        (860.0, true, false),
+        (1010.0, true, true),
+        (1180.0, true, true),
+        (1440.0, true, true),
+    ] {
+        let mut state = registered_fixture();
+        state.seed_inbox_drawer_fixture();
+        state.inbox.open = false;
+        state.apply_host_metrics(Ok(HostMetrics {
+            cpu_percent: Some(100.0),
+            memory_percent: Some(88.0),
+            disk_percent: Some(96.0),
+            ..HostMetrics::default()
+        }));
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (width, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+
+        let metrics = status_check_element(&runtime, "toolbar-telemetry");
+        let bell = status_check_element(&runtime, "inbox-toggle");
+        assert_eq!(metrics.rect, metrics.visible, "metrics at {width}");
+        assert_eq!(bell.rect, bell.visible, "bell at {width}");
+        assert!(bell
+            .label
+            .as_deref()
+            .is_some_and(|label| label.contains("unread")));
+        assert_eq!(
+            metrics.label.as_deref(),
+            Some("Gateway telemetry, CPU 100%, memory 88%, disk 96%")
+        );
+        for key in ["CPU", "MEM", "DSK"] {
+            let badge = status_check_element(&runtime, key);
+            assert_eq!(badge.rect, badge.visible, "resource {key} at {width}");
+            assert_eq!(
+                runtime.find(&format!("{key}-value")).is_some(),
+                values_shown
+            );
+        }
+        let owner = if in_navigation {
+            "route-tabs-bar"
+        } else {
+            "toolbar"
+        };
+        assert!(metrics.path.split('/').any(|part| part == owner));
+        assert!(bell.path.split('/').any(|part| part == owner));
+        if in_navigation {
+            let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
+            let band = status_check_element(&runtime, "route-tabs-bar").rect;
+            let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
+            assert!(
+                (center(tabs, 0) - center(band, 0)).abs() < 0.5,
+                "tabs centered at {width}"
+            );
+            assert!(
+                (center(tabs, 1) - center(bell.rect, 1)).abs() < 0.5,
+                "controls on the tab row at {width}"
+            );
+            assert!(
+                tabs[0] + tabs[2] + 6.0 <= metrics.rect[0],
+                "tabs and metrics fit at {width}"
+            );
+            assert!(!runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Online")));
+        }
+    }
+}
+
+#[test]
+fn moving_the_inbox_bell_to_the_navigation_row_keeps_keyboard_focus() {
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (859.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.frame(0.1);
+    runtime.update(|_, tx| tx.focus("inbox-toggle", true));
+    runtime.frame(0.2);
+    assert!(status_check_element(&runtime, "inbox-toggle").focused);
+    for (step, width) in [860.0, 859.0].into_iter().enumerate() {
+        runtime.set_viewport((width, 800.0), 1.0);
+        let now = 1.0 + step as f64;
+        runtime.frame(now);
+        runtime.frame(now + 0.2);
+        let bell = status_check_element(&runtime, "inbox-toggle");
+        assert!(
+            bell.focused && bell.focus_visible,
+            "Inbox focus at {width}: {bell:?}"
+        );
+    }
+}
+
+#[test]
+fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes() {
+    const TOGGLE: &str = "sidebar-toggle";
+    const RAIL: &str = "compact-icon-rail";
+    const JOBS: &str = "nav-jobs";
+    const TOP_JOBS: &str = "top-tab-jobs";
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (840.0, 800.0),
+        Env::new(true, 1.0),
+    );
+    runtime.on_key = app::spec().on_key;
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.frame(0.02);
+    assert!(runtime.find(RAIL).is_none());
+    assert!(runtime.find("floating-route-tabs").is_none());
+    assert_eq!(
+        status_check_element(&runtime, TOGGLE).label.as_deref(),
+        Some("Hide sidebar")
+    );
+
+    let press = |runtime: &mut Runtime<State>, key| {
+        runtime.key(rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.02);
+    };
+    runtime.update(|_, tx| tx.focus(TOGGLE, true));
+    runtime.frame(0.02);
+    press(&mut runtime, rune::Key::Text(" ".into()));
+    assert!(!runtime.state.sidebar.is_open());
+    assert_eq!(
+        status_check_element(&runtime, TOGGLE).label.as_deref(),
+        Some("Show sidebar")
+    );
+    assert!(runtime.find(RAIL).is_some());
+    assert!(runtime.find("floating-route-tabs").is_none());
+    let jobs = status_check_element(&runtime, JOBS);
+    assert_eq!(jobs.label.as_deref(), Some("Jobs"));
+    assert!(jobs.focusable);
+    assert_eq!(jobs.visible, jobs.rect);
+    assert!(jobs.path.split('/').any(|part| part == RAIL));
+
+    let focusable = runtime
+        .elements()
+        .iter()
+        .filter(|element| element.focusable && !element.exiting && !element.inert)
+        .count();
+    for _ in 0..focusable {
+        if status_check_element(&runtime, JOBS).focused {
+            break;
+        }
+        press(&mut runtime, rune::Key::Tab);
+    }
+    let jobs = status_check_element(&runtime, JOBS);
+    assert!(jobs.focused && jobs.focus_visible);
+    press(&mut runtime, rune::Key::Text(" ".into()));
+    assert_eq!(runtime.state.page, Page::Jobs);
+
+    let resize = |runtime: &mut Runtime<State>, width, now| {
+        runtime.set_viewport((width, 800.0), 1.0);
+        runtime.frame(now);
+        runtime.frame(now + 0.02);
+    };
+    for (width, now, target) in [(900.0, 1.0, TOP_JOBS), (840.0, 2.0, JOBS)] {
+        resize(&mut runtime, width, now);
+        assert_eq!(runtime.find(RAIL).is_some(), target == JOBS);
+        assert_eq!(
+            runtime.find("floating-route-tabs").is_some(),
+            target == TOP_JOBS
+        );
+        let destination = status_check_element(&runtime, target);
+        assert_eq!(destination.rect, destination.visible, "{destination:?}");
+        assert!(
+            destination.focused && destination.focus_visible,
+            "{destination:?}"
+        );
+        assert_eq!(runtime.state.page, Page::Jobs);
+    }
+
+    runtime.update(|state, tx| {
+        state.navigate(Page::Brain);
+        tx.focus("actor-search", true);
+    });
+    runtime.frame(3.0);
+    let search_focus = |runtime: &Runtime<State>| {
+        runtime.elements().into_iter().any(|element| {
+            element.focused
+                && element.focus_visible
+                && element.path.split('/').any(|part| part == "actor-search")
+        })
+    };
+    assert!(search_focus(&runtime));
+    for (width, now) in [(900.0, 4.0), (840.0, 5.0)] {
+        resize(&mut runtime, width, now);
+        assert!(search_focus(&runtime), "Data search focus at {width}");
+    }
+}
+
+#[test]
+fn resource_scope_is_visible_with_and_without_primary_navigation() {
+    for width in [859.0, 860.0] {
+        let mut state = registered_fixture();
+        state.registration.context = None;
+        state.page = Page::Tools;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (width, 800.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        assert_eq!(
+            runtime.find("floating-route-tabs").is_some(),
+            width >= 860.0
+        );
+        let scope = status_check_element(&runtime, "resource-scope");
+        assert_eq!(scope.text.as_deref(), Some("Backend-wide"));
+        assert_eq!(scope.rect, scope.visible);
+        for page in [Page::Brain, Page::Vault, Page::Models] {
+            runtime.update(|state, _| state.navigate(page));
+            runtime.frame(0.15);
+            assert!(
+                runtime.find("resource-scope").is_none(),
+                "{page:?} at {width}"
+            );
+        }
+        runtime.update(|state, _| state.navigate(Page::Jobs));
+        runtime.frame(0.2);
+        let scope = status_check_element(&runtime, "resource-scope");
+        assert_eq!(
+            scope.text.as_deref(),
+            Some("Workstation activity: registration required")
+        );
+        assert_eq!(scope.rect, scope.visible);
+    }
+}
+
+#[test]
+fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
+    let mut runtime = Runtime::new(
+        registered_fixture(),
+        app::view,
+        (1440.0, 860.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    runtime.frame(0.1);
+    let summary = status_check_element(&runtime, "workstation-hub-active-card");
+    assert_eq!(summary.role, "group");
+    assert!(!summary.focusable, "active workstation is a summary");
+    const SWITCH: &str = "workstation-hub-switch-card";
+    runtime.update(|_, tx| {
+        tx.scroll_center_in_instant("workstation-body", SWITCH);
+        tx.focus(SWITCH, true);
+    });
+    runtime.frame(0.2);
+    let wide = status_check_element(&runtime, SWITCH);
+    assert!(wide.focused);
+    runtime.set_viewport((640.0, 480.0), 1.0);
+    runtime.frame(0.3);
+    runtime.frame(0.4);
+    let compact = status_check_element(&runtime, SWITCH);
+    assert_eq!(compact.path, wide.path);
+    assert!(compact.focused, "the switch card keeps keyboard focus");
+    assert!(runtime.find("workstation-hub-modules").is_none());
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    runtime.frame(0.5);
+    assert!(runtime.state.startup.active());
+}
+
+#[test]
+fn workstation_controls_stay_in_place_when_diagnostics_changes() {
+    const ACTION: &str = "workstation-hub-switch-card";
+    const DISCLOSURE: &str = "workstation-diagnostics/trigger";
+    for size in [(640.0, 480.0), (1440.0, 860.0)] {
+        let mut runtime = Runtime::new(registered_fixture(), app::view, size, Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", DISCLOSURE));
+        runtime.frame(0.2);
+        let anchor = status_check_element(&runtime, ACTION).target;
+        for (frame, open) in [(0.3, true), (0.4, false)] {
+            let (x, y) = runtime.find(DISCLOSURE).expect("Diagnostics");
+            assert!(runtime.element_at_in(DISCLOSURE, x, y).is_some());
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(frame);
+            assert_eq!(runtime.state.workstation_diagnostics_open, open);
+            assert_eq!(status_check_element(&runtime, ACTION).target, anchor);
+        }
+    }
+}
+
+#[test]
 fn real_shell_navigation_works_offline_without_boundary_effects() {
     let default_state = State::default();
     assert_eq!(default_state.page, Page::Workstation);
@@ -52,6 +574,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
             scale: 1.0,
         },
     );
+    disconnected.on_key = app::spec().on_key;
     disconnected.frame(0.0);
     assert_eq!(disconnected.state.page, Page::Workstation);
     assert!(!disconnected.state.setup_gateway);
@@ -77,17 +600,20 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
 
     let (x, y) = disconnected
         .find("workstation-setup-gateway")
-        .expect("Workstation Status Setup Gateway CTA");
+        .expect("Workstation Status setup action");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
     disconnected.frame(1.0 / 60.0);
-    assert!(disconnected.state.settings_open);
+    assert!(disconnected.state.startup.active());
+    assert!(!disconnected.state.settings_open);
+    assert!(disconnected.find("startup-folder-grid").is_some());
     assert!(!disconnected.state.setup_gateway);
     disconnected.key(rune::KeyEvent {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
     disconnected.frame(1.5 / 60.0);
+    assert!(!disconnected.state.startup.active());
 
     let (x, y) = disconnected
         .find("nav-workstation")
@@ -137,9 +663,10 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(!connected_tree.contains("synthetic-registration"));
     for (key, title) in [
         ("nav-brain", "Data"),
-        ("nav-tools", "Tool Box"),
         ("nav-vault", "Vault"),
         ("nav-models", "Roles"),
+        ("nav-tools", "Tools"),
+        ("nav-jobs", "Jobs"),
     ] {
         assert!(connected.elements().iter().any(|element| {
             element.key.as_deref() == Some(key) && element.label.as_deref() == Some(title)
@@ -423,7 +950,7 @@ fn cross_page_job_link_uses_registered_activity_and_exact_job_detail() {
 }
 
 #[test]
-fn provider_key_is_masked_in_real_accessibility_tree_and_confirmation() {
+fn roles_keeps_provider_drafts_out_of_its_accessibility_tree() {
     let mut state = registered_fixture();
     state.page = Page::Models;
     state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
@@ -468,22 +995,10 @@ fn provider_key_is_masked_in_real_accessibility_tree_and_confirmation() {
         },
     );
     runtime.frame(0.0);
-    assert!(
-        runtime.find("account-api-key/value/input").is_some(),
-        "the shared production input participates in the rendered view"
-    );
-    fn named_secure_editor(node: &serde_json::Value) -> bool {
-        (node["role"] == "password-input" && node["name"] == "API key")
-            || node["children"]
-                .as_array()
-                .is_some_and(|children| children.iter().any(named_secure_editor))
-    }
-    let tree = runtime.accessibility_json();
-    assert!(
-        named_secure_editor(&tree),
-        "the production password editor must retain its API key accessible name: {tree}"
-    );
-    let accessibility = tree.to_string();
+    assert!(runtime.find("account-api-key/value/input").is_none());
+    assert!(runtime.find("account-preview").is_none());
+    let accessibility = runtime.accessibility_json().to_string();
+    assert!(!accessibility.contains("Providers & Keys"));
     assert!(
         !accessibility.contains("synthetic-secret-that-must-stay-masked"),
         "assistive output must not expose the entered key"
@@ -1203,7 +1718,6 @@ fn press_status_check(runtime: &mut Runtime<State>, frame: &mut u32) {
 
 #[test]
 fn seed_button_preflight_status_shimmer_and_progressive_disclosure_reflect_state() {
-    use crate::app::ModelsTab;
     use crate::app::SeedStage;
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_contracts::readiness::ReadinessActionId;
@@ -1314,16 +1828,9 @@ fn seed_button_preflight_status_shimmer_and_progressive_disclosure_reflect_state
         state.backend.profile = Load::Idle;
     });
     runtime.frame(3.0 / 60.0);
-    assert!(runtime
-        .accessibility_json()
-        .to_string()
-        .contains("Role assignments have not been observed."));
-
-    runtime.update(|state, _| state.models_tab = ModelsTab::Providers);
-    runtime.frame(4.0 / 60.0);
-    let providers_tree = runtime.accessibility_json().to_string();
-    assert!(providers_tree.contains("Provider metadata has not been observed."));
-    assert!(!providers_tree.contains("Role assignments have not been observed."));
+    let roles_tree = runtime.accessibility_json().to_string();
+    assert!(roles_tree.contains("Role assignments have not been observed."));
+    assert!(!roles_tree.contains("Providers & Keys"));
 }
 
 #[test]

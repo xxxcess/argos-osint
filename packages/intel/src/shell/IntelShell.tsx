@@ -1,21 +1,30 @@
 "use client";
-import React, { useState, useSyncExternalStore } from "react";
+import React, {
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
+  Platform,
   View,
   Text,
   Pressable,
+  ScrollView,
   StyleSheet,
   useWindowDimensions,
 } from "react-native";
 import {
   intelColors as c,
+  intelHostPressureColors,
   intelLoadingTints,
-  intelMetricColors,
+  intelNetworkThroughputColor,
   intelRadius,
   intelStatus,
 } from "./intel-theme";
 import { intelFonts } from "./intel-fonts";
 import {
+  Button,
   colors,
   FleetworksMark,
   glassProps,
@@ -70,6 +79,54 @@ function metric(value: number | null | undefined, suffix: string) {
     : "—";
 }
 
+export function isHostPercentage(
+  value: number | null | undefined,
+): value is number {
+  return typeof value === "number" && value >= 0 && value <= 100;
+}
+
+function HostPercentage({
+  id,
+  label,
+  name,
+  value,
+  unsynced,
+}: {
+  id: string;
+  label: string;
+  name: string;
+  value: number | null | undefined;
+  unsynced: boolean;
+}) {
+  const measured = isHostPercentage(value);
+  const reading = measured ? metric(value, "%") : "—";
+  const pressure =
+    !measured || unsynced
+      ? "unavailable"
+      : value >= 95
+        ? "critical"
+        : value >= 85
+          ? "elevated"
+          : "normal";
+  const description = !measured
+    ? "unavailable"
+    : unsynced
+      ? `${reading}, last reported`
+      : `${reading}, ${pressure} pressure`;
+  return (
+    <Text
+      nativeID={id}
+      accessibilityLabel={`${name} ${description}`}
+      style={s.telemetry}
+    >
+      {label}{" "}
+      <Text style={{ color: intelHostPressureColors[pressure] }}>
+        {reading}
+      </Text>
+    </Text>
+  );
+}
+
 /** Caller owns metrics and clock; missing telemetry never implies a healthy value. */
 export function IntelStatusBar({
   connected,
@@ -117,6 +174,7 @@ export function IntelStatusBar({
   const navSize = width >= 600 ? 18 : 13;
   const networkValue = metric(metrics?.networkKBps, "");
   const networkAvailable = networkValue !== "—";
+  const unsynced = Boolean(metricsUnsynced);
   const serverLabel = backendName?.trim() || "Backend";
   return (
     <View nativeID="intel-status-bar" style={s.bar}>
@@ -179,24 +237,27 @@ export function IntelStatusBar({
       >
         {wide ? (
           <>
-            <Text nativeID="intel-status-metric-cpu" style={s.telemetry}>
-              CPU{" "}
-              <Text style={{ color: intelMetricColors.cpu }}>
-                {metric(metrics?.cpuPercent, "%")}
-              </Text>
-            </Text>
-            <Text nativeID="intel-status-metric-memory" style={s.telemetry}>
-              MEM{" "}
-              <Text style={{ color: intelMetricColors.memory }}>
-                {metric(metrics?.memoryPercent, "%")}
-              </Text>
-            </Text>
-            <Text nativeID="intel-status-metric-disk" style={s.telemetry}>
-              DSK{" "}
-              <Text style={{ color: intelMetricColors.disk }}>
-                {metric(metrics?.diskPercent, "%")}
-              </Text>
-            </Text>
+            <HostPercentage
+              id="intel-status-metric-cpu"
+              label="CPU"
+              name="CPU"
+              value={metrics?.cpuPercent}
+              unsynced={unsynced}
+            />
+            <HostPercentage
+              id="intel-status-metric-memory"
+              label="MEM"
+              name="Memory"
+              value={metrics?.memoryPercent}
+              unsynced={unsynced}
+            />
+            <HostPercentage
+              id="intel-status-metric-disk"
+              label="DSK"
+              name="Disk"
+              value={metrics?.diskPercent}
+              unsynced={unsynced}
+            />
             <View
               nativeID="intel-status-metric-network"
               role="group"
@@ -210,7 +271,13 @@ export function IntelStatusBar({
                 numberOfLines={1}
                 style={[
                   s.telemetry,
-                  { color: intelMetricColors.network, flexShrink: 0 },
+                  {
+                    color:
+                      networkAvailable && !unsynced
+                        ? intelNetworkThroughputColor
+                        : c.muted,
+                    flexShrink: 0,
+                  },
                 ]}
               >
                 {networkValue}
@@ -308,8 +375,17 @@ const rank: Record<JobState, number> = {
   idle: 0,
 };
 
-export function JobDropUp({ jobs }: { jobs: StatusJob[] }) {
-  const [open, setOpen] = useState(false);
+export function JobsTrigger({
+  jobs,
+  open,
+  onPress,
+  triggerRef,
+}: {
+  jobs: StatusJob[];
+  open: boolean;
+  onPress: () => void;
+  triggerRef?: React.Ref<React.ComponentRef<typeof Pressable>>;
+}) {
   const navSize = useWindowDimensions().width >= 600 ? 18 : 13;
   const lead = jobs.reduce<StatusJob | undefined>((best, job) => {
     if (!best || rank[job.state] > rank[best.state]) return job;
@@ -318,60 +394,114 @@ export function JobDropUp({ jobs }: { jobs: StatusJob[] }) {
   const state = lead?.state ?? "idle";
   const tone = intelStatus[state].color;
   return (
-    <View style={s.jobs}>
-      <Pressable
-        accessibilityRole="button"
-        accessibilityLabel="Background jobs"
-        accessibilityState={{ expanded: open }}
-        aria-expanded={open}
-        onPress={() => setOpen((value) => !value)}
-        style={s.jobTrigger}
-      >
-        <View
-          style={[
-            s.jobDot,
-            {
-              backgroundColor: tone,
-              boxShadow: "none",
-            },
-          ]}
-        />
-        <Text style={[s.navText, { color: tone, fontSize: navSize }]}>
+    <Pressable
+      ref={triggerRef}
+      accessibilityRole="button"
+      accessibilityLabel="Background jobs"
+      aria-controls="intel-jobs-pane"
+      accessibilityState={{ expanded: open }}
+      aria-expanded={open}
+      onPress={onPress}
+      style={s.jobTrigger}
+    >
+      <View
+        style={[
+          s.jobDot,
+          {
+            backgroundColor: tone,
+            boxShadow: "none",
+          },
+        ]}
+      />
+      <Text style={[s.navText, { color: tone, fontSize: navSize }]}>Jobs</Text>
+    </Pressable>
+  );
+}
+
+export function JobsPanel({
+  viewJobs,
+  briefJobs,
+  open,
+  onClose,
+}: {
+  viewJobs: StatusJob[];
+  briefJobs: StatusJob[];
+  open: boolean;
+  onClose: () => void;
+}) {
+  const [briefOnly, setBriefOnly] = useState(false);
+  const closeRef = useRef<React.ComponentRef<typeof Pressable>>(null);
+  useEffect(() => {
+    if (open) closeRef.current?.focus();
+  }, [open]);
+  const canFilter = viewJobs.length > 0 && briefJobs.length > 0;
+  const filterBrief = canFilter && briefOnly;
+  const jobs = filterBrief ? briefJobs : [...viewJobs, ...briefJobs];
+  return (
+    <View
+      nativeID="intel-jobs-pane"
+      role="complementary"
+      aria-label="Background jobs"
+      aria-hidden={!open}
+      importantForAccessibility={open ? "auto" : "no-hide-descendants"}
+      {...(Platform.OS === "web" && !open ? { inert: true } : {})}
+      {...glassProps.overlay}
+      pointerEvents={open ? "auto" : "none"}
+      style={[s.jobsPanel, Platform.OS !== "web" && !open && s.jobsHidden]}
+    >
+      <View style={s.jobsHeader}>
+        <Text accessibilityRole="header" style={s.jobHeading}>
           Jobs
         </Text>
-      </Pressable>
-      {open ? (
-        <View
-          {...glassProps.overlay}
-          nativeID="intel-job-menu"
-          accessibilityRole="menu"
-          style={s.jobMenu}
+        <Pressable
+          ref={closeRef}
+          {...glassProps.control}
+          accessibilityRole="button"
+          accessibilityLabel="Close background jobs"
+          onPress={onClose}
+          style={s.closeJobs}
         >
-          <Text style={s.jobHeading}>Background</Text>
-          {jobs.length === 0 ? (
-            <Text style={s.jobDetail}>No background work</Text>
-          ) : (
-            jobs.map((job) => (
-              <View key={job.id} style={s.jobRow}>
-                <View
-                  style={[
-                    s.jobDot,
-                    { backgroundColor: intelStatus[job.state].color },
-                  ]}
-                />
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={s.jobLabel}>{job.label}</Text>
-                  {job.loading ? (
-                    <LoadingState label={job.loading} compact />
-                  ) : job.detail ? (
-                    <Text style={s.jobDetail}>{job.detail}</Text>
-                  ) : null}
-                </View>
-              </View>
-            ))
-          )}
+          <Text style={s.jobLabel}>Close</Text>
+        </Pressable>
+      </View>
+      {canFilter ? (
+        <View role="group" aria-label="Job scope" style={s.jobFilters}>
+          <Button active={!filterBrief} onPress={() => setBriefOnly(false)}>
+            All activity
+          </Button>
+          <Button active={filterBrief} onPress={() => setBriefOnly(true)}>
+            Focus Brief
+          </Button>
         </View>
       ) : null}
+      <ScrollView
+        nativeID="intel-jobs-list"
+        style={s.jobList}
+        contentContainerStyle={s.jobRows}
+      >
+        {jobs.length === 0 ? (
+          <Text style={s.jobDetail}>No background work</Text>
+        ) : (
+          jobs.map((job) => (
+            <View key={job.id} style={s.jobRow}>
+              <View
+                style={[
+                  s.jobDot,
+                  { backgroundColor: intelStatus[job.state].color },
+                ]}
+              />
+              <View style={s.jobCopy}>
+                <Text style={s.jobLabel}>{job.label}</Text>
+                {open && job.loading ? (
+                  <LoadingState label={job.loading} compact />
+                ) : job.detail ? (
+                  <Text style={s.jobDetail}>{job.detail}</Text>
+                ) : null}
+              </View>
+            </View>
+          ))
+        )}
+      </ScrollView>
     </View>
   );
 }
@@ -411,7 +541,6 @@ const s = StyleSheet.create({
     overflow: "visible",
     zIndex: 8,
   },
-  jobs: { position: "relative", zIndex: 12, overflow: "visible" },
   jobTrigger: {
     minHeight: 44,
     paddingHorizontal: 8,
@@ -420,26 +549,48 @@ const s = StyleSheet.create({
     gap: 8,
   },
   jobDot: { width: 8, height: 8, borderRadius: 4 },
-  jobMenu: {
+  jobsPanel: {
     position: "absolute",
-    bottom: 48,
-    right: 0,
-    width: 260,
-    maxWidth: 280,
-    zIndex: 30,
-    gap: 8,
-    padding: 12,
-    borderRadius: 8,
+    top: 32,
+    right: 16,
+    bottom: 32,
+    width: 300,
+    maxWidth: "95%",
+    zIndex: 6,
+    gap: 12,
+    padding: 16,
+    borderRadius: intelRadius.shell,
     borderWidth: 1,
     borderColor: c.borderStrong,
     backgroundColor: colors.elevated,
   },
+  jobsHidden: { display: "none" },
+  jobsHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
   jobHeading: {
     fontFamily: intelFonts.mono,
-    fontSize: 13,
-    color: c.dim,
+    fontSize: 17,
+    fontWeight: "600",
+    color: c.text,
   },
+  closeJobs: {
+    minHeight: 44,
+    justifyContent: "center",
+    paddingHorizontal: 12,
+    borderRadius: intelRadius.control,
+    borderWidth: 1,
+    borderColor: c.borderStrong,
+    backgroundColor: c.panelRaised,
+  },
+  jobFilters: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  jobList: { minHeight: 0 },
+  jobRows: { gap: 12 },
   jobRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
+  jobCopy: { flex: 1, minWidth: 0 },
   jobLabel: {
     fontFamily: intelFonts.mono,
     fontSize: 14,

@@ -244,12 +244,12 @@ impl Inbox {
         let (title, detail, tone) = match key.kind {
             JobNoticeKind::Started => (
                 "Job started",
-                "This workstation observed the job start. Open Jobs & Logs for current status.",
+                "This workstation observed the job start. Open Jobs for current status.",
                 StatusTone::Info,
             ),
             JobNoticeKind::Failed => (
                 "Job failed",
-                "This workstation observed the job fail. Open Jobs & Logs for details.",
+                "This workstation observed the job fail. Open Jobs for details.",
                 StatusTone::Err,
             ),
         };

@@ -412,23 +412,43 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
             scale: 1.0,
         },
     );
-    runtime.reduced_motion = true;
     runtime.frame(0.0);
     assert!(runtime.find("workstation-stop-local-backend").is_none());
     let mut clock = 0.0;
-    for key in [
-        "workstation-diagnostics/trigger",
-        "workstation-stop-local-backend",
+    for (viewport, key) in [
+        ("workstation-body", "workstation-hub-switch-card"),
+        ("startup-choice-controls", "workstation-stop-local-backend"),
     ] {
-        runtime.update(|_, tx| tx.scroll_into_view(key));
+        runtime.update(|_, tx| tx.scroll_center_in_instant(viewport, key));
         clock += 1.0 / 60.0;
         runtime.frame(clock);
         let (x, y) = runtime.find(key).expect("visible Workstation control");
-        assert!((0.0..size.0).contains(&x) && (0.0..size.1).contains(&y));
+        let ([left, top, width, height], _) = runtime
+            .presented(viewport)
+            .expect("Workstation scroll viewport");
+        assert!(
+            (left..left + width).contains(&x) && (top..top + height).contains(&y),
+            "{key} center ({x}, {y}) is outside the Workstation scroll viewport"
+        );
+        let within = runtime
+            .element_at_in(key, x, y)
+            .unwrap_or_else(|| panic!("{key} is clipped at its center"));
+        assert_eq!(
+            runtime.element_at(x, y),
+            Some(within),
+            "another element covers {key} at ({x}, {y})"
+        );
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         clock += 1.0 / 60.0;
         runtime.frame(clock);
+        if key == "workstation-hub-switch-card" {
+            assert!(
+                runtime.state.connected(),
+                "opening setup keeps the running backend"
+            );
+            assert_eq!(runtime.state.connection.epoch, epoch);
+        }
     }
     assert!(!runtime.state.connected());
     assert!(runtime.state.client.is_none());

@@ -32,9 +32,9 @@ fn runtime(page: Page, preferences: FixtureAccessibility) -> Runtime<State> {
 }
 
 #[test]
-fn wide_shell_shows_context_rail_and_compact_shell_keeps_settings_access() {
-    for (width, rail_visible) in [(1440.0, true), (1180.0, false)] {
-        for (page, show_rail) in [(Page::Workstation, false), (Page::Brain, rail_visible)] {
+fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access() {
+    for width in [1440.0, 640.0] {
+        for page in [Page::Workstation, Page::Brain, Page::Jobs] {
             let mut state = crate::tests::registered_fixture();
             state.page = page;
             let mut runtime = Runtime::new(
@@ -48,10 +48,11 @@ fn wide_shell_shows_context_rail_and_compact_shell_keeps_settings_access() {
             );
             runtime.frame(0.0);
             runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("context-rail").is_none(), "{page:?}");
             assert_eq!(
-                runtime.find("context-rail").is_some(),
-                show_rail,
-                "{page:?}"
+                runtime.presented("page-content").unwrap().0[2],
+                runtime.presented("workspace-body").unwrap().0[2],
+                "{page:?} uses the full workspace at {width}"
             );
             assert!(runtime.find("open-workstation-settings").is_some());
             assert!(runtime.find("nav-workstation").is_some());

@@ -27,7 +27,7 @@ Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs 
 
 Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Run it again for the same profile to replace a build in progress. A successful build replaces the installed bundle and opens it in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
 
-**Enable Assistant on a new Mac.** Sign in with `gh auth login`, then add `--inbox-artifact "$QA_ARTIFACT_ID"` to the command above. Use the numeric **Fleetworks-Inbox-QA-Pack** artifact ID from a verified Embedded smoke run with compatible worker inputs for the selected build source. Choose `x86_64-apple-darwin` on Intel or `aarch64-apple-darwin` on Apple Silicon. After installation, turn on **Brain** under **Settings → Connection → Compute**. [Set up the Assistant pack](apps/fleetworks-desktop/README.md#add-the-assistant-pack)
+**Enable Assistant on a new Mac.** Sign in with `gh auth login`, then add `--inbox-artifact "$QA_ARTIFACT_ID"` to the command above. Use the numeric **Fleetworks-Inbox-QA-Pack** artifact ID from a verified Embedded smoke run with compatible worker inputs for the selected build source. Choose `x86_64-apple-darwin` on Intel or `aarch64-apple-darwin` on Apple Silicon. After installation, turn on **Assistant** in **Settings → Computer**. [Set up the Assistant pack](apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 
 ### Linux and manual native builds
 
@@ -46,7 +46,7 @@ The helper prints the app and manifest paths. Add `--open` to launch it.
 **Distributed:** Enter the gateway URL and obtain operator approval. macOS Keychain or Linux Secret Service retains the scoped credential for reconnect, with explicit Linux session-only mode also available. [Pairing and recovery](docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target) · [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md)
 
 1. Start the backend with the [Docker Compose quick start below](#backend-for-the-native-app). Backend deployment requires Docker and Docker Compose **v2.20 or newer**.
-2. In **Settings → Connection**, switch to **Distributed**, enter the gateway URL and choose **Connect**. Give its pairing request ID and approval code to the gateway operator for [approval](docs/wiki/code/native-connections.md#operator-approval-and-revocation).
+2. Select **Distributed** in the workstation chooser. To reopen the chooser from a connected app, select **Workstation Status → Workstations & Connection**. Enter the gateway URL, choose **Connect**, and give the displayed request ID and code to the gateway operator. [Pairing approval](docs/wiki/code/native-connections.md#operator-approval-and-revocation)
 3. The app authenticates the approved access, retains it using the selected credential storage mode and registers the installation. Workstation Status shows its stable opaque Connect ID; later connections reuse saved access.
 
 Normal startup initializes protected settings in `~/.fleetworks` without creating a default child. IP is optional metadata; folders do not select identity or partition shared actors, model defaults and provider accounts. Existing folders and historical receipts remain preserved. See [workstation identity](docs/wiki/code/native-workspaces.md).
@@ -92,7 +92,7 @@ Provision provider credentials, the Atlas worker, private NLP and a Rust-BERT mo
 | Area | What you can do |
 | --- | --- |
 | DB Setup | Confirm actor seeding and search-index build. Follow the job through reader-visible completion. |
-| Search | Discover actors and read dossiers. |
+| Native Data | Search the actor index, browse the catalog, and read dossiers. |
 | OSINT Tools and Model Assignments | Read service/provider cards, provision keys and edit supported model routing with confirmed revisions. |
 | Workstation Status and Setup Gateway | Inspect identity, readiness and backend resources. Start Embedded or pair and reconnect to Distributed. |
 | Jobs & Logs | Read the bounded workstation queue and selected-job safe operational summaries. |

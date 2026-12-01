@@ -392,7 +392,7 @@ jobs:
           "${capture[@]}" "${chooser[@]}" --output "$evidence/startup-dock" --script-at 0.20 \
             --script "backend-choice-opening=$scripts/startup-dock.json" \
             --script "backend-choice-reduced-motion=$scripts/startup-dock.json" \
-            --script-expect-key backend-choice-opening=startup-orbit-flight \
+            --script-expect-key backend-choice-opening=startup-setup-mark \
             --script-expect-key backend-choice-reduced-motion=startup-setup-mark
 
           "${capture[@]}" "${chooser[@]}" --output "$evidence/startup-back" --script-at 0.65 \
@@ -467,8 +467,8 @@ jobs:
             --scene brain-search-ready --scene brain-dossier --scene brain-search-indexing --scene brain-search-error \
             --script "brain-search-ready=$scripts/brain-search-open.json" \
             --script-expect-key brain-search-ready=dossier-name \
-            --script "redesign-models=$scripts/models-providers-open.json" \
-            --script-expect-key redesign-models=account-preview \
+            --script "redesign-models=$scripts/models-role-open.json" \
+            --script-expect-key redesign-models=model-primary-provider-trigger \
             --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
             --script-expect-key jobs-grouped-list=scoped-logs-table \
             --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \

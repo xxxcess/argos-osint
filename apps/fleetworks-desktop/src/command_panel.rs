@@ -9,6 +9,7 @@ use rune::Key;
 use rune::KeyEvent;
 use rune::TextEdit;
 use rune::Transition;
+use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
@@ -56,7 +57,7 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
     out.push(Entry {
         command: Command::SetupGateway,
         group: "Connection",
-        label: "Setup Gateway".to_owned(),
+        label: "Workstation Setup".to_owned(),
     });
     out.push(Entry {
         command: Command::OpenSettings,
@@ -88,8 +89,12 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     all.into_iter()
         .filter(|entry| {
             let mut haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
-            if entry.command == Command::Go(Page::Brain) {
-                haystack.push_str(" search");
+            match entry.command {
+                Command::Go(Page::Brain) => haystack.push_str(" search"),
+                Command::Go(Page::Tools) => haystack.push_str(" box"),
+                Command::Go(Page::Jobs) => haystack.push_str(" logs"),
+                Command::SetupGateway => haystack.push_str(" gateway backend folder"),
+                _ => {}
             }
             words.iter().all(|word| haystack.contains(word))
         })
@@ -158,11 +163,11 @@ impl State {
         self.commands.open = true;
     }
 
-    pub(crate) fn run_command(&mut self, command: Command) {
+    fn run_command(&mut self, command: Command, tx: &mut Tx) {
         self.commands.close();
         match command {
             Command::Go(page) => self.navigate(page),
-            Command::SetupGateway => self.open_connection_settings(),
+            Command::SetupGateway => self.open_workstation_setup(tx),
             Command::OpenSettings => self.settings_open = true,
             Command::OpenInbox => self.open_inbox(),
             Command::ToggleAssistant => {
@@ -176,21 +181,21 @@ impl State {
         }
     }
 
-    fn run_active_command(&mut self) {
+    fn run_active_command(&mut self, tx: &mut Tx) {
         let entries = self.command_entries();
         if let Some(entry) = entries.get(self.commands.active) {
-            self.run_command(entry.command);
+            self.run_command(entry.command, tx);
         }
     }
 }
 
 /// Keys inside the search field: arrows move, Enter runs the highlighted row.
-fn on_field_key(state: &mut State, event: &KeyEvent) -> bool {
+fn on_field_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let len = state.command_entries().len();
     match event.key {
         Key::Down => state.commands.step(1, len),
         Key::Up => state.commands.step(-1, len),
-        Key::Enter => state.run_active_command(),
+        Key::Enter => state.run_active_command(tx),
         _ => return false,
     }
     true
@@ -215,7 +220,7 @@ pub(crate) fn view(
         .placeholder("Type to filter")
         .on_edit(|state: &mut State| &mut state.commands.query)
         .on_change(|state: &mut State, _| state.commands.active = 0)
-        .on_key(|state: &mut State, event: &KeyEvent, _| on_field_key(state, event))
+        .on_key(on_field_key)
         .build(kit)
         .key("command-search")
         .w_full();
@@ -248,7 +253,7 @@ pub(crate) fn view(
                 })
                 .hover(theme::hex(theme::SURFACE_ELEVATED))
                 .press(theme::hex(theme::SELECTION_SURFACE))
-                .on_press(move |state: &mut State| state.run_command(command))
+                .on_press_tx(move |state: &mut State, tx| state.run_command(command, tx))
                 .child(
                     rune::text(entry.label.clone())
                         .font(kit.ty.small_medium)
@@ -367,7 +372,7 @@ mod tests {
         assert!(all
             .iter()
             .all(|entry| !matches!(entry.command, Command::Go(page) if page != Page::Workstation)));
-        assert!(labels(&all).contains(&"Setup Gateway"));
+        assert!(labels(&all).contains(&"Workstation Setup"));
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
     }
 
@@ -474,13 +479,15 @@ mod tests {
         let mut state = crate::tests::registered_fixture();
         state.open_command_panel();
         assert!(state.commands.open);
-        state.run_command(Command::Go(Page::Seed));
+        state.run_command(Command::Go(Page::Seed), &mut Tx::default());
         assert!(!state.commands.open);
         assert_eq!(state.page, Page::Seed);
         assert!(state.maintenance.confirmation.is_none());
         state.open_command_panel();
-        state.run_command(Command::SetupGateway);
-        assert!(state.settings_open);
+        state.run_command(Command::SetupGateway, &mut Tx::default());
+        assert!(state.startup.active());
+        assert!(state.connected());
+        assert!(!state.settings_open);
     }
 
     #[test]
@@ -613,13 +620,18 @@ mod tests {
                 }
             };
             let stable_shell = runtime.presented("app-shell").expect("connected shell");
-            runtime.update(|state, _| {
-                state.navigate(Page::Brain);
+            runtime.update(|state, tx| {
+                state.navigate_destination(Page::Brain, tx);
                 state.brain.results =
                     crate::app::Load::Ready(crate::tests::brain_search_response_fixture());
             });
             runtime.frame(0.0);
             assert_entrance(&runtime, "screen-brain");
+            let (x, y) = runtime.find("actor-hit-first").expect("incoming result");
+            assert!(
+                runtime.element_at_in("actor-hit-first", x, y).is_some(),
+                "the incoming page accepts pointer input during its entrance"
+            );
             assert!(
                 runtime
                     .presented("screen-workstation")
@@ -673,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn right_toolbar_controls_keep_the_leading_band_empty_at_supported_widths() {
+    fn shell_controls_fit_and_keep_the_leading_toolbar_empty_at_supported_widths() {
         use crate::app::Load;
         use crate::workstation_dashboard::HostMetrics;
 
@@ -741,19 +753,21 @@ mod tests {
             assert!(elements
                 .iter()
                 .all(|element| !element.path.starts_with(&leading)));
-            assert!(
-                assistant[0] + assistant[2] <= telemetry[0],
-                "{width} / {sidebar}"
-            );
+            if runtime.find("route-tabs-bar").is_some() {
+                assert!(
+                    assistant[1] + assistant[3] <= telemetry[1],
+                    "{width} / {sidebar}"
+                );
+            } else {
+                assert!(
+                    assistant[0] + assistant[2] <= telemetry[0],
+                    "{width} / {sidebar}"
+                );
+            }
             assert!(telemetry[0] + telemetry[2] <= bell[0]);
             assert!(bell[0] + bell[2] <= width + 0.5);
             assert!(runtime.find("command-open").is_none());
-            let telemetry_key = if runtime.find("toolbar-telemetry/CPU").is_some() {
-                "toolbar-telemetry/CPU"
-            } else {
-                "telemetry-summary"
-            };
-            click(&mut runtime, telemetry_key, now + 0.6);
+            click(&mut runtime, "toolbar-telemetry/CPU", now + 0.6);
             assert!(
                 !runtime.state.commands.open,
                 "telemetry opened Commands at {width}"

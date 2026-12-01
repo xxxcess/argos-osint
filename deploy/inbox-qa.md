@@ -1,14 +1,14 @@
 # Set up Embedded Inbox Assistant
 
-Inbox Assistant starts Off. In an Embedded workstation, turn on **Brain** under **Settings → Connection → Compute**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
+Inbox Assistant starts off. In an Embedded workstation, turn on **Assistant** in **Settings → Computer**. Open Inbox from the toolbar bell and use its Assistant composer. Sending becomes available when the generator is ready. The composer shows the reason whenever sending is unavailable, and completed responses show the measured context usage.
 
-GPT-2 Small runs Thinking and Writing on one resident worker. Under **Settings → Connection → Compute**, **Brain** controls Assistant startup and shows its status. Existing Decision preferences are accepted for compatibility.
+GPT-2 Small runs Thinking and Writing on one resident worker. In **Settings → Computer**, the **Assistant** switch controls inference and displays startup status. Existing Decision preferences are accepted for compatibility.
 
 Workstation Status keeps its deterministic warnings and diagnostic checks available during startup and when inference is off.
 
 ## Verified offline packs
 
-Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Brain** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
+Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Assistant** in **Settings → Computer** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
 
 For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
 

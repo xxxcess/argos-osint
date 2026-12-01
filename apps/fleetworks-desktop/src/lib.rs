@@ -42,7 +42,6 @@ pub mod rebind;
 pub mod registration;
 mod resource_settings;
 mod rock;
-pub mod search_articles;
 mod search_catalog;
 pub mod startup;
 mod startup_checks;

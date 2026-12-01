@@ -68,7 +68,9 @@ for (const width of [1440, 768, 390, 320]) {
       },
     );
     await page.goto("/");
-    await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Open Bulletin", exact: true })
+      .click();
     await expect(page.getByText(article.title)).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Latest", exact: true }),

@@ -2,7 +2,7 @@
 
 **Approved visual target:** [Glass Canvas design reference](../../docs/design/matte-canvas/README.md) (deep-space `#060709` backdrop, layered smoked/frosted glass across shell chrome, cards, controls and overlays, static liquid-metal rim highlights, warm molten-gold & cyan accents, and crescent-moon action textures, with opaque reduced-transparency fallbacks). The [native verification guide](../../docs/wiki/code/native-verification.md) describes how to review the production views and exact-head packages.
 
-The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **Distributed** backends. Embedded uses a bundled companion started explicitly by the user over a private Unix socket. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process. Its sidebar offers Data, Tool Box, Vault, Roles, and Jobs & Logs. The brand avatar opens Workstation Status and its actor-maintenance actions. Workstation Status opens with **Status checks** expanded and offers an action icon for each applicable check. Open **Diagnostics** below the checks for backend connection details and Embedded capabilities. **Settings → Connection** walks through setup and selects the backend type after launch. **Settings → General** shows the app name and version. Distributed setup uses a gateway URL, operator approval and macOS Keychain or Linux D-Bus Secret Service, with explicit Linux session-only mode also available.
+The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **Distributed** backends. Embedded uses a bundled companion started explicitly by the user over a private Unix socket. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process. Its sidebar offers Data, Vault, Roles, Tools, and Jobs. The brand avatar opens Workstation Status and its actor-maintenance actions. Workstation Status opens with **Status checks** expanded and offers an action icon for each applicable check. Open **Diagnostics** below the checks for backend connection details and Embedded capabilities. Select **Workstations & Connection** in Workstation Status to open the workstation chooser. **Settings → General** shows the app name and version. **Settings → Computer** holds the Embedded Assistant switch and resource settings. Distributed setup uses a gateway URL, operator approval and macOS Keychain or Linux D-Bus Secret Service, with explicit Linux session-only mode also available.
 
 [Design and control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md) · [Implementation/verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md)
 
@@ -45,7 +45,7 @@ The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on
 
 #### Add the Assistant pack
 
-If the package includes Assistant support, turn on **Brain** under **Settings → Connection → Compute**. The Embedded companion verifies and loads the included files on the device.
+If the package includes Assistant support, turn on **Assistant** in **Settings → Computer**. The Embedded companion verifies and loads the included files on the device.
 
 For a build without bundled Assistant support, Quick Start checks for a compatible, verified pack for the selected build and Mac architecture. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
 
@@ -57,7 +57,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
   --inbox-artifact "$QA_ARTIFACT_ID"
 ```
 
-The script registers the verified pack in the Quick Start profile. In the app it opens, turn on **Brain** under **Settings → Connection → Compute** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
+The script registers the verified pack in the Quick Start profile. In the app it opens, turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 
@@ -71,11 +71,11 @@ python3 -B scripts/fleetworks_reset_local_data.py --apply
 
 Omit `--apply` to preview the directories. The script defaults to the Quick Start profile. Pass `--profile-dir "$HOME"` for the standard desktop profile or specify the home used by a custom Quick Start profile.
 
-The reset preserves API keys, model assignments, saved connections, resource preferences, and installed model files. Embedded registers again automatically when it starts with the fresh database. Turn on **Brain** again to use the Assistant.
+The reset preserves API keys, model assignments, saved connections, resource preferences, and installed model files. Embedded registers again automatically when it starts with the fresh database. Turn on **Assistant** again in **Settings → Computer**.
 
 ### Build and backend options
 
-Distributed setup in Settings uses [operator pairing and the system keyring](../../docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target). Each Embedded folder holds private companion state. See the [backend type and parity contract](../../docs/wiki/code/native-connections.md#backend-types-and-parity).
+Select **Distributed** in the workstation chooser to start setup with operator pairing and the system keyring. Each Embedded folder holds private companion state. [Pairing and Keychain](../../docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target) · [Backend types and parity](../../docs/wiki/code/native-connections.md#backend-types-and-parity)
 
 Use the complete-app helper; agent builds add `--agent` and reuse the shared debug graph. Opening the app is an explicit action.
 
@@ -93,7 +93,7 @@ python3 deploy/native_review.py up
 
 This command auto-detects host platform and initializes `native-local` on port `18091` if needed (without overwriting an existing root `compose.env`), preserves existing credentials/data, adds missing Operator provisioning, validates local Docker/configuration, builds the configured images with live output, then restarts only that review after a successful build and waits for readiness. On supported macOS and Linux x86_64 hosts it then builds/opens the app using `build-native --target host --profile debug --open`; native build failure leaves the healthy backend running. Add `--backend-only` to skip the app step; unsupported hosts (such as Linux ARM64) skip it automatically. It prints the actual gateway URL and approval command. Use `prepare --name native-local` for an offline provisioning/command preview or [`init`](../../deploy/README.md#initialize-a-fresh-review) for offline setup. [Backend review workflow](../../deploy/README.md#prepare-an-existing-review)
 
-Open **Settings → Connection**, select **Distributed**, enter the helper's gateway URL and choose **Connect**. Share the displayed pairing request ID/code with the [gateway operator](../../docs/wiki/code/native-connections.md#operator-approval-and-revocation). The app authenticates approved access, saves it in macOS Keychain or Linux D-Bus Secret Service (or keeps it in process memory when explicit Linux session-only mode is selected) and registers the installation. Later connections use that exact origin/deployment; missing/denied access has no silent file fallback. Retry preserves an uncertain request; Pair again explicitly replaces it.
+Select **Distributed** in the workstation chooser, enter the helper's gateway URL and choose **Connect**. Reopen the chooser from **Workstation Status → Workstations & Connection**, or use **Workstation Setup** from disconnected Status. Share the displayed pairing request ID and code with the gateway operator. The app authenticates approved access, saves it in macOS Keychain or Linux D-Bus Secret Service (or keeps it in process memory when explicit Linux session-only mode is selected) and registers the installation. Later connections reuse access for that exact origin and deployment. **Retry** preserves an uncertain request. **Pair again** explicitly replaces it. [Operator approval and revocation](../../docs/wiki/code/native-connections.md#operator-approval-and-revocation)
 
 Protected settings create no default child and contain no polling/access secrets. The opaque workstation ID is the browser Connect ID, not a credential. Optional IP metadata never defines identity; WebRelay remains independent.
 
@@ -155,7 +155,7 @@ On Linux, use **Enter actor CSV path** to type an absolute path to a local `.csv
 
 After updating maintenance code, close an already running Fleetworks app, then run `python3 deploy/native_review.py up --name native-local` to coordinate schema 11 bootstrap/services and rebuild backend and native app. The helper's `--open` preserves an existing running instance, so leaving it open would retain the older app.
 
-Data searches actors and articles and opens actor dossiers. Tool Box filters a grid of advertised tools. Vault filters tool-provider key slots and opens a masked key editor from each authorized provider avatar. Roles provides model-provider settings and role-routing controls, with secrets and revision checks preserved. Jobs & Logs shows server-enforced workstation activity and the selected job's authorized actions above its operational logs.
+**Data** searches the actor index and opens dossiers. Select the **Actors** avatar to browse the catalog. Vault filters tool-provider key slots and opens a masked key editor from each authorized provider avatar. Roles opens model assignments and ordered fallbacks from a role avatar grid. Tools filters the advertised tool grid. Jobs shows server-enforced workstation activity and the selected job's authorized actions above its operational logs.
 
 Durable acceptance is queued, not completed. Uncertain requests retain the exact request/body/context and original registration for read-only reconciliation. Changing a gateway fences old responses, caches and confirmations. Missing optional services disable only affected actions. Unknown values remain unavailable; app navigation never submits backend work.
 
@@ -180,6 +180,8 @@ Pairing tests use injected Keychain stores. Installed-app launch, real Keychain 
 
 ## Startup, utilities and materials
 
-A cold launch fades in the Embedded folder grid beneath Quiet Orbit. Choose a folder to start Embedded and proceed through registration, data setup, optional inference, and workstation checks. **Back** returns to the grid with the settled mark. Launches with `--api-origin` or `--api-token-file` bypass the folder picker. The `backend-choice` fixture shows the same grid with synthetic data. [Startup and connection guide](../../docs/wiki/code/native-connections.md#cold-launch-startup)
+A cold launch shows the full-screen workstation chooser beneath the Fleetworks mark. Choose **Default folder** or a saved folder to start Embedded and proceed through registration and health checks. **Add folder** opens the path field and directory picker. **Distributed** opens gateway setup. **Back** from an Embedded setup step returns focus to the selected folder tile. Launches with `--api-origin` or `--api-token-file` bypass the chooser. The `backend-choice` fixture uses synthetic data.
+
+Open **Workstations & Connection** from connected Workstation Status to use the chooser again. While Embedded is running, its red power-icon **Stop Embedded** tile shuts down the companion gracefully. Closing the chooser without making a backend selection returns to the current session. [Startup and connection guide](../../docs/wiki/code/native-connections.md#cold-launch-startup)
 
 Glass surfaces (the Assistant composer and the command panel) use a same-window blur. They draw opaque, with the same bounds, when macOS Reduce Transparency is on or when `FLEETWORKS_OPAQUE_MATERIALS` is `1`, `true`, `yes` or `on`. Linux no longer forces the opaque mode.

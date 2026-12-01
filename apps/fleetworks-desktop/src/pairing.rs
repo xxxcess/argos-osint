@@ -80,6 +80,12 @@ pub struct Pairing {
     local_review_announced: VecDeque<String>,
 }
 impl Pairing {
+    pub(crate) fn saved_startup_origin(&self) -> Option<&str> {
+        self.saved_startup_origin
+            .as_ref()
+            .map(|(origin, _)| origin.as_str())
+    }
+
     fn record_local_review_announcement(&mut self, pairing_id: &str) -> bool {
         if self
             .local_review_announced

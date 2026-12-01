@@ -141,7 +141,7 @@ impl MaintenancePreflight {
                 Some("Complete actor seeding with actors in the database before building the index".into())
             }
             Self::ActorSeedInProgress => Some("An actor seed is already queued or running.".into()),
-            Self::ActorSeedPaused => Some("Resume or cancel the paused actor seed in Jobs & Logs.".into()),
+            Self::ActorSeedPaused => Some("Resume or cancel the paused actor seed in Jobs.".into()),
             Self::ActorIndexInProgress => Some("Actor indexing is already in progress.".into()),
             Self::Uploading => Some("Validating and uploading the selected CSV…".into()),
             Self::RequestPending => {

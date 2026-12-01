@@ -20,12 +20,13 @@ use rune_kit::TextInput;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
-use crate::app::ModelsTab;
 use crate::app::Page;
 use crate::app::SeedStage;
 use crate::app::State;
+use crate::backend::ModelDefaults;
 use crate::backend::ToolCredentialMetadata;
 use crate::backend::ToolDefinition;
+use crate::configuration::ConfigurationAction;
 use crate::icons;
 use crate::job_actions::JobAction;
 use crate::job_actions::JobActionConfirmation;
@@ -45,7 +46,8 @@ use crate::views::search_landing;
 
 const TOOL_TILE_WIDTH: f32 = 168.0;
 const VAULT_TILE_WIDTH: f32 = 138.0;
-const TOOL_DESCRIPTION_LIMIT: usize = 96;
+const ROLE_TILE_WIDTH: f32 = 168.0;
+const AVATAR_DESCRIPTION_LIMIT: usize = 96;
 
 fn card(state: &State, preferences: ViewPreferences, tone: StatusTone, body: El) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
@@ -179,7 +181,7 @@ pub(crate) fn page(
         Page::Seed => scroll(maintenance(state, preferences, kit, layers), "seed-body"),
         Page::Tools => tools(state, preferences, kit),
         Page::Vault => vault(state, preferences, kit, layers),
-        Page::Models => models(state, cx, preferences, kit, layers),
+        Page::Models => models(state, preferences, kit, layers),
         Page::Jobs => jobs(state, preferences, kit, log_width),
         _ => rune::col(),
     }
@@ -255,14 +257,19 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     scroll(landing, "tools-body")
 }
 
-fn tool_description_preview(description: &str) -> String {
+fn avatar_description_preview(description: &str) -> String {
     let description = description.trim();
-    if description.chars().take(TOOL_DESCRIPTION_LIMIT + 1).count() <= TOOL_DESCRIPTION_LIMIT {
+    if description
+        .chars()
+        .take(AVATAR_DESCRIPTION_LIMIT + 1)
+        .count()
+        <= AVATAR_DESCRIPTION_LIMIT
+    {
         return description.to_owned();
     }
     let prefix: String = description
         .chars()
-        .take(TOOL_DESCRIPTION_LIMIT - 3)
+        .take(AVATAR_DESCRIPTION_LIMIT - 3)
         .collect();
     format!("{}...", prefix.trim_end())
 }
@@ -302,7 +309,7 @@ fn tool_avatar(tool: &ToolDefinition, kit: &Kit) -> El {
                 .a11y_hidden(),
         )
         .child(
-            quiet(tool_description_preview(&tool.description), kit)
+            quiet(avatar_description_preview(&tool.description), kit)
                 .key(format!("tool-{}-description", tool.id))
                 .w_full()
                 .wrap_anywhere()
@@ -429,7 +436,12 @@ fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layer
             .padding(16.0)
             .gap(12.0)
             .child(tool_key_editor(state, preferences, kit))
-            .child(configuration_status(state, preferences, kit)),
+            .child(configuration_status(
+                state,
+                ConfigurationAction::ToolCredentials,
+                preferences,
+                kit,
+            )),
         false,
         |state: &mut State| {
             state.tool_key_dialog = false;
@@ -522,278 +534,226 @@ fn input(
         .child(field.build(kit).key(key.to_owned()))
 }
 
-fn models(
-    state: &State,
-    cx: &Cx<State>,
-    preferences: ViewPreferences,
-    kit: &Kit,
-    layers: &mut Vec<El>,
-) -> El {
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
-    let active_tab = if !state.configuration.account_id.text.is_empty() {
-        ModelsTab::Providers
-    } else {
-        state.models_tab
-    };
-    let tab_idx = match active_tab {
-        ModelsTab::Roles => 0,
-        ModelsTab::Providers => 1,
-    };
-    let tabs = SegmentedControl::new(&["Role Assignments", "Providers & Keys"], Some(tab_idx))
-        .label("Model settings view")
-        .fit()
-        .on_pick(|state: &mut State, index, _| {
-            state.models_tab = if index == 1 {
-                ModelsTab::Providers
-            } else {
-                ModelsTab::Roles
-            };
-        })
-        .build(kit);
+const ROLE_EDITOR_BACK: &str = "model-role-back";
 
-    let mut body = rune::col().gap(12.0).child(ui_components::section_header(
-        Page::Models.icon(),
-        Page::Models.title(),
-        Some("Switch between routing roles and provider account credentials"),
-        None,
-        Some(tabs),
-        kit,
-    ));
-
-    match active_tab {
-        ModelsTab::Providers => {
-            body = body.child(heading("Providers", kit));
-            if let Some(message) = load_view(
-                &state.backend.profile,
-                "Provider metadata has not been observed.",
-                || ui_components::skeleton_provider_accounts(preferences, kit),
-                kit,
-            ) {
-                body = body.child(message);
-            }
-            if let Load::Ready(profile) = &state.backend.profile {
-                if profile.accounts.is_empty() {
-                    body = body.child(quiet(
-                        "No provider accounts are configured on this gateway.",
-                        kit,
-                    ));
-                }
-                for account in &profile.accounts {
-                    let id = account.id.clone();
-                    let editing = state.configuration.account_id.text == account.id;
-                    let tone = if account.has_api_key {
-                        StatusTone::Ok
-                    } else {
-                        StatusTone::Warn
-                    };
-                    let mut row = rune::col()
-                        .gap(10.0)
-                        .key(format!("provider-account-{}", account.id))
-                        .child(
-                            rune::row()
-                                .w_full()
-                                .center_y()
-                                .gap(8.0)
-                                .child(ui_components::status_dot(tone, preferences))
-                                .child(heading(
-                                    format!("{} · {}", account.provider, account.id),
-                                    kit,
-                                ))
-                                .child(rune::spacer())
-                                .child(ui_components::status_pill(
-                                    if account.has_api_key {
-                                        "API key configured"
-                                    } else {
-                                        "API key unavailable"
-                                    },
-                                    Some(&icons::KEY),
-                                    tone,
-                                    kit,
-                                )),
-                        );
-                    if editing {
-                        row = row
-                            .child(input(
-                                "API key",
-                                &state.configuration.account_api_key,
-                                |state| &mut state.configuration.account_api_key,
-                                true,
-                                "account-api-key",
-                                kit,
-                            ))
-                            .child(ui_components::inline_toggle_row(
-                                "account-preserve-key",
-                                state.configuration.preserve_account_key,
-                                "Preserve saved key if input blank",
-                                None,
-                                false,
-                                kit,
-                                |state: &mut State| {
-                                    state.configuration.preserve_account_key =
-                                        !state.configuration.preserve_account_key;
-                                    state.configuration_edited();
-                                },
-                            ))
-                            .child(
-                                rune::row()
-                                    .gap(8.0)
-                                    .child(
-                                        ActionButton::new("Review key change")
-                                            .key("account-preview")
-                                            .icon(&icons::SHIELD_CHECK)
-                                            .finish(MetalFinish::GoldCta)
-                                            .busy(matches!(
-                                                state.configuration.result,
-                                                Load::Loading
-                                            ))
-                                            .disabled(
-                                                !state.permission(Permission::ManageConfiguration),
-                                            )
-                                            .on_press(|state: &mut State| {
-                                                state.preview_provider_account()
-                                            })
-                                            .build(kit, preferences, pointer_ref),
-                                    )
-                                    .child(
-                                        ActionButton::new("Clear key…")
-                                            .key("account-clear-key")
-                                            .icon(&icons::TRASH)
-                                            .finish(MetalFinish::CrimsonDanger)
-                                            .disabled(
-                                                !state.permission(Permission::ManageConfiguration),
-                                            )
-                                            .on_press(|state: &mut State| {
-                                                state
-                                                    .configuration
-                                                    .account_api_key
-                                                    .replace_text("");
-                                                state.configuration.preserve_account_key = false;
-                                                state.configuration_edited();
-                                                state.preview_provider_account();
-                                            })
-                                            .build(kit, preferences, pointer_ref),
-                                    ),
-                            );
-                    } else {
-                        row = row.child(
-                            ActionButton::new("Configure key")
-                                .key(format!("account-key-edit-{}", account.id))
-                                .icon(&icons::KEY)
-                                .finish(MetalFinish::Gunmetal)
-                                .disabled(!state.permission(Permission::ManageConfiguration))
-                                .on_press(move |state: &mut State| state.edit_provider_account(&id))
-                                .build(kit, preferences, pointer_ref),
-                        );
-                    }
-                    body = body.child(card(state, preferences, tone, row));
-                }
-            }
-        }
-        ModelsTab::Roles => {
-            body = body.child(heading("Role assignments", kit));
-            if let Some(message) = load_view(
-                &state.backend.models,
-                "Role assignments have not been observed.",
-                || ui_components::skeleton_model_roles(preferences, kit),
-                kit,
-            ) {
-                body = body.child(message);
-            }
-            if let Load::Ready(defaults) = &state.backend.models {
-                body = body.child(ui_components::status_pill(
-                    format!("Configuration revision {}", defaults.configuration_revision),
-                    Some(&icons::SHIELD_CHECK),
-                    StatusTone::Info,
-                    kit,
-                ));
-                let wide = state.configuration.role.text.is_empty()
-                    && cx
-                        .layout_size("page-content")
-                        .is_some_and(|size| size[0] >= 780.0);
-                let mut grid = if wide {
-                    rune::row().flex_wrap()
-                } else {
-                    rune::col()
-                }
-                .w_full()
-                .gap(10.0);
-                for role in &defaults.roles {
-                    let edited = role.clone();
-                    let active = state.configuration.role.text == *role;
-                    let mut row = rune::col()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .key(format!("model-role-{role}"))
-                        .child(
-                            rune::row()
-                                .w_full()
-                                .center_y()
-                                .gap(8.0)
-                                .child(ui_components::status_dot(
-                                    if active {
-                                        StatusTone::Accent
-                                    } else {
-                                        StatusTone::Info
-                                    },
-                                    preferences,
-                                ))
-                                .child(heading(role.clone(), kit).min_w(0.0).shrink())
-                                .child(rune::spacer())
-                                .children(active.then(|| {
-                                    ui_components::status_pill(
-                                        "Editing",
-                                        None,
-                                        StatusTone::Accent,
-                                        kit,
-                                    )
-                                })),
-                        );
-                    if active {
-                        row = row.child(crate::configuration_views::role_row_editor(
-                            state, kit, layers,
-                        ));
-                    } else {
-                        if let Some(assignment) = defaults.assignment(role) {
-                            row = row.child(line(assignment.primary.label(), kit));
-                            if !assignment.fallbacks.is_empty() {
-                                row = row.child(quiet(
-                                    format!(
-                                        "{} configured fallback(s)",
-                                        assignment.fallbacks.len()
-                                    ),
-                                    kit,
-                                ));
-                            }
-                        } else {
-                            row = row.child(quiet("Unconfigured", kit));
-                        }
-                        row = row.child(
-                            ActionButton::new("Edit assignment")
-                                .key(format!("model-role-edit-{role}"))
-                                .icon(Page::Models.icon())
-                                .finish(MetalFinish::Gunmetal)
-                                .disabled(!state.permission(Permission::ManageConfiguration))
-                                .on_press(move |state: &mut State| state.edit_model_role(&edited))
-                                .build(kit, preferences, pointer_ref),
-                        );
-                    }
-                    let tile = material::canvas_tile(row.padding(10.0), active, preferences);
-                    grid = grid.child(if wide { tile.w_frac(0.48) } else { tile });
-                }
-                if !defaults.roles.is_empty() {
-                    body = body.child(grid);
-                }
-            }
-        }
-    }
-    body = body.child(configuration_status(state, preferences, kit));
-    scroll(body, "models-body")
+fn model_role_key(role: &str) -> String {
+    format!("model-role-edit-{role}")
 }
 
-fn configuration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn press_on_return(
+    state: &mut State,
+    event: &rune::KeyEvent,
+    tx: &mut Tx,
+    press: impl FnOnce(&mut State, &mut Tx),
+) -> bool {
+    if event.key != Key::Enter || event.mods != rune::Mods::default() {
+        return false;
+    }
+    if !tx.key_repeat() {
+        press(state, tx);
+    }
+    true
+}
+
+fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Vec<El>) -> El {
+    let role = &state.configuration.role.text;
+    let editing = !role.is_empty();
+    let header = if editing {
+        rune::row()
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(
+                ActionButton::new("Back to roles")
+                    .key(ROLE_EDITOR_BACK)
+                    .icon(&icons::CHEVRON_LEFT)
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press_tx(back_to_roles)
+                    .build(
+                        kit,
+                        preferences,
+                        (!preferences.matte()).then_some(&state.pointer_offset),
+                    )
+                    .on_key(|state: &mut State, event, tx| {
+                        press_on_return(state, event, tx, back_to_roles)
+                    }),
+            )
+            .child(
+                heading(role.clone(), kit)
+                    .role("heading")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            )
+    } else {
+        ui_components::section_header(
+            Page::Models.icon(),
+            Page::Models.title(),
+            Some("Assign primary and fallback models"),
+            None,
+            None,
+            kit,
+        )
+    };
+    let mut body = rune::col().gap(12.0).child(header);
+    if let Some(message) = load_view(
+        &state.backend.models,
+        "Role assignments have not been observed.",
+        || {
+            ui_components::skeleton_catalog_avatars(
+                "models-loading",
+                "Loading role assignments",
+                ROLE_TILE_WIDTH,
+                preferences,
+            )
+        },
+        kit,
+    ) {
+        body = body.child(message);
+    }
+    if let Load::Ready(defaults) = &state.backend.models {
+        body = body.child(ui_components::status_pill(
+            format!("Configuration revision {}", defaults.configuration_revision),
+            Some(&icons::SHIELD_CHECK),
+            StatusTone::Info,
+            kit,
+        ));
+        if editing {
+            if defaults.roles.contains(role) {
+                body = body.child(material::canvas_tile(
+                    crate::configuration_views::role_row_editor(state, kit, layers).padding(12.0),
+                    true,
+                    preferences,
+                ));
+            } else {
+                body = body.child(quiet("This role is no longer available.", kit).role("status"));
+            }
+        } else if defaults.roles.is_empty() {
+            body = body.child(quiet("No roles are advertised by this gateway.", kit));
+        } else {
+            let can_configure = state.permission(Permission::ManageConfiguration);
+            body = body.child(
+                ui_components::catalog_avatar_grid()
+                    .key("model-role-grid")
+                    .role("group")
+                    .label("Role assignments")
+                    .children(
+                        defaults
+                            .roles
+                            .iter()
+                            .map(|role| model_role_avatar(role, defaults, can_configure, kit)),
+                    ),
+            );
+        }
+    }
+    body = body.child(configuration_status(
+        state,
+        ConfigurationAction::ModelRole,
+        preferences,
+        kit,
+    ));
+    if editing {
+        scroll(body, "model-role-editor-body").on_key(|state: &mut State, event, tx| {
+            if event.key != Key::Escape || state.configuration.model_picker.is_some() {
+                return false;
+            }
+            if !tx.key_repeat() {
+                back_to_roles(state, tx);
+            }
+            true
+        })
+    } else {
+        scroll(body, "models-body")
+    }
+}
+
+fn model_role_avatar(role: &str, defaults: &ModelDefaults, can_configure: bool, kit: &Kit) -> El {
+    let assignment = defaults.assignment(role);
+    let primary = assignment
+        .as_ref()
+        .map_or_else(|| "Unconfigured".to_owned(), |value| value.primary.label());
+    let fallbacks = match assignment.as_ref().map_or(0, |value| value.fallbacks.len()) {
+        0 => None,
+        1 => Some("1 fallback".to_owned()),
+        count => Some(format!("{count} fallbacks")),
+    };
+    let description = match &fallbacks {
+        Some(fallbacks) => format!("{primary}. {fallbacks}."),
+        None => primary.clone(),
+    };
+    let tile = ui_components::catalog_avatar_tile(ROLE_TILE_WIDTH)
+        .key(model_role_key(role))
+        .role("button")
+        .label(format!("Edit assignment for {role}"))
+        .description(description.clone())
+        .help(description)
+        .disabled(!can_configure)
+        .child(catalog_avatar(Page::Models.icon(), StatusTone::Accent, kit))
+        .child(
+            heading(role, kit)
+                .w_full()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+                .a11y_hidden(),
+        )
+        .child(
+            quiet(avatar_description_preview(&primary), kit)
+                .w_full()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+                .a11y_hidden(),
+        )
+        .children(fallbacks.map(|fallbacks| quiet(fallbacks, kit).a11y_hidden()));
+    if !can_configure {
+        return tile;
+    }
+    let role = role.to_owned();
+    let open = move |state: &mut State, tx: &mut Tx| {
+        if state.page != Page::Models || !state.permission(Permission::ManageConfiguration) {
+            return;
+        }
+        state.edit_model_role(&role);
+        if state.configuration.role.text == role {
+            tx.focus(ROLE_EDITOR_BACK, tx.focus_visible());
+        }
+    };
+    tile.focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .hover(kit.c.layer_02)
+        .on_press_tx(open.clone())
+        .on_key(move |state: &mut State, event, tx| press_on_return(state, event, tx, &open))
+}
+
+fn back_to_roles(state: &mut State, tx: &mut Tx) {
+    let role = state.configuration.role.text.clone();
+    state.configuration.role.replace_text("");
+    state.configuration.model_picker = None;
+    state.configuration_edited();
+    if state.permission(Permission::ManageConfiguration)
+        && matches!(&state.backend.models, Load::Ready(defaults) if defaults.roles.contains(&role))
+    {
+        let key = model_role_key(&role);
+        tx.scroll_into_view(&key);
+        tx.focus(key, tx.focus_visible());
+    } else {
+        tx.focus(state.shell_focus_anchor(), tx.focus_visible());
+    }
+}
+
+fn configuration_status(
+    state: &State,
+    action: ConfigurationAction,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let mut body = rune::col().gap(8.0);
-    if let Some(confirmation) = &state.configuration.confirmation {
+    if let Some(confirmation) = state
+        .configuration
+        .confirmation
+        .as_ref()
+        .filter(|confirmation| confirmation.change.action() == action)
+    {
         body = body
             .key("configuration-confirmation")
             .padding(12.0)
@@ -887,11 +847,17 @@ fn jobs(state: &State, preferences: ViewPreferences, kit: &Kit, log_width: f32) 
     } else {
         ("jobs-list-view", -48.0, jobs_list(state, preferences, kit))
     };
-    let mut transition = crate::app::surface_transition(
-        preferences.reduced_motion,
-        rune::Transition::offset(offset, 0.0),
-    );
-    transition.springs.exit = rune::Spring::NONE;
+    // Destination navigation supplies the entrance when Jobs first opens.
+    let transition = if state.backend.animate_jobs_pane {
+        let mut transition = crate::app::surface_transition(
+            preferences.reduced_motion,
+            rune::Transition::offset(offset, 0.0),
+        );
+        transition.springs.exit = rune::Spring::NONE;
+        transition
+    } else {
+        rune::Transition::none()
+    };
     rune::col()
         .key("jobs-view")
         .w_full()
@@ -1533,7 +1499,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .on_press(|state: &mut State| state.confirm_job_action())
                     .build(kit, preferences, pointer_ref);
                 let cancel_button = ActionButton::new("Keep current job state")
-                    .finish(MetalFinish::Fractured)
+                    .finish(MetalFinish::Gunmetal)
                     .on_press(|state: &mut State| {
                         state.job_actions.confirmation = None;
                     })
@@ -3044,6 +3010,9 @@ fn jobs_tail(
 mod workflow_tests {
     use fleetworks_contracts::context::Permission;
     use rune::Env;
+    use rune::Key;
+    use rune::KeyEvent;
+    use rune::Mods;
     use rune::Runtime;
 
     use crate::app;
@@ -3059,7 +3028,8 @@ mod workflow_tests {
     use crate::configuration::ConfigurationAction;
     use crate::configuration::ConfigurationChange;
 
-    use super::TOOL_DESCRIPTION_LIMIT;
+    use super::AVATAR_DESCRIPTION_LIMIT;
+    use super::ROLE_EDITOR_BACK;
 
     const TOOL_NAME: &str = "Fixture News Intake and Source Verification Tool";
 
@@ -3165,7 +3135,7 @@ mod workflow_tests {
             let preview = displayed("tool-fixture-description");
             assert!(preview.starts_with("Find résumés"));
             assert!(preview.ends_with("..."));
-            assert!(preview.chars().count() <= TOOL_DESCRIPTION_LIMIT);
+            assert!(preview.chars().count() <= AVATAR_DESCRIPTION_LIMIT);
             assert_eq!(displayed("tool-other-description"), "Synthetic tool");
             assert!(runtime
                 .accessibility_json()
@@ -3250,14 +3220,13 @@ mod workflow_tests {
         assert_eq!(configuration_writes(&runtime, action), 1);
     }
 
-    #[test]
-    fn model_assignment_reviews_a_catalog_selection_and_ordered_fallbacks() {
+    fn model_assignment_fixture() -> State {
         let mut state = crate::tests::registered_fixture();
         state.page = Page::Models;
         state.backend.models = Load::Ready(
             serde_json::from_value(serde_json::json!({
                 "configuration_revision": 7,
-                "roles": ["brain_summary"],
+                "roles": ["brain_summary", "atlas_analyst", "atlas_evaluator", "recon_agent"],
                 "defaults": {"brain_summary": {
                     "provider": "local", "model": "model-a", "account": "saved",
                     "fallbacks": [
@@ -3274,7 +3243,78 @@ mod workflow_tests {
             }))
             .unwrap(),
         );
-        let mut runtime = render(state, (1280.0, 800.0));
+        state
+    }
+
+    #[test]
+    fn role_avatars_open_the_editor_and_restore_keyboard_focus() {
+        const TRIGGER: &str = "model-role-edit-brain_summary";
+        for (size, activate, dismiss) in [
+            ((640.0, 480.0), Key::Enter, Key::Enter),
+            ((1280.0, 800.0), Key::Text(" ".into()), Key::Escape),
+        ] {
+            let mut runtime = render(model_assignment_fixture(), size);
+            assert!(runtime.find("model-role-grid").is_some());
+            let grid = runtime.accessibility_json().to_string();
+            assert!(grid.contains("Edit assignment for atlas_analyst"));
+            assert!(grid.contains("local / saved · model-a"));
+
+            runtime.update(|_, tx| {
+                tx.scroll_into_view(TRIGGER);
+                tx.focus(TRIGGER, true);
+            });
+            runtime.frame(2.0 / 60.0);
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some(TRIGGER) && element.focused }));
+            runtime.key(KeyEvent {
+                key: activate,
+                mods: Mods::default(),
+            });
+            runtime.frame(3.0 / 60.0);
+            assert_eq!(runtime.state.configuration.role.text, "brain_summary");
+            assert!(runtime.find("model-role-grid").is_none());
+            assert!(runtime.find("model-primary-provider-trigger").is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(ROLE_EDITOR_BACK) && element.focused
+            }));
+
+            runtime.key(KeyEvent {
+                key: dismiss,
+                mods: Mods::default(),
+            });
+            runtime.frame(4.0 / 60.0);
+            assert!(runtime.state.configuration.role.text.is_empty());
+            assert!(runtime.find("model-role-grid").is_some());
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| { element.key.as_deref() == Some(TRIGGER) && element.focused }));
+            assert_eq!(
+                configuration_writes(&runtime, ConfigurationAction::ModelRole),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn unconfigured_role_shows_the_provider_picker_label() {
+        let mut runtime = render(model_assignment_fixture(), (640.0, 480.0));
+        runtime.update(|_, tx| tx.scroll_into_view("model-role-edit-recon_agent"));
+        runtime.frame(0.1);
+        click(&mut runtime, "model-role-edit-recon_agent");
+        assert!(runtime.elements().iter().any(|element| {
+            element
+                .path
+                .ends_with("model-primary-provider-trigger/value")
+                && element.text.as_deref() == Some("Provider")
+        }));
+    }
+
+    #[test]
+    fn model_assignment_reviews_a_catalog_selection_and_ordered_fallbacks() {
+        let mut runtime = render(model_assignment_fixture(), (1280.0, 800.0));
         let action = ConfigurationAction::ModelRole;
         click(&mut runtime, "model-role-edit-brain_summary");
         click(&mut runtime, "model-primary-model-trigger");
@@ -3307,7 +3347,7 @@ mod workflow_tests {
     }
 
     #[test]
-    fn model_provider_blank_review_preserves_the_key_until_explicit_clear() {
+    fn model_account_drafts_preserve_saved_keys_until_explicit_clear() {
         let mut state = crate::tests::registered_fixture();
         state.page = Page::Models;
         state.backend.profile = Load::Ready(ProfileSnapshot {
@@ -3325,18 +3365,19 @@ mod workflow_tests {
             setup_required: false,
             portable_schema_version: 4,
         });
+        state.edit_provider_account("synthetic-account");
+        state.preview_provider_account();
         let mut runtime = render(state, (1280.0, 800.0));
         let action = ConfigurationAction::ProviderAccount;
-        click(&mut runtime, "segment1");
-        click(&mut runtime, "account-key-edit-synthetic-account");
-        click(&mut runtime, "account-preview");
+        assert!(runtime.find("configuration-confirm").is_none());
         let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
         let ConfigurationChange::Account(change) = &confirmation.change else {
             panic!("provider account change")
         };
         assert!(change.api_key.is_none());
-        click(&mut runtime, "configuration-cancel");
-        click(&mut runtime, "account-clear-key");
+        runtime.state.configuration.preserve_account_key = false;
+        runtime.state.configuration_edited();
+        runtime.state.preview_provider_account();
         let confirmation = runtime.state.configuration.confirmation.as_ref().unwrap();
         let ConfigurationChange::Account(change) = &confirmation.change else {
             panic!("explicit provider key removal")
@@ -3345,7 +3386,7 @@ mod workflow_tests {
         assert_eq!(change.expected_revision, 2);
         assert!(change.api_key.as_deref() == Some(""));
         assert_eq!(configuration_writes(&runtime, action), 0);
-        click(&mut runtime, "configuration-confirm");
+        runtime.state.confirm_configuration();
         assert_eq!(configuration_writes(&runtime, action), 1);
     }
 }

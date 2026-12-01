@@ -1,4 +1,4 @@
-//! The cold-launch catalog and folder picker for the Embedded companion.
+//! The workstation catalog and folder picker for the Embedded companion.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use fleetworks_workstation::native::BackendKind;
 use fleetworks_workstation::native::ConnectionProfilesSnapshot;
+use fleetworks_workstation::native::GatewayProfile;
 use fleetworks_workstation::native::NativeContainer;
 use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
 use fleetworks_workstation::native::LOCAL_BACKEND_DIR;
@@ -62,13 +63,7 @@ impl State {
                 if profile.kind != BackendKind::Local {
                     continue;
                 }
-                let path = profile.local_state_dir.clone().unwrap_or_else(|| {
-                    let slug = profile
-                        .origin
-                        .strip_prefix("local://")
-                        .unwrap_or("embedded");
-                    self.embedded_folder_path(slug)
-                });
+                let path = self.embedded_profile_path(profile);
                 if path != default {
                     targets.push(EmbeddedTarget {
                         id: Some(profile.id.clone()),
@@ -79,6 +74,75 @@ impl State {
             }
         }
         targets
+    }
+
+    fn embedded_profile(&self, id: &str) -> Option<&GatewayProfile> {
+        let Load::Ready(catalog) = &self.connection_profiles.catalog else {
+            return None;
+        };
+        catalog
+            .profiles
+            .iter()
+            .find(|profile| profile.kind == BackendKind::Local && profile.id == id)
+    }
+
+    fn embedded_profile_path(&self, profile: &GatewayProfile) -> PathBuf {
+        profile.local_state_dir.clone().unwrap_or_else(|| {
+            let slug = profile
+                .origin
+                .strip_prefix("local://")
+                .unwrap_or("embedded");
+            self.embedded_folder_path(slug)
+        })
+    }
+
+    pub(crate) fn can_choose_embedded_target(&self, id: Option<&str>) -> bool {
+        (self.fixture || self.workspaces.container.is_some())
+            && !self.resource_save_pending()
+            && id.is_none_or(|id| self.embedded_profile(id).is_some())
+    }
+
+    pub(crate) fn embedded_target_is_active(&self, id: Option<&str>) -> bool {
+        if !self.is_local_backend() || !self.connected() {
+            return false;
+        }
+        let target_path = match id {
+            Some(id) => {
+                let Some(profile) = self.embedded_profile(id) else {
+                    return false;
+                };
+                self.embedded_profile_path(profile)
+            }
+            None => self.embedded_folder_path("embedded"),
+        };
+        self.local_backend.state_dir.as_deref().map_or_else(
+            || self.embedded_folder_path(&self.local_profile_slug()) == target_path,
+            |path| path == target_path,
+        )
+    }
+
+    pub(crate) fn validate_embedded_target(
+        &self,
+        id: Option<&str>,
+        attempt: Arc<()>,
+    ) -> Option<RequestTask> {
+        let container = self.workspaces.container.as_ref()?.clone();
+        let services = self.services.as_ref()?;
+        let (explicit_path, slug) = match id {
+            Some(id) => {
+                let profile = self.embedded_profile(id)?;
+                let slug = profile.origin.strip_prefix("local://")?;
+                (profile.local_state_dir.clone(), slug.to_owned())
+            }
+            None => (None, "embedded".into()),
+        };
+        services.validate_embedded_target(
+            container,
+            explicit_path,
+            slug,
+            id.map(str::to_owned),
+            attempt,
+        )
     }
 
     fn embedded_folder_path(&self, slug: &str) -> PathBuf {
@@ -240,25 +304,11 @@ impl State {
             || self.connection.status == ConnectionStatus::Connecting
             || self.connected()
             || self.local_backend.stopping
-            || (!self.fixture && self.workspaces.container.is_none())
+            || !self.can_choose_embedded_target(id)
         {
             return false;
         }
-        let profile = if let Some(id) = id {
-            let Load::Ready(catalog) = &self.connection_profiles.catalog else {
-                return false;
-            };
-            let Some(profile) = catalog
-                .profiles
-                .iter()
-                .find(|profile| profile.kind == BackendKind::Local && profile.id == id)
-            else {
-                return false;
-            };
-            Some(profile.clone())
-        } else {
-            None
-        };
+        let profile = id.and_then(|id| self.embedded_profile(id)).cloned();
         self.connection_profiles.initial_selection_applied = true;
         self.connection_profiles.operator_token_override = false;
         self.set_backend_kind(BackendKind::Local);
@@ -278,6 +328,30 @@ impl State {
 }
 
 impl GatewayEffects {
+    fn validate_embedded_target(
+        &self,
+        container: Arc<NativeContainer>,
+        explicit_path: Option<PathBuf>,
+        slug: String,
+        id: Option<String>,
+        attempt: Arc<()>,
+    ) -> Option<RequestTask> {
+        let ui = self.ui.get()?.clone();
+        let task = self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || match explicit_path {
+                Some(path) => container.validate_local_backend_state_dir(&path),
+                None => container.ensure_local_backend_state_dir(&slug),
+            })
+            .await
+            .map_err(|_| "The workstation folder check stopped. Try again.".to_owned())
+            .and_then(|result| result.map(|_| ()).map_err(|error| format!("{error:#}")));
+            ui.update(move |state, tx| {
+                state.complete_startup_folder_validation(id, &attempt, result, tx);
+            });
+        });
+        Some(RequestTask(task.abort_handle()))
+    }
+
     fn save_embedded_folder(
         &self,
         container: Arc<NativeContainer>,

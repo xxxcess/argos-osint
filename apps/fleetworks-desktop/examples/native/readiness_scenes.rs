@@ -257,7 +257,7 @@ fn seed_progress(state: &mut State, phase: &str, disabled_reason: &str) {
                 ReadinessCheckId::ActorCatalog,
                 ReadinessState::NotReady,
                 "database_seed_paused",
-                "The actor seed is paused. Resume or cancel it in Jobs & Logs.",
+                "The actor seed is paused. Resume or cancel it in Jobs.",
             )
         } else {
             check(

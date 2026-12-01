@@ -141,7 +141,7 @@ test("switching in another tab invalidates the old view and stale mutations rece
     }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Open Intel", exact: true }),
+    page.getByRole("button", { name: "Open Bulletin", exact: true }),
   ).toBeVisible();
   const previous = await (await page.request.get("/api/connect")).json();
   const second = await context.newPage();

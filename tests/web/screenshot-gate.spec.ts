@@ -226,7 +226,7 @@ for (const vp of VIEWPORTS) {
     await emulateTransparency(session, "no-preference");
     await page.goto("/");
     const launcher = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await expect(launcher).toBeVisible();
@@ -339,11 +339,15 @@ for (const vp of VIEWPORTS) {
     await page
       .getByRole("button", { name: "Background jobs", exact: true })
       .click();
-    await expect(menu).toHaveCSS("backdrop-filter", "none");
-    await expect(menu).toHaveCSS("background-color", "rgb(25, 33, 43)");
-    const jobMenuBounds = (await menu.boundingBox())!;
-    expect(jobMenuBounds.x).toBeGreaterThanOrEqual(0);
-    expect(jobMenuBounds.x + jobMenuBounds.width).toBeLessThanOrEqual(vp.width);
+    const jobs = page.getByRole("complementary", { name: "Background jobs" });
+    await expect(jobs).toHaveCSS("backdrop-filter", "none");
+    await expect(jobs).toHaveCSS("background-color", "rgb(25, 33, 43)");
+    const jobsBounds = (await jobs.boundingBox())!;
+    expect(jobsBounds.x).toBeGreaterThanOrEqual(0);
+    expect(jobsBounds.x + jobsBounds.width).toBeLessThanOrEqual(vp.width);
+    await page.screenshot({
+      path: `${CAPTURE}/${vp.name}-bulletin-opaque-jobs.png`,
+    });
     expect(
       await page.evaluate(
         () => document.documentElement.scrollWidth <= innerWidth,
@@ -360,7 +364,9 @@ for (const vp of VIEWPORTS) {
     const session = await page.context().newCDPSession(page);
     await emulateTransparency(session, "no-preference");
     await page.goto("/");
-    await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Open Bulletin", exact: true })
+      .click();
     await page
       .getByRole("button", { name: /^Open Focus Brief:/ })
       .first()
@@ -409,7 +415,9 @@ for (const vp of VIEWPORTS) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await mockApi(page);
     await page.goto("/");
-    await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Open Bulletin", exact: true })
+      .click();
     await page
       .getByRole("button", { name: /^Open Focus Brief:/ })
       .first()
@@ -472,7 +480,9 @@ for (const vp of VIEWPORTS) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await mockApi(page);
     await page.goto("/");
-    await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+    await page
+      .getByRole("button", { name: "Open Bulletin", exact: true })
+      .click();
     await page
       .getByRole("button", { name: /^Open Focus Brief:/ })
       .first()

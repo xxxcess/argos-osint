@@ -48,6 +48,7 @@ use fleetworks_contracts::qa_worker::QaContextUsage;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
 use fleetworks_workstation::native::BackendKind;
+use rune::Cx;
 use rune::El;
 use rune::Icon;
 use rune::Key;
@@ -60,6 +61,7 @@ use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 use rune_kit::ProgressCircle;
+use rune_kit::Switch;
 
 use crate::accessibility::ViewPreferences;
 use crate::assistant;
@@ -67,6 +69,7 @@ use crate::chat_ui;
 use crate::connection::GatewayEffects;
 use crate::connection::RequestTask;
 use crate::icons;
+use crate::inbox;
 use crate::material::{self, GlassSurface, MetalFinish};
 use crate::theme;
 use crate::theme::StatusTone;
@@ -862,12 +865,12 @@ impl State {
         }
     }
 
-    /// Open the synthetic Connection settings with QA availability details expanded.
+    /// Open the synthetic Computer settings with QA availability details expanded.
     #[doc(hidden)]
     pub fn fixture_show_gateway_qa_details(&mut self) {
         if self.fixture {
             self.inbox.close();
-            self.open_connection_settings();
+            self.open_computer_settings();
             self.inbox_qa.details_open = true;
         }
     }
@@ -1009,23 +1012,27 @@ impl State {
         self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
         if self.inbox.transcript_collapsed {
             self.inbox_qa.threads.returning = false;
-            self.refresh_collapsed_inbox_threads(tx);
+            self.refresh_inbox_thread_list(tx);
         } else {
-            let qa = &self.inbox_qa;
-            if self.inbox_threads_open() {
-                tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
-            } else if self.displayed_trace_open()
-                || self.displayed_sources_open()
-                || qa.explanation().is_some()
-            {
-                tx.scroll_to_y(crate::inbox::SCROLL, qa.disclosure_scroll_offset.get());
-            } else if self.inbox.transcript_at_bottom {
-                tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
-            } else {
-                tx.scroll_to_y(crate::inbox::SCROLL, qa.reply_scroll_offset.get());
-            }
+            self.restore_inbox_transcript_scroll(tx);
         }
         tx.focus(TRANSCRIPT_TOGGLE, tx.focus_visible());
+    }
+
+    pub(crate) fn restore_inbox_transcript_scroll(&self, tx: &mut Tx) {
+        let qa = &self.inbox_qa;
+        if self.inbox_threads_open() {
+            tx.scroll_to_y(threads::THREADS_SCROLL, qa.disclosure_scroll_offset.get());
+        } else if self.displayed_trace_open()
+            || self.displayed_sources_open()
+            || qa.explanation().is_some()
+        {
+            tx.scroll_to_y(inbox::SCROLL, qa.disclosure_scroll_offset.get());
+        } else if self.inbox.transcript_at_bottom {
+            tx.scroll_to_bottom_instant(inbox::SCROLL);
+        } else {
+            tx.scroll_to_y(inbox::SCROLL, qa.reply_scroll_offset.get());
+        }
     }
 
     fn displayed_sources_open(&self) -> bool {
@@ -1462,6 +1469,7 @@ impl State {
                 request_revision: self.inbox_qa.request_revision.wrapping_add(1),
                 ..InboxQa::default()
             };
+            self.inbox.clear_chat_popout();
             changed = true;
         }
         if self.inbox_qa.binding.is_none() && self.supports_inbox_qa() {
@@ -1569,11 +1577,12 @@ impl State {
         qa.detach();
         qa.retire();
         qa.settings_refresh_required = true;
+        self.inbox.clear_chat_popout();
         if !self.inbox.open {
             return;
         }
         if let Some(tx) = tx {
-            tx.focus("inbox-close", tx.focus_visible());
+            tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
         }
     }
 
@@ -2149,8 +2158,11 @@ fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
         )
 }
 
-pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
+pub(crate) fn settings_assistant_card(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
     let phase = phase_label(state);
     let problem = embedded_problem(state);
     let settings_message = match state.inbox_qa.status {
@@ -2165,7 +2177,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         ),
         (false, None) if settings_message.is_none() => Some(
             crate::ui_components::skeleton_text_value(
-                "Checking Brain",
+                "Checking Assistant",
                 52.0,
                 StatusTone::Info,
                 preferences,
@@ -2186,7 +2198,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         .transition(rune::Transition::none())
         .child(crate::ui_components::section_header(
             &icons::BRAIN,
-            "Brain",
+            "Assistant",
             None,
             badge,
             None,
@@ -2203,25 +2215,27 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
         .children(problem.as_ref().map(|_| problem_toggle(state, kit)));
     if let Some(settings) = state.inbox_qa_settings() {
         if can_manage {
-            let enable = !settings.enabled;
+            let checked = state.inbox_qa.pending_inference.unwrap_or(settings.enabled);
             actions = actions.child(
-                ActionButton::new(if enable { "Turn On" } else { "Turn Off" })
-                    .key(SETTINGS_CONTROL)
-                    .finish(if enable {
-                        MetalFinish::GoldCta
-                    } else {
-                        MetalFinish::Gunmetal
-                    })
+                Switch::new(checked)
+                    .label("Assistant")
+                    .hide_label()
+                    .standard()
                     .disabled(
                         state.inbox_qa.settings_change_pending()
+                            || state.inbox_qa.mutation_in_flight()
                             || settings.phase == QaPhase::Stopping,
                     )
-                    .on_press(move |state: &mut State| state.set_inbox_inference(enable))
-                    .build(kit, preferences, pointer),
+                    .on_toggle(move |state: &mut State| state.set_inbox_inference(!checked))
+                    .build(kit)
+                    .key(SETTINGS_CONTROL)
+                    .min_w(44.0)
+                    .min_h(32.0)
+                    .center(),
             );
         } else if !settings.enabled && problem.is_none() {
             content = content.child(hint(
-                "Ask an authorized workstation manager to turn on Brain.",
+                "Ask an authorized workstation manager to turn on Assistant.",
                 kit,
             ));
         }
@@ -2251,7 +2265,7 @@ pub(crate) fn settings_brain_card(state: &State, kit: &Kit, preferences: ViewPre
 
 const OPERATOR_NUDGE: &str = "Ask an authorized workstation manager to enable backend inference.";
 const UNAVAILABLE_NUDGE: &str =
-    "Embedded inference is unavailable. Check Connection settings for backend status.";
+    "Embedded inference is unavailable. Check the backend in Workstation Status.";
 
 fn model_phase(phase: QaPhase) -> (&'static str, StatusTone) {
     match phase {
@@ -2316,16 +2330,18 @@ fn answer_observations(findings: &[QaFinding], reply: &str, kit: &Kit) -> Option
         rune::col()
             .w_full()
             .min_w(0.0)
-            .gap(3.0)
+            .pt(6.0)
+            .gap(4.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
             .label("Workstation observations")
             .child(
                 rune::text("Workstation observations")
-                    .font(kit.ty.small_medium)
+                    .font(kit.ty.text_xsmall_medium)
                     .color(kit.c.text_muted),
             )
             .children(findings.iter().map(|finding| {
                 rune::text(finding.text.as_str())
-                    .font(kit.ty.small)
+                    .font(kit.ty.small.lh(16.0))
                     .color(kit.c.std_text)
                     .wrap_anywhere()
             }))
@@ -2405,24 +2421,29 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
         })
         .build(kit)
         .key(SOURCES_BACK);
-    let header = rune::row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .py(4.0)
-        .fill(theme::hex(theme::SURFACE_RAISED))
-        .radius(6.0)
-        .sticky_top(0.0)
-        .child(back)
-        .child(rune::spacer())
-        .child(
-            rune::text("Sources")
-                .role("heading")
-                .font(kit.ty.small_medium)
-                .color(kit.c.std_text)
-                .pr(8.0),
-        );
+    let header = material::glass(
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .px(6.0)
+            .py(4.0)
+            .radius(10.0)
+            .sticky_top(0.0)
+            .child(back)
+            .child(rune::spacer())
+            .child(
+                rune::text("Sources")
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.std_text)
+                    .pr(6.0),
+            ),
+        GlassSurface::Chrome,
+        preferences,
+    )
+    .backdrop_blur(0.0);
     let mut kinds = Vec::new();
     for finding in &turn.findings {
         if !kinds.contains(&finding.source.kind) {
@@ -2436,7 +2457,7 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
         .label("Source citations")
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(6.0)
         .child(header)
         .children(kinds.into_iter().map(|kind| {
             let label = citation_kind(kind);
@@ -2445,24 +2466,39 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                 .min_w(0.0)
                 .role("list")
                 .label(format!("{label} sources"))
-                .gap(8.0)
+                .gap(6.0)
                 .children(
                     turn.findings
                         .iter()
                         .enumerate()
                         .filter(|(_, finding)| finding.source.kind == kind)
-                        .map(|(index, finding)| {
-                            rune::col()
+                        .enumerate()
+                        .map(|(group_index, (index, finding))| {
+                            let item = rune::col()
                                 .key(format!("chat-citation-{turn_id}-{index}"))
                                 .role("listitem")
                                 .w_full()
                                 .min_w(0.0)
-                                .gap(3.0)
+                                .gap(2.0)
                                 .child(
-                                    rune::text(finding.label.as_str())
-                                        .font(kit.ty.small_medium)
-                                        .color(kit.c.std_text)
-                                        .wrap_anywhere(),
+                                    rune::row()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(6.0)
+                                        .flex_wrap()
+                                        .center_y()
+                                        .child(
+                                            rune::text(finding.label.as_str())
+                                                .font(kit.ty.small_medium)
+                                                .color(kit.c.std_text)
+                                                .wrap_anywhere(),
+                                        )
+                                        .child(
+                                            rune::text(finding.source.id.as_str())
+                                                .font(kit.ty.mono)
+                                                .color(kit.c.text_muted)
+                                                .wrap_anywhere(),
+                                        ),
                                 )
                                 .child(
                                     rune::text(finding.text.as_str())
@@ -2476,7 +2512,15 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                         .font(kit.ty.text_xsmall)
                                         .color(kit.c.text_muted)
                                         .wrap_anywhere(),
+                                );
+                            if group_index > 0 {
+                                item.pt(6.0).border_sides(
+                                    [1.0, 0.0, 0.0, 0.0],
+                                    theme::hex(theme::BORDER_SUBTLE),
                                 )
+                            } else {
+                                item
+                            }
                         }),
                 );
             material::glass_panel(
@@ -2484,13 +2528,13 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                     .key(format!("inbox-qa-sources-group-{label}"))
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
-                    .padding(10.0)
-                    .radius(8.0)
+                    .gap(6.0)
+                    .padding(8.0)
+                    .radius(10.0)
                     .child(
                         rune::text(label)
                             .role("heading")
-                            .font(kit.ty.small_medium)
+                            .font(kit.ty.text_xsmall_medium)
                             .color(kit.c.text_muted),
                     )
                     .child(findings),
@@ -2541,7 +2585,7 @@ fn thinking_trace_view(
     min_height: f32,
 ) -> El {
     const HEADER_HEIGHT: f32 = 36.0;
-    const GAP: f32 = 6.0;
+    const GAP: f32 = 8.0;
     let back = transcript_icon(&icons::ARROW_LEFT)
         .label("Back to transcript")
         .on_press_tx(|state: &mut State, tx| {
@@ -2549,38 +2593,49 @@ fn thinking_trace_view(
         })
         .build(kit)
         .key(TRACE_BACK);
-    let header = rune::row()
-        .w_full()
-        .h(HEADER_HEIGHT)
-        .min_h(HEADER_HEIGHT)
-        .center_y()
-        .gap(8.0)
-        .py(4.0)
-        .fill(theme::hex(theme::SURFACE_RAISED))
-        .radius(6.0)
-        .sticky_top(0.0)
-        .child(back)
-        .child(
-            rune::text("Thinking trace")
-                .role("heading")
-                .font(kit.ty.small_medium)
-                .color(kit.c.std_text)
-                .wrap(),
-        );
+    let header = material::glass(
+        rune::row()
+            .w_full()
+            .h(HEADER_HEIGHT)
+            .min_h(HEADER_HEIGHT)
+            .center_y()
+            .gap(8.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(10.0)
+            .sticky_top(0.0)
+            .child(back)
+            .child(
+                rune::text("Thinking trace")
+                    .role("heading")
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.std_text)
+                    .wrap(),
+            ),
+        GlassSurface::Chrome,
+        preferences,
+    )
+    .backdrop_blur(0.0);
     let body = rune::col()
         .w_full()
         .min_w(0.0)
         .min_h((min_height - HEADER_HEIGHT - GAP).max(0.0))
         .justify_center()
-        .px(8.0)
-        .py(6.0)
-        .child(
-            rune::text(trace.text.as_str())
-                .key("inbox-qa-trace-text")
-                .font(kit.ty.body)
-                .color(kit.c.std_text)
-                .wrap_anywhere(),
-        );
+        .child(material::glass_panel(
+            rune::col()
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .radius(10.0)
+                .child(
+                    rune::text(trace.text.as_str())
+                        .key("inbox-qa-trace-text")
+                        .font(kit.ty.body)
+                        .color(kit.c.std_text)
+                        .wrap_anywhere(),
+                ),
+            preferences,
+        ));
     transcript_slide(
         rune::col()
             .key(TRACE_CONTENT)
@@ -2603,13 +2658,14 @@ fn next_route_link(
     index: usize,
     enabled: bool,
     kit: &Kit,
+    preferences: ViewPreferences,
 ) -> El {
     let turn_id = turn_id.to_owned();
     let route_id = route.id.clone();
     let submit = move |state: &mut State, tx: &mut Tx| {
         state.submit_next_route(&turn_id, &route_id, tx);
     };
-    rune::row()
+    let link = rune::row()
         .key(format!("inbox-qa-next-{index}"))
         .role("link")
         .label(route.prompt.clone())
@@ -2617,11 +2673,11 @@ fn next_route_link(
         .disabled(!enabled)
         .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
         .hover(theme::hex(theme::SURFACE_ELEVATED))
-        .radius(6.0)
+        .radius(8.0)
         .min_w(0.0)
         .w_full()
-        .px(6.0)
-        .py(4.0)
+        .px(8.0)
+        .py(5.0)
         .on_press_tx(submit.clone())
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != Default::default() {
@@ -2644,10 +2700,11 @@ fn next_route_link(
                 .min_w(0.0)
                 .wrap_anywhere()
                 .a11y_hidden(),
-        )
+        );
+    material::glass_panel(link, preferences)
 }
 
-fn next_routes(state: &State, kit: &Kit) -> Option<El> {
+fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
     let turn = state.next_route_turn()?;
     let routes = turn.next_routes.as_ref()?;
     let enabled = state.can_send_inbox_qa();
@@ -2659,17 +2716,17 @@ fn next_routes(state: &State, kit: &Kit) -> Option<El> {
             .w_full()
             .min_w(0.0)
             .items_start()
-            .gap(4.0)
+            .gap(6.0)
             .child(
                 rune::text("Next")
-                    .font(kit.ty.small_medium)
+                    .font(kit.ty.text_xsmall_medium)
                     .color(kit.c.text_muted)
-                    .pt(4.0)
+                    .pt(5.0)
                     .a11y_hidden(),
             )
-            .child(rune::col().min_w(0.0).grow(1.0).gap(2.0).children(
+            .child(rune::col().min_w(0.0).grow(1.0).gap(4.0).children(
                 routes.iter().enumerate().map(|(index, route)| {
-                    next_route_link(&turn.turn_id, route, index, enabled, kit)
+                    next_route_link(&turn.turn_id, route, index, enabled, kit, preferences)
                 }),
             )),
     )
@@ -2753,6 +2810,138 @@ fn message_row(message: El, key: &str) -> El {
             .instant_changes()
             .transition(rune::Transition::none()),
     )
+}
+
+fn qa_turn_state_chip(state: &chat_ui::TurnState, kit: &Kit) -> Option<El> {
+    let (label, tone) = match state {
+        chat_ui::TurnState::Queued => ("Queued".to_owned(), StatusTone::Neutral),
+        chat_ui::TurnState::Running => ("Working".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Thinking => ("Thinking".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Writing => ("Writing".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Streaming => ("Draft · unverified".to_owned(), StatusTone::Info),
+        chat_ui::TurnState::Retrying { attempt } => {
+            (format!("Retrying, attempt {attempt}"), StatusTone::Warn)
+        }
+        chat_ui::TurnState::Final => return None,
+        chat_ui::TurnState::Stopped => ("Stopped".to_owned(), StatusTone::Neutral),
+        chat_ui::TurnState::Unavailable { reason } => ((*reason).to_owned(), StatusTone::Warn),
+        chat_ui::TurnState::Failed { reason } => (format!("Failed: {reason}"), StatusTone::Err),
+    };
+    Some(
+        rune::row()
+            .px(7.0)
+            .py(2.0)
+            .radius(999.0)
+            .fill(tone.bg())
+            .border(1.0, tone.border())
+            .child(rune::text(label).font(kit.ty.small).color(tone.fg()).wrap()),
+    )
+}
+
+fn qa_message_bubble(
+    message: &chat_ui::ChatMessage,
+    visible_owner: Option<chat_ui::Role>,
+    trailing_header: Option<El>,
+    trailing_state: Option<El>,
+    sources: Option<El>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let operator = message.role == chat_ui::Role::Operator;
+    let key = chat_ui::message_key(&message.id);
+    let state = qa_turn_state_chip(&message.state, kit)
+        .map(|chip| chip.key(format!("chat-state-{}", message.id)));
+    let state = match trailing_state {
+        Some(action) => Some(
+            rune::row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .children(state)
+                .child(rune::spacer())
+                .child(action),
+        ),
+        None => state,
+    };
+    let header = (visible_owner.is_some()
+        || message.timestamp.is_some()
+        || trailing_header.is_some())
+    .then(|| {
+        let header = rune::row()
+            .key(format!("{key}-header"))
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .children(visible_owner.map(|role| {
+                let name = match role {
+                    chat_ui::Role::Operator => "You",
+                    chat_ui::Role::Assistant => "Assistant",
+                };
+                rune::text(name)
+                    .font(kit.ty.small_medium)
+                    .color(theme::hex(theme::TEXT_MUTED))
+                    .a11y_hidden()
+            }))
+            .children(message.timestamp.as_deref().map(|time| {
+                rune::text(time)
+                    .key(format!("{key}-time"))
+                    .font(kit.ty.text_xsmall)
+                    .color(theme::hex(theme::TEXT_MUTED))
+            }));
+        if let Some(trailing) = trailing_header {
+            header.w_full().child(rune::spacer()).child(trailing)
+        } else {
+            header
+        }
+    });
+    let mut body = rune::col().w_full().gap(6.0).children(header);
+    if !message.text.is_empty() {
+        body = body.child(
+            rune::text(message.text.as_str())
+                .font(kit.ty.small.lh(16.0))
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .wrap_anywhere(),
+        );
+    }
+    let label = if message.text.is_empty() && !operator {
+        "Assistant status".to_owned()
+    } else if operator {
+        "You message".to_owned()
+    } else {
+        "Assistant message".to_owned()
+    };
+    let base = rune::col()
+        .key(key)
+        .label(label)
+        .shrink()
+        .max_w(assistant::DOCK_WIDTH * 0.86)
+        .px(10.0)
+        .py(6.0)
+        .radius(12.0)
+        .child(body.children(state).children(sources));
+    let surface = if operator {
+        let (fill, border) = if preferences.matte() {
+            (
+                theme::hex(theme::SELECTION_SURFACE),
+                theme::hex(theme::ACCENT_DEEP),
+            )
+        } else {
+            (
+                theme::hex(theme::SELECTION_SURFACE).alpha(0.86),
+                theme::hex(theme::ACCENT).alpha(0.38),
+            )
+        };
+        base.fill(fill).border(1.0, border)
+    } else {
+        material::glass_panel(base, preferences)
+    };
+    let row = rune::row().w_full();
+    if operator {
+        row.child(rune::spacer()).child(surface)
+    } else {
+        row.child(surface).child(rune::spacer())
+    }
 }
 
 fn history_arrow_slot(
@@ -3027,18 +3216,37 @@ fn conversation(
         .instant_changes()
         .transition(rune::Transition::none())
         .child(crate::inbox::enter_from_below(
-            message_row(chat_ui::bubble(&question, kit), QUESTION_ROW),
+            message_row(
+                qa_message_bubble(
+                    &question,
+                    Some(question.role),
+                    None,
+                    None,
+                    None,
+                    kit,
+                    preferences,
+                ),
+                QUESTION_ROW,
+            ),
             preferences,
         ))
         .child(crate::inbox::enter_from_below(
             message_row(
-                chat_ui::inbox_answer(&answer, observations, timing, recovery, kit),
+                qa_message_bubble(
+                    &answer,
+                    None,
+                    timing,
+                    recovery,
+                    observations,
+                    kit,
+                    preferences,
+                ),
                 ANSWER_ROW,
             )
             .live_region(live_region),
             preferences,
         ))
-        .children(next_routes(state, kit));
+        .children(next_routes(state, kit, preferences));
     // Admission and streaming keep the same request key as the queued draft.
     let turn = rune::col()
         .key(format!("inbox-qa-turn-{request_id}"))
@@ -3160,7 +3368,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
     let header = rune::row()
         .key(key)
         .w_full()
-        .min_h(32.0)
+        .min_h(36.0)
         .px(12.0)
         .gap(6.0)
         .center_y()
@@ -3200,7 +3408,7 @@ pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
             .role("region")
             .label("Collapsed Assistant transcript")
     } else {
-        header
+        header.border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
     }
 }
 
@@ -3267,6 +3475,7 @@ pub(crate) fn transcript_footer(
             .px(12.0)
             .gap(6.0)
             .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
             // Equal side slots center Thinking independently of Sources and context widths.
             .child(actions)
             .children(trace)
@@ -3416,7 +3625,7 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
                 .pl(8.0)
                 .pr(2.0)
                 .gap(6.0)
-                .radius(6.0)
+                .radius(8.0)
                 .child(
                     rune::icon(&icons::PAPERCLIP, 14.0)
                         .color(kit.c.icon_muted)
@@ -3507,7 +3716,7 @@ fn composer_availability(
     {
         "Preparing the selected Assistant generator…"
     } else {
-        "The selected Assistant generator is unavailable. Check Connection settings."
+        "The selected Assistant generator is unavailable. Check Settings → Computer."
     };
     hint(label, kit)
         .key("inbox-qa-generator-status")
@@ -3534,7 +3743,7 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     {
         Some("This registration does not have access to Inbox answers.")
     } else if state.can_manage_inbox_qa() {
-        Some("Enable backend inference in Connection settings to ask questions.")
+        Some("Turn on Assistant in Settings → Computer to ask questions.")
     } else {
         Some(OPERATOR_NUDGE)
     };
@@ -3551,16 +3760,25 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let mut content = rune::col().w_full().gap(7.0).child(status);
     if !state.connected() || state.can_manage_inbox_qa() {
         content = content.child(
-            ActionButton::new("Connection settings")
-                .key("inbox-qa-settings")
-                .finish(MetalFinish::Gunmetal)
-                .on_press_tx(|state: &mut State, tx| {
-                    state.close_inbox(tx);
-                    state.open_connection_settings();
-                    state.inbox_qa.next_settings_at = 0.0;
+            ActionButton::new(if state.connected() {
+                "Computer settings"
+            } else {
+                "Workstation setup"
+            })
+            .key("inbox-qa-settings")
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(|state: &mut State, tx| {
+                let return_focus = state.inbox_focus_return();
+                state.close_inbox(tx);
+                if state.connected() {
+                    state.open_computer_settings();
                     tx.focus("settings-section-title", true);
-                })
-                .build(kit, preferences, None),
+                } else {
+                    state.open_workstation_setup_from(Some(return_focus), tx);
+                }
+                state.inbox_qa.next_settings_at = 0.0;
+            })
+            .build(kit, preferences, None),
         );
     }
     footer_layer(content, preferences)
@@ -3577,6 +3795,231 @@ fn footer_layer(content: El, preferences: ViewPreferences) -> El {
         GlassSurface::Composer,
         preferences,
     )
+    .backdrop_blur(0.0)
+}
+
+pub(crate) fn assistant_tab_panel(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    wide: bool,
+) -> El {
+    if !state.inbox_qa_visible() {
+        let status_card = material::glass_panel(
+            rune::col()
+                .w_full()
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(6.0)
+                .radius(12.0)
+                .child(
+                    rune::text("Workstation Assistant")
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY)),
+                )
+                .child(
+                    rune::text(
+                        "Ask about workstation readiness, jobs, and local diagnostics once backend inference is active.",
+                    )
+                    .font(kit.ty.small)
+                    .color(theme::hex(theme::TEXT_MUTED))
+                    .wrap(),
+                ),
+            preferences,
+        );
+        let bottom = footer(state, kit, preferences);
+        let has_bottom = bottom.is_some();
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(
+                rune::col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .padding(12.0)
+                    .child(status_card),
+            )
+            .children(has_bottom.then(|| {
+                rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                    .w_full()
+                    .a11y_hidden()
+            }))
+            .children(bottom);
+    }
+
+    if wide {
+        let content = if state.supports_inbox_threads() {
+            threads::tab_thread_list(state, kit, preferences, true)
+        } else {
+            let subtitle = if let Some(turn) = state.displayed_inbox_qa_turn() {
+                turn.question.clone()
+            } else if state.inbox_generator_ready() {
+                "Open conversation".to_owned()
+            } else {
+                "Check Assistant status".to_owned()
+            };
+            let card = rune::row()
+                .key(inbox::WORKSTATION_QA_TRIGGER)
+                .role("button")
+                .label("Workstation QA")
+                .focusable(true)
+                .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
+                .hover(theme::hex(theme::SURFACE_ELEVATED))
+                .w_full()
+                .min_w(0.0)
+                .min_h(44.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(12.0)
+                .on_press_tx(|state: &mut State, tx| {
+                    state.inbox.transcript_collapsed = false;
+                    state.open_inbox_chat_popout(inbox::ChatPopoutOpener::WorkstationQa, tx);
+                    state.restore_inbox_transcript_scroll(tx);
+                })
+                .child(
+                    rune::icon(&icons::CHAT_THREADS, 14.0)
+                        .color(theme::hex(theme::ACCENT))
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .a11y_hidden()
+                        .child(
+                            rune::text("Workstation QA")
+                                .font(kit.ty.small_medium)
+                                .color(theme::hex(theme::TEXT_PRIMARY))
+                                .truncate(),
+                        )
+                        .child(
+                            rune::text(subtitle)
+                                .font(kit.ty.text_xsmall)
+                                .color(theme::hex(theme::TEXT_MUTED))
+                                .truncate(),
+                        ),
+                );
+            rune::col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .padding(12.0)
+                .child(material::glass_panel(card, preferences))
+        };
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(content);
+    }
+
+    if state.inbox_threads_open() {
+        return rune::col()
+            .key("inbox-assistant-tab")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(transcript_header(state, kit))
+            .child(threads::tab_thread_list(state, kit, preferences, false));
+    }
+
+    const PADDING: f32 = 12.0;
+    let reply_min_height = cx
+        .layout_with(crate::inbox::SCROLL, |rect| {
+            (rect[3] - 2.0 * PADDING).max(0.0)
+        })
+        .unwrap_or(0.0);
+    let chat = exchange(state, kit, preferences, reply_min_height);
+    let bottom = footer(state, kit, preferences);
+    let has_bottom = bottom.is_some();
+    rune::col()
+        .key("inbox-assistant-tab")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(transcript_header(state, kit))
+        .child(transcript_scroll(state, chat, PADDING))
+        .children(transcript_footer(state, kit, preferences))
+        .children(has_bottom.then(|| {
+            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                .w_full()
+                .a11y_hidden()
+        }))
+        .children(bottom)
+}
+
+pub(crate) fn chat_popout(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let title = if state.supports_inbox_threads() && !state.inbox_qa.threads.title.trim().is_empty()
+    {
+        state.inbox_qa.threads.title.clone()
+    } else {
+        "Workstation QA".to_owned()
+    };
+    let header = rune::row()
+        .key("inbox-chat-popout-header")
+        .w_full()
+        .min_h(36.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .child(
+            rune::text(title.clone())
+                .role("heading")
+                .label(title)
+                .font(kit.ty.small_medium)
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            IconButton::new(kit.glyph.close)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Close Assistant chat")
+                .on_press_tx(State::close_inbox_chat_popout)
+                .build(kit)
+                .key(inbox::CHAT_POPOUT_CLOSE),
+        );
+    const PADDING: f32 = 10.0;
+    let reply_min_height = cx
+        .layout_with(crate::inbox::SCROLL, |rect| {
+            (rect[3] - 2.0 * PADDING).max(0.0)
+        })
+        .unwrap_or(0.0);
+    let chat = exchange(state, kit, preferences, reply_min_height);
+    let bottom = footer(state, kit, preferences);
+    let has_bottom = bottom.is_some();
+    rune::col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(header)
+        .child(transcript_scroll(state, chat, PADDING))
+        .children(transcript_footer(state, kit, preferences))
+        .children(has_bottom.then(|| {
+            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                .w_full()
+                .a11y_hidden()
+        }))
+        .children(bottom.map(|footer| footer.corners([0.0, 0.0, 16.0, 16.0])))
 }
 
 #[cfg(test)]
@@ -4066,6 +4509,19 @@ mod tests {
                 .sum::<usize>()
     }
 
+    fn accessibility_node_with_key<'a>(
+        node: &'a serde_json::Value,
+        key: &str,
+    ) -> Option<&'a serde_json::Value> {
+        if node["key"] == key {
+            return Some(node);
+        }
+        node["children"]
+            .as_array()?
+            .iter()
+            .find_map(|child| accessibility_node_with_key(child, key))
+    }
+
     #[test]
     fn empty_transcript_keeps_notifications_and_composer_without_an_assistant_message() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -4412,23 +4868,71 @@ mod tests {
     }
 
     #[test]
-    fn connection_brain_card_keeps_the_enable_control_and_omits_model_names() {
+    fn disconnected_inbox_opens_guided_workstation_setup() {
+        const ACTION: &str = "inbox-qa-settings";
         let mut runtime = active_drawer((640.0, 480.0));
-        runtime.update(|state, tx| {
+        runtime.on_key = crate::app::spec().on_key;
+        runtime.update(|state, _| {
+            state.connection.status = crate::connection::ConnectionStatus::Disconnected;
+        });
+        runtime.frame(0.5);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(ACTION)
+                && element.label.as_deref() == Some("Workstation setup")
+        }));
+        press_disclosure(&mut runtime, ACTION, 0.5);
+        assert!(runtime.state.startup.active());
+        assert!(!runtime.state.connection_setup_active());
+        assert!(!runtime.state.settings_open);
+        assert!(!runtime.state.inbox.open);
+        assert!(runtime.find("startup-distributed").is_some());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some("startup-local") && element.focused }));
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.6);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("inbox-toggle")
+                && element.focused
+                && element.rect == element.visible
+        }));
+    }
+
+    #[test]
+    fn computer_assistant_switch_reports_checked_and_pending_states() {
+        let assert_switch = |runtime: &Runtime<State>, checked, disabled| {
+            let tree = runtime.accessibility_json();
+            let switch = accessibility_node_with_key(&tree, SETTINGS_CONTROL)
+                .expect("Assistant switch in Computer settings");
+            assert_eq!(switch["role"], "switch");
+            assert_eq!(switch["name"], "Assistant");
+            let states = switch["states"].as_array().expect("switch state");
+            assert!(states
+                .iter()
+                .any(|state| state == if checked { "checked" } else { "unchecked" }));
+            assert_eq!(states.iter().any(|state| state == "disabled"), disabled);
+        };
+        let mut runtime = active_drawer((640.0, 480.0));
+        runtime.update(|state, _| {
             state.inbox.close();
-            state.open_connection_settings();
+            state.open_workstation_settings();
             state.seed_inbox_qa_fixture(
                 model_settings(QaGeneratorPreference::Gpt2Small, 2, 2),
                 None,
             );
-            tx.scroll_into_view(SETTINGS_CONTROL);
         });
         runtime.frame(1.0);
+        assert!(runtime.find(SETTINGS_CONTROL).is_none());
+        press_disclosure(&mut runtime, "settings-category-resources", 1.5);
         let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains(r#""name":"Compute""#));
-        assert!(tree.contains(r#""name":"Brain""#));
+        assert!(tree.contains(r#""name":"Computer""#));
         assert!(!tree.contains("GPT-2"));
-        assert!(runtime.find(SETTINGS_CONTROL).is_some());
+        assert_switch(&runtime, true, false);
         assert!(runtime.find("settings-category-assistant").is_none());
         assert!(!tree.contains("Platform qualification"));
 
@@ -4438,8 +4942,7 @@ mod tests {
                 .apply_settings(QaSettings::new(false, QaPhase::Off, 3, 3, true), 2.5);
         });
         runtime.frame(2.5);
-        assert!(runtime.find(SETTINGS_CONTROL).is_some());
-        assert!(runtime.accessibility_json().to_string().contains("Turn On"));
+        assert_switch(&runtime, false, false);
 
         runtime.update(|state, _| state.inbox_qa.pending_inference = Some(true));
         runtime.frame(2.75);
@@ -4448,11 +4951,16 @@ mod tests {
             element.key.as_deref() == Some(SETTINGS_STATUS)
                 && element.label.as_deref() == Some("Starting")
         }));
-        assert!(elements.iter().any(|element| {
-            element.key.as_deref() == Some(SETTINGS_CONTROL)
-                && element.label.as_deref() == Some("Turn On")
-                && !element.focusable
-        }));
+        assert_switch(&runtime, true, true);
+
+        runtime.update(|state, _| {
+            state.inbox_qa.pending_inference = None;
+            state
+                .inbox_qa
+                .apply_settings(QaSettings::new(false, QaPhase::Off, 4, 4, false), 2.9);
+        });
+        runtime.frame(2.9);
+        assert!(runtime.find(SETTINGS_CONTROL).is_none());
 
         runtime.update(|state, _| {
             state.backend_kind = BackendKind::Remote;
@@ -5477,7 +5985,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_settings_discloses_the_embedded_host_prerequisite() {
+    fn computer_settings_discloses_the_embedded_host_prerequisite() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = active_drawer(size);
             runtime.update(|state, _| {
@@ -5486,13 +5994,13 @@ mod tests {
                 settings.availability_reason = Some(QaAvailabilityReason::SandboxUnsupported);
                 state.inbox_qa.apply_settings(settings, 1.0);
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
             });
             runtime.frame(1.0);
             runtime.frame(1.25);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Embedded inference isn’t supported on this host"));
-            assert!(tree.contains("Turn Off"));
+            assert!(runtime.find(SETTINGS_CONTROL).is_some());
             assert!(!tree.contains("Landlock"));
 
             press_disclosure(&mut runtime, DETAILS_TOGGLE, 1.5);
@@ -5505,7 +6013,7 @@ mod tests {
     }
 
     #[test]
-    fn connection_pack_failure_replaces_verification_on_the_first_frame() {
+    fn computer_pack_failure_replaces_verification_on_the_first_frame() {
         const VERIFYING: &str = "Verifying Assistant files";
         const PACK_FAILURE: &str = "Assistant files could not be verified";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -5518,7 +6026,7 @@ mod tests {
                     .unwrap()
                     .reduced_motion = false;
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
                 let mut settings = QaSettings::new(true, QaPhase::Starting, 2, 1, true);
                 settings.startup_stage = Some(QaStartupStage::VerifyingPack);
                 state.inbox_qa.apply_settings(settings, 1.0);
@@ -5553,13 +6061,13 @@ mod tests {
             let mut controls = elements
                 .iter()
                 .filter(|el| el.key.as_deref() == Some(SETTINGS_CONTROL));
-            let turn_off = controls.next().expect("Turn Off remains available");
+            let switch = controls.next().expect("Assistant switch remains available");
             assert!(
                 controls.next().is_none(),
-                "Turn Off still has an outgoing duplicate"
+                "Assistant switch still has an outgoing duplicate"
             );
-            assert!(!turn_off.exiting && turn_off.focused && turn_off.focus_visible);
-            assert_eq!(turn_off.label.as_deref(), Some("Turn Off"));
+            assert!(!switch.exiting && switch.focused && switch.focus_visible);
+            assert_eq!(switch.label.as_deref(), Some("Assistant"));
 
             runtime.update(|_, tx| {
                 tx.scroll_into_view(DETAILS_TOGGLE);
@@ -5572,31 +6080,26 @@ mod tests {
             });
             runtime.frame(0.0);
             let (card, _) = runtime.presented(SETTINGS_CARD).unwrap();
-            let [error, details_button, turn_off, details] =
+            let [error, details_button, switch, details] =
                 [SETTINGS_ERROR, DETAILS_TOGGLE, SETTINGS_CONTROL, DETAILS]
                     .map(|key| runtime.presented(key).unwrap().0);
             assert!(error[1] + error[3] <= details_button[1] + 0.5);
             assert!(
-                details_button[0] + details_button[2] <= turn_off[0] + 0.5
-                    || details_button[1] + details_button[3] <= turn_off[1] + 0.5
+                details_button[0] + details_button[2] <= switch[0] + 0.5
+                    || details_button[1] + details_button[3] <= switch[1] + 0.5
             );
-            assert!(turn_off[1] + turn_off[3] <= details[1] + 0.5);
-            for rect in [error, details_button, turn_off, details] {
+            assert!(switch[1] + switch[3] <= details[1] + 0.5);
+            for rect in [error, details_button, switch, details] {
                 assert!(
                     rect[1] >= card[1] - 0.5 && rect[1] + rect[3] <= card[1] + card[3] + 0.5,
                     "element {rect:?} clipped by inference card {card:?} at {size:?}"
                 );
             }
 
-            runtime.update(|_, tx| tx.scroll_to_bottom_instant("settings-scroll"));
+            runtime.update(|_, tx| tx.scroll_into_view(DETAILS));
             runtime.frame(0.5);
             let elements = runtime.elements();
-            for key in [
-                "settings-compute-heading",
-                DETAILS_TOGGLE,
-                SETTINGS_CONTROL,
-                DETAILS,
-            ] {
+            for key in [SETTINGS_ERROR, DETAILS_TOGGLE, SETTINGS_CONTROL, DETAILS] {
                 let element = elements
                     .iter()
                     .find(|element| element.key.as_deref() == Some(key))
@@ -5606,19 +6109,19 @@ mod tests {
                     "{key} is clipped after scrolling at {size:?}"
                 );
             }
-            let (embedded, _) = runtime.presented("embedded-connection-settings").unwrap();
-            let (brain, _) = runtime.presented(SETTINGS_CARD).unwrap();
+            let (resources, _) = runtime.presented("settings-computer-resources").unwrap();
+            let (assistant, _) = runtime.presented(SETTINGS_CARD).unwrap();
             for edge in [0, 2] {
                 assert!(
-                    (embedded[edge] - brain[edge]).abs() <= 0.5,
-                    "Embedded and Brain card edges are misaligned at {size:?}"
+                    (resources[edge] - assistant[edge]).abs() <= 0.5,
+                    "Computer resource and Assistant card edges are misaligned at {size:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn embedded_startup_stages_appear_in_the_inbox_footer_and_connection_settings() {
+    fn embedded_startup_stages_appear_in_the_inbox_footer_and_computer_settings() {
         let stages = [
             (
                 QaPhase::Starting,
@@ -5666,7 +6169,7 @@ mod tests {
 
         runtime.update(|state, _| {
             state.inbox.close();
-            state.open_connection_settings();
+            state.open_computer_settings();
         });
         runtime.frame(5.0);
         runtime.frame(5.25);
@@ -6097,7 +6600,7 @@ mod tests {
             receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(429))));
             runtime.update(|state, tx| {
                 state.inbox.close();
-                state.open_connection_settings();
+                state.open_computer_settings();
                 tx.scroll_into_view(SETTINGS_CONTROL);
             });
             runtime.frame(2.0);
@@ -6913,5 +7416,173 @@ mod tests {
         assert!(state.inbox_qa.draft.text.is_empty());
         assert!(state.inbox_qa.latest.is_none());
         assert!(!state.inbox_qa_visible());
+    }
+
+    #[test]
+    fn shared_chat_ui_inbox_answer_helper_builds_without_panicking() {
+        let kit = theme::kit();
+        let message = chat_ui::ChatMessage {
+            id: "inbox-qa-answer".into(),
+            role: chat_ui::Role::Assistant,
+            timestamp: Some("10:00 AM".into()),
+            state: chat_ui::TurnState::Final,
+            text: "Ready".into(),
+            citations: Vec::new(),
+        };
+        let _ = chat_ui::inbox_answer(&message, None, None, None, &kit);
+    }
+
+    fn popout_key(runtime: &mut Runtime<State>, key: Key, now: f64) {
+        runtime.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        runtime.frame(now);
+    }
+
+    fn assert_popout_focus(runtime: &Runtime<State>, key: &str) {
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.focused && !element.exiting
+            }),
+            "expected keyboard focus on {key}"
+        );
+    }
+
+    #[test]
+    fn wide_assistant_tab_restores_focus_after_keyboard_close_and_escape() {
+        const OPENER: &str = "inbox-qa-thread-job-fixture-popout-job";
+        const SERVICES_TAB: &str = "inbox-tab-services";
+        let mut runtime = qa_drawer((1440.0, 800.0), Some(turn(QaTurnState::Answered, 2)));
+        runtime.on_key = crate::app::spec().on_key;
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "fixture-popout-job".into())
+            .expect("fixture job");
+        let scope = QaThreadScope::Source { source };
+        let mut thread_turn = turn(QaTurnState::Answered, 2);
+        thread_turn.thread = Some(scope.clone());
+        thread_turn.reply = Some(
+            "The actor catalog seed job is running. It has processed 250 of 1,000 actor rows."
+                .into(),
+        );
+        thread_turn.response_time_ms = Some(1_625);
+        runtime.update(|state, _| {
+            state.seed_inbox_threads_fixture(
+                vec![fleetworks_contracts::chat::QaThread::new(
+                    scope.clone(),
+                    "Seed Ingestion".into(),
+                    1,
+                )],
+                vec![thread_turn],
+                QaThreadScope::General,
+            );
+        });
+        runtime.frame(0.75);
+
+        press_disclosure(&mut runtime, "inbox-tab-assistant", 1.0);
+        assert!(runtime.find("inbox-assistant-tab").is_some());
+        assert!(runtime.find("inbox-qa-threads").is_some());
+
+        press_disclosure(&mut runtime, OPENER, 1.5);
+        assert!(runtime.find("inbox-scrim").is_none());
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
+        let (popout, _) = runtime
+            .presented("inbox-chat-popout")
+            .expect("side-docked chat popout should mount");
+        let (scroll, _) = runtime
+            .presented(crate::inbox::SCROLL)
+            .expect("transcript scroll should mount inside popout");
+        let (composer, _) = runtime
+            .presented(COMPOSER)
+            .expect("composer should mount inside popout");
+        let scroll_count = runtime
+            .elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(crate::inbox::SCROLL))
+            .count();
+        let composer_count = runtime
+            .elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(COMPOSER))
+            .count();
+        assert_eq!(scroll_count, 1);
+        assert_eq!(composer_count, 1);
+        let inside = |child: [f32; 4], parent: [f32; 4]| {
+            child[0] >= parent[0] - 1.0
+                && child[1] >= parent[1] - 1.0
+                && child[0] + child[2] <= parent[0] + parent[2] + 1.0
+                && child[1] + child[3] <= parent[1] + parent[3] + 1.0
+        };
+        assert!(inside(scroll, popout));
+        assert!(inside(composer, popout));
+        let (answer, _) = runtime
+            .presented("chat-message-inbox-qa-answer")
+            .expect("answer bubble should mount inside popout");
+        assert!(
+            inside(answer, scroll),
+            "the reply exceeds the narrower side transcript: {answer:?} vs {scroll:?}",
+        );
+
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.0);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.state.inbox.open);
+        assert_popout_focus(&runtime, OPENER);
+
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.25);
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
+        popout_key(&mut runtime, Key::Escape, 2.5);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert_popout_focus(&runtime, OPENER);
+
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.75);
+        press_disclosure(&mut runtime, SERVICES_TAB, 3.0);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        popout_key(&mut runtime, Key::Escape, 3.5);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.state.inbox.open);
+        assert_popout_focus(&runtime, SERVICES_TAB);
+    }
+
+    #[test]
+    fn compact_resize_keeps_inline_chat_and_retires_the_popout() {
+        const WIDE: (f32, f32) = (1180.0, 800.0);
+        const COMPACT: (f32, f32) = (640.0, 480.0);
+        const DRAFT: &str = "Retain this follow-up across resize";
+        let mut runtime = qa_drawer(WIDE, Some(turn(QaTurnState::Answered, 2)));
+        runtime.on_key = crate::app::spec().on_key;
+        press_disclosure(&mut runtime, "inbox-tab-assistant", 1.0);
+        press_disclosure(&mut runtime, inbox::WORKSTATION_QA_TRIGGER, 1.5);
+        assert_popout_focus(&runtime, inbox::CHAT_POPOUT_CLOSE);
+        popout_key(&mut runtime, Key::Escape, 2.0);
+        assert_popout_focus(&runtime, inbox::WORKSTATION_QA_TRIGGER);
+        popout_key(&mut runtime, Key::Text(" ".into()), 2.25);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        runtime.update(|_, tx| tx.focus(COMPOSER, true));
+        runtime.frame(2.5);
+        popout_key(&mut runtime, Key::Text(DRAFT.into()), 2.75);
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(COMPACT, 1.0);
+        runtime.frame(3.0);
+        runtime.frame(3.25);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.find(COMPOSER).is_some());
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(WIDE, 1.0);
+        runtime.frame(3.5);
+        runtime.frame(3.75);
+        assert!(runtime.find("inbox-chat-popout").is_none());
+        assert!(runtime.find(inbox::WORKSTATION_QA_TRIGGER).is_some());
+        press_disclosure(&mut runtime, inbox::WORKSTATION_QA_TRIGGER, 4.0);
+        assert!(runtime.find("inbox-chat-popout").is_some());
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+
+        runtime.set_viewport(COMPACT, 1.0);
+        runtime.frame(4.5);
+        runtime.frame(4.75);
+        popout_key(&mut runtime, Key::Escape, 5.0);
+        assert!(!runtime.state.inbox.open);
+        assert_popout_focus(&runtime, "inbox-toggle");
+        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
     }
 }

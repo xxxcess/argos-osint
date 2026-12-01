@@ -14,12 +14,6 @@ use crate::connection::RequestTask;
 const PAGE_SIZE: u16 = 10;
 const MAX_ROWS: usize = 480;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SearchCategory {
-    Actors,
-    Articles,
-}
-
 #[derive(Default)]
 pub(crate) struct ActorCatalog {
     pub(crate) rows: Vec<ActorSearchHit>,
@@ -51,7 +45,7 @@ impl State {
     pub(crate) fn load_actor_catalog(&mut self) {
         let list = &mut self.actor_catalog;
         if self.page != Page::Brain
-            || self.search_category != Some(SearchCategory::Actors)
+            || !self.actor_catalog_open
             || list.busy
             || list.at_limit()
             || (!list.rows.is_empty() && list.next.is_none())
@@ -181,7 +175,7 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.search_category, Some(SearchCategory::Actors));
+        assert!(runtime.state.actor_catalog_open);
         assert!(runtime.find("search-landing-bar").is_none());
         assert!(runtime.state.actor_catalog.busy);
         runtime

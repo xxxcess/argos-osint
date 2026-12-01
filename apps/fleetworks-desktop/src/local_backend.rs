@@ -302,6 +302,7 @@ pub struct LocalBackendState {
     pub shutdown_message: Option<String>,
     pub pipe_closed_error: Option<String>,
     pub stderr_excerpt: Option<String>,
+    assistant_settings_warning: Option<String>,
     pub stopping: bool,
 }
 
@@ -312,6 +313,26 @@ impl LocalBackendState {
         self.session
             .as_ref()
             .is_some_and(|process| !process.is_closed())
+    }
+
+    /// Latest recognized Assistant settings storage warning in the companion's bounded stderr.
+    pub(crate) fn refresh_assistant_settings_diagnostic(&mut self) {
+        let diagnostic = if let Some(process) = &self.session {
+            let stderr = process.ipc().captured_stderr();
+            let text = strip_terminal_escapes(&String::from_utf8_lossy(&stderr));
+            parse_assistant_settings_diagnostic(&text)
+        } else {
+            self.stderr_excerpt
+                .as_deref()
+                .and_then(parse_assistant_settings_diagnostic)
+        };
+        if let Some(diagnostic) = diagnostic {
+            self.assistant_settings_warning = Some(diagnostic);
+        }
+    }
+
+    pub(crate) fn assistant_settings_diagnostic(&self) -> Option<&str> {
+        self.assistant_settings_warning.as_deref()
     }
 
     /// Refresh companion binary discovery status from `--local-backend-bin`, env, or exe sibling.
@@ -328,6 +349,7 @@ impl LocalBackendState {
         self.pressure_paused = None;
         self.pipe_closed_error = None;
         self.stderr_excerpt = None;
+        self.assistant_settings_warning = None;
         self.shutdown_message = None;
     }
 }
@@ -624,6 +646,60 @@ pub fn sanitize_stderr_excerpt(bytes: &[u8]) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn parse_assistant_settings_diagnostic(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|line| {
+        let line = line.trim_start();
+        let warning = line.strip_prefix("WARN ").or_else(|| {
+            let (timestamp, entry) = line.split_once(' ')?;
+            if !timestamp.ends_with('Z') {
+                return None;
+            }
+            entry.trim_start().strip_prefix("WARN ")
+        })?;
+        let fields =
+            warning.strip_prefix("argos_osint_api::inbox_qa: Inbox settings storage error ")?;
+        let mut fields = fields.split_ascii_whitespace();
+        let stage = fields
+            .next()?
+            .strip_prefix("qa_settings_stage=\"")?
+            .strip_suffix('"')?;
+        let stage = match stage {
+            stage @ ("write_setting" | "observe_stopping") => stage,
+            _ => return None,
+        };
+        // The backend classifies transaction failures and falls back to SurrealDB kind names.
+        let error = fields
+            .next()?
+            .strip_prefix("qa_settings_error=\"")?
+            .strip_suffix('"')?;
+        let error = match error {
+            error @ ("contention"
+            | "transaction_abort"
+            | "publisher_stopped"
+            | "publisher_dropped"
+            | "transaction_conflict"
+            | "query_timeout"
+            | "query_cancelled"
+            | "query_not_executed"
+            | "Validation"
+            | "Configuration"
+            | "Query"
+            | "Serialization"
+            | "NotAllowed"
+            | "NotFound"
+            | "AlreadyExists"
+            | "Connection"
+            | "Thrown"
+            | "Internal"
+            | "Context") => error,
+            _ => return None,
+        };
+        Some(format!(
+            "qa_settings_stage={stage} · qa_settings_error={error}"
+        ))
+    })
 }
 
 #[cfg(test)]

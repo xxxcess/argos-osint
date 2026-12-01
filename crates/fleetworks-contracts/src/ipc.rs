@@ -2303,11 +2303,9 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let mut guard = buffer.lock().expect("stderr buffer lock");
-                if guard.len() < MAX_IPC_STDERR_BYTES {
-                    let remaining = MAX_IPC_STDERR_BYTES - guard.len();
-                    let keep = n.min(remaining);
-                    guard.extend_from_slice(&chunk[..keep]);
-                }
+                let discard = (guard.len() + n).saturating_sub(MAX_IPC_STDERR_BYTES);
+                drop(guard.drain(..discard));
+                guard.extend_from_slice(&chunk[..n]);
             }
         }
     }
@@ -2884,16 +2882,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stderr_capture_never_buffers_beyond_limit() {
+    async fn stderr_capture_keeps_the_latest_bytes_within_the_limit() {
         let (mut w, r) = tokio::io::duplex(4096);
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn(drain_bounded_stderr(r, Arc::clone(&buffer)));
-        let total = MAX_IPC_STDERR_BYTES + 16 * 1024;
-        let payload = vec![b'e'; total];
+        let mut payload = vec![b'e'; MAX_IPC_STDERR_BYTES + 16 * 1024];
+        payload.extend_from_slice(b"late settings diagnostic\n");
         w.write_all(&payload).await.unwrap();
         drop(w);
         task.await.unwrap();
-        assert_eq!(buffer.lock().unwrap().len(), MAX_IPC_STDERR_BYTES);
+        let captured = buffer.lock().unwrap();
+        assert_eq!(
+            &captured[..],
+            &payload[payload.len() - MAX_IPC_STDERR_BYTES..]
+        );
     }
 
     #[test]

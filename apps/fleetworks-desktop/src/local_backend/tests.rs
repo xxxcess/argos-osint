@@ -659,3 +659,50 @@ fn stderr_excerpts_show_no_escape_fragments_and_stay_bounded() {
     // Invalid UTF-8 is replaced, not shown as raw bytes.
     assert!(sanitize_stderr_excerpt(b"bad \xff\xfe bytes").contains("bad"));
 }
+
+#[test]
+fn assistant_settings_diagnostic_shows_only_the_latest_pair_of_codes() {
+    let stderr = concat!(
+        "2026-12-01T18:34:56.123456Z  WARN argos_osint_api::inbox_qa: Inbox settings storage error ",
+        "qa_settings_stage=\"observe_stopping\" qa_settings_error=\"Query\"\n",
+        "\x1b[2m2026-12-01T18:35:01.000000Z\x1b[0m \x1b[33m WARN\x1b[0m ",
+        "\x1b[2margos_osint_api::inbox_qa\x1b[0m: Inbox settings storage error ",
+        "qa_settings_stage=\"write_setting\" qa_settings_error=\"contention\" extra=/private/data\n",
+        " WARN another_service: unrelated diagnostic /private/extra\n",
+    );
+    let mut local = LocalBackendState {
+        stderr_excerpt: Some(sanitize_stderr_excerpt(stderr.as_bytes())),
+        ..Default::default()
+    };
+    local.refresh_assistant_settings_diagnostic();
+
+    assert_eq!(
+        local.assistant_settings_diagnostic(),
+        Some("qa_settings_stage=write_setting · qa_settings_error=contention")
+    );
+    local.clear_runtime_notices();
+    assert_eq!(local.assistant_settings_diagnostic(), None);
+}
+
+#[test]
+fn assistant_settings_diagnostic_ignores_unknown_codes_and_unrelated_logs() {
+    const MESSAGE: &str = "argos_osint_api::inbox_qa: Inbox settings storage error";
+    let stderr = format!(
+        r#"
+WARN {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="/private/path"
+WARN {MESSAGE} qa_settings_stage="/private/path" qa_settings_error="Query"
+WARN {MESSAGE} qa_settings_stage="write_setting" detail="qa_settings_error=Query"
+INFO {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="contention"
+2026-12-01T18:35:02Z ERROR other::logs: quoted WARN {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="Query"
+WARN argos_osint_api::other: Inbox settings storage error qa_settings_stage="write_setting" qa_settings_error="Query"
+WARN argos_osint_api::inbox_qa: Other storage warning qa_settings_stage="write_setting" qa_settings_error="Query"
+"#
+    );
+    let mut local = LocalBackendState {
+        stderr_excerpt: Some(sanitize_stderr_excerpt(stderr.as_bytes())),
+        ..Default::default()
+    };
+    local.refresh_assistant_settings_diagnostic();
+
+    assert_eq!(local.assistant_settings_diagnostic(), None);
+}

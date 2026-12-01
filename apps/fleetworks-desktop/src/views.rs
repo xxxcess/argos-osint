@@ -281,13 +281,39 @@ fn local_capability_warnings(
     })
 }
 
+fn assistant_settings_warning(
+    state: &State,
+    preferences: crate::accessibility::ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    if !state.is_local_backend() {
+        return None;
+    }
+    state
+        .local_backend
+        .assistant_settings_diagnostic()
+        .map(|diagnostic| {
+            ui_components::async_status_strip(
+                "local-assistant-settings-diagnostic",
+                "Latest Assistant settings warning",
+                diagnostic,
+                false,
+                StatusTone::Warn,
+                preferences,
+                kit,
+            )
+            .role("status")
+        })
+}
+
 fn local_runtime_diagnostics(
     state: &State,
     preferences: crate::accessibility::ViewPreferences,
     kit: &Kit,
 ) -> Option<El> {
-    let mut diagnostics = rune::col().gap(8.0);
-    let mut has_any = false;
+    let warning = assistant_settings_warning(state, preferences, kit);
+    let mut has_any = warning.is_some();
+    let mut diagnostics = rune::col().gap(8.0).children(warning);
     if let Some(error) = &state.local_backend.pipe_closed_error {
         has_any = true;
         diagnostics = diagnostics.child(
@@ -1214,13 +1240,15 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
         .role("region")
         .label("Workstation Status")
         .w_full()
+        .gap(8.0)
         .pb(78.0)
         .child(material::glass_panel(
             crate::readiness_cards::workstation_section(state, preferences, kit)
                 .padding(8.0)
                 .radius(12.0),
             preferences,
-        ));
+        ))
+        .children(assistant_settings_warning(state, preferences, kit));
     let offset = Rc::clone(&state.workstation_scroll);
     rune::el()
         .key("workstation-status")

@@ -43,6 +43,8 @@ Turn states are `queued`, `running`, `retrying`, `final` and `failed`. V1 is a s
 
 The [V2 wire contract](../../../crates/fleetworks-contracts/src/chat/qa.rs) is available through the Embedded companion's inherited Unix socket. Distributed retains Inbox notifications. For Embedded, the **Assistant** switch in **Settings → Computer** controls inference. The card shows startup progress and problems with local files. Open the Assistant composer from the toolbar bell. Workstation Status keeps deterministic diagnostics accessible independently. The Inbox prompts the operator to enable inference when it is off. The composer requires a ready generator. The transcript starts empty. Assistant reply text appears when a submitted question reaches the generator.
 
+The Computer card shows a failed settings request alongside the Assistant health detail. When the companion has reported a recognized settings storage warning, the card can show its latest stage and error class. **Workstation Status** and **Settings → General → Backend** also show this bounded diagnostic while Embedded runs.
+
 ### Prompt flow
 
 [![Native Inbox prompt flow from the composer to the Embedded companion and back](../../diagrams/inbox-prompt-flow.svg)](../../diagrams/inbox-prompt-flow.html)

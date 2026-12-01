@@ -1748,6 +1748,9 @@ impl State {
         let global_reload = matches!(&reply, Reply::Latest(_));
         let transcript_visible = self.inbox.open && !self.inbox.transcript_collapsed;
         self.inbox_qa.request = None;
+        if self.is_local_backend() && matches!(&reply, Reply::Settings(_) | Reply::Update(_)) {
+            self.local_backend.refresh_assistant_settings_diagnostic();
+        }
         match reply {
             Reply::Settings(Ok(mut settings)) => {
                 let qa = &mut self.inbox_qa;
@@ -2447,6 +2450,17 @@ pub(crate) fn settings_assistant_card(
                 .role("status")
                 .live_region(LiveRegion::Polite),
         );
+        if state.is_local_backend() && can_manage {
+            if let Some(diagnostic) = state.local_backend.assistant_settings_diagnostic() {
+                content = content.child(
+                    hint(
+                        &format!("Latest companion settings warning · {diagnostic}"),
+                        kit,
+                    )
+                    .key("inbox-qa-settings-diagnostic"),
+                );
+            }
+        }
     } else if problem.is_none()
         && phase.is_some_and(|(label, _)| label == "Unavailable")
         && state.supports_inbox_qa()
@@ -6243,6 +6257,28 @@ mod tests {
         let states = switch["states"].as_array().expect("switch state");
         assert!(states.iter().any(|state| state == "checked"));
         assert!(!states.iter().any(|state| state == "disabled"));
+
+        runtime.update(|state, _| {
+            state.local_backend.stderr_excerpt = Some(
+                "WARN argos_osint_api::inbox_qa: Inbox settings storage error \
+                 qa_settings_stage=\"write_setting\" qa_settings_error=\"contention\" extra=private"
+                    .into(),
+            );
+        });
+        receive_fixture_qa_reply(&mut runtime, Reply::Update(Err(ClientError::Status(503))));
+        runtime.frame(1.5);
+        let text = runtime.accessibility_json().to_string();
+        assert!(text.contains("Backend inference is unavailable."));
+        assert!(text.contains("qa_settings_stage=write_setting · qa_settings_error=contention"));
+        assert!(!text.contains("extra=private"));
+
+        runtime.update(|state, _| state.close_workstation_settings());
+        runtime.frame(1.75);
+        let tree = runtime.accessibility_json();
+        assert!(
+            accessibility_node_with_key(&tree, "local-assistant-settings-diagnostic").is_some()
+        );
+        assert!(tree.to_string().contains("qa_settings_error=contention"));
     }
 
     #[test]

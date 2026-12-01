@@ -371,7 +371,13 @@ impl State {
     /// Preload only the saved pairing origin from local settings. Startup never
     /// dispatches a connection or pairing request before the user explicitly clicks Connect.
     pub(crate) fn initialize_pairing_connection(&mut self) {
-        if self.fixture || self.pairing.startup_loaded || !self.uses_native_pairing() {
+        // The connection and pairing catalogs share the settings lock.
+        if self.fixture
+            || self.pairing.startup_loaded
+            || self.pairing.request.is_some()
+            || self.connection_profiles.busy
+            || !self.uses_native_pairing()
+        {
             return;
         }
         let (Some(services), Some(container)) = (&self.services, &self.workspaces.container) else {

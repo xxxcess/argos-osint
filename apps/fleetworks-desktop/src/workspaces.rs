@@ -296,14 +296,14 @@ impl State {
         }
         // Preload local pairing/profile metadata only; never start a connection automatically.
         let native_pairing = self.uses_native_pairing();
-        if native_pairing {
-            self.initialize_pairing_connection();
-        }
         if (self.startup.active() || !native_pairing)
             && matches!(self.connection_profiles.catalog, Load::Idle)
             && self.workspaces.container.is_some()
         {
             self.initialize_connection_profiles();
+        }
+        if native_pairing {
+            self.initialize_pairing_connection();
         }
     }
 }

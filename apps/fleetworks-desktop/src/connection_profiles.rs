@@ -518,6 +518,9 @@ impl State {
                 self.connection_profiles.message = Some(error);
             }
         }
+        if self.startup.active() {
+            self.initialize_pairing_connection();
+        }
     }
 }
 

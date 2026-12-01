@@ -23,9 +23,11 @@ use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
+use crate::connection::ConnectionStatus;
 use crate::icons;
 use crate::inbox_qa::AssistantHealth;
 use crate::material::MetalFinish;
+use crate::startup_checks;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
@@ -77,36 +79,110 @@ pub(crate) fn workstation_health(state: &State) -> (&'static str, StatusTone) {
         Load::Idle => ("Health unchecked", StatusTone::Neutral),
         Load::Pending | Load::Loading => ("Checking health", StatusTone::Info),
         Load::Failed(_) => ("Health checks unavailable", StatusTone::Warn),
-        Load::Ready(readiness) => {
-            let mut observed = false;
-            let mut unresolved = false;
-            let mut attention = false;
-            for check in status_checks(state, readiness) {
-                observed = true;
-                if !state.readiness_check_fresh(check) {
-                    unresolved = true;
-                    continue;
-                }
-                let status = CheckStatus::of(check, true);
-                if status == CheckStatus::Failed {
-                    return ("Service failure", StatusTone::Err);
-                }
-                attention |= status.is_blocker();
-                unresolved |= status != CheckStatus::Ready;
-            }
-            if attention {
-                ("Needs attention", StatusTone::Warn)
-            } else if state.readiness_error.is_some() {
-                ("Health checks unsynced", StatusTone::Warn)
-            } else if !observed {
-                ("Health unchecked", StatusTone::Neutral)
-            } else if unresolved {
-                ("Checks unresolved", StatusTone::Neutral)
-            } else {
-                ("Workstation ready", StatusTone::Ok)
-            }
-        }
+        Load::Ready(readiness) => observed_backend_health(state, readiness),
     }
+}
+
+fn observed_backend_health(
+    state: &State,
+    readiness: &WorkstationReadiness,
+) -> (&'static str, StatusTone) {
+    let mut observed = false;
+    let mut unresolved = false;
+    let mut attention = false;
+    for check in status_checks(state, readiness) {
+        observed = true;
+        if !state.readiness_check_fresh(check) {
+            unresolved = true;
+            continue;
+        }
+        let status = CheckStatus::of(check, true);
+        if status == CheckStatus::Failed {
+            return ("Service failure", StatusTone::Err);
+        }
+        attention |= status.is_blocker();
+        unresolved |= status != CheckStatus::Ready;
+    }
+    if attention {
+        ("Needs attention", StatusTone::Warn)
+    } else if state.readiness_error.is_some() {
+        ("Health checks unsynced", StatusTone::Warn)
+    } else if !observed {
+        ("Health unchecked", StatusTone::Neutral)
+    } else if unresolved {
+        ("Checks unresolved", StatusTone::Neutral)
+    } else {
+        ("Workstation ready", StatusTone::Ok)
+    }
+}
+
+/// Current registered workstation checks, including an enabled Assistant, for the Connect avatar.
+pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
+    match state.connection.status {
+        ConnectionStatus::Disconnected => return ("Backend offline", StatusTone::Neutral),
+        ConnectionStatus::Connecting => return ("Connecting to backend", StatusTone::Info),
+        ConnectionStatus::Failed(_) => return ("Backend connection failed", StatusTone::Err),
+        ConnectionStatus::Connected => {}
+    }
+    if state.registration.context.is_none() {
+        return ("Registration required", StatusTone::Warn);
+    }
+    let backend = if matches!(state.readiness, Load::Ready(_)) {
+        startup_checks::scoped_readiness(state)
+            .map_or(("Health checks unsynced", StatusTone::Warn), |readiness| {
+                observed_backend_health(state, readiness)
+            })
+    } else {
+        workstation_health(state)
+    };
+    if backend.1 == StatusTone::Err {
+        return backend;
+    }
+    let assistant = state.assistant_health();
+    if matches!(assistant, Some(AssistantHealth::Failed(_))) {
+        return ("Assistant health check failed", StatusTone::Err);
+    }
+    if state.is_local_backend() && state.local_backend.pressure_paused.is_some() {
+        return ("Resource pressure", StatusTone::Warn);
+    }
+    if backend.1 == StatusTone::Warn {
+        return backend;
+    }
+    match assistant {
+        Some(AssistantHealth::Unavailable) => ("Assistant unavailable", StatusTone::Warn),
+        Some(AssistantHealth::Unreachable) => ("Assistant unreachable", StatusTone::Warn),
+        Some(AssistantHealth::Off) => ("Assistant off", StatusTone::Warn),
+        Some(AssistantHealth::Stopping) => ("Assistant stopping", StatusTone::Info),
+        Some(AssistantHealth::Waiting) if backend.1 == StatusTone::Ok => {
+            ("Assistant waiting", StatusTone::Info)
+        }
+        Some(AssistantHealth::Busy) if backend.1 == StatusTone::Ok => {
+            ("Assistant busy", StatusTone::Info)
+        }
+        Some(
+            AssistantHealth::Checking | AssistantHealth::Starting | AssistantHealth::Startup(_),
+        ) if backend.1 == StatusTone::Ok => ("Checking Assistant", StatusTone::Info),
+        _ => backend,
+    }
+}
+
+fn actor_catalog_data_check(state: &State) -> Option<&ReadinessCheck> {
+    let readiness = startup_checks::scoped_readiness(state)?;
+    status_checks(state, readiness)
+        .find(|check| check.id == ReadinessCheckId::ActorCatalog)
+        .filter(|check| {
+            state.readiness_check_fresh(check)
+                && CheckStatus::of(check, true) == CheckStatus::NeedsData
+        })
+}
+
+pub(crate) fn actor_catalog_needs_data(state: &State) -> bool {
+    actor_catalog_data_check(state).is_some()
+}
+
+pub(crate) fn can_seed_actor_catalog(state: &State) -> bool {
+    actor_catalog_data_check(state)
+        .is_some_and(|check| admitted_action(state, check) == Some(ReadinessActionId::SeedActors))
 }
 
 pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1006,5 +1082,126 @@ pub(crate) fn title(check: ReadinessCheckId) -> &'static str {
         ReadinessCheckId::ClassifierInference => "Atlas BERT inference",
         ReadinessCheckId::ClassifierTraining => "Classifier training",
         _ => "Backend check",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetworks_contracts::chat::QaAvailabilityReason;
+    use fleetworks_contracts::chat::QaPhase;
+    use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::connect::RegistrationReceipt;
+    use fleetworks_contracts::readiness::ReadinessAction;
+    use fleetworks_workstation::native::BackendKind;
+
+    const OBSERVED: &str = "2026-12-01T00:00:00Z";
+
+    fn state_with_check(mut check: ReadinessCheck) -> State {
+        let mut state = crate::tests::registered_fixture();
+        let context = state.registration.context.as_ref().unwrap();
+        check.fresh_for_ms = 1000;
+        let receipt = RegistrationReceipt::new(
+            context.deployment_id.clone(),
+            context.workstation_id.clone(),
+            context.registration_id.clone(),
+            None,
+            context.registration_revision,
+        );
+        let mut readiness =
+            WorkstationReadiness::new(context.deployment_id.clone(), OBSERVED.into(), vec![check]);
+        readiness.registration = Some(receipt);
+        state.readiness = Load::Ready(readiness);
+        state.readiness_received_at = Some(0.0);
+        state
+    }
+
+    #[test]
+    fn connect_health_uses_current_checks_and_includes_enabled_assistant() {
+        let mut state = state_with_check(ReadinessCheck::new(
+            ReadinessCheckId::Gateway,
+            ReadinessState::Ready,
+            "ready".into(),
+            String::new(),
+            OBSERVED.into(),
+        ));
+        state.backend_kind = BackendKind::Local;
+        assert_eq!(
+            connect_health(&state),
+            ("Workstation ready", StatusTone::Ok)
+        );
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Starting, 1, 1, true), None);
+        assert_eq!(
+            connect_health(&state),
+            ("Checking Assistant", StatusTone::Info)
+        );
+        let mut failed = QaSettings::new(true, QaPhase::Unavailable, 2, 1, true);
+        failed.availability_reason = Some(QaAvailabilityReason::PackInvalid);
+        state.seed_inbox_qa_fixture(failed, None);
+        assert_eq!(
+            connect_health(&state),
+            ("Assistant health check failed", StatusTone::Err)
+        );
+        assert_eq!(
+            workstation_health(&state),
+            ("Workstation ready", StatusTone::Ok)
+        );
+
+        state.seed_inbox_qa_fixture(QaSettings::new(false, QaPhase::Off, 3, 2, true), None);
+        state.clock = 2.0;
+        assert_eq!(
+            connect_health(&state),
+            ("Checks unresolved", StatusTone::Neutral)
+        );
+        if let Load::Ready(readiness) = &mut state.readiness {
+            readiness.registration = None;
+        }
+        assert_eq!(
+            connect_health(&state),
+            ("Health checks unsynced", StatusTone::Warn)
+        );
+        state.readiness = Load::Loading;
+        assert_eq!(
+            connect_health(&state),
+            ("Checking health", StatusTone::Info)
+        );
+    }
+
+    #[test]
+    fn connect_seed_action_uses_fresh_needs_data_and_existing_admission() {
+        let mut catalog = ReadinessCheck::new(
+            ReadinessCheckId::ActorCatalog,
+            ReadinessState::NotReady,
+            "database_catalog_empty".into(),
+            String::new(),
+            OBSERVED.into(),
+        );
+        catalog.actions.push(ReadinessAction::new(
+            ReadinessActionId::SeedActors,
+            Permission::MaintainBackend,
+            true,
+        ));
+        let mut state = state_with_check(catalog);
+        state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
+            configuration_revision: 1,
+            configuration_format: 1,
+            accounts: Vec::new(),
+            tool_credentials: Vec::new(),
+            setup_required: false,
+            portable_schema_version: 4,
+        });
+        assert!(actor_catalog_needs_data(&state));
+        assert!(can_seed_actor_catalog(&state));
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .permissions
+            .retain(|permission| *permission != Permission::MaintainBackend);
+        assert!(actor_catalog_needs_data(&state));
+        assert!(!can_seed_actor_catalog(&state));
+        state.clock = 2.0;
+        assert!(!actor_catalog_needs_data(&state));
     }
 }

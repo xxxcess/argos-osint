@@ -36,6 +36,8 @@ pub(crate) enum MetalFinish {
     FracturedConfirm,
     /// The destructive confirmation itself, such as Delete, with a rose tint.
     FracturedDanger,
+    /// Round Connect control with the same texture as committing actions.
+    FracturedAvatar(StatusTone),
 }
 
 impl MetalFinish {
@@ -43,7 +45,10 @@ impl MetalFinish {
     pub(crate) fn fractured(self) -> bool {
         matches!(
             self,
-            Self::Fractured | Self::FracturedConfirm | Self::FracturedDanger
+            Self::Fractured
+                | Self::FracturedConfirm
+                | Self::FracturedDanger
+                | Self::FracturedAvatar(_)
         )
     }
 }
@@ -349,6 +354,7 @@ fn finish_colors(finish: MetalFinish) -> (Color, Color, Color) {
         MetalFinish::Fractured => (theme::hex("#10262C"), control, theme::hex("#12282E")),
         MetalFinish::FracturedConfirm => (theme::hex("#10281F"), control, theme::hex("#122A21")),
         MetalFinish::FracturedDanger => (theme::hex("#2B1823"), control, theme::hex("#2D1A25")),
+        MetalFinish::FracturedAvatar(tone) => (tone.bg(), tone.border(), shade(tone.bg(), 2)),
     }
 }
 
@@ -429,6 +435,7 @@ pub(crate) fn apply_liquid_metal(
 ) -> El {
     let radius = match finish {
         MetalFinish::ObsidianPill => 14.0,
+        MetalFinish::FracturedAvatar(_) => 22.0,
         finish if finish.fractured() => 10.0,
         _ => 7.0,
     };
@@ -506,6 +513,7 @@ pub(crate) fn finish_ink(finish: MetalFinish) -> Color {
         MetalFinish::FracturedDanger | MetalFinish::CrimsonDanger => theme::hex(theme::STATUS_ERR),
         MetalFinish::FracturedConfirm => theme::hex(theme::STATUS_OK),
         MetalFinish::Fractured | MetalFinish::GoldCta => theme::hex(theme::ACCENT),
+        MetalFinish::FracturedAvatar(tone) => tone.fg(),
         MetalFinish::Gunmetal | MetalFinish::ObsidianPill => theme::hex(theme::TEXT_PRIMARY),
     }
 }
@@ -637,7 +645,7 @@ mod glass_tests {
 mod finish_tests {
     use super::*;
 
-    const ALL: [MetalFinish; 7] = [
+    const ALL: [MetalFinish; 8] = [
         MetalFinish::GoldCta,
         MetalFinish::Gunmetal,
         MetalFinish::CrimsonDanger,
@@ -645,16 +653,18 @@ mod finish_tests {
         MetalFinish::Fractured,
         MetalFinish::FracturedConfirm,
         MetalFinish::FracturedDanger,
+        MetalFinish::FracturedAvatar(StatusTone::Warn),
     ];
 
     #[test]
-    fn only_submit_confirm_and_delete_finishes_carry_texture() {
+    fn committing_actions_and_the_connect_avatar_carry_texture() {
         for finish in ALL {
             let textured = matches!(
                 finish,
                 MetalFinish::Fractured
                     | MetalFinish::FracturedConfirm
                     | MetalFinish::FracturedDanger
+                    | MetalFinish::FracturedAvatar(_)
             );
             assert_eq!(finish.fractured(), textured, "{finish:?}");
         }

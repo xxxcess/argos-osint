@@ -128,6 +128,20 @@ pub static POWER: Icon = Icon {
     body: r#"<path d="M8 2v5.5M4.6 3.8a5.5 5.5 0 1 0 6.8 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
+/// Connect controls for workstation backends.
+pub static CONNECT: Icon = Icon {
+    name: "fw-connect",
+    view: 16.0,
+    body: r#"<path d="M5.5 2.5v3m5-3v3M4 5.5h8v2A4 4 0 0 1 8 11.5a4 4 0 0 1-4-4v-2ZM8 11.5v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Operator-managed Distributed gateway.
+pub static CLOUD: Icon = Icon {
+    name: "fw-cloud",
+    view: 16.0,
+    body: r#"<path d="M4.2 12.2h7.4a2.8 2.8 0 0 0 .2-5.6A4.1 4.1 0 0 0 4 7a2.6 2.6 0 0 0 .2 5.2Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Refresh / sync arrows.
 pub static REFRESH: Icon = Icon {
     name: "fw-refresh",

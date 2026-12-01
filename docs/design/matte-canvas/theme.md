@@ -97,7 +97,7 @@ Derive one grayscale texture from the **coarse rock interior of the approved cre
 - Prepare one **512×512** source, displayed on a **256×256 logical-pixel** tile. Keep dominant rock fragments approximately **12–28 logical pixels** wide. Use the same scale on every textured surface; repeat/crop rather than stretch to each control's aspect ratio.
 - Anchor texture coordinates to the control's top-left content-independent bounds. Preserve that origin while its label, busy state or width changes. No drifting, parallax or random phase on rerender.
 - Normalize the grayscale sample to `T` in `[-1,1]`, with mean zero. Modulate each base sRGB channel by `round(50 * opacity * T)`, clamped to the valid channel range. Rest opacity **0.12–0.16** gives tactile obsidian relief without hurting legibility.
-- Use **10px corner radius**, **44px preferred control height**, at least **16px horizontal padding**, and an unchanged hit rectangle through all states. Text and icon sit above the texture at full opacity.
+- Use **10px corner radius**, **44px preferred control height**, at least **16px horizontal padding**, and an unchanged hit rectangle through all states. The **44px round Connect avatar** uses the same texture with the current health tone. Text and icon sit above the texture at full opacity.
 
 | Intent | Base fill | Ink/context tint |
 | --- | --- | --- |

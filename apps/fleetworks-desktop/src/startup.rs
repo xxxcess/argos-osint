@@ -40,7 +40,7 @@ use crate::State;
 
 const LOCAL: &str = "startup-local";
 const ADD_FOLDER: &str = "startup-add-folder";
-const DISTRIBUTED: &str = "startup-distributed";
+const CONTINUE_OFFLINE: &str = "startup-continue-offline";
 const STOP_EMBEDDED: &str = "workstation-stop-local-backend";
 const BACK: &str = "startup-back";
 const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
@@ -240,7 +240,7 @@ pub(crate) fn view(
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {
     let [width, height] = window.unwrap_or([640.0, 480.0]);
-    let controls_height = if state.startup.reentry { 276.0 } else { 210.0 };
+    let controls_height = if state.startup.reentry { 276.0 } else { 258.0 };
     let [_, orbit_height] = orbit::display_size(Some([width, height - controls_height]));
     let creating = state.connection_profiles.embedded_folder.open;
     let controls = if creating {
@@ -256,7 +256,7 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
         .items_center()
         .gap(14.0)
         .pt((height * 0.11).clamp(22.0, 88.0))
-        .pb(if state.startup.reentry { 18.0 } else { 0.0 })
+        .pb(18.0)
         .child(orbit::static_mark("startup-orbit", orbit_height))
         .child(
             rune::col()
@@ -285,19 +285,28 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
                         .child(controls),
                 ),
         )
-        .children((state.startup.reentry && !creating).then(|| {
-            ActionButton::new("Back to Workstation")
-                .key(BACK)
+        .children((!creating).then(|| {
+            let (label, key, disabled) = if state.startup.reentry {
+                (
+                    "Back to Workstation",
+                    BACK,
+                    state.startup.pending_destination.is_some(),
+                )
+            } else {
+                (
+                    "Continue offline",
+                    CONTINUE_OFFLINE,
+                    !state.can_choose_startup_destination(),
+                )
+            };
+            ActionButton::new(label)
+                .key(key)
                 .finish(MetalFinish::Gunmetal)
-                .disabled(state.startup.pending_destination.is_some())
-                .on_press_tx(|state: &mut State, tx| {
-                    state.dismiss_workstation_setup(tx);
-                })
+                .disabled(disabled)
+                .on_press_tx(State::leave_folder_chooser)
                 .build(kit, preferences, None)
                 .on_key(|state: &mut State, event, tx| {
-                    activate_on_return(state, event, tx, |state, tx| {
-                        state.dismiss_workstation_setup(tx);
-                    })
+                    activate_on_return(state, event, tx, State::leave_folder_chooser)
                 })
         }))
 }
@@ -306,7 +315,6 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
 enum Choice<'a> {
     Embedded(&'a EmbeddedTarget),
     AddFolder,
-    Distributed,
     StopEmbedded,
 }
 
@@ -326,7 +334,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
     let choices: Vec<_> = targets
         .iter()
         .map(Choice::Embedded)
-        .chain([Choice::AddFolder, Choice::Distributed])
+        .chain([Choice::AddFolder])
         .chain(
             state
                 .active_embedded_backend()
@@ -359,7 +367,7 @@ fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f3
                         state.can_choose_embedded_target(target.id.as_deref())
                     }
                     Choice::AddFolder => state.fixture || state.workspaces.container.is_some(),
-                    Choice::Distributed | Choice::StopEmbedded => true,
+                    Choice::StopEmbedded => true,
                 };
             row = row.child(choice_tile(choice, enabled, tile_width, preferences, kit));
         }
@@ -450,13 +458,6 @@ fn choice_tile(
             None,
             StatusTone::Accent,
         ),
-        Choice::Distributed => (
-            DISTRIBUTED.to_owned(),
-            &icons::SERVER,
-            "Distributed",
-            None,
-            StatusTone::Cyan,
-        ),
         Choice::StopEmbedded => (
             STOP_EMBEDDED.to_owned(),
             &icons::POWER,
@@ -469,7 +470,6 @@ fn choice_tile(
     let help = match choice {
         Choice::Embedded(_) => path.unwrap_or_default(),
         Choice::AddFolder => "Choose a folder or enter its path",
-        Choice::Distributed => "Connect to a managed gateway",
         Choice::StopEmbedded => "Shut down the running Embedded backend",
     };
     let tile = rune::col()
@@ -530,11 +530,6 @@ fn choice_tile(
             Choice::AddFolder => tile.on_press_tx(State::open_embedded_folder).on_key(
                 |state: &mut State, event, tx| {
                     activate_on_return(state, event, tx, State::open_embedded_folder)
-                },
-            ),
-            Choice::Distributed => tile.on_press_tx(State::open_distributed_setup).on_key(
-                |state: &mut State, event, tx| {
-                    activate_on_return(state, event, tx, State::open_distributed_setup)
                 },
             ),
             Choice::StopEmbedded => tile.on_press_tx(State::stop_startup_embedded).on_key(
@@ -1003,6 +998,21 @@ impl State {
         true
     }
 
+    fn leave_folder_chooser(&mut self, tx: &mut Tx) {
+        if self.startup.reentry {
+            self.dismiss_workstation_setup(tx);
+        } else if self.can_choose_startup_destination() {
+            self.connection_profiles.initial_selection_applied = true;
+            self.startup.finish();
+            self.page = app::Page::Workstation;
+            tx.instant();
+            tx.focus(
+                views::WORKSTATION_CONNECTION_TOGGLE,
+                tx.by_keys() || tx.focus_visible(),
+            );
+        }
+    }
+
     fn can_choose_startup_destination(&self) -> bool {
         self.startup.active()
             && !self.setup_gateway
@@ -1012,7 +1022,7 @@ impl State {
             && !self.local_backend.stopping
     }
 
-    fn active_embedded_backend(&self) -> bool {
+    pub(crate) fn active_embedded_backend(&self) -> bool {
         self.is_local_backend() && (self.local_backend.active() || self.fixture && self.connected())
     }
 
@@ -1363,11 +1373,23 @@ impl State {
         }
         self.setup_gateway = false;
         self.startup.reset_setup();
+        if distributed
+            && self.startup.return_focus == Some(views::WORKSTATION_CONNECTION_TOGGLE)
+            && self.dismiss_workstation_setup(tx)
+        {
+            return;
+        }
         tx.instant();
         let key = if self.local_backend.stopping {
             SWITCH_STATUS.to_owned()
         } else if distributed {
-            DISTRIBUTED.to_owned()
+            if self.can_choose_embedded_target(None) {
+                LOCAL.to_owned()
+            } else if self.startup.reentry {
+                BACK.to_owned()
+            } else {
+                CONTINUE_OFFLINE.to_owned()
+            }
         } else {
             folder_key(self.startup.target_id.as_deref())
         };
@@ -1518,7 +1540,7 @@ mod tests {
             for (choice, name) in [
                 (LOCAL, "Open Default folder"),
                 (ADD_FOLDER, "Add folder"),
-                (DISTRIBUTED, "Distributed"),
+                (CONTINUE_OFFLINE, "Continue offline"),
             ] {
                 let ([x, y, w, h], alpha) = runtime.presented(choice).expect("first-frame tile");
                 assert_eq!(
@@ -1534,6 +1556,7 @@ mod tests {
                             .is_some_and(|v| v.starts_with(name))
                 }));
             }
+            assert!(runtime.find("startup-distributed").is_none());
             assert!(runtime.find(STOP_EMBEDDED).is_none());
             assert!(!runtime.state.intents.contains(&Intent::Connect));
 
@@ -1663,7 +1686,7 @@ mod tests {
             runtime.frame(0.0);
             click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             runtime.frame(0.1);
-            click(&mut runtime, "workstation-connection-distributed");
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
             runtime.frame(0.2);
             assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
             assert!(runtime.find("startup-open-workstation").is_none());
@@ -1683,16 +1706,15 @@ mod tests {
 
             key(&mut runtime, Key::Escape);
             runtime.frame(0.5);
-            assert!(runtime.find(DISTRIBUTED).is_some());
-            assert_eq!(
-                runtime.find(STOP_EMBEDDED).is_some(),
-                kind == BackendKind::Local
-            );
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_some());
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
 
-            click(&mut runtime, DISTRIBUTED);
+            click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             runtime.frame(0.6);
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
+            runtime.frame(0.65);
             runtime.update(|state, _| {
                 state
                     .startup
@@ -1717,6 +1739,31 @@ mod tests {
             ));
             assert!(runtime.state.intents.contains(&Intent::PairingConnect));
         }
+    }
+
+    #[test]
+    fn cold_chooser_can_open_status_offline_and_keep_distributed_pairing_separate() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.frame(0.0);
+        assert!(runtime.find("startup-distributed").is_none());
+        click(&mut runtime, CONTINUE_OFFLINE);
+        runtime.frame(0.1);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.find("screen-workstation").is_some());
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+        runtime.frame(0.2);
+        click(&mut runtime, views::CONNECT_DISTRIBUTED);
+        runtime.frame(0.3);
+        assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
+        assert!(runtime.find("startup-folder-grid").is_none());
+        assert!(!runtime.state.intents.contains(&Intent::PairingConnect));
+        click(&mut runtime, BACK);
+        runtime.frame(0.4);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.find("screen-workstation").is_some());
     }
 
     #[test]

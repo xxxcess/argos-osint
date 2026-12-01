@@ -575,10 +575,13 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         )));
         state.expanded_readiness.insert(ReadinessCheckId::Jobs);
         let mut runtime = Runtime::new(state, app::view, size, Env::new(true, 1.0));
+        runtime.on_key = app::spec().on_key;
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
         let controls = status_check_element(&runtime, ACTIONS);
+        let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
+        assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
         let folder = status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
         assert_eq!(controls.rect, controls.visible);
         assert!(controls.fill.a < 1.0);
@@ -596,9 +599,11 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let mut frame = 12;
         focus_status_check(&mut runtime, CONNECTION, &mut frame);
         press_status_check(&mut runtime, &mut frame);
-        let popover = status_check_element(&runtime, OPTIONS).rect;
-        assert!(popover[1] + popover[3] < status_check_element(&runtime, CONNECTION).rect[1]);
-        assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
+        let options = assert_status_check_fully_visible(&runtime, OPTIONS).rect;
+        assert!(options[0] >= avatar.rect[0] + avatar.rect[2]);
+        assert_eq!(options[1], avatar.rect[1]);
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
+        assert!(runtime.find("workstation-connection-seed").is_none());
         assert_eq!(
             status_check_element(&runtime, "readiness-status-table").scrolled,
             table.scrolled
@@ -612,6 +617,31 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert!(runtime.find(OPTIONS).is_none());
         assert!(status_check_element(&runtime, CONNECTION).focus_visible);
     }
+}
+
+#[test]
+fn connect_power_stops_the_active_embedded_backend() {
+    use fleetworks_workstation::native::BackendKind;
+
+    const AVATAR: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
+    const POWER: &str = "workstation-connection-embedded";
+    let mut state = registered_fixture();
+    state.backend_kind = BackendKind::Local;
+    let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    let mut frame = 0;
+    focus_status_check(&mut runtime, AVATAR, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    let power = assert_status_check_fully_visible(&runtime, POWER);
+    assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
+    focus_status_check(&mut runtime, POWER, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.state.intents.contains(&Intent::StopLocalBackend));
+    assert!(!runtime.state.connected());
+    assert!(!runtime.state.startup.active());
+    assert!(status_check_element(&runtime, AVATAR).focused);
+    assert!(runtime.find(POWER).is_none());
 }
 
 #[test]

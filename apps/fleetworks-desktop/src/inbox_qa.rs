@@ -5064,7 +5064,8 @@ mod tests {
         assert!(!runtime.state.connection_setup_active());
         assert!(!runtime.state.settings_open);
         assert!(!runtime.state.inbox.open);
-        assert!(runtime.find("startup-distributed").is_some());
+        assert!(runtime.find("startup-folder-grid").is_some());
+        assert!(runtime.find("startup-distributed").is_none());
         assert!(runtime
             .elements()
             .iter()
@@ -5314,7 +5315,13 @@ mod tests {
         assert!(runtime.find(SHORTCUT).is_some());
         assert!(runtime.find("workstation-health").is_none());
         assert!(runtime.find("status-checks-toggle/trigger").is_some());
-        assert!(runtime.find("workstation-diagnostics-toggle").is_some());
+        assert!(runtime
+            .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+            .is_some());
+        assert!(runtime
+            .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
+            .is_some());
+        assert!(runtime.find("workstation-diagnostics-toggle").is_none());
     }
 
     #[test]

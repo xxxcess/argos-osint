@@ -1453,6 +1453,9 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus(state.shell_focus_anchor(), false);
             return true;
         }
+        if !tx.key_repeat() && state.dismiss_connection_actions(tx) {
+            return true;
+        }
         if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
@@ -1548,6 +1551,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             *width >= 600.0 && shell_width.is_some_and(|width| width >= 860.0) && connected_routes
         })
         .map(TelemetryDensity::for_route_width);
+    let toolbar_status_density = route_status_density.is_none().then(|| {
+        // SplitView's toolbar sits beside the open sidebar. Leave room for the folder label,
+        // Assistant and the widest Inbox badge when these controls share its leading/title row.
+        let reserved = if !compact_shell && state.sidebar.is_open() {
+            state.sidebar.width()
+        } else {
+            cx.titlebar_inset()
+        };
+        if show_workstation_folder && shell_width.is_some_and(|width| width - reserved < 560.0) {
+            TelemetryDensity::Values
+        } else {
+            TelemetryDensity::Labeled
+        }
+    });
     let show_compact_rail = compact_shell
         || (connected_routes && !state.sidebar.is_open() && route_status_density.is_none());
     let mut selected_rail_kit = kit.clone();
@@ -1670,7 +1687,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         preferences,
         assistant_placement,
         inbox_limits_assistant,
-        route_status_density.is_none(),
+        toolbar_status_density,
         show_workstation_folder,
     );
     let mut route_tabs_band: Option<El> = None;
@@ -1990,7 +2007,7 @@ fn workstation_toolbar(
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
     inbox_limits_assistant: bool,
-    show_status_controls: bool,
+    status_density: Option<TelemetryDensity>,
     show_workstation_folder: bool,
 ) -> Toolbar {
     let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
@@ -2013,11 +2030,10 @@ fn workstation_toolbar(
         };
         trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
-    let toolbar =
-        Toolbar::new().trailing(trailing.children(show_status_controls.then(|| {
-            workstation_status_controls(state, kit, preferences, TelemetryDensity::Labeled)
-        })));
-    if show_status_controls && show_workstation_folder {
+    let toolbar = Toolbar::new().trailing(trailing.children(
+        status_density.map(|density| workstation_status_controls(state, kit, preferences, density)),
+    ));
+    if status_density.is_some() && show_workstation_folder {
         toolbar.leading(views::workstation_folder_control(state, preferences, kit))
     } else {
         toolbar

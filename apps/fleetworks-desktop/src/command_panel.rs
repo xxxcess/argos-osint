@@ -686,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn shell_controls_fit_and_keep_the_leading_toolbar_empty_at_supported_widths() {
+    fn shell_controls_fit_with_the_workstation_folder_at_supported_widths() {
         use crate::app::Load;
         use crate::workstation_dashboard::HostMetrics;
 
@@ -711,12 +711,6 @@ mod tests {
             },
         );
         runtime.on_key = crate::app::spec().on_key;
-        let bounds = |runtime: &rune::Runtime<State>, key: &str| {
-            runtime
-                .presented(key)
-                .unwrap_or_else(|| panic!("missing {key}"))
-                .0
-        };
         let click = |runtime: &mut rune::Runtime<State>, key, now| {
             let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
             runtime.pointer_down(x, y);
@@ -742,21 +736,32 @@ mod tests {
             runtime.set_viewport((width, 812.0), 1.0);
             runtime.frame(now);
             runtime.frame(now + 0.5);
-            let telemetry = bounds(&runtime, "toolbar-telemetry");
-            let assistant = bounds(&runtime, "assistant-toggle");
-            let bell = bounds(&runtime, "inbox-toggle");
             let elements = runtime.elements();
-            let toolbar = elements
-                .iter()
-                .find(|element| element.key.as_deref() == Some("toolbar"))
-                .expect("toolbar");
+            let element = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width} / {sidebar}"))
+            };
+            let folder = element(crate::views::WORKSTATION_FOLDER_TOGGLE);
+            let telemetry = element("toolbar-telemetry");
+            let assistant = element("assistant-toggle");
+            let bell = element("inbox-toggle");
+            for control in [folder, telemetry, assistant, bell] {
+                assert!(
+                    control
+                        .rect
+                        .into_iter()
+                        .zip(control.visible)
+                        .all(|(rect, visible)| (rect - visible).abs() < 0.5),
+                    "clipped control at {width} / {sidebar}: {control:?}"
+                );
+            }
+            let toolbar = element("toolbar");
             let leading = format!("{}/leading/", toolbar.path);
-            let folder = elements
-                .iter()
-                .find(|element| {
-                    element.key.as_deref() == Some(crate::views::WORKSTATION_FOLDER_TOGGLE)
-                })
-                .expect("Workstation folder control");
+            let telemetry = telemetry.rect;
+            let assistant = assistant.rect;
+            let bell = bell.rect;
             if runtime.find("route-tabs-bar").is_some() {
                 assert!(!folder.path.starts_with(&leading));
                 assert!(
@@ -765,7 +770,11 @@ mod tests {
                 );
             } else {
                 assert!(folder.path.starts_with(&leading));
-                assert!(folder.rect[0] + folder.rect[2] <= assistant[0]);
+                assert!(
+                    folder.rect[0] + folder.rect[2] <= assistant[0],
+                    "Workstation {:?} and Assistant {assistant:?} at {width} / {sidebar}",
+                    folder.rect,
+                );
                 assert!(
                     assistant[0] + assistant[2] <= telemetry[0],
                     "{width} / {sidebar}"

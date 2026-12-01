@@ -1449,9 +1449,11 @@ mod native {
                 }),
                 ("workstation-status-checks-mixed-matte", |state| {
                     review_appearance(state, workstation_status, ReviewAppearance::Matte);
+                    state.fixture_show_connection_actions();
                 }),
                 ("workstation-status-checks-mixed-reduced-motion", |state| {
                     review_appearance(state, workstation_status, ReviewAppearance::ReducedMotion);
+                    state.fixture_show_connection_actions();
                 }),
                 ("inbox-drawer-matte", |state| {
                     review_appearance(state, inbox, ReviewAppearance::Matte);

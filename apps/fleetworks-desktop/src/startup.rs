@@ -692,7 +692,7 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
         ),
     };
     let enter = (stage == WiringStage::HealthChecks).then(|| {
-        rune::row().w_full().center_y().child(rune::spacer()).child(
+        rune::row().w_full().justify_center().child(
             ActionButton::new("Enter Workstation")
                 .key(ENTER_WORKSTATION)
                 .finish(MetalFinish::Fractured)
@@ -725,8 +725,8 @@ fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'
             .padding(24.0)
             .gap(14.0)
             .radius(16.0)
-            .children(enter)
             .child(checks)
+            .children(enter)
             .children(footer)
             .children(detail),
         GlassSurface::Overlay,
@@ -2080,9 +2080,16 @@ mod tests {
             assert!(tree.contains("Step 3 of 3"));
             assert!(runtime.find("startup-embedded-actions").is_none());
             assert!(runtime.find("startup-back").is_none());
-            assert!(runtime.find("startup-wiring-health-checklist").is_some());
+            let (checks, _) = runtime
+                .presented("startup-wiring-health-checklist")
+                .expect("health checklist");
+            let (enter, _) = runtime
+                .presented(ENTER_WORKSTATION)
+                .expect("Enter Workstation");
+            assert!(enter[1] >= checks[1] + checks[3], "{size:?}");
+            let center_x = |rect: [f32; 4]| rect[0] + rect[2] * 0.5;
+            assert!((center_x(enter) - center_x(checks)).abs() < 0.5, "{size:?}");
             assert!(runtime.find("screen-workstation").is_none());
-            assert!(runtime.find(ENTER_WORKSTATION).is_some());
             let workstation_at = health_at + 25.0;
             tick(&mut runtime, workstation_at);
             assert!(runtime.find("startup-wiring-health-checklist").is_some());

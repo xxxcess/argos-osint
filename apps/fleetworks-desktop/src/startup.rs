@@ -256,6 +256,35 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
     } else {
         folder_grid(state, preferences, kit, width)
     };
+    let exit = (!creating).then(|| {
+        let (label, key, disabled) = if state.startup.reentry {
+            (
+                "Back to Workstation",
+                BACK,
+                state.startup.pending_destination.is_some(),
+            )
+        } else {
+            (
+                "Continue offline",
+                CONTINUE_OFFLINE,
+                !state.can_choose_startup_destination(),
+            )
+        };
+        ActionButton::new(label)
+            .key(key)
+            .finish(MetalFinish::Gunmetal)
+            .disabled(disabled)
+            .on_press_tx(State::leave_folder_chooser)
+            .build(kit, preferences, None)
+            .on_key(|state: &mut State, event, tx| {
+                activate_on_return(state, event, tx, State::leave_folder_chooser)
+            })
+    });
+    let (list_exit, footer_exit) = if state.startup.reentry {
+        (exit, None)
+    } else {
+        (None, exit)
+    };
     rune::col()
         .key("startup-choose")
         .transition(Transition::none())
@@ -288,35 +317,14 @@ fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option
                         ))
                         .w_full()
                         .items_center()
+                        .gap(14.0)
                         .px(16.0)
                         .pb(22.0)
-                        .child(controls),
+                        .child(controls)
+                        .children(list_exit),
                 ),
         )
-        .children((!creating).then(|| {
-            let (label, key, disabled) = if state.startup.reentry {
-                (
-                    "Back to Workstation",
-                    BACK,
-                    state.startup.pending_destination.is_some(),
-                )
-            } else {
-                (
-                    "Continue offline",
-                    CONTINUE_OFFLINE,
-                    !state.can_choose_startup_destination(),
-                )
-            };
-            ActionButton::new(label)
-                .key(key)
-                .finish(MetalFinish::Gunmetal)
-                .disabled(disabled)
-                .on_press_tx(State::leave_folder_chooser)
-                .build(kit, preferences, None)
-                .on_key(|state: &mut State, event, tx| {
-                    activate_on_return(state, event, tx, State::leave_folder_chooser)
-                })
-        }))
+        .children(footer_exit)
 }
 
 #[derive(Clone, Copy)]
@@ -1666,7 +1674,11 @@ mod tests {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         let opener = views::WORKSTATION_FOLDER_TOGGLE;
-        for (time, exit_key) in [(0.1, Key::Escape), (1.1, Key::Enter)] {
+        for (time, exit_key) in [
+            (0.1, Some(Key::Escape)),
+            (1.1, Some(Key::Enter)),
+            (2.1, None),
+        ] {
             click(&mut runtime, opener);
             runtime.frame(time);
             click(&mut runtime, "workstation-folder-choose");
@@ -1680,7 +1692,24 @@ mod tests {
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some(LOCAL) && element.focused && !element.exiting
             }));
-            key(&mut runtime, exit_key);
+            let ([x, y, width, height], _) = runtime.presented("startup-folder-grid").unwrap();
+            let back = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(BACK))
+                .expect("Back to Workstation");
+            assert!(back
+                .path
+                .split('/')
+                .any(|part| part == "startup-folder-list"));
+            assert_eq!(back.visible, back.rect);
+            assert!(back.rect[1] >= y + height);
+            assert!((back.rect[0] + back.rect[2] / 2.0 - (x + width / 2.0)).abs() < 1.0);
+            if let Some(exit_key) = exit_key {
+                key(&mut runtime, exit_key);
+            } else {
+                click(&mut runtime, BACK);
+            }
             runtime.frame(time + 0.2);
             assert!(!runtime.state.startup.active());
             assert!(runtime.state.connected());

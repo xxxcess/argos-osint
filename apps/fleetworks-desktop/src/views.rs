@@ -1216,6 +1216,7 @@ pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-t
 const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const ADD_WORKSTATION_FOLDER: &str = "workstation-folder-add";
+const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
@@ -1506,6 +1507,14 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                 State::toggle_embedded_from_status,
             )
             .help(power_label),
+        )
+        .child(
+            rune::row().w(44.0).center().child(
+                rune::icon(kit.glyph.chevron_up, 14.0)
+                    .key(CONNECT_CHEVRON)
+                    .color(kit.c.icon_muted)
+                    .a11y_hidden(),
+            ),
         )
 }
 
@@ -2435,12 +2444,30 @@ mod tests {
 
     #[test]
     fn status_exposes_the_checklist_and_fixed_controls_at_both_sizes() {
+        let assert_health = |runtime: &Runtime<State>, label| {
+            let elements = runtime.elements();
+            let trigger = elements
+                .iter()
+                .find(|element| {
+                    !element.exiting && element.path.ends_with("/status-checks-toggle/trigger")
+                })
+                .expect("Health disclosure");
+            assert_eq!(trigger.role, "button");
+            assert_eq!(trigger.label.as_deref(), Some(label));
+            let trigger_path = format!("{}/", trigger.path);
+            assert!(elements.iter().any(|element| {
+                !element.exiting
+                    && element.path.starts_with(&trigger_path)
+                    && element.text.as_deref() == Some("Health")
+                    && element.visible[2] > 0.0
+                    && element.visible[3] > 0.0
+            }));
+        };
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
             let runtime = runtime(Page::Workstation, false, size);
             let tree = runtime.accessibility_json().to_string();
-            for label in ["Workstation Status", "Status checks · offline"] {
-                assert!(tree.contains(label), "missing {label} at {size:?}");
-            }
+            assert!(tree.contains("Workstation Status"));
+            assert_health(&runtime, "Health · Backend offline");
             assert!(!runtime
                 .elements()
                 .iter()
@@ -2451,12 +2478,11 @@ mod tests {
             ] {
                 assert!(runtime.find(key).is_some(), "missing status control {key}");
             }
-            assert!(runtime.find("status-checks-toggle/trigger").is_some());
             assert!(runtime.find("backend-readiness-checks").is_none());
             assert!(runtime.find("gateway-backend-card").is_none());
             assert!(runtime.find("workstation-services").is_none());
             assert!(runtime.find("workstation-jobs-counts").is_none());
-            assert!(!tree.contains("6 checks"));
+            assert!(runtime.find("readiness-status-table").is_none());
             assert!(!tree.contains("Workstation activity: registration required"));
             assert!(!tree.contains("Permitted shared backend reads"));
             for key in [
@@ -2508,13 +2534,11 @@ mod tests {
                 },
             );
             connected.frame(0.0);
-            let connected_tree = connected.accessibility_json().to_string();
-            for label in ["Workstation Status", "Status checks"] {
-                assert!(
-                    connected_tree.contains(label),
-                    "missing connected {label} at {size:?}"
-                );
-            }
+            assert!(connected
+                .accessibility_json()
+                .to_string()
+                .contains("Workstation Status"));
+            assert_health(&connected, "Health · Health unchecked");
             assert!(connected.find("workstation-status-header").is_none());
             assert!(connected.find("workstation-registration-id").is_none());
             assert!(connected.find("workstation-health").is_none());
@@ -3125,19 +3149,38 @@ mod tests {
             if reduced_motion {
                 let mut clock = 3.0 / 60.0;
                 let size = (640.0, 480.0);
-                click_within(
-                    &mut runtime,
-                    super::WORKSTATION_CONNECTION_TOGGLE,
-                    size,
-                    &mut clock,
-                );
-                let seed = runtime
-                    .elements()
-                    .into_iter()
-                    .find(|item| item.key.as_deref() == Some(super::CONNECT_SEED_ACTORS))
-                    .expect("the current catalog needs data");
+                let connect_key = super::WORKSTATION_CONNECTION_TOGGLE;
+                assert!(runtime.find(super::CONNECT_CHEVRON).is_none());
+                let collapsed_connect = runtime.presented(connect_key).expect("Connect avatar").0;
+                click_within(&mut runtime, connect_key, size, &mut clock);
+                let elements = runtime.elements();
+                let element = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|item| item.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("expected expanded Connect control {key}"))
+                };
+                let seed = element(super::CONNECT_SEED_ACTORS);
                 assert_eq!(seed.label.as_deref(), Some("Seed actors"));
                 assert_eq!(seed.visible, seed.rect);
+                let chevron = element(super::CONNECT_CHEVRON);
+                let power = element(super::CONNECT_EMBEDDED);
+                let connect = element(connect_key);
+                let center_x = |rect: [f32; 4]| rect[0] + rect[2] * 0.5;
+                assert_eq!(connect.rect, collapsed_connect);
+                assert_eq!(chevron.visible, chevron.rect);
+                assert!((center_x(chevron.rect) - center_x(connect.rect)).abs() < 0.5);
+                assert!((center_x(chevron.rect) - center_x(power.rect)).abs() < 0.5);
+                assert!(power.rect[1] + power.rect[3] <= chevron.rect[1]);
+                assert!(chevron.rect[1] + chevron.rect[3] <= connect.rect[1]);
+                assert!(!chevron.focusable);
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains(super::CONNECT_CHEVRON));
+                click_within(&mut runtime, connect_key, size, &mut clock);
+                assert!(runtime.find(super::CONNECT_CHEVRON).is_none());
+                click_within(&mut runtime, connect_key, size, &mut clock);
                 click_within(&mut runtime, super::CONNECT_SEED_ACTORS, size, &mut clock);
             } else {
                 runtime.key(KeyEvent {

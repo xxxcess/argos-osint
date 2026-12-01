@@ -284,6 +284,8 @@ pub struct State {
     pub(crate) stop_embedded_confirmation: Option<u64>,
     pub(crate) workstation_scroll: Rc<Cell<f32>>,
     pub workstation_status_checks_open: bool,
+    // Close on a readiness transition so a manual expansion survives healthy refreshes.
+    pub(crate) workstation_status_checks_were_ready: bool,
     pub seed_stage: SeedStage,
     pub models_provider_dialog: bool,
     pub models_role_dialog: bool,
@@ -371,6 +373,7 @@ impl Default for State {
             stop_embedded_confirmation: None,
             workstation_scroll: Rc::default(),
             workstation_status_checks_open: true,
+            workstation_status_checks_were_ready: false,
             seed_stage: SeedStage::Seed,
             models_provider_dialog: false,
             models_role_dialog: false,
@@ -676,6 +679,7 @@ impl State {
         self.stop_embedded_confirmation = None;
         self.workstation_scroll.set(0.0);
         self.workstation_status_checks_open = true;
+        self.workstation_status_checks_were_ready = false;
         self.setup_advanced_open = false;
         self.tool_key_dialog = false;
         self.tool_search = TextEdit::new("");
@@ -1338,6 +1342,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.poll_startup_wiring(now, tx);
     changed |= state.observe_inbox();
     changed |= state.poll_inbox_qa(now, tx);
+    if !state.startup.active() && crate::views::shows_workstation_status(state) {
+        changed |= state.sync_workstation_status_disclosure();
+    }
     changed |= state.poll_resource_settings();
     changed |= state.sync_assistant();
     changed |= state.poll_scoped_logs();

@@ -121,7 +121,7 @@ fn observed_backend_health(
     }
 }
 
-/// Current registered workstation checks, including an enabled Assistant, for the Connect avatar.
+/// Current scoped workstation health shared by the Health disclosure and Connect avatar.
 pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
     match state.connection.status {
         ConnectionStatus::Disconnected => return ("Backend offline", StatusTone::Neutral),
@@ -171,6 +171,9 @@ pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
         Some(
             AssistantHealth::Checking | AssistantHealth::Starting | AssistantHealth::Startup(_),
         ) if backend.1 == StatusTone::Ok => ("Checking Assistant", StatusTone::Info),
+        None if backend.1 == StatusTone::Ok && state.assistant_settings_unconfirmed() => {
+            ("Checking Assistant", StatusTone::Info)
+        }
         _ => backend,
     }
 }
@@ -196,24 +199,24 @@ pub(crate) fn can_seed_actor_catalog(state: &State) -> bool {
 
 pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let open = state.workstation_status_checks_open;
-    let connected = state.connected();
-    let summary = if connected {
-        summary_label(state)
-    } else {
-        "Status checks · offline".to_owned()
-    };
+    let (health, tone) = connect_health(state);
     rune::col()
         .key("status-checks-toggle")
         .w_full()
         .gap(6.0)
         .child(
-            section_disclosure_trigger(summary, open, kit).on_press(|state: &mut State| {
-                state.workstation_status_checks_open = !state.workstation_status_checks_open;
-            }),
+            disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
+                .fill(kit.c.layer_01)
+                .child(ui_components::status_dot(tone, preferences).key("workstation-health-dot"))
+                .child(disclosure_text("Health", kit))
+                .child(chevron(open, kit))
+                .on_press(|state: &mut State| {
+                    state.workstation_status_checks_open = !state.workstation_status_checks_open;
+                }),
         )
         .children(open.then(|| {
-            if connected {
-                checks(state, preferences, kit)
+            if state.connected() {
+                checks(state, preferences, kit).focus_return("status-checks-toggle")
             } else {
                 quiet("Connect a backend to see status checks.", kit)
             }
@@ -241,6 +244,16 @@ pub(crate) fn setup_section(state: &State, preferences: ViewPreferences, kit: &K
 }
 
 impl State {
+    pub(crate) fn sync_workstation_status_disclosure(&mut self) -> bool {
+        let ready = connect_health(self).1 == StatusTone::Ok;
+        let was_ready = std::mem::replace(&mut self.workstation_status_checks_were_ready, ready);
+        if ready && !was_ready && self.workstation_status_checks_open {
+            self.workstation_status_checks_open = false;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn reveal_readiness_check(&mut self, id: ReadinessCheckId, tx: &mut Tx) {
         if self.setup_gateway {
             self.setup_advanced_open = true;
@@ -467,16 +480,19 @@ fn assistant_check_row(state: &State, health: AssistantHealth, kit: &Kit) -> El 
         .a11y_hidden()
         .child(
             rune::text("Assistant")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_base),
+                .font(kit.ty.text_small_medium)
+                .color(kit.c.std_text),
         )
         .children(
             health
                 .detail()
                 .map(|detail| quiet(detail, kit).wrap_anywhere()),
         );
-    let status = ui_components::status_pill(health.caption(), None, health.tone(), kit)
-        .key("readiness-status-assistant")
+    let tone = health.tone();
+    let status = status_tag(health.caption(), "assistant", None, tone, kit)
+        .px(8.0)
+        .radius(999.0)
+        .fill(tone.bg().alpha(kit.c.bg_button_neutral.a))
         .a11y_hidden();
     let action =
         if state.page == Page::Workstation && !state.setup_gateway && state.can_manage_inbox_qa() {
@@ -686,7 +702,13 @@ fn check_row(
         .key(format!("readiness-status-cell-{check_id}"))
         .center_y()
         .gap(5.0)
-        .child(status_tag(status, check_id, tone, kit))
+        .child(status_tag(
+            status.label(),
+            check_id,
+            Some(status.glyph()),
+            tone,
+            kit,
+        ))
         .children(stale_reason.map(|description| {
             unsynced_glyph(&format!("readiness-unsynced-{check_id}"), description, kit)
                 .a11y_hidden()
@@ -775,11 +797,17 @@ fn check_row(
     row
 }
 
-fn status_tag(status: CheckStatus, check_id: &str, tone: StatusTone, kit: &Kit) -> El {
+fn status_tag(
+    label: &'static str,
+    check_id: &str,
+    glyph: Option<&'static rune::Icon>,
+    tone: StatusTone,
+    kit: &Kit,
+) -> El {
     rune::row()
         .key(format!("readiness-status-{check_id}"))
         .role("status")
-        .label(status.label())
+        .label(label)
         .center_y()
         .gap(5.0)
         .h(22.0)
@@ -787,26 +815,18 @@ fn status_tag(status: CheckStatus, check_id: &str, tone: StatusTone, kit: &Kit) 
         .radius(11.0)
         .fill(tone.bg())
         .border(1.0, tone.border())
-        .child(
-            rune::icon(status.glyph(), 12.0)
+        .children(glyph.map(|glyph| {
+            rune::icon(glyph, 12.0)
                 .key(format!("readiness-icon-{check_id}"))
                 .color(tone.fg())
-                .a11y_hidden(),
-        )
+                .a11y_hidden()
+        }))
         .child(
-            rune::text(status.label())
+            rune::text(label)
                 .font(kit.ty.text_xsmall)
                 .color(tone.fg())
                 .a11y_hidden(),
         )
-}
-
-pub(crate) fn section_disclosure_trigger(title: impl Into<String>, open: bool, kit: &Kit) -> El {
-    let title = title.into();
-    disclosure_trigger("trigger", title.clone(), open, kit)
-        .fill(kit.c.layer_01)
-        .child(disclosure_text(title, kit))
-        .child(chevron(open, kit))
 }
 
 fn disclosure_trigger(key: impl Into<String>, label: String, expanded: bool, kit: &Kit) -> El {
@@ -1099,6 +1119,7 @@ mod tests {
     use super::*;
     use fleetworks_contracts::chat::QaPhase;
     use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::chat::INBOX_QA_V2_FEATURE;
     use fleetworks_contracts::connect::RegistrationReceipt;
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_workstation::native::BackendKind;
@@ -1211,6 +1232,128 @@ mod tests {
         assert_eq!(
             connect_health(&state),
             ("Workstation ready", StatusTone::Ok)
+        );
+    }
+
+    #[test]
+    fn health_disclosure_collapses_on_a_fresh_all_ready_transition() {
+        const TRIGGER: &str = "status-checks-toggle/trigger";
+        const GATEWAY: &str = "readiness-trigger-gateway";
+        let mut state = state_with_checks(vec![ReadinessCheck::new(
+            ReadinessCheckId::Gateway,
+            ReadinessState::Ready,
+            "ready".into(),
+            String::new(),
+            OBSERVED.into(),
+        )]);
+        state.backend_kind = BackendKind::Local;
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .unwrap()
+            .features
+            .push(INBOX_QA_V2_FEATURE.into());
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.poll = crate::app::spec().poll;
+        runtime.set_system_reduced_motion(true);
+        let assert_health =
+            |runtime: &mut rune::Runtime<State>, summary, tone: StatusTone, open| {
+                runtime.settle_all();
+                runtime.frame(0.0);
+                let elements = runtime.elements();
+                let header = elements
+                    .iter()
+                    .find(|el| el.path.ends_with(TRIGGER))
+                    .expect("Health disclosure");
+                assert_eq!(header.label.as_deref(), Some(summary));
+                let dot = elements
+                    .iter()
+                    .find(|el| el.key.as_deref() == Some("workstation-health-dot"))
+                    .expect("Health status dot");
+                assert_eq!(dot.fill, tone.fg());
+                assert_eq!(runtime.find(GATEWAY).is_some(), open);
+            };
+        runtime.frame(0.0);
+        assert_health(
+            &mut runtime,
+            "Health · Checking Assistant",
+            StatusTone::Info,
+            true,
+        );
+
+        runtime.update(|state, tx| {
+            state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Starting, 1, 1, true), None);
+            tx.focus(GATEWAY, true);
+        });
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Checking Assistant",
+            StatusTone::Info,
+            true,
+        );
+        assert!(runtime.find("readiness-assistant-health").is_some());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some(GATEWAY)));
+
+        runtime.update(|state, _| {
+            state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
+        });
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Workstation ready",
+            StatusTone::Ok,
+            false,
+        );
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|el| el.focused && el.path.ends_with(TRIGGER)));
+
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Text(" ".into()),
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Workstation ready",
+            StatusTone::Ok,
+            true,
+        );
+        runtime.update(|state, _| state.readiness_received_at = Some(state.clock));
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Workstation ready",
+            StatusTone::Ok,
+            true,
+        );
+
+        runtime.update(|state, _| state.readiness_received_at = None);
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Checks unresolved",
+            StatusTone::Neutral,
+            true,
+        );
+        runtime.update(|state, _| state.readiness_received_at = Some(state.clock));
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Workstation ready",
+            StatusTone::Ok,
+            false,
         );
     }
 

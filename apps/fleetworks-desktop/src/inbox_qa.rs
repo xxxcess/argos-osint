@@ -1281,6 +1281,17 @@ impl State {
         .flatten()
     }
 
+    pub(crate) fn assistant_settings_unconfirmed(&self) -> bool {
+        let denied_for_current_scope = self.inbox_qa.settings_read_error.is_some_and(denied)
+            && (self.fixture
+                || self
+                    .inbox_qa
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.matches(self)));
+        self.supports_inbox_qa() && self.inbox_qa_settings().is_none() && !denied_for_current_scope
+    }
+
     pub(crate) fn assistant_health(&self) -> Option<AssistantHealth> {
         let qa = &self.inbox_qa;
         // Only describe the last enablement confirmed by this registration and backend.
@@ -6588,6 +6599,7 @@ mod tests {
             state.fixture = false;
             assert!(state.sync_inbox_qa_binding());
             state.fixture = true;
+            state.workstation_status_checks_open = true;
             state.readiness = crate::app::Load::Ready(WorkstationReadiness::new(
                 "synthetic-deployment".into(),
                 "2026-12-01T12:00:00Z".into(),
@@ -6606,10 +6618,6 @@ mod tests {
         };
         runtime.frame(1.0);
         assert_label(&runtime, STATUS, "Assistant: Waiting");
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Status checks · 1 passed"));
 
         receive_fixture_qa_reply(
             &mut runtime,
@@ -6638,10 +6646,6 @@ mod tests {
             status.visible[2] >= status.rect[2] - 0.5,
             "the compact failure status is clipped"
         );
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Status checks · 1 failed"));
 
         let mut missing_pack = QaSettings::new(true, QaPhase::Unavailable, 3, 1, false);
         missing_pack.availability_reason = Some(QaAvailabilityReason::PackMissing);

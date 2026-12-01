@@ -1336,17 +1336,12 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
 
 fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let busy = state.connection_action_pending();
-    let power_label = if state.local_backend.stopping {
-        "Stopping Embedded"
+    let (power_label, power_tone) = if state.local_backend.stopping {
+        ("Stopping Embedded", StatusTone::Err)
     } else if state.active_embedded_backend() {
-        "Stop Embedded"
+        ("Stop Embedded", StatusTone::Err)
     } else {
-        "Start Embedded"
-    };
-    let power_finish = if state.local_backend.stopping || state.active_embedded_backend() {
-        MetalFinish::FracturedDanger
-    } else {
-        MetalFinish::FracturedConfirm
+        ("Start Embedded", StatusTone::Ok)
     };
     rune::row()
         .key("workstation-connection-options")
@@ -1395,7 +1390,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
             workstation_button(
                 ActionButton::icon_only(power_label, &icons::POWER)
                     .key(CONNECT_EMBEDDED)
-                    .finish(power_finish)
+                    .finish(MetalFinish::FracturedAvatar(power_tone))
                     .disabled(busy),
                 preferences,
                 kit,

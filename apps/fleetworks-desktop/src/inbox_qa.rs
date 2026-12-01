@@ -5135,7 +5135,7 @@ mod tests {
         assert!(runtime.find(SHORTCUT).is_some());
         assert!(runtime.find("workstation-health").is_none());
         assert!(runtime.find("status-checks-toggle/trigger").is_some());
-        assert!(runtime.find("workstation-diagnostics/trigger").is_some());
+        assert!(runtime.find("workstation-diagnostics-toggle").is_some());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Shared production state and shell; all boundary results are revision fenced.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -278,7 +280,9 @@ pub struct State {
     pub tool_search: TextEdit,
     pub vault_search: TextEdit,
     pub setup_advanced_open: bool,
-    pub(crate) workstation_diagnostics_open: bool,
+    pub(crate) workstation_menu: Option<crate::views::WorkstationMenu>,
+    pub(crate) workstation_diagnostics: Option<crate::views::WorkstationDiagnostics>,
+    pub(crate) workstation_scroll: Rc<Cell<f32>>,
     pub workstation_status_checks_open: bool,
     pub seed_stage: SeedStage,
     pub models_provider_dialog: bool,
@@ -363,7 +367,9 @@ impl Default for State {
             tool_search: TextEdit::new(""),
             vault_search: TextEdit::new(""),
             setup_advanced_open: false,
-            workstation_diagnostics_open: false,
+            workstation_menu: None,
+            workstation_diagnostics: None,
+            workstation_scroll: Rc::default(),
             workstation_status_checks_open: true,
             seed_stage: SeedStage::Seed,
             models_provider_dialog: false,
@@ -452,10 +458,19 @@ impl State {
         }
     }
 
-    /// Capture expanded Home diagnostics in the synthetic native fixture.
+    /// Capture Backend connection details in the synthetic native fixture.
     pub fn fixture_show_workstation_diagnostics(&mut self) {
         if self.fixture {
-            self.workstation_diagnostics_open = true;
+            self.workstation_menu = None;
+            self.workstation_diagnostics = Some(crate::views::WorkstationDiagnostics::Connection);
+        }
+    }
+
+    /// Capture the Diagnostics options above their docked control in a synthetic fixture.
+    pub fn fixture_show_workstation_diagnostics_options(&mut self) {
+        if self.fixture {
+            self.workstation_diagnostics = None;
+            self.workstation_menu = Some(crate::views::WorkstationMenu::Diagnostics);
         }
     }
 
@@ -474,11 +489,14 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        self.discard_actor_seed_wizard();
         if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
             self.disconnect();
         }
         self.setup_gateway = false;
         self.settings_open = false;
+        self.workstation_menu = None;
+        self.workstation_diagnostics = None;
         if self.tool_key_dialog {
             self.tool_key_dialog = false;
             self.configuration.tool_provider.replace_text("");
@@ -667,7 +685,9 @@ impl State {
     fn reset_connection_state(&mut self) {
         self.cancel_requests();
         self.activity_tab = ActivityTab::Jobs;
-        self.workstation_diagnostics_open = false;
+        self.workstation_menu = None;
+        self.workstation_diagnostics = None;
+        self.workstation_scroll.set(0.0);
         self.workstation_status_checks_open = true;
         self.setup_advanced_open = false;
         self.tool_key_dialog = false;
@@ -980,7 +1000,8 @@ impl State {
     }
 
     pub(crate) fn has_active_confirmation(&self) -> bool {
-        self.confirm_maintenance_dialog
+        self.maintenance.actor_seed_wizard_open()
+            || self.confirm_maintenance_dialog
             || self.maintenance.confirmation.is_some()
             || self.configuration.confirmation.is_some()
             || self.job_actions.confirmation.is_some()
@@ -996,7 +1017,9 @@ impl State {
     }
 
     fn workstation_maintenance_visible(&self) -> bool {
-        matches!(self.page, Page::Seed | Page::Workstation) && !self.setup_gateway
+        !self.setup_gateway
+            && (matches!(self.page, Page::Seed | Page::Workstation)
+                || (self.page == Page::Brain && self.maintenance.actor_seed_wizard_open()))
     }
 
     pub(crate) fn maintenance_checks_due(&self, now: f64) -> bool {
@@ -1397,6 +1420,15 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if event.key == Key::Escape && !tx.key_repeat() {
             return state.dismiss_workstation_setup(tx);
+        }
+        return false;
+    }
+    if state.maintenance.actor_seed_wizard_open() {
+        if event.key == Key::Escape {
+            if !tx.key_repeat() {
+                state.dismiss_actor_seed_wizard(tx);
+            }
+            return true;
         }
         return false;
     }
@@ -1870,6 +1902,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     workspace_shell = workspace_shell.child(workspace_body);
     main = main.child(workspace_shell);
 
+    if state.connected() && state.page == Page::Brain {
+        crate::seed_wizard::view(state, cx, &kit, preferences, &mut layers);
+    }
     if state.settings_open {
         let width = cx
             .layout_size("main-area")

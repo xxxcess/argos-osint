@@ -75,7 +75,7 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         rt.frame(0.0);
         assert!(rt.find("nav-workstation").is_some());
         assert!(rt.find("nav-setup").is_some());
-        assert!(rt.find("workstation-setup-gateway").is_some());
+        assert!(rt.find("workstation-connection-toggle").is_some());
     }
 
     let connected_runtime = |page: Page, preferences: FixtureAccessibility| {
@@ -262,7 +262,6 @@ fn status_checks_count_only_applicable_observations_and_keep_real_failures() {
         let mut state = crate::tests::registered_fixture();
         state.backend_kind = backend;
         state.workstation_status_checks_open = true;
-        state.workstation_diagnostics_open = true;
         state.readiness = Load::Ready(WorkstationReadiness::new(
             "synthetic-deployment".into(),
             observed.into(),
@@ -301,16 +300,26 @@ fn status_checks_count_only_applicable_observations_and_keep_real_failures() {
         } else {
             "Status checks · 1 passed"
         }));
-        assert!(tree.contains(if show_unknown {
-            "Checks unresolved"
-        } else {
-            "Workstation ready"
-        }));
         assert_eq!(
             runtime.find("readiness-trigger-jobs").is_some(),
             show_unknown
         );
         assert!(runtime.find("readiness-trigger-control").is_none());
+        let assert_diagnostic_health = |runtime: &mut Runtime<State>, label: &str| {
+            runtime.update(|state, _| state.fixture_show_workstation_diagnostics());
+            runtime.frame(0.02);
+            assert!(runtime.accessibility_json().to_string().contains(label));
+            runtime.update(|state, _| state.workstation_diagnostics = None);
+            runtime.frame(0.02);
+        };
+        assert_diagnostic_health(
+            &mut runtime,
+            if show_unknown {
+                "Checks unresolved"
+            } else {
+                "Workstation ready"
+            },
+        );
 
         runtime.update(move |state, _| {
             let Load::Ready(readiness) = &mut state.readiness else {
@@ -333,9 +342,9 @@ fn status_checks_count_only_applicable_observations_and_keep_real_failures() {
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("Brain: Failed"));
         assert!(tree.contains("Atlas BERT inference: Unknown"));
-        assert!(tree.contains("Service failure"));
         assert!(tree.contains("1 failed"));
-        assert!(runtime.find("readiness-critical").is_some());
+        assert!(runtime.find("readiness-critical").is_none());
+        assert_diagnostic_health(&mut runtime, "Service failure");
 
         runtime.update(|state, _| {
             let Load::Ready(readiness) = &mut state.readiness else {
@@ -349,8 +358,8 @@ fn status_checks_count_only_applicable_observations_and_keep_real_failures() {
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("Status checks · none applicable"));
         assert!(tree.contains("No applicable status checks"));
-        assert!(tree.contains("Health unchecked"));
         assert!(runtime.find("readiness-status-table").is_none());
+        assert_diagnostic_health(&mut runtime, "Health unchecked");
 
         runtime.update(|state, _| {
             state.set_backend_kind(if show_unknown {
@@ -384,7 +393,9 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             vec![
                 "nav-workstation",
                 "status-checks-toggle/trigger",
-                "workstation-diagnostics/trigger",
+                "workstation-diagnostics-toggle",
+                "workstation-folder-toggle",
+                "workstation-connection-toggle",
             ],
         ),
         (
@@ -432,6 +443,19 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
         });
         satin.frame(0.0);
         matte.frame(0.0);
+        if page == Page::Workstation {
+            let alpha = |runtime: &Runtime<State>| {
+                runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some("workstation-status-actions"))
+                    .expect("status controls surface")
+                    .fill
+                    .a
+            };
+            assert!(alpha(&satin) > 0.0 && alpha(&satin) < 1.0);
+            assert_eq!(alpha(&matte), 1.0);
+        }
 
         for key in keys {
             let interactive_bounds = |runtime: &Runtime<State>| {

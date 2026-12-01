@@ -16,7 +16,7 @@ Select a folder to start the companion and open setup immediately. **Embedded co
 
 The final health slide displays the selected workstation folder name and the latest observations for the registered workstation. If the read fails or takes longer than ten seconds, the slide shows unavailable checks. After the hold, **Enter Workstation** becomes available and the slide stays open for review. Select the button or press Enter to open Workstation Status. Actor seeding and index building are actions on the **Actor catalog** and **Actor search** rows of **Status checks**. Turn on **Assistant** under **Settings → Computer** to use Embedded inference.
 
-After startup, select **Workstation Status → Workstations & Connection** to reopen the chooser. From disconnected Status or the command panel, select **Workstation Setup**. A running Embedded companion adds a red power-icon **Stop Embedded** tile for graceful shutdown. An explicit switch away from the running companion also uses its shutdown handoff. Closing the chooser without a backend selection returns to the current session.
+After startup, open **Workstation** in Workstation Status to choose or add a folder. Use **Connection** to change backend. **Workstation Setup** in the disconnected navigation or command panel also opens the chooser. A running Embedded companion adds a red power-icon **Stop Embedded** tile for graceful shutdown. An explicit switch away from the running companion also uses its shutdown handoff. Closing the chooser without a backend selection returns to the current session.
 
 A launch with `--api-origin` or `--api-token-file` bypasses the chooser. The `backend-choice` fixture renders the same grid with synthetic data.
 

@@ -36,6 +36,7 @@ mod native {
     use fleetworks_contracts::chat::QA_JOB_NOTIFICATION_LOGS_FEATURE;
     use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
     use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
+    use fleetworks_contracts::client::DatasetUpload;
     use fleetworks_contracts::connect::RegistrationReceipt;
     use fleetworks_contracts::context::JobOrigin;
     use fleetworks_contracts::context::OriginSource;
@@ -1393,6 +1394,35 @@ mod native {
                     state.fixture_show_gateway_qa_details();
                 }),
                 ("workstation-status-checks-mixed", workstation_status),
+                ("workstation-diagnostics-options", |state| {
+                    workstation_status(state);
+                    state.fixture_show_workstation_diagnostics_options();
+                }),
+                ("workstation-diagnostics-options-matte", |state| {
+                    review_appearance(state, workstation_status, ReviewAppearance::Matte);
+                    state.fixture_show_workstation_diagnostics_options();
+                }),
+                ("workstation-diagnostics-details", |state| {
+                    workstation_status(state);
+                    state.fixture_show_workstation_diagnostics();
+                }),
+                ("actor-seed-wizard", |state| {
+                    redesign_scenes::seed(state);
+                    state.seed_startup_bundled_dataset_fixture();
+                    state.fixture_show_actor_seed_wizard();
+                }),
+                ("actor-seed-wizard-review", |state| {
+                    redesign_scenes::seed_confirmation(state);
+                    let dataset = state
+                        .maintenance
+                        .selected_dataset
+                        .clone()
+                        .expect("validated fixture dataset");
+                    let mut upload = DatasetUpload::new(dataset, 300);
+                    upload.row_count = Some(3);
+                    state.maintenance.upload = Load::Ready(upload);
+                    state.fixture_show_actor_seed_wizard();
+                }),
                 ("workstation-status-compact", |state| {
                     workstation_status(state);
                     state.workstation_status_checks_open = false;
@@ -1423,7 +1453,6 @@ mod native {
                 }),
                 ("workstation-status-checks-mixed-matte", |state| {
                     review_appearance(state, workstation_status, ReviewAppearance::Matte);
-                    state.fixture_show_workstation_diagnostics();
                 }),
                 ("workstation-status-checks-mixed-reduced-motion", |state| {
                     review_appearance(state, workstation_status, ReviewAppearance::ReducedMotion);

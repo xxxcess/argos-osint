@@ -710,9 +710,8 @@ fn setup_gateway_content(
             kit,
         ));
     if state.connected() {
-        body = body.children(crate::readiness_cards::primary_issue(
+        body = body.children(crate::readiness_cards::setup_primary_issue(
             state,
-            crate::readiness_cards::PrimaryIssueScope::GatewaySetup,
             preferences,
             kit,
         ));
@@ -1061,17 +1060,165 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
     }
 }
 
+const DIAGNOSTICS_TOGGLE: &str = "workstation-diagnostics-toggle";
+pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
+pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
+const WORKSTATION_SCROLL: &str = "workstation-body";
+const DIAGNOSTICS_BACK: &str = "workstation-diagnostics-back";
+const DIAGNOSTICS_CONNECTION: &str = "workstation-diagnostics-connection";
+const DIAGNOSTICS_RUNTIME: &str = "workstation-diagnostics-runtime";
+const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
+const ADD_WORKSTATION_FOLDER: &str = "workstation-folder-add";
+const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
+const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorkstationMenu {
+    Diagnostics,
+    Folder,
+    Connection,
+}
+
+impl WorkstationMenu {
+    const ALL: [Self; 3] = [Self::Diagnostics, Self::Folder, Self::Connection];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Diagnostics => "Diagnostics",
+            Self::Folder => "Workstation",
+            Self::Connection => "Connection",
+        }
+    }
+
+    fn icon(self) -> &'static rune::Icon {
+        match self {
+            Self::Diagnostics => &icons::SHIELD_CHECK,
+            Self::Folder => &icons::WORKSTATION,
+            Self::Connection => &icons::SERVER,
+        }
+    }
+
+    fn trigger_key(self) -> &'static str {
+        match self {
+            Self::Diagnostics => DIAGNOSTICS_TOGGLE,
+            Self::Folder => WORKSTATION_FOLDER_TOGGLE,
+            Self::Connection => WORKSTATION_CONNECTION_TOGGLE,
+        }
+    }
+
+    fn options_key(self) -> &'static str {
+        match self {
+            Self::Diagnostics => "workstation-diagnostics-options",
+            Self::Folder => "workstation-folder-options",
+            Self::Connection => "workstation-connection-options",
+        }
+    }
+
+    fn first_option(self) -> &'static str {
+        match self {
+            Self::Diagnostics => DIAGNOSTICS_CONNECTION,
+            Self::Folder => CHOOSE_WORKSTATION_FOLDER,
+            Self::Connection => CONNECT_EMBEDDED,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkstationDiagnostics {
+    Connection,
+    Runtime,
+}
+
+impl WorkstationDiagnostics {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connection => "Backend connection",
+            Self::Runtime => "Embedded runtime",
+        }
+    }
+}
+
+impl State {
+    fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
+        if self.workstation_menu == Some(menu) {
+            self.dismiss_workstation_menu(tx);
+        } else {
+            self.workstation_menu = Some(menu);
+            tx.focus(menu.first_option(), tx.by_keys() || tx.focus_visible());
+        }
+        tx.instant();
+    }
+
+    fn dismiss_workstation_menu(&mut self, tx: &mut rune::Tx) {
+        if let Some(menu) = self.workstation_menu.take() {
+            tx.focus(menu.trigger_key(), tx.by_keys() || tx.focus_visible());
+            tx.instant();
+        }
+    }
+
+    fn show_workstation_diagnostics(&mut self, details: WorkstationDiagnostics, tx: &mut rune::Tx) {
+        self.workstation_menu = None;
+        self.workstation_diagnostics = Some(details);
+        tx.focus(DIAGNOSTICS_BACK, tx.by_keys() || tx.focus_visible());
+        tx.instant();
+    }
+
+    fn close_workstation_diagnostics(&mut self, tx: &mut rune::Tx) {
+        self.workstation_diagnostics = None;
+        self.restore_workstation_scroll(tx);
+        tx.focus(DIAGNOSTICS_TOGGLE, tx.by_keys() || tx.focus_visible());
+        tx.instant();
+    }
+
+    pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
+        tx.scroll_to_y(WORKSTATION_SCROLL, self.workstation_scroll.get());
+    }
+}
+
 fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
+    if let Some(details) = state.workstation_diagnostics {
+        return workstation_diagnostics_screen(state, details, preferences, kit);
+    }
 
-    let mut body = rune::col()
+    if state.connected() && state.confirm_maintenance_dialog {
+        if let Some(confirmation) = &state.maintenance.confirmation {
+            let width = cx
+                .layout_size("page-content")
+                .map(|size| (size[0] - 24.0).clamp(320.0, 520.0))
+                .unwrap_or(460.0);
+            Dialog::new("maintenance-confirm-dialog", "Build actor search index")
+                .open(true)
+                .width(width)
+                .fit()
+                .click_outside(true)
+                .on_close(State::close_workstation_index_confirmation)
+                .child(rune::col().w_full().px(16.0).pb(16.0).child(
+                    crate::backend_views::maintenance_confirmation_content(
+                        state,
+                        confirmation,
+                        false,
+                        preferences,
+                        kit,
+                    ),
+                ))
+                .build(kit, layers);
+        }
+    }
+    if let Some(menu) = state.workstation_menu {
+        layers.push(workstation_options(state, menu, preferences, kit));
+    }
+
+    // The checklist scrolls beneath the fixed controls. Its final row can scroll clear of them.
+    let body = rune::col()
         .key("workstation-status-content")
         .role("region")
         .label("Workstation Status")
+        .w_full()
         .gap(12.0)
+        .pb(62.0)
         .child(
             rune::text("Workstation Status")
                 .role("heading")
@@ -1080,247 +1227,215 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                     ..kit.ty.body_medium
                 })
                 .color(kit.c.text_base),
-        );
-    if state.connected() {
-        if state.registration.context.is_none() {
-            if state.can_register() {
-                body = body.child(
-                    ActionButton::new("Retry registration")
-                        .key("workstation-register")
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press(|state: &mut State| state.ensure_registration())
-                        .build(kit, preferences, pointer_ref),
-                );
+        )
+        .child(material::glass_panel(
+            crate::readiness_cards::workstation_section(state, preferences, kit)
+                .padding(8.0)
+                .radius(12.0),
+            preferences,
+        ));
+    let offset = Rc::clone(&state.workstation_scroll);
+    rune::el()
+        .key("workstation-status")
+        .w_full()
+        .h_full()
+        .child(
+            scroll(rune::col().child(body), WORKSTATION_SCROLL)
+                .h_full()
+                .on_scroll_offset(move |position| offset.set(position.offset[1])),
+        )
+        .child(workstation_actions(state, preferences, kit))
+}
+
+fn workstation_button(
+    label: &str,
+    key: &'static str,
+    icon: &'static rune::Icon,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    activate: impl Fn(&mut State, &mut rune::Tx) + Copy + 'static,
+) -> El {
+    ActionButton::new(label)
+        .key(key)
+        .icon(icon)
+        .finish(MetalFinish::ObsidianPill)
+        .on_press_tx(activate)
+        .build(kit, preferences, None)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.key != Key::Enter || event.mods != Mods::default() {
+                return false;
             }
-        } else {
-            body = body.children(crate::readiness_cards::primary_issue(
-                state,
-                crate::readiness_cards::PrimaryIssueScope::Workstation {
-                    include_other_blockers: false,
-                },
+            if !tx.key_repeat() {
+                activate(state, tx);
+            }
+            true
+        })
+}
+
+fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let controls = rune::row()
+        .key("workstation-status-actions")
+        .role("group")
+        .label("Workstation controls")
+        .pin(Some(20.0), None, None, Some(14.0))
+        .padding(6.0)
+        .gap(6.0)
+        .radius(20.0)
+        .children(WorkstationMenu::ALL.into_iter().map(|menu| {
+            workstation_button(
+                menu.label(),
+                menu.trigger_key(),
+                menu.icon(),
                 preferences,
                 kit,
-            ));
-        }
-        if state.confirm_maintenance_dialog {
-            if let Some(confirmation) = &state.maintenance.confirmation {
-                let width = cx
-                    .layout_size("page-content")
-                    .map(|size| (size[0] - 24.0).clamp(320.0, 520.0))
-                    .unwrap_or(460.0);
-                Dialog::new("maintenance-confirm-dialog", "Build actor search index")
-                    .open(true)
-                    .width(width)
-                    .fit()
-                    .click_outside(true)
-                    .on_close(State::close_workstation_index_confirmation)
-                    .child(rune::col().w_full().px(16.0).pb(16.0).child(
-                        crate::backend_views::maintenance_confirmation_content(
-                            state,
-                            confirmation,
-                            false,
-                            preferences,
-                            kit,
-                        ),
-                    ))
-                    .build(kit, layers);
-            }
-        }
+                move |state, tx| state.toggle_workstation_menu(menu, tx),
+            )
+            .expanded(state.workstation_menu == Some(menu))
+        }));
+    let controls =
+        material::glass(controls, material::GlassSurface::Chrome, preferences).backdrop_blur(0.0);
+    if preferences.matte() {
+        controls
     } else {
-        body = body.child(
-            ActionButton::new("Workstation Setup")
-                .key("workstation-setup-gateway")
-                .icon(&icons::KEY)
-                .finish(MetalFinish::Gunmetal)
-                .on_press_tx(State::open_workstation_setup)
-                .build(kit, preferences, pointer_ref),
-        );
+        controls.fill(theme::hex(theme::SURFACE).alpha(0.68))
     }
-    let readiness = crate::readiness_cards::workstation_section(state, preferences, kit);
-    let overview = if state.connected() && !state.setup_gateway {
-        rune::row()
-            .key("workstation-overview")
-            .w_full()
-            .gap(14.0)
-            .items_start()
-            .flex_wrap()
-            .child(
-                material::glass_panel(readiness, preferences)
-                    .min_w(386.0)
-                    .grow(1.0)
-                    .padding(8.0)
-                    .radius(12.0),
-            )
-            .child(
-                workstation_controls(state, preferences, kit)
-                    .min_w(356.0)
-                    .grow(1.0),
-            )
-    } else {
-        readiness
-    };
-    body = body.child(overview).child(
-        rune::col()
-            .key("workstation-diagnostics")
-            .w_full()
-            .gap(6.0)
-            .child(
-                crate::readiness_cards::section_disclosure_trigger(
-                    "Diagnostics",
-                    state.workstation_diagnostics_open,
-                    kit,
-                )
-                .on_press_tx(|state: &mut State, tx| {
-                    state.workstation_diagnostics_open = !state.workstation_diagnostics_open;
-                    // Commit the disclosure before the new controls can receive input.
-                    tx.instant();
-                }),
-            )
-            .children(
-                state
-                    .workstation_diagnostics_open
-                    .then(|| workstation_diagnostics(state, preferences, kit)),
-            ),
-    );
-    scroll(body, "workstation-body")
 }
 
-fn workstation_controls(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let profile_name = state.connection_profiles.name.text.trim();
-    let active_title = if !profile_name.is_empty() {
-        profile_name.to_owned()
-    } else if state.is_local_backend() {
-        "Embedded Workstation".to_owned()
-    } else {
-        "Distributed Backend".to_owned()
+fn workstation_options(
+    state: &State,
+    menu: WorkstationMenu,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let option = |key, label, icon, action: fn(&mut State, &mut rune::Tx)| {
+        workstation_button(label, key, icon, preferences, kit, action).w_full()
     };
-    let active_subtitle = if state.is_local_backend() {
-        format!("Embedded · {}", state.local_state_dir_label())
-    } else {
-        let origin = state.connection.origin.text.trim();
-        if origin.is_empty() {
-            "Distributed · Connected".to_owned()
-        } else {
-            format!("Distributed · {origin}")
-        }
-    };
-    let active_dot_tone = if state.is_local_backend() {
-        StatusTone::Ok
-    } else {
-        StatusTone::Cyan
-    };
-
-    let active_card = material::glass_panel(
-        rune::row()
-            .key("workstation-hub-active-card")
-            .role("group")
-            .label(active_title.clone())
-            .description(active_subtitle.clone())
-            .min_w(170.0)
-            .grow(1.0)
-            .px(16.0)
-            .py(14.0)
-            .gap(12.0)
-            .center_y()
-            .radius(12.0)
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        rune::text(active_title)
-                            .font(kit.ty.body_medium)
-                            .color(kit.c.text_base)
-                            .wrap()
-                            .a11y_hidden(),
+    let options = rune::col()
+        .key(menu.options_key())
+        .role("dialog")
+        .label(menu.label())
+        .w(238.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(12.0)
+        .focus_return(menu.trigger_key())
+        .modal_tx(true, State::dismiss_workstation_menu);
+    let options = match menu {
+        WorkstationMenu::Diagnostics => options
+            .child(option(
+                DIAGNOSTICS_CONNECTION,
+                WorkstationDiagnostics::Connection.label(),
+                &icons::SERVER,
+                |state, tx| {
+                    state.show_workstation_diagnostics(WorkstationDiagnostics::Connection, tx)
+                },
+            ))
+            .children(state.is_local_backend().then(|| {
+                option(
+                    DIAGNOSTICS_RUNTIME,
+                    WorkstationDiagnostics::Runtime.label(),
+                    &icons::WORKSTATION,
+                    |state, tx| {
+                        state.show_workstation_diagnostics(WorkstationDiagnostics::Runtime, tx)
+                    },
+                )
+            })),
+        WorkstationMenu::Folder => options
+            .child(option(
+                CHOOSE_WORKSTATION_FOLDER,
+                "Choose folder",
+                &rune_kit::glyphs::FOLDER,
+                |state, tx| state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx),
+            ))
+            .children(
+                (state.fixture || state.workspaces.container.is_some()).then(|| {
+                    option(
+                        ADD_WORKSTATION_FOLDER,
+                        "Add folder",
+                        &icons::PLUS,
+                        |state, tx| {
+                            state.open_workstation_folder_form_from(WORKSTATION_FOLDER_TOGGLE, tx)
+                        },
                     )
-                    .child(
-                        rune::text(active_subtitle)
-                            .font(kit.ty.mono)
-                            .color(kit.c.text_muted)
-                            .wrap_anywhere()
-                            .a11y_hidden(),
-                    ),
-            )
-            .child(ui_components::status_dot(active_dot_tone, preferences)),
-        preferences,
-    );
-
-    let switch_card = material::glass_panel(
-        rune::row()
-            .key("workstation-hub-switch-card")
-            .role("button")
-            .label("Workstations & Connection")
-            .description("Choose a folder or manage the backend")
-            .min_w(170.0)
-            .grow(1.0)
-            .px(16.0)
-            .py(14.0)
-            .gap(12.0)
-            .center_y()
-            .radius(12.0)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .hover(theme::hex(theme::SURFACE_ELEVATED))
-            .on_press_tx(State::open_workstation_setup)
-            .on_key(|state: &mut State, event, tx| {
-                if event.key != Key::Enter || event.mods != Mods::default() {
-                    return false;
-                }
-                if !tx.key_repeat() {
-                    state.open_workstation_setup(tx);
-                }
-                true
-            })
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        rune::text("Workstations & Connection")
-                            .font(kit.ty.body_medium)
-                            .color(kit.c.text_base)
-                            .wrap()
-                            .a11y_hidden(),
-                    )
-                    .child(
-                        rune::text("Choose a folder or manage the backend")
-                            .font(kit.ty.small)
-                            .color(kit.c.text_muted)
-                            .wrap()
-                            .a11y_hidden(),
-                    ),
-            )
-            .child(
-                rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                    .color(kit.c.icon_faint)
-                    .a11y_hidden(),
+                }),
             ),
-        preferences,
-    );
+        WorkstationMenu::Connection => options
+            .child(option(
+                CONNECT_EMBEDDED,
+                "Embedded",
+                &icons::WORKSTATION,
+                |state, tx| {
+                    state.open_workstation_setup_from(Some(WORKSTATION_CONNECTION_TOGGLE), tx)
+                },
+            ))
+            .child(option(
+                CONNECT_DISTRIBUTED,
+                "Distributed",
+                &icons::SERVER,
+                |state, tx| {
+                    state.open_workstation_setup_from(Some(WORKSTATION_CONNECTION_TOGGLE), tx);
+                    state.open_distributed_setup(tx);
+                },
+            )),
+    };
+    rune_kit::popover::anchored(
+        kit,
+        material::glass(options, material::GlassSurface::Overlay, preferences),
+        menu.trigger_key(),
+        rune_kit::Placement::TopStart,
+        6.0,
+    )
+}
 
-    rune::col()
-        .key("workstation-hub-workstations")
-        .w_full()
-        .gap(8.0)
-        .child(
-            rune::text("WORKSTATIONS")
-                .font(kit.ty.small_medium)
-                .color(kit.c.text_faint),
-        )
+fn workstation_diagnostics_screen(
+    state: &State,
+    details: WorkstationDiagnostics,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let card = match details {
+        WorkstationDiagnostics::Connection => {
+            workstation_connection_diagnostics(state, preferences, kit)
+        }
+        WorkstationDiagnostics::Runtime => workstation_runtime_diagnostics(state, preferences, kit),
+    };
+    let back = workstation_button(
+        "Back",
+        DIAGNOSTICS_BACK,
+        &icons::CHEVRON_LEFT,
+        preferences,
+        kit,
+        State::close_workstation_diagnostics,
+    )
+    .label("Back to Workstation Status");
+    let body = rune::col()
+        .key("workstation-diagnostics-details")
+        .role("region")
+        .label(details.label())
         .child(
             rune::row()
-                .w_full()
+                .center_y()
                 .gap(12.0)
-                .flex_wrap()
-                .child(active_card)
-                .child(switch_card),
+                .child(back)
+                .child(heading(details.label(), kit).role("heading")),
         )
+        .child(material::glass_panel(card.radius(12.0), preferences));
+    scroll(body, "workstation-diagnostics-body").on_key(|state: &mut State, event, tx| {
+        if event.key != Key::Escape {
+            return false;
+        }
+        if !tx.key_repeat() {
+            state.close_workstation_diagnostics(tx);
+        }
+        true
+    })
 }
 
-fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn workstation_connection_diagnostics(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let local = state.is_local_backend();
     let backend = if local { "Embedded" } else { "Distributed" };
     let transport = if local {
@@ -1365,7 +1480,6 @@ fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Ki
         .key("workstation-connection-details")
         .w_full()
         .gap(3.0)
-        .child(heading("Backend connection", kit).role("heading"))
         .child(diagnostic_field("Backend", backend, kit))
         .child(diagnostic_row("Transport", transport_value, kit))
         .child(
@@ -1392,6 +1506,15 @@ fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Ki
         if let Load::Failed(error) = &state.registration.receipt {
             details = details.child(line(error.as_str(), kit).role("alert"));
         }
+        if state.registration.context.is_none() && state.can_register() {
+            details = details.child(
+                ActionButton::new("Retry registration")
+                    .key("workstation-register")
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press(State::ensure_registration)
+                    .build(kit, preferences, None),
+            );
+        }
     }
     if let ConnectionStatus::Failed(error) = &state.connection.status {
         details = details.child(line(error.as_str(), kit).role("alert"));
@@ -1408,49 +1531,64 @@ fn workstation_diagnostics(state: &State, preferences: ViewPreferences, kit: &Ki
             kit,
         ))
     };
-    let mut body = rune::col()
+    rune::col()
         .key("gateway-backend-card")
         .w_full()
         .min_w(0.0)
         .padding(8.0)
         .gap(16.0)
-        .child(details);
-    if local {
-        if state.connected() {
-            if let Some(capabilities) = &state.connection.capabilities {
-                let assessment = assess_local_capabilities(capabilities);
-                body = body.child(
-                    rune::col()
-                        .key("workstation-advertised-capabilities")
-                        .w_full()
-                        .gap(6.0)
-                        .child(heading("Advertised capabilities", kit).role("heading"))
-                        .child(diagnostic_field(
-                            "API version",
-                            capabilities.api_version.to_string(),
-                            kit,
-                        ))
-                        .child(diagnostic_field(
-                            "Build",
-                            backend_build_label(capabilities),
-                            kit,
-                        ))
-                        .child(diagnostic_field(
-                            "Features",
-                            advertised_features(capabilities),
-                            kit,
-                        ))
-                        .children(local_capability_warnings(
-                            &assessment.warnings,
-                            preferences,
-                            kit,
-                        )),
-                );
-            }
-        }
-        body = body.children(local_runtime_diagnostics(state, preferences, kit));
+        .child(details)
+}
+
+fn workstation_runtime_diagnostics(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let runtime = local_runtime_diagnostics(state, preferences, kit);
+    let capabilities = state
+        .connection
+        .capabilities
+        .as_ref()
+        .filter(|_| state.connected());
+    let mut body = rune::col()
+        .key("workstation-runtime-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(16.0);
+    if let Some(capabilities) = capabilities {
+        let assessment = assess_local_capabilities(capabilities);
+        body = body.child(
+            rune::col()
+                .key("workstation-advertised-capabilities")
+                .w_full()
+                .gap(6.0)
+                .child(heading("Advertised capabilities", kit).role("heading"))
+                .child(diagnostic_field(
+                    "API version",
+                    capabilities.api_version.to_string(),
+                    kit,
+                ))
+                .child(diagnostic_field(
+                    "Build",
+                    backend_build_label(capabilities),
+                    kit,
+                ))
+                .child(diagnostic_field(
+                    "Features",
+                    advertised_features(capabilities),
+                    kit,
+                ))
+                .children(local_capability_warnings(
+                    &assessment.warnings,
+                    preferences,
+                    kit,
+                )),
+        );
+    } else if runtime.is_none() {
+        body = body.child(quiet(
+            "No Embedded runtime diagnostics have been reported.",
+            kit,
+        ));
     }
-    body
+    body.children(runtime)
 }
 
 fn diagnostic_field(label: &str, value: impl Into<String>, kit: &Kit) -> El {
@@ -2162,14 +2300,20 @@ mod tests {
     }
 
     #[test]
-    fn status_exposes_identity_and_scoped_disclosures_at_both_sizes() {
+    fn status_exposes_the_checklist_and_fixed_controls_at_both_sizes() {
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
             let runtime = runtime(Page::Workstation, false, size);
             let tree = runtime.accessibility_json().to_string();
             for label in ["Workstation Status", "Status checks · offline"] {
                 assert!(tree.contains(label), "missing {label} at {size:?}");
             }
-            assert!(runtime.find("workstation-diagnostics/trigger").is_some());
+            for key in [
+                super::DIAGNOSTICS_TOGGLE,
+                super::WORKSTATION_FOLDER_TOGGLE,
+                super::WORKSTATION_CONNECTION_TOGGLE,
+            ] {
+                assert!(runtime.find(key).is_some(), "missing status control {key}");
+            }
             assert!(runtime.find("status-checks-toggle/trigger").is_some());
             assert!(runtime.find("backend-readiness-checks").is_none());
             assert!(runtime.find("gateway-backend-card").is_none());
@@ -2187,11 +2331,12 @@ mod tests {
                 "refresh-checks",
                 "dataset-upload",
                 "sidebar-context-footer",
+                "workstation-setup-gateway",
+                "workstation-overview",
                 "nav-seed",
             ] {
                 assert!(runtime.find(key).is_none(), "retired status control {key}");
             }
-            assert!(runtime.find("workstation-setup-gateway").is_some());
             assert!(runtime.find("nav-workstation").is_some());
             assert!(runtime.find("nav-setup").is_some());
             assert!(
@@ -2262,13 +2407,16 @@ mod tests {
             assert_eq!(connected.state.page, Page::Workstation);
             let mut clock = 3.0 / 60.0;
             assert!(connected.find("gateway-backend-card").is_none());
+            click_within(&mut connected, super::DIAGNOSTICS_TOGGLE, size, &mut clock);
+            assert!(connected.find("workstation-diagnostics-options").is_some());
             click_within(
                 &mut connected,
-                "workstation-diagnostics/trigger",
+                super::DIAGNOSTICS_CONNECTION,
                 size,
                 &mut clock,
             );
             assert!(connected.find("gateway-backend-card").is_some());
+            assert!(connected.find("status-checks-toggle/trigger").is_none());
             let diagnostics_tree = connected.accessibility_json().to_string();
             for label in [
                 "Backend connection",
@@ -2841,8 +2989,8 @@ mod tests {
                 mods: Mods::default(),
             });
             runtime.frame(4.0 / 60.0);
-            assert_eq!(runtime.state.page, Page::Seed);
-            assert_eq!(runtime.state.seed_stage, SeedStage::Seed);
+            assert_eq!(runtime.state.page, Page::Brain);
+            assert!(runtime.find("actor-seed-wizard-dialog").is_some());
         }
     }
 
@@ -3241,13 +3389,38 @@ mod tests {
         let mut clock = 1.0 / 60.0;
         click_within(
             &mut setup_rt,
-            "workstation-diagnostics/trigger",
+            super::DIAGNOSTICS_TOGGLE,
+            (1280.0, 800.0),
+            &mut clock,
+        );
+        click_within(
+            &mut setup_rt,
+            super::DIAGNOSTICS_CONNECTION,
             (1280.0, 800.0),
             &mut clock,
         );
         assert!(setup_rt.find("gateway-backend-card").is_some());
         assert!(setup_rt.find("workstation-local-state-dir").is_some());
         assert!(setup_rt.find("workstation-stop-local-backend").is_none());
+        click_within(
+            &mut setup_rt,
+            super::DIAGNOSTICS_BACK,
+            (1280.0, 800.0),
+            &mut clock,
+        );
+        click_within(
+            &mut setup_rt,
+            super::DIAGNOSTICS_TOGGLE,
+            (1280.0, 800.0),
+            &mut clock,
+        );
+        click_within(
+            &mut setup_rt,
+            super::DIAGNOSTICS_RUNTIME,
+            (1280.0, 800.0),
+            &mut clock,
+        );
+        assert!(setup_rt.find("workstation-runtime-card").is_some());
         assert!(setup_rt.find("local-pressure-paused-alert").is_some());
         assert!(setup_rt.find("local-capability-warnings").is_some());
     }

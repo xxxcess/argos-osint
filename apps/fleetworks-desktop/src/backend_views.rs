@@ -2459,7 +2459,7 @@ pub(crate) fn maintenance(
     body
 }
 
-fn github_actor_csv_form(
+pub(crate) fn github_actor_csv_form(
     state: &State,
     blocked: bool,
     preferences: ViewPreferences,

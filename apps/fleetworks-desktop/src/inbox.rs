@@ -3194,16 +3194,27 @@ mod tests {
 
     #[test]
     fn docked_inbox_keeps_the_workspace_scrolled_and_usable() {
-        use crate::app::Load;
+        use fleetworks_contracts::readiness::ReadinessCheck;
+        use fleetworks_contracts::readiness::WorkstationReadiness;
+
         use crate::app::Page;
 
         for reduced_motion in [false, true] {
             let mut state = crate::tests::registered_fixture();
             state.seed_inbox_drawer_fixture();
             state.inbox.close();
-            state.workstation_diagnostics_open = true;
-            state.registration.receipt =
-                Load::Failed("Synthetic diagnostic detail for scroll retention. ".repeat(160));
+            state.complete_readiness(Ok(WorkstationReadiness::new(
+                "synthetic-deployment".into(),
+                "2026-01-01T00:00:00Z".into(),
+                vec![ReadinessCheck::new(
+                    ReadinessCheckId::Jobs,
+                    ReadinessState::Ready,
+                    "synthetic_check".into(),
+                    "Synthetic status detail for scroll retention. ".repeat(300),
+                    "2026-01-01T00:00:00Z".into(),
+                )],
+            )));
+            state.expanded_readiness.insert(ReadinessCheckId::Jobs);
             state.accessibility.fixture_override =
                 Some(crate::accessibility::FixtureAccessibility {
                     reduced_motion,

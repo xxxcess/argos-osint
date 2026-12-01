@@ -416,16 +416,25 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
     assert!(runtime.find("workstation-stop-local-backend").is_none());
     let mut clock = 0.0;
     for (viewport, key) in [
-        ("workstation-body", "workstation-hub-switch-card"),
-        ("startup-choice-controls", "workstation-stop-local-backend"),
+        (None, crate::views::WORKSTATION_FOLDER_TOGGLE),
+        (None, "workstation-folder-choose"),
+        (
+            Some("startup-choice-controls"),
+            "workstation-stop-local-backend",
+        ),
     ] {
-        runtime.update(|_, tx| tx.scroll_center_in_instant(viewport, key));
-        clock += 1.0 / 60.0;
-        runtime.frame(clock);
+        if let Some(viewport) = viewport {
+            runtime.update(|_, tx| tx.scroll_center_in_instant(viewport, key));
+            clock += 1.0 / 60.0;
+            runtime.frame(clock);
+        }
         let (x, y) = runtime.find(key).expect("visible Workstation control");
-        let ([left, top, width, height], _) = runtime
-            .presented(viewport)
-            .expect("Workstation scroll viewport");
+        let [left, top, width, height] = viewport.map_or([0.0, 0.0, size.0, size.1], |viewport| {
+            runtime
+                .presented(viewport)
+                .expect("Workstation scroll viewport")
+                .0
+        });
         assert!(
             (left..left + width).contains(&x) && (top..top + height).contains(&y),
             "{key} center ({x}, {y}) is outside the Workstation scroll viewport"
@@ -442,7 +451,7 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         runtime.pointer_up(x, y);
         clock += 1.0 / 60.0;
         runtime.frame(clock);
-        if key == "workstation-hub-switch-card" {
+        if key == "workstation-folder-choose" {
             assert!(
                 runtime.state.connected(),
                 "opening setup keeps the running backend"

@@ -174,7 +174,9 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
     });
     clock += 1.0 / 60.0;
     runtime.frame(clock);
-    assert_eq!(runtime.state.page, Page::Seed);
+    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.find("screen-brain").is_some());
+    assert!(runtime.find("actor-seed-wizard-dialog").is_some());
     assert!(runtime.find(SEED_ACTION_KEY).is_some());
     let kind = DatasetKind::ActorCatalog;
     let submission = Intent::Maintenance {
@@ -190,6 +192,7 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
         .intents
         .contains(&Intent::UploadDataset { kind }));
     assert!(runtime.find("maintenance-confirm").is_none());
+    assert!(runtime.find("maintenance-upload-loading").is_some());
 
     let mut upload = uploaded(kind);
     upload.row_count = Some(94_987);
@@ -205,13 +208,101 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
     clock += 1.0 / 60.0;
     runtime.frame(clock);
     assert!(runtime.find("maintenance-dataset-validated").is_some());
+    assert!(runtime.find(SEED_ACTION_KEY).is_none());
     assert!(runtime
         .accessibility_json()
         .to_string()
         .contains("Bundled CSV · 94,987 rows validated"));
     assert!(!runtime.state.intents.contains(&submission));
     click(&mut runtime, "maintenance-confirm", &mut clock);
-    assert!(runtime.state.intents.contains(&submission));
+    assert_eq!(
+        runtime
+            .state
+            .intents
+            .iter()
+            .filter(|intent| **intent == submission)
+            .count(),
+        1
+    );
+    assert!(runtime.find("maintenance-confirm").is_none());
+    click(&mut runtime, "maintenance-cancel", &mut clock);
+    assert!(!runtime.state.maintenance.actor_seed_wizard_open());
+    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some(crate::seed_wizard::DATA_FOCUS) && element.focused
+    }));
+}
+
+#[test]
+fn actor_seed_wizard_discards_a_validation_reply_after_back_or_cancel() {
+    let kind = DatasetKind::ActorCatalog;
+    for exit in ["actor-seed-wizard-back", "maintenance-cancel"] {
+        let mut state = state(false);
+        state.seed_startup_bundled_dataset_fixture();
+        state.fixture_show_actor_seed_wizard();
+        let mut runtime = runtime(state);
+        let mut clock = 0.0;
+        click(&mut runtime, BUNDLED_CSV_KEY, &mut clock);
+        let canceled_revision = runtime.state.maintenance.upload_revision;
+        click(&mut runtime, exit, &mut clock);
+        assert_eq!(runtime.state.page, Page::Brain);
+        assert!(matches!(runtime.state.maintenance.upload, Load::Idle));
+        if exit == "maintenance-cancel" {
+            assert!(!runtime.state.maintenance.actor_seed_wizard_open());
+            runtime.update(State::open_actor_seed_wizard);
+            clock += 1.0 / 60.0;
+            runtime.frame(clock);
+        }
+        click(&mut runtime, "actor-seed-wizard-path", &mut clock);
+        runtime.update(|state, _| {
+            state
+                .maintenance
+                .csv_path_prompt
+                .as_mut()
+                .unwrap()
+                .input
+                .replace_text("/fixture/new-actors.csv");
+        });
+        click(&mut runtime, "maintenance-csv-path-submit", &mut clock);
+        let current_revision = runtime.state.maintenance.upload_revision;
+        assert_ne!(current_revision, canceled_revision);
+        runtime.update(|state, _| {
+            state.complete_dataset_upload(
+                state.connection.epoch,
+                canceled_revision,
+                state.origin_revision,
+                kind,
+                Ok(uploaded(kind)),
+            );
+        });
+        assert!(matches!(runtime.state.maintenance.upload, Load::Loading));
+        assert!(runtime.state.maintenance.selected_dataset.is_none());
+        assert!(runtime.state.maintenance.confirmation.is_none());
+
+        runtime.update(|state, _| {
+            let mut upload = uploaded(kind);
+            upload.row_count = Some(8);
+            state.complete_dataset_upload(
+                state.connection.epoch,
+                current_revision,
+                state.origin_revision,
+                kind,
+                Ok(upload),
+            );
+        });
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        assert!(runtime.find("maintenance-confirm").is_some());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("new-actors.csv · 8 rows validated"));
+        assert!(!runtime
+            .state
+            .intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Maintenance { .. })));
+    }
 }
 
 #[test]

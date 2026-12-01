@@ -21,7 +21,6 @@ use rune_kit::Kit;
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::Page;
-use crate::app::SeedStage;
 use crate::app::State;
 use crate::icons;
 use crate::material::MetalFinish;
@@ -367,17 +366,6 @@ fn toggle_details(state: &mut State, id: ReadinessCheckId) {
     }
 }
 
-fn open_actor_maintenance(state: &mut State, tx: &mut Tx) {
-    if state
-        .maintenance_disabled_reason(MaintenanceOperation::SeedActors)
-        .is_none()
-    {
-        state.seed_stage = SeedStage::Seed;
-        state.navigate(Page::Seed);
-        tx.focus(crate::maintenance::SEED_ACTION_KEY, tx.focus_visible());
-    }
-}
-
 fn workstation_row_action(state: &State, row: &StatusCheckRow<'_>, kit: &Kit) -> Option<El> {
     let id = row.check.id;
     if state.page != Page::Workstation || state.setup_gateway {
@@ -481,8 +469,8 @@ fn check_action(state: &State, row: &StatusCheckRow<'_>, expanded: bool, kit: &K
         Some(ReadinessActionId::SeedActors)
             if state.page == Page::Workstation && !state.setup_gateway =>
         {
-            row_icon(&icons::SEED, "Open actor seed setup")
-                .on_press_tx(open_actor_maintenance)
+            row_icon(&icons::SEED, "Seed DB")
+                .on_press_tx(State::open_actor_seed_wizard)
                 .build(kit)
                 .key("readiness-action-actor_catalog-SeedActors")
         }
@@ -717,26 +705,13 @@ fn refresh_button(key: &str, state: &State, preferences: ViewPreferences, kit: &
         .build(kit, preferences, None)
 }
 
-/// Keep the highest-priority observed blocker and a safe next action above the disclosure.
-pub(crate) enum PrimaryIssueScope {
-    GatewaySetup,
-    Workstation { include_other_blockers: bool },
-}
-
-pub(crate) fn primary_issue(
+/// Keep the highest-priority observed blocker and a safe next action visible during setup.
+pub(crate) fn setup_primary_issue(
     state: &State,
-    scope: PrimaryIssueScope,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> Option<El> {
-    let setup = matches!(scope, PrimaryIssueScope::GatewaySetup);
-    let include_other_blockers = match scope {
-        PrimaryIssueScope::GatewaySetup => true,
-        PrimaryIssueScope::Workstation {
-            include_other_blockers,
-        } => include_other_blockers,
-    };
-    if setup && matches!(state.readiness, Load::Failed(_)) {
+    if matches!(state.readiness, Load::Failed(_)) {
         return Some(
             rune::row()
                 .key("readiness-critical")
@@ -757,21 +732,13 @@ pub(crate) fn primary_issue(
         return None;
     };
     let (check, status) = status_checks(state, readiness)
-        .filter(|check| {
-            check.id != ReadinessCheckId::Registration
-                && (setup
-                    || !matches!(
-                        check.id,
-                        ReadinessCheckId::ActorCatalog | ReadinessCheckId::ActorSearch
-                    ))
-        })
+        .filter(|check| check.id != ReadinessCheckId::Registration)
         .filter_map(|check| {
             if !state.readiness_check_fresh(check) {
                 return None;
             }
             let status = CheckStatus::of(check, true);
-            (status == CheckStatus::Failed || include_other_blockers && status.is_blocker())
-                .then_some((check, status))
+            status.is_blocker().then_some((check, status))
         })
         .min_by_key(|(check, status)| (status.rank(), check.id))?;
     let id = check.id;
@@ -833,26 +800,31 @@ fn maintenance_button(
     action: ReadinessActionId,
 ) -> Option<(El, Option<String>)> {
     let (operation, caption) = maintenance_action(action)?;
+    let opens_seed_wizard = operation == MaintenanceOperation::SeedActors
+        && state.page == Page::Workstation
+        && !state.setup_gateway;
     let reason = state.maintenance_disabled_reason(operation);
-    let button = ActionButton::new(caption)
-        .key(format!("readiness-action-{}-{action:?}", check.as_str()))
-        .finish(MetalFinish::Gunmetal)
-        .disabled(reason.is_some())
-        .on_press_tx(move |state: &mut State, tx| match operation {
-            MaintenanceOperation::SeedActors
-                if state.page == Page::Workstation && !state.setup_gateway =>
-            {
-                open_actor_maintenance(state, tx);
-            }
-            MaintenanceOperation::SeedActors => state.choose_dataset(DatasetKind::ActorCatalog, tx),
-            MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
-            _ => {}
-        })
-        .build(
-            kit,
-            preferences,
-            (!preferences.matte()).then_some(&state.pointer_offset),
-        );
+    let button = ActionButton::new(if opens_seed_wizard {
+        "Seed DB"
+    } else {
+        caption
+    })
+    .key(format!("readiness-action-{}-{action:?}", check.as_str()))
+    .finish(MetalFinish::Gunmetal)
+    .disabled(reason.is_some())
+    .on_press_tx(move |state: &mut State, tx| match operation {
+        MaintenanceOperation::SeedActors if opens_seed_wizard => {
+            state.open_actor_seed_wizard(tx);
+        }
+        MaintenanceOperation::SeedActors => state.choose_dataset(DatasetKind::ActorCatalog, tx),
+        MaintenanceOperation::ReindexActors => state.preview_maintenance(operation),
+        _ => {}
+    })
+    .build(
+        kit,
+        preferences,
+        (!preferences.matte()).then_some(&state.pointer_offset),
+    );
     Some((button, reason))
 }
 

@@ -43,6 +43,7 @@ pub mod registration;
 mod resource_settings;
 mod rock;
 mod search_catalog;
+mod seed_wizard;
 pub mod startup;
 mod startup_checks;
 pub mod submission;

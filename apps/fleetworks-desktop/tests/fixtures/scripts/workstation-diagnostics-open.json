@@ -1,7 +1,7 @@
 {
   "events": [
     { "t": 0.08, "type": "scroll", "key": "workstation-body", "dy": -640, "dur": 0.18 },
-    { "t": 0.55, "type": "click", "key": "workstation-diagnostics/trigger" },
-    { "t": 0.7, "type": "scroll", "key": "workstation-body", "dy": -180, "dur": 0.15 }
+    { "t": 0.55, "type": "click", "key": "workstation-diagnostics-toggle" },
+    { "t": 0.75, "type": "click", "key": "workstation-diagnostics-connection" }
   ]
 }

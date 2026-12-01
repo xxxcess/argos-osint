@@ -508,16 +508,12 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
             scale: 1.0,
         },
     );
+    runtime.on_key = app::spec().on_key;
+    runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
     runtime.frame(0.1);
-    let summary = status_check_element(&runtime, "workstation-hub-active-card");
-    assert_eq!(summary.role, "group");
-    assert!(!summary.focusable, "active workstation is a summary");
-    const SWITCH: &str = "workstation-hub-switch-card";
-    runtime.update(|_, tx| {
-        tx.scroll_center_in_instant("workstation-body", SWITCH);
-        tx.focus(SWITCH, true);
-    });
+    const SWITCH: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
+    runtime.update(|_, tx| tx.focus(SWITCH, true));
     runtime.frame(0.2);
     let wide = status_check_element(&runtime, SWITCH);
     assert!(wide.focused);
@@ -526,36 +522,80 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     runtime.frame(0.4);
     let compact = status_check_element(&runtime, SWITCH);
     assert_eq!(compact.path, wide.path);
-    assert!(compact.focused, "the switch card keeps keyboard focus");
-    assert!(runtime.find("workstation-hub-modules").is_none());
+    assert!(
+        compact.focus_visible,
+        "the Workstation control keeps keyboard focus"
+    );
+    let mut frame = 0;
+    press_status_check(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, "workstation-folder-choose").focus_visible);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.state.startup.active());
+    assert!(runtime.find("startup-folder-grid").is_some());
     runtime.key(rune::KeyEvent {
-        key: rune::Key::Enter,
+        key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
-    runtime.frame(0.5);
-    assert!(runtime.state.startup.active());
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, SWITCH).focus_visible);
 }
 
 #[test]
-fn workstation_controls_stay_in_place_when_diagnostics_changes() {
-    const ACTION: &str = "workstation-hub-switch-card";
-    const DISCLOSURE: &str = "workstation-diagnostics/trigger";
+fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
+
+    const ACTIONS: &str = "workstation-status-actions";
+    const DIAGNOSTICS: &str = "workstation-diagnostics-toggle";
+    const OPTIONS: &str = "workstation-diagnostics-options";
     for size in [(640.0, 480.0), (1440.0, 860.0)] {
-        let mut runtime = Runtime::new(registered_fixture(), app::view, size, Env::new(true, 1.0));
+        let mut state = registered_fixture();
+        state.complete_readiness(Ok(WorkstationReadiness::new(
+            "synthetic-deployment".into(),
+            "2026-01-01T00:00:00Z".into(),
+            vec![ReadinessCheck::new(
+                ReadinessCheckId::Jobs,
+                ReadinessState::Ready,
+                "synthetic_check".into(),
+                "Checked the current jobs read. ".repeat(300),
+                "2026-01-01T00:00:00Z".into(),
+            )],
+        )));
+        state.expanded_readiness.insert(ReadinessCheckId::Jobs);
+        let mut runtime = Runtime::new(state, app::view, size, Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
-        runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", DISCLOSURE));
+        let controls = status_check_element(&runtime, ACTIONS);
+        assert_eq!(controls.rect, controls.visible);
+        assert!(controls.fill.a < 1.0);
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
-        let anchor = status_check_element(&runtime, ACTION).target;
-        for (frame, open) in [(0.3, true), (0.4, false)] {
-            let (x, y) = runtime.find(DISCLOSURE).expect("Diagnostics");
-            assert!(runtime.element_at_in(DISCLOSURE, x, y).is_some());
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(frame);
-            assert_eq!(runtime.state.workstation_diagnostics_open, open);
-            assert_eq!(status_check_element(&runtime, ACTION).target, anchor);
-        }
+        let table = status_check_element(&runtime, "readiness-status-table");
+        assert!(table.scrolled[1] > 1.0);
+        assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
+        assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
+
+        let mut frame = 0;
+        focus_status_check(&mut runtime, DIAGNOSTICS, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        let popover = status_check_element(&runtime, OPTIONS).rect;
+        assert!(popover[1] + popover[3] < status_check_element(&runtime, DIAGNOSTICS).rect[1]);
+        assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
+        assert_eq!(
+            status_check_element(&runtime, "readiness-status-table").scrolled,
+            table.scrolled
+        );
+
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        tick_status_checks(&mut runtime, &mut frame);
+        assert!(runtime.find(OPTIONS).is_none());
+        assert!(status_check_element(&runtime, DIAGNOSTICS).focus_visible);
     }
 }
 
@@ -581,7 +621,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(disconnected.find("sidebar-context-footer").is_none());
     assert!(disconnected.find("nav-workstation").is_some());
     assert!(disconnected.find("nav-setup").is_some());
-    assert!(disconnected.find("workstation-setup-gateway").is_some());
+    assert!(disconnected.find("workstation-connection-toggle").is_some());
     assert!(disconnected.find("connection-editor").is_none());
     assert!(disconnected.find("host-resources-card").is_none());
     assert!(disconnected.find("local-client-scope").is_none());
@@ -599,8 +639,14 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     }
 
     let (x, y) = disconnected
-        .find("workstation-setup-gateway")
-        .expect("Workstation Status setup action");
+        .find("workstation-connection-toggle")
+        .expect("Connection control");
+    disconnected.pointer_down(x, y);
+    disconnected.pointer_up(x, y);
+    disconnected.frame(1.0 / 60.0);
+    let (x, y) = disconnected
+        .find("workstation-connection-embedded")
+        .expect("Embedded setup option");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
     disconnected.frame(1.0 / 60.0);
@@ -1398,16 +1444,20 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
         assert!(runtime.find(FAILED_DETAIL).is_none());
 
-        // The blocker must be visible in the initial viewport on all three surfaces.
-        let critical = assert_status_check_fully_visible(&runtime, CRITICAL);
-        assert_eq!(critical.scrolled, [0.0, 0.0], "{kind:?}, setup={setup}");
-        assert_eq!(critical.label.as_deref(), Some("Refresh checks"));
-        assert!(critical.focusable);
-        focus_status_check(&mut runtime, CRITICAL, &mut frame);
-        runtime.state.intents.clear();
-        press_status_check(&mut runtime, &mut frame);
-        assert!(runtime.state.intents.contains(&Intent::Readiness));
-        assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
+        if setup {
+            let critical = assert_status_check_fully_visible(&runtime, CRITICAL);
+            assert_eq!(critical.scrolled, [0.0, 0.0], "{kind:?}, setup={setup}");
+            assert_eq!(critical.label.as_deref(), Some("Refresh checks"));
+            assert!(critical.focusable);
+            focus_status_check(&mut runtime, CRITICAL, &mut frame);
+            runtime.state.intents.clear();
+            press_status_check(&mut runtime, &mut frame);
+            assert!(runtime.state.intents.contains(&Intent::Readiness));
+            assert!(runtime.find(FAILED_ROW).is_none());
+        } else {
+            assert!(runtime.find(CRITICAL).is_none());
+            assert_status_check_fully_visible(&runtime, FAILED_ROW);
+        }
 
         focus_status_check(&mut runtime, disclosure, &mut frame);
         if setup {
@@ -1518,7 +1568,9 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         assert!(runtime.find(FAILED_ROW).is_none());
         runtime.update(|_, tx| tx.scroll_into_view(CRITICAL));
         tick_status_checks(&mut runtime, &mut frame);
-        assert_status_check_fully_visible(&runtime, CRITICAL);
+        if setup {
+            assert_status_check_fully_visible(&runtime, CRITICAL);
+        }
     }
 }
 
@@ -1596,9 +1648,8 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     runtime.reduced_motion = true;
     let mut frame = 0;
     tick_status_checks(&mut runtime, &mut frame);
-    let blocker = status_check_element(&runtime, "readiness-critical-action");
-    assert_eq!(blocker.visible, blocker.rect);
-    assert_eq!(blocker.label.as_deref(), Some("Refresh checks"));
+    assert!(runtime.find("readiness-critical-action").is_none());
+    assert_status_check_fully_visible(&runtime, "readiness-trigger-jobs");
     assert!(runtime.find("workstation-services").is_none());
     let header = status_check_element(&runtime, "readiness-status-table-header");
     let column_labels: Vec<_> = runtime
@@ -1617,7 +1668,7 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     assert!(runtime.find("readiness-details-actor_catalog").is_none());
     let seed = status_check_element(&runtime, SEED);
     assert!(seed.focusable);
-    assert_eq!(seed.label.as_deref(), Some("Open actor seed setup"));
+    assert_eq!(seed.label.as_deref(), Some("Seed DB"));
     assert!(seed.target[0] > catalog_status.target[0]);
     runtime.update(|_, tx| {
         tx.scroll_into_view(SEED);
@@ -1626,8 +1677,9 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     tick_status_checks(&mut runtime, &mut frame);
     assert!(status_check_element(&runtime, SEED).focused);
     press_status_check(&mut runtime, &mut frame);
-    assert_eq!(runtime.state.page, Page::Seed);
-    assert_eq!(runtime.state.seed_stage, crate::app::SeedStage::Seed);
+    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.find("actor-seed-wizard-dialog").is_some());
+    assert!(runtime.state.maintenance.last_request.is_none());
 
     runtime.update(|state, _| {
         state.navigate(Page::Workstation);
@@ -1646,6 +1698,7 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
         state.complete_readiness(Ok(next));
     });
     tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find("actor-seed-wizard-dialog").is_none());
     let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
     let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
     assert!(jobs_status.target[1] < catalog_status.target[1]);
@@ -1866,7 +1919,8 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
     assert!(runtime.find("workstation-jobs-counts").is_none());
     assert!(runtime.find("backend-readiness-checks").is_some());
     assert!(runtime.find("status-checks-toggle/trigger").is_some());
-    assert!(runtime.find("workstation-diagnostics/trigger").is_some());
+    const DIAGNOSTICS: &str = "workstation-diagnostics-toggle";
+    assert!(runtime.find(DIAGNOSTICS).is_some());
     assert!(runtime.find("host-resources-card").is_none());
     assert!(!runtime
         .accessibility_json()
@@ -1905,20 +1959,13 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
         .unwrap()
         .contains("Latest refresh failed: gateway timed out"));
 
-    runtime.update(|_, tx| {
-        tx.scroll_into_view("workstation-diagnostics/trigger");
-        tx.focus("workstation-diagnostics", true);
-    });
-    tick_status_checks(&mut runtime, &mut frame);
-    assert!(runtime.elements().iter().any(|element| {
-        element.focused && element.path.ends_with("/workstation-diagnostics/trigger")
-    }));
-    runtime.key(rune::KeyEvent {
-        key: rune::Key::Text(" ".into()),
-        mods: rune::Mods::default(),
-    });
-    tick_status_checks(&mut runtime, &mut frame);
-    assert!(runtime.state.workstation_diagnostics_open);
+    focus_status_check(&mut runtime, DIAGNOSTICS, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, "workstation-diagnostics-connection").focus_visible);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find("workstation-diagnostics-details").is_some());
+    assert!(runtime.find("status-checks-toggle/trigger").is_none());
+    assert!(status_check_element(&runtime, "workstation-diagnostics-back").focus_visible);
     let details = runtime.accessibility_json().to_string();
     assert!(details.contains("Registration ID") && details.contains("synthetic-registration"));
 
@@ -1942,6 +1989,9 @@ fn workstation_diagnostics_expose_current_registration_and_keep_metrics_in_the_t
     assert!(offline.contains("Unregistered"));
     assert!(!offline.contains("synthetic-registration"));
     assert!(runtime.find("toolbar-telemetry").is_none());
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find("status-checks-toggle/trigger").is_some());
+    assert!(status_check_element(&runtime, DIAGNOSTICS).focus_visible);
 }
 
 pub(crate) fn brain_search_response_fixture() -> ActorSearchResponse {

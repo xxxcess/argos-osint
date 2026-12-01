@@ -138,7 +138,8 @@ impl State {
     /// Whether any active page confirmation dialog is currently pending.
     /// Commands defers instead of layering over or dismissing pending confirmations.
     pub(crate) fn has_active_confirmation_dialog(&self) -> bool {
-        self.confirm_maintenance_dialog
+        self.maintenance.actor_seed_wizard_open()
+            || self.confirm_maintenance_dialog
             || self.maintenance.confirmation.is_some()
             || self.configuration.confirmation.is_some()
             || self.transfer.confirmation.is_some()

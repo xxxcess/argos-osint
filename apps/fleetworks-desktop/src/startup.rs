@@ -976,6 +976,8 @@ impl State {
         };
         self.settings_open = false;
         self.setup_gateway = false;
+        self.workstation_menu = None;
+        self.workstation_diagnostics = None;
         tx.instant();
         let first =
             if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
@@ -984,6 +986,19 @@ impl State {
                 BACK
             };
         tx.focus(first, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn open_workstation_folder_form_from(
+        &mut self,
+        return_focus: &'static str,
+        tx: &mut Tx,
+    ) {
+        self.open_workstation_setup_from(Some(return_focus), tx);
+        if self.can_choose_startup_destination()
+            && (self.fixture || self.workspaces.container.is_some())
+        {
+            self.open_embedded_folder(tx);
+        }
     }
 
     pub(crate) fn dismiss_workstation_setup(&mut self, tx: &mut Tx) -> bool {
@@ -997,14 +1012,28 @@ impl State {
         let focus = match (self.page, self.connected(), self.startup.return_focus) {
             (_, _, Some("inbox-toggle")) => "inbox-toggle",
             (_, false, Some("nav-setup")) => "nav-setup",
-            (app::Page::Workstation, true, None) => "workstation-hub-switch-card",
-            (app::Page::Workstation, false, None) => "workstation-setup-gateway",
+            (
+                app::Page::Workstation,
+                _,
+                Some(
+                    key @ (views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE),
+                ),
+            ) => key,
+            (app::Page::Workstation, true, _) => views::WORKSTATION_FOLDER_TOGGLE,
+            (app::Page::Workstation, false, _) => views::WORKSTATION_CONNECTION_TOGGLE,
             _ => self.shell_focus_anchor(),
         };
         self.startup.finish();
         tx.instant();
         tx.focus(focus, tx.by_keys() || tx.focus_visible());
-        tx.scroll_into_view(focus);
+        if matches!(
+            focus,
+            views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE
+        ) {
+            self.restore_workstation_scroll(tx);
+        } else {
+            tx.scroll_into_view(focus);
+        }
         true
     }
 
@@ -1425,7 +1454,15 @@ impl State {
             return;
         }
         let focus = if self.startup.reentry {
-            "workstation-hub-switch-card"
+            self.startup
+                .return_focus
+                .filter(|key| {
+                    matches!(
+                        *key,
+                        views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE
+                    )
+                })
+                .unwrap_or(views::WORKSTATION_FOLDER_TOGGLE)
         } else {
             "nav-workstation"
         };
@@ -1614,12 +1651,13 @@ mod tests {
             },
         );
         runtime.on_key = crate::app::spec().on_key;
+        runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
-        let opener = "workstation-hub-switch-card";
+        let opener = views::WORKSTATION_FOLDER_TOGGLE;
         for (time, exit_key) in [(0.1, Key::Escape), (1.1, Key::Enter)] {
-            runtime.update(|_, tx| tx.scroll_center_in_instant("workstation-body", opener));
-            runtime.frame(time);
             click(&mut runtime, opener);
+            runtime.frame(time);
+            click(&mut runtime, "workstation-folder-choose");
             runtime.frame(time + 0.1);
             let stop = runtime
                 .elements()
@@ -1671,14 +1709,11 @@ mod tests {
                 },
             );
             runtime.on_key = crate::app::spec().on_key;
+            runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
-            runtime.update(State::open_workstation_setup);
+            click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             runtime.frame(0.1);
-            assert_eq!(
-                runtime.find(STOP_EMBEDDED).is_some(),
-                kind == BackendKind::Local
-            );
-            click(&mut runtime, DISTRIBUTED);
+            click(&mut runtime, "workstation-connection-distributed");
             runtime.frame(0.2);
             assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
             assert!(runtime.find("startup-open-workstation").is_none());
@@ -1699,6 +1734,10 @@ mod tests {
             key(&mut runtime, Key::Escape);
             runtime.frame(0.5);
             assert!(runtime.find(DISTRIBUTED).is_some());
+            assert_eq!(
+                runtime.find(STOP_EMBEDDED).is_some(),
+                kind == BackendKind::Local
+            );
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
 

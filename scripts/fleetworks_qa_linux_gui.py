@@ -434,10 +434,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         return None
 
     def bundled_actor_ready():
+        wizard = find("actor-seed-wizard-dialog")
         rows = find("maintenance-dataset-validated", label=f"Bundled CSV · {BUNDLED_ACTOR_ROWS:,} rows validated")
-        local = find("maintenance-seed", button=True)
         seed = find("maintenance-confirm", button=True)
-        if any(screen_bounds(node, atspi) is None for node in (rows, local, seed)):
+        if any(screen_bounds(node, atspi) is None for node in (wizard, rows, seed)):
             return None
         return True
 
@@ -469,6 +469,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     subprocess.run(["scrot", "--overwrite", str(output / "workstation-actor-seed-confirmation.png")],
                    check=True, timeout=5)
     button("maintenance-cancel")
+    wait_for(lambda: find("screen-brain") if find("actor-seed-wizard-dialog") is None else None,
+             app, "Data after cancelling the actor CSV wizard", timeout=4)
     if pointer is not None:
         state = home / ".fleetworks/local-backend/embedded"
         fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

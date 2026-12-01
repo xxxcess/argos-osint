@@ -99,6 +99,7 @@ const SOURCES_BACK: &str = "inbox-qa-sources-back";
 const TRACE_TOGGLE: &str = "inbox-qa-trace-toggle";
 const TRACE_CONTENT: &str = "inbox-qa-trace";
 const TRACE_BACK: &str = "inbox-qa-trace-back";
+const HISTORY_NAVIGATION: &str = "inbox-qa-history";
 const HISTORY_PREVIOUS: &str = "inbox-qa-history-previous";
 const HISTORY_NEXT: &str = "inbox-qa-history-next";
 const HISTORY_ARROW_SIZE: f32 = 28.0;
@@ -3178,7 +3179,7 @@ fn qa_turn_state_chip(state: &chat_ui::TurnState, kit: &Kit) -> Option<El> {
 
 fn qa_message_bubble(
     message: &chat_ui::ChatMessage,
-    visible_owner: Option<chat_ui::Role>,
+    centered: bool,
     trailing_header: Option<El>,
     trailing_state: Option<El>,
     sources: Option<El>,
@@ -3201,38 +3202,32 @@ fn qa_message_bubble(
         ),
         None => state,
     };
-    let header = (visible_owner.is_some()
-        || message.timestamp.is_some()
-        || trailing_header.is_some())
-    .then(|| {
-        let header = rune::row()
-            .key(format!("{key}-header"))
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .center_y()
-            .children(visible_owner.map(|role| {
-                let name = match role {
-                    chat_ui::Role::Operator => "You",
-                    chat_ui::Role::Assistant => "Assistant",
-                };
-                rune::text(name)
-                    .font(kit.ty.small_medium)
-                    .color(theme::hex(theme::TEXT_MUTED))
-                    .a11y_hidden()
-            }))
-            .children(message.timestamp.as_deref().map(|time| {
-                rune::text(time)
-                    .key(format!("{key}-time"))
-                    .font(kit.ty.text_xsmall)
-                    .color(theme::hex(theme::TEXT_MUTED))
-            }));
-        if let Some(trailing) = trailing_header {
-            header.w_full().child(rune::spacer()).child(trailing)
-        } else {
-            header
-        }
-    });
+    let header =
+        (operator || message.timestamp.is_some() || trailing_header.is_some()).then(|| {
+            let header = rune::row()
+                .key(format!("{key}-header"))
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .children(operator.then(|| {
+                    rune::text("You")
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                        .a11y_hidden()
+                }))
+                .children(message.timestamp.as_deref().map(|time| {
+                    rune::text(time)
+                        .key(format!("{key}-time"))
+                        .font(kit.ty.text_xsmall)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                }));
+            if let Some(trailing) = trailing_header {
+                header.w_full().child(rune::spacer()).child(trailing)
+            } else {
+                header
+            }
+        });
     let mut body = rune::col().w_full().gap(6.0).children(header);
     if !message.text.is_empty() {
         body = body.child(
@@ -3275,7 +3270,9 @@ fn qa_message_bubble(
         material::glass_panel(base, preferences)
     };
     let row = rune::row().w_full();
-    if operator {
+    if centered {
+        row.justify_center().child(surface)
+    } else if operator {
         row.child(rune::spacer()).child(surface)
     } else {
         row.child(surface).child(rune::spacer())
@@ -3521,7 +3518,9 @@ fn conversation(
         } else {
             return None;
         };
-    let question_row = (!request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX)).then(|| {
+    let show_question =
+        !question.trim().is_empty() && !request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX);
+    let question_row = show_question.then(|| {
         let question = chat_ui::ChatMessage {
             id: "inbox-qa-question".into(),
             role: chat_ui::Role::Operator,
@@ -3532,15 +3531,7 @@ fn conversation(
         };
         crate::inbox::enter_from_below(
             message_row(
-                qa_message_bubble(
-                    &question,
-                    Some(question.role),
-                    None,
-                    None,
-                    None,
-                    kit,
-                    preferences,
-                ),
+                qa_message_bubble(&question, false, None, None, None, kit, preferences),
                 QUESTION_ROW,
             ),
             preferences,
@@ -3575,7 +3566,7 @@ fn conversation(
             message_row(
                 qa_message_bubble(
                     &answer,
-                    None,
+                    !show_question,
                     timing,
                     recovery,
                     observations,
@@ -3592,26 +3583,13 @@ fn conversation(
     let turn = rune::col()
         .key(format!("inbox-qa-turn-{request_id}"))
         .w_full()
+        .min_w(0.0)
         .transition(rune::Transition::none())
         .child(bubbles);
-    let show_arrows = state.supports_inbox_qa_history() && qa.earlier_turns().next().is_some();
-    let transcript = rune::row()
-        .key("inbox-qa-history")
-        .w_full()
-        .items_center()
-        .gap(6.0)
-        .children(
-            show_arrows
-                .then(|| history_arrow_slot(qa, HistoryDirection::Previous, kit, preferences)),
-        )
-        .child(turn.grow(1.0).min_w(0.0))
-        .children(
-            show_arrows.then(|| history_arrow_slot(qa, HistoryDirection::Next, kit, preferences)),
-        );
-    let transcript = if qa.trace_returning {
-        transcript_slide(transcript, -24.0, preferences)
+    let turn = if qa.trace_returning {
+        transcript_slide(turn, -24.0, preferences)
     } else {
-        transcript
+        turn
     };
     Some(
         rune::col()
@@ -3620,7 +3598,7 @@ fn conversation(
             .min_w(0.0)
             .min_h(min_height)
             .justify_center()
-            .child(transcript),
+            .child(turn),
     )
 }
 
@@ -3768,6 +3746,34 @@ pub(crate) fn transcript_footer(
         return None;
     }
     let transcript_actions = !state.displayed_sources_open() && !state.displayed_trace_open();
+    let qa = &state.inbox_qa;
+    let history = (transcript_actions
+        && has_exchange
+        && state.supports_inbox_qa_history()
+        && qa.earlier_turns().next().is_some())
+    .then(|| {
+        rune::row()
+            .key(HISTORY_NAVIGATION)
+            .role("group")
+            .label("Browse transcript exchanges")
+            .w_full()
+            .py(2.0)
+            .gap(6.0)
+            .center_y()
+            .justify_center()
+            .child(history_arrow_slot(
+                qa,
+                HistoryDirection::Previous,
+                kit,
+                preferences,
+            ))
+            .child(history_arrow_slot(
+                qa,
+                HistoryDirection::Next,
+                kit,
+                preferences,
+            ))
+    });
     let sources = displayed_turn
         .filter(|turn| transcript_actions && !turn.findings.is_empty())
         .map(|turn| sources_button(turn, kit));
@@ -3809,18 +3815,20 @@ pub(crate) fn transcript_footer(
         .children(sources)
         .children(attachment);
     Some(
-        rune::row()
-            .key(TRANSCRIPT_FOOTER)
-            .w_full()
-            .min_h(36.0)
-            .px(12.0)
-            .gap(6.0)
-            .center_y()
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-            // Equal side slots center Thinking independently of Sources and context widths.
-            .child(actions)
-            .children(trace)
-            .children(metrics),
+        rune::col().w_full().children(history).child(
+            rune::row()
+                .key(TRANSCRIPT_FOOTER)
+                .w_full()
+                .min_h(36.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+                // Equal side slots center Thinking independently of Sources and context widths.
+                .child(actions)
+                .children(trace)
+                .children(metrics),
+        ),
     )
 }
 
@@ -4897,12 +4905,36 @@ mod tests {
     }
 
     #[test]
+    fn assistant_only_messages_are_horizontally_centered() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            for (request, question) in [
+                ("goto-thread-fixture-request", "How far along is it?"),
+                ("fixture-no-question", " "),
+            ] {
+                let mut answered = turn(QaTurnState::Answered, 3);
+                answered.request_id = request.into();
+                answered.question = question.into();
+                let runtime = qa_drawer(size, Some(answered));
+                assert!(runtime.find(QUESTION_ROW).is_none());
+                let (row, _) = runtime.presented(ANSWER_ROW).unwrap();
+                let (reply, _) = runtime.presented(REPLY).unwrap();
+                assert!(reply[2] < row[2]);
+                assert!((reply[0] + reply[2] * 0.5 - row[0] - row[2] * 0.5).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
     fn transcript_centers_short_bubbles_and_keeps_long_bubbles_scrollable() {
         for (size, expect_spare_room) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
             let mut runtime = active_drawer(size);
             let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
             let (context, _) = runtime.presented(CONTEXT_DIAL).unwrap();
             let (pair, _) = runtime.presented("inbox-qa-turn-fixture-request").unwrap();
+            let (question, _) = runtime.presented("chat-message-inbox-qa-question").unwrap();
+            let (reply, _) = runtime.presented(REPLY).unwrap();
+            assert!((question[0] + question[2] - pair[0] - pair[2]).abs() < 0.5);
+            assert!((reply[0] - pair[0]).abs() < 0.5);
             let fits = pair[3] + 24.0 <= viewport[3];
             if expect_spare_room {
                 assert!(
@@ -5850,6 +5882,10 @@ mod tests {
             oldest.request_id = "oldest-request".into();
             oldest.question = OLDEST_QUESTION.into();
             runtime.update(move |state, tx| {
+                let mut live = turn(QaTurnState::Running, 1);
+                live.provisional_reply =
+                    Some("The search service is still warming up. ".repeat(75));
+                state.inbox_qa.adopt(Some(live));
                 state.seed_inbox_qa_history_fixture(vec![
                     turn(QaTurnState::Running, 1),
                     older.clone(),
@@ -5857,7 +5893,7 @@ mod tests {
                     oldest,
                 ]);
                 state.inbox_qa.draft = TextEdit::new("Unsent follow-up");
-                tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+                tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
             });
             runtime.frame(0.75);
             assert!(runtime.find(HISTORY_NEXT).is_none());
@@ -5869,12 +5905,9 @@ mod tests {
                 0
             );
             let (latest_rect, _) = runtime.presented("inbox-qa-turn-fixture-request").unwrap();
-            let (x, y) = runtime.find(HISTORY_PREVIOUS).unwrap();
-            let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
-            assert!(y >= viewport[1] && y < viewport[1] + viewport[3]);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(1.0);
+            assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(false));
+            press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.75);
+            assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(true));
             let tree = runtime.accessibility_json();
             assert!(tree.to_string().contains(OLDER_QUESTION));
             for (key, time) in older_times {
@@ -5891,6 +5924,11 @@ mod tests {
             assert!(rendered.contains("Used previous exchange"));
             assert!(runtime.find("inbox-qa-stop").is_some());
             let (middle_rect, _) = runtime.presented("inbox-qa-turn-older-request").unwrap();
+            let (navigation, _) = runtime.presented(HISTORY_NAVIGATION).unwrap();
+            let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
+            let (footer, _) = runtime.presented(TRANSCRIPT_FOOTER).unwrap();
+            assert!((navigation[1] - viewport[1] - viewport[3]).abs() < 0.5);
+            assert!((navigation[1] + navigation[3] - footer[1]).abs() < 0.5);
             let elements = runtime.elements();
             for (key, label) in [
                 (HISTORY_PREVIOUS, "Previous exchange"),
@@ -5902,13 +5940,14 @@ mod tests {
                     .expect("transcript control");
                 assert_eq!(arrow.label.as_deref(), Some(label));
                 assert!(arrow.focusable);
-                let mid_y = middle_rect[1] + middle_rect[3] * 0.5;
+                let mid_y = navigation[1] + navigation[3] * 0.5;
                 assert!((arrow.rect[1] + arrow.rect[3] * 0.5 - mid_y).abs() < 1.0);
             }
             let (previous, _) = runtime.presented(HISTORY_PREVIOUS).unwrap();
             let (next, _) = runtime.presented(HISTORY_NEXT).unwrap();
-            assert!(previous[0] + previous[2] <= middle_rect[0]);
-            assert!(middle_rect[0] + middle_rect[2] <= next[0]);
+            assert!((next[0] - previous[0] - previous[2] - 6.0).abs() < 0.5);
+            let controls_center = (previous[0] + next[0] + next[2]) * 0.5;
+            assert!((controls_center - navigation[0] - navigation[2] * 0.5).abs() < 0.5);
             assert!((latest_rect[0] - middle_rect[0]).abs() < 1.0);
             assert!((latest_rect[2] - middle_rect[2]).abs() < 1.0);
 
@@ -5924,6 +5963,7 @@ mod tests {
             press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.9);
             assert!(runtime.find(OLDER_CITATION).is_some());
             assert!(runtime.find(RESPONSE_TIME).is_none());
+            assert!(runtime.find(HISTORY_NAVIGATION).is_none());
 
             runtime.update(|state, _| {
                 state.inbox_qa.adopt(Some(turn(QaTurnState::Answered, 3)));

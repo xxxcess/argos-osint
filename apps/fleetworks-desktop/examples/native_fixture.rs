@@ -951,7 +951,15 @@ mod native {
         state.fixture_show_inbox_qa_expired(1, turn);
     }
 
-    fn inbox_qa_thread_scene(state: &mut State, preview: bool, list: bool) {
+    #[derive(Clone, Copy)]
+    enum InboxQaThreadScene {
+        Preview,
+        Conversation,
+        Shortcut,
+        List,
+    }
+
+    fn inbox_qa_thread_scene(state: &mut State, scene: InboxQaThreadScene) {
         registered(state);
         triage_connection(state, QaPhase::Ready);
         let mut settings = gpt2_settings(QaPhase::Ready);
@@ -974,14 +982,24 @@ mod native {
             QaThread::new(readiness_scope, "Actor Search".into(), 1_767_225_600_000),
         ];
         let mut turns = Vec::new();
-        if !preview {
+        if !matches!(scene, InboxQaThreadScene::Preview) {
+            let shortcut = matches!(scene, InboxQaThreadScene::Shortcut);
+            let (request, reply) = if shortcut {
+                (
+                    "goto-thread-fixture-actor-seed-thread-request",
+                    "The seed job has processed 250 actor rows.",
+                )
+            } else {
+                (
+                    "fixture-actor-seed-thread-request",
+                    "The actor catalog seed job is running. It has processed 250 of 1,000 actor rows.",
+                )
+            };
             let mut turn = QaTurn::queued(
                 "fixture-actor-seed-thread-turn".into(),
-                "fixture-actor-seed-thread-request".into(),
+                request.into(),
                 "How far along is this job?".into(),
             );
-            let reply =
-                "The actor catalog seed job is running. It has processed 250 of 1,000 actor rows.";
             turn.thread = Some(job_scope.clone());
             turn.state = QaTurnState::Answered;
             turn.cursor = 4;
@@ -999,7 +1017,21 @@ mod native {
             ));
             turn.reply = Some(reply.into());
             turns.push(turn);
+            if shortcut {
+                let mut previous = QaTurn::queued(
+                    "fixture-actor-seed-earlier-turn".into(),
+                    "fixture-actor-seed-earlier-request".into(),
+                    "Has the seed job started?".into(),
+                );
+                previous.thread = Some(job_scope.clone());
+                previous.state = QaTurnState::Answered;
+                previous.cursor = 3;
+                previous.completed_at = Some(1_767_225_610);
+                previous.reply = Some("The seed job has processed 125 actor rows.".into());
+                turns.push(previous);
+            }
         }
+        let list = matches!(scene, InboxQaThreadScene::List);
         let selected = if list {
             QaThreadScope::General
         } else {
@@ -1357,26 +1389,29 @@ mod native {
                     inbox_qa_job_recovery(state, None, false);
                 }),
                 ("inbox-qa-thread-preview", |state| {
-                    inbox_qa_thread_scene(state, true, false);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Preview);
                 }),
                 ("inbox-qa-thread-conversation", |state| {
-                    inbox_qa_thread_scene(state, false, false);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
+                }),
+                ("inbox-qa-shortcut-thread", |state| {
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Shortcut);
                 }),
                 ("inbox-qa-thread-collapsed", |state| {
-                    inbox_qa_thread_scene(state, false, false);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
                 }),
                 ("inbox-qa-thread-reopened", |state| {
-                    inbox_qa_thread_scene(state, false, false);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
                 }),
                 ("inbox-qa-thread-list", |state| {
-                    inbox_qa_thread_scene(state, false, true);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
                 ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
                 ("inbox-qa-threads-open-from-strip", |state| {
-                    inbox_qa_thread_scene(state, false, false);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
                 }),
                 ("inbox-qa-thread-delete-confirm", |state| {
-                    inbox_qa_thread_scene(state, false, true);
+                    inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
                 ("inbox-qa-pack-missing", |state| {
                     inbox_qa_unavailable(state, QaAvailabilityReason::PackMissing);

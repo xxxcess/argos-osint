@@ -70,7 +70,7 @@ A verified reply can offer two **Next** links with distinct supported reads, suc
 
 The thread list uses a leading right arrow for the current conversation. The X at the end of a saved source thread reveals `delete`. Confirming removes that conversation and its saved replies from the current registration. If its turn is active, the conversation remains available until it settles. General remains the default. [Saved thread storage](../../../crates/argos-osint-core/src/storage/inbox_qa/threads.rs)
 
-**Previous exchange** and **Next exchange** browse completed turns in the current thread. An arrow hides at its corresponding end. A new submission returns the transcript to the current turn. Messages show the workstation's local time when available. The response stopwatch appears at the upper right of the reply, on the same row as its timestamp. **Sources** is the first control at the bottom left when the reply has findings. **Used previous exchange** indicates that a retained subject, choice or exchange informed the reply.
+**Previous exchange** and **Next exchange** sit below the scrolling transcript and browse completed turns in the current thread. An arrow hides at its corresponding end. A new submission returns the transcript to the current turn. Messages show the workstation's local time when available. The response stopwatch appears at the upper right of the reply, on the same row as its timestamp. **Sources** is the first control at the bottom left when the reply has findings. **Used previous exchange** indicates that a retained subject, choice or exchange informed the reply.
 
 General assembles a current snapshot within the caller's workstation permissions. A workstation overview can cite overall check results, active job status and the latest safe progress excerpt. The Jobs read considers at most two private active jobs and checks the latest four log entries from the last hour for each. The companion resolves a progress or log question to a uniquely identified active job when the snapshot supports that choice. The intent router selects only the facts needed for the question and the worker fits them within its input window. Each reply keeps its own observation times.
 
@@ -105,7 +105,7 @@ In Inbox, **View status** on a readiness notification opens the current check. *
 
 The native Inbox retains notifications for jobs it observes running or failing. They return when the same registered workstation reconnects to that backend. Select the **X** in a notification’s action area to delete that saved notification permanently.
 
-The `goto thread` question mark opens and expands the conversation for the selected source. Once Assistant is ready, it automatically submits one question based on where the shortcut was selected. The transcript shows only the Assistant response for shortcut turns, including when you reopen the thread. Questions you enter in the composer appear with their replies.
+The `goto thread` question mark opens and expands the conversation for the selected source. Once Assistant is ready, it automatically submits one question based on where the shortcut was selected. The transcript centers the Assistant response for shortcut turns, including when you reopen the thread. Questions you enter in the composer appear with their replies.
 
 | Shortcut location | Question |
 | --- | --- |

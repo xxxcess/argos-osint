@@ -1616,11 +1616,20 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         if kind == BackendKind::Local {
             state.connection.origin = TextEdit::new("local://embedded");
         }
-        state.complete_readiness(Ok(WorkstationReadiness::new(
-            "synthetic-deployment".into(),
+        let context = state.registration.context.as_ref().unwrap();
+        let mut readiness = WorkstationReadiness::new(
+            context.deployment_id.clone(),
             OBSERVED.into(),
             checks.clone(),
-        )));
+        );
+        readiness.registration = Some(RegistrationReceipt::new(
+            context.deployment_id.clone(),
+            context.workstation_id.clone(),
+            context.registration_id.clone(),
+            None,
+            context.registration_revision,
+        ));
+        state.complete_readiness(Ok(readiness));
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -1635,9 +1644,13 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
         tick_status_checks(&mut runtime, &mut frame);
 
         let summary = status_check_element(&runtime, disclosure).label.unwrap();
-        assert!(summary.contains("Status checks"), "{summary}");
-        assert!(summary.contains("2 passed"), "{summary}");
-        assert!(summary.contains("1 failed"), "{summary}");
+        if setup {
+            assert!(summary.contains("Status checks"), "{summary}");
+            assert!(summary.contains("2 passed"), "{summary}");
+            assert!(summary.contains("1 failed"), "{summary}");
+        } else {
+            assert_eq!(summary, "Health · Service failure");
+        }
         assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
         assert!(runtime.find(FAILED_DETAIL).is_none());
 

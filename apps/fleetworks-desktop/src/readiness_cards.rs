@@ -259,6 +259,7 @@ impl State {
             self.setup_advanced_open = true;
         } else {
             self.workstation_status_checks_open = true;
+            self.workstation_status_checks_were_ready = connect_health(self).1 == StatusTone::Ok;
         }
         self.expanded_readiness.insert(id);
         self.selected_readiness = Some(id.as_str().to_owned());
@@ -1355,6 +1356,21 @@ mod tests {
             StatusTone::Ok,
             false,
         );
+
+        runtime.update(|state, _| state.readiness_received_at = None);
+        runtime.frame(0.05);
+        runtime.update(|state, tx| {
+            state.readiness_received_at = Some(state.clock);
+            state.reveal_readiness_check(ReadinessCheckId::Gateway, tx);
+        });
+        runtime.frame(0.05);
+        assert_health(
+            &mut runtime,
+            "Health · Workstation ready",
+            StatusTone::Ok,
+            true,
+        );
+        assert!(runtime.find("readiness-details-gateway").is_some());
     }
 
     #[test]

@@ -6443,6 +6443,18 @@ mod tests {
             .to_string()
             .contains("Status checks · 1 failed"));
 
+        let mut missing_pack = QaSettings::new(true, QaPhase::Unavailable, 3, 1, false);
+        missing_pack.availability_reason = Some(QaAvailabilityReason::PackMissing);
+        receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(missing_pack)));
+        runtime.frame(2.125);
+        assert_label(&runtime, STATUS, "Assistant: Files missing");
+        assert_label(
+            &runtime,
+            crate::views::WORKSTATION_CONNECTION_TOGGLE,
+            "Connect · Assistant pack missing",
+        );
+        assert!(runtime.find(ACTION).is_none());
+
         runtime.update(|state, _| {
             state.open_inbox();
             state.inbox.tab = inbox::DrawerTab::Assistant;
@@ -6456,7 +6468,7 @@ mod tests {
         );
         receive_fixture_qa_reply(
             &mut runtime,
-            Reply::Settings(Ok(QaSettings::new(true, QaPhase::Ready, 3, 1, true))),
+            Reply::Settings(Ok(QaSettings::new(true, QaPhase::Ready, 4, 1, true))),
         );
         runtime.frame(2.5);
         assert_label(&runtime, INBOX, "Assistant: Ready");
@@ -6467,7 +6479,7 @@ mod tests {
 
         receive_fixture_qa_reply(
             &mut runtime,
-            Reply::Settings(Ok(QaSettings::new(false, QaPhase::Off, 4, 2, true))),
+            Reply::Settings(Ok(QaSettings::new(false, QaPhase::Off, 5, 2, true))),
         );
         runtime.frame(2.75);
         assert!(runtime.find(INBOX).is_none());
@@ -6479,7 +6491,7 @@ mod tests {
             // Even with a cached enabled observation, another target has no Assistant status.
             state
                 .inbox_qa
-                .apply_settings(QaSettings::new(true, QaPhase::Ready, 5, 3, true), 3.0);
+                .apply_settings(QaSettings::new(true, QaPhase::Ready, 6, 3, true), 3.0);
             assert!(state.assistant_health().is_none());
         });
     }

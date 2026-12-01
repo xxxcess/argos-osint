@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -139,8 +140,12 @@ pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
         return backend;
     }
     let assistant = state.assistant_health();
-    if matches!(assistant, Some(AssistantHealth::Failed(_))) {
-        return ("Assistant health check failed", StatusTone::Err);
+    if let Some(AssistantHealth::Failed(reason)) = assistant {
+        let label = match reason {
+            QaAvailabilityReason::PackMissing => "Assistant pack missing",
+            _ => "Assistant health check failed",
+        };
+        return (label, StatusTone::Err);
     }
     if state.is_local_backend() && state.local_backend.pressure_paused.is_some() {
         return ("Resource pressure", StatusTone::Warn);
@@ -1088,7 +1093,6 @@ pub(crate) fn title(check: ReadinessCheckId) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fleetworks_contracts::chat::QaAvailabilityReason;
     use fleetworks_contracts::chat::QaPhase;
     use fleetworks_contracts::chat::QaSettings;
     use fleetworks_contracts::connect::RegistrationReceipt;
@@ -1130,7 +1134,9 @@ mod tests {
             connect_health(&state),
             ("Workstation ready", StatusTone::Ok)
         );
-        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Starting, 1, 1, true), None);
+        let mut starting = QaSettings::new(true, QaPhase::Starting, 1, 1, true);
+        starting.availability_reason = Some(QaAvailabilityReason::PackMissing);
+        state.seed_inbox_qa_fixture(starting, None);
         assert_eq!(
             connect_health(&state),
             ("Checking Assistant", StatusTone::Info)
@@ -1147,7 +1153,9 @@ mod tests {
             ("Workstation ready", StatusTone::Ok)
         );
 
-        state.seed_inbox_qa_fixture(QaSettings::new(false, QaPhase::Off, 3, 2, true), None);
+        let mut off = QaSettings::new(false, QaPhase::Off, 3, 2, true);
+        off.availability_reason = Some(QaAvailabilityReason::PackMissing);
+        state.seed_inbox_qa_fixture(off, None);
         state.clock = 2.0;
         assert_eq!(
             connect_health(&state),

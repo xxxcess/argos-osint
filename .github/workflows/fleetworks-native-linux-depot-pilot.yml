@@ -11,6 +11,7 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -29,18 +30,28 @@ jobs:
             exit 1
           fi
 
+  inbox_qa_pack:
+    name: Verified Assistant pack for the native build comparison
+    needs: revision
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.expected-head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+
   github_baseline:
     name: GitHub Linux native baseline
-    needs: revision
+    needs: inbox_qa_pack
     uses: ./.github/workflows/fleetworks-native-linux.yml
     with:
       expected-head: ${{ inputs.expected-head }}
       mode: pilot-baseline
       profile: debug
+      pack-run-id: ${{ github.run_id }}
 
   depot:
     name: Depot Linux native cold and warm builds
-    needs: revision
+    needs: inbox_qa_pack
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -65,6 +76,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           python3 scripts/depot_native_ci.py \
             --repo "$GITHUB_REPOSITORY" --sha "$EXPECTED_HEAD" --ref "$GITHUB_REF" \
+            --pack-run-id "$GITHUB_RUN_ID" --pack-run-attempt "$GITHUB_RUN_ATTEMPT" \
             --pair "$PILOT_PAIR" --output "$RUNNER_TEMP/depot-linux-native-pilot"
 
       - name: Upload the Depot timing report, native packages, and verification evidence

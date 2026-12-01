@@ -62,14 +62,15 @@ Fleetworks has a Rune macOS and Linux x86_64 client, an Embedded companion, a Di
 ```sh
 python3 scripts/fleetworks_verify.py platform --format json
 python3 scripts/agent_cargo.py test --locked -p fleetworks-desktop -p fleetworks-workstation -p fleetworks-contracts
-python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
 Use [selected native verification](native-verification.md) for affected Runtime/PNG/tree/script evidence. The helper streams Cargo progress/diagnostics and stage markers live on stderr, then packages/validates and prints the `.app` path and result metadata. Only `--open` opens the validated app; an already running app is preserved. Native build/fixture commands do not provision a backend. Installed-app, minimum-OS and platform validation stay separate from fixture generation.
 
-For a macOS build and restart with Embedded, use Quick Start with `--start-embedded`. Select `nightly`, a PR head, or a commit for an isolated source build. Pass `--source-dir .` to include edits from your development checkout. Quick Start uses the main repository checkout’s `target/` as its Cargo target directory across source selections. It replaces a matching running app after the new bundle is ready and looks for a compatible Assistant pack with verified Embedded smoke evidence. [Quick Start flags and profile](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+For a macOS build and restart with Embedded, use Quick Start with `--start-embedded`. Select `nightly`, a PR head, or a commit for an isolated source build. Pass `--source-dir .` to include compatible edits from your development checkout. Quick Start uses the main repository checkout’s `target/` across source selections. It verifies the revision-matching Assistant pack with Embedded smoke evidence before compiling and replaces a matching running app after the new bundle is ready. A desktop-only refresh can retain the verified CI companion and worker. [Quick Start flags and profile](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
 
-**2. Runtime image loop (service changes).** Service roles run from the `runtime` image, so a host build alone does not change them. Run the single helper command to auto-initialize `native-local` if missing, rebuild the backend service images, redeploy the Docker Compose containers, and trigger `fleetworks_candidate.py build-native --target host --profile debug --open` on supported macOS (`x86_64-apple-darwin` or `aarch64-apple-darwin`) and Linux x86_64 (`x86_64-unknown-linux-gnu`) hosts (pass `--backend-only` or run on unsupported architectures such as Linux ARM64 to skip the native build):
+**2. Runtime image loop (service changes).** Service roles run from the `runtime` image, so a host build alone does not change them. Run the single helper command to auto-initialize `native-local` if missing, rebuild the backend service images, redeploy the Docker Compose containers, and trigger `fleetworks_candidate.py build-native --target host --profile debug --without-companion --open` on supported macOS (`x86_64-apple-darwin` or `aarch64-apple-darwin`) and Linux x86_64 (`x86_64-unknown-linux-gnu`) hosts (pass `--backend-only` or run on unsupported architectures such as Linux ARM64 to skip the native build):
 
 ```sh
 python3 deploy/native_review.py up
@@ -173,7 +174,8 @@ In RustRover, use the **Test fleetworks-desktop** run configuration (`.idea/runC
 
 ```sh
 cargo check --manifest-path services/api-host/Cargo.toml
-python3 scripts/fleetworks_candidate.py build-native --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
 **Workspace-wide backend tests.** `argos-osint-core` has `default = []`, so crate-scoped embedded storage checks require `--features embedded` (running `cargo test -p argos-osint-core` without `--features embedded` compiles zero storage tests — always verify non-zero executed tests). Note that `fleetworks-jobs` unconditionally links C++ RocksDB (`surrealdb-rocksdb`), which is expensive to compile on small/2-vCPU hosts; prefer hosted GitHub CI per [Nightly GSD](../../../.agents/skills/gsd/SKILL.md#github-ci-first) for backend and storage builds when local CPU/RAM is constrained (leaving only the desktop crates RocksDB-free). Before pushing, run `clippy --all-targets -- -D warnings` on affected crates (also scheduled for desktop crates by `python3 scripts/fleetworks_verify.py local`). For an affected embedded contract, keep the workspace's compatibility features `embedded,nlp,classifier`:

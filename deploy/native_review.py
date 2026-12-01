@@ -427,7 +427,7 @@ def run_review(root, name, *, backend_only=False, approval_handoff=False, api_po
                 try:
                     subprocess.run([
                         sys.executable, str(root / "scripts/fleetworks_candidate.py"),
-                        "build-native", "--target", "host", "--profile", "debug", "--open",
+                        "build-native", "--target", "host", "--profile", "debug", "--without-companion", "--open",
                     ], cwd=root, check=True, **({"env": candidate_env} if approval_handoff else {}))
                 except BaseException:
                     if helper is not None and helper.poll() is None:

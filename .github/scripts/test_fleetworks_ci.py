@@ -12,6 +12,7 @@ import fleetworks_ci as ci
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import fleetworks_verify as planner
+from depot_native_ci import WORKFLOW as DEPOT_NATIVE_WORKFLOW, render_workflow
 
 
 class BuildProviderTests(unittest.TestCase):
@@ -31,6 +32,27 @@ class BuildProviderTests(unittest.TestCase):
             ci.build_providers("unknown", "auto")
         with self.assertRaisesRegex(ValueError, "Image builder"):
             ci.build_providers("github", "unknown")
+
+
+class DepotNativeWorkflowTests(unittest.TestCase):
+    def test_release_and_pilot_keep_one_job_with_the_github_pack_source(self):
+        source = (Path(__file__).resolve().parents[2] / DEPOT_NATIVE_WORKFLOW).read_text()
+        head = "a" * 40
+        pair = f"linux-native-pilot-v1-123-2-{head}"
+        for phase, version in (("cold", ""), ("warm", ""), ("", "0.3.1")):
+            with self.subTest(phase=phase, version=version):
+                workflow = render_workflow(source, head, pair if phase else "", phase,
+                                           release_version=version, pack_run_id="123", pack_run_attempt=2)
+                self.assertEqual(workflow.count("\n  native_linux:\n"), 1)
+                self.assertNotIn("\n  inbox_qa_pack:\n", workflow)
+                self.assertNotIn("needs.inbox_qa_pack", workflow)
+                self.assertNotIn("inputs.", workflow)
+                self.assertIn("PACK_RUN_ID: ${{ fromJSON('\"123\"') || github.run_id }}", workflow)
+                self.assertIn("PACK_RUN_ATTEMPT: ${{ fromJSON('\"2\"') || github.run_attempt }}", workflow)
+                self.assertIn("github-token: ${{ secrets.GITHUB_TOKEN }}", workflow)
+                self.assertIn("  actions: read\n", workflow)
+                self.assertIn('--inbox-pack-archive "$pack/', workflow)
+                self.assertIn('--inbox-pack-digests "$pack/digests.json"', workflow)
 
 
 class VerificationPassTests(unittest.TestCase):
@@ -101,13 +123,23 @@ class VerificationPassTests(unittest.TestCase):
         self.assertFalse(first["server"])
         self.assertFalse(first["images"])
         self.assertFalse(first["web"])
-        self.assertTrue(ci.verification("second", plan)["desktop_macos"])
+        self.assertFalse(first["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                         ["x86_64-unknown-linux-gnu"])
+        second = ci.verification("second", plan)
+        self.assertTrue(second["desktop_macos"])
+        self.assertFalse(second["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in second["inbox_qa_packs"]],
+                         ["x86_64-apple-darwin", "aarch64-apple-darwin"])
 
     def test_backend_change_selects_linux_native_parity_and_scoped_checks(self):
         plan = self.scopes("crates/argos-osint-core/src/storage/setup_jobs.rs")
         first = ci.verification("first", plan)
         self.assertTrue(first["desktop_linux"])
         self.assertTrue(first["core_native_linux"])
+        self.assertFalse(first["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                         ["x86_64-unknown-linux-gnu"])
         for selected in ("server", "storage", "queue", "images"):
             self.assertTrue(first[selected], selected)
         self.assertFalse(first["web"])
@@ -191,9 +223,11 @@ class VerificationPassTests(unittest.TestCase):
         for skipped in ("desktop_linux", "desktop_macos", "server", "compose", "images", "web"):
             self.assertFalse(first[skipped], skipped)
         self.assertEqual(first["image_matrix"], [])
+        self.assertEqual(first["inbox_qa_packs"], [])
         self.assertFalse(first["review_images"])
         second = ci.verification("second", plan)
         self.assertTrue(second["web"])
+        self.assertEqual(second["inbox_qa_packs"], [])
         self.assertEqual({entry["targets"] for entry in second["image_matrix"]}, {"web"})
         self.assertEqual({entry["targets"] for entry in second["review_image_matrix"]}, {"web"})
 

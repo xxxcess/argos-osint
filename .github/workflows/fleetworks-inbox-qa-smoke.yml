@@ -72,18 +72,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          set --
-          if [[ "$QA_TARGET" == *-apple-darwin ]]; then
-            manifest="$RUNNER_TEMP/inbox-qa-native/Fleetworks.app.manifest.json"
-            attempt="$(jq -er --arg head "$FLEETWORKS_HEAD" --arg target "$QA_TARGET" \
-              --argjson app_attempt "$APP_ATTEMPT" '
-                select(.revision == $head and .target == $target and .dirty == false) |
-                .inbox_qa_pack.run_attempt |
-                select(type == "number" and floor == . and 1 <= . and . <= $app_attempt)
-              ' "$manifest")"
-            set -- --attempt "$attempt"
-          fi
-          python3 -B .github/scripts/inbox_qa_artifact.py --family "Fleetworks-Inbox-QA-Pack-$QA_TARGET" "$@"
+          shopt -s nullglob
+          manifests=("$RUNNER_TEMP"/inbox-qa-native/*.manifest.json)
+          test "${#manifests[@]}" = 1
+          attempt="$(jq -er --arg head "$FLEETWORKS_HEAD" --arg target "$QA_TARGET" \
+            --argjson app_attempt "$APP_ATTEMPT" '
+              select(.revision == $head and .target == $target and .dirty == false) |
+              .inbox_qa_pack.run_attempt |
+              select(type == "number" and floor == . and 1 <= . and . <= $app_attempt)
+            ' "${manifests[0]}")"
+          python3 -B .github/scripts/inbox_qa_artifact.py \
+            --family "Fleetworks-Inbox-QA-Pack-$QA_TARGET" --attempt "$attempt"
       - name: Download the worker pack and verify its Actions digest
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -160,26 +159,28 @@ jobs:
             --rune-revision "$rune_revision" --require-clean --directory "$extracted"
 
           app="$extracted/Fleetworks.app"
+          native_manifest="$app/Contents/Resources/fleetworks-manifest.json"
           # On macOS the production QA worker applies its own fail-closed
           # sandbox-exec profile; nesting profiles can deny child startup.
           offline=(env)
           if [[ "$QA_TARGET" == x86_64-unknown-linux-gnu ]]; then
             app="$extracted/Fleetworks-linux-x86_64"
+            native_manifest="$app/share/fleetworks/fleetworks-manifest.json"
             offline=(sudo -- unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- /usr/bin/env)
-          else
-            jq -e --slurpfile pack "$pack/digests.json" '
-              .inbox_qa_pack as $bundle | $pack[0] as $receipt |
-              $bundle.model_target == "gpt2-small" and
-              $bundle.manifest_sha256 == $receipt.manifest_sha256 and
-              $bundle.archive_sha256 == $receipt.archive_sha256 and
-              $bundle.run_attempt == $receipt.run_attempt
-            ' "$app/Contents/Resources/fleetworks-manifest.json" >/dev/null
           fi
+          jq -e --slurpfile pack "$pack/digests.json" '
+            .inbox_qa_pack as $bundle | $pack[0] as $receipt |
+            $bundle.model_target == "gpt2-small" and
+            $bundle.manifest_sha256 == $receipt.manifest_sha256 and
+            $bundle.archive_sha256 == $receipt.archive_sha256 and
+            $bundle.run_attempt == $receipt.run_attempt
+          ' "$native_manifest" >/dev/null
           printf 'verified_extraction=true\n' >> "$GITHUB_OUTPUT"
           "${offline[@]}" HOME="$RUNNER_TEMP/inbox-qa-empty-home" PYTHONDONTWRITEBYTECODE=1 \
             python3 -B scripts/fleetworks_qa_smoke.py embedded --app "$app" \
             --archive "$pack/Fleetworks-Inbox-QA-Pack-$QA_TARGET.tar.gz" --digests "$pack/digests.json" \
             --gated-worker "$gate" | tee "$evidence/embedded-$QA_TARGET.json"
+          jq -e '.bundled_worker_preferred_over_installed_pack == true' "$evidence/embedded-$QA_TARGET.json" >/dev/null
           set --
           if [[ "$QA_NIGHTLY_RELEASE" == true ]]; then
             test "$PROFILE" = release
@@ -210,24 +211,7 @@ jobs:
           manifest_sha256="$(jq -er '.manifest_sha256' "$digests")"
           companion_sha256="$(jq -er '.companion.sha256' "$native_manifest")"
           bundled_path="share/fleetworks/resources/inbox-qa-pack"
-          if jq -e '.inbox_qa_pack != null' "$native_manifest" >/dev/null; then
-            jq -e --arg path "$bundled_path" --slurpfile pack "$digests" '
-              .inbox_qa_pack as $bundle | $pack[0] as $receipt |
-              $bundle.relative_path == $path and $bundle.model_target == "gpt2-small" and
-              $bundle.manifest_sha256 == $receipt.manifest_sha256 and
-              $bundle.archive_sha256 == $receipt.archive_sha256 and
-              $bundle.run_attempt == $receipt.run_attempt
-            ' "$native_manifest" >/dev/null
-            benchmark_pack="$app/$bundled_path"
-          else
-            benchmark_tmp="$(mktemp -d "$RUNNER_TEMP/inbox-qa-benchmark.XXXXXX")"
-            trap 'rm -rf -- "$benchmark_tmp"' EXIT
-            benchmark_pack="$benchmark_tmp/pack"
-            python3 -B scripts/fleetworks_qa_pack.py install --target "$QA_TARGET" --chat-model gpt2-small \
-              --archive "$pack/Fleetworks-Inbox-QA-Pack-$QA_TARGET.tar.gz" \
-              --archive-sha256 "$(jq -er '.archive_sha256' "$digests")" \
-              --manifest-sha256 "$manifest_sha256" --output "$benchmark_pack"
-          fi
+          benchmark_pack="$app/$bundled_path"
           report="$evidence/workstation-benchmark-$QA_TARGET.json"
           sudo -- unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- /usr/bin/env \
             HOME="$RUNNER_TEMP/inbox-qa-empty-home" PYTHONDONTWRITEBYTECODE=1 \

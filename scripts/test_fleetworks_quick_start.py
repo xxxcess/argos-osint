@@ -36,6 +36,7 @@ class SourceQuickStartTest(unittest.TestCase):
             "profile": "debug",
             "dirty": False,
             "version": "0.2.1",
+            "inbox_qa_pack": {"model_target": "gpt2-small"},
             "dependency_provenance": {"cargo_lock_sha256": "b" * 64},
         }
         self.app = self.write_bundle(self.output, "old")
@@ -58,8 +59,10 @@ class SourceQuickStartTest(unittest.TestCase):
         return launcher.prepare_source(self.target, self.output, self.app, self.receipt,
                                        launcher.REPOSITORY, "debug", self.profile, self.run)
 
-    def stage_bundle(self, staged, revision, shared, profile, run):
+    def stage_bundle(self, staged, revision, shared, profile, run, *, target, inbox_artifact):
         self.assertEqual((revision, shared, profile), (self.revision, launcher.REPOSITORY, "debug"))
+        self.assertEqual(target, self.target)
+        self.assertIsNone(inbox_artifact)
         self.assertIs(run, self.run)
         self.assertEqual((self.app / "fixture").read_text(), "old")
         self.write_bundle(staged, "new")
@@ -136,9 +139,10 @@ class SourceQuickStartTest(unittest.TestCase):
         }
         with patch.dict(os.environ, inherited), \
                 patch.object(launcher, "ROOT", worktree), \
+                patch.object(launcher, "source_inbox_pack", return_value=(directory / "pack", directory / "digests")) as pack, \
                 patch.object(launcher, "reserve_space"):
             self.run.build.return_value = 0
-            launcher.build_source(self.output, self.revision, repository, "debug", self.run)
+            launcher.build_source(self.output, self.revision, repository, "debug", self.run, target=self.target)
             self.assertEqual(os.environ["CARGO_TARGET_DIR"], inherited["CARGO_TARGET_DIR"])
             self.assertEqual(os.environ["ARGOS_EMBED"], "1")
 
@@ -148,6 +152,9 @@ class SourceQuickStartTest(unittest.TestCase):
                          str(worktree / "scripts" / "fleetworks_candidate.py"), "build-native"])
         self.assertNotIn("--agent", command)
         self.assertIn("--with-companion", command)
+        self.assertEqual(command[command.index("--inbox-pack-archive") + 1], str(directory / "pack"))
+        self.assertEqual(command[command.index("--inbox-pack-digests") + 1], str(directory / "digests"))
+        self.assertEqual(pack.call_args.args[:2], (self.target, self.revision))
         self.assertEqual(self.run.build.call_args.kwargs["cwd"], worktree)
         environment = self.run.build.call_args.kwargs["env"]
         self.assertEqual(environment["CARGO_TARGET_DIR"], str(repository / "target"))
@@ -155,6 +162,16 @@ class SourceQuickStartTest(unittest.TestCase):
         self.assertNotIn("ARGOS_EMBED", environment)
         self.assertFalse(previous_cache.is_symlink())
         self.assertEqual(marker.read_text(), "existing worktree cache")
+
+    def test_source_build_requires_a_pack_before_compiling(self):
+        with patch.object(launcher, "build_inputs_match", return_value=True), \
+                patch.object(launcher, "discover_inbox_artifacts", return_value=()) as discover, \
+                patch.object(launcher, "reserve_space"):
+            with self.assertRaisesRegex(ValueError, "No exact-revision smoke-verified Assistant pack"):
+                launcher.build_source(self.output, self.revision, launcher.REPOSITORY,
+                                      "debug", self.run, target=self.target)
+        discover.assert_called_once_with(self.target, self.revision, exact_only=True)
+        self.run.build.assert_not_called()
 
     def test_desktop_only_rebuild_uses_the_main_checkout_target(self):
         directory = self.output.parent.resolve()
@@ -167,8 +184,7 @@ class SourceQuickStartTest(unittest.TestCase):
         binary = repository / "target" / "release" / name
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"local desktop")
-        companion = directory / "argos-api-host"
-        companion.write_bytes(b"hosted companion")
+        retained = (directory / "hosted.app", {"inbox_qa_pack": {"model_target": "gpt2-small"}})
         messages = "\n".join(json.dumps(message) for message in [
             {"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
              "package_id": f"{name} 0.2.1 (path+file:///fixture)", "executable": str(binary)},
@@ -189,7 +205,7 @@ class SourceQuickStartTest(unittest.TestCase):
                 patch.object(launcher.native, "validate_toolchain", return_value="fixture toolchain"), \
                 patch.object(launcher.native, "locked_rune_revision", return_value="c" * 40), \
                 patch.object(launcher.native, "package_native") as package:
-            launcher.rebuild_desktop(companion, info, self.target, self.output, repository, "release", self.run)
+            launcher.rebuild_desktop(retained, info, self.target, self.output, repository, "release", self.run)
             self.assertEqual(os.environ["ARGOS_EMBED"], "1")
 
         self.run.build.assert_called_once()
@@ -203,7 +219,7 @@ class SourceQuickStartTest(unittest.TestCase):
         self.assertNotIn("ARGOS_EMBED", environment)
         package.assert_called_once()
         self.assertEqual(package.call_args.args[1], binary)
-        self.assertEqual(package.call_args.kwargs["companion_binary"], companion)
+        self.assertEqual(package.call_args.kwargs["retained_embedded"], retained)
         self.assertFalse((worktree / "target").exists())
 
 
@@ -224,6 +240,7 @@ class ConcurrentQuickStartTest(unittest.TestCase):
         NATIVE_APP = "Fleetworks.app"
         NATIVE_MANIFEST = "Fleetworks.app.manifest.json"
         MAX_NATIVE_UNPACKED_BYTES = 1024
+        MAX_INBOX_PACK_UNPACKED_BYTES = 1024
         EVENTS = Path(os.environ["FLEETWORKS_FIXTURE_EVENTS"])
 
         def wait_for(marker):
@@ -286,6 +303,7 @@ class ConcurrentQuickStartTest(unittest.TestCase):
             (bundle / "fixture").write_text(case)
             (args.output / NATIVE_MANIFEST).write_text(json.dumps({
                 "fixture": case, "revision": args.revision, "profile": args.profile,
+                "inbox_qa_pack": {"model_target": "gpt2-small"},
             }))
 
         if __name__ == "__main__":
@@ -308,6 +326,8 @@ class ConcurrentQuickStartTest(unittest.TestCase):
         launcher.require_no_other_app = lambda _app: None
         launcher.bundle_pid = lambda _app: None
         launcher.embedded_running = lambda *_args: False
+        launcher.source_inbox_pack = lambda _target, _revision, directory, _identity: (
+            directory / "pack.tar.gz", directory / "digests.json")
 
         def check_bundle(app, manifest, _target, **_kwargs):
             if (app / "fixture").read_text() != manifest["fixture"]:
@@ -738,7 +758,6 @@ class CachedBundleLaunchTest(unittest.TestCase):
             "version": "0.2.1",
             "rune_revision": self.rune_revision,
             "default_datasets": {"datasets": {"actor_catalog": {}}},
-            "inbox_qa_pack": {"model_target": "gpt2-small"},
         }
         resources.enter_context(patch.object(launcher, "ROOT", self.worktree))
         resources.enter_context(patch.object(launcher, "REPOSITORY", self.repository))
@@ -774,7 +793,16 @@ class CachedBundleLaunchTest(unittest.TestCase):
             files[name] = launcher.native.sha256(path)
         self.receipt["files"] = files
         self.receipt["companion"] = {"relative_path": launcher.COMPANION, "sha256": files[launcher.COMPANION]}
-        self.embedded_receipt.parent.mkdir()
+        relative = launcher.native._inbox_pack_path(self.target)
+        for name in (launcher.qa.MANIFEST, launcher.qa.WORKER):
+            path = self.app / relative / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+            files[f"{relative}/{name}"] = launcher.native.sha256(path)
+        self.receipt["inbox_qa_pack"] = {
+            "relative_path": relative, "model_target": "gpt2-small",
+            "archive_sha256": "d" * 64, "manifest_sha256": files[f"{relative}/{launcher.qa.MANIFEST}"],
+        }
         self.write_receipts(self.receipt)
 
     def write_receipts(self, receipt):

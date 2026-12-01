@@ -231,14 +231,15 @@ def verification(stage, plan, *, inbox_qa=False):
     if not images:
         scopes.discard("images")
     inbox_qa_release = stage == "standard" and plan.get("inbox_qa", False)
-    need_qa_packs = inbox_qa or inbox_qa_release
-    desktop = "desktop" in scopes or need_qa_packs
-    companion = "local_backend" in scopes or need_qa_packs
+    inbox_qa_smoke = inbox_qa or inbox_qa_release
+    desktop = "desktop" in scopes or inbox_qa_smoke
+    companion = "local_backend" in scopes or inbox_qa_smoke
     desktop_linux = (desktop or companion) and stage != "second"
+    desktop_macos = desktop and stage != "first"
     qa_packs = []
-    if need_qa_packs and stage != "second":
+    if desktop_linux:
         qa_packs.append({"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"})
-    if need_qa_packs and stage != "first":
+    if desktop_macos:
         qa_packs.extend((
             {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
             {"runner": "macos-15", "target": "aarch64-apple-darwin"},
@@ -249,8 +250,8 @@ def verification(stage, plan, *, inbox_qa=False):
         # The Linux package exercises HTTP/IPC parity. The Mac app gate covers
         # client changes, so a companion-only change needs the Linux package.
         "core_native_linux": desktop_linux and companion and not desktop,
-        "desktop_macos": desktop and stage != "first",
-        "inbox_qa": need_qa_packs,
+        "desktop_macos": desktop_macos,
+        "inbox_qa": inbox_qa_smoke,
         "inbox_qa_packs": qa_packs,
         "backend_matrix": backend_matrix(arches),
         "backend_arch": arches[0] if len(arches) == 1 else "both",

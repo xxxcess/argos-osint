@@ -12,7 +12,7 @@ The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **
 
 ### macOS quick start
 
-Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** toolchain on your `PATH`, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS.
+Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** toolchain on your `PATH`, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS. Sign in with `gh auth login` using an account with repository access. Before packaging from source, Quick Start obtains the Assistant pack with a matching Embedded smoke receipt for the selected revision and Mac architecture.
 
 **RustRover.** Open the repository root, choose **Build and open Fleetworks** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
 
@@ -26,7 +26,7 @@ Quick Start checks the shared `target/` bundle against the invoking checkout's c
 
 On launch, choose **Default folder** or a saved workstation folder. Embedded checks access and starts after you choose. For automation, pass `--start-embedded` to select **Default folder** explicitly.
 
-At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly. Sign in with `gh auth login` for PR selection.
+At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly.
 
 | Flag | Build source |
 | --- | --- |
@@ -43,21 +43,15 @@ Once a source build succeeds, Quick Start asks the running app for the selected 
 
 The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel, relative to the main checkout. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to require that the cached bundle also matches the checkout’s app build inputs, or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.
 
+For a desktop-only change, `--app-artifact <id> --rebuild-desktop` builds the desktop in the shared Cargo cache and retains the verified companion and its bundled Assistant pack from the compatible hosted app.
+
+#### Enable Assistant
+
+New Embedded bundles include the verified worker and GPT-2 Small model. Turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The Embedded companion verifies and loads the included files on the device.
+
 #### Add the Assistant pack
 
-If the package includes Assistant support, turn on **Assistant** in **Settings → Computer**. The Embedded companion verifies and loads the included files on the device.
-
-With `--start-embedded`, Quick Start checks for a compatible, verified pack when the app has no bundled Assistant support. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
-
-To select a specific pack, find the **Fleetworks-Inbox-QA-Pack** artifact from a completed Fleetworks Actions run with compatible worker inputs. Intel uses `x86_64-apple-darwin` and Apple Silicon uses `aarch64-apple-darwin`. Use the numeric artifact ID from its link as `QA_ARTIFACT_ID`. The launcher checks the matching platform’s Embedded inference smoke receipt, including the archive and manifest digests. Use `--pr` or `--commit` to select the intended source.
-
-```sh
-PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
-  python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded \
-  --inbox-artifact "$QA_ARTIFACT_ID"
-```
-
-The script registers the verified pack in the Quick Start profile. Omit `--start-embedded` to choose **Default folder** yourself when adding a pack. Turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
+An older app without bundled support can use a compatible, smoke-verified Assistant pack installed in the selected Embedded profile. Verified profile installations and model upgrades persist across app rebuilds. [Offline installation and resource requirements](../../deploy/inbox-qa.md#verified-offline-packs)
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 
@@ -81,8 +75,11 @@ Use the complete-app helper; agent builds add `--agent` and reuse the shared deb
 
 Build flow: live Cargo progress/diagnostics and stage markers on stderr → package/validate → artifact paths and result metadata. `--open` opens only after validation and preserves an already running app; add `--diagnostic` (`fleetworks-desktop --diagnostic`) for foreground stderr startup diagnostics and early-crash capture instead of silent GUI exit. [Build loop](../../docs/diagrams/dev-loop-native.html)
 
+Supply the verified worker archive and digest receipt for the checkout revision and host target when building an Embedded bundle. Use `--without-companion` for a client-only Distributed build.
+
 ```sh
-python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --inbox-pack-archive "$QA_ARCHIVE" --inbox-pack-digests "$QA_DIGESTS"
 ```
 
 For a fresh or existing Distributed review using a loopback gateway, run:
@@ -91,7 +88,7 @@ For a fresh or existing Distributed review using a loopback gateway, run:
 python3 deploy/native_review.py up
 ```
 
-This command auto-detects host platform and initializes `native-local` on port `18091` if needed (without overwriting an existing root `compose.env`), preserves existing credentials/data, adds missing Operator provisioning, validates local Docker/configuration, builds the configured images with live output, then restarts only that review after a successful build and waits for readiness. On supported macOS and Linux x86_64 hosts it then builds/opens the app using `build-native --target host --profile debug --open`; native build failure leaves the healthy backend running. Add `--backend-only` to skip the app step; unsupported hosts (such as Linux ARM64) skip it automatically. It prints the actual gateway URL and approval command. Use `prepare --name native-local` for an offline provisioning/command preview or [`init`](../../deploy/README.md#initialize-a-fresh-review) for offline setup. [Backend review workflow](../../deploy/README.md#prepare-an-existing-review)
+This command auto-detects host platform and initializes `native-local` on port `18091` if needed (without overwriting an existing root `compose.env`), preserves existing credentials/data, adds missing Operator provisioning, validates local Docker/configuration, builds the configured images with live output, then restarts only that review after a successful build and waits for readiness. On supported macOS and Linux x86_64 hosts it then builds and opens the client with `build-native --target host --profile debug --without-companion --open`. A native build failure leaves the healthy backend running. Add `--backend-only` to skip the app step. Unsupported hosts such as Linux ARM64 skip it automatically. It prints the actual gateway URL and approval command. Use `prepare --name native-local` for an offline provisioning/command preview or [`init`](../../deploy/README.md#initialize-a-fresh-review) for offline setup. [Backend review workflow](../../deploy/README.md#prepare-an-existing-review)
 
 On Workstation Status, open the bottom-left avatar and select the cloud **Connect** action. Enter the helper's gateway URL and choose **Connect**. Share the displayed pairing request ID and code with the gateway operator. The app authenticates approved access, saves it in macOS Keychain or Linux D-Bus Secret Service (or keeps it in process memory when explicit Linux session-only mode is selected) and registers the installation. Later connections reuse access for that exact origin and deployment. **Retry** preserves an uncertain request. **Pair again** explicitly replaces it. [Operator approval and revocation](../../docs/wiki/code/native-connections.md#operator-approval-and-revocation)
 

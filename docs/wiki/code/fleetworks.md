@@ -16,10 +16,11 @@ The [native connection guide](native-connections.md#backend-types-and-parity) de
 
 On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Choose a workstation folder to start the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
 
-For manual packaging on macOS or Linux x86_64, run the candidate helper.
+For manual Embedded packaging on macOS or Linux x86_64, supply the verified Assistant pack and digest receipt that match the checkout revision and target. [Pack verification](../../../deploy/inbox-qa.md)
 
 ```sh
-python3 scripts/fleetworks_candidate.py build-native --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
 The helper prints the complete `.app` (macOS) or bundle directory (Linux) and manifest paths. Add `--open` to launch the app. Select a workstation folder to start the bundled Embedded companion. For a managed gateway, open the cloud **Connect** action from Workstation Status, enter the gateway URL and choose **Connect**. On first launch, **Continue offline** reaches Status without starting Embedded. The operator approves the displayed request and code. The app authenticates, saves access in Keychain or Secret Service (or process memory in session-only mode) and registers the installation. Saved access reconnects to that exact origin and deployment.
@@ -40,7 +41,7 @@ Use the [standalone backend recipe](../../../deploy/README.md#isolated-native-ba
 python3 deploy/native_review.py up
 ```
 
-`native_review.py up` preserves existing credentials/data (and never overwrites an existing root `compose.env`), checks the Docker context and daemon architecture against `PLATFORM`, builds the `backend` Bake group (`runtime`, `surrealdb`, `search-index`), stops and recreates the Compose containers with `--force-recreate --detach --wait`, and runs `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug --open` on supported macOS and Linux x86_64 hosts (pass `--backend-only` to skip the native step; unsupported hosts such as Linux ARM64 skip it cleanly). Edit the private, Git-ignored root `compose.env` for local settings and keep the same Compose project for `ps`, `logs` and `down`. Stop preserves data; no startup resets configuration or rotates credentials.
+`native_review.py up` preserves existing credentials/data (and never overwrites an existing root `compose.env`), checks the Docker context and daemon architecture against `PLATFORM`, builds the `backend` Bake group (`runtime`, `surrealdb`, `search-index`), stops and recreates the Compose containers with `--force-recreate --detach --wait`, and runs `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug --without-companion --open` on supported macOS and Linux x86_64 hosts (pass `--backend-only` to skip the native step; unsupported hosts such as Linux ARM64 skip it cleanly). Edit the private, Git-ignored root `compose.env` for local settings and keep the same Compose project for `ps`, `logs` and `down`. Stop preserves data; no startup resets configuration or rotates credentials.
 
 Optional Intel Web and Atlas services require explicit deployment configuration. The browser authenticates its Connect form with an already registered Connect ID; the ID alone grants no authority. The registered Distributed API accepts Atlas collection requests when a worker is advertised. [Deployment](../../../deploy/README.md) · [Atlas](../../../deploy/atlas-dispatch.md)
 

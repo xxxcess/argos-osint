@@ -35,15 +35,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True, action="append")
     parser.add_argument("--attempt", type=int, help="Require the exact attempt used by another verified artifact")
+    parser.add_argument("--run-id", help="Select from this explicit GitHub Actions run")
+    parser.add_argument("--max-attempt", type=int, help="Latest eligible attempt of the explicit source run")
     options = parser.parse_args()
     revision = os.environ["FLEETWORKS_HEAD"]
-    run_id = os.environ["GITHUB_RUN_ID"]
-    attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if (options.run_id is None) != (options.max_attempt is None):
+        parser.error("--run-id and --max-attempt must be set together")
+    run_id = options.run_id if options.run_id is not None else os.environ["GITHUB_RUN_ID"]
+    attempt = options.max_attempt if options.max_attempt is not None else int(os.environ["GITHUB_RUN_ATTEMPT"])
+    if attempt < 1:
+        raise ValueError("Source run attempt must be positive")
     if options.attempt is not None and not 1 <= options.attempt <= attempt:
         raise ValueError("Requested artifact attempt is outside the current run")
     if not re.fullmatch(r"(?!0{40})[a-f0-9]{40}", revision):
         raise ValueError("Artifact selection needs an exact source SHA")
-    if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", family) for family in options.family) or not run_id.isdecimal():
+    if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", family) for family in options.family) \
+            or not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("Invalid Actions run or artifact family")
     pages = json.loads(subprocess.check_output([
         "gh", "api", "--paginate", "--slurp",

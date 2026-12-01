@@ -107,6 +107,8 @@ def package(args):
         )
         if not manifest.get("companion"):
             raise ValueError("Native Embedded image requires a verified bundled companion")
+        if not manifest.get("inbox_qa_pack"):
+            raise ValueError("Native Embedded image requires verified bundled Assistant support")
         for filename in (DOCKERFILE, BAKEFILE):
             shutil.copyfile(ROOT / "deploy" / filename, context / filename)
 

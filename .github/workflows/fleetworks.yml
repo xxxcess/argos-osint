@@ -481,20 +481,19 @@ jobs:
       macos: false
       web: ${{ needs.scope.outputs.web == 'true' }}
       web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
-      inbox-qa: false
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
     secrets:
       depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
-    needs: [scope, gsd_ui, inbox_qa_packs]
+    needs: [scope, gsd_ui]
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
         needs.scope.outputs.desktop_macos == 'true' &&
         (needs.gsd_ui.result == 'skipped' ||
          needs.gsd_ui.outputs.desktop_linux_result == 'success' ||
-         needs.gsd_ui.outputs.desktop_linux_result == 'skipped') &&
-        (needs.inbox_qa_packs.result == 'success' || needs.inbox_qa_packs.result == 'skipped') }}
+         needs.gsd_ui.outputs.desktop_linux_result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -511,24 +510,9 @@ jobs:
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
 
-  inbox_qa_packs:
-    name: Inbox QA worker pack / ${{ matrix.target }}
-    needs: scope
-    if: needs.scope.outputs.inbox_qa == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.scope.outputs.inbox_qa_packs) }}
-    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
-    with:
-      head: ${{ needs.scope.outputs.head }}
-      target: ${{ matrix.target }}
-      runner: ${{ matrix.runner }}
-      probe-all-models: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && needs.scope.outputs.publish != 'true' }}
-
   inbox_qa_embedded:
     name: Inbox QA Embedded / ${{ matrix.target }}
-    needs: [scope, inbox_qa_packs, gsd_ui, gsd_ui_macos]
+    needs: [scope, gsd_ui, gsd_ui_macos]
     if: ${{ !cancelled() && needs.scope.outputs.inbox_qa == 'true' }}
     strategy:
       fail-fast: false
@@ -699,6 +683,8 @@ jobs:
             .revision == $revision and .version == $version and .run_id == $run_id and .run_attempt == $attempt
             and .platform == "linux" and .target == "x86_64-unknown-linux-gnu" and .profile == "debug" and .dirty == false
             and .companion.relative_path == "bin/argos-api-host"
+            and .inbox_qa_pack.relative_path == "share/fleetworks/resources/inbox-qa-pack"
+            and .inbox_qa_pack.model_target == "gpt2-small"
           ' "${manifests[0]}" >/dev/null; then
             echo '::error::The Linux native package manifest does not match the requested Embedded build'
             exit 1
@@ -728,7 +714,7 @@ jobs:
 
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_packs, inbox_qa_embedded]
+    needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded]
     if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -764,7 +750,6 @@ jobs:
           DEPOT_IMAGES_RESULT: ${{ needs.images_depot.result }}
           NATIVE_EMBEDDED_IMAGE_RESULT: ${{ needs.native_embedded_image.result }}
           INBOX_QA_SELECTED: ${{ needs.scope.outputs.inbox_qa }}
-          INBOX_QA_PACKS_RESULT: ${{ needs.inbox_qa_packs.result }}
           INBOX_QA_EMBEDDED_RESULT: ${{ needs.inbox_qa_embedded.result }}
         shell: bash
         run: |
@@ -821,7 +806,6 @@ jobs:
           verify images_buildx "$BUILDX_IMAGES_SELECTED" "$BUILDX_IMAGES_RESULT" || failed=1
           verify images_depot "$DEPOT_IMAGES_SELECTED" "$DEPOT_IMAGES_RESULT" || failed=1
           verify native_embedded_image "$NATIVE_EMBEDDED_IMAGE_SELECTED" "$NATIVE_EMBEDDED_IMAGE_RESULT" || failed=1
-          verify "Inbox QA packs" "$INBOX_QA_SELECTED" "$INBOX_QA_PACKS_RESULT" || failed=1
           verify "Inbox QA Embedded" "$INBOX_QA_SELECTED" "$INBOX_QA_EMBEDDED_RESULT" || failed=1
           case "$REVIEW_IMAGE_SKIP_REASON" in
             fork) reason='fork pull request' ;;

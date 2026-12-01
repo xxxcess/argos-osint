@@ -135,6 +135,8 @@ gh workflow run fleetworks.yml --ref "$review_branch" \
 
 [![PR native checks and trusted versioned app publication](../../diagrams/native-release.svg)](../../diagrams/native-release.html)
 
+New native bundles that include Embedded ship the checked Assistant worker and default GPT-2 Small model. Each hosted packaging lane takes the verified pack for the app's exact source revision and target, then checks the archive and worker manifest digests while bundling it. [Native app and Rune artifacts](build-artifacts.md#native-app-and-rune-evidence)
+
 App assets are unsigned. Fixture generation and downloaded-byte verification do not establish human visual approval, installed GUI/input/accessibility, minimum-OS behavior, signing or notarization. Those remain separate evidence. Actions evidence expires; verified GitHub Release assets persist.
 
 ## `embedded.yml` — affected storage compatibility

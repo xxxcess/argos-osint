@@ -19,6 +19,14 @@ on:
         required: false
         type: string
         default: ""
+      pack-run-id:
+        description: GitHub Actions run that has already prepared the verified Assistant pack
+        type: string
+        default: ""
+      pack-run-attempt:
+        description: Latest eligible attempt of the source run when executing on Depot
+        type: string
+        default: ""
       pilot-cache-key:
         required: false
         type: string
@@ -46,6 +54,7 @@ on:
         default: true
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -62,6 +71,8 @@ concurrency:
 jobs:
   native_linux:
     name: Build, verify and package Linux native (${{ inputs.profile }})
+    needs: inbox_qa_pack
+    if: ${{ !cancelled() && (needs.inbox_qa_pack.result == 'success' || needs.inbox_qa_pack.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -486,6 +497,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Select the exact Inbox QA pack for Linux
+        id: inbox_pack
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACK_RUN_ID: ${{ inputs.pack-run-id || github.run_id }}
+          PACK_RUN_ATTEMPT: ${{ inputs.pack-run-attempt || github.run_attempt }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FLEETWORKS_HEAD"
+          python3 -B .github/scripts/inbox_qa_artifact.py \
+            --family "Fleetworks-Inbox-QA-Pack-$LINUX_TARGET" \
+            --run-id "$PACK_RUN_ID" --max-attempt "$PACK_RUN_ATTEMPT"
+
+      - name: Download the exact Inbox QA pack and verify its Actions digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.inbox_pack.outputs.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.pack-run-id || github.run_id }}
+          path: ${{ runner.temp }}/inbox-qa-pack
+          digest-mismatch: error
+
+      - name: Verify the pack receipt matches its GitHub run and selected attempt
+        env:
+          PACK_RUN_ID: ${{ inputs.pack-run-id || github.run_id }}
+          PACK_ATTEMPT: ${{ steps.inbox_pack.outputs.attempt }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          archive="$pack/Fleetworks-Inbox-QA-Pack-$LINUX_TARGET.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" ]]
+          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$LINUX_TARGET" \
+            --arg run "$PACK_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
+            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
+            "$pack/digests.json" >/dev/null
+
       - name: Package and verify relocatable Linux x86_64 tarball
         id: package
         env:
@@ -498,16 +550,19 @@ jobs:
           set -euo pipefail
           dist="${{ runner.temp }}/linux-native-dist"
           extracted="${{ runner.temp }}/linux-native-extract"
+          pack="$RUNNER_TEMP/inbox-qa-pack"
           mkdir -p "$dist" "$extracted"
           version_args=()
           if [[ -n "$RELEASE_VERSION" ]]; then
             version_args=(--version "$RELEASE_VERSION")
           fi
-          python3 scripts/fleetworks_candidate.py build-native --agent \
+          python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
             --target "$LINUX_TARGET" --profile "$LINUX_PROFILE" \
             --revision "$EXPECTED_HEAD" --require-clean \
             --output "$dist" --archive \
             --workflow "${{ github.workflow }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
+            --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$LINUX_TARGET.tar.gz" \
+            --inbox-pack-digests "$pack/digests.json" \
             "${version_args[@]}"
           DIST_DIR="$dist" EXTRACT_DIR="$extracted" SIZES_OUT="${{ runner.temp }}/linux-native-evidence/package-sizes-$LINUX_TARGET.json" python3 - <<'PY'
           import json
@@ -617,3 +672,12 @@ jobs:
         with:
           path: target/agents
           key: ${{ inputs.pilot-cache-key }}
+
+  inbox_qa_pack:
+    name: Verified Assistant pack for a standalone Linux app build
+    if: inputs.pack-run-id == '' && inputs.expected-head != ''
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.expected-head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04

@@ -428,6 +428,7 @@ def check_bundle(app, manifest, target, *, profile=None, checkout_pin=True):
         sizes[name] = path.stat().st_size
     require("actor_catalog" in manifest["default_datasets"]["datasets"], "The app is missing its bundled actor catalog")
     native._verify_bundled_datasets(manifest, "Contents/Resources", sizes)
+    native._verified_inbox_pack_metadata(manifest, target, sizes)
 
 
 def read_receipt(path):
@@ -663,7 +664,7 @@ def cargo_environment(shared):
     return environment
 
 
-def rebuild_desktop(companion, info, target, output, shared, profile, run):
+def rebuild_desktop(retained_embedded, info, target, output, shared, profile, run):
     require(shutil.disk_usage(output.parent).free >= 3 * 1024**3,
             "The local desktop rebuild needs 3 GiB of free disk for linking; use the hosted desktop")
     revision, dirty = native.repository_identity()
@@ -675,25 +676,29 @@ def rebuild_desktop(companion, info, target, output, shared, profile, run):
         output_messages.seek(0)
         binary = native.cargo_executable(output_messages.read())
     catalog_size = (ROOT / "datasets" / "argos_actors.csv").stat().st_size
-    reserve_space(output.parent, binary.stat().st_size + companion.stat().st_size + catalog_size)
+    reserve_space(output.parent, binary.stat().st_size + catalog_size
+                  + native.MAX_NATIVE_UNPACKED_BYTES + native.MAX_INBOX_PACK_UNPACKED_BYTES)
     native.package_native(
         output, binary, ROOT / "apps" / "fleetworks-desktop" / "resources",
         version=native.artifact_version(), target=target, revision=revision, profile=profile,
         rune_revision=native.locked_rune_revision(), toolchain=toolchain, dirty=dirty,
-        cargo_lock_sha256=native.sha256(ROOT / "Cargo.lock"), companion_binary=companion,
+        cargo_lock_sha256=native.sha256(ROOT / "Cargo.lock"), retained_embedded=retained_embedded,
         workflow=DESKTOP_WORKFLOW,
     )
 
 
-def build_source(output, revision, shared, profile, run):
-    reserve_space(output.parent, native.MAX_NATIVE_UNPACKED_BYTES)
-    status = run.build(
-        [sys.executable, "-B", str(ROOT / "scripts" / "fleetworks_candidate.py"),
-         "build-native", "--target", "host", "--profile", profile,
-         "--with-companion", "--revision", revision, "--workflow", SOURCE_WORKFLOW,
-         "--run-id", f"local-{time.time_ns()}", "--run-attempt", "1", "--output", str(output)],
-        cwd=ROOT, env=cargo_environment(shared), stdout=subprocess.DEVNULL,
-    )
+def build_source(output, revision, shared, profile, run, *, target, inbox_artifact=None):
+    reserve_space(output.parent, native.MAX_NATIVE_UNPACKED_BYTES + native.MAX_INBOX_PACK_UNPACKED_BYTES)
+    with tempfile.TemporaryDirectory(prefix=".native-source-pack-", dir=output.parent) as temporary:
+        pack, evidence = source_inbox_pack(target, revision, Path(temporary), inbox_artifact)
+        status = run.build(
+            [sys.executable, "-B", str(ROOT / "scripts" / "fleetworks_candidate.py"),
+             "build-native", "--target", "host", "--profile", profile,
+             "--with-companion", "--inbox-pack-archive", str(pack), "--inbox-pack-digests", str(evidence),
+             "--revision", revision, "--workflow", SOURCE_WORKFLOW,
+             "--run-id", f"local-{time.time_ns()}", "--run-attempt", "1", "--output", str(output)],
+            cwd=ROOT, env=cargo_environment(shared), stdout=subprocess.DEVNULL,
+        )
     if status:
         free_mib = shutil.disk_usage(output.parent).free // 1024**2
         raise ValueError(
@@ -718,6 +723,7 @@ def existing_app(output):
 def compatible_cached_manifest(output, target, profile):
     _, manifest = existing_app(output)
     if (manifest is not None and manifest.get("dirty") is False
+            and "inbox_qa_pack" in manifest
             and manifest.get("format") in native.SUPPORTED_NATIVE_FORMATS
             and manifest.get("target") == target and manifest.get("profile") == profile
             and manifest.get("rune_revision") == native.locked_rune_revision()):
@@ -742,6 +748,8 @@ def publish_app(staged, output, app, current, target, run, *, profile, revision=
     require(manifest is not None and manifest.get("profile") == profile
             and (revision is None or manifest.get("revision") == revision),
             "The replacement Fleetworks bundle does not match the selected build")
+    require("inbox_qa_pack" in manifest,
+            "The replacement Embedded bundle must include verified Assistant support")
     validate_installed_output(staged, prepared, manifest, target)
     _, installed = existing_app(output)
     require(installed == current, "The output bundle changed while the candidate was prepared")
@@ -757,11 +765,11 @@ def publish_app(staged, output, app, current, target, run, *, profile, revision=
     return app
 
 
-def prepare_source(target, output, app, current, shared, profile, profile_dir, run):
+def prepare_source(target, output, app, current, shared, profile, profile_dir, run, *, inbox_artifact=None):
     revision, _ = native.repository_identity(root=ROOT)
     with tempfile.TemporaryDirectory(prefix=".native-quick-start-", dir=output.parent) as temp:
         staged = Path(temp) / "bundle"
-        build_source(staged, revision, shared, profile, run)
+        build_source(staged, revision, shared, profile, run, target=target, inbox_artifact=inbox_artifact)
         native.repository_identity(root=ROOT, revision=revision)
         return publish_app(staged, output, app, current, target, run,
                            profile=profile, revision=revision, restart_profile=profile_dir)
@@ -784,49 +792,40 @@ def prepare_artifact(args, info, target, output, app, current, shared, run):
                     and manifest["profile"] == profile and manifest["dirty"] is False
                     and manifest["rune_revision"] == native.locked_rune_revision()
                     and manifest["dependency_provenance"]["cargo_lock_sha256"] == native.sha256(ROOT / "Cargo.lock")
-                    and manifest.get("companion", {}).get("relative_path") == COMPANION,
-                    "The artifact must contain a clean, complete app matching the run and checkout")
+                    and manifest.get("companion", {}).get("relative_path") == COMPANION
+                    and "inbox_qa_pack" in manifest,
+                    "The artifact must contain a clean, complete app with Embedded and verified Assistant support")
             name = native.native_archive_name(manifest["version"], target, workflow_run["head_sha"],
                                               workflow_run["id"], attempt)
             require(sorted(outer.namelist()) == sorted([name, name + ".sha256", native.NATIVE_MANIFEST]),
                     "The Actions app artifact contains unexpected files")
-            archive_limit = largest_archive if "inbox_qa_pack" in manifest else native.MAX_NATIVE_ARCHIVE_BYTES
-            require(0 < outer.getinfo(name).file_size <= archive_limit,
+            require(0 < outer.getinfo(name).file_size <= largest_archive,
                     "The app archive exceeds the limit for its manifest")
             if not args.rebuild_desktop and current == manifest:
                 check_bundle(app, current, target, profile=profile)
                 return app
-            if args.rebuild_desktop:
-                companion = temporary / "argos-api-host"
-                with outer.open(name) as package, ZipFile(package) as zipped:
-                    embedded = native.NATIVE_APP + "/Contents/Resources/fleetworks-manifest.json"
-                    require(read_json_member(zipped, embedded) == manifest, "App manifest mismatch")
-                    copy_member(zipped, native.NATIVE_APP + "/" + COMPANION, companion,
-                                native.MAX_NATIVE_UNPACKED_BYTES)
-                require(native.sha256(companion) == manifest["companion"]["sha256"] == manifest["files"][COMPANION],
-                        "The companion binary does not match its manifest")
-                companion.chmod(0o755)
-            else:
+            if not args.rebuild_desktop:
                 ensure_replaceable(output, app, current, target)
-                archive = temporary / name
-                copy_member(outer, name, archive, archive_limit)
-                copy_member(outer, name + ".sha256", archive.with_name(name + ".sha256"), 1024)
+            archive = temporary / name
+            copy_member(outer, name, archive, largest_archive)
+            copy_member(outer, name + ".sha256", archive.with_name(name + ".sha256"), 1024)
         staged = temporary / "bundle"
+        extracted = temporary / "hosted" if args.rebuild_desktop else staged
+        with ZipFile(archive) as inner_zip:
+            reserve_space(temporary, sum(entry.file_size for entry in inner_zip.infolist()))
+        checksum = archive.with_name(name + ".sha256").read_text().split(maxsplit=1)
+        require(checksum and re.fullmatch(r"[0-9a-f]{64}", checksum[0]),
+                "The app archive checksum entry is invalid")
+        hosted_app, inner = native.extract_native(
+            archive, extracted, expected_digest=checksum[0], version=manifest["version"], target=target,
+            revision=workflow_run["head_sha"], rune_revision=native.locked_rune_revision(),
+            profile=profile, require_clean=True,
+        )
+        require(inner == manifest and "actor_catalog" in manifest["default_datasets"]["datasets"],
+                "The extracted app is missing required manifest data")
         if args.rebuild_desktop:
-            rebuild_desktop(companion, info, target, staged, shared, profile, run)
+            rebuild_desktop((hosted_app, inner), info, target, staged, shared, profile, run)
         else:
-            with ZipFile(archive) as inner_zip:
-                reserve_space(temporary, sum(entry.file_size for entry in inner_zip.infolist()))
-            checksum = archive.with_name(name + ".sha256").read_text().split(maxsplit=1)
-            require(checksum and re.fullmatch(r"[0-9a-f]{64}", checksum[0]),
-                    "The app archive checksum entry is invalid")
-            _, inner = native.extract_native(
-                archive, staged, expected_digest=checksum[0], version=manifest["version"], target=target,
-                revision=workflow_run["head_sha"], rune_revision=native.locked_rune_revision(),
-                profile=profile, require_clean=True,
-            )
-            require(inner == manifest and "actor_catalog" in manifest["default_datasets"]["datasets"],
-                    "The extracted app is missing required manifest data")
             (staged / native.NATIVE_MANIFEST).write_text(json.dumps(inner) + "\n")
         return publish_app(staged, output, app, current, target, run, profile=profile,
                            revision=None if args.rebuild_desktop else workflow_run["head_sha"])
@@ -843,7 +842,8 @@ def prepare_app(args, info, target, output, shared, profile_dir, run, *, use_cac
         return app
     if args.app_artifact is not None:
         return prepare_artifact(args, info, target, output, app, current, shared, run)
-    return prepare_source(target, output, app, current, shared, args.profile, profile_dir, run)
+    return prepare_source(target, output, app, current, shared, args.profile, profile_dir, run,
+                          inbox_artifact=args.inbox_artifact)
 
 
 def process_table():
@@ -989,11 +989,13 @@ def inbox_smoke_receipt(run, target, pack_attempt, temporary):
     raise ValueError(f"No verified Embedded Inbox smoke receipt is available for the {target} pack in run {run_id}")
 
 
-def discover_inbox_artifacts(target, revision):
+def discover_inbox_artifacts(target, revision, *, exact_only=False):
     require(re.fullmatch(r"[0-9a-f]{40}", revision), "A full app source revision is required")
     seen_runs = set()
     seen_artifacts = set()
     searches = ((f"&head_sha={revision}", 6), ("", 16))
+    if exact_only:
+        searches = searches[:1]
     for exact, limit in searches:
         count = 0
         result = gh_json(f"actions/workflows/fleetworks.yml/runs?status=completed{exact}&per_page={limit}")
@@ -1031,6 +1033,56 @@ def discover_inbox_artifacts(target, revision):
                 yield identity
                 if count >= INBOX_SYNC_CANDIDATES_PER_SEARCH:
                     break
+
+
+def verified_inbox_receipt(run, target, attempt, temporary):
+    receipt = inbox_smoke_receipt(run, target, attempt, temporary)
+    require(receipt["target"] == target and receipt["source_sha"] == run["head_sha"]
+            and str(receipt["run_id"]) == str(run["id"]) and str(receipt["run_attempt"]) == attempt
+            and type(receipt["archive_bytes"]) is int and 0 < receipt["archive_bytes"] <= qa.MAX_COMPRESSED
+            and qa.is_digest(receipt["archive_sha256"]) and qa.is_digest(receipt["manifest_sha256"]),
+            "The Embedded Inbox smoke receipt does not identify the verified pack")
+    return receipt
+
+
+def download_inbox_pack(artifact, receipt, target, temporary):
+    name = f"{INBOX_PACK_FAMILY}-{target}.tar.gz"
+    archive = temporary / name
+    with download_artifact(artifact, temporary, qa.MAX_COMPRESSED + 1024**2) as outer:
+        require(sorted(outer.namelist()) == sorted([name, "digests.json"]),
+                "The Inbox pack artifact contains unexpected files")
+        evidence = read_json_member(outer, "digests.json", 64 * 1024)
+        require(evidence == receipt and outer.getinfo(name).file_size == receipt["archive_bytes"],
+                "The Inbox pack archive and receipt do not match the verified Embedded smoke")
+        copy_member(outer, name, archive, qa.MAX_COMPRESSED)
+    return archive
+
+
+def source_inbox_pack(target, revision, temporary, identity):
+    require(build_inputs_match(revision, local_desktop=True),
+            "Embedded source changes need a matching verified Assistant pack from CI")
+    candidates = (identity,) if identity is not None else discover_inbox_artifacts(target, revision, exact_only=True)
+    for candidate in candidates:
+        attempt_directory = temporary / str(candidate)
+        attempt_directory.mkdir()
+        try:
+            artifact, run, attempt = artifact_metadata(
+                candidate, target, (INBOX_PACK_FAMILY,), require_success=False)
+            require(run["head_sha"] == revision, "Source Quick Start needs an exact-revision Assistant pack")
+            receipt = verified_inbox_receipt(run, target, attempt, attempt_directory)
+            archive = download_inbox_pack(artifact, receipt, target, attempt_directory)
+            require(native.sha256(archive) == receipt["archive_sha256"],
+                    "The Assistant pack archive checksum differs from the verified smoke receipt")
+        except (BadZipFile, KeyError, OSError, TypeError, ValueError, subprocess.SubprocessError):
+            if identity is not None:
+                raise
+            shutil.rmtree(attempt_directory)
+            continue
+        evidence = attempt_directory / "digests.json"
+        evidence.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+        return archive, evidence
+    raise ValueError("No exact-revision smoke-verified Assistant pack is available. "
+                     "Use a verified complete CI app or refresh only the compatible desktop.")
 
 
 def inbox_pointer(state):
@@ -1073,13 +1125,8 @@ def install_inbox(identity, target, profile, state, *, automatic=False, replace_
     installed = profile / f"qa-pack-{artifact['id']}"
     with tempfile.TemporaryDirectory(prefix=".inbox-quick-start-", dir=profile) as temp:
         temporary = Path(temp)
-        smoke = inbox_smoke_receipt(run, target, attempt, temporary)
+        smoke = verified_inbox_receipt(run, target, attempt, temporary)
         digest = smoke["manifest_sha256"]
-        require(smoke["target"] == target and smoke["source_sha"] == run["head_sha"]
-                and str(smoke["run_id"]) == str(run["id"]) and str(smoke["run_attempt"]) == attempt
-                and type(smoke["archive_bytes"]) is int and 0 < smoke["archive_bytes"] <= qa.MAX_COMPRESSED
-                and qa.is_digest(smoke["archive_sha256"]) and qa.is_digest(digest),
-                "The Embedded Inbox smoke receipt does not identify the verified pack")
         if config is not None and config["manifest_sha256"] == digest:
             active = Path(config["root"])
             if active == installed or (automatic and active.is_relative_to(profile) and active.resolve() == active):
@@ -1098,15 +1145,8 @@ def install_inbox(identity, target, profile, state, *, automatic=False, replace_
             return True
         progress = getattr(qa, "pack_progress", None)
         stage = progress(state, "downloading_pack") if progress else nullcontext()
-        with stage, download_artifact(artifact, temporary, qa.MAX_COMPRESSED + 1024**2) as outer:
-            name = f"{INBOX_PACK_FAMILY}-{target}.tar.gz"
-            require(sorted(outer.namelist()) == sorted([name, "digests.json"]),
-                    "The Inbox pack artifact contains unexpected files")
-            evidence = read_json_member(outer, "digests.json", 64 * 1024)
-            require(evidence == smoke and outer.getinfo(name).file_size == smoke["archive_bytes"],
-                    "The Inbox pack archive and receipt do not match the verified Embedded smoke")
-            archive = temporary / name
-            copy_member(outer, name, archive, qa.MAX_COMPRESSED)
+        with stage:
+            archive = download_inbox_pack(artifact, smoke, target, temporary)
         reserve_space(profile, archive.stat().st_size + qa.MAX_UNPACKED)
         qa.install(argparse.Namespace(archive=archive, output=installed, state_dir=state, target=target,
                                      archive_sha256=smoke["archive_sha256"], manifest_sha256=digest))
@@ -1144,10 +1184,11 @@ def main():
     mode.add_argument("--reuse-bundle", action="store_true",
                       help="Open a matching installed clean bundle without building or downloading an app")
     parser.add_argument("--rebuild-desktop", action="store_true",
-                        help="Build only the desktop in the shared Cargo cache and reuse the verified companion")
+                        help="Build only the desktop and retain Embedded and Assistant from the verified CI bundle")
     parser.add_argument("--start-embedded", action="store_true",
                         help="Start the Default folder's Embedded companion on launch")
-    parser.add_argument("--inbox-artifact", type=int, help="Install a verified Assistant pack for an app without bundled support")
+    parser.add_argument("--inbox-artifact", type=int,
+                        help="Select a verified source-build Assistant pack or install one for a legacy cached app")
     parser.add_argument("--no-inbox-sync", action="store_true", help="Skip automatic Inbox pack synchronization")
     parser.add_argument("--output", type=Path,
                         help="Managed bundle directory (default: target/native/<platform>/<profile>)")
@@ -1157,6 +1198,7 @@ def main():
     if args.rebuild_desktop and args.app_artifact is None:
         parser.error("--rebuild-desktop requires --app-artifact")
     source_build = args.app_artifact is None and not args.reuse_bundle
+    profile_pack = None if source_build else args.inbox_artifact
     if not source_build and (args.nightly or args.pr is not None or args.commit):
         parser.error("--nightly, --pr, and --commit require a source build")
     try:
@@ -1218,19 +1260,19 @@ def main():
             stopped = bundle_pid(app) is None
             manifest = read_receipt(output / native.NATIVE_MANIFEST)
             bundled_inbox = "inbox_qa_pack" in manifest
-            require(not bundled_inbox or args.inbox_artifact is None,
+            require(not bundled_inbox or profile_pack is None,
                     "This app already includes verified Assistant support. Use --inbox-artifact with an unbundled app.")
             automatic = (stopped and args.start_embedded and not bundled_inbox
-                         and not args.no_inbox_sync and args.inbox_artifact is None)
-            prelaunch = stopped and (automatic or args.inbox_artifact is not None) and state.is_dir()
+                         and not args.no_inbox_sync and profile_pack is None)
+            prelaunch = stopped and (automatic or profile_pack is not None) and state.is_dir()
             if prelaunch:
-                if args.inbox_artifact is not None:
-                    install_inbox(args.inbox_artifact, target, profile, state)
+                if profile_pack is not None:
+                    install_inbox(profile_pack, target, profile, state)
                 elif automatic:
                     sync_inbox(target, manifest["revision"], profile, state)
             pid, state = open_app(app, profile, start_embedded=args.start_embedded)
             running = embedded_running(app, pid, state)
-            if args.inbox_artifact is not None:
+            if profile_pack is not None:
                 if not prelaunch:
                     if not running and not args.start_embedded:
                         print("Choose Default folder in Fleetworks to install the Assistant pack.", flush=True)
@@ -1240,13 +1282,13 @@ def main():
                             timeout=MANUAL_EMBEDDED_START_SECONDS,
                         )
                     require(running, "The profile's Embedded companion must be running to add Inbox support")
-                    install_inbox(args.inbox_artifact, target, profile, state, replace_existing=False)
+                    install_inbox(profile_pack, target, profile, state, replace_existing=False)
                 print("Offline Inbox pack verified. Turn on Assistant in Settings → Computer.")
             elif automatic and not prelaunch and running:
                 sync_inbox(target, manifest["revision"], profile, state)
             if running:
                 print(f"Embedded companion launched with state in {state}")
-                if bundled_inbox and args.inbox_artifact is None:
+                if bundled_inbox:
                     print("Assistant support is included. Turn on Assistant in Settings → Computer.")
             elif stopped:
                 print("Choose a workstation folder in Fleetworks to start Embedded.")

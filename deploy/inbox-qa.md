@@ -8,11 +8,11 @@ Workstation Status keeps its deterministic warnings and diagnostic checks availa
 
 ## Verified offline packs
 
-Mac packages built with the Assistant pack carry the verified worker and GPT-2 Small checkpoint. Turn on **Assistant** in **Settings → Computer** to start Assistant. The companion verifies the included files and uses the packaged worker even if the profile still has a compatible pack from an earlier build.
+New macOS and Linux x86_64 packages with Embedded carry the verified platform worker, runtime libraries and GPT-2 Small checkpoint. The companion verifies the included files and uses the packaged default even if the profile still has a compatible GPT-2 Small pack installed. The **Assistant** switch in **Settings → Computer** controls inference.
 
-For Mac packages without bundled support, Quick Start looks for an Assistant pack verified by the Embedded smoke for the selected build and architecture. Use `--inbox-artifact` with a numeric Actions artifact ID to choose a specific compatible pack, or `--no-inbox-sync` to skip automatic discovery. [Quick Start pack setup](../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
+For packages built from source, Quick Start retrieves the pack with a matching Embedded smoke receipt for the selected revision and platform. A desktop-only Quick Start refresh carries the verified hosted companion and its worker together. [Mac Quick Start](../apps/fleetworks-desktop/README.md#macos-quick-start)
 
-Use the offline pack and digest record for the app’s architecture. Obtain the digests from the trusted release or the exact CI artifact used for verification. The importer verifies the archive, manifest, native architecture, worker, libraries, and pinned model assets.
+Profile installation remains available for older apps without bundled support and for model upgrades. Use the offline pack and digest record for the app’s architecture. Obtain the digests from the trusted release or the exact CI artifact used for verification. The importer verifies the archive, manifest, native architecture, worker, libraries, and pinned model assets.
 
 ```sh
 python3 scripts/fleetworks_qa_pack.py install \
@@ -41,7 +41,7 @@ The offline package smoke uses a 2,048 MiB ceiling and verifies Small without ne
 
 ## Local operational context
 
-The local generator answers general questions. For mixed questions, exact workstation observations appear alongside the model's separate explanation. Inbox notification answers preserve the priority and counts supplied by the desktop. These capabilities require a compatible worker pack. Quick Start selects a compatible smoke-verified pack when available.
+The local generator answers general questions. For mixed questions, exact workstation observations appear alongside the model's separate explanation. Inbox notification answers preserve the priority and counts supplied by the desktop.
 
 The question mark with the `goto thread` tooltip opens a saved conversation for an authorized job or notification. **Chat threads** in the transcript header opens the saved list. General questions start independently on each send. “How far along is it?” in a job thread cites the job's lifecycle state and recorded counts, with a whole percentage when the total is known. A job explanation can cite up to two short excerpts from its newest authorized log entries. The worker limits the extra prompt content to half the active input window. Use **Open Job Logs** on the notification to inspect the selected job’s scoped log view.
 

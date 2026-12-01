@@ -711,19 +711,22 @@ def _strip_debug_symbols(path, target, *, runner=None):
     _run(["strip", flag, str(path)], runner=runner)
 
 
-def _stage_executable(source, destination, target, *, runner=None):
+def _stage_executable(source, destination, target, *, runner=None, strip=True):
     """Copy a native binary into staging, mark executable, and strip debug sections."""
     shutil.copyfile(source, destination)
     destination.chmod(0o755)
-    _strip_debug_symbols(destination, target, runner=runner)
+    if strip:
+        _strip_debug_symbols(destination, target, runner=runner)
     return destination.stat().st_size
 
 
-def _inbox_pack_requested(archive, digests, with_companion):
+def _inbox_pack_requested(archive, digests, with_companion, *, require_pack=True):
     if (archive is None) != (digests is None):
         raise ValueError("Bundle the Inbox pack with both --inbox-pack-archive and --inbox-pack-digests")
     if archive is not None and not with_companion:
         raise ValueError("A bundled Inbox pack requires the Embedded companion")
+    if with_companion and archive is None and require_pack:
+        raise ValueError("Embedded packages require a verified Assistant pack and digest receipt")
     return archive is not None
 
 
@@ -825,11 +828,32 @@ def _validate_extracted_inbox_pack(app, pack, target):
         raise ValueError("Native archive does not contain the declared GPT-2 Small model")
 
 
+def _retained_embedded_components(app, receipt, target):
+    """Select the companion and pack from a verified, extracted hosted app."""
+    app = Path(app)
+    relative = f"Contents/MacOS/{COMPANION_BINARY}"
+    companion = receipt.get("companion", {})
+    if (target not in DARWIN_NATIVE_TARGETS or receipt["target"] != target or receipt["dirty"]
+            or companion.get("relative_path") != relative):
+        raise ValueError("Retaining Embedded requires a clean hosted Mac bundle for this architecture")
+    source = app / relative
+    if source.is_symlink() or sha256(source) != companion.get("sha256"):
+        raise ValueError("The retained Embedded companion differs from its verified receipt")
+    pack_path = app / _inbox_pack_path(target)
+    sizes = {path.relative_to(app).as_posix(): path.stat().st_size
+             for path in pack_path.rglob("*") if path.is_file()}
+    pack = _verified_inbox_pack_metadata(receipt, target, sizes)
+    if pack is None:
+        raise ValueError("The retained Embedded bundle must include its verified Assistant pack")
+    _validate_extracted_inbox_pack(app, pack, target)
+    return source, pack
+
+
 def package_native(destination, binary, resources, *, version, target, revision, profile,
                    rune_revision, toolchain, dirty, minimum_os=None, bundle_version=None,
                    run_id=None, attempt="1", workflow="local", archive=False,
                    cargo_lock_sha256="", companion_binary=None, inbox_pack_archive=None,
-                   inbox_pack_digests=None, runner=None):
+                   inbox_pack_digests=None, retained_embedded=None, runner=None):
     """Stage a checked complete app and replace only this helper's outputs.
 
     Packaging/architecture/library checks are not a GUI, signing, notarization
@@ -841,7 +865,15 @@ def package_native(destination, binary, resources, *, version, target, revision,
     if not re.fullmatch(r"[0-9a-f]{40}", revision) or not re.fullmatch(r"[0-9a-f]{40}", rune_revision):
         raise ValueError("Native packaging requires exact source and Rune revisions")
     pack_receipt = None
-    if _inbox_pack_requested(inbox_pack_archive, inbox_pack_digests, companion_binary is not None):
+    retained_pack = None
+    if retained_embedded is not None:
+        if archive or any(value is not None for value in
+                          (companion_binary, inbox_pack_archive, inbox_pack_digests)):
+            raise ValueError("Retained Embedded components are for local desktop-only bundles")
+        hosted_app, hosted_receipt = retained_embedded
+        companion_binary, retained_pack = _retained_embedded_components(hosted_app, hosted_receipt, target)
+    if _inbox_pack_requested(inbox_pack_archive, inbox_pack_digests, companion_binary is not None,
+                             require_pack=retained_pack is None):
         inbox_pack_archive = Path(inbox_pack_archive)
         pack_receipt = _inbox_pack_receipt(inbox_pack_archive, Path(inbox_pack_digests), target, revision)
     short_version, build_version = apple_versions(version, bundle_version)
@@ -943,6 +975,10 @@ def package_native(destination, binary, resources, *, version, target, revision,
         }
     if companion_meta is not None:
         manifest["companion"] = companion_meta
+    if retained_pack is not None:
+        manifest["dependency_provenance"]["embedded_bundle"] = {
+            key: hosted_receipt[key] for key in ("revision", "workflow", "run_id", "run_attempt")
+        }
 
     old_app = destination / bundle_name
     old_manifest = destination / manifest_name
@@ -999,7 +1035,8 @@ def package_native(destination, binary, resources, *, version, target, revision,
             staged_companion = None
             if companion_binary is not None:
                 staged_companion = contents / "MacOS" / COMPANION_BINARY
-                companion_bytes = _stage_executable(companion_binary, staged_companion, target, runner=runner)
+                companion_bytes = _stage_executable(companion_binary, staged_companion, target, runner=runner,
+                                                     strip=retained_pack is None)
                 companion_meta["sha256"] = sha256(staged_companion)
             for path in resource_files:
                 target_path = bundled_resources / path.relative_to(resources)
@@ -1017,6 +1054,13 @@ def package_native(destination, binary, resources, *, version, target, revision,
         _bundle_default_datasets(bundle_resources, dataset_pins)
         if pack_receipt is not None:
             manifest["inbox_qa_pack"] = _bundle_inbox_pack(app, inbox_pack_archive, pack_receipt, target)
+        elif retained_pack is not None:
+            relative = retained_pack["relative_path"]
+            shutil.copytree(Path(hosted_app) / relative, app / relative, symlinks=True)
+            _validate_extracted_inbox_pack(app, retained_pack, target)
+            if companion_meta["sha256"] != hosted_receipt["companion"]["sha256"]:
+                raise ValueError("Local desktop staging changed the verified Embedded companion")
+            manifest["inbox_qa_pack"] = retained_pack
         dataset_dir = bundle_resources.relative_to(app).as_posix() + "/datasets"
         verified_digests = {f"{dataset_dir}/{pin['filename']}": pin["sha256"]
                             for pin in dataset_pins["datasets"].values()}
@@ -1028,7 +1072,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
         _write_json(embedded_manifest, manifest)
         sizes = {path.relative_to(app).as_posix(): path.stat().st_size for path in app.rglob("*") if path.is_file()}
         unpacked_bytes = sum(sizes.values())
-        _verify_native_sizes(sizes, _inbox_pack_path(target) if pack_receipt is not None else None)
+        _verify_native_sizes(sizes, _inbox_pack_path(target) if "inbox_qa_pack" in manifest else None)
         _write_json(stage / manifest_name, manifest)
         outputs = [bundle_name, manifest_name]
         digest = None
@@ -1550,6 +1594,7 @@ def native_main(args):
     bundle_inbox = _inbox_pack_requested(
         inbox_pack_archive, inbox_pack_digests,
         with_companion if args.command == "build-native" else getattr(args, "companion_binary", None) is not None,
+        require_pack=not args.dry_run,
     )
     command = cargo_native_command(target, args.profile, agent=args.agent, implicit_host=args.target == "host") if args.command == "build-native" else None
     companion_command = (

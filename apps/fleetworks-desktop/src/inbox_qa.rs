@@ -8027,6 +8027,7 @@ mod tests {
         let (popout, _) = runtime
             .presented("inbox-chat-popout")
             .expect("side-docked chat popout should mount");
+        assert!((popout[2] - 400.0).abs() < 0.5, "{popout:?}");
         let (scroll, _) = runtime
             .presented(crate::inbox::SCROLL)
             .expect("transcript scroll should mount inside popout");
@@ -8058,7 +8059,7 @@ mod tests {
             .expect("answer bubble should mount inside popout");
         assert!(
             inside(answer, scroll),
-            "the reply exceeds the narrower side transcript: {answer:?} vs {scroll:?}",
+            "the reply exceeds the side transcript: {answer:?} vs {scroll:?}",
         );
 
         popout_key(&mut runtime, Key::Text(" ".into()), 2.0);
@@ -8083,7 +8084,7 @@ mod tests {
 
     #[test]
     fn compact_resize_keeps_inline_chat_and_retires_the_popout() {
-        const WIDE: (f32, f32) = (1180.0, 800.0);
+        const WIDE: (f32, f32) = (900.0, 800.0);
         const COMPACT: (f32, f32) = (640.0, 480.0);
         const DRAFT: &str = "Retain this follow-up across resize";
         let mut runtime = qa_drawer(WIDE, Some(turn(QaTurnState::Answered, 2)));
@@ -8100,12 +8101,14 @@ mod tests {
         popout_key(&mut runtime, Key::Text(DRAFT.into()), 2.75);
         assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
 
-        runtime.set_viewport(COMPACT, 1.0);
-        runtime.frame(3.0);
-        runtime.frame(3.25);
-        assert!(runtime.find("inbox-chat-popout").is_none());
-        assert!(runtime.find(COMPOSER).is_some());
-        assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+        for size in [(850.0, 800.0), COMPACT] {
+            runtime.set_viewport(size, 1.0);
+            runtime.frame(3.0);
+            runtime.frame(3.25);
+            assert!(runtime.find("inbox-chat-popout").is_none(), "{size:?}");
+            assert!(runtime.find(COMPOSER).is_some(), "{size:?}");
+            assert_eq!(runtime.state.inbox_qa.draft.text, DRAFT);
+        }
 
         runtime.set_viewport(WIDE, 1.0);
         runtime.frame(3.5);

@@ -526,7 +526,7 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
         compact.focus_visible,
         "the Workstation control keeps keyboard focus"
     );
-    let mut frame = 0;
+    let mut frame = 24;
     press_status_check(&mut runtime, &mut frame);
     assert!(status_check_element(&runtime, "workstation-folder-choose").focus_visible);
     press_status_check(&mut runtime, &mut frame);
@@ -578,7 +578,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
 
-        let mut frame = 0;
+        let mut frame = 12;
         focus_status_check(&mut runtime, DIAGNOSTICS, &mut frame);
         press_status_check(&mut runtime, &mut frame);
         let popover = status_check_element(&runtime, OPTIONS).rect;
@@ -1738,9 +1738,14 @@ fn assert_status_check_fully_visible(runtime: &Runtime<State>, key: &str) -> run
     let element = status_check_element(runtime, key);
     assert_eq!(element.visible, element.rect, "{key} is clipped");
     let [x, y, w, h] = element.rect;
+    let [canvas_x, canvas_y, canvas_width, canvas_height] =
+        status_check_element(runtime, "native-canvas").rect;
     assert!(w > 0.0 && h > 0.0, "{key}: {element:?}");
     assert!(
-        x >= 0.0 && y >= 0.0 && x + w <= 640.5 && y + h <= 480.5,
+        x >= canvas_x
+            && y >= canvas_y
+            && x + w <= canvas_x + canvas_width + 0.5
+            && y + h <= canvas_y + canvas_height + 0.5,
         "{key}: {element:?}",
     );
     element

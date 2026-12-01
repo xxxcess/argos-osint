@@ -228,9 +228,10 @@ fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation(
     click(&mut runtime, "maintenance-cancel", &mut clock);
     assert!(!runtime.state.maintenance.actor_seed_wizard_open());
     assert_eq!(runtime.state.page, Page::Brain);
-    assert!(runtime.elements().iter().any(|element| {
-        element.key.as_deref() == Some(crate::seed_wizard::DATA_FOCUS) && element.focused
-    }));
+    assert!(runtime
+        .elements()
+        .iter()
+        .any(|element| { element.path.ends_with("/actor-search/value/input") && element.focused }));
 }
 
 #[test]

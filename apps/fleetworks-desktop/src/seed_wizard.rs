@@ -28,7 +28,7 @@ use crate::ui_components::ActionButton;
 use crate::views::heading;
 use crate::views::quiet;
 
-pub(crate) const DATA_FOCUS: &str = "actor-search/value/input";
+pub(crate) const DATA_FOCUS: &str = "actor-search";
 pub(crate) const CANCEL: &str = "maintenance-cancel";
 const SEED: MaintenanceOperation = MaintenanceOperation::SeedActors;
 

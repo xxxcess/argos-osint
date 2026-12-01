@@ -20,6 +20,8 @@ Open the Inbox from its bell or an activity action. Dock it beside the destinati
 
 Use **Services**, **Assistant**, and **Notifications** to switch content within the Inbox. Close Inbox sits beside the tabs, and the Notifications and Services search fields sit directly below them while their results scroll. Only the incoming tab's results move briefly within the panel. Reduce Motion switches them immediately. Host CPU, memory, and disk usage sit beside the bell in the wide navigation row or compact toolbar. When space permits, a chat can open beside the list and close independently. Closing the chat returns focus to its opening action when visible, or to the selected Inbox tab. Compact layouts show the conversation inline and keep the current thread and draft.
 
+The Services badge counts the active jobs in the drawer, including queued work and scheduled retries. When a search hides jobs, the **Active Jobs** header shows the matching count out of that total.
+
 ## Current mechanisms and selected changes
 
 Native paths below are under `apps/fleetworks-desktop/src/`.

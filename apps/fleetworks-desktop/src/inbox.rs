@@ -38,6 +38,8 @@ use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
+use crate::backend::job_is_active;
+use crate::backend::ActivityJob;
 use crate::icons;
 use crate::material;
 use crate::material::GlassSurface;
@@ -1448,15 +1450,8 @@ fn enter(el: El, preferences: ViewPreferences, transition: rune::Transition) -> 
         .transition(transition)
 }
 
-fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences, active_jobs: usize) -> El {
     let unread = state.inbox.unread();
-    // The active bucket counts running jobs across the retained workstation scope.
-    let running = state
-        .scoped_jobs
-        .page
-        .as_ref()
-        .and_then(|page| page.counts.as_ref())
-        .map_or(0, |counts| counts.active);
     let inactive_hover =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
     let mut tabs = rune::row()
@@ -1469,13 +1464,13 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     for tab in DrawerTab::ALL {
         let active = state.inbox.tab == tab;
         let badge = match tab {
-            DrawerTab::Services if running > 0 => Some((
+            DrawerTab::Services if active_jobs > 0 => Some((
                 "inbox-tab-services-badge",
-                running.to_string(),
-                if running == 1 {
-                    "running job"
+                active_jobs.to_string(),
+                if active_jobs == 1 {
+                    "active job"
                 } else {
-                    "running jobs"
+                    "active jobs"
                 },
             )),
             DrawerTab::Notifications if unread > 0 => Some((
@@ -1622,22 +1617,30 @@ fn tab_strip(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
         )
 }
 
-fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
+fn services_panel(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    mut active_jobs: Vec<&ActivityJob>,
+) -> El {
     let query = state.inbox.services_query.text.trim().to_lowercase();
     let scroll_offset = Rc::clone(&state.inbox.services_scroll);
     let hover_fill =
         theme::hex(theme::SURFACE_ELEVATED).alpha(if preferences.matte() { 1.0 } else { 0.72 });
-    let active_jobs: Vec<_> = state
-        .scoped_jobs
-        .iter_rows()
-        .filter(|row| crate::backend::job_is_active(&row.state))
-        .filter(|row| {
-            query.is_empty()
-                || row.display_name().to_lowercase().contains(&query)
+    let total = active_jobs.len();
+    if !query.is_empty() {
+        active_jobs.retain(|row| {
+            row.display_name().to_lowercase().contains(&query)
                 || row.state.to_lowercase().contains(&query)
                 || row.operation.to_lowercase().contains(&query)
-        })
-        .collect();
+        });
+    }
+    let matching = active_jobs.len();
+    let count = if matching == total {
+        total.to_string()
+    } else {
+        format!("{matching} of {total}")
+    };
     let mut jobs_section = rune::col()
         .key("inbox-services-jobs")
         .w_full()
@@ -1655,7 +1658,8 @@ fn services_panel(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                         .grow(1.0),
                 )
                 .child(
-                    rune::text(active_jobs.len().to_string())
+                    rune::text(count)
+                        .key("inbox-services-active-job-count")
                         .font(kit.ty.mono)
                         .color(theme::hex(theme::TEXT_MUTED)),
                 ),
@@ -1863,6 +1867,12 @@ fn body(
     layout: DrawerLayout,
 ) -> El {
     let inbox = &state.inbox;
+    let active_jobs: Vec<_> = state
+        .scoped_jobs
+        .iter_rows()
+        .filter(|row| job_is_active(&row.state))
+        .collect();
+    let active_job_count = active_jobs.len();
     let filter = match inbox.tab {
         DrawerTab::Notifications => Some((
             rune_kit::TextInput::new(&inbox.query)
@@ -1999,7 +2009,7 @@ fn body(
             };
             (content, bottom)
         }
-        DrawerTab::Services => (services_panel(state, kit, preferences), None),
+        DrawerTab::Services => (services_panel(state, kit, preferences, active_jobs), None),
         DrawerTab::Assistant => (
             crate::inbox_qa::assistant_tab_panel(state, cx, kit, preferences, layout.wide),
             None,
@@ -2035,7 +2045,7 @@ fn body(
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .child(tab_strip(state, kit, preferences))
+                .child(tab_strip(state, kit, preferences, active_job_count))
                 .children(filter)
                 .child(
                     rune::col()
@@ -3913,7 +3923,7 @@ mod tests {
     }
 
     #[test]
-    fn services_tab_badge_shows_the_retained_running_total() {
+    fn services_tab_count_tracks_active_rows_across_refreshes_and_search() {
         use fleetworks_contracts::context::ActivityScope;
         use fleetworks_contracts::ClientError;
 
@@ -3924,6 +3934,7 @@ mod tests {
         const BADGE: &str = "inbox-tab-services-badge";
         let mut state = crate::tests::registered_fixture();
         state.inbox.open = true;
+        state.inbox.tab = DrawerTab::Services;
         state.inbox.push(
             Topic::Connection,
             "Connection".into(),
@@ -3933,7 +3944,7 @@ mod tests {
             StatusTone::Ok,
         );
         let mut runtime = runtime(state, (640.0, 480.0));
-        let assert_badge = |runtime: &rune::Runtime<State>, label, count| {
+        let assert_counts = |runtime: &rune::Runtime<State>, label, count, header| {
             let elements = runtime.elements();
             let tab = elements
                 .iter()
@@ -3943,11 +3954,18 @@ mod tests {
                 .expect("Services tab");
             assert_eq!(tab.role, "tab");
             assert_eq!(tab.label.as_deref(), Some(label));
+            let header_count = elements
+                .iter()
+                .find(|node| {
+                    !node.exiting && node.key.as_deref() == Some("inbox-services-active-job-count")
+                })
+                .expect("active jobs header count");
+            assert_eq!(header_count.text.as_deref(), Some(header));
             if let Some(count) = count {
                 let badge = elements
                     .iter()
                     .find(|node| !node.exiting && node.key.as_deref() == Some(BADGE))
-                    .expect("running jobs badge");
+                    .expect("active jobs badge");
                 let unread = elements
                     .iter()
                     .find(|node| {
@@ -3968,9 +3986,24 @@ mod tests {
                 assert!(runtime.find(BADGE).is_none());
             }
         };
-        assert_badge(&runtime, "Services", None);
+        assert_counts(&runtime, "Services", None, "0");
 
-        let response = |state: &mut State, active| {
+        let job = |id: &str, operation: &str, job_state: &str| -> ActivityJob {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "app": "Workstation",
+                "operation": operation,
+                "title": "Fixture job",
+                "state": job_state,
+                "phase": job_state,
+                "error_summary": "",
+                "private_details_available": true,
+                "activity_actions_available": false,
+                "status_only": false
+            }))
+            .expect("fixture job row")
+        };
+        let response = |state: &mut State, rows: Vec<ActivityJob>| {
             state.request_jobs(JobsEvent::Poll);
             let ticket = state
                 .scoped_jobs
@@ -3978,19 +4011,19 @@ mod tests {
                 .expect("scoped poll")
                 .clone();
             let page = JobsPage {
-                rows: Vec::new(),
+                matched_total: Some(rows.len() as u64),
+                rows,
                 activity_scope: ActivityScope::for_workstation(&ticket.binding.context),
                 relation_counts_available: false,
                 activity_actions_available: false,
                 counts: Some(JobsDashboardCounts {
-                    active,
+                    active: 1,
                     queued: 7,
                     retrying: 3,
                     failed: 0,
                     completed_recent: 0,
                 }),
                 dashboard_counts_scope: "unfiltered_top_level_workstation_activity".into(),
-                matched_total: Some(0),
                 observed_at: "2026-11-30T12:00:00Z".into(),
                 apps: Vec::new(),
                 apps_complete: true,
@@ -4000,9 +4033,26 @@ mod tests {
             };
             state.complete_scoped_jobs(ticket, Ok(page));
         };
-        runtime.update(|state, _| response(state, 12));
+        let seed = job("seed", "actor_seed", "running");
+        let index = job("index", "actor_reindex", "queued");
+        let completed = job("done", "actor_seed", "completed");
+        runtime.update(|state, _| {
+            response(
+                state,
+                vec![seed.clone(), index.clone(), seed.clone(), completed.clone()],
+            );
+        });
         runtime.frame(1.0);
-        assert_badge(&runtime, "Services, 12 running jobs", Some("12"));
+        assert_counts(&runtime, "Services, 2 active jobs", Some("2"), "2");
+        assert!(runtime.find("inbox-service-job-seed").is_some());
+        assert!(runtime.find("inbox-service-job-index").is_some());
+        assert!(runtime.find("inbox-service-job-done").is_none());
+
+        runtime.update(|state, _| state.inbox.services_query = TextEdit::new("queued"));
+        runtime.frame(1.25);
+        assert_counts(&runtime, "Services, 2 active jobs", Some("2"), "1 of 2");
+        assert!(runtime.find("inbox-service-job-index").is_some());
+        assert!(runtime.find("inbox-service-job-seed").is_none());
 
         runtime.update(|state, _| {
             state.request_jobs(JobsEvent::Poll);
@@ -4013,16 +4063,19 @@ mod tests {
                 .clone();
             state.complete_scoped_jobs(ticket, Err(ClientError::Transport));
         });
-        runtime.frame(1.25);
-        assert_badge(&runtime, "Services, 12 running jobs", Some("12"));
-
-        runtime.update(|state, _| response(state, 1));
         runtime.frame(1.5);
-        assert_badge(&runtime, "Services, 1 running job", Some("1"));
+        assert_counts(&runtime, "Services, 2 active jobs", Some("2"), "1 of 2");
 
-        runtime.update(|state, _| response(state, 0));
+        runtime.update(|state, _| response(state, vec![seed, completed.clone()]));
         runtime.frame(1.75);
-        assert_badge(&runtime, "Services", None);
+        assert_counts(&runtime, "Services, 1 active job", Some("1"), "0 of 1");
+
+        runtime.update(|state, _| {
+            state.inbox.services_query = TextEdit::default();
+            response(state, vec![completed]);
+        });
+        runtime.frame(2.0);
+        assert_counts(&runtime, "Services", None, "0");
     }
 
     #[test]

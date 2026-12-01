@@ -645,6 +645,7 @@ mod native {
 
     fn inbox(state: &mut State) {
         registered(state);
+        jobs_scenes::inbox_activity(state);
         state.seed_inbox_drawer_fixture();
         state.seed_inbox_retained_job_fixture();
     }

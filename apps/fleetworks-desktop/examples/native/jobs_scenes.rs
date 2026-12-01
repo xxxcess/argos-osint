@@ -102,6 +102,26 @@ pub fn install(state: &mut State, rows: Vec<ActivityJob>) {
     state.complete_scoped_jobs(ticket, Ok(page));
 }
 
+pub fn inbox_activity(state: &mut State) {
+    install(
+        state,
+        vec![
+            row(
+                "synthetic-inbox-index",
+                "Workstation",
+                "actor_reindex",
+                "queued",
+            ),
+            row(
+                "synthetic-inbox-seed",
+                "Workstation",
+                "actor_seed",
+                "running",
+            ),
+        ],
+    );
+}
+
 fn setup(state: &mut State) {
     super::registered(state);
     state.page = Page::Jobs;

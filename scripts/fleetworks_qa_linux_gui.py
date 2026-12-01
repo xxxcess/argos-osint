@@ -394,7 +394,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         return toggle
 
     def citation_details(citation):
-        return tuple(child.name for child in citation if child is not None)
+        return tuple(node.name for node in descendants(citation)
+                     if node is not citation and node.childCount == 0 and node.name)
 
     def focused_button(key, label=None):
         node = find(key, label=label, button=True)
@@ -645,9 +646,9 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     early_citation = citation_details(citation)
     release_gate(companion, worker)
     released_ms = round((time.monotonic() - started) * 1000, 1)
-    require(len(early_citation) == 3 and early_citation[0] == "Gateway"
-            and early_citation[1].startswith("Gateway ") and early_citation[2].startswith("Observed "),
-            "the early Gateway citation omitted its title, observation, or time")
+    require(len(early_citation) == 4 and early_citation[:2] == ("Gateway", "gateway")
+            and early_citation[2].startswith("Gateway ") and early_citation[3].startswith("Observed "),
+            "the early Gateway citation omitted its title, source ID, observation, or time")
 
     def completed_frame():
         records = read_journal(journal)
@@ -735,7 +736,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         if sources is None:
             return None
         if expanded:
-            observation = ("API host memory usage", expected_text, f"Observed {sample['observed_at']}")
+            observation = ("API host memory usage", "memory", expected_text, f"Observed {sample['observed_at']}")
             if citation_details(sources) != observation:
                 return None
             require(find("inbox-qa-sources-group-Host metric") is not None,

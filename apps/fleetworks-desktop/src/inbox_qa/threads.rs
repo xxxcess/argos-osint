@@ -294,6 +294,7 @@ impl State {
 
     fn open_inbox_thread_library(&mut self, open_general_if_empty: bool, tx: &mut Tx) {
         let qa = &mut self.inbox_qa;
+        qa.cancel_queued_explanation();
         qa.threads.saved_reply_offset = qa.reply_scroll_offset.get();
         qa.threads.list_open = true;
         qa.threads.returning = false;
@@ -443,6 +444,7 @@ impl State {
         now: f64,
     ) {
         let qa = &mut self.inbox_qa;
+        qa.cancel_queued_explanation();
         let same_scope = scope == qa.threads.scope;
         let preview = if source.is_some() && (!same_scope || qa.primary_turn().is_none()) {
             Preview::Initial
@@ -1751,6 +1753,77 @@ mod tests {
                 .iter()
                 .any(|element| { element.key.as_deref() == Some(GENERAL_ROW) && element.focused }));
         }
+    }
+
+    #[test]
+    fn shortcut_waits_for_the_matching_thread_and_ready_worker() {
+        use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
+
+        use crate::inbox_qa::ExplainOrigin;
+
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        state.seed_inbox_qa_drawer_fixture();
+        let capabilities = state.connection.capabilities.as_mut().unwrap();
+        capabilities.features.push(QA_TRIAGE_FEATURE.into());
+        capabilities.permissions.push(Permission::SubmitInteractive);
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Starting, 1, 1, true), None);
+        state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let source = ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+            .expect("fixture readiness");
+        let scope = QaThreadScope::Source {
+            source: source.clone(),
+        };
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.update(|state, tx| {
+            // Retain the real opening fence while injecting the companion's reply below.
+            state.fixture = false;
+            state.explain_inbox_source(&source, "Actor search", ExplainOrigin::Notification, tx);
+            state.fixture = true;
+            assert!(state.inbox_qa.threads.opening.is_some());
+            assert!(state.inbox_qa.pending.is_none());
+            let ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.threads.revision,
+            };
+            state.explain_inbox_source(&source, "Actor search", ExplainOrigin::Notification, tx);
+            assert_eq!(state.inbox_qa.threads.revision, ticket.request_revision);
+            let mut ready = QaSettings::new(true, QaPhase::Ready, 2, 1, true);
+            ready.supports_threads = true;
+            state.inbox_qa.apply_settings(ready, tx.clock());
+            assert!(!state.submit_queued_inbox_explanation(tx));
+            assert!(state.inbox_qa.pending.is_none());
+
+            let mut starting = ready;
+            starting.phase = QaPhase::Starting;
+            state.inbox_qa.apply_settings(starting, tx.clock());
+            let thread = QaThread::new(scope.clone(), "Actor Search".into(), 1);
+            state.receive_inbox_threads(ticket, Reply::Open(scope.clone(), Ok(thread)), tx);
+            assert!(state.inbox_qa.threads.opening.is_none());
+            assert!(!state.submit_queued_inbox_explanation(tx));
+            assert!(state.inbox_qa.pending.is_none());
+
+            state.inbox_qa.apply_settings(ready, tx.clock());
+            assert!(state.submit_queued_inbox_explanation(tx));
+            let pending = &state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_eq!(pending.thread.as_ref(), Some(&scope));
+            assert_eq!(pending.source.as_ref(), Some(&source));
+            assert_eq!(pending.question, "What happened with this readiness check?");
+            assert!(!state.submit_queued_inbox_explanation(tx));
+        });
     }
 
     #[test]

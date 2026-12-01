@@ -26,7 +26,7 @@ use super::threads::COLLAPSED_THREADS;
 use super::threads::THREAD_TITLE;
 use super::COMPOSER;
 use super::CONTEXT_DIAL;
-use super::EXPLAIN_PREVIEW;
+use super::QUESTION_ROW;
 use super::REPLY;
 use super::RESPONSE_TIME;
 use super::SOURCES_TOGGLE;
@@ -372,11 +372,13 @@ fn compact_ask_assistant_reopens_a_collapsed_transcript_and_focuses_its_composer
         visible(&runtime, THREAD_TITLE).label.as_deref(),
         Some(heading.as_str())
     );
-    assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+    assert!(runtime.find(QUESTION_ROW).is_some());
     assert!(runtime.find(COMPOSER).is_some());
     assert!(runtime
         .elements()
         .iter()
         .any(|element| element.focused && element.path.contains(COMPOSER)));
-    assert!(runtime.state.inbox_qa.pending.is_none());
+    let submitted = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+    assert_eq!(submitted.question, "What happened with this job?");
+    assert_eq!(submitted.thread.as_ref(), Some(&scope));
 }

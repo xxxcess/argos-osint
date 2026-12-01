@@ -204,16 +204,26 @@ mod tests {
         runtime.frame(now + 0.1);
     }
 
+    fn assert_submitted_question(runtime: &Runtime<State>, question: &str) {
+        assert!(runtime.find("inbox-qa-exchange").is_some());
+        assert!(runtime.find("inbox-qa-question-row").is_some());
+        assert!(runtime.find("inbox-qa-explain-preview").is_none());
+        assert!(runtime.accessibility_json().to_string().contains(question));
+    }
+
     #[test]
-    fn notice_icon_opens_a_fresh_explanation_once_the_generator_is_ready() {
+    fn readiness_notice_submits_a_question_once_the_generator_is_ready() {
         const EXPLAIN: &str = "inbox-item-1-explain";
+        const QUESTION: &str = "What happened with this readiness check?";
         let mut initial = triage_state();
         initial.fixture_show_triage_notice();
         let mut runtime = runtime(initial);
         let tree = runtime.accessibility_json().to_string();
         assert!(tree.contains("View status"));
         assert!(tree.contains("Preparing the selected Assistant generator"));
+        assert!(!tree.contains(QUESTION));
         assert!(runtime.find("inbox-qa-composer").is_none());
+        assert!(runtime.find("inbox-qa-exchange").is_none());
         assert!(runtime
             .elements()
             .iter()
@@ -231,25 +241,9 @@ mod tests {
                 && element.help.as_deref() == Some("goto thread")
         }));
         press(&mut runtime, EXPLAIN, 1.0);
-        let tree = runtime.accessibility_json().to_string();
-        assert!(!tree.contains("What happened with this readiness check?"));
-        assert!(tree.contains("Attached evidence: Readiness · Actor search was unavailable"));
-        assert!(tree.contains("Remove readiness source: Readiness · Actor search was unavailable"));
-        assert!(runtime.find("inbox-qa-explain-inbox-icon").is_some());
-        assert!(runtime.find("inbox-qa-attached-source").is_none());
+        assert_submitted_question(&runtime, QUESTION);
         assert!(runtime.find("inbox-item-1-detail").is_none());
-        assert!(runtime.find("inbox-qa-exchange").is_none());
         assert_eq!(runtime.state.inbox.unread(), unread);
-
-        let question = "Did actor search recover?";
-        runtime.key(KeyEvent {
-            key: Key::Text(question.into()),
-            mods: Mods::default(),
-        });
-        runtime.frame(1.2);
-        press(&mut runtime, "inbox-qa-clear-source", 1.25);
-        assert!(runtime.find("inbox-qa-explain-preview").is_none());
-        assert!(runtime.accessibility_json().to_string().contains(question));
     }
 
     fn private_job_state() -> State {
@@ -290,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn explain_private_job_opens_a_fresh_composer_without_submitting() {
+    fn private_job_shortcut_submits_a_progress_question_and_restores_focus() {
         let mut initial = private_job_state();
         initial.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
         let mut runtime = runtime(initial);
@@ -308,11 +302,7 @@ mod tests {
         assert!((button.rect[2] - button.rect[3]).abs() < 0.5);
 
         press(&mut runtime, JOB_EXPLAIN, 0.5);
-        let tree = runtime.accessibility_json().to_string();
-        assert!(!tree.contains("What happened with this job?"));
-        assert!(tree.contains("Attached evidence: Job · Rebuild Actor Search Index"));
-        assert!(runtime.find("inbox-qa-explain-job-icon").is_some());
-        assert!(runtime.find("inbox-qa-exchange").is_none());
+        assert_submitted_question(&runtime, "How far along is it?");
 
         runtime.key(KeyEvent {
             key: Key::Escape,
@@ -327,8 +317,13 @@ mod tests {
 
     #[test]
     fn shared_job_hides_explanation() {
-        let mut runtime = runtime(private_job_state());
-        assert!(runtime.find(JOB_EXPLAIN).is_some());
+        let mut initial = private_job_state();
+        initial.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
+        let mut runtime = runtime(initial);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(JOB_EXPLAIN) && element.focusable }));
         runtime.update(|state, _| {
             if let Load::Ready(detail) = &mut state.backend.detail {
                 detail.job.status_only = true;

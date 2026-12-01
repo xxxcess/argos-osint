@@ -372,9 +372,9 @@ jobs:
             --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
             --script-expect-key inbox-qa-job-expired-retry=inbox-qa-question-recovery-status \
             --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
-            --script-expect-key jobs-assistant-explain=inbox-qa-explain-preview \
+            --script-expect-key jobs-assistant-explain=inbox-qa-question-row \
             --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
-            --script-expect-key inbox-qa-explain-notification=inbox-qa-explain-preview \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-question-row \
             --script "workstation-settings-assistant-pack-error=$scripts/workstation-settings-compute-scroll.json" \
             --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details \
             --size 1280x800 --size 640x480 --scale 1

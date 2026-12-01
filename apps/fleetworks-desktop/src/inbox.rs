@@ -812,6 +812,7 @@ impl State {
     pub(crate) fn close_inbox(&mut self, tx: &mut Tx) {
         let trigger = self.inbox_focus_return();
         self.inbox.close();
+        self.inbox_qa.cancel_queued_explanation();
         self.inbox_qa.reset_transcript_view();
         self.inbox_qa.close_thread_list();
         tx.focus(trigger, tx.focus_visible());

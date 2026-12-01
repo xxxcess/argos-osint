@@ -187,6 +187,7 @@ impl Pending {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SubmissionOrigin {
     Composer,
+    Shortcut,
     NextRoute,
     Recovery,
 }
@@ -306,6 +307,23 @@ struct SelectedSource {
     origin: SourceOrigin,
 }
 
+impl SelectedSource {
+    fn shortcut_question(&self) -> Option<&'static str> {
+        match (self.origin, self.reference.kind) {
+            (SourceOrigin::Explain(ExplainOrigin::Job), ChatSourceKind::Job) => {
+                Some("How far along is it?")
+            }
+            (SourceOrigin::Explain(ExplainOrigin::Notification), ChatSourceKind::Job) => {
+                Some("What happened with this job?")
+            }
+            (SourceOrigin::Explain(ExplainOrigin::Notification), ChatSourceKind::Readiness) => {
+                Some("What happened with this readiness check?")
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum QaStatus {
     Settings(&'static str),
@@ -386,6 +404,8 @@ pub(crate) struct InboxQa {
     history: TranscriptHistory,
     threads: threads::Threads,
     pending: Option<Pending>,
+    /// The source selected by an Ask Assistant shortcut waiting for thread or worker readiness.
+    queued_explanation: Option<ChatSourceReference>,
     admitted_question: Option<AdmittedQuestion>,
     recovery: Option<QuestionRecovery>,
     recovery_outcomes: VecDeque<(String, RecoveryOutcome)>,
@@ -419,6 +439,7 @@ impl Default for InboxQa {
             history: TranscriptHistory::default(),
             threads: threads::Threads::default(),
             pending: None,
+            queued_explanation: None,
             admitted_question: None,
             recovery: None,
             recovery_outcomes: VecDeque::new(),
@@ -492,7 +513,11 @@ impl InboxQa {
             self.recovery = None;
         }
         let mut pending = Pending::new(request, origin);
-        if origin == SubmissionOrigin::Composer {
+        self.cancel_queued_explanation();
+        if matches!(
+            origin,
+            SubmissionOrigin::Composer | SubmissionOrigin::Shortcut
+        ) {
             let source = if self.selected_thread().is_some() {
                 self.source.clone()
             } else {
@@ -518,6 +543,7 @@ impl InboxQa {
     /// An ordinary disconnect hides the exchange until the same authority is confirmed again.
     pub(crate) fn detach(&mut self) {
         self.request = None;
+        self.cancel_queued_explanation();
         self.recovery = None;
         self.request_revision = self.request_revision.wrapping_add(1);
         self.settings_loaded = false;
@@ -534,6 +560,7 @@ impl InboxQa {
         self.threads.retire();
         self.reset_transcript_view();
         self.pending = None;
+        self.cancel_queued_explanation();
         self.admitted_question = None;
         self.recovery = None;
         self.recovery_outcomes.clear();
@@ -554,6 +581,10 @@ impl InboxQa {
 
     pub(crate) fn close_thread_list(&mut self) {
         self.threads.close_list();
+    }
+
+    pub(crate) fn cancel_queued_explanation(&mut self) -> bool {
+        self.queued_explanation.take().is_some()
     }
 
     pub(crate) fn request_resume(&mut self) {
@@ -1080,6 +1111,7 @@ impl State {
         }
         self.inbox.transcript_collapsed = !self.inbox.transcript_collapsed;
         if self.inbox.transcript_collapsed {
+            self.inbox_qa.cancel_queued_explanation();
             self.inbox_qa.threads.returning = false;
             self.refresh_inbox_thread_list(tx);
         } else {
@@ -1373,6 +1405,15 @@ impl State {
     ) {
         if !self.can_start_inbox_explanation()
             || !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
+            || self.inbox_qa.queued_explanation.as_ref() == Some(source)
+        {
+            return;
+        }
+        let qa = &self.inbox_qa;
+        if self.inbox.open
+            && !self.inbox_threads_open()
+            && qa.selected_thread().and_then(QaThreadScope::source) == Some(source)
+            && (qa.displayed_pending().is_some() || qa.displayed_active().is_some())
         {
             return;
         }
@@ -1382,29 +1423,37 @@ impl State {
             && !self.has_active_confirmation()
         {
             self.open_inbox_from(crate::activity_triage::JOB_EXPLAIN);
+            if self.fixture {
+                self.inbox_qa.resume = false;
+            }
         }
         if !self.inbox.open {
             return;
         }
-        let source = SelectedSource {
+        let selection = SelectedSource {
             reference: source.clone(),
             title: name.trim().to_owned(),
             origin: SourceOrigin::Explain(origin),
         };
         if self.supports_inbox_threads() {
-            self.open_inbox_source_thread(source, tx);
-            return;
+            if !self.open_inbox_source_thread(selection, tx) {
+                return;
+            }
+        } else {
+            self.inbox.transcript_collapsed = false;
+            self.inbox_qa.draft = TextEdit::new("");
+            self.inbox_qa.source = Some(selection);
+            self.inbox_qa.status = None;
+            self.inbox_qa.reset_transcript_view();
+            tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
+            tx.focus(COMPOSER, true);
         }
-        self.inbox.transcript_collapsed = false;
-        self.inbox_qa.draft = TextEdit::new("");
-        self.inbox_qa.source = Some(source);
-        self.inbox_qa.status = None;
-        self.inbox_qa.reset_transcript_view();
-        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
-        tx.focus(COMPOSER, true);
+        self.inbox_qa.queued_explanation = Some(source.clone());
+        self.submit_queued_inbox_explanation(tx);
     }
 
     fn clear_inbox_qa_source(&mut self, tx: &mut Tx) {
+        self.inbox_qa.cancel_queued_explanation();
         if self.supports_inbox_threads() && self.inbox_qa.source.is_some() {
             let draft = std::mem::replace(&mut self.inbox_qa.draft, TextEdit::new(""));
             self.select_general_inbox_thread(tx);
@@ -1631,6 +1680,7 @@ impl State {
             changed = true;
         }
         changed |= self.poll_inbox_threads(now, tx);
+        changed |= self.submit_queued_inbox_explanation(tx);
         changed |= self.poll_inbox_question_recovery(now, tx);
         if self.fixture || !self.supports_inbox_qa() || self.inbox_qa.request.is_some() {
             return changed;
@@ -2034,6 +2084,53 @@ impl State {
         }
     }
 
+    fn submit_queued_inbox_explanation(&mut self, tx: &mut Tx) -> bool {
+        let qa = &self.inbox_qa;
+        let Some(reference) = &qa.queued_explanation else {
+            return false;
+        };
+        if qa.displayed_pending().is_some() || qa.displayed_active().is_some() {
+            self.inbox_qa.threads.preview = threads::Preview::Closed;
+            return self.inbox_qa.cancel_queued_explanation();
+        }
+        let question = qa
+            .source
+            .as_ref()
+            .filter(|source| &source.reference == reference)
+            .and_then(SelectedSource::shortcut_question);
+        let Some(question) = question.filter(|_| {
+            self.inbox.open
+                && !self.inbox.transcript_collapsed
+                && !self.inbox_threads_open()
+                && self.can_start_inbox_explanation()
+                && self.permits_chat_source(reference)
+                && (reference.kind != ChatSourceKind::Job
+                    || !self.triage_job_is_shared(&reference.id))
+                && qa
+                    .selected_thread()
+                    .is_none_or(|scope| scope.source() == Some(reference))
+        }) else {
+            return self.inbox_qa.cancel_queued_explanation();
+        };
+        if !self.can_send_inbox_qa() {
+            return false;
+        }
+        self.inbox_qa.cancel_queued_explanation();
+        let request = self.registration.context.as_ref().and_then(|context| {
+            let request_id = crate::platform::request_id().ok()?;
+            self.inbox_question_request(request_id, context, question)
+                .ok()
+        });
+        if !request.is_some_and(|request| {
+            self.submit_inbox_request(request, SubmissionOrigin::Shortcut, tx)
+        }) {
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Could not send the question. Try again.",
+            ));
+        }
+        true
+    }
+
     fn submit_inbox_request(
         &mut self,
         request: QaTurnRequest,
@@ -2041,12 +2138,13 @@ impl State {
         tx: &mut Tx,
     ) -> bool {
         let dispatched = self.dispatch_inbox_qa(Request::Submit(request.clone()));
-        // Runtime tests replace transport with an explicit admission reply.
-        let simulated = cfg!(test)
-            && self.fixture
-            && (origin != SubmissionOrigin::Composer
-                || self.inbox_qa.explanation().is_some()
-                || self.supports_inbox_threads());
+        // Synthetic shortcut replays show the queued question without a companion request.
+        let simulated = self.fixture
+            && (origin == SubmissionOrigin::Shortcut
+                || cfg!(test)
+                    && (origin != SubmissionOrigin::Composer
+                        || self.inbox_qa.explanation().is_some()
+                        || self.supports_inbox_threads()));
         if !dispatched && !simulated {
             return false;
         }
@@ -4900,11 +4998,10 @@ mod tests {
     }
 
     #[test]
-    fn explain_replaces_the_exchange_until_a_fresh_sourced_submission() {
+    fn legacy_shortcut_previews_its_source_while_waiting_and_submits_once_ready() {
         const JOB_ID: &str = "fixture-failed-job";
         const QUESTION: &str = "Did the indexing job finish?";
         const UNSENT: &str = "Question from before opening Explain";
-        const SEND: &str = "inbox-qa-send";
         const CLEAR: &str = "inbox-qa-clear-source";
         for (size, origin, glyph) in [
             (
@@ -4943,12 +5040,9 @@ mod tests {
             let open = |runtime: &mut Runtime<State>, now| match origin {
                 ExplainOrigin::Job => {
                     runtime.update(|state, tx| {
-                        state.inbox.close();
                         let source = ChatSourceReference::new(ChatSourceKind::Job, JOB_ID.into())
                             .expect("fixture job reference");
                         state.explain_inbox_source(&source, "Fixture job", origin, tx);
-                        // Match the settings and history refresh that completes on open.
-                        state.inbox_qa.resume = false;
                     });
                     runtime.frame(now);
                 }
@@ -4956,6 +5050,7 @@ mod tests {
                     press_disclosure(runtime, "inbox-item-1-explain", now)
                 }
             };
+            runtime.update(|state, _| state.inbox_qa.resume = true);
             open(&mut runtime, 1.0);
             runtime.frame(0.25);
             assert_eq!(runtime.state.inbox_qa.draft.text, "");
@@ -4985,6 +5080,15 @@ mod tests {
             assert!((avatar[1] + row[1] + row[3] - 2.0 * scroll[1] - scroll[3]).abs() < 2.0);
             assert!(avatar[1] >= scroll[1] - 0.5);
             assert!(row[1] + row[3] <= scroll[1] + scroll[3] + 0.5);
+            let legacy = runtime
+                .state
+                .inbox_question_request(
+                    "legacy-job-notice".into(),
+                    runtime.state.registration.context.as_ref().unwrap(),
+                    QUESTION,
+                )
+                .unwrap();
+            assert!(!legacy.job_notification);
 
             runtime.key(KeyEvent {
                 key: Key::Enter,
@@ -5011,22 +5115,10 @@ mod tests {
             assert!(runtime.find(CONTEXT_DIAL).is_some());
             assert!((runtime.state.inbox_qa.reply_scroll_offset.get() - before).abs() < 1.0);
             assert_eq!(runtime.state.inbox_qa.draft.text, QUESTION);
+            assert!(runtime.state.inbox_qa.queued_explanation.is_none());
 
-            open(&mut runtime, 2.0);
-            assert_eq!(runtime.state.inbox_qa.draft.text, "");
-            type_question(&mut runtime);
-            let prepare = |state: &State, request_id: &str| {
-                state
-                    .inbox_question_request(
-                        request_id.into(),
-                        state.registration.context.as_ref().unwrap(),
-                        QUESTION,
-                    )
-                    .unwrap()
-            };
-            let legacy = prepare(&runtime.state, "legacy-job-notice");
-            assert!(!legacy.job_notification);
             runtime.update(|state, _| {
+                state.inbox_qa.resume = false;
                 state
                     .connection
                     .capabilities
@@ -5035,10 +5127,7 @@ mod tests {
                     .features
                     .push(QA_JOB_NOTIFICATION_LOGS_FEATURE.into());
             });
-            runtime.frame(0.25);
-            let (x, y) = runtime.find(SEND).expect("visible Send action");
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
+            open(&mut runtime, 2.0);
             runtime.frame(0.25);
             let request = &runtime
                 .state
@@ -5051,7 +5140,11 @@ mod tests {
             assert_eq!(request.source, legacy.source);
             assert_eq!(source.kind, ChatSourceKind::Job);
             assert_eq!(source.id, JOB_ID);
-            assert_eq!(request.question, QUESTION);
+            let expected = match origin {
+                ExplainOrigin::Job => "How far along is it?",
+                ExplainOrigin::Notification => "What happened with this job?",
+            };
+            assert_eq!(request.question, expected);
             assert_eq!(
                 request.job_notification,
                 matches!(origin, ExplainOrigin::Notification)
@@ -5061,9 +5154,16 @@ mod tests {
             assert!(runtime.find(QUESTION_ROW).is_some());
             assert!(runtime.find(ANSWER_ROW).is_some());
             let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains(QUESTION));
+            assert!(tree.contains(expected));
             assert!(tree.contains("Queued"));
-            let follow_up = prepare(&runtime.state, "fixture-job-follow-up");
+            let follow_up = runtime
+                .state
+                .inbox_question_request(
+                    "fixture-job-follow-up".into(),
+                    runtime.state.registration.context.as_ref().unwrap(),
+                    QUESTION,
+                )
+                .unwrap();
             assert!(follow_up.source.is_none());
             assert!(!follow_up.job_notification);
         }
@@ -6668,11 +6768,9 @@ mod tests {
 
     #[test]
     fn expired_job_question_retries_twice_inline_after_worker_recovery() {
-        const DRAFT: &str = "status? ";
         const VERIFYING: &str = "Verifying Assistant files";
         const EXPIRED: &str = "Workstation data expired";
         const WORKER_FAILED: &str = "Embedded inference worker could not start";
-        const SEND: &str = "inbox-qa-send";
         let assert_visible_exchange = |runtime: &Runtime<State>| {
             let scroll = runtime.presented(crate::inbox::SCROLL).unwrap().0;
             let notifications = runtime
@@ -6711,12 +6809,6 @@ mod tests {
             receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(ready)));
             runtime.frame(0.75);
             press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
-            runtime.key(KeyEvent {
-                key: Key::Text(DRAFT.into()),
-                mods: Mods::default(),
-            });
-            runtime.frame(0.25);
-            press_disclosure(&mut runtime, SEND, 0.25);
             let submitted = runtime
                 .state
                 .inbox_qa
@@ -6940,7 +7032,7 @@ mod tests {
 
     #[test]
     fn busy_attached_question_keeps_its_preview_and_can_be_sent_again() {
-        const DRAFT: &str = "Is the selected job still running? ";
+        const DRAFT: &str = "Is the selected job still running?";
         const BUSY: &str = "Backend inference is busy. Try again shortly.";
         const SEND: &str = "inbox-qa-send";
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -6964,13 +7056,10 @@ mod tests {
             });
             runtime.frame(0.75);
             assert!(runtime.find(REPLY).is_some());
-            press_disclosure(&mut runtime, "inbox-item-1-explain", 1.0);
-            runtime.key(KeyEvent {
-                key: Key::Text(DRAFT.into()),
-                mods: Mods::default(),
+            runtime.update(|state, _| {
+                state.fixture_submit_inbox_notification(1, "fixture-busy-request", DRAFT);
             });
             runtime.frame(0.25);
-            press_disclosure(&mut runtime, SEND, 1.25);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             let first = runtime
                 .state
@@ -7143,7 +7232,6 @@ mod tests {
         const JOB: &str = "inbox-qa-thread-job-fixture-actor-seed-progress";
         const READINESS: &str = "inbox-qa-thread-readiness-actor_search";
         const STOP: &str = "inbox-qa-stop";
-        const SEND: &str = "inbox-qa-send";
         const REPLY_TEXT: &str = "This Actor Seed thread has its own reply.";
         let accessible_title = |runtime: &Runtime<State>| {
             runtime
@@ -7197,17 +7285,8 @@ mod tests {
             runtime.frame(0.25);
             assert_eq!(accessible_title(&runtime), "General");
             press_disclosure(&mut runtime, ASK, 0.25);
-            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
-            assert!(runtime.find(EXPLAIN_SOURCE_ROW).is_some());
-            assert!(runtime.find("inbox-qa-clear-source").is_some());
             assert!(runtime.state.inbox_qa.draft.text.is_empty());
             assert_eq!(accessible_title(&runtime), job_heading);
-            runtime.key(KeyEvent {
-                key: Key::Text("How far along is this job?".into()),
-                mods: Mods::default(),
-            });
-            runtime.frame(0.25);
-            press_disclosure(&mut runtime, SEND, 0.25);
             let request = runtime
                 .state
                 .inbox_qa
@@ -7218,9 +7297,16 @@ mod tests {
                 .clone();
             assert_eq!(request.thread.as_ref(), Some(&scope));
             assert_eq!(request.source.as_ref(), Some(&source));
+            assert_eq!(request.question, "What happened with this job?");
             assert!(request.job_notification);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             assert!(runtime.find("inbox-qa-attached-source").is_none());
+            press_disclosure(&mut runtime, ASK, 0.25);
+            assert_eq!(
+                runtime.state.inbox_qa.pending.as_ref().unwrap().request,
+                request
+            );
+            assert!(runtime.state.inbox_qa.queued_explanation.is_none());
 
             press_disclosure(&mut runtime, threads::THREAD_TOGGLE, 0.25);
             assert!(runtime.find("inbox-qa-threads").is_some());
@@ -7338,7 +7424,7 @@ mod tests {
     fn inbox_thread_reply_opens_its_citations_and_returns_to_the_same_reply() {
         const JOB_ID: &str = "fixture-actor-seed-progress";
         const TURN_ID: &str = "fixture-cited-thread-turn";
-        const QUESTION: &str = "How far along is this job?";
+        const QUESTION: &str = "What happened with this job?";
         const REPLY_TEXT: &str = "Actor seed is running. 250 of 1,000 actor rows processed.";
         const OBSERVATION: &str = "250 of 1,000 actor rows processed.";
         const OBSERVED_AT: &str = "2026-01-01T00:00:28Z";
@@ -7389,15 +7475,8 @@ mod tests {
             }));
 
             press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
-            assert!(runtime.find(EXPLAIN_SOURCE_ROW).is_some());
             assert!(heading_is_visible(&runtime));
             assert!(runtime.state.inbox_qa.draft.text.is_empty());
-            runtime.key(KeyEvent {
-                key: Key::Text(QUESTION.into()),
-                mods: Mods::default(),
-            });
-            runtime.frame(0.25);
-            press_disclosure(&mut runtime, "inbox-qa-send", 0.25);
             let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
             assert_eq!(request.question, QUESTION);
             assert_eq!(request.thread.as_ref(), Some(&scope));
@@ -7621,13 +7700,16 @@ mod tests {
             });
             runtime.frame(0.25);
             press_disclosure(&mut runtime, "inbox-item-1-explain", 0.25);
-            assert!(runtime
-                .accessibility_json()
-                .to_string()
-                .contains(ARCHIVED_REPLY));
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
-            let from_notice =
-                submit_thread_question(&mut runtime, "What progress is recorded now?");
+            let from_notice = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .unwrap()
+                .request
+                .clone();
+            assert_eq!(from_notice.question, "What happened with this job?");
             assert_eq!(from_notice.thread.as_ref(), Some(&scope));
             assert_eq!(from_notice.source.as_ref(), Some(&source));
             assert!(from_notice.job_notification);
@@ -7641,17 +7723,19 @@ mod tests {
             accepted.state = QaTurnState::Answered;
             accepted.cursor = 3;
             accepted.reply = Some(NOTICE_REPLY.into());
-            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted.clone())));
+            receive_fixture_qa_reply(&mut runtime, Reply::Submit(Ok(accepted)));
             runtime.frame(0.25);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains(NOTICE_REPLY));
             press_disclosure(&mut runtime, crate::inbox::CLOSE_TOGGLE, 0.25);
             assert!(!runtime.state.inbox.open);
 
             press_disclosure(&mut runtime, JOB_EXPLAIN, 0.25);
-            receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(accepted))));
-            runtime.frame(0.25);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains(&heading));
-            assert!(tree.contains(NOTICE_REPLY));
+            assert!(tree.contains("How far along is it?"));
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.25);
             assert!(runtime
@@ -7659,7 +7743,8 @@ mod tests {
                 .to_string()
                 .contains(ARCHIVED_REPLY));
             press_disclosure(&mut runtime, HISTORY_NEXT, 0.25);
-            let from_jobs = submit_thread_question(&mut runtime, "What stage is the job in?");
+            let from_jobs = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_eq!(from_jobs.question, "How far along is it?");
             assert_eq!(from_jobs.thread.as_ref(), Some(&scope));
             assert_eq!(from_jobs.source.as_ref(), Some(&source));
             assert!(!from_jobs.job_notification);
@@ -7678,7 +7763,7 @@ mod tests {
     }
 
     #[test]
-    fn readiness_notice_can_submit_to_its_thread_or_remove_the_source_for_general() {
+    fn readiness_shortcut_submits_to_its_thread_unless_the_source_is_removed() {
         const READINESS_ASK: &str = "inbox-item-1-explain";
         const QUESTION: &str = "What is the actor search status?";
         const GENERAL_REPLY: &str = "A separate reply in General.";
@@ -7689,6 +7774,7 @@ mod tests {
         };
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut runtime = threaded_notice_drawer(size, State::fixture_show_triage_notice);
+            runtime.update(|state, _| state.inbox_qa.resume = true);
             press_disclosure(&mut runtime, READINESS_ASK, 0.25);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
             assert!(runtime
@@ -7703,8 +7789,10 @@ mod tests {
             runtime.frame(0.25);
             press_disclosure(&mut runtime, "inbox-qa-clear-source", 0.25);
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
+            assert!(runtime.state.inbox_qa.queued_explanation.is_none());
             assert_eq!(runtime.state.inbox_qa.draft.text, QUESTION);
             assert_eq!(runtime.state.inbox_qa.threads.scope, QaThreadScope::General);
+            runtime.update(|state, _| state.inbox_qa.resume = false);
             press_disclosure(&mut runtime, "inbox-qa-send", 0.25);
             let general = runtime
                 .state
@@ -7736,13 +7824,13 @@ mod tests {
 
             press_disclosure(&mut runtime, READINESS_ASK, 0.25);
             assert!(runtime.state.inbox_qa.draft.text.is_empty());
-            assert!(runtime.find(EXPLAIN_PREVIEW).is_some());
+            assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             assert!(!runtime
                 .accessibility_json()
                 .to_string()
                 .contains(GENERAL_REPLY));
-            let scoped = submit_thread_question(&mut runtime, QUESTION);
-            assert_eq!(scoped.question, QUESTION);
+            let scoped = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+            assert_eq!(scoped.question, "What happened with this readiness check?");
             assert_eq!(scoped.thread.as_ref(), Some(&scope));
             assert_eq!(scoped.source.as_ref(), Some(&source));
             assert!(!scoped.job_notification);
@@ -7771,25 +7859,6 @@ mod tests {
         });
         runtime.frame(0.25);
         runtime
-    }
-
-    fn submit_thread_question(runtime: &mut Runtime<State>, question: &str) -> QaTurnRequest {
-        runtime.update(|_, tx| tx.focus(COMPOSER, true));
-        runtime.frame(0.25);
-        runtime.key(KeyEvent {
-            key: Key::Text(question.into()),
-            mods: Mods::default(),
-        });
-        runtime.frame(0.25);
-        press_disclosure(runtime, "inbox-qa-send", 0.25);
-        runtime
-            .state
-            .inbox_qa
-            .pending
-            .as_ref()
-            .unwrap()
-            .request
-            .clone()
     }
 
     #[test]

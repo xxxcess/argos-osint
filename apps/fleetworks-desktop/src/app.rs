@@ -2122,6 +2122,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
         let active = state.page == page;
         let tab = rune::row()
             .key(format!("top-tab-{}", page.key()))
+            .focus_return(format!("nav-{}", page.key()))
             .role("button")
             .label(label)
             .focusable(true)
@@ -2261,7 +2262,8 @@ fn compact_icon_rail(
                 )
                 .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
                 .shortcut_hint(page.shortcut_hint())
-                .key(format!("nav-{}", page.key())),
+                .key(format!("nav-{}", page.key()))
+                .focus_return(format!("top-tab-{}", page.key())),
             );
         }
     } else {

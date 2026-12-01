@@ -352,10 +352,11 @@ fn moving_the_inbox_bell_to_the_navigation_row_keeps_keyboard_focus() {
 }
 
 #[test]
-fn collapsed_sidebar_keeps_jobs_reachable_by_keyboard_without_top_tabs() {
+fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes() {
     const TOGGLE: &str = "sidebar-toggle";
     const RAIL: &str = "compact-icon-rail";
     const JOBS: &str = "nav-jobs";
+    const TOP_JOBS: &str = "top-tab-jobs";
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -407,15 +408,49 @@ fn collapsed_sidebar_keeps_jobs_reachable_by_keyboard_without_top_tabs() {
         }
         press(&mut runtime, rune::Key::Tab);
     }
-    assert!(status_check_element(&runtime, JOBS).focus_visible);
+    let jobs = status_check_element(&runtime, JOBS);
+    assert!(jobs.focused && jobs.focus_visible);
     press(&mut runtime, rune::Key::Text(" ".into()));
     assert_eq!(runtime.state.page, Page::Jobs);
 
-    runtime.set_viewport((900.0, 800.0), 1.0);
-    runtime.frame(0.02);
-    runtime.frame(0.02);
-    assert!(runtime.find(RAIL).is_none());
-    assert!(runtime.find("top-tab-jobs").is_some());
+    let resize = |runtime: &mut Runtime<State>, width, now| {
+        runtime.set_viewport((width, 800.0), 1.0);
+        runtime.frame(now);
+        runtime.frame(now + 0.02);
+    };
+    for (width, now, target) in [(900.0, 1.0, TOP_JOBS), (840.0, 2.0, JOBS)] {
+        resize(&mut runtime, width, now);
+        assert_eq!(runtime.find(RAIL).is_some(), target == JOBS);
+        assert_eq!(
+            runtime.find("floating-route-tabs").is_some(),
+            target == TOP_JOBS
+        );
+        let destination = status_check_element(&runtime, target);
+        assert_eq!(destination.rect, destination.visible, "{destination:?}");
+        assert!(
+            destination.focused && destination.focus_visible,
+            "{destination:?}"
+        );
+        assert_eq!(runtime.state.page, Page::Jobs);
+    }
+
+    runtime.update(|state, tx| {
+        state.navigate(Page::Brain);
+        tx.focus("actor-search", true);
+    });
+    runtime.frame(3.0);
+    let search_focus = |runtime: &Runtime<State>| {
+        runtime.elements().into_iter().any(|element| {
+            element.focused
+                && element.focus_visible
+                && element.path.split('/').any(|part| part == "actor-search")
+        })
+    };
+    assert!(search_focus(&runtime));
+    for (width, now) in [(900.0, 4.0), (840.0, 5.0)] {
+        resize(&mut runtime, width, now);
+        assert!(search_focus(&runtime), "Data search focus at {width}");
+    }
 }
 
 #[test]

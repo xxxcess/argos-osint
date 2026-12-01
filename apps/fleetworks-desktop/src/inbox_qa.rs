@@ -3757,10 +3757,10 @@ pub(crate) fn transcript_footer(
             .role("group")
             .label("Browse transcript exchanges")
             .w_full()
+            .px(12.0)
             .py(2.0)
-            .gap(6.0)
             .center_y()
-            .justify_center()
+            .justify_between()
             .child(history_arrow_slot(
                 qa,
                 HistoryDirection::Previous,
@@ -5945,9 +5945,8 @@ mod tests {
             }
             let (previous, _) = runtime.presented(HISTORY_PREVIOUS).unwrap();
             let (next, _) = runtime.presented(HISTORY_NEXT).unwrap();
-            assert!((next[0] - previous[0] - previous[2] - 6.0).abs() < 0.5);
-            let controls_center = (previous[0] + next[0] + next[2]) * 0.5;
-            assert!((controls_center - navigation[0] - navigation[2] * 0.5).abs() < 0.5);
+            assert!((previous[0] - navigation[0] - 12.0).abs() < 0.5);
+            assert!((navigation[0] + navigation[2] - next[0] - next[2] - 12.0).abs() < 0.5);
             assert!((latest_rect[0] - middle_rect[0]).abs() < 1.0);
             assert!((latest_rect[2] - middle_rect[2]).abs() < 1.0);
 

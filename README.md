@@ -20,10 +20,10 @@ From the repository root, run the **Build and open Fleetworks** script:
 
 ```sh
 PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
-  python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
+  python3 -B scripts/fleetworks_quick_start.py --profile debug
 ```
 
-Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks (Embedded)** runs the same script.
+Press Enter to build the latest `origin/nightly`, or type `pr` to list open PRs targeting `nightly` and select one by number. Use `--pr 78` or `--commit <sha>` to choose directly, or `--source-dir .` to include uncommitted edits. In RustRover, **Build and open Fleetworks** runs the same script. When the app opens, choose a workstation folder to start Embedded.
 
 Quick Start builds the desktop and companion using the main repository checkout’s `target/` as the shared Cargo target directory. Run it again for the same profile to replace a build in progress. A successful build replaces the installed bundle and opens it in the same private profile. [Source flags, bundle paths, and restart behavior](apps/fleetworks-desktop/README.md#macos-quick-start)
 

@@ -20,6 +20,8 @@ from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
 
 sys.dont_write_bytecode = True
+from fleetworks_preview_profile import default_quick_start_profile
+
 SCRIPT_CHECKOUT = Path(__file__).resolve().parents[1]
 
 
@@ -59,7 +61,7 @@ import fleetworks_qa_pack as qa
 REPO = "xxxcess/argos-osint"
 NIGHTLY = "nightly"
 BUILD_SOURCE_REF = "refs/fleetworks/quick-start/source"
-DEFAULT_PROFILE = REPOSITORY / ".agent-scratch" / "native-quick-start-profile"
+DEFAULT_PROFILE = default_quick_start_profile(REPOSITORY)
 APP_ARTIFACT_FAMILIES = {
     "debug": ("Fleetworks-macOS-Desktop-App-debug",),
     "release": ("Fleetworks-macOS-Desktop-App-release", "Fleetworks-macOS-Desktop-App"),
@@ -72,6 +74,7 @@ MANIFEST_LIMIT = 1024**2
 QUICK_START_REQUEST_LIMIT = 16 * 1024
 QUICK_START_POLL_SECONDS = 0.2
 BUILD_TERMINATION_GRACE_SECONDS = 5
+MANUAL_EMBEDDED_START_SECONDS = 120
 INBOX_PACK_FAMILY = "Fleetworks-Inbox-QA-Pack"
 INBOX_SYNC_CANDIDATES_PER_SEARCH = 4
 NON_APP_DIRECTORIES = (".agents/", ".opencode/", ".planning/", "docs/")
@@ -86,6 +89,7 @@ CI_ROUTING_INPUTS = {
     ".github/workflows/fleetworks-inbox-qa-smoke.yml",
     ".github/workflows/fleetworks-native-linux-route.yml",
     "scripts/fleetworks_network_smoke.py",
+    "scripts/fleetworks_preview_profile.py",
     "scripts/fleetworks_qa_ipc_observer.py",
     "scripts/fleetworks_qa_linux_gui.py",
     "scripts/fleetworks_qa_smoke.py",
@@ -917,9 +921,11 @@ def open_app(app, profile, *, start_embedded):
     pid = app_pid(app)
     state = profile / ".fleetworks" / "local-backend" / "embedded"
     if pid is not None:
-        if executable_pid(app / COMPANION) is not None:
+        if not start_embedded:
+            require(app_profile_matches(pid, profile), "This app already uses a different profile")
+        elif executable_pid(app / COMPANION) is not None:
             require(embedded_running(app, pid, state), "This app already uses a different Embedded profile")
-        elif start_embedded:
+        else:
             close_app(app, profile)
             pid = None
         if pid is not None:
@@ -1145,7 +1151,8 @@ def main():
     parser.add_argument("--no-inbox-sync", action="store_true", help="Skip automatic Inbox pack synchronization")
     parser.add_argument("--output", type=Path,
                         help="Managed bundle directory (default: target/native/<platform>/<profile>)")
-    parser.add_argument("--profile-dir", type=Path, default=DEFAULT_PROFILE)
+    parser.add_argument("--profile-dir", type=Path, default=DEFAULT_PROFILE,
+                        help="Private profile directory (default: checkout profile under ~/Library/Application Support)")
     args = parser.parse_args()
     if args.rebuild_desktop and args.app_artifact is None:
         parser.error("--rebuild-desktop requires --app-artifact")
@@ -1170,6 +1177,7 @@ def main():
         if profile.exists():
             require_private_profile(profile)
         print(f"Fleetworks {target} ({args.profile}): {output / native.NATIVE_APP}", flush=True)
+        print(f"Using workstation profile {profile}", flush=True)
         with quick_start_lock(shared, profile) as run:
             require_no_other_app(output / native.NATIVE_APP)
             if profile.exists():
@@ -1212,29 +1220,36 @@ def main():
             bundled_inbox = "inbox_qa_pack" in manifest
             require(not bundled_inbox or args.inbox_artifact is None,
                     "This app already includes verified Assistant support. Use --inbox-artifact with an unbundled app.")
-            automatic = (stopped and not bundled_inbox
+            automatic = (stopped and args.start_embedded and not bundled_inbox
                          and not args.no_inbox_sync and args.inbox_artifact is None)
-            prelaunch = stopped and state.is_dir()
+            prelaunch = stopped and (automatic or args.inbox_artifact is not None) and state.is_dir()
             if prelaunch:
                 if args.inbox_artifact is not None:
                     install_inbox(args.inbox_artifact, target, profile, state)
                 elif automatic:
                     sync_inbox(target, manifest["revision"], profile, state)
-            pid, state = open_app(app, profile, start_embedded=args.start_embedded or bool(args.inbox_artifact))
+            pid, state = open_app(app, profile, start_embedded=args.start_embedded)
             running = embedded_running(app, pid, state)
             if args.inbox_artifact is not None:
-                require(running, "The profile's Embedded companion must be running to add Inbox support")
                 if not prelaunch:
+                    if not running and not args.start_embedded:
+                        print("Choose Default folder in Fleetworks to install the Assistant pack.", flush=True)
+                        running = wait_for(
+                            lambda: embedded_running(app, pid, state),
+                            "The Default folder's Embedded companion did not start. Check the Fleetworks startup screen.",
+                            timeout=MANUAL_EMBEDDED_START_SECONDS,
+                        )
+                    require(running, "The profile's Embedded companion must be running to add Inbox support")
                     install_inbox(args.inbox_artifact, target, profile, state, replace_existing=False)
                 print("Offline Inbox pack verified. Turn on Assistant in Settings → Computer.")
-            elif automatic and not prelaunch and args.start_embedded and running:
+            elif automatic and not prelaunch and running:
                 sync_inbox(target, manifest["revision"], profile, state)
             if running:
                 print(f"Embedded companion launched with state in {state}")
                 if bundled_inbox and args.inbox_artifact is None:
                     print("Assistant support is included. Turn on Assistant in Settings → Computer.")
-            else:
-                print("Choose the default workstation folder to start Embedded.")
+            elif stopped:
+                print("Choose a workstation folder in Fleetworks to start Embedded.")
     except QuickStartSuperseded:
         parser.exit(os.EX_TEMPFAIL, "Quick Start was superseded by a newer request for this profile.\n")
     except KeyboardInterrupt:

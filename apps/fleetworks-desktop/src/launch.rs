@@ -190,8 +190,8 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();
-            state.local_backend.refresh_binary_status();
-            // Load the protected container before the chooser or requested Default start.
+            // Load settings for the chooser. Embedded validates its companion and state directory
+            // when a folder is selected.
             state.initialize_workspaces(options.workspace.clone());
             state
         })

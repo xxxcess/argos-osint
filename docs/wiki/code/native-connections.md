@@ -6,7 +6,7 @@
 
 ## Cold-launch startup
 
-The full-screen **Choose a workstation folder** grid fades in beneath the Fleetworks mark. Select **Default folder** for `~/.fleetworks/local-backend/embedded` or select a saved folder by its name and path. Selecting a folder tile starts its bundled Embedded companion over a private Unix socket. Select **Distributed** to enter a gateway URL and pair with an operator-managed backend. [Quiet Orbit](../../design/matte-canvas/motion.md) · [Pairing and Keychain](#pairing-and-keychain-agreed-target)
+The full-screen **Choose a workstation folder** grid fades in beneath the Fleetworks mark. Select **Default folder** for `~/.fleetworks/local-backend/embedded` or select a saved folder by its name and path. The chooser uses saved settings for its folder labels. Selecting a folder tile checks access and starts the bundled Embedded companion over a private Unix socket. Select **Distributed** to enter a gateway URL and pair with an operator-managed backend. [Quiet Orbit](../../design/matte-canvas/motion.md) · [Pairing and Keychain](#pairing-and-keychain-agreed-target)
 
 If macOS reports a new device number for an existing APFS settings directory, select **Retry folder access** to keep the installation and reopen its saved folders. Then select the folder you want to open. [Protected settings boundary](native-workspaces.md#protected-settings-boundary)
 

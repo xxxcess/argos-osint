@@ -14,7 +14,7 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 The [native connection guide](native-connections.md#backend-types-and-parity) describes both backend types and their shared contracts. [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) distinguishes implemented behavior from pending runtime/platform evidence.
 
-On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Use `--start-embedded` to start the companion in the private Quick Start profile after launch. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Choose a workstation folder to start the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
 
 For manual packaging on macOS or Linux x86_64, run the candidate helper.
 

@@ -110,6 +110,16 @@ class SourceQuickStartTest(unittest.TestCase):
                     repository / ".git" if option == "--git-common-dir" else checkout)):
             self.assertEqual(launcher.source_checkouts(), (worktree, repository))
 
+    def test_default_profile_is_stable_for_each_checkout_family(self):
+        home = self.output.parent / "user home"
+        repository = home / "Desktop" / "repository"
+        with patch.object(Path, "home", return_value=home):
+            profile = launcher.default_quick_start_profile(repository)
+            self.assertEqual(profile, launcher.default_quick_start_profile(repository))
+            self.assertNotEqual(profile, launcher.default_quick_start_profile(repository.with_name("clone")))
+        self.assertEqual(profile.parent, home / "Library" / "Application Support" / "Fleetworks" / "Quick Start")
+        self.assertFalse(profile.exists())
+
     def test_source_build_in_a_worktree_uses_the_main_checkout_target(self):
         directory = self.output.parent.resolve()
         repository = directory / "main checkout"
@@ -353,6 +363,8 @@ class ConcurrentQuickStartTest(unittest.TestCase):
         scripts = self.repository / "scripts"
         scripts.mkdir(parents=True)
         shutil.copyfile(launcher.__file__, scripts / "fleetworks_quick_start.py")
+        profile_helper = "fleetworks_preview_profile.py"
+        shutil.copyfile(Path(launcher.__file__).with_name(profile_helper), scripts / profile_helper)
         (scripts / "fleetworks_candidate.py").write_text(self.CANDIDATE)
         (scripts / "fleetworks_qa_pack.py").touch()
         git = launcher.git_at
@@ -709,7 +721,8 @@ class CachedBundleLaunchTest(unittest.TestCase):
         self.repository = directory / "main checkout"
         self.worktree = directory / "source worktree"
         self.worktree.mkdir()
-        self.profile = self.repository / ".agent-scratch" / "native-quick-start-profile"
+        resources.enter_context(patch.object(Path, "home", return_value=directory / "user home"))
+        self.profile = launcher.default_quick_start_profile(self.repository)
         self.output = self.repository / "target" / "native" / self.target / "debug"
         self.app = self.output / launcher.native.NATIVE_APP
         self.state = self.profile / ".fleetworks" / "local-backend" / "embedded"
@@ -770,7 +783,7 @@ class CachedBundleLaunchTest(unittest.TestCase):
 
     def launch(self, *flags):
         with patch.object(sys, "argv", [
-            "quick-start", "--profile", "debug", "--start-embedded", *flags,
+            "quick-start", "--profile", "debug", *flags,
         ]), redirect_stdout(StringIO()):
             launcher.main()
 
@@ -783,7 +796,20 @@ class CachedBundleLaunchTest(unittest.TestCase):
         self.source.assert_not_called()
         self.artifact.assert_not_called()
         self.inputs.assert_called_once_with(self.revision, checkout_revision=self.revision)
-        self.open_app.assert_called_once_with(self.app, self.profile, start_embedded=True)
+        self.open_app.assert_called_once_with(self.app, self.profile, start_embedded=False)
+
+    def test_explicit_profile_keeps_using_the_old_directory(self):
+        legacy = self.repository / ".agent-scratch" / "native-quick-start-profile"
+        legacy.mkdir(parents=True, mode=0o700)
+        marker = legacy / "fixture"
+        marker.write_text("existing profile")
+        self.write_cached_bundle()
+        self.inputs.return_value = True
+        with patch.object(launcher, "git_at", return_value=self.revision):
+            self.launch("--profile-dir", str(legacy))
+        self.open_app.assert_called_once_with(self.app, legacy, start_embedded=False)
+        self.assertEqual(marker.read_text(), "existing profile")
+        self.assertFalse(self.profile.exists())
 
     def test_stale_cache_builds_the_committed_invoking_worktree_head(self):
         class BuildSelected(Exception):
@@ -903,6 +929,20 @@ class EmbeddedLaunchTest(unittest.TestCase):
     profile = Path("/fixture checkout/isolated profile")
     state = profile / ".fleetworks" / "local-backend" / "embedded"
 
+    def test_fresh_interactive_launch_leaves_folder_selection_to_the_app(self):
+        with patch.object(launcher, "app_pid", side_effect=[None, 42]), \
+                patch.object(launcher, "require_no_other_app"), \
+                patch.object(launcher, "bundle_pid", return_value=None), \
+                patch.object(launcher, "embedded_running") as running, \
+                patch.object(launcher.subprocess, "run") as run, redirect_stdout(StringIO()):
+            self.assertEqual(launcher.open_app(self.app, self.profile, start_embedded=False), (42, self.state))
+        run.assert_called_once_with(
+            ["open", "--env", f"CFFIXED_USER_HOME={self.profile}", "--env", f"HOME={self.profile}",
+             str(self.app), "--args", "--local-backend-bin", str(self.app / launcher.COMPANION)],
+            check=True, timeout=30,
+        )
+        running.assert_not_called()
+
     def test_fresh_launch_passes_the_native_startup_argument(self):
         with patch.object(launcher, "app_pid", side_effect=[None, 42]), \
                 patch.object(launcher, "require_no_other_app"), \
@@ -940,6 +980,25 @@ class EmbeddedLaunchTest(unittest.TestCase):
         close.assert_called_once_with(self.app, self.profile)
         self.assertEqual(run.call_args.args[0][-1], "--start-embedded")
 
+    def test_interactive_launch_leaves_another_profiles_idle_window_running(self):
+        with patch.object(launcher, "app_pid", return_value=42), \
+                patch.object(launcher, "app_profile_matches", return_value=False), \
+                patch.object(launcher.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "different profile"):
+                launcher.open_app(self.app, self.profile, start_embedded=False)
+        run.assert_not_called()
+
+    def test_interactive_launch_reuses_a_profile_connected_to_a_saved_folder(self):
+        with patch.object(launcher, "app_pid", return_value=42), \
+                patch.object(launcher, "app_profile_matches", return_value=True) as matches, \
+                patch.object(launcher, "executable_pid", return_value=43), \
+                patch.object(launcher, "embedded_running", return_value=False) as default_companion, \
+                patch.object(launcher.subprocess, "run") as run, redirect_stdout(StringIO()):
+            self.assertEqual(launcher.open_app(self.app, self.profile, start_embedded=False), (42, self.state))
+        matches.assert_called_once_with(42, self.profile)
+        default_companion.assert_not_called()
+        run.assert_not_called()
+
 
 class InboxArtifactTest(unittest.TestCase):
     def test_pack_compatibility_ignores_setup_documentation(self):
@@ -960,6 +1019,7 @@ class InboxArtifactTest(unittest.TestCase):
             "scripts/fleetworks_workstation_bench.py",
             "scripts/test_fleetworks_workstation_bench.py",
             "scripts/fleetworks_network_smoke.py",
+            "scripts/fleetworks_preview_profile.py",
             "scripts/test_fleetworks_network_smoke.py",
             "scripts/fleetworks_reset_local_data.py",
         ]
@@ -1234,18 +1294,33 @@ class AutomaticInboxTest(unittest.TestCase):
         self.assertEqual(set(entry.args[0] for entry in gh.call_args_list), set(endpoints))
         self.assertEqual(gh.call_count, len(endpoints))
 
-    def run_launch(self, flags, *, running=False, fresh=False):
+    def run_launch(self, flags, *, running=False, fresh=False, manual_start=False):
         events = []
+        embedded_active = running
         if fresh:
             self.state.rmdir()
 
         def open_app(app, profile, *, start_embedded):
+            nonlocal embedded_active
+            self.assertEqual((app, profile), (self.app, self.profile))
+            self.assertEqual(start_embedded, "--start-embedded" in flags)
             events.append("open")
             if fresh:
                 self.assertFalse(self.state.exists(), "Quick Start must leave state creation to the companion")
                 if start_embedded:
                     self.state.mkdir(mode=0o700)
+            embedded_active = embedded_active or start_embedded
             return 12, self.state
+
+        def wait_for(check, _message, *, timeout):
+            nonlocal embedded_active
+            self.assertTrue(manual_start, "Unexpected wait for a manual folder selection")
+            self.assertEqual(timeout, launcher.MANUAL_EMBEDDED_START_SECONDS)
+            self.assertFalse(check())
+            events.append("choose-default")
+            self.state.mkdir(mode=0o700)
+            embedded_active = True
+            return check()
 
         pid = 12 if running else None
         info = SimpleNamespace(native_target=self.target)
@@ -1261,11 +1336,12 @@ class AutomaticInboxTest(unittest.TestCase):
                 patch.object(launcher, "bundle_pid", return_value=pid), \
                 patch.object(launcher, "executable_pid", return_value=pid), \
                 patch.object(launcher, "app_profile_matches", return_value=True), \
-                patch.object(launcher, "embedded_running", side_effect=lambda app, pid, state: pid is not None), \
+                patch.object(launcher, "embedded_running", side_effect=lambda *_args: embedded_active), \
                 patch.object(launcher, "close_app") as close, \
                 patch.object(launcher, "sync_inbox", side_effect=lambda *args, **kwargs: events.append("sync") or True) as sync, \
                 patch.object(launcher, "install_inbox", side_effect=lambda *args, **kwargs: events.append("explicit")) as install, \
                 patch.object(launcher, "open_app", side_effect=open_app), \
+                patch.object(launcher, "wait_for", side_effect=wait_for), \
                 redirect_stdout(StringIO()):
             launcher.main()
         close.assert_not_called()
@@ -1281,6 +1357,19 @@ class AutomaticInboxTest(unittest.TestCase):
         active, sync, _ = self.run_launch(["--start-embedded"], running=True)
         self.assertEqual(active, ["open"])
         sync.assert_not_called()
+
+    def test_interactive_launch_opens_without_checking_default_state(self):
+        is_dir = Path.is_dir
+
+        def check(path):
+            self.assertNotEqual(path, self.state)
+            return is_dir(path)
+
+        with patch.object(Path, "is_dir", check):
+            events, sync, install = self.run_launch([])
+        self.assertEqual(events, ["open"])
+        sync.assert_not_called()
+        install.assert_not_called()
 
     def test_first_embedded_launch_waits_for_the_companion_to_create_its_state(self):
         events, sync, _ = self.run_launch(["--start-embedded"], fresh=True)
@@ -1311,6 +1400,12 @@ class AutomaticInboxTest(unittest.TestCase):
         install.assert_called_once()
         self.assertEqual(install.call_args.args[0], 42)
         self.assertFalse(install.call_args.kwargs.get("automatic", False))
+
+    def test_explicit_pack_waits_for_manual_default_selection_on_a_fresh_profile(self):
+        events, sync, install = self.run_launch(["--inbox-artifact", "42"], fresh=True, manual_start=True)
+        self.assertEqual(events, ["open", "choose-default", "explicit"])
+        sync.assert_not_called()
+        install.assert_called_once_with(42, self.target, self.profile, self.state, replace_existing=False)
 
 
 if __name__ == "__main__":

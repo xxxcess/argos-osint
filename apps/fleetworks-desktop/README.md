@@ -14,17 +14,17 @@ The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **
 
 Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** toolchain on your `PATH`, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS.
 
-**RustRover.** Open the repository root, choose **Build and open Fleetworks (Embedded)** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
+**RustRover.** Open the repository root, choose **Build and open Fleetworks** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
 
 **Terminal.** Run the same command from the repository root.
 
 ```sh
-python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
+python3 -B scripts/fleetworks_quick_start.py --profile debug
 ```
 
 Quick Start checks the shared `target/` bundle against the invoking checkout's committed app inputs, Mac architecture, build profile, and Rune revision. It opens a matching bundle immediately. If the cached bundle's source is stale, it builds the invoking checkout's committed revision with the same shared Cargo cache, then installs and opens the new bundle. Quick Start prompts for a source on first use or when the cached package is incompatible with the requested platform or profile.
 
-With `--start-embedded`, Fleetworks selects **Default folder** on launch and starts the bundled companion through its normal protected startup path. A running companion for the same profile is reused. To choose the folder in Fleetworks, omit `--start-embedded`.
+On launch, choose **Default folder** or a saved workstation folder. Embedded checks access and starts after you choose. For automation, pass `--start-embedded` to select **Default folder** explicitly.
 
 At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly. Sign in with `gh auth login` for PR selection.
 
@@ -39,7 +39,7 @@ Each flag skips the source prompt. Nightly, PR, and commit selections switch the
 
 To replace an ongoing build, run Quick Start again for the same workstation profile and choose your source. Quick Start stops the old build and waits for its processes to exit before using the worktree and cache. If installation or launch has begun, the new run waits for that handoff to finish. A request for a different `--profile-dir` reports that Quick Start is busy. If an older launcher holds the lock, stop it from its original RustRover run or terminal and retry.
 
-Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Embedded data stays in `.agent-scratch/native-quick-start-profile/` across rebuilds.
+Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Each checkout keeps its private profile under `~/Library/Application Support/Fleetworks/Quick Start/`. To open a profile from an earlier Quick Start, pass `--profile-dir .agent-scratch/native-quick-start-profile`.
 
 The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel, relative to the main checkout. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to require that the cached bundle also matches the checkout’s app build inputs, or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.
 
@@ -47,7 +47,7 @@ The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on
 
 If the package includes Assistant support, turn on **Assistant** in **Settings → Computer**. The Embedded companion verifies and loads the included files on the device.
 
-For a build without bundled Assistant support, Quick Start checks for a compatible, verified pack for the selected build and Mac architecture. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
+With `--start-embedded`, Quick Start checks for a compatible, verified pack when the app has no bundled Assistant support. Sign in with `gh auth login` using an account with access to the repository. Pack updates activate before a stopped profile launches. Quick Start uses the installed pack while a new pack is being verified or Actions is unavailable. Pass `--no-inbox-sync` to skip this check.
 
 To select a specific pack, find the **Fleetworks-Inbox-QA-Pack** artifact from a completed Fleetworks Actions run with compatible worker inputs. Intel uses `x86_64-apple-darwin` and Apple Silicon uses `aarch64-apple-darwin`. Use the numeric artifact ID from its link as `QA_ARTIFACT_ID`. The launcher checks the matching platform’s Embedded inference smoke receipt, including the archive and manifest digests. Use `--pr` or `--commit` to select the intended source.
 
@@ -57,7 +57,7 @@ PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
   --inbox-artifact "$QA_ARTIFACT_ID"
 ```
 
-The script registers the verified pack in the Quick Start profile. In the app it opens, turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
+The script registers the verified pack in the Quick Start profile. Omit `--start-embedded` to choose **Default folder** yourself when adding a pack. Turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The pack includes GPT-2 Small and the native worker. Model assets and previous pack installations persist across app rebuilds. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 

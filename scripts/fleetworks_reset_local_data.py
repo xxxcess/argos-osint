@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from fleetworks_config_reset import ResetError, directory, identity
+from fleetworks_preview_profile import default_quick_start_profile
 
 
 STATE_PATH = Path(".fleetworks", "local-backend", "embedded")
@@ -26,7 +27,10 @@ def default_profile():
     common = subprocess.check_output(
         ["git", "-C", str(checkout), "rev-parse", "--git-common-dir"], text=True, timeout=10,
     ).strip()
-    return (checkout / common).resolve().parent / ".agent-scratch" / "native-quick-start-profile"
+    repository = (checkout / common).resolve().parent
+    if sys.platform == "darwin":
+        return default_quick_start_profile(repository)
+    return repository / ".agent-scratch" / "native-quick-start-profile"
 
 
 def entry_info(parent, name):

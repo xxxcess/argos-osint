@@ -1394,6 +1394,10 @@ mod native {
                     state.fixture_show_gateway_qa_details();
                 }),
                 ("workstation-status-checks-mixed", workstation_status),
+                (
+                    "workstation-status-checks-progress",
+                    redesign_scenes::status_in_progress,
+                ),
                 ("workstation-settings-backend", |state| {
                     workstation_status(state);
                     state.fixture_show_workstation_settings();

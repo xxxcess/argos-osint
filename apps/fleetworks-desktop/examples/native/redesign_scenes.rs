@@ -93,6 +93,21 @@ pub fn status(state: &mut State) {
     state.page = Page::Workstation;
 }
 
+pub fn status_in_progress(state: &mut State) {
+    status(state);
+    if let Load::Ready(readiness) = &mut state.readiness {
+        let mut search = ReadinessCheck::new(
+            ReadinessCheckId::ActorSearch,
+            ReadinessState::Running,
+            "index_building".into(),
+            "The actor search index is building.".into(),
+            OBSERVED.into(),
+        );
+        search.fresh_for_ms = 30_000;
+        readiness.checks.push(search);
+    }
+}
+
 pub fn seed(state: &mut State) {
     base(state);
     super::profile_ready(state);

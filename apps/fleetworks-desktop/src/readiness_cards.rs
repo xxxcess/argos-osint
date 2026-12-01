@@ -91,6 +91,7 @@ fn observed_backend_health(
     let mut observed = false;
     let mut unresolved = false;
     let mut attention = false;
+    let mut checking = false;
     for check in status_checks(state, readiness) {
         observed = true;
         if !state.readiness_check_fresh(check) {
@@ -102,6 +103,7 @@ fn observed_backend_health(
             return ("Service failure", StatusTone::Err);
         }
         attention |= status.is_blocker();
+        checking |= status == CheckStatus::Checking;
         unresolved |= status != CheckStatus::Ready;
     }
     if attention {
@@ -110,6 +112,8 @@ fn observed_backend_health(
         ("Health checks unsynced", StatusTone::Warn)
     } else if !observed {
         ("Health unchecked", StatusTone::Neutral)
+    } else if checking {
+        ("Checks in progress", StatusTone::Info)
     } else if unresolved {
         ("Checks unresolved", StatusTone::Neutral)
     } else {
@@ -1101,10 +1105,12 @@ mod tests {
 
     const OBSERVED: &str = "2026-12-01T00:00:00Z";
 
-    fn state_with_check(mut check: ReadinessCheck) -> State {
+    fn state_with_checks(mut checks: Vec<ReadinessCheck>) -> State {
         let mut state = crate::tests::registered_fixture();
         let context = state.registration.context.as_ref().unwrap();
-        check.fresh_for_ms = 1000;
+        for check in &mut checks {
+            check.fresh_for_ms = 1000;
+        }
         let receipt = RegistrationReceipt::new(
             context.deployment_id.clone(),
             context.workstation_id.clone(),
@@ -1113,7 +1119,7 @@ mod tests {
             context.registration_revision,
         );
         let mut readiness =
-            WorkstationReadiness::new(context.deployment_id.clone(), OBSERVED.into(), vec![check]);
+            WorkstationReadiness::new(context.deployment_id.clone(), OBSERVED.into(), checks);
         readiness.registration = Some(receipt);
         state.readiness = Load::Ready(readiness);
         state.readiness_received_at = Some(0.0);
@@ -1122,13 +1128,13 @@ mod tests {
 
     #[test]
     fn connect_health_uses_current_checks_and_includes_enabled_assistant() {
-        let mut state = state_with_check(ReadinessCheck::new(
+        let mut state = state_with_checks(vec![ReadinessCheck::new(
             ReadinessCheckId::Gateway,
             ReadinessState::Ready,
             "ready".into(),
             String::new(),
             OBSERVED.into(),
-        ));
+        )]);
         state.backend_kind = BackendKind::Local;
         assert_eq!(
             connect_health(&state),
@@ -1176,6 +1182,39 @@ mod tests {
     }
 
     #[test]
+    fn connect_health_follows_running_and_ready_checks() {
+        let mut state = state_with_checks(vec![
+            ReadinessCheck::new(
+                ReadinessCheckId::Gateway,
+                ReadinessState::Ready,
+                "ready".into(),
+                String::new(),
+                OBSERVED.into(),
+            ),
+            ReadinessCheck::new(
+                ReadinessCheckId::ActorSearch,
+                ReadinessState::Running,
+                "index_building".into(),
+                String::new(),
+                OBSERVED.into(),
+            ),
+        ]);
+        assert_eq!(
+            connect_health(&state),
+            ("Checks in progress", StatusTone::Info)
+        );
+
+        let Load::Ready(readiness) = &mut state.readiness else {
+            panic!("expected workstation readiness");
+        };
+        readiness.checks[1].state = ReadinessState::Ready;
+        assert_eq!(
+            connect_health(&state),
+            ("Workstation ready", StatusTone::Ok)
+        );
+    }
+
+    #[test]
     fn connect_seed_action_uses_fresh_needs_data_and_existing_admission() {
         let mut catalog = ReadinessCheck::new(
             ReadinessCheckId::ActorCatalog,
@@ -1189,7 +1228,7 @@ mod tests {
             Permission::MaintainBackend,
             true,
         ));
-        let mut state = state_with_check(catalog);
+        let mut state = state_with_checks(vec![catalog]);
         state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
             configuration_revision: 1,
             configuration_format: 1,

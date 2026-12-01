@@ -2233,7 +2233,6 @@ mod tests {
     use crate::app::Intent;
     use crate::app::Load;
     use crate::app::Page;
-    use crate::app::SeedStage;
     use crate::app::State;
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;

@@ -36,7 +36,6 @@ mod native {
     use fleetworks_contracts::chat::QA_JOB_NOTIFICATION_LOGS_FEATURE;
     use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
     use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
-    use fleetworks_contracts::client::DatasetUpload;
     use fleetworks_contracts::connect::RegistrationReceipt;
     use fleetworks_contracts::context::JobOrigin;
     use fleetworks_contracts::context::OriginSource;
@@ -59,6 +58,7 @@ mod native {
     use fleetworks_contracts::search::ActorSearchResponse;
     use fleetworks_contracts::search::IndexState;
     use fleetworks_contracts::search::IndexStatus;
+    use fleetworks_contracts::DatasetUpload;
     use fleetworks_desktop::accessibility::FixtureAccessibility;
     use fleetworks_desktop::app;
     use fleetworks_desktop::app::Intent;

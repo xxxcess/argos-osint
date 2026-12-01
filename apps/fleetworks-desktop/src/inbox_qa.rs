@@ -2439,9 +2439,18 @@ pub(crate) fn settings_assistant_card(
     }
     if let Some(problem) = &problem {
         content = content.child(problem_status(problem, kit).key(SETTINGS_ERROR));
-    } else if let Some(status) = settings_message {
-        content = content.child(hint(status, kit).role("status"));
-    } else if phase.is_some_and(|(label, _)| label == "Unavailable") && state.supports_inbox_qa() {
+    }
+    if let Some(status) = settings_message {
+        content = content.child(
+            hint(status, kit)
+                .key("inbox-qa-settings-feedback")
+                .role("status")
+                .live_region(LiveRegion::Polite),
+        );
+    } else if problem.is_none()
+        && phase.is_some_and(|(label, _)| label == "Unavailable")
+        && state.supports_inbox_qa()
+    {
         content = content.child(hint(UNAVAILABLE_NUDGE, kit));
     }
     content = content
@@ -6196,6 +6205,44 @@ mod tests {
                 .to_string()
                 .contains("requires Landlock ABI 3 or newer"));
         }
+    }
+
+    #[test]
+    fn computer_settings_keeps_pack_diagnosis_after_a_rejected_toggle() {
+        let mut runtime = active_drawer((640.0, 480.0));
+        let mut missing_pack = QaSettings::new(true, QaPhase::Unavailable, 2, 2, true);
+        missing_pack.availability_reason = Some(QaAvailabilityReason::PackMissing);
+        runtime.update(|state, _| {
+            state.inbox.close();
+            state.open_computer_settings();
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.inbox_qa.apply_settings(missing_pack, 1.0);
+            state.inbox_qa.details_open = true;
+            state.inbox_qa.pending_inference = Some(false);
+        });
+
+        receive_fixture_qa_reply(&mut runtime, Reply::Update(Err(ClientError::Status(409))));
+        missing_pack.revision += 1;
+        receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(missing_pack)));
+        runtime.frame(1.0);
+        runtime.frame(1.25);
+
+        let tree = runtime.accessibility_json();
+        let text = tree.to_string();
+        assert!(text.contains("Assistant files are missing"));
+        assert!(
+            text.contains("Install the Fleetworks package with Assistant support for this device.")
+        );
+        assert!(
+            text.contains("Settings changed. Review the current inference status and try again.")
+        );
+        let switch =
+            accessibility_node_with_key(&tree, SETTINGS_CONTROL).expect("Assistant switch");
+        let states = switch["states"].as_array().expect("switch state");
+        assert!(states.iter().any(|state| state == "checked"));
+        assert!(!states.iter().any(|state| state == "disabled"));
     }
 
     #[test]

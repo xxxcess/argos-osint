@@ -437,6 +437,7 @@ async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
         runtime.frame(clock);
     };
 
+    click(&mut runtime, crate::views::WORKSTATION_FOLDER_TOGGLE, 0.05);
     click(
         &mut runtime,
         crate::views::WORKSTATION_CONNECTION_TOGGLE,

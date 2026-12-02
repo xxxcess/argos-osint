@@ -76,7 +76,10 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         rt.frame(0.0);
         assert!(rt.find("nav-workstation").is_some());
         assert!(rt.find("nav-setup").is_some());
-        assert!(rt.find("workstation-connection-toggle").is_some());
+        assert!(rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
+        assert!(rt
+            .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
+            .is_none());
     }
 
     let connected_runtime = |page: Page, preferences: FixtureAccessibility| {
@@ -413,6 +416,7 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
                 "status-checks-toggle/trigger",
                 "workstation-folder-toggle",
                 "workstation-connection-toggle",
+                "workstation-folder-choose",
             ],
         ),
         (
@@ -472,6 +476,23 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             };
             assert!(alpha(&satin) > 0.0 && alpha(&satin) < 1.0);
             assert_eq!(alpha(&matte), 1.0);
+            for runtime in [&mut satin, &mut matte] {
+                assert!(runtime
+                    .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
+                    .is_none());
+                runtime.set_system_reduced_motion(true);
+                let (x, y) = runtime
+                    .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+                    .expect("Workstation avatar");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.25);
+                assert!(runtime.find("workstation-folder-options").is_some());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("workstation-folder-chevron"));
+            }
         }
 
         for key in keys {

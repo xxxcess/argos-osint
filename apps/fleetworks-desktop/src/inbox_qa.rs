@@ -5503,6 +5503,10 @@ mod tests {
             .is_some());
         assert!(runtime
             .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
+            .is_none());
+        press_disclosure(&mut runtime, crate::views::WORKSTATION_FOLDER_TOGGLE, 2.75);
+        assert!(runtime
+            .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
             .is_some());
         assert!(runtime.find("workstation-diagnostics-toggle").is_none());
     }
@@ -6639,6 +6643,7 @@ mod tests {
             assert!(state.sync_inbox_qa_binding());
             state.fixture = true;
             state.workstation_status_checks_open = true;
+            state.workstation_menu = Some(crate::views::WorkstationMenu::Folder);
             state.readiness = crate::app::Load::Ready(WorkstationReadiness::new(
                 "synthetic-deployment".into(),
                 "2026-12-01T12:00:00Z".into(),

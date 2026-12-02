@@ -939,19 +939,6 @@ impl State {
         tx.focus(first, tx.by_keys() || tx.focus_visible());
     }
 
-    pub(crate) fn open_workstation_folder_form_from(
-        &mut self,
-        return_focus: &'static str,
-        tx: &mut Tx,
-    ) {
-        self.open_workstation_setup_from(Some(return_focus), tx);
-        if self.can_choose_startup_destination()
-            && (self.fixture || self.workspaces.container.is_some())
-        {
-            self.open_embedded_folder(tx);
-        }
-    }
-
     pub(crate) fn dismiss_workstation_setup(&mut self, tx: &mut Tx) -> bool {
         if !self.startup.reentry
             || self.setup_gateway
@@ -960,23 +947,19 @@ impl State {
         {
             return false;
         }
-        let focus = match (self.page, self.connected(), self.startup.return_focus) {
-            (_, _, Some("inbox-toggle")) => "inbox-toggle",
-            (_, false, Some("nav-setup")) => "nav-setup",
-            (
-                app::Page::Workstation,
-                _,
-                Some(
-                    key @ (views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE),
-                ),
-            ) => key,
-            (app::Page::Workstation, true, _) => views::WORKSTATION_FOLDER_TOGGLE,
-            (app::Page::Workstation, false, _) => views::WORKSTATION_CONNECTION_TOGGLE,
+        let show_status = views::shows_workstation_status(self);
+        let focus = match self.startup.return_focus {
+            Some("inbox-toggle") => "inbox-toggle",
+            Some("nav-setup") if !self.connected() => "nav-setup",
+            Some(views::WORKSTATION_CONNECTION_TOGGLE) if show_status => {
+                views::WORKSTATION_CONNECTION_TOGGLE
+            }
+            _ if show_status => views::WORKSTATION_FOLDER_TOGGLE,
             _ => self.shell_focus_anchor(),
         };
         self.startup.finish();
         tx.instant();
-        tx.focus(focus, tx.by_keys() || tx.focus_visible());
+        self.focus_workstation_return(focus, tx);
         if matches!(
             focus,
             views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE
@@ -988,6 +971,13 @@ impl State {
         true
     }
 
+    fn focus_workstation_return(&mut self, key: &'static str, tx: &mut Tx) {
+        if key == views::WORKSTATION_CONNECTION_TOGGLE {
+            self.workstation_menu = Some(views::WorkstationMenu::Folder);
+        }
+        tx.focus(key, tx.by_keys() || tx.focus_visible());
+    }
+
     fn leave_folder_chooser(&mut self, tx: &mut Tx) {
         if self.startup.reentry {
             self.dismiss_workstation_setup(tx);
@@ -997,7 +987,7 @@ impl State {
             self.page = app::Page::Workstation;
             tx.instant();
             tx.focus(
-                views::WORKSTATION_CONNECTION_TOGGLE,
+                views::WORKSTATION_FOLDER_TOGGLE,
                 tx.by_keys() || tx.focus_visible(),
             );
         }
@@ -1080,10 +1070,7 @@ impl State {
         {
             self.stop_local_backend();
         }
-        tx.focus(
-            views::WORKSTATION_CONNECTION_TOGGLE,
-            tx.by_keys() || tx.focus_visible(),
-        );
+        self.focus_workstation_return(views::WORKSTATION_CONNECTION_TOGGLE, tx);
     }
 
     pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
@@ -1490,7 +1477,7 @@ impl State {
         self.setup_gateway = false;
         self.page = app::Page::Workstation;
         tx.instant();
-        tx.focus(focus, tx.by_keys() || tx.focus_visible());
+        self.focus_workstation_return(focus, tx);
     }
 }
 
@@ -1539,6 +1526,15 @@ mod tests {
             .unwrap_or_else(|| panic!("expected presented control {key}"));
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
+    }
+
+    fn assert_focused(runtime: &rune::Runtime<State>, key: &str) {
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.focused && !element.exiting
+            }),
+            "expected focus on {key}"
+        );
     }
 
     fn assert_opaque(runtime: &rune::Runtime<State>, key: &str) {
@@ -1749,6 +1745,8 @@ mod tests {
             runtime.on_key = crate::app::spec().on_key;
             runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
+            click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+            runtime.frame(0.05);
             click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             runtime.frame(0.1);
             click(&mut runtime, views::CONNECT_DISTRIBUTED);
@@ -1783,7 +1781,7 @@ mod tests {
             runtime.frame(0.5);
             assert!(!runtime.state.startup.active());
             assert!(runtime.find("distributed-connection-dialog").is_none());
-            assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_some());
+            assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.connection.epoch, epoch);
 
@@ -1827,6 +1825,7 @@ mod tests {
             runtime.frame(1.0);
             assert!(!runtime.state.startup.active());
             assert!(runtime.find("distributed-connection-dialog").is_none());
+            assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             assert!(runtime.state.connected());
             assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
         }
@@ -1843,7 +1842,11 @@ mod tests {
         assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.state.local_backend.state_dir.is_none());
         assert!(!runtime.state.intents.contains(&Intent::Connect));
+        assert_focused(&runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
 
+        click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        runtime.frame(0.15);
         click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
         runtime.frame(0.2);
         click(&mut runtime, views::CONNECT_DISTRIBUTED);
@@ -1857,6 +1860,7 @@ mod tests {
         runtime.frame(0.4);
         assert!(!runtime.state.startup.active());
         assert!(runtime.find("screen-workstation").is_some());
+        assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
     }
 
     #[test]
@@ -1879,6 +1883,8 @@ mod tests {
             );
             runtime.set_system_reduced_motion(true);
             runtime.frame(0.0);
+            click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+            runtime.frame(0.05);
             click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
             runtime.frame(0.1);
             click(&mut runtime, views::CONNECT_DISTRIBUTED);

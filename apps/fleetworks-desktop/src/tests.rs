@@ -508,9 +508,11 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
 #[test]
 fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     const WORKSTATION: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
+    const CONNECT: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     const OPTIONS: &str = "workstation-folder-options";
+    const CHEVRON: &str = "workstation-folder-chevron";
     const CHOOSE: &str = "workstation-folder-choose";
-    const ADD: &str = "workstation-folder-add";
+    const ADD_FOLDER: &str = "startup-add-folder";
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -539,21 +541,34 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
         "the Workstation control keeps keyboard focus"
     );
     let mut frame = 24;
+    assert!(runtime.find(OPTIONS).is_none());
+    assert!(runtime.find(CONNECT).is_none());
     press_status_check(&mut runtime, &mut frame);
     let options = assert_status_check_fully_visible(&runtime, OPTIONS);
     assert!(options.rect[0] > compact.rect[0] + compact.rect[2]);
+    let chevron = assert_status_check_fully_visible(&runtime, CHEVRON);
+    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
-    let add = assert_status_check_fully_visible(&runtime, ADD);
-    for (action, label) in [(&choose, "Choose folder"), (&add, "Add folder")] {
+    for action in [&connect, &choose] {
         assert!(action.path.starts_with(&options.path));
         assert_eq!(action.role, "button");
-        assert_eq!(action.label.as_deref(), Some(label));
-        assert_eq!(action.help.as_deref(), Some(label));
+        assert_eq!(action.help, action.label);
         assert_eq!((action.rect[2], action.rect[3]), (44.0, 44.0));
-        assert!((action.rect[1] + 22.0 - (compact.rect[1] + compact.rect[3] / 2.0)).abs() < 0.5);
+        assert_eq!(action.rect[1], compact.rect[1]);
     }
-    assert!(choose.focus_visible);
-    assert!((add.rect[0] - choose.rect[0] - choose.rect[2] - 6.0).abs() < 0.5);
+    assert!(connect.focus_visible);
+    assert!(connect
+        .label
+        .as_deref()
+        .is_some_and(|label| label.starts_with("Connect · ")));
+    assert_eq!(choose.label.as_deref(), Some("Choose folder"));
+    assert!(chevron.path.starts_with(&options.path));
+    assert!(!chevron.focusable);
+    assert!(compact.rect[0] + compact.rect[2] <= chevron.rect[0]);
+    assert!(chevron.rect[0] + chevron.rect[2] <= connect.rect[0]);
+    assert!(connect.rect[0] + connect.rect[2] <= choose.rect[0]);
+    assert!(!runtime.accessibility_json().to_string().contains(CHEVRON));
+    assert!(runtime.find("workstation-folder-add").is_none());
     let expanded = status_check_element(&runtime, WORKSTATION);
     assert_eq!(expanded.rect, compact.rect);
     assert_eq!(expanded.expanded, Some(true));
@@ -574,16 +589,11 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
 
     press_status_check(&mut runtime, &mut frame);
-    assert!(status_check_element(&runtime, CHOOSE).focus_visible);
+    focus_status_check(&mut runtime, CHOOSE, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.state.startup.active());
     assert!(runtime.find("startup-folder-grid").is_some());
-    runtime.key(escape());
-    tick_status_checks(&mut runtime, &mut frame);
-    assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
-
-    press_status_check(&mut runtime, &mut frame);
-    focus_status_check(&mut runtime, ADD, &mut frame);
+    focus_status_check(&mut runtime, ADD_FOLDER, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.find("startup-folder-path").is_some());
     runtime.key(escape());
@@ -665,41 +675,45 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.frame(0.1);
         let strip = assert_status_check_fully_visible(&runtime, STRIP);
         let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
-        let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
         let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
         let folder = assert_status_check_fully_visible(&runtime, FOLDER);
         assert!(controls.path.starts_with(&strip.path));
-        assert!(folder_group.path.starts_with(&strip.path));
-        assert!(avatar.path.starts_with(&controls.path));
+        assert!(folder_group.path.starts_with(&controls.path));
         assert!(folder.path.starts_with(&folder_group.path));
-        assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
-        assert_eq!(avatar.role, "button");
-        assert_eq!(avatar.expanded, Some(false));
+        assert_eq!((folder.rect[2], folder.rect[3]), (44.0, 44.0));
+        assert_eq!(folder.role, "button");
         assert_eq!(folder.expanded, Some(false));
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
+        assert!(runtime.find(CONNECTION).is_none());
         let [left, top, _, height] = status_check_element(&runtime, "page-content").rect;
-        let left_gap = avatar.rect[0] - left;
-        let bottom_gap = top + height - avatar.rect[1] - avatar.rect[3];
+        let left_gap = folder.rect[0] - left;
+        let bottom_gap = top + height - folder.rect[1] - folder.rect[3];
         assert!((0.0..=36.0).contains(&left_gap));
         assert!((0.0..=36.0).contains(&bottom_gap));
-        let group_gap = folder_group.rect[0] - controls.rect[0] - controls.rect[2];
-        let group_baseline = |rect: [f32; 4]| rect[1] + rect[3];
-        let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-        assert!((group_gap - 8.0).abs() < 0.5);
-        assert!((group_baseline(folder_group.rect) - group_baseline(controls.rect)).abs() < 0.5);
-        assert!((center_y(folder.rect) - center_y(avatar.rect)).abs() < 0.5);
-        assert!(controls.fill.a < 1.0);
-        assert!(folder_group.fill.a < 1.0);
+        assert!(controls.fill.a > 0.0 && controls.fill.a < 1.0);
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
         let table = status_check_element(&runtime, "readiness-status-table");
         assert!(table.scrolled[1] > 1.0);
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
-        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
 
         let mut frame = 12;
-        focus_status_check(&mut runtime, CONNECTION, &mut frame);
+        focus_status_check(&mut runtime, FOLDER, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        let horizontal = assert_status_check_fully_visible(&runtime, FOLDER_OPTIONS);
+        let expanded_controls = assert_status_check_fully_visible(&runtime, ACTIONS);
+        let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
+        assert!(avatar.path.starts_with(&horizontal.path));
+        assert!(folder.rect[0] + folder.rect[2] <= avatar.rect[0]);
+        assert_eq!(avatar.rect[1], folder.rect[1]);
+        assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
+        assert_eq!(avatar.expanded, Some(false));
+        assert!(avatar.focus_visible);
+        assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
+        assert!(runtime.find(OPTIONS).is_none());
+
         press_status_check(&mut runtime, &mut frame);
         let options = assert_status_check_fully_visible(&runtime, OPTIONS).rect;
         assert!(options[1] + options[3] <= avatar.rect[1] + 0.5);
@@ -707,7 +721,14 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert_eq!(expanded_avatar.rect, avatar.rect);
         assert_eq!(expanded_avatar.expanded, Some(true));
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
-        assert!(runtime.find(FOLDER_OPTIONS).is_none());
+        assert_eq!(
+            status_check_element(&runtime, FOLDER_OPTIONS).rect,
+            horizontal.rect
+        );
+        assert_eq!(
+            status_check_element(&runtime, ACTIONS).rect,
+            expanded_controls.rect
+        );
         let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
         let power = assert_status_check_fully_visible(&runtime, POWER);
         for action in [&cloud, &power] {
@@ -736,34 +757,35 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
             table.scrolled
         );
 
-        focus_status_check(&mut runtime, FOLDER, &mut frame);
-        press_status_check(&mut runtime, &mut frame);
-        assert!(runtime.find(OPTIONS).is_none());
-        assert!(runtime.find(FOLDER_OPTIONS).is_some());
-        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
-        let expanded_folder = status_check_element(&runtime, FOLDER);
-        assert_eq!(expanded_folder.rect, folder.rect);
-        assert_eq!(expanded_folder.expanded, Some(true));
-        assert_eq!(
-            status_check_element(&runtime, "readiness-status-table").scrolled,
-            table.scrolled
-        );
-
-        focus_status_check(&mut runtime, CONNECTION, &mut frame);
-        press_status_check(&mut runtime, &mut frame);
-        assert!(runtime.find(OPTIONS).is_some());
-        assert!(runtime.find(FOLDER_OPTIONS).is_none());
-        runtime.key(rune::KeyEvent {
+        let escape = || rune::KeyEvent {
             key: rune::Key::Escape,
             mods: rune::Mods::default(),
-        });
+        };
+        runtime.key(escape());
         tick_status_checks(&mut runtime, &mut frame);
         assert!(runtime.find(OPTIONS).is_none());
+        assert_eq!(
+            status_check_element(&runtime, FOLDER_OPTIONS).rect,
+            horizontal.rect
+        );
         let collapsed_avatar = status_check_element(&runtime, CONNECTION);
         assert_eq!(collapsed_avatar.rect, avatar.rect);
         assert_eq!(collapsed_avatar.expanded, Some(false));
         assert!(collapsed_avatar.focus_visible);
-        assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
+
+        runtime.key(escape());
+        tick_status_checks(&mut runtime, &mut frame);
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
+        assert!(runtime.find(CONNECTION).is_none());
+        let collapsed_folder = status_check_element(&runtime, FOLDER);
+        assert_eq!(collapsed_folder.rect, folder.rect);
+        assert_eq!(collapsed_folder.expanded, Some(false));
+        assert!(collapsed_folder.focus_visible);
+        assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
+        assert_eq!(
+            status_check_element(&runtime, "readiness-status-table").scrolled,
+            table.scrolled
+        );
     }
 }
 
@@ -771,6 +793,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
 fn connect_power_requires_confirmation_before_stopping_embedded() {
     use fleetworks_workstation::native::BackendKind;
 
+    const WORKSTATION: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
     const AVATAR: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     const POWER: &str = "workstation-connection-embedded";
     const DIALOG: &str = "stop-embedded-dialog";
@@ -812,7 +835,9 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     };
 
     let mut frame = 0;
-    focus_status_check(&mut runtime, AVATAR, &mut frame);
+    focus_status_check(&mut runtime, WORKSTATION, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, AVATAR).focus_visible);
     press_status_check(&mut runtime, &mut frame);
     let power = assert_status_check_fully_visible(&runtime, POWER);
     assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
@@ -858,11 +883,14 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
     assert!(status_check_element(&runtime, AVATAR).focused);
+    assert!(runtime.find("workstation-folder-options").is_some());
     assert!(runtime.find(POWER).is_none());
 }
 
 #[test]
 fn real_shell_navigation_works_offline_without_boundary_effects() {
+    const WORKSTATION: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
+    const CONNECT: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     let default_state = State::default();
     assert_eq!(default_state.page, Page::Workstation);
     assert!(!default_state.setup_gateway);
@@ -883,7 +911,8 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(disconnected.find("sidebar-context-footer").is_none());
     assert!(disconnected.find("nav-workstation").is_some());
     assert!(disconnected.find("nav-setup").is_some());
-    assert!(disconnected.find("workstation-connection-toggle").is_some());
+    assert!(disconnected.find(WORKSTATION).is_some());
+    assert!(disconnected.find(CONNECT).is_none());
     assert!(disconnected.find("connection-editor").is_none());
     assert!(disconnected.find("host-resources-card").is_none());
     assert!(disconnected.find("local-client-scope").is_none());
@@ -900,31 +929,28 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         );
     }
 
-    let (x, y) = disconnected
-        .find("workstation-connection-toggle")
-        .expect("Connection control");
-    let avatar = disconnected
-        .presented("workstation-connection-toggle")
-        .unwrap()
-        .0;
+    let (x, y) = disconnected.find(WORKSTATION).expect("Workstation control");
     let workstation = disconnected
-        .presented(crate::views::WORKSTATION_FOLDER_TOGGLE)
+        .presented(WORKSTATION)
         .expect("Workstation control")
         .0;
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
     for step in 1..=18 {
         disconnected.frame(f64::from(step) / 60.0);
+        assert_eq!(disconnected.presented(WORKSTATION).unwrap().0, workstation);
+    }
+
+    let (x, y) = disconnected.find(CONNECT).expect("Connection control");
+    let avatar = disconnected.presented(CONNECT).unwrap().0;
+    disconnected.pointer_down(x, y);
+    disconnected.pointer_up(x, y);
+    for step in 19..=36 {
+        disconnected.frame(f64::from(step) / 60.0);
+        assert_eq!(disconnected.presented(CONNECT).unwrap().0, avatar);
         assert_eq!(
             disconnected
-                .presented("workstation-connection-toggle")
-                .unwrap()
-                .0,
-            avatar
-        );
-        assert_eq!(
-            disconnected
-                .presented(crate::views::WORKSTATION_FOLDER_TOGGLE)
+                .presented(WORKSTATION)
                 .expect("Workstation control during Connect expansion")
                 .0,
             workstation
@@ -936,7 +962,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .expect("Embedded setup option");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(0.31);
+    disconnected.frame(0.61);
     assert!(disconnected.state.startup.active());
     assert!(!disconnected.state.settings_open);
     assert!(disconnected.find("startup-folder-grid").is_some());
@@ -945,7 +971,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
-    disconnected.frame(0.32);
+    disconnected.frame(0.62);
     assert!(!disconnected.state.startup.active());
 
     let (x, y) = disconnected
@@ -953,12 +979,12 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .expect("Workstation Home logo");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(0.33);
+    disconnected.frame(0.63);
     assert!(!disconnected.state.setup_gateway);
     assert_eq!(disconnected.state.page, Page::Workstation);
 
     disconnected.update(|state, _| state.navigate(Page::Brain));
-    disconnected.frame(0.34);
+    disconnected.frame(0.64);
     assert_eq!(
         disconnected.state.page,
         Page::Workstation,

@@ -882,6 +882,7 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
     let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
+    let seed = assert_status_check_fully_visible(&runtime, SEED);
     let folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
     let connect_chevron = assert_status_check_fully_visible(&runtime, WORKSTATION_CONNECT_CHEVRON);
     let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
@@ -892,11 +893,12 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert_eq!(center_y(connect_chevron.rect), center_y(connect.rect));
     assert!(!connect_chevron.focusable);
     assert_eq!(connect.rect[1], workstation.rect[1]);
-    for action in [&cloud, &choose, &folder_chevron] {
+    for action in [&cloud, &choose, &seed, &folder_chevron] {
         assert_eq!(center_x(action.rect), center_x(workstation.rect));
     }
     assert!(cloud.rect[1] + cloud.rect[3] <= choose.rect[1]);
-    assert!(choose.rect[1] + choose.rect[3] <= folder_chevron.rect[1]);
+    assert!(choose.rect[1] + choose.rect[3] <= seed.rect[1]);
+    assert!(seed.rect[1] + seed.rect[3] <= folder_chevron.rect[1]);
     assert!(folder_chevron.rect[1] + folder_chevron.rect[3] <= workstation.rect[1]);
     assert!(!folder_chevron.focusable);
     assert!(runtime.find(CONNECTION_OPTIONS).is_none());
@@ -904,13 +906,11 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     press_status_check(&mut runtime, &mut frame);
     let connection_chevron = assert_status_check_fully_visible(&runtime, CONNECTION_CHEVRON);
     let power = assert_status_check_fully_visible(&runtime, POWER);
-    let seed = assert_status_check_fully_visible(&runtime, SEED);
     assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
     assert!(power.focus_visible);
     assert!(connect.rect[0] + connect.rect[2] <= connection_chevron.rect[0]);
     assert!(connection_chevron.rect[0] + connection_chevron.rect[2] <= power.rect[0]);
-    assert!(power.rect[0] + power.rect[2] <= seed.rect[0]);
-    for action in [&connection_chevron, &power, &seed] {
+    for action in [&connection_chevron, &power] {
         assert_eq!(center_y(action.rect), center_y(connect.rect));
     }
     assert!(!connection_chevron.focusable);
@@ -924,6 +924,7 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     );
     assert_eq!(status_check_element(&runtime, CLOUD).rect, cloud.rect);
     assert_eq!(status_check_element(&runtime, CHOOSE).rect, choose.rect);
+    assert_eq!(status_check_element(&runtime, SEED).rect, seed.rect);
     let [x, y, width, height] = power.rect;
     let (x, y) = (x + width / 2.0, y + height / 2.0);
     runtime.pointer_down(x, y);

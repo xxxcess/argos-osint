@@ -1,9 +1,9 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Native workstation shell and settings composition</title>
-<style>body{margin:0;padding:32px;color:#242424;background:#fff;font:16px/1.6 Geist,Arial,sans-serif}main{max-width:1200px;margin:auto}h1{font:36px/1.2 "Instrument Serif",Georgia,serif;margin:0 0 16px}p{max-width:88ch}svg{display:block;width:100%;height:auto;margin:24px 0}a{color:#a14b24}</style></head><body><main><h1>Native workstation shell and settings composition</h1><p>The native shell pairs a compact operations sidebar with the selected destination. On wide operations pages it can show a read-only context rail. The toolbar holds navigation, telemetry and the Inbox bell. Select the brand avatar to open Workstation Status. The Health disclosure uses a shield-check icon and status dot. Its expanded rows start with service icons. With Embedded connected, the fixed bottom-left Workstation avatar opens the Distributed cloud avatar above Choose folder. An up chevron separates Choose folder from Workstation. Connect sits on the right and shows current health. Opening it reveals a right chevron followed by Stop Embedded and Seed actors when the catalog needs data. With Embedded disconnected or Distributed selected, Workstation opens its actions to the right and Connect opens its actions upward. Escape closes the innermost group and restores focus to its trigger. Settings General contains the backend connection and runtime details. The Assistant is off by default; when on, it docks where the rail is, with a pinned context, a history and a glass composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs groups the jobs by status. Selecting a job slides into its details and logs. Settings opens a centered category-and-content dialog. Narrow windows keep the selected destination and hide the right panel. Installed-app evidence is tracked in native verification.</p>
+<style>body{margin:0;padding:32px;color:#242424;background:#fff;font:16px/1.6 Geist,Arial,sans-serif}main{max-width:1200px;margin:auto}h1{font:36px/1.2 "Instrument Serif",Georgia,serif;margin:0 0 16px}p{max-width:88ch}svg{display:block;width:100%;height:auto;margin:24px 0}a{color:#a14b24}</style></head><body><main><h1>Native workstation shell and settings composition</h1><p>The native shell pairs a compact operations sidebar with the selected destination. On wide operations pages it can show a read-only context rail. The toolbar holds navigation, telemetry and the Inbox bell. Select the brand avatar to open Workstation Status. The Health disclosure uses a shield-check icon and status dot. Its expanded rows start with service icons. With Embedded connected, the fixed bottom-left Workstation avatar opens the Distributed cloud avatar above Choose folder. Seed actors appears directly below Choose folder when the catalog needs data. An up chevron sits at the bottom of the stack. Connect sits on the right and shows current health. Opening it reveals a right chevron followed by Stop Embedded. With Embedded disconnected or Distributed selected, Workstation opens its actions to the right and Connect opens its actions upward. Escape closes the innermost group and restores focus to its trigger. Settings General contains the backend connection and runtime details. The Assistant is off by default; when on, it docks where the rail is, with a pinned context, a history and a glass composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs groups the jobs by status. Selecting a job slides into its details and logs. Settings opens a centered category-and-content dialog. Narrow windows keep the selected destination and hide the right panel. Installed-app evidence is tracked in native verification.</p>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workstation shell and settings composition</title>
-<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks under a shield-check icon and status dot. Each check has a leading service icon and a row action. The Workstation avatar stays fixed at the bottom left as checks scroll under it. With Embedded connected, Workstation opens an upward stack with the Distributed cloud avatar above Choose folder and an up chevron between Choose folder and Workstation. A right chevron precedes Connect on the right and shows overall health. It opens a row to the right with a right chevron, Stop Embedded, and Seed actors when the catalog needs data. Escape closes the innermost group and restores focus to its trigger. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
+<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks under a shield-check icon and status dot. Each check has a leading service icon and a row action. The Workstation avatar stays fixed at the bottom left as checks scroll under it. With Embedded connected, Workstation opens an upward stack with the Distributed cloud avatar above Choose folder. Seed actors appears directly below Choose folder when the catalog needs data, and the up chevron sits at the bottom of the stack. A right chevron separates Workstation from Connect. Connect shows overall health and opens another right chevron followed by Stop Embedded. Escape closes the innermost group and restores focus to its trigger. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1.2px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.small{font-size:13px;fill:#666}.node{fill:#fff;stroke:#aaa;stroke-width:1}.focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}.lane{fill:#fafafa;stroke:#ddd;stroke-width:1}.pill{fill:#f4f4f4;stroke:#ccc;stroke-width:1}</style>
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
@@ -42,12 +42,15 @@
 <path d="M 801 278 Q 813 266 825 278 Q 813 290 801 278 Z" fill="none" stroke="#444" stroke-width="1.5"/>
 <circle cx="813" cy="278" r="2.5" fill="#444"/>
 <text x="302" y="325" class="small">Select a check for details or use its action icon</text>
+<circle cx="304" cy="486" r="19" class="node"/>
+<path d="M297 492a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.5-1 5 5 0 0 1 3 9.8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="332" y="491" class="small">Distributed setup</text>
 <circle cx="304" cy="530" r="19" class="node"/>
-<path d="M297 536a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.5-1 5 5 0 0 1 3 9.8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
-<text x="332" y="535" class="small">Distributed setup</text>
-<circle cx="304" cy="574" r="19" class="node"/>
-<path d="M296 569h6l2 2h8v9h-16Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
-<text x="332" y="579" class="small">Choose folder</text>
+<path d="M296 525h6l2 2h8v9h-16Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="332" y="535" class="small">Choose folder</text>
+<circle cx="304" cy="574" r="19" class="node" stroke-dasharray="3 2"/>
+<path d="M304 582v-8m0 2c-5 0-8-3-8-8 5 0 8 3 8 8Zm0 0c5 0 8-3 8-8-5 0-8 3-8 8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
+<text x="332" y="579" class="small">Seed actors when the catalog needs data</text>
 <path d="M299 602l5-5 5 5" fill="none" stroke="#555" stroke-width="1.5"/>
 <circle cx="304" cy="624" r="19" fill="#f3faff" stroke="#6692b4"/>
 <rect x="296" y="616" width="16" height="11" rx="2" fill="none" stroke="#25628f" stroke-width="1.4"/>
@@ -58,12 +61,9 @@
 <path d="M387 619l5 5-5 5" fill="none" stroke="#555" stroke-width="1.5"/>
 <circle cx="426" cy="624" r="19" fill="#fff4f3" stroke="#a84043"/>
 <path d="M426 614v8m-5-5a7 7 0 1 0 10 0" fill="none" stroke="#a84043" stroke-width="1.5" stroke-linecap="round"/>
-<circle cx="486" cy="624" r="19" class="node" stroke-dasharray="3 2"/>
-<path d="M486 632v-8m0 2c-5 0-8-3-8-8 5 0 8 3 8 8Zm0 0c5 0 8-3 8-8-5 0-8 3-8 8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
 <text x="304" y="654" class="small" text-anchor="middle">Workstation</text>
 <text x="364" y="654" class="small" text-anchor="middle">Connect</text>
 <text x="426" y="596" class="small" text-anchor="middle">Stop Embedded</text>
-<text x="516" y="629" class="small">Seed actors when the catalog needs data</text>
 <text x="716" y="654" class="zone">EMBEDDED CONNECTED</text>
 <text x="966" y="129" class="zone">OPTIONAL RIGHT PANEL</text>
 <rect x="958" y="144" width="194" height="280" rx="6" class="lane"/>
@@ -78,8 +78,8 @@
 <text x="958" y="492" class="small">Assistant can dock here</text>
 <text x="958" y="512" class="small">Context, history and composer</text>
 <text x="958" y="554" class="small">Inbox overlays this edge</text>
-<rect x="328" y="466" width="548" height="44" rx="6" class="focus"/>
-<text x="346" y="494" class="note">Settings → General → Backend diagnostics</text>
+<rect x="328" y="390" width="548" height="44" rx="6" class="focus"/>
+<text x="346" y="418" class="note">Settings → General → Backend diagnostics</text>
 <text x="32" y="694" class="small">Diagram describes the source layout; actual Rune Runtime, GUI and accessibility evidence remain separate.</text>
 </svg>
 <p><a href="../wiki/code/native-design-system.md">Native workstation design</a> · <a href="../wiki/code/native-workspaces.md">Workstation identity contract</a> · <a href="../wiki/code/native-connections.md">Connections and activity</a> · <a href="../diagrams.md">Diagram catalog</a></p></main></body></html>

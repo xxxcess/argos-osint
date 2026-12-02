@@ -1477,24 +1477,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
         State::toggle_embedded_from_status,
     )
     .help(power_label);
-    let seed = crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
-        workstation_button(
-            ActionButton::icon_only("Seed actors", &icons::SEED)
-                .key(CONNECT_SEED_ACTORS)
-                .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
-                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
-            preferences,
-            kit,
-            |state, tx| {
-                if crate::readiness_cards::can_seed_actor_catalog(state) {
-                    state.open_actor_seed_wizard(tx);
-                }
-            },
-        )
-        .help("Seed actors")
-        .focus_return(WORKSTATION_CONNECTION_TOGGLE)
-    });
-    let (options, offset) = if state.connected_to_embedded() {
+    let (options, offset, label) = if state.connected_to_embedded() {
         (
             rune::row()
                 .pin(
@@ -1509,9 +1492,9 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                     &icons::CHEVRON_RIGHT,
                     kit,
                 ))
-                .child(power)
-                .children(seed),
+                .child(power),
             Transition::offset(-12.0, 0.0),
+            "Embedded backend actions",
         )
     } else {
         (
@@ -1520,7 +1503,12 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                 .padding(WORKSTATION_ACTION_GAP)
                 .items_center()
                 .child(distributed_connection_button(state, preferences, kit))
-                .children(seed)
+                .children(seed_actors_button(
+                    state,
+                    preferences,
+                    kit,
+                    WORKSTATION_CONNECTION_TOGGLE,
+                ))
                 .child(power)
                 .child(workstation_chevron(
                     CONNECT_CHEVRON,
@@ -1528,12 +1516,13 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                     kit,
                 )),
             Transition::offset(0.0, 12.0),
+            "Backend and actor actions",
         )
     };
     options
         .key("workstation-connection-options")
         .role("group")
-        .label("Backend and actor actions")
+        .label(label)
         .gap(WORKSTATION_ACTION_GAP)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
         .transition(crate::app::surface_transition(
@@ -1563,6 +1552,12 @@ fn embedded_folder_options(state: &State, preferences: ViewPreferences, kit: &Ki
                 .then(|| distributed_connection_button(state, preferences, kit)),
         )
         .child(choose_workstation_folder_button(preferences, kit))
+        .children(seed_actors_button(
+            state,
+            preferences,
+            kit,
+            WORKSTATION_FOLDER_TOGGLE,
+        ))
         .child(workstation_chevron(
             WORKSTATION_CHEVRON,
             kit.glyph.chevron_up,
@@ -1613,6 +1608,31 @@ fn choose_workstation_folder_button(preferences: ViewPreferences, kit: &Kit) -> 
         |state, tx| state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx),
     )
     .help("Choose folder")
+}
+
+fn seed_actors_button(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    focus_return: &'static str,
+) -> Option<El> {
+    crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
+        workstation_button(
+            ActionButton::icon_only("Seed actors", &icons::SEED)
+                .key(CONNECT_SEED_ACTORS)
+                .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
+                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
+            preferences,
+            kit,
+            |state, tx| {
+                if crate::readiness_cards::can_seed_actor_catalog(state) {
+                    state.open_actor_seed_wizard(tx);
+                }
+            },
+        )
+        .help("Seed actors")
+        .focus_return(focus_return)
+    })
 }
 
 fn distributed_connection_button(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

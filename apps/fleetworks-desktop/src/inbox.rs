@@ -793,9 +793,15 @@ impl State {
             && !self.commands.open
     }
 
+    pub(crate) fn inbox_available(&self) -> bool {
+        self.connection_profiles.embedded_target_selected
+    }
+
     pub(crate) fn open_inbox(&mut self) {
-        self.open_inbox_from("inbox-toggle");
-        self.inbox.focus_on_open = true;
+        if self.inbox_available() {
+            self.open_inbox_from("inbox-toggle");
+            self.inbox.focus_on_open = true;
+        }
     }
 
     pub(crate) fn open_inbox_from(&mut self, trigger: &'static str) {

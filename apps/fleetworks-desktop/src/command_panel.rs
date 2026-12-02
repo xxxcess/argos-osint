@@ -39,7 +39,7 @@ pub(crate) struct Entry {
 }
 
 /// Every known action for the current connection. Nothing here takes free-form input.
-pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
+fn entries(connected: bool, assistant_enabled: bool, inbox_available: bool) -> Vec<Entry> {
     let mut out = vec![Entry {
         command: Command::Go(Page::Workstation),
         group: "Go to",
@@ -64,11 +64,13 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
         group: "App",
         label: "Settings".to_owned(),
     });
-    out.push(Entry {
-        command: Command::OpenInbox,
-        group: "App",
-        label: "Open Inbox".to_owned(),
-    });
+    if inbox_available {
+        out.push(Entry {
+            command: Command::OpenInbox,
+            group: "App",
+            label: "Open Inbox".to_owned(),
+        });
+    }
     if assistant_enabled && connected {
         out.push(Entry {
             command: Command::ToggleAssistant,
@@ -130,7 +132,11 @@ impl CommandPanel {
 impl State {
     fn command_entries(&self) -> Vec<Entry> {
         filter(
-            entries(self.connected(), self.assistant.enabled),
+            entries(
+                self.connected(),
+                self.assistant.enabled,
+                self.inbox_available(),
+            ),
             &self.commands.query.text,
         )
     }
@@ -369,29 +375,31 @@ mod tests {
 
     #[test]
     fn disconnected_lists_only_what_can_open() {
-        let all = entries(false, false);
+        let all = entries(false, false, false);
         assert!(all
             .iter()
             .all(|entry| !matches!(entry.command, Command::Go(page) if page != Page::Workstation)));
         assert!(labels(&all).contains(&"Workstation Setup"));
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
+        assert!(!labels(&all).contains(&"Open Inbox"));
+        assert!(labels(&entries(false, false, true)).contains(&"Open Inbox"));
     }
 
     #[test]
     fn connected_lists_current_destinations_and_assistant_only_when_enabled() {
-        let all = entries(true, false);
+        let all = entries(true, false, true);
         for page in Page::ALL {
             assert!(all.iter().any(|entry| entry.command == Command::Go(page)));
         }
         assert!(filter(all.clone(), "news cycles").is_empty());
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
-        assert!(labels(&entries(true, true)).contains(&"Show or hide Assistant"));
-        assert!(!labels(&entries(false, true)).contains(&"Show or hide Assistant"));
+        assert!(labels(&entries(true, true, true)).contains(&"Show or hide Assistant"));
+        assert!(!labels(&entries(false, true, true)).contains(&"Show or hide Assistant"));
     }
 
     #[test]
     fn filtering_matches_labels_groups_and_keywords() {
-        let all = entries(true, true);
+        let all = entries(true, true, true);
         let jobs = filter(all.clone(), "job");
         assert!(!jobs.is_empty());
         assert!(jobs

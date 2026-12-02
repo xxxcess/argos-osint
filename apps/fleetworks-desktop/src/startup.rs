@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_appears_after_an_explicit_workstation_folder_selection() {
+    fn connect_and_inbox_appear_after_an_explicit_workstation_folder_selection() {
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
         assert!(runtime.find("startup-distributed").is_none());
@@ -1850,6 +1850,7 @@ mod tests {
         assert!(!runtime.state.intents.contains(&Intent::Connect));
         assert_focused(&runtime, views::WORKSTATION_FOLDER_TOGGLE);
         assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
+        assert!(runtime.find("inbox-toggle").is_none());
 
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
         runtime.frame(0.15);
@@ -1867,6 +1868,7 @@ mod tests {
         click(&mut runtime, BACK);
         runtime.frame(0.05);
         assert!(runtime.find("screen-workstation").is_some());
+        assert!(runtime.find("inbox-toggle").is_some());
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
         runtime.frame(0.05);
         assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);

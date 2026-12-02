@@ -448,8 +448,10 @@ impl State {
     pub(crate) fn shell_focus_anchor(&self) -> &'static str {
         if self.sidebar.is_open() {
             "open-workstation-settings"
-        } else {
+        } else if self.inbox_available() {
             "inbox-toggle"
+        } else {
+            views::WORKSTATION_FOLDER_TOGGLE
         }
     }
     /// An effects-disabled state for development/test views, never a real user home.
@@ -2065,13 +2067,15 @@ fn workstation_status_controls(
             preferences,
         )
     });
-    let bell_width = if state.inbox.unread() == 0 {
-        38.0
-    } else {
-        66.0
-    };
-    band.children(telemetry)
-        .child(crate::inbox::bell(state, kit, preferences).w(bell_width))
+    let bell = state.inbox_available().then(|| {
+        let width = if state.inbox.unread() == 0 {
+            38.0
+        } else {
+            66.0
+        };
+        crate::inbox::bell(state, kit, preferences).w(width)
+    });
+    band.children(telemetry).children(bell)
 }
 
 fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, density: TelemetryDensity) -> El {

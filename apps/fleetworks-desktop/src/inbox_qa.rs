@@ -3288,9 +3288,7 @@ fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option
         .iter()
         .enumerate()
         .filter(|(_, route)| state.next_route_matches_thread(route));
-    if routes.clone().next().is_none() {
-        return None;
-    }
+    routes.clone().next()?;
     Some(
         rune::row()
             .key("inbox-qa-next-routes")

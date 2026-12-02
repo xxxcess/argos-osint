@@ -793,18 +793,51 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
 
 #[test]
 fn connect_power_requires_confirmation_before_stopping_embedded() {
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
     use fleetworks_workstation::native::BackendKind;
 
     const WORKSTATION: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
-    const AVATAR: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
-    const POWER: &str = "workstation-connection-embedded";
+    const CONNECT: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
+    const CLOUD: &str = crate::views::CONNECT_DISTRIBUTED;
+    const POWER: &str = crate::views::CONNECT_EMBEDDED;
+    const CHOOSE: &str = "workstation-folder-choose";
+    const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
+    const CONNECTION_CHEVRON: &str = "workstation-connection-chevron";
+    const FOLDER_OPTIONS: &str = "workstation-folder-options";
+    const CONNECTION_OPTIONS: &str = "workstation-connection-options";
+    const SEED: &str = "workstation-connection-seed";
     const DIALOG: &str = "stop-embedded-dialog";
     const CANCEL: &str = "stop-embedded-cancel";
     const CONFIRM: &str = "stop-embedded-confirm";
+    const OBSERVED: &str = "2026-01-01T00:00:00Z";
     let mut state = registered_fixture();
     state.backend_kind = BackendKind::Local;
     let epoch = state.connection.epoch;
     let registration = state.registration.context.clone();
+    let mut catalog = ReadinessCheck::new(
+        ReadinessCheckId::ActorCatalog,
+        ReadinessState::NotReady,
+        "database_catalog_empty".into(),
+        "The catalog is empty at the current checkpoint.".into(),
+        OBSERVED.into(),
+    );
+    catalog.fresh_for_ms = 60_000;
+    let mut readiness = WorkstationReadiness::new(
+        "synthetic-deployment".into(),
+        OBSERVED.into(),
+        vec![catalog],
+    );
+    readiness.registration = Some(RegistrationReceipt::new(
+        "synthetic-deployment".into(),
+        "synthetic-node".into(),
+        "synthetic-registration".into(),
+        None,
+        1,
+    ));
+    state.complete_readiness(Ok(readiness));
     let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
     runtime.on_key = app::spec().on_key;
     runtime.set_system_reduced_motion(true);
@@ -839,11 +872,51 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
 
     let mut frame = 0;
     focus_status_check(&mut runtime, WORKSTATION, &mut frame);
+    let workstation = assert_status_check_fully_visible(&runtime, WORKSTATION);
+    assert!(runtime.find(FOLDER_OPTIONS).is_none());
+    assert!(runtime.find(CONNECT).is_none());
+
     press_status_check(&mut runtime, &mut frame);
-    assert!(status_check_element(&runtime, AVATAR).focus_visible);
+    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
+    let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
+    let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
+    let folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
+    let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
+    let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+    assert!(connect.focus_visible);
+    assert!(workstation.rect[0] + workstation.rect[2] <= connect.rect[0]);
+    assert_eq!(connect.rect[1], workstation.rect[1]);
+    for action in [&cloud, &choose, &folder_chevron] {
+        assert_eq!(center_x(action.rect), center_x(workstation.rect));
+    }
+    assert!(cloud.rect[1] + cloud.rect[3] <= choose.rect[1]);
+    assert!(choose.rect[1] + choose.rect[3] <= folder_chevron.rect[1]);
+    assert!(folder_chevron.rect[1] + folder_chevron.rect[3] <= workstation.rect[1]);
+    assert!(!folder_chevron.focusable);
+    assert!(runtime.find(CONNECTION_OPTIONS).is_none());
+
     press_status_check(&mut runtime, &mut frame);
+    let connection_chevron = assert_status_check_fully_visible(&runtime, CONNECTION_CHEVRON);
     let power = assert_status_check_fully_visible(&runtime, POWER);
+    let seed = assert_status_check_fully_visible(&runtime, SEED);
     assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
+    assert!(power.focus_visible);
+    assert!(connect.rect[0] + connect.rect[2] <= connection_chevron.rect[0]);
+    assert!(connection_chevron.rect[0] + connection_chevron.rect[2] <= power.rect[0]);
+    assert!(power.rect[0] + power.rect[2] <= seed.rect[0]);
+    for action in [&connection_chevron, &power, &seed] {
+        assert_eq!(center_y(action.rect), center_y(connect.rect));
+    }
+    assert!(!connection_chevron.focusable);
+    let tree = runtime.accessibility_json().to_string();
+    assert!(!tree.contains(FOLDER_CHEVRON));
+    assert!(!tree.contains(CONNECTION_CHEVRON));
+    assert_eq!(
+        status_check_element(&runtime, WORKSTATION).rect,
+        workstation.rect
+    );
+    assert_eq!(status_check_element(&runtime, CLOUD).rect, cloud.rect);
+    assert_eq!(status_check_element(&runtime, CHOOSE).rect, choose.rect);
     let [x, y, width, height] = power.rect;
     let (x, y) = (x + width / 2.0, y + height / 2.0);
     runtime.pointer_down(x, y);
@@ -885,8 +958,12 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert_ne!(runtime.state.connection.epoch, epoch);
     assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
-    assert!(status_check_element(&runtime, AVATAR).focused);
-    assert!(runtime.find("workstation-folder-options").is_some());
+    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
+    let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
+    assert!(connect.focused);
+    assert!(connect.rect[0] + connect.rect[2] <= choose.rect[0]);
+    assert_eq!(connect.rect[1], choose.rect[1]);
+    assert!(runtime.find(CLOUD).is_none());
     assert!(runtime.find(POWER).is_none());
     assert!(runtime.find("inbox-toggle").is_none());
 

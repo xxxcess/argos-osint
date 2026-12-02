@@ -1910,10 +1910,11 @@ mod tests {
             runtime.frame(0.0);
             click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
             runtime.frame(0.05);
-            click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
-            runtime.frame(0.1);
+            assert!(runtime.find("workstation-connection-options").is_none());
             click(&mut runtime, views::CONNECT_DISTRIBUTED);
             runtime.frame(0.2);
+            assert!(runtime.state.connected());
+            assert!(runtime.find("distributed-connection-dialog").is_some());
             runtime.update(|state, _| {
                 state.local_backend.stopping = true;
                 state

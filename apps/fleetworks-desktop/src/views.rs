@@ -1218,6 +1218,8 @@ const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
 const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
+const WORKSTATION_AVATAR_SIZE: f32 = 44.0;
+const WORKSTATION_ACTION_GAP: f32 = 6.0;
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
@@ -1248,6 +1250,8 @@ impl State {
                 Some(WorkstationMenu::Connection),
                 if self.connection_action_pending() {
                     WORKSTATION_CONNECTION_TOGGLE
+                } else if self.connected_to_embedded() {
+                    CONNECT_EMBEDDED
                 } else {
                     CONNECT_DISTRIBUTED
                 },
@@ -1267,6 +1271,10 @@ impl State {
 
     fn connection_action_pending(&self) -> bool {
         self.local_backend.stopping || self.connection.status == ConnectionStatus::Connecting
+    }
+
+    fn connected_to_embedded(&self) -> bool {
+        self.is_local_backend() && self.connected()
     }
 
     fn toggle_embedded_from_status(&mut self, tx: &mut rune::Tx) {
@@ -1401,10 +1409,23 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
         .key("workstation-folder-controls")
         .role("group")
         .label("Workstation controls")
-        .gap(6.0)
+        .gap(WORKSTATION_ACTION_GAP)
         .center_y()
-        .child(avatar)
-        .children(expanded.then(|| workstation_folder_options(state, preferences, kit)));
+        .child(avatar);
+    let controls = if !expanded {
+        controls
+    } else if state.connected_to_embedded() {
+        controls
+            .child(embedded_folder_options(state, preferences, kit))
+            .children(
+                state
+                    .connection_profiles
+                    .embedded_target_selected
+                    .then(|| workstation_connection_control(state, preferences, kit)),
+            )
+    } else {
+        controls.child(workstation_folder_options(state, preferences, kit))
+    };
     rune::el()
         .key("workstation-control-strip")
         .pin(Some(20.0), None, None, Some(14.0))
@@ -1431,14 +1452,12 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
     .help(label)
     .expanded(expanded);
     rune::el()
-        .size(44.0, 44.0)
+        .size(WORKSTATION_AVATAR_SIZE, WORKSTATION_AVATAR_SIZE)
         .child(avatar)
         .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
 }
 
 fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let distributed_label = "Connect to a Distributed backend";
-    let busy = state.connection_action_pending();
     let (power_label, power_tone) = if state.local_backend.stopping {
         ("Stopping Embedded", StatusTone::Err)
     } else if state.active_embedded_backend() {
@@ -1446,70 +1465,107 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
     } else {
         ("Start Embedded", StatusTone::Ok)
     };
-    rune::col()
+    let power = workstation_button(
+        ActionButton::icon_only(power_label, &icons::POWER)
+            .key(CONNECT_EMBEDDED)
+            .finish(MetalFinish::FracturedAvatar(power_tone))
+            .disabled(state.connection_action_pending()),
+        preferences,
+        kit,
+        State::toggle_embedded_from_status,
+    )
+    .help(power_label);
+    let seed = crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
+        workstation_button(
+            ActionButton::icon_only("Seed actors", &icons::SEED)
+                .key(CONNECT_SEED_ACTORS)
+                .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
+                .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
+            preferences,
+            kit,
+            |state, tx| {
+                if crate::readiness_cards::can_seed_actor_catalog(state) {
+                    state.open_actor_seed_wizard(tx);
+                }
+            },
+        )
+        .help("Seed actors")
+        .focus_return(WORKSTATION_CONNECTION_TOGGLE)
+    });
+    let (options, offset) = if state.connected_to_embedded() {
+        (
+            rune::row()
+                .pin(
+                    Some(WORKSTATION_AVATAR_SIZE + WORKSTATION_ACTION_GAP),
+                    Some(0.0),
+                    None,
+                    None,
+                )
+                .center_y()
+                .child(workstation_chevron(
+                    CONNECT_CHEVRON,
+                    &icons::CHEVRON_RIGHT,
+                    kit,
+                ))
+                .child(power)
+                .children(seed),
+            Transition::offset(-12.0, 0.0),
+        )
+    } else {
+        (
+            rune::col()
+                .pin(Some(-6.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
+                .padding(WORKSTATION_ACTION_GAP)
+                .items_center()
+                .child(distributed_connection_button(state, preferences, kit))
+                .children(seed)
+                .child(power)
+                .child(workstation_chevron(
+                    CONNECT_CHEVRON,
+                    kit.glyph.chevron_up,
+                    kit,
+                )),
+            Transition::offset(0.0, 12.0),
+        )
+    };
+    options
         .key("workstation-connection-options")
         .role("group")
         .label("Backend and actor actions")
-        .pin(Some(-6.0), None, None, Some(44.0))
-        .padding(6.0)
-        .items_end()
-        .gap(6.0)
+        .gap(WORKSTATION_ACTION_GAP)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
         .transition(crate::app::surface_transition(
             preferences.reduced_motion,
-            rune::Transition::offset(0.0, 12.0).combined(rune::Transition::opacity()),
+            offset.combined(Transition::opacity()),
         ))
-        .child(
-            workstation_button(
-                ActionButton::icon_only(distributed_label, &icons::CLOUD)
-                    .key(CONNECT_DISTRIBUTED)
-                    .finish(MetalFinish::FracturedAvatar(StatusTone::Accent))
-                    .disabled(busy),
-                preferences,
-                kit,
-                State::open_distributed_dialog,
-            )
-            .help(distributed_label),
-        )
+}
+
+fn embedded_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    rune::col()
+        .key("workstation-folder-options")
+        .role("group")
+        .label("Workstation actions")
+        .pin(Some(0.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
+        .pb(WORKSTATION_ACTION_GAP)
+        .items_center()
+        .gap(WORKSTATION_ACTION_GAP)
+        .focus_return(WORKSTATION_FOLDER_TOGGLE)
+        .transition(crate::app::surface_transition(
+            preferences.reduced_motion,
+            Transition::offset(0.0, 12.0).combined(Transition::opacity()),
+        ))
         .children(
-            crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
-                workstation_button(
-                    ActionButton::icon_only("Seed actors", &icons::SEED)
-                        .key(CONNECT_SEED_ACTORS)
-                        .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
-                        .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
-                    preferences,
-                    kit,
-                    |state, tx| {
-                        if crate::readiness_cards::can_seed_actor_catalog(state) {
-                            state.open_actor_seed_wizard(tx);
-                        }
-                    },
-                )
-                .help("Seed actors")
-                .focus_return(WORKSTATION_CONNECTION_TOGGLE)
-            }),
+            state
+                .connection_profiles
+                .embedded_target_selected
+                .then(|| distributed_connection_button(state, preferences, kit)),
         )
-        .child(
-            workstation_button(
-                ActionButton::icon_only(power_label, &icons::POWER)
-                    .key(CONNECT_EMBEDDED)
-                    .finish(MetalFinish::FracturedAvatar(power_tone))
-                    .disabled(busy),
-                preferences,
-                kit,
-                State::toggle_embedded_from_status,
-            )
-            .help(power_label),
-        )
-        .child(
-            rune::row().w(44.0).center().child(
-                rune::icon(kit.glyph.chevron_up, 14.0)
-                    .key(CONNECT_CHEVRON)
-                    .color(kit.c.icon_muted)
-                    .a11y_hidden(),
-            ),
-        )
+        .child(choose_workstation_folder_button(preferences, kit))
+        .child(workstation_chevron(
+            WORKSTATION_CHEVRON,
+            kit.glyph.chevron_up,
+            kit,
+        ))
 }
 
 fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1518,35 +1574,57 @@ fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: 
         .role("group")
         .label("Workstation actions")
         .center_y()
-        .gap(6.0)
+        .gap(WORKSTATION_ACTION_GAP)
         .focus_return(WORKSTATION_FOLDER_TOGGLE)
         .transition(crate::app::surface_transition(
             preferences.reduced_motion,
             rune::Transition::offset(-12.0, 0.0).combined(rune::Transition::opacity()),
         ))
-        .child(
-            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
-                .key(WORKSTATION_CHEVRON)
-                .color(kit.c.icon_muted)
-                .a11y_hidden(),
-        )
+        .child(workstation_chevron(
+            WORKSTATION_CHEVRON,
+            &icons::CHEVRON_RIGHT,
+            kit,
+        ))
         .children(
             state
                 .connection_profiles
                 .embedded_target_selected
                 .then(|| workstation_connection_control(state, preferences, kit)),
         )
-        .child(
-            workstation_button(
-                ActionButton::icon_only("Choose folder", &rune_kit::glyphs::FOLDER)
-                    .key(CHOOSE_WORKSTATION_FOLDER)
-                    .finish(MetalFinish::FracturedAvatar(StatusTone::Accent)),
-                preferences,
-                kit,
-                |state, tx| state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx),
-            )
-            .help("Choose folder"),
-        )
+        .child(choose_workstation_folder_button(preferences, kit))
+}
+
+fn workstation_chevron(key: &'static str, glyph: &'static rune::Icon, kit: &Kit) -> El {
+    rune::icon(glyph, 14.0)
+        .key(key)
+        .color(kit.c.icon_muted)
+        .a11y_hidden()
+}
+
+fn choose_workstation_folder_button(preferences: ViewPreferences, kit: &Kit) -> El {
+    workstation_button(
+        ActionButton::icon_only("Choose folder", &rune_kit::glyphs::FOLDER)
+            .key(CHOOSE_WORKSTATION_FOLDER)
+            .finish(MetalFinish::FracturedAvatar(StatusTone::Accent)),
+        preferences,
+        kit,
+        |state, tx| state.open_workstation_setup_from(Some(WORKSTATION_FOLDER_TOGGLE), tx),
+    )
+    .help("Choose folder")
+}
+
+fn distributed_connection_button(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let label = "Connect to a Distributed backend";
+    workstation_button(
+        ActionButton::icon_only(label, &icons::CLOUD)
+            .key(CONNECT_DISTRIBUTED)
+            .finish(MetalFinish::FracturedAvatar(StatusTone::Accent))
+            .disabled(state.connection_action_pending()),
+        preferences,
+        kit,
+        State::open_distributed_dialog,
+    )
+    .help(label)
 }
 
 pub(crate) fn workstation_connection_diagnostics(

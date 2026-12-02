@@ -97,6 +97,9 @@ pub(super) fn classify(question: &str) -> Question {
 
 /// Route an independent General turn to current workstation observations only.
 pub(super) fn classify_general(question: &str) -> Question {
+    if contextual_subject(question, None).is_some() {
+        return Question::Unsupported;
+    }
     let intent = classify(question);
     match intent {
         Question::Readiness(_)
@@ -146,6 +149,19 @@ pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Q
                 _ => Question::Unsupported,
             }
         }
+        ChatSourceKind::Readiness
+            if matches!(
+                current,
+                "status"
+                    | "status of this readiness check"
+                    | "what is the status of this readiness check"
+                    | "is this readiness check ready"
+                    | "why is this readiness check in its current state"
+                    | "is it ready"
+            ) =>
+        {
+            Question::ExplainSelected
+        }
         ChatSourceKind::Readiness => match intent {
             Question::Readiness(check) | Question::ReadinessExplanation(check)
                 if source.id == check.as_str() =>
@@ -154,19 +170,6 @@ pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Q
             }
             Question::ExplainSelected | Question::FollowUp
                 if !includes(&words, &["job", "task", "cycle", "indexing"]) =>
-            {
-                Question::ExplainSelected
-            }
-            Question::Unsupported
-                if matches!(
-                    current,
-                    "status"
-                        | "status of this readiness check"
-                        | "what is the status of this readiness check"
-                        | "is this readiness check ready"
-                        | "why is this readiness check in its current state"
-                        | "is it ready"
-                ) =>
             {
                 Question::ExplainSelected
             }

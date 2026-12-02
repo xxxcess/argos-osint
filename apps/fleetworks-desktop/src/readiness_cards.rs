@@ -121,7 +121,7 @@ fn observed_backend_health(
     }
 }
 
-/// Current scoped workstation health shared by the Health disclosure and both control avatars.
+/// Current scoped workstation health used by the Health disclosure and both control avatars.
 pub(crate) fn connect_health(state: &State) -> (&'static str, StatusTone) {
     match state.connection.status {
         ConnectionStatus::Disconnected => return ("Backend offline", StatusTone::Neutral),

@@ -1382,7 +1382,11 @@ fn workstation_button(
 
 fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let expanded = state.workstation_menu.is_some();
-    let (_, tone) = crate::readiness_cards::connect_health(state);
+    let tone = match crate::readiness_cards::connect_health(state).1 {
+        StatusTone::Ok => StatusTone::Info,
+        StatusTone::Err => StatusTone::Warn,
+        tone => tone,
+    };
     let avatar = workstation_button(
         ActionButton::icon_only("Workstation", &icons::WORKSTATION)
             .key(WORKSTATION_FOLDER_TOGGLE)

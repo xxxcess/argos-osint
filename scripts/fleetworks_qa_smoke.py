@@ -28,6 +28,7 @@ import fleetworks_qa_pack as pack
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"answered", "insufficient_context", "canceled", "failed"}
 SUMMARY_QUESTION = "What is the current workstation readiness?"
+FINDING_QUESTION = "Does the catalog need seeding?"
 GENERAL_THREAD = {"kind": "general"}
 JOB_DETAILS_QUESTION = "How far along is it?"
 JOB_NOTIFICATION_QUESTION = "What happened with this job?"
@@ -53,7 +54,8 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DIAGNOSTIC = re.compile(r'\b(qa_(?:warm|replica|queue|turn|settings)_stage)="?([a-z0-9_]{1,40})\b')
 CONTEXT_DIAGNOSTIC = re.compile(r'\bcode="?(embedded_workstation_context_(?:path_)?unavailable)\b')
 DIAGNOSTIC_DETAIL = re.compile(
-    r'\b(qa_warm_reason|qa_warm_elapsed_ms|landlock_abi|sanitized_os_error|worker_exit_code|worker_signal)'
+    r'\b(qa_warm_reason|qa_warm_elapsed_ms|landlock_abi|sanitized_os_error|worker_exit_code|worker_signal'
+    r'|writing_elapsed_ms|writing_budget_ms|evidence_age_at_writing_ms)'
     r'="?(Some\(-?\d{1,9}\)|-?\d{1,9}|abandoned|landlock_abi)(?=["\s,|]|$)'
 )
 FIXED_DIAGNOSTIC_DETAIL = re.compile(
@@ -454,8 +456,9 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
     with release_isolated_gate(model, worker) as release:
         release()
     case = "draft" if draft else "finding"
+    # A mixed overview holds all of its findings until the terminal reply.
     turn = request("turns", {"request_id": f"inbox-qa-smoke-cancel-{case}", "context": context,
-                             "question": "hi" if draft else SUMMARY_QUESTION}, expected=(200, 201, 202))
+                             "question": "hi" if draft else FINDING_QUESTION}, expected=(200, 201, 202))
     turn_id = turn["turn_id"]
     query = {"turn_id": turn_id, "after": 0, "wait_seconds": 0}
     page = until(lambda: request("events", query=query),
@@ -463,14 +466,17 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
                  or value["turn"]["state"] in TERMINAL,
                  f"Gated worker did not deliver a {case} before Stop", timeout=90)
     held = page["turn"]
-    require(not page["gap"] and held["state"] == "running" and held["turn_id"] == turn_id
-            and model() == [worker], f"Expected one worker while the Running {case} was paused")
+    require(not page["gap"] and held["state"] == "running" and held["turn_id"] == turn_id,
+            f"The {case} gate did not retain the Running turn before Stop ({held['state']})")
+    require(model() == [worker], f"The isolated worker changed while the Running {case} was paused")
     if draft:
         deltas = [event["provisional_delta"] for event in page["events"] if event.get("provisional_delta")]
         require(len(deltas) == 1 and held.get("provisional_reply") == deltas[0] and not held["findings"],
                 "The first conversational delta was not visible in the Running turn")
     else:
-        require(len(held["findings"]) == 1 and any(event.get("finding") for event in page["events"]),
+        require(len(held["findings"]) == 1
+                and held["findings"][0]["source"] == {"kind": "readiness", "id": "actor_catalog"}
+                and any(event.get("finding") for event in page["events"]),
                 "The first frozen finding was not visible in the Running turn")
     canceled = request("cancel", {"context": context, "turn_id": turn_id})
     require(canceled["turn_id"] == turn_id and canceled["state"] == "canceled"
@@ -553,11 +559,13 @@ def expired_operational_turn_keeps_generator(request, registration, model):
     with release_isolated_gate(model, worker) as release:
         release()
         started = time.monotonic()
-        query = submit("expired-operational-turn", SUMMARY_QUESTION)
+        query = submit("expired-operational-turn", FINDING_QUESTION)
         held = until(lambda: request("events", query=query),
                      lambda page: page["turn"]["findings"] or page["turn"]["state"] in TERMINAL,
                      "Expiry gate did not produce a Running finding", timeout=8, interval=0.1)
-        require(not held["gap"] and held["turn"]["state"] == "running" and len(held["turn"]["findings"]) == 1,
+        require(not held["gap"] and held["turn"]["state"] == "running"
+                and len(held["turn"]["findings"]) == 1
+                and held["turn"]["findings"][0]["source"] == {"kind": "readiness", "id": "actor_catalog"},
                 "The operational turn did not reach the fixture gate before expiring")
         expired = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
                         "Held operational evidence did not expire", timeout=7, interval=0.1)

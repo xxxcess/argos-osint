@@ -268,8 +268,23 @@ async fn read(
     boundary: Option<i64>,
 ) -> Result<(ScopedLogPage, bool), ApiError> {
     let selected = cohort(state, context, snapshot).await?;
+    read_from_cohort(
+        state, context, snapshot, &selected, direction, upper, boundary,
+    )
+    .await
+}
+
+async fn read_from_cohort(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    snapshot: &Snapshot,
+    selected: &CompleteLogCohort,
+    direction: LogDirection,
+    upper: Option<i64>,
+    boundary: Option<i64>,
+) -> Result<(ScopedLogPage, bool), ApiError> {
     let page = jobs_client::scoped_logs::page(
-        &selected,
+        selected,
         snapshot.filters.clone(),
         direction,
         upper,
@@ -473,10 +488,24 @@ async fn qa_job_page(
     query: LogQuery,
 ) -> Result<Option<ScopedLogPage>, ApiError> {
     let (snapshot, plan) = initial(state, context, &query).await?;
-    if !matches!(plan, CohortPlan::Complete(ref cohort) if !cohort.excluded_shared()) {
+    let CohortPlan::Complete(selected) = plan else {
+        return Ok(None);
+    };
+    if selected.excluded_shared() {
         return Ok(None);
     }
-    let (page, shared) = read(state, context, &snapshot, LogDirection::Older, None, None).await?;
+    // This one-shot read already authorized its cohort in initial(). The
+    // after-read check still fences changes before any evidence can escape.
+    let (page, shared) = read_from_cohort(
+        state,
+        context,
+        &snapshot,
+        &selected,
+        LogDirection::Older,
+        None,
+        None,
+    )
+    .await?;
     Ok((!shared).then_some(page))
 }
 

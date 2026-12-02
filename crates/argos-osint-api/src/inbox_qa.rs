@@ -1560,8 +1560,10 @@ async fn snapshot(
         .current_question
         .is_some_and(question::asks_for_prior_reason);
     let explain_job_status = runtime.previous_observation.is_some() || asks_for_prior_reason;
-    let mut selected_activity = None;
-    if let Some(source) = source {
+    let collect_selected_activity = async {
+        let Some(source) = source else {
+            return Ok(None);
+        };
         match source.kind {
             ChatSourceKind::Job | ChatSourceKind::Cycle => {
                 let observed_at = observation_start(boundary).await;
@@ -1574,12 +1576,12 @@ async fn snapshot(
                         .read_failure_reason(state, context, source, deadline)
                         .await;
                 }
-                selected_activity = Some((activity, observed_at));
+                Ok(Some((activity, observed_at)))
             }
-            ChatSourceKind::Readiness => {}
-            _ => return Err(crate::missing()),
+            ChatSourceKind::Readiness => Ok(None),
+            _ => Err(crate::missing()),
         }
-    }
+    };
 
     let readiness_source = source.filter(|source| source.kind == ChatSourceKind::Readiness);
     let registration = readiness_source
@@ -1616,10 +1618,6 @@ async fn snapshot(
             return None;
         }
         let source = runtime.job_log_source?;
-        let (activity, _) = selected_activity.as_ref()?;
-        if activity.status == "unknown" {
-            return None;
-        }
         let model = runtime.availability.ready_model(runtime.generation)?;
         let observed_at = observation_start(boundary).await;
         let log_deadline = deadline.min(Instant::now() + JOB_LOG_TAIL_DEADLINE);
@@ -1637,8 +1635,9 @@ async fn snapshot(
         }
         general_jobs::collect(state, context, boundary, deadline).await
     };
-    // Independent observations share the admission deadline.
-    let (health, measurements, job_log_tail, general_activity) = tokio::join!(
+    // Job status and its optional log tail authorize their reads independently.
+    let (selected_activity, health, measurements, job_log_tail, general_activity) = tokio::join!(
+        collect_selected_activity,
         health_probe,
         metrics::collect_snapshot(
             state,
@@ -1652,6 +1651,12 @@ async fn snapshot(
         collect_job_log_tail,
         collect_general_activity,
     );
+    let selected_activity = selected_activity?;
+    let job_log_tail = job_log_tail.filter(|_| {
+        selected_activity
+            .as_ref()
+            .is_some_and(|(activity, _)| activity.status != "unknown")
+    });
     let health = health.ok().flatten();
     let selected_readiness = match (readiness_source, registration.as_ref()) {
         (Some(source), Some(fact)) => {

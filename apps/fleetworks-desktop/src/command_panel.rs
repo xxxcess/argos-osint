@@ -752,10 +752,11 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key} at {width} / {sidebar}"))
             };
             let folder = element(crate::views::WORKSTATION_FOLDER_TOGGLE);
+            let connect = element(crate::views::WORKSTATION_CONNECTION_TOGGLE);
             let telemetry = element("toolbar-telemetry");
             let assistant = element("assistant-toggle");
             let bell = element("inbox-toggle");
-            for control in [folder, telemetry, assistant, bell] {
+            for control in [folder, connect, telemetry, assistant, bell] {
                 assert!(
                     control
                         .rect
@@ -776,9 +777,9 @@ mod tests {
                 .path
                 .starts_with(&format!("{}/", folder_controls.path)));
             assert_eq!((folder.rect[2], folder.rect[3]), (44.0, 44.0));
-            assert!(runtime
-                .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
-                .is_none());
+            assert_eq!((connect.rect[2], connect.rect[3]), (44.0, 44.0));
+            assert_eq!(connect.rect[1], folder.rect[1]);
+            assert!(runtime.find("workstation-connection-options").is_none());
             assert!(runtime.find("workstation-folder-options").is_none());
             let telemetry = telemetry.rect;
             let assistant = assistant.rect;

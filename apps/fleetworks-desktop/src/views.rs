@@ -1216,11 +1216,12 @@ pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-t
 const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
-const WORKSTATION_CONNECT_CHEVRON: &str = "workstation-connect-chevron";
 const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
 const WORKSTATION_AVATAR_SIZE: f32 = 44.0;
 const WORKSTATION_ACTION_GAP: f32 = 6.0;
+const WORKSTATION_CONTROL_INSET: f32 = 20.0;
+const WORKSTATION_CONTROL_BOTTOM: f32 = 14.0;
 pub(crate) const CONNECT_EMBEDDED: &str = "workstation-connection-embedded";
 pub(crate) const CONNECT_DISTRIBUTED: &str = "workstation-connection-distributed";
 pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
@@ -1228,37 +1229,25 @@ pub(crate) const STOP_EMBEDDED_CANCEL: &str = "stop-embedded-cancel";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WorkstationMenu {
     Folder,
-    /// The Workstation row and its nested Connect disclosure are both open.
     Connection,
 }
 
 impl State {
     fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
-        let (next, focus) = match (menu, self.workstation_menu) {
-            (WorkstationMenu::Folder, None) => (
-                Some(WorkstationMenu::Folder),
-                if self.connection_profiles.embedded_target_selected {
-                    WORKSTATION_CONNECTION_TOGGLE
-                } else {
-                    CHOOSE_WORKSTATION_FOLDER
-                },
-            ),
-            (WorkstationMenu::Folder, Some(_)) => (None, WORKSTATION_FOLDER_TOGGLE),
-            (WorkstationMenu::Connection, Some(WorkstationMenu::Connection)) => {
-                (Some(WorkstationMenu::Folder), WORKSTATION_CONNECTION_TOGGLE)
-            }
-            (WorkstationMenu::Connection, _) => (
-                Some(WorkstationMenu::Connection),
-                if self.connection_action_pending() {
-                    WORKSTATION_CONNECTION_TOGGLE
-                } else if self.uses_embedded_workstation_layout() {
+        let opening = self.workstation_menu != Some(menu);
+        let focus = match (menu, opening) {
+            (WorkstationMenu::Folder, true) => CHOOSE_WORKSTATION_FOLDER,
+            (WorkstationMenu::Folder, false) => WORKSTATION_FOLDER_TOGGLE,
+            (WorkstationMenu::Connection, true) if !self.connection_action_pending() => {
+                if self.is_local_backend() {
                     CONNECT_EMBEDDED
                 } else {
                     CONNECT_DISTRIBUTED
-                },
-            ),
+                }
+            }
+            (WorkstationMenu::Connection, _) => WORKSTATION_CONNECTION_TOGGLE,
         };
-        self.workstation_menu = next;
+        self.workstation_menu = opening.then_some(menu);
         tx.focus(focus, tx.by_keys() || tx.focus_visible());
     }
 
@@ -1369,6 +1358,12 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .on_scroll_offset(move |position| offset.set(position.offset[1])),
         )
         .child(workstation_actions(state, preferences, kit))
+        .children(
+            state
+                .connection_profiles
+                .embedded_target_selected
+                .then(|| workstation_connection_control(state, preferences, kit)),
+        )
 }
 
 fn workstation_button(
@@ -1392,7 +1387,7 @@ fn workstation_button(
 }
 
 fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let expanded = state.workstation_menu.is_some();
+    let expanded = state.workstation_menu == Some(WorkstationMenu::Folder);
     let tone = match crate::readiness_cards::connect_health(state).1 {
         StatusTone::Ok => StatusTone::Info,
         StatusTone::Err => StatusTone::Warn,
@@ -1414,29 +1409,26 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
         .label("Workstation controls")
         .gap(WORKSTATION_ACTION_GAP)
         .center_y()
-        .child(avatar);
-    let controls = if !expanded {
-        controls
-    } else if state.uses_embedded_workstation_layout() {
-        let connect_available = state.connection_profiles.embedded_target_selected;
-        controls
-            .child(embedded_folder_options(state, preferences, kit))
-            .children(connect_available.then(|| {
-                workstation_chevron(WORKSTATION_CONNECT_CHEVRON, &icons::CHEVRON_RIGHT, kit)
-            }))
-            .children(
-                connect_available.then(|| workstation_connection_control(state, preferences, kit)),
-            )
-    } else {
-        controls.child(workstation_folder_options(state, preferences, kit))
-    };
+        .child(avatar)
+        .children(expanded.then(|| {
+            if state.uses_embedded_workstation_layout() {
+                embedded_folder_options(state, preferences, kit)
+            } else {
+                workstation_folder_options(preferences, kit)
+            }
+        }));
     rune::el()
         .key("workstation-control-strip")
-        .pin(Some(20.0), None, None, Some(14.0))
+        .pin(
+            Some(WORKSTATION_CONTROL_INSET),
+            None,
+            None,
+            Some(WORKSTATION_CONTROL_BOTTOM),
+        )
         .child(
             rune::row()
                 .key("workstation-status-actions")
-                .padding(6.0)
+                .padding(WORKSTATION_ACTION_GAP)
                 .child(controls),
         )
 }
@@ -1456,6 +1448,13 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
     .help(label)
     .expanded(expanded);
     rune::el()
+        .key("workstation-connect-strip")
+        .pin(
+            None,
+            None,
+            Some(WORKSTATION_CONTROL_INSET + WORKSTATION_ACTION_GAP),
+            Some(WORKSTATION_CONTROL_BOTTOM + WORKSTATION_ACTION_GAP),
+        )
         .size(WORKSTATION_AVATAR_SIZE, WORKSTATION_AVATAR_SIZE)
         .child(avatar)
         .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
@@ -1479,57 +1478,35 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
         State::toggle_embedded_from_status,
     )
     .help(power_label);
-    let (options, offset, label) = if state.uses_embedded_workstation_layout() {
-        (
-            rune::row()
-                .pin(
-                    Some(WORKSTATION_AVATAR_SIZE + WORKSTATION_ACTION_GAP),
-                    Some(0.0),
-                    None,
-                    None,
-                )
-                .center_y()
-                .child(workstation_chevron(
-                    CONNECT_CHEVRON,
-                    &icons::CHEVRON_RIGHT,
-                    kit,
-                ))
-                .child(power),
-            Transition::offset(-12.0, 0.0),
-            "Embedded backend actions",
-        )
-    } else {
-        (
-            rune::col()
-                .pin(Some(-6.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
-                .padding(WORKSTATION_ACTION_GAP)
-                .items_center()
-                .child(distributed_connection_button(state, preferences, kit))
-                .children(seed_actors_button(
-                    state,
-                    preferences,
-                    kit,
-                    WORKSTATION_CONNECTION_TOGGLE,
-                ))
-                .child(power)
-                .child(workstation_chevron(
-                    CONNECT_CHEVRON,
-                    kit.glyph.chevron_up,
-                    kit,
-                )),
-            Transition::offset(0.0, 12.0),
-            "Backend and actor actions",
-        )
-    };
-    options
+    let distributed = !state.is_local_backend();
+    rune::col()
         .key("workstation-connection-options")
         .role("group")
-        .label(label)
+        .label(if distributed {
+            "Backend and actor actions"
+        } else {
+            "Embedded backend actions"
+        })
+        .pin(Some(0.0), None, None, Some(WORKSTATION_AVATAR_SIZE))
+        .pb(WORKSTATION_ACTION_GAP)
+        .items_center()
         .gap(WORKSTATION_ACTION_GAP)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
         .transition(crate::app::surface_transition(
             preferences.reduced_motion,
-            offset.combined(Transition::opacity()),
+            Transition::offset(0.0, 12.0).combined(Transition::opacity()),
+        ))
+        .children(distributed.then(|| distributed_connection_button(state, preferences, kit)))
+        .children(
+            distributed
+                .then(|| seed_actors_button(state, preferences, kit, WORKSTATION_CONNECTION_TOGGLE))
+                .flatten(),
+        )
+        .child(power)
+        .child(workstation_chevron(
+            CONNECT_CHEVRON,
+            kit.glyph.chevron_up,
+            kit,
         ))
 }
 
@@ -1565,7 +1542,7 @@ fn embedded_folder_options(state: &State, preferences: ViewPreferences, kit: &Ki
         ))
 }
 
-fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn workstation_folder_options(preferences: ViewPreferences, kit: &Kit) -> El {
     rune::row()
         .key("workstation-folder-options")
         .role("group")
@@ -1582,12 +1559,6 @@ fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: 
             &icons::CHEVRON_RIGHT,
             kit,
         ))
-        .children(
-            state
-                .connection_profiles
-                .embedded_target_selected
-                .then(|| workstation_connection_control(state, preferences, kit)),
-        )
         .child(choose_workstation_folder_button(preferences, kit))
 }
 
@@ -3231,13 +3202,6 @@ mod tests {
                 let mut clock = 3.0 / 60.0;
                 let size = (640.0, 480.0);
                 let connect_key = super::WORKSTATION_CONNECTION_TOGGLE;
-                assert!(runtime.find(connect_key).is_none());
-                click_within(
-                    &mut runtime,
-                    super::WORKSTATION_FOLDER_TOGGLE,
-                    size,
-                    &mut clock,
-                );
                 assert!(runtime.find(super::CONNECT_CHEVRON).is_none());
                 let collapsed_connect = runtime.presented(connect_key).expect("Connect avatar").0;
                 click_within(&mut runtime, connect_key, size, &mut clock);

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workstation shell and settings composition</title>
-<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks under a shield-check icon and status dot. Each check has a leading service icon and a row action. The Workstation avatar stays fixed at the bottom left as checks scroll under it. In Embedded mode, Workstation opens Choose folder upward with an up chevron at the bottom of the stack. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. A right chevron separates Workstation from Connect after a folder is selected. Connect shows overall health and opens a right chevron followed by Stop Embedded while connected or Start Embedded while offline. Escape closes the innermost group and restores focus to its trigger. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
+<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks under a shield-check icon and status dot. Each check has a leading service icon and a row action. The Workstation avatar stays fixed at the bottom left as checks scroll under it. In Embedded mode, Workstation opens Choose folder upward. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. After selecting a folder, the separate Connect avatar stays fixed at the bottom right. It shows overall health and opens the Embedded power action above an up chevron. Opening either group closes the other. Escape closes the open group and restores focus to its avatar. In the view shown, Connect is open to Stop Embedded and Workstation is collapsed. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1.2px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.small{font-size:13px;fill:#666}.node{fill:#fff;stroke:#aaa;stroke-width:1}.focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}.lane{fill:#fafafa;stroke:#ddd;stroke-width:1}.pill{fill:#f4f4f4;stroke:#ccc;stroke-width:1}</style>
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
@@ -38,31 +38,21 @@
 <circle cx="813" cy="278" r="2.5" fill="#444"/>
 <text x="302" y="325" class="small">Select a check for details or use its action icon</text>
 </g>
-<circle cx="304" cy="486" r="19" class="node"/>
-<path d="M297 492a4.5 4.5 0 0 1-.5-9 6 6 0 0 1 11.5-1 5 5 0 0 1 3 9.8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
-<text x="332" y="491" class="small">Distributed setup</text>
-<circle cx="304" cy="530" r="19" class="node"/>
-<path d="M296 525h6l2 2h8v9h-16Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
-<text x="332" y="535" class="small">Choose folder</text>
-<circle cx="304" cy="574" r="19" class="node" stroke-dasharray="3 2"/>
-<path d="M304 582v-8m0 2c-5 0-8-3-8-8 5 0 8 3 8 8Zm0 0c5 0 8-3 8-8-5 0-8 3-8 8Z" fill="none" stroke="#555" stroke-width="1.4" stroke-linejoin="round"/>
-<text x="332" y="579" class="small">Seed actors when the catalog needs data</text>
-<path d="M299 602l5-5 5 5" fill="none" stroke="#555" stroke-width="1.5"/>
+<text x="282" y="542" class="small">Workstation opens Choose folder upward</text>
+<text x="282" y="561" class="small">and shows available cloud and seed actions.</text>
 <circle cx="304" cy="624" r="19" fill="#f3faff" stroke="#6692b4"/>
 <rect x="296" y="616" width="16" height="11" rx="2" fill="none" stroke="#25628f" stroke-width="1.4"/>
 <path d="M304 627v4m-4 0h8" fill="none" stroke="#25628f" stroke-width="1.4"/>
-<path d="M328 619l5 5-5 5" fill="none" stroke="#555" stroke-width="1.5"/>
-<circle cx="360" cy="624" r="19" fill="#f1faf5" stroke="#6c9c87"/>
-<path d="M357 616v5m6-5v5m-9 0h12v2a6 6 0 0 1-12 0v-2Zm6 8v3" fill="none" stroke="#287b60" stroke-width="1.4"/>
-<path d="M387 619l5 5-5 5" fill="none" stroke="#555" stroke-width="1.5"/>
-<circle cx="426" cy="624" r="19" fill="#fff4f3" stroke="#a84043"/>
-<path d="M426 614v8m-5-5a7 7 0 1 0 10 0" fill="none" stroke="#a84043" stroke-width="1.5" stroke-linecap="round"/>
 <text x="304" y="654" class="small" text-anchor="middle">Workstation</text>
-<text x="364" y="654" class="small" text-anchor="middle">Connect</text>
-<text x="426" y="596" class="small" text-anchor="middle">Stop Embedded</text>
-<text x="516" y="607" class="small">Offline, Choose folder stays above Workstation.</text>
-<text x="516" y="626" class="small">Connect opens Start Embedded to the right.</text>
-<text x="716" y="654" class="zone">EMBEDDED CONNECTED</text>
+<circle cx="900" cy="562" r="19" fill="#fff4f3" stroke="#a84043"/>
+<path d="M900 552v8m-5-5a7 7 0 1 0 10 0" fill="none" stroke="#a84043" stroke-width="1.5" stroke-linecap="round"/>
+<text x="872" y="566" class="small" text-anchor="end">Stop Embedded</text>
+<path d="M895 602l5-5 5 5" fill="none" stroke="#555" stroke-width="1.5"/>
+<circle cx="900" cy="624" r="19" fill="#f1faf5" stroke="#6c9c87"/>
+<path d="M897 616v5m6-5v5m-9 0h12v2a6 6 0 0 1-12 0v-2Zm6 8v3" fill="none" stroke="#287b60" stroke-width="1.4"/>
+<text x="900" y="654" class="small" text-anchor="middle">Connect</text>
+<text x="872" y="603" class="small" text-anchor="end">When offline, Start Embedded opens above Connect.</text>
+<text x="540" y="654" class="zone">EMBEDDED CONNECTED · CONNECT OPEN</text>
 <text x="966" y="129" class="zone">OPTIONAL RIGHT PANEL</text>
 <rect x="958" y="144" width="194" height="280" rx="6" class="lane"/>
 <text x="974" y="178" class="label">Overview</text>

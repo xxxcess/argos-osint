@@ -480,10 +480,12 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             let satin_alpha = alpha(&satin, avatar);
             assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
             assert_eq!(alpha(&matte, avatar), 1.0);
+            let connect = crate::views::WORKSTATION_CONNECTION_TOGGLE;
+            let satin_alpha = alpha(&satin, connect);
+            assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
+            assert_eq!(alpha(&matte, connect), 1.0);
             for runtime in [&mut satin, &mut matte] {
-                assert!(runtime
-                    .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
-                    .is_none());
+                assert!(runtime.find("workstation-connection-options").is_none());
                 runtime.set_system_reduced_motion(true);
                 let (x, y) = runtime
                     .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
@@ -492,6 +494,7 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
                 runtime.pointer_up(x, y);
                 runtime.frame(0.25);
                 assert!(runtime.find("workstation-folder-options").is_some());
+                assert!(runtime.find("workstation-connection-options").is_none());
                 assert!(!runtime
                     .accessibility_json()
                     .to_string()

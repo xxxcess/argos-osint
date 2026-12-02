@@ -542,31 +542,27 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     );
     let mut frame = 24;
     assert!(runtime.find(OPTIONS).is_none());
-    assert!(runtime.find(CONNECT).is_none());
+    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
+    assert_eq!(connect.expanded, Some(false));
+    assert_eq!(connect.rect[1], compact.rect[1]);
+    assert!(connect.rect[0] > compact.rect[0] + compact.rect[2]);
     press_status_check(&mut runtime, &mut frame);
     let options = assert_status_check_fully_visible(&runtime, OPTIONS);
     assert!(options.rect[0] > compact.rect[0] + compact.rect[2]);
     let chevron = assert_status_check_fully_visible(&runtime, CHEVRON);
-    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
-    for action in [&connect, &choose] {
-        assert!(action.path.starts_with(&options.path));
-        assert_eq!(action.role, "button");
-        assert_eq!(action.help, action.label);
-        assert_eq!((action.rect[2], action.rect[3]), (44.0, 44.0));
-        assert_eq!(action.rect[1], compact.rect[1]);
-    }
-    assert!(connect.focus_visible);
-    assert!(connect
-        .label
-        .as_deref()
-        .is_some_and(|label| label.starts_with("Connect · ")));
+    assert!(choose.path.starts_with(&options.path));
+    assert_eq!(choose.role, "button");
+    assert_eq!(choose.help, choose.label);
+    assert_eq!((choose.rect[2], choose.rect[3]), (44.0, 44.0));
+    assert_eq!(choose.rect[1], compact.rect[1]);
+    assert!(choose.focus_visible);
     assert_eq!(choose.label.as_deref(), Some("Choose folder"));
     assert!(chevron.path.starts_with(&options.path));
     assert!(!chevron.focusable);
     assert!(compact.rect[0] + compact.rect[2] <= chevron.rect[0]);
-    assert!(chevron.rect[0] + chevron.rect[2] <= connect.rect[0]);
-    assert!(connect.rect[0] + connect.rect[2] <= choose.rect[0]);
+    assert!(chevron.rect[0] + chevron.rect[2] <= choose.rect[0]);
+    assert_eq!(status_check_element(&runtime, CONNECT).rect, connect.rect);
     assert!(!runtime.accessibility_json().to_string().contains(CHEVRON));
     assert!(runtime.find("workstation-folder-add").is_none());
     let expanded = status_check_element(&runtime, WORKSTATION);
@@ -620,6 +616,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
     const FOLDER: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
     const FOLDER_GROUP: &str = "workstation-folder-controls";
     const FOLDER_OPTIONS: &str = "workstation-folder-options";
+    const CHOOSE: &str = "workstation-folder-choose";
     const CLOUD: &str = crate::views::CONNECT_DISTRIBUTED;
     const POWER: &str = "workstation-connection-embedded";
     const SEED: &str = "workstation-connection-seed";
@@ -677,19 +674,27 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
         let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
         let folder = assert_status_check_fully_visible(&runtime, FOLDER);
+        let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
         assert!(controls.path.starts_with(&strip.path));
         assert!(folder_group.path.starts_with(&controls.path));
         assert!(folder.path.starts_with(&folder_group.path));
+        assert!(!avatar.path.starts_with(&folder_group.path));
         assert_eq!((folder.rect[2], folder.rect[3]), (44.0, 44.0));
+        assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
         assert_eq!(folder.role, "button");
+        assert_eq!(avatar.role, "button");
         assert_eq!(folder.expanded, Some(false));
+        assert_eq!(avatar.expanded, Some(false));
         assert!(runtime.find(FOLDER_OPTIONS).is_none());
-        assert!(runtime.find(CONNECTION).is_none());
-        let [left, top, _, height] = status_check_element(&runtime, "page-content").rect;
+        assert!(runtime.find(OPTIONS).is_none());
+        let [left, top, width, height] = status_check_element(&runtime, "page-content").rect;
         let left_gap = folder.rect[0] - left;
         let bottom_gap = top + height - folder.rect[1] - folder.rect[3];
+        let right_gap = left + width - avatar.rect[0] - avatar.rect[2];
         assert!((0.0..=36.0).contains(&left_gap));
         assert!((0.0..=36.0).contains(&bottom_gap));
+        assert_eq!(right_gap, left_gap);
+        assert_eq!(avatar.rect[1], folder.rect[1]);
         assert_eq!(controls.fill.a, 0.0);
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
@@ -698,23 +703,21 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
 
         let mut frame = 12;
         focus_status_check(&mut runtime, FOLDER, &mut frame);
         press_status_check(&mut runtime, &mut frame);
-        let horizontal = assert_status_check_fully_visible(&runtime, FOLDER_OPTIONS);
+        let folder_options = assert_status_check_fully_visible(&runtime, FOLDER_OPTIONS);
         let expanded_controls = assert_status_check_fully_visible(&runtime, ACTIONS);
         assert_eq!(expanded_controls.fill.a, 0.0);
-        let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
-        assert!(avatar.path.starts_with(&horizontal.path));
-        assert!(folder.rect[0] + folder.rect[2] <= avatar.rect[0]);
-        assert_eq!(avatar.rect[1], folder.rect[1]);
-        assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
-        assert_eq!(avatar.expanded, Some(false));
-        assert!(avatar.focus_visible);
+        assert_eq!(folder_options.fill.a, 0.0);
+        assert!(status_check_element(&runtime, CHOOSE).focus_visible);
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
         assert!(runtime.find(OPTIONS).is_none());
 
+        focus_status_check(&mut runtime, CONNECTION, &mut frame);
         press_status_check(&mut runtime, &mut frame);
         let options = assert_status_check_fully_visible(&runtime, OPTIONS);
         assert_eq!(options.fill.a, 0.0);
@@ -723,14 +726,8 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert_eq!(expanded_avatar.rect, avatar.rect);
         assert_eq!(expanded_avatar.expanded, Some(true));
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
-        assert_eq!(
-            status_check_element(&runtime, FOLDER_OPTIONS).rect,
-            horizontal.rect
-        );
-        assert_eq!(
-            status_check_element(&runtime, ACTIONS).rect,
-            expanded_controls.rect
-        );
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
+        assert_eq!(status_check_element(&runtime, FOLDER).expanded, Some(false));
         let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
         let power = assert_status_check_fully_visible(&runtime, POWER);
         for action in [&cloud, &power] {
@@ -742,6 +739,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let connect_label = Some("Connect to a Distributed backend");
         assert_eq!(cloud.label.as_deref(), connect_label);
         assert_eq!(cloud.help.as_deref(), connect_label);
+        assert!(cloud.focus_visible);
         assert_eq!(power.label.as_deref(), Some("Start Embedded"));
         assert!(cloud.rect[1] + cloud.rect[3] <= power.rect[1]);
         assert!(power.rect[1] + power.rect[3] <= avatar.rect[1]);
@@ -766,19 +764,21 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.key(escape());
         tick_status_checks(&mut runtime, &mut frame);
         assert!(runtime.find(OPTIONS).is_none());
-        assert_eq!(
-            status_check_element(&runtime, FOLDER_OPTIONS).rect,
-            horizontal.rect
-        );
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
         let collapsed_avatar = status_check_element(&runtime, CONNECTION);
         assert_eq!(collapsed_avatar.rect, avatar.rect);
         assert_eq!(collapsed_avatar.expanded, Some(false));
         assert!(collapsed_avatar.focus_visible);
 
+        press_status_check(&mut runtime, &mut frame);
+        focus_status_check(&mut runtime, FOLDER, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find(OPTIONS).is_none());
+        assert!(status_check_element(&runtime, CHOOSE).focus_visible);
         runtime.key(escape());
         tick_status_checks(&mut runtime, &mut frame);
         assert!(runtime.find(FOLDER_OPTIONS).is_none());
-        assert!(runtime.find(CONNECTION).is_none());
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
         let collapsed_folder = status_check_element(&runtime, FOLDER);
         assert_eq!(collapsed_folder.rect, folder.rect);
         assert_eq!(collapsed_folder.expanded, Some(false));
@@ -874,25 +874,21 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     let mut frame = 0;
     focus_status_check(&mut runtime, WORKSTATION, &mut frame);
     let workstation = assert_status_check_fully_visible(&runtime, WORKSTATION);
+    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     assert!(runtime.find(FOLDER_OPTIONS).is_none());
-    assert!(runtime.find(CONNECT).is_none());
+    assert!(runtime.find(CONNECTION_OPTIONS).is_none());
     assert!(runtime.find(WORKSTATION_CONNECT_CHEVRON).is_none());
+    assert_eq!(connect.rect[1], workstation.rect[1]);
+    assert!(workstation.rect[0] + workstation.rect[2] <= connect.rect[0]);
 
     press_status_check(&mut runtime, &mut frame);
-    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
     let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
     let seed = assert_status_check_fully_visible(&runtime, SEED);
     let folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
-    let connect_chevron = assert_status_check_fully_visible(&runtime, WORKSTATION_CONNECT_CHEVRON);
     let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
-    let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
-    assert!(connect.focus_visible);
-    assert!(workstation.rect[0] + workstation.rect[2] <= connect_chevron.rect[0]);
-    assert!(connect_chevron.rect[0] + connect_chevron.rect[2] <= connect.rect[0]);
-    assert_eq!(center_y(connect_chevron.rect), center_y(connect.rect));
-    assert!(!connect_chevron.focusable);
-    assert_eq!(connect.rect[1], workstation.rect[1]);
+    assert!(choose.focus_visible);
+    assert!(runtime.find(WORKSTATION_CONNECT_CHEVRON).is_none());
     for action in [&cloud, &choose, &seed, &folder_chevron] {
         assert_eq!(center_x(action.rect), center_x(workstation.rect));
     }
@@ -903,28 +899,28 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert!(!folder_chevron.focusable);
     assert!(runtime.find(CONNECTION_OPTIONS).is_none());
 
+    focus_status_check(&mut runtime, CONNECT, &mut frame);
     press_status_check(&mut runtime, &mut frame);
     let connection_chevron = assert_status_check_fully_visible(&runtime, CONNECTION_CHEVRON);
     let power = assert_status_check_fully_visible(&runtime, POWER);
     assert_eq!(power.label.as_deref(), Some("Stop Embedded"));
     assert!(power.focus_visible);
-    assert!(connect.rect[0] + connect.rect[2] <= connection_chevron.rect[0]);
-    assert!(connection_chevron.rect[0] + connection_chevron.rect[2] <= power.rect[0]);
+    assert!(power.rect[1] + power.rect[3] <= connection_chevron.rect[1]);
+    assert!(connection_chevron.rect[1] + connection_chevron.rect[3] <= connect.rect[1]);
     for action in [&connection_chevron, &power] {
-        assert_eq!(center_y(action.rect), center_y(connect.rect));
+        assert_eq!(center_x(action.rect), center_x(connect.rect));
     }
     assert!(!connection_chevron.focusable);
     let tree = runtime.accessibility_json().to_string();
-    assert!(!tree.contains(FOLDER_CHEVRON));
-    assert!(!tree.contains(WORKSTATION_CONNECT_CHEVRON));
     assert!(!tree.contains(CONNECTION_CHEVRON));
     assert_eq!(
         status_check_element(&runtime, WORKSTATION).rect,
         workstation.rect
     );
-    assert_eq!(status_check_element(&runtime, CLOUD).rect, cloud.rect);
-    assert_eq!(status_check_element(&runtime, CHOOSE).rect, choose.rect);
-    assert_eq!(status_check_element(&runtime, SEED).rect, seed.rect);
+    assert!(runtime.find(FOLDER_OPTIONS).is_none());
+    assert!(runtime.find(CLOUD).is_none());
+    assert!(runtime.find(CHOOSE).is_none());
+    assert!(runtime.find(SEED).is_none());
     let [x, y, width, height] = power.rect;
     let (x, y) = (x + width / 2.0, y + height / 2.0);
     runtime.pointer_down(x, y);
@@ -968,18 +964,11 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert!(!runtime.state.startup.active());
     let stopped_workstation = assert_status_check_fully_visible(&runtime, WORKSTATION);
     let stopped_connect = assert_status_check_fully_visible(&runtime, CONNECT);
-    let stopped_choose = assert_status_check_fully_visible(&runtime, CHOOSE);
-    let stopped_folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
     assert_eq!(stopped_workstation.rect, workstation.rect);
     assert_eq!(stopped_connect.rect, connect.rect);
-    assert_eq!(
-        assert_status_check_fully_visible(&runtime, WORKSTATION_CONNECT_CHEVRON).rect,
-        connect_chevron.rect
-    );
-    assert_eq!(stopped_folder_chevron.rect, folder_chevron.rect);
     assert!(stopped_connect.focus_visible);
-    assert_eq!(center_x(stopped_choose.rect), center_x(workstation.rect));
-    assert!(stopped_choose.rect[1] + stopped_choose.rect[3] <= stopped_folder_chevron.rect[1]);
+    assert!(runtime.find(FOLDER_OPTIONS).is_none());
+    assert!(runtime.find(CONNECTION_OPTIONS).is_none());
     assert!(runtime.find(CLOUD).is_none());
     assert!(runtime.find(POWER).is_none());
     assert!(runtime.find("inbox-toggle").is_none());

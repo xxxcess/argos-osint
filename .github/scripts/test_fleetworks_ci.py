@@ -55,6 +55,38 @@ class DepotNativeWorkflowTests(unittest.TestCase):
                 self.assertIn('--inbox-pack-digests "$pack/digests.json"', workflow)
 
 
+class MacOSPreviewTests(unittest.TestCase):
+    def test_preview_pins_the_dispatched_branch_when_no_pr_is_given(self):
+        head = "a" * 40
+        with patch.object(ci, "github_json") as api:
+            self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/topic", "", head, head), head)
+            api.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "candidate branch"):
+            ci.macos_preview("owner/repo", "refs/heads/launcher", "", head, "b" * 40)
+
+    def test_preview_accepts_current_nightly_pr_before_its_ci_has_run(self):
+        head = "a" * 40
+        pr = {"state": "open", "head": {"sha": head, "repo": {"full_name": "owner/repo"}},
+              "base": {"ref": "nightly"}}
+        with patch.object(ci, "github_json", return_value=pr) as api:
+            self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40), head)
+            api.assert_called_once_with("repos/owner/repo/pulls/82")
+
+    def test_preview_rejects_stale_forked_closed_and_non_nightly_prs(self):
+        head = "a" * 40
+        for state, current, repo, base in (
+            ("open", "b" * 40, "owner/repo", "nightly"),
+            ("open", head, "fork/repo", "nightly"),
+            ("closed", head, "owner/repo", "nightly"),
+            ("open", head, "owner/repo", "main"),
+        ):
+            pr = {"state": state, "head": {"sha": current, "repo": {"full_name": repo}},
+                  "base": {"ref": base}}
+            with self.subTest(pr=pr), patch.object(ci, "github_json", return_value=pr):
+                with self.assertRaisesRegex(ValueError, "current head"):
+                    ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
+
+
 class VerificationPassTests(unittest.TestCase):
     def scopes(self, *paths):
         with patch.object(planner, "git_paths", return_value=[*paths, ""]):

@@ -319,6 +319,27 @@ def promote(repository, branch, number, head, revision, standard_base, component
     return base, destination["ref"], latest["id"]
 
 
+def macos_preview(repository, branch, number, head, revision):
+    """Pin a branch or an open same-repository nightly PR without reading CI status."""
+    if not branch.startswith("refs/heads/") or not exact_revision(head):
+        raise ValueError("Early macOS packages require a branch dispatch and an exact head SHA")
+    if not number:
+        if head != revision:
+            raise ValueError("Without a PR number, dispatch the candidate branch at its exact head")
+        return head
+    if not re.fullmatch(r"[1-9][0-9]{0,8}", number):
+        raise ValueError("Early macOS packages require a valid pull request number")
+    pr = github_json(f"repos/{repository}/pulls/{number}")
+    if (
+        pr["state"] != "open"
+        or (pr["head"].get("repo") or {}).get("full_name") != repository
+        or pr["head"]["sha"] != head
+        or pr["base"]["ref"] != "nightly"
+    ):
+        raise ValueError("Early macOS packages require the current head of an open same-repository nightly PR")
+    return head
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -330,6 +351,8 @@ def main():
     promote_parser.add_argument("--output", required=True, type=Path)
     providers_parser = commands.add_parser("providers")
     providers_parser.add_argument("--output", required=True, type=Path)
+    preview_parser = commands.add_parser("macos-preview")
+    preview_parser.add_argument("--output", required=True, type=Path)
     select_parser = commands.add_parser("select")
     select_parser.add_argument("--stage", choices=("first", "second", "standard"), required=True)
     select_parser.add_argument("--plan", required=True, type=Path)
@@ -357,6 +380,16 @@ def main():
             print(f"base_ref={base_ref}", file=output)
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             print(f"Second pass follows successful first-pass run {first_run}.", file=summary)
+    elif args.command == "macos-preview":
+        try:
+            head = macos_preview(
+                os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["PR_NUMBER"],
+                os.environ["EXPECTED_HEAD"], os.environ["GITHUB_SHA"],
+            )
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from error
+        with args.output.open("a", encoding="utf-8") as output:
+            print(f"head={head}", file=output)
     elif args.command == "providers":
         try:
             automatic, selected = build_providers(os.environ["REPOSITORY_CI_PROVIDER"],

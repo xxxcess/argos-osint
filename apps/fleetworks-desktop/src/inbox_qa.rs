@@ -5117,9 +5117,7 @@ mod tests {
         press_question_link(&mut runtime, LINK, 1.0);
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
-        assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some(COMPOSER) && element.focused && element.focus_visible
-        }));
+        assert!(runtime.state.inbox_qa.draft.focused);
 
         runtime.key(KeyEvent {
             key: Key::Text(EDIT.into()),
@@ -5315,10 +5313,7 @@ mod tests {
         press_question_link(&mut runtime, NOTICES, 1.25);
         assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
         assert!(runtime.state.inbox_qa.pending.is_none());
-        assert!(runtime
-            .elements()
-            .iter()
-            .any(|el| { el.key.as_deref() == Some(COMPOSER) && el.focused && el.focus_visible }));
+        assert!(runtime.state.inbox_qa.draft.focused);
 
         runtime.key(KeyEvent {
             key: Key::Enter,

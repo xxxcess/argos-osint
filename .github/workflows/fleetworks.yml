@@ -16,7 +16,7 @@ on:
         options: [standard, second]
         default: standard
       pr:
-        description: Open pull request number for second pass
+        description: Open pull request number for second pass or early Mac packages
         type: string
       mode:
         description: Run every hosted check or compare an exact base
@@ -30,9 +30,9 @@ on:
         description: Expected checked-out commit for an exact dispatch
         type: string
       components:
-        description: Standard dispatch component selection
+        description: Standard dispatch component selection (macos starts early Mac package verification)
         type: choice
-        options: [auto, native, backend, all]
+        options: [auto, native, backend, all, macos]
         default: auto
       image_builder:
         description: Use the repository CI provider, or override image builds for this exact-head dispatch
@@ -63,7 +63,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos') && format('decision-qualification-{0}', inputs.decision_qualification) || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || inputs.stage || 'standard' }}
+  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos') && format('decision-qualification-{0}', inputs.decision_qualification) || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -101,9 +101,64 @@ jobs:
     secrets:
       depot-ci-token: ${{ secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN }}
 
+  macos_preview_scope:
+    name: Verify the early Mac source
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
+      inputs.components == 'macos' && !inputs.depot_linux_native_pilot &&
+      (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none') &&
+      (inputs.decision_qualification == '' || inputs.decision_qualification == 'none')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.source.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          lfs: false
+      - name: Pin the candidate independently of the Linux first pass
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          STANDARD_BASE: ${{ inputs.base }}
+          IMAGE_BUILDER: ${{ inputs.image_builder }}
+          EMBEDDED_IMAGE: ${{ inputs.native_embedded_image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$STANDARD_BASE" || "$IMAGE_BUILDER" != auto || "$EMBEDDED_IMAGE" == true ]]; then
+            echo '::error::Early Mac packages accept an exact head and an optional nightly PR number'
+            exit 1
+          fi
+          python3 .github/scripts/fleetworks_ci.py macos-preview --output "$GITHUB_OUTPUT"
+
+  macos_preview:
+    name: Early Mac package / ${{ matrix.target }}
+    needs: macos_preview_scope
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    uses: ./.github/workflows/fleetworks-native.yml
+    with:
+      expected-head: ${{ needs.macos_preview_scope.outputs.head }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.runner }}
+      inbox-qa: true
+
   scope:
     name: Select verification scopes
-    if: ${{ !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos'))) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -715,7 +770,7 @@ jobs:
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_packs, inbox_qa_embedded]
-    if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -930,7 +985,7 @@ jobs:
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, release_images, release_images_nightly]
-    if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
@@ -1023,7 +1078,7 @@ jobs:
   required:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && !(github.event_name == 'workflow_dispatch' && (inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none') || (inputs.decision_qualification == 'linux' || inputs.decision_qualification == 'macos')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check and publication

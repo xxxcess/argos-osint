@@ -146,6 +146,26 @@ pub fn embedded_status_checks(state: &mut State) {
     }
 }
 
+pub fn workstation_health_pages(state: &mut State) {
+    embedded_status_checks(state);
+    if let Load::Ready(readiness) = &mut state.readiness {
+        readiness.checks.extend([
+            check(
+                ReadinessCheckId::Datastore,
+                ReadinessState::Ready,
+                "storage_observed",
+                "The Embedded datastore responded to its readiness check.",
+            ),
+            check(
+                ReadinessCheckId::Registration,
+                ReadinessState::Ready,
+                "registration_current",
+                "The current workstation registration was observed.",
+            ),
+        ]);
+    }
+}
+
 pub fn connecting(state: &mut State) {
     state.page = Page::Workstation;
     state.connection.status = ConnectionStatus::Connecting;

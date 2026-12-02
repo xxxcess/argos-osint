@@ -1137,7 +1137,7 @@ mod native {
     }
 
     fn workstation_status(state: &mut State) {
-        readiness_scenes::embedded_status_checks(state);
+        readiness_scenes::workstation_health_pages(state);
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
             cpu_percent: Some(18.0),
             memory_percent: Some(0.0),

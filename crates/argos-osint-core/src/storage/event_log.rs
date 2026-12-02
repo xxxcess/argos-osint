@@ -230,6 +230,11 @@ pub async fn record_event(db: &Surreal<Any>, event: &NewEvent) -> Result<String>
         let key = key.clone();
         async move {
             let mut content = content;
+            if !content.job_id.is_empty()
+                && !super::jobs::allow_log_append_in(&tx, &content.job_id).await?
+            {
+                return Ok(());
+            }
             content.seq = next_seq(&tx).await?;
             run(
                 &tx,
@@ -315,6 +320,8 @@ pub async fn list_events(
             .bind(("text", filter.text.replace('%', "")))
             .bind(("limit", limit.max(1) as i64)).await?.check()?;
         let job_events: Vec<JobLog> = r.take(0)?;
+        let published: std::collections::HashSet<_> =
+            rows.iter().map(|row| row.id.clone()).collect();
         for e in job_events {
             if filter
                 .min_severity
@@ -323,22 +330,10 @@ pub async fn list_events(
             {
                 continue;
             }
-            rows.push(EventRow {
-                id: format!("job-event:{}", e.key),
-                seq: 0,
-                ts: e.ts,
-                severity: e.severity,
-                app: e.app,
-                event_type: e.event_type,
-                message: redact(&e.message),
-                details: String::new(),
-                job_id: e.job_id,
-                task_id: String::new(),
-                attempt_id: String::new(),
-                run_id: String::new(),
-                resource_ref: String::new(),
-                correlation_id: String::new(),
-            });
+            let row = EventRow::from(e);
+            if !published.contains(&row.id) {
+                rows.push(row);
+            }
         }
         rows.sort_by(|a, b| (&b.ts, b.seq, &b.id).cmp(&(&a.ts, a.seq, &a.id)));
         rows.truncate(limit.max(1));
@@ -355,6 +350,52 @@ struct JobLog {
     event_type: String,
     message: String,
     job_id: String,
+}
+
+impl From<JobLog> for EventRow {
+    fn from(log: JobLog) -> Self {
+        Self {
+            id: format!("job-event:{}", log.key),
+            seq: 0,
+            ts: log.ts,
+            severity: log.severity,
+            app: log.app,
+            event_type: log.event_type,
+            message: redact(&log.message),
+            details: String::new(),
+            job_id: log.job_id,
+            task_id: String::new(),
+            attempt_id: String::new(),
+            run_id: String::new(),
+            resource_ref: String::new(),
+            correlation_id: String::new(),
+        }
+    }
+}
+
+/// Publish a committed lifecycle observation through the configured Jobs log owner.
+/// Its original ID, timestamp and content make delivery safe to retry.
+pub(super) async fn publish_job_transition(
+    db: &Surreal<Any>,
+    job_id: &str,
+    key: &str,
+) -> Result<()> {
+    if !jobs_client::configured() {
+        return Ok(());
+    }
+    let mut response = db
+        .query(
+            "SELECT record::id(id) AS key, <string>ts AS ts, severity, app, event_type, message, job_id
+             FROM ONLY $event WHERE job_id = $job",
+        )
+        .bind(("event", rid("job_event", key)))
+        .bind(("job", job_id.to_owned()))
+        .await?
+        .check()?;
+    if let Some(log) = response.take::<Option<JobLog>>(0)? {
+        jobs_client::execute(LogCommand::Append { event: log.into() }).await?;
+    }
+    Ok(())
 }
 
 /// The job id and every descendant job id (breadth-first over

@@ -80,6 +80,12 @@ pub struct Pairing {
     local_review_announced: VecDeque<String>,
 }
 impl Pairing {
+    pub(crate) fn saved_startup_origin(&self) -> Option<&str> {
+        self.saved_startup_origin
+            .as_ref()
+            .map(|(origin, _)| origin.as_str())
+    }
+
     fn record_local_review_announcement(&mut self, pairing_id: &str) -> bool {
         if self
             .local_review_announced
@@ -365,7 +371,13 @@ impl State {
     /// Preload only the saved pairing origin from local settings. Startup never
     /// dispatches a connection or pairing request before the user explicitly clicks Connect.
     pub(crate) fn initialize_pairing_connection(&mut self) {
-        if self.fixture || self.pairing.startup_loaded || !self.uses_native_pairing() {
+        // The connection and pairing catalogs share the settings lock.
+        if self.fixture
+            || self.pairing.startup_loaded
+            || self.pairing.request.is_some()
+            || self.connection_profiles.busy
+            || !self.uses_native_pairing()
+        {
             return;
         }
         let (Some(services), Some(container)) = (&self.services, &self.workspaces.container) else {
@@ -427,7 +439,7 @@ impl State {
             self.pairing.paused = true;
             self.connection.epoch = self.connection.epoch.wrapping_add(1);
             self.connection.status = ConnectionStatus::Disconnected;
-        } else if focused && self.pairing.paused && self.setup_gateway {
+        } else if focused && self.pairing.paused && self.connection_setup_active() {
             self.pairing.paused = false;
             self.resume_paused_pairing();
         }

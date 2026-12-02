@@ -30,7 +30,8 @@ class NativeEmbeddedImageTests(unittest.TestCase):
             self.assertTrue(options["require_clean"])
             bundle = destination / bundle_name
             bundle.mkdir()
-            return bundle, {"companion": {"name": "argos-api-host"}}
+            return bundle, {"companion": {"name": "argos-api-host"},
+                            "inbox_qa_pack": {"model_target": "gpt2-small"}}
 
         def build(command, *, cwd, **options):
             self.assertEqual({path.name for path in cwd.iterdir()}, {bundle_name, image.BAKEFILE, image.DOCKERFILE})
@@ -58,6 +59,16 @@ class NativeEmbeddedImageTests(unittest.TestCase):
              patch.object(image, "extract_native", return_value=(Path("bundle"), {})), \
              patch.object(image.subprocess, "run") as run:
             with self.assertRaisesRegex(ValueError, "verified bundled companion"):
+                image.package(self.args())
+        run.assert_not_called()
+
+    def test_packless_legacy_embedded_bundle_is_rejected_before_build(self):
+        manifest = {"companion": {"name": "argos-api-host"}}
+        with patch.object(image, "verify_daemon", return_value="linux/amd64"), \
+             patch.object(image, "locked_rune_revision", return_value="c" * 40), \
+             patch.object(image, "extract_native", return_value=(Path("bundle"), manifest)), \
+             patch.object(image.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "verified bundled Assistant support"):
                 image.package(self.args())
         run.assert_not_called()
 

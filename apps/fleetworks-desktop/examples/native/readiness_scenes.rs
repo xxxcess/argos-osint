@@ -2,6 +2,7 @@
 //! page. No scene submits work, reads the user's home or performs inference.
 
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::ReadinessAction;
 use fleetworks_contracts::readiness::ReadinessActionId;
 use fleetworks_contracts::readiness::ReadinessCheck;
@@ -12,6 +13,8 @@ use fleetworks_desktop::app::Load;
 use fleetworks_desktop::connection::ConnectionStatus;
 use fleetworks_desktop::Page;
 use fleetworks_desktop::State;
+use fleetworks_workstation::native::BackendKind;
+use rune::TextEdit;
 
 const OBSERVED: &str = "2026-01-01T00:00:00Z";
 
@@ -116,6 +119,31 @@ pub fn mixed_status_checks(state: &mut State) {
     }
 }
 
+pub fn embedded_status_checks(state: &mut State) {
+    mixed_status_checks(state);
+    state.backend_kind = BackendKind::Local;
+    state.connection.origin = TextEdit::new("local://embedded");
+    if let Load::Ready(readiness) = &mut state.readiness {
+        readiness
+            .checks
+            .retain(|check| !check.id.requires_distributed_backend());
+        readiness.checks.extend([
+            check(
+                ReadinessCheckId::Jobs,
+                ReadinessState::NotApplicable,
+                "distributed_service_only",
+                "Embedded handles jobs in process.",
+            ),
+            check(
+                ReadinessCheckId::Control,
+                ReadinessState::Unknown,
+                "owner_not_configured",
+                "This older companion has no separate control service.",
+            ),
+        ]);
+    }
+}
+
 pub fn connecting(state: &mut State) {
     state.page = Page::Workstation;
     state.connection.status = ConnectionStatus::Connecting;
@@ -207,6 +235,69 @@ pub fn partial_seed_progress(state: &mut State) {
         if let Load::Ready(jobs) = &mut state.backend.jobs {
             jobs.rows = vec![detail.job.clone()];
         }
+    }
+}
+
+pub fn running_seed_progress(state: &mut State) {
+    seed_progress(state, "running", "actor_seed_in_progress");
+}
+
+pub fn paused_seed_progress(state: &mut State) {
+    seed_progress(state, "paused", "actor_seed_paused");
+}
+
+fn seed_progress(state: &mut State, phase: &str, disabled_reason: &str) {
+    super::jobs_ready(state);
+    observed(state);
+    state.page = Page::Seed;
+    state.backend.selected_job = None;
+    if let Load::Ready(readiness) = &mut state.readiness {
+        let mut seed = if phase == "paused" {
+            check(
+                ReadinessCheckId::ActorCatalog,
+                ReadinessState::NotReady,
+                "database_seed_paused",
+                "The actor seed is paused. Resume or cancel it in Jobs.",
+            )
+        } else {
+            check(
+                ReadinessCheckId::ActorCatalog,
+                ReadinessState::Running,
+                "database_seed_running",
+                "The actor seed is running.",
+            )
+        };
+        let mut seed_action = ReadinessAction::new(
+            ReadinessActionId::SeedActors,
+            Permission::MaintainBackend,
+            false,
+        );
+        seed_action.disabled_reason = Some(disabled_reason.into());
+        seed.actions.push(seed_action);
+        let mut search_action = ReadinessAction::new(
+            ReadinessActionId::RebuildActorIndex,
+            Permission::MaintainBackend,
+            false,
+        );
+        search_action.disabled_reason = Some("actor_seed_required".into());
+        for probe in &mut readiness.checks {
+            if probe.id == ReadinessCheckId::ActorCatalog {
+                *probe = seed.clone();
+            } else if probe.id == ReadinessCheckId::ActorSearch {
+                probe.actions.push(search_action.clone());
+            }
+        }
+    }
+    if let Load::Ready(detail) = &mut state.backend.detail {
+        detail.job.state = phase.into();
+        detail.job.progress_done = Some(650);
+        let id = detail.job.id.clone();
+        let operation = MaintenanceOperation::SeedActors;
+        state.maintenance.set_operation_job(operation, id, false);
+        state.maintenance.operation_jobs[0]
+            .as_mut()
+            .expect("seed job association")
+            .detail = Some(detail.clone());
     }
 }
 

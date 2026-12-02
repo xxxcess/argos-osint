@@ -114,7 +114,9 @@ function cards() {
     .map((element) => element.getAttribute("aria-label"));
 }
 async function openAll(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Open Bulletin" }),
+  );
   expect(screen.queryByRole("button", { name: "All" })).toBeNull();
 }
 async function loadMore(user: ReturnType<typeof userEvent.setup>) {

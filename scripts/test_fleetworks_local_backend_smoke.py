@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 import fleetworks_local_backend_smoke as smoke
+import fleetworks_qa_linux_gui as graphical_smoke
 from fleetworks_local_backend_smoke import (
     EXPECTED_RESOURCE_SCOPES,
     MAX_IPC_FRAME_BYTES,
@@ -65,6 +66,57 @@ class LocalBackendSmokeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Provide exactly one"):
             resolve_companion_binary()
+
+    def test_graphical_gate_releases_thinking_for_each_exact_worker_instance(self):
+        companion, pid = 12, 23
+        proc = self.root / "proc"
+        child = proc / str(pid)
+        child.mkdir(parents=True)
+        worker = self.root / "gated-worker"
+        (child / "exe").symlink_to(worker)
+        signal_mask = 1 << (graphical_smoke.signal.SIGUSR1 - 1)
+
+        def fixture_worker(start_ticks, blocked, parent=companion):
+            # The command name may contain spaces or parentheses.
+            fields = ["S", str(parent), *["0"] * 17, str(start_ticks)]
+            (child / "stat").write_text(f"{pid} (gated worker (test)) " + " ".join(fields))
+            (child / "status").write_text(f"SigBlk:\t{signal_mask if blocked else 0:x}\n")
+
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        initial_thinking = set()
+        with (
+            mock.patch.object(graphical_smoke, "Path", return_value=proc),
+            mock.patch.object(graphical_smoke.os, "pidfd_open", side_effect=lambda _: os.dup(fd), create=True),
+            mock.patch.object(graphical_smoke.signal, "pidfd_send_signal", create=True) as send,
+            mock.patch.object(graphical_smoke, "check_zero_bound_sockets") as sockets,
+            mock.patch.object(graphical_smoke.sys, "stderr", io.StringIO()),
+        ):
+            def start_thinking():
+                return graphical_smoke.release_gate(companion, worker, initial_thinking=initial_thinking)
+
+            fixture_worker(100, blocked=True, parent=companion + 1)
+            self.assertIsNone(start_thinking())
+            fixture_worker(100, blocked=False)
+            self.assertIsNone(start_thinking())
+            send.assert_not_called()
+            sockets.assert_not_called()
+
+            fixture_worker(100, blocked=True)
+            self.assertEqual(start_thinking(), (pid, 100))
+            self.assertIsNone(start_thinking())
+            self.assertEqual(send.call_count, 1)
+
+            # Writing still needs its own release on the worker just armed.
+            self.assertEqual(graphical_smoke.release_gate(companion, worker), (pid, 100))
+            self.assertEqual(send.call_count, 2)
+
+            # Reusing a numeric PID must not count as releasing the next worker.
+            fixture_worker(200, blocked=True)
+            self.assertEqual(start_thinking(), (pid, 200))
+            self.assertTrue(all(call.args[1] == graphical_smoke.signal.SIGUSR1 for call in send.call_args_list))
+            self.assertEqual(initial_thinking, {(pid, 100), (pid, 200)})
+            self.assertEqual(sockets.call_args_list, [mock.call(companion), mock.call(pid)] * 3)
 
     def test_observer_preserves_raw_upload_and_control_reader_rejects_it(self):
         upload = {"frame": "request", "body": {"request_id": 7, "op": {

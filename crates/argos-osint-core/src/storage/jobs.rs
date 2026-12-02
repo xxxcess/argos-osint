@@ -82,7 +82,10 @@ pub const STOP_BATCH: usize = 100;
 /// Jobs or tasks handled per reaper / cleanup transaction.
 pub const SWEEP_BATCH: i64 = 64;
 
-const TERMINAL: &[&str] = &[
+pub(super) const DELETE_PENDING: &str = "operator_delete_pending";
+const DELETED: &str = "operator_deleted";
+
+pub(super) const TERMINAL: &[&str] = &[
     "completed",
     "succeeded",
     "failed",
@@ -98,9 +101,10 @@ pub const CLAIM_CANDIDATES_SURQL: &str = "SELECT record::id(id) AS id, priority,
      record::id(job) AS job_id, record::id(root) AS root_id, operation, pool, input_hash, \
      array::len(deps) AS dep_count, deps.state AS dep_states, \
      (job.cancel_requested OR array::any(job.ancestors.cancel_requested)) AS cancelled, \
-     (job.created_at >= <datetime>$fresh_after OR operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn']) AS fresh, \
+     ((job.checkpoint_activity_at ?? job.created_at) >= <datetime>$fresh_after OR operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn']) AS fresh, \
      record::exists(type::record('job_retirement', record::id(root))) AS retired \
      FROM task WHERE state = 'queued' AND pool = $pool AND next_eligible_at <= <datetime>$now \
+     AND job.state != 'paused' \
      AND (operation NOT IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] OR \
        (job.state IN ['queued','running','reconciling'] AND !job.stopped)) \
      ORDER BY priority, created_at LIMIT $k START $start";
@@ -231,11 +235,7 @@ pub fn job_title(operation: &str) -> String {
 /// used and cap, active time (sum of closed attempt durations), queue time
 /// (creation to the first task start; NONE when no task started) and the
 /// failure summary from failed tasks.
-pub(crate) async fn rollup_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
-    run(
-        tx,
-        tx.query(
-            "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
+const ROLLUP: &str = "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
              LET $att = SELECT VALUE duration_ms FROM attempt WHERE task INSIDE $tasks;
              LET $first = (SELECT VALUE started_at FROM task WHERE job = $j AND started_at != NONE \
                ORDER BY started_at LIMIT 1)[0];
@@ -250,11 +250,10 @@ pub(crate) async fn rollup_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
                } ELSE { error_summary },
                error_category = IF count($failed) > 0 { $failed.find(|$c| $c != '') ?? 'task_failed' }
                  ELSE { error_category }
-             RETURN NONE;",
-        )
-        .bind(("j", rid("job", job_id))),
-    )
-    .await?;
+             RETURN NONE;";
+
+pub(crate) async fn rollup_in(tx: &Tx, job_id: &str) -> Result<(), TxError> {
+    run(tx, tx.query(ROLLUP).bind(("j", rid("job", job_id)))).await?;
     Ok(())
 }
 
@@ -267,7 +266,9 @@ pub(crate) async fn log_transition_in(
     message: &str,
     now: &str,
 ) -> Result<(), TxError> {
-    run(tx, tx.query("UPSERT type::record('job_event', $key) SET job_id = $job, app = type::record('job', $job).app ?? 'jobs', event_type = $event, severity = 'info', message = $message, ts = <datetime>$now RETURN NONE")
+    run(tx, tx.query("IF !record::exists(type::record('job_retirement', $job)) {
+          UPSERT type::record('job_event', $key) SET job_id = $job, app = type::record('job', $job).app ?? 'jobs', event_type = $event, severity = 'info', message = $message, ts = <datetime>$now RETURN NONE;
+        };")
         .bind(("key", key.to_owned())).bind(("job", job.to_owned()))
         .bind(("event", event.to_owned())).bind(("message", crate::events::redact(message)))
         .bind(("now", now.to_owned()))).await?;
@@ -298,7 +299,11 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
     run(
         tx,
         tx.query(
-            "CREATE $id SET kind = $kind, operation = $op, parent = $parent, root = $root, \
+            "UPSERT type::record('job_guard', record::id($root)) SET rev=(rev ?? 0)+1 RETURN NONE;
+             IF record::exists($retired) OR record::exists(type::record('job_retirement', record::id($root))) {
+                 THROW 'job_retired';
+             };
+             CREATE $id SET kind = $kind, operation = $op, parent = $parent, root = $root, \
              ancestors = $ancestors, state = 'running', app = $app, title = $title, \
              created_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE;
@@ -308,6 +313,7 @@ pub(crate) async fn create_job_in(tx: &Tx, job: &NewJob<'_>) -> Result<(), TxErr
              };",
         )
         .bind(("id", rid("job", job.id)))
+        .bind(("retired", rid("job_retirement", job.id)))
         .bind(("kind", job.kind.to_string()))
         .bind(("op", job.operation.to_string()))
         .bind(("app", job_app(job.operation).to_string()))
@@ -337,7 +343,12 @@ pub(crate) async fn create_task_in(tx: &Tx, task: &NewTask<'_>) -> Result<(), Tx
     run(
         tx,
         tx.query(
-            "CREATE $id SET job = $job, root = $job.root, pool = $pool, operation = $op, \
+            "LET $root = $job.root;
+             UPSERT type::record('job_guard', record::id($root)) SET rev=(rev ?? 0)+1 RETURN NONE;
+             IF record::exists(type::record('job_retirement', record::id($root))) {
+                 THROW 'job_retired';
+             };
+             CREATE $id SET job = $job, root = $root, pool = $pool, operation = $op, \
              state = 'queued', priority = $priority, deps = $deps, input_hash = $input, \
              created_at = <datetime>$at, next_eligible_at = <datetime>$at, \
              updated_at = <datetime>$at RETURN NONE",
@@ -1302,7 +1313,7 @@ pub(crate) async fn settle_finished_job_in(tx: &Tx, job_id: &str) -> Result<bool
     let open = |state: &str| {
         matches!(
             state,
-            "queued" | "running" | "retry_scheduled" | "waiting" | "pending"
+            "queued" | "running" | "paused" | "retry_scheduled" | "waiting" | "pending"
         )
     };
     if tasks.iter().any(|task| open(&task.state)) {
@@ -1600,14 +1611,19 @@ pub async fn stop_job(
         async move {
             let mut res = run(
                 &tx,
-                tx.query("SELECT record::id(root) AS root_id, (operation ?? '') AS operation FROM ONLY $j")
+                tx.query("SELECT record::id(root) AS root_id, (operation ?? '') AS operation,
+                            record::exists(type::record('job_retirement',record::id(root))) AS retired
+                          FROM ONLY $j")
                     .bind(("j", rid("job", job_id))),
             )
             .await?;
             #[derive(SurrealValue)]
-            struct StopTarget { root_id: String, operation: String }
+            struct StopTarget { root_id: String, operation: String, retired: bool }
             let target: Option<StopTarget> = take(&mut res, 0)?;
             let target = target.ok_or_else(|| TxError::Abort(format!("job {job_id} missing")))?;
+            if target.retired {
+                return Ok((target.root_id, Some(StopProgress { done: true, ..Default::default() })));
+            }
             if target.operation == crate::atlas_admission_maintenance::OPERATION {
                 let state = super::atlas_admission_maintenance::cancel_in(&tx, job_id, now).await?;
                 return Ok((target.root_id, Some(StopProgress {
@@ -1651,19 +1667,23 @@ pub async fn stop_job(
                 bump(&tx, "job_guard", &root_id).await?;
                 let mut res = run(
                     &tx,
-                    tx.query(STOP_DESCENDANTS_SURQL)
-                        .bind(("j", rid("job", job_id)))
-                        .bind(("n", batch as i64)),
+                    tx.query(format!(
+                        "RETURN record::exists($retired); {STOP_DESCENDANTS_SURQL}"
+                    ))
+                    .bind(("j", rid("job", job_id)))
+                    .bind(("retired", rid("job_retirement", &root_id)))
+                    .bind(("n", batch as i64)),
                 )
                 .await?;
-                let mut ids: Vec<String> = take(&mut res, 0)?;
+                if take::<Option<bool>>(&mut res, 0)? == Some(true) {
+                    return Ok((0, true));
+                }
+                let mut ids: Vec<String> = take(&mut res, 1)?;
                 let last = ids.is_empty();
                 if last {
                     ids.push(job_id.to_string());
                 }
-                for id in &ids {
-                    cancel_one_in(&tx, id, &now_s).await?;
-                }
+                cancel_jobs_in(&tx, &ids, &now_s).await?;
                 Ok((ids.len(), last))
             }
         })
@@ -1681,24 +1701,25 @@ pub async fn stop_job(
 // Attempts are closed by selecting their ids and then updating those records:
 // in SurrealDB 3.3.4 an `UPDATE attempt ... WHERE task ...` inside an
 // interactive transaction matched no rows that the same `SELECT` found.
-async fn cancel_one_in(tx: &Tx, job_id: &str, now: &str) -> Result<(), TxError> {
+pub(super) async fn cancel_jobs_in(tx: &Tx, job_ids: &[String], now: &str) -> Result<(), TxError> {
     run(
         tx,
-        tx.query(
-            "LET $tasks = SELECT VALUE id FROM task WHERE job = $j;
-             LET $open = SELECT VALUE id FROM attempt WHERE task INSIDE $tasks AND finished_at = NONE;
+        tx.query(format!(
+            "LET $cancel_tasks = SELECT VALUE id FROM task WHERE job IN $jobs;
+             LET $open = SELECT VALUE id FROM attempt WHERE task IN $cancel_tasks AND finished_at = NONE;
              UPDATE $open SET finished_at = <datetime>$now, duration_ms = duration::millis(<datetime>$now - started_at), outcome = 'cancelled' RETURN NONE;
              UPDATE task SET state = 'cancelled', lease_epoch += 1, lease_owner = '', process_owner = '', \
              lease_until = NONE, finished_at = <datetime>$now, updated_at = <datetime>$now \
-             WHERE job = $j AND state IN ['queued', 'running'] RETURN NONE;
-             UPDATE $j SET state = 'cancelled', finished_at = <datetime>$now \
-             WHERE state NOTINSIDE $terminal RETURN NONE;
-             UPDATE $j SET cancel_requested = true, stopped = true, phase = 'Stopped by user', \
-             updated_at = <datetime>$now RETURN NONE;
+             WHERE job IN $jobs AND state IN ['queued', 'running'] RETURN NONE;
+             UPDATE job SET state = 'cancelled', finished_at = <datetime>$now \
+             WHERE id IN $jobs AND state NOTINSIDE $terminal RETURN NONE;
+             UPDATE job SET cancel_requested = true, stopped = true, phase = 'Stopped by user', \
+             updated_at = <datetime>$now WHERE id IN $jobs RETURN NONE;
              UPDATE brief_run SET state = 'cancelled', updated_at = <datetime>$now \
-             WHERE job = $j AND state = 'active' RETURN NONE;",
-        )
-        .bind(("j", rid("job", job_id)))
+             WHERE job IN $jobs AND state = 'active' RETURN NONE;
+             FOR $j IN $jobs {{ {ROLLUP} }};",
+        ))
+        .bind(("jobs", job_ids.iter().map(|id| rid("job", id)).collect::<Vec<_>>()))
         .bind(("now", now.to_string()))
         .bind((
             "terminal",
@@ -1706,7 +1727,6 @@ async fn cancel_one_in(tx: &Tx, job_id: &str, now: &str) -> Result<(), TxError> 
         )),
     )
     .await?;
-    rollup_in(tx, job_id).await?;
     Ok(())
 }
 
@@ -1725,14 +1745,15 @@ async fn tree_busy(tx: &Tx, root: &str, protect_active_jobs: bool) -> Result<boo
     // Task jobs start as `running` even before a task is claimed. Only a
     // running task proves that work is in flight; services have no task row
     // and must instead be protected by their own active lifecycle state.
-    // Explicit history clearing also preserves active task-job descendants;
-    // retention expires idle task jobs in any state after the window.
+    // A paused root or descendant still owns its checkpoint, regardless of age.
+    // Explicit history clearing also preserves active task-job descendants.
     let mut res = run(
         tx,
         tx.query(
-            "RETURN count(SELECT id FROM task WHERE root = $r AND state = 'running') \
-             + count(SELECT id FROM job WHERE root = $r AND (kind = 'service' OR $protect_active_jobs) \
-               AND state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked']) \
+            "RETURN count(SELECT id FROM task WHERE root = $r AND state IN ['running','paused']) \
+             + count(SELECT id FROM job WHERE root = $r AND (state = 'paused' OR \
+               ((kind = 'service' OR $protect_active_jobs) AND \
+                state IN ['running', 'queued', 'retry_scheduled', 'waiting', 'blocked']))) \
              + count(SELECT id FROM job WHERE root=$r AND operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled'])",
         )
         .bind(("r", rid("job", root)))
@@ -1743,13 +1764,7 @@ async fn tree_busy(tx: &Tx, root: &str, protect_active_jobs: bool) -> Result<boo
     Ok(n.unwrap_or(0) > 0)
 }
 
-async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(), TxError> {
-    bump(tx, "job_guard", root).await?;
-    run(
-        tx,
-        tx.query(
-            "LET $jids = (SELECT VALUE record::id(id) FROM job WHERE root = $r);
-             DELETE job_event WHERE job_id IN $jids;
+const PURGE_TREE: &str = "DELETE job_event WHERE job_id IN $jids;
              DELETE attempt WHERE root = $r;
              DELETE stage_output WHERE root = $r;
              DELETE brief_publication_work WHERE job_id IN $jids;
@@ -1757,9 +1772,17 @@ async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(
              DELETE task WHERE root = $r;
              DELETE brief_run WHERE job.root = $r;
              DELETE job WHERE root = $r;
-             DELETE job_ancestor WHERE root = $r;
+             DELETE job_ancestor WHERE root = $r;";
+
+async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(), TxError> {
+    bump(tx, "job_guard", root).await?;
+    run(
+        tx,
+        tx.query(format!(
+            "LET $jids = (SELECT VALUE record::id(id) FROM job WHERE root = $r);
+             {PURGE_TREE}
              UPSERT $m SET retired_at = <datetime>$now, reason = $reason RETURN NONE;",
-        )
+        ))
         .bind(("r", rid("job", root)))
         .bind(("m", rid("job_retirement", root)))
         .bind(("reason", reason.to_string()))
@@ -1769,9 +1792,94 @@ async fn purge_tree_in(tx: &Tx, root: &str, reason: &str, now: &str) -> Result<(
     Ok(())
 }
 
+/// Reserve exact terminal IDs under the caller's already-held root guard.
+pub(super) async fn reserve_delete_in(
+    tx: &Tx,
+    job_ids: &[String],
+    now: &str,
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "FOR $marker IN $markers {
+                CREATE $marker SET retired_at=<datetime>$now,reason=$pending RETURN NONE;
+             };
+             UPDATE job SET cancel_requested=true WHERE id IN $jobs RETURN NONE;",
+        )
+        .bind((
+            "markers",
+            job_ids
+                .iter()
+                .map(|id| rid("job_retirement", id))
+                .collect::<Vec<_>>(),
+        ))
+        .bind((
+            "jobs",
+            job_ids.iter().map(|id| rid("job", id)).collect::<Vec<_>>(),
+        ))
+        .bind(("pending", DELETE_PENDING))
+        .bind(("now", now.to_owned())),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Finish a reserved exact tree under the caller's already-held root guard.
+/// Provenance and action records remain available for guarded audit and replay.
+pub(super) async fn finish_delete_in(
+    tx: &Tx,
+    root: &str,
+    job_ids: &[String],
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "DELETE argos_event WHERE job_id IN $jids;
+             DELETE job_event WHERE job_id IN $jids;
+             DELETE attempt WHERE root=$r;
+             DELETE task WHERE root=$r;
+             DELETE job WHERE root=$r;
+             DELETE job_ancestor WHERE root=$r;
+             UPDATE $markers SET reason=$deleted WHERE reason=$pending RETURN NONE;",
+        )
+        .bind(("r", rid("job", root)))
+        .bind(("jids", job_ids.to_vec()))
+        .bind((
+            "markers",
+            job_ids
+                .iter()
+                .map(|id| rid("job_retirement", id))
+                .collect::<Vec<_>>(),
+        ))
+        .bind(("pending", DELETE_PENDING))
+        .bind(("deleted", DELETED)),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Serialize the fallback event writer with deletion of its job tree.
+pub(super) async fn allow_log_append_in(tx: &Tx, job_id: &str) -> Result<bool, TxError> {
+    let mut response = run(
+        tx,
+        tx.query(
+            "LET $root = $job.root;
+             IF $root != NONE {
+                 UPSERT type::record('job_guard', record::id($root))
+                   SET rev=(rev ?? 0)+1 RETURN NONE;
+             };
+             RETURN (type::record('job_retirement',record::id($job)).reason ?? '') NOT IN $fenced;",
+        )
+        .bind(("job", rid("job", job_id)))
+        .bind(("fenced", vec![DELETE_PENDING, DELETED])),
+    )
+    .await?;
+    Ok(take::<Option<bool>>(&mut response, 2)? == Some(true))
+}
+
 /// One bounded retention batch: delete root job trees older than the 72-hour
-/// execution window (from immutable `created_at`, any status) that have no
-/// running task, leaving a retirement marker. Idempotent.
+/// execution window without active leases or retained paused checkpoints.
+/// Checkpoint actions renew the window without changing `created_at`.
 pub async fn cleanup_batch(
     db: &Surreal<Any>,
     now: DateTime<Utc>,
@@ -1786,11 +1894,14 @@ pub async fn cleanup_batch(
                 &tx,
                 tx.query(
                     "SELECT VALUE record::id(id) FROM job WHERE parent = NONE \
-                     AND kind != 'service' AND created_at < <datetime>$cutoff \
+                     AND kind != 'service' AND state != 'paused' \
+                     AND (checkpoint_activity_at ?? created_at) < <datetime>$cutoff \
+                     AND (type::record('job_retirement',record::id(id)).reason ?? '') != $pending \
                      AND !(operation IN ['atlas_admission_reclassify','classifier_calibrate','atlas_derivative','classifier_learn'] AND state NOT IN ['completed','failed','cancelled']) \
                      ORDER BY created_at LIMIT $n",
                 )
                 .bind(("cutoff", cutoff))
+                .bind(("pending", DELETE_PENDING))
                 .bind(("n", SWEEP_BATCH)),
             )
             .await?;
@@ -1823,7 +1934,14 @@ pub async fn clear_jobs_by_status(
             return Err(TxError::Abort(format!("{s} is not a terminal job state")));
         }
     }
-    let states: Vec<String> = states.iter().map(|s| s.to_string()).collect();
+    let states: Vec<String> = states
+        .iter()
+        .filter(|&&state| state != "paused")
+        .map(|state| state.to_string())
+        .collect();
+    if states.is_empty() {
+        return Ok(CleanupCounts::default());
+    }
     let now_s = ts(now);
     let mut total = CleanupCounts::default();
     let mut skip = 0i64;
@@ -1837,9 +1955,11 @@ pub async fn clear_jobs_by_status(
                     tx.query(
                         "SELECT VALUE record::id(id) FROM job WHERE parent = NONE \
                          AND state IN $states \
+                         AND (type::record('job_retirement',record::id(id)).reason ?? '') != $pending \
                          ORDER BY created_at, id LIMIT $n START $skip",
                     )
                     .bind(("states", states))
+                    .bind(("pending", DELETE_PENDING))
                     .bind(("n", SWEEP_BATCH))
                     .bind(("skip", skip)),
                 )

@@ -12,6 +12,7 @@ import fleetworks_ci as ci
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import fleetworks_verify as planner
+from depot_native_ci import WORKFLOW as DEPOT_NATIVE_WORKFLOW, render_workflow
 
 
 class BuildProviderTests(unittest.TestCase):
@@ -96,6 +97,27 @@ class MacOSPreviewTests(unittest.TestCase):
                     ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
 
 
+class DepotNativeWorkflowTests(unittest.TestCase):
+    def test_release_and_pilot_keep_one_job_with_the_github_pack_source(self):
+        source = (Path(__file__).resolve().parents[2] / DEPOT_NATIVE_WORKFLOW).read_text()
+        head = "a" * 40
+        pair = f"linux-native-pilot-v1-123-2-{head}"
+        for phase, version in (("cold", ""), ("warm", ""), ("", "0.3.1")):
+            with self.subTest(phase=phase, version=version):
+                workflow = render_workflow(source, head, pair if phase else "", phase,
+                                           release_version=version, pack_run_id="123", pack_run_attempt=2)
+                self.assertEqual(workflow.count("\n  native_linux:\n"), 1)
+                self.assertNotIn("\n  inbox_qa_pack:\n", workflow)
+                self.assertNotIn("needs.inbox_qa_pack", workflow)
+                self.assertNotIn("inputs.", workflow)
+                self.assertIn("PACK_RUN_ID: ${{ fromJSON('\"123\"') || github.run_id }}", workflow)
+                self.assertIn("PACK_RUN_ATTEMPT: ${{ fromJSON('\"2\"') || github.run_attempt }}", workflow)
+                self.assertIn("github-token: ${{ secrets.GITHUB_TOKEN }}", workflow)
+                self.assertIn("  actions: read\n", workflow)
+                self.assertIn('--inbox-pack-archive "$pack/', workflow)
+                self.assertIn('--inbox-pack-digests "$pack/digests.json"', workflow)
+
+
 class VerificationPassTests(unittest.TestCase):
     def scopes(self, *paths):
         with patch.object(planner, "git_paths", return_value=[*paths, ""]):
@@ -120,6 +142,28 @@ class VerificationPassTests(unittest.TestCase):
                          ["x86_64-apple-darwin", "aarch64-apple-darwin"])
         self.assertFalse(second["web"])
 
+    def test_workstation_benchmark_uses_existing_inbox_qa_lanes(self):
+        for path in ("scripts/fleetworks_workstation_bench.py", "scripts/test_fleetworks_workstation_bench.py"):
+            with self.subTest(path=path):
+                self.assertTrue(ci.inbox_qa_path(path))
+                plan = self.scopes(path)
+                self.assertEqual(plan["scope"]["scopes"], [])
+                first = ci.verification("first", plan, inbox_qa=True)
+                self.assertTrue(first["desktop_linux"])
+                self.assertFalse(first["server"])
+                self.assertFalse(first["images"])
+                self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                                 ["x86_64-unknown-linux-gnu"])
+
+    def test_inbox_qa_support_modules_trigger_inbox_qa_path(self):
+        for path in (
+            "crates/fleetworks-contracts/src/qa_calculation.rs",
+            "crates/fleetworks-jobs/src/workstation_context.rs",
+            "crates/argos-osint-core/src/nlp/conversation.rs",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(ci.inbox_qa_path(path))
+
     def test_nightly_native_release_requires_only_its_embedded_packs_without_a_qa_diff(self):
         plan = self.scopes("apps/fleetworks-desktop/src/startup.rs")
         plan["inbox_qa"] = True
@@ -142,13 +186,23 @@ class VerificationPassTests(unittest.TestCase):
         self.assertFalse(first["server"])
         self.assertFalse(first["images"])
         self.assertFalse(first["web"])
-        self.assertTrue(ci.verification("second", plan)["desktop_macos"])
+        self.assertFalse(first["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                         ["x86_64-unknown-linux-gnu"])
+        second = ci.verification("second", plan)
+        self.assertTrue(second["desktop_macos"])
+        self.assertFalse(second["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in second["inbox_qa_packs"]],
+                         ["x86_64-apple-darwin", "aarch64-apple-darwin"])
 
     def test_backend_change_selects_linux_native_parity_and_scoped_checks(self):
         plan = self.scopes("crates/argos-osint-core/src/storage/setup_jobs.rs")
         first = ci.verification("first", plan)
         self.assertTrue(first["desktop_linux"])
         self.assertTrue(first["core_native_linux"])
+        self.assertFalse(first["inbox_qa"])
+        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
+                         ["x86_64-unknown-linux-gnu"])
         for selected in ("server", "storage", "queue", "images"):
             self.assertTrue(first[selected], selected)
         self.assertFalse(first["web"])
@@ -232,9 +286,11 @@ class VerificationPassTests(unittest.TestCase):
         for skipped in ("desktop_linux", "desktop_macos", "server", "compose", "images", "web"):
             self.assertFalse(first[skipped], skipped)
         self.assertEqual(first["image_matrix"], [])
+        self.assertEqual(first["inbox_qa_packs"], [])
         self.assertFalse(first["review_images"])
         second = ci.verification("second", plan)
         self.assertTrue(second["web"])
+        self.assertEqual(second["inbox_qa_packs"], [])
         self.assertEqual({entry["targets"] for entry in second["image_matrix"]}, {"web"})
         self.assertEqual({entry["targets"] for entry in second["review_image_matrix"]}, {"web"})
 

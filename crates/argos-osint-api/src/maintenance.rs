@@ -106,6 +106,14 @@ pub(crate) async fn admit_request(
                 "Durable maintenance consumer is not configured",
             )
         }
+        tx::TxError::Abort(ref code)
+            if code == "setup:resource_busy" && operation == MaintenanceOperation::SeedActors =>
+        {
+            ApiError(
+                StatusCode::CONFLICT,
+                "An actor seed is already queued, running or paused",
+            )
+        }
         tx::TxError::Abort(ref code) if code == "maintenance:actors_not_seeded" => ApiError(
             StatusCode::CONFLICT,
             "Complete actor seeding and retain actors in the database before building the index",

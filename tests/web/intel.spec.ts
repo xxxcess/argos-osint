@@ -4,7 +4,7 @@ import { test, expect, type Page } from "@playwright/test";
 async function gotoBulletin(page: Page, url = "/") {
   await page.goto(url);
   const launcher = page.getByRole("button", {
-    name: "Open Intel",
+    name: "Open Bulletin",
     exact: true,
   });
   await expect(launcher).toBeVisible({ timeout: 35000 });
@@ -1435,7 +1435,9 @@ test("desktop launcher returns to the retained intelligence bulletin", async ({
   await gotoBulletin(page);
   await expect(page.getByText(a.title)).toBeVisible();
   await page.getByRole("button", { name: "Backend", exact: true }).click();
-  await page.getByRole("button", { name: "Open Intel", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Open Bulletin", exact: true })
+    .click();
   await expect(page.getByText(a.title)).toBeVisible();
   const search = page.getByRole("textbox", {
     name: "Search articles and actors",
@@ -1624,14 +1626,14 @@ for (const width of [1536, 1440, 768, 390, 320]) {
     await fixtures(page);
     await page.goto("/");
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
     ).toBeVisible();
     await expect(
       page.getByLabel("API connected", { exact: true }),
     ).toBeVisible();
     await expect(page.getByText(a.title)).toHaveCount(0);
     const launcher = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await expect(launcher).toHaveCount(1);
@@ -1644,7 +1646,9 @@ for (const width of [1536, 1440, 768, 390, 320]) {
     );
     expect(frame.width).toBeLessThanOrEqual(1440);
     if (width === 1536) expect(frame.width).toBe(1440);
-    const launcherBox = (await launcher.boundingBox())!;
+    const launcherBox = (await page
+      .locator("#intel-home-launcher")
+      .boundingBox())!;
     expect(
       Math.abs(launcherBox.x + launcherBox.width / 2 - width / 2),
     ).toBeLessThanOrEqual(2);
@@ -1685,7 +1689,23 @@ for (const width of [1536, 1440, 768, 390, 320]) {
         tile.evaluate((element) => getComputedStyle(element).borderTopColor),
       )
       .toContain("36, 220, 227");
+    await expect(tile).toHaveCSS("transform", "none");
+    const homeUrl = page.url();
+    const topology = page.getByRole("button", {
+      name: "Explore Topology",
+      exact: true,
+    });
+    await page.keyboard.press("Tab");
+    await expect(topology).toBeFocused();
+    await page.keyboard.press("Space");
+    await expect(page).toHaveURL(/\/topology$/);
+    await expect(page.locator("#intel-topology-workspace")).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(homeUrl);
+    await expect(launcher).toBeVisible();
+    await launcher.focus();
     await page.keyboard.press("Enter");
+    await expect(page).toHaveURL(/\/bulletin$/);
     await expect(
       page.getByRole("heading", { name: "Intelligence bulletin" }),
     ).toBeVisible();
@@ -1694,9 +1714,14 @@ for (const width of [1536, 1440, 768, 390, 320]) {
     await page
       .getByRole("textbox", { name: "Search articles and actors" })
       .fill("harbor");
+    await page.goBack();
+    await expect(page).toHaveURL(homeUrl);
+    await expect(launcher).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(/\/bulletin$/);
     await page.getByRole("button", { name: "Backend", exact: true }).click();
     const returning = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await returning.focus();
@@ -1707,6 +1732,217 @@ for (const width of [1536, 1440, 768, 390, 320]) {
       }),
     ).toHaveValue("harbor");
     await expectFixedStatusBar(page);
+  });
+}
+
+test("Home launcher moves only its glass face through hover, press and keyboard focus", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await fixtures(page);
+  await page.goto("/");
+
+  const button = page.getByRole("button", {
+    name: "Open Bulletin",
+    exact: true,
+  });
+  const tile = page.getByTestId("intel-launcher-tile");
+  await expect(button).toBeVisible();
+  await expect(tile).toHaveCSS("transition-property", /transform/);
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
+  const target = await button.boundingBox();
+  await button.hover();
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.mouse.down();
+  await expect(tile).toHaveCSS("transform", "matrix(0.98, 0, 0, 0.98, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.mouse.move(0, 0);
+  await page.mouse.up();
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, 0)");
+  expect(await button.boundingBox()).toEqual(target);
+
+  await button.focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(button).toBeFocused();
+  await expect(button).toHaveCSS("outline-style", "solid");
+  await expect(tile).toHaveCSS("transform", "matrix(1, 0, 0, 1, 0, -2)");
+  expect(await button.boundingBox()).toEqual(target);
+  await page.screenshot({ path: `${captureDir}/web-home-keyboard-focus.png` });
+});
+
+test("Home keeps the footer's status truthful through a readiness outage and recovery", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const state = await fixtures(page);
+  await page.goto("/");
+  const home = page.locator("#intel-home");
+  const connected = page.getByLabel("API connected", { exact: true });
+  const stale = page.getByLabel(/^API connection unsynced/);
+  const oldClaim = home.getByText("Live Relay Ready", { exact: true });
+  await expect(home).toBeVisible();
+  await expect(connected).toBeVisible();
+  await expect(oldClaim).toHaveCount(0);
+  state.offline();
+  await page.clock.fastForward(60_000);
+  await expect(stale).toBeVisible();
+  await expect(connected).toHaveCount(0);
+  await expect(home).toBeVisible();
+  await expect(oldClaim).toHaveCount(0);
+  state.online();
+  await page.getByRole("button", { name: "Retry connection" }).click();
+  await expect(connected).toBeVisible();
+  await expect(stale).toHaveCount(0);
+  await expect(oldClaim).toHaveCount(0);
+});
+
+for (const width of [1440, 390]) {
+  test(`background jobs keeps a scrolled workspace and returns focus at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await fixtures(page);
+    await page.route(/\/api\/v1\/articles\?/, (route) =>
+      route.fulfill({
+        json: {
+          rows: [
+            a,
+            ...Array.from({ length: 12 }, (_, index) => ({
+              ...a,
+              id: `update-${index}`,
+              title: `Desk update ${index}`,
+            })),
+          ],
+          next_cursor: null,
+          revision: "jobs-pane-fixture",
+        },
+        headers: fixtureCors,
+      }),
+    );
+    await gotoBulletin(page);
+    await page
+      .getByRole("button", {
+        name: `Open Focus Brief: ${a.title}`,
+        exact: true,
+      })
+      .click();
+    await page.getByRole("button", { name: "Return to Bulletin" }).click();
+    const sort = page.getByRole("button", { name: "Hottest", exact: true });
+    await sort.click();
+    await expect(page.getByTestId("article-card-update-11")).toBeAttached();
+    const list = page.getByTestId("article-list-scroll");
+    const scrollTop = await list.evaluate((element) => {
+      element.scrollTop = 260;
+      return element.scrollTop;
+    });
+    expect(scrollTop).toBeGreaterThan(0);
+    const statusBar = page.locator("#intel-status-bar");
+    const nav = statusBar.getByRole("button", {
+      name: "Bulletin",
+      exact: true,
+    });
+    const navBox = await nav.boundingBox();
+    const frame = page.locator("#intel-content-frame");
+    const initialFrame = (await frame.boundingBox())!;
+    const trigger = statusBar.getByRole("button", {
+      name: "Background jobs",
+      exact: true,
+    });
+    const jobs = page.getByRole("complementary", { name: "Background jobs" });
+    const close = jobs.getByRole("button", {
+      name: "Close background jobs",
+      exact: true,
+    });
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await expect(jobs).toHaveCSS("transform", "none");
+    const openFrame = (await frame.boundingBox())!;
+    const jobsBox = (await jobs.boundingBox())!;
+    if (width === 1440) {
+      expect(openFrame.width).toBeLessThan(initialFrame.width);
+      expect(jobsBox.x).toBeGreaterThanOrEqual(
+        openFrame.x + openFrame.width - 1,
+      );
+    } else {
+      expect(openFrame).toEqual(initialFrame);
+      await expect(jobs).toBeInViewport({ ratio: 1 });
+    }
+    expect(await nav.boundingBox()).toEqual(navBox);
+    await expect(nav).toBeInViewport({ ratio: 1 });
+    await expect(
+      jobs.getByText("Retained days", { exact: true }),
+    ).toBeVisible();
+    const brief = jobs.getByRole("button", {
+      name: "Focus Brief",
+      exact: true,
+    });
+    await brief.click();
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(jobs.getByText("Retained days", { exact: true })).toHaveCount(
+      0,
+    );
+    await expect(jobs.getByText("Published", { exact: true })).toBeVisible();
+    await expect(sort).toHaveAttribute("aria-pressed", "true");
+    await page.screenshot({ path: `${captureDir}/web-jobs-pane-${width}.png` });
+    await close.focus();
+    await page.keyboard.press("Enter");
+    await expect(jobs).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+    expect(await frame.boundingBox()).toEqual(initialFrame);
+
+    await page.keyboard.press("Space");
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(jobs).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+    expect(await list.evaluate((element) => element.scrollTop)).toBe(scrollTop);
+
+    const resizedWidth = width === 1440 ? 390 : 1440;
+    await page.setViewportSize({ width: resizedWidth, height: 900 });
+    await expect(nav).toHaveText(resizedWidth < 600 ? "Intel" : "intelligence");
+    await expect(trigger).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+
+    const search = page.getByRole("textbox", {
+      name: "Search articles and actors",
+    });
+    await search.focus();
+    await page.setViewportSize({ width, height: 900 });
+    await expect(nav).toHaveText(width < 600 ? "Intel" : "intelligence");
+    await expect(search).toBeFocused();
+    await trigger.focus();
+    await page.keyboard.press("Enter");
+    await expect(close).toBeFocused();
+    await search.fill("retained workspace");
+    await expect(jobs).toBeVisible();
+    await expect(search).toHaveValue("retained workspace");
+    expect(await nav.boundingBox()).toEqual(navBox);
+
+    await page
+      .getByRole("button", {
+        name: `Open Focus Brief: ${a.title}`,
+        exact: true,
+      })
+      .press("Enter");
+    await expect(page).toHaveURL(/\/brief\?run=r1&id=a1$/);
+    await expect(jobs.getByText("Published", { exact: true })).toBeVisible();
+    await expect(brief).toHaveCount(0);
+    expect(await nav.boundingBox()).toEqual(navBox);
+    await nav.click();
+    await expect(search).toHaveValue("retained workspace");
+    await expect(brief).toHaveAttribute("aria-pressed", "true");
+    await expect(jobs).toBeVisible();
   });
 }
 
@@ -2066,7 +2302,7 @@ test("brief source image fits its full aspect ratio and bulletin has no details 
   }
 });
 
-test("Rust host metrics reach the status bar and refresh failures remain honest", async ({
+test("Rust host metrics update status bar pressure colors and clear unavailable samples", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -2074,34 +2310,56 @@ test("Rust host metrics reach the status bar and refresh failures remain honest"
   const live = await installLiveFixture(page);
   live.metrics({
     cpu_percent: 37,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 85,
+    disk_percent: 95,
     network_kbps: 0,
   });
   await gotoBulletin(page);
   const bar = page.locator("#intel-status-bar");
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 37%");
-  await expect(bar.locator("#intel-status-metric-memory")).toHaveText(
-    "MEM 62%",
+  const cpu = bar.locator("#intel-status-metric-cpu");
+  const memory = bar.locator("#intel-status-metric-memory");
+  const disk = bar.locator("#intel-status-metric-disk");
+  await expect(cpu).toHaveText("CPU 37%");
+  await expect(memory).toHaveText("MEM 85%");
+  await expect(disk).toHaveText("DSK 95%");
+  await expect(cpu.getByText("37%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
   );
-  await expect(bar.locator("#intel-status-metric-disk")).toHaveText("DSK 48%");
+  await expect(memory.getByText("85%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(241, 200, 75)",
+  );
+  await expect(disk.getByText("95%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(242, 128, 160)",
+  );
   await expect(
     bar.getByRole("group", { name: "NET 0 KB/s", exact: true }),
   ).toBeVisible();
   await bar.screenshot({ path: `${captureDir}/host-metrics-status.png` });
   live.metrics({
     cpu_percent: 0,
-    memory_percent: 62,
-    disk_percent: 48,
+    memory_percent: 91,
+    disk_percent: 81,
     network_kbps: 0,
   });
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU 0%", {
-    timeout: 12000,
-  });
+  await expect(cpu).toHaveText("CPU 0%", { timeout: 12000 });
+  await expect(cpu.getByText("0%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
+  await expect(disk.getByText("81%", { exact: true })).toHaveCSS(
+    "color",
+    "rgb(35, 223, 160)",
+  );
   live.disconnect();
-  await expect(bar.locator("#intel-status-metric-cpu")).toHaveText("CPU —", {
-    timeout: 15000,
-  });
+  await expect(cpu).toHaveText("CPU —", { timeout: 15000 });
+  for (const metric of [cpu, memory, disk])
+    await expect(metric.getByText("—", { exact: true })).toHaveCSS(
+      "color",
+      "rgb(129, 146, 164)",
+    );
   await expect(bar.getByLabel("API connected")).toBeVisible();
 });
 
@@ -2566,7 +2824,7 @@ test("pending Brief follows push progress, resyncs after reconnect and stops RES
   await page
     .getByRole("button", { name: "Background jobs", exact: true })
     .click();
-  const jobs = page.getByRole("menu");
+  const jobs = page.getByRole("complementary", { name: "Background jobs" });
   await expect(jobs.getByText("Article body", { exact: true })).toBeVisible();
   await expect(jobs.getByText("Completed", { exact: true })).toBeVisible();
   await expect(jobs.getByText("indexed", { exact: true })).toBeVisible();
@@ -2634,7 +2892,7 @@ test.describe("revamp connection scene", () => {
     ).toHaveCount(0);
     ready.resolve();
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
     ).toBeVisible({ timeout: 2000 });
   });
   test("authenticated readiness admits Home before an orbit timer fires", async ({
@@ -2658,7 +2916,7 @@ test.describe("revamp connection scene", () => {
     await page.goto("/");
     await expect(page.locator("#intel-landing")).toBeVisible();
     const launch = page.getByRole("button", {
-      name: "Open Intel",
+      name: "Open Bulletin",
       exact: true,
     });
     await expect(launch).toHaveCount(0);
@@ -2703,7 +2961,7 @@ test.describe("revamp connection scene", () => {
     });
     ready.resolve();
     await expect(
-      page.getByRole("button", { name: "Open Intel", exact: true }),
+      page.getByRole("button", { name: "Open Bulletin", exact: true }),
     ).toBeVisible();
   });
 });

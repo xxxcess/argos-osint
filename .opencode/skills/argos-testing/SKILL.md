@@ -1,3 +1,8 @@
+---
+name: argos-testing
+description: Apply Argos OSINT testing guidelines for test design, changes, review, and execution across Rust, storage, native Rune, and React/browser suites.
+---
+
 # Agent Testing Guidelines — Argos OSINT
 
 Applies to test design, changes, review and execution. Follow root `AGENTS.md`, [contributor workflow](../../../docs/wiki/code/contributing.md), relevant [conventions](../../../docs/wiki/code/conventions.md), and the canonical [scope and finish-line policy](../../../docs/wiki/code/agent-workflow.md#scope-and-finish-line). OpenCode role boundaries apply only when that profile is selected.
@@ -5,7 +10,7 @@ Applies to test design, changes, review and execution. Follow root `AGENTS.md`, 
 ## Authorization and scope
 
 - For Nightly GSD, use [GitHub Actions first](../../../.agents/skills/gsd/SKILL.md#github-ci-first) for affected checks, tests, builds and captures. Use exact-head artifacts for native review when available. Local commands below apply only to necessary evidence CI cannot supply within the user's authorized scope.
-- Confirm the verification scope before execution unless this session already explicitly authorizes it. Offer scoped static and feature-functionality checks followed by native review, or all applicable checks through resolution of implementation failures. Confirm whether feature tests run locally or in GitHub CI. Authorization persists for affected retries; do not ask repeatedly. When CI is selected, push a task branch and inspect checks for the exact revision. If a matching local-platform native app artifact passes and the user is in the review loop, run local native review at that point while other hosted gates continue; compile locally only for that review. In the first path, prove the affected feature behavior with targeted checks, then report remaining Docker, embedded, installed-app or platform gates as pending.
+- Offer the applicable [verification choices](../../../docs/wiki/code/contributing.md#choose-a-verification-scope) before execution unless scope is already authorized. Include scoped local checks and the packaged workstation benchmark for affected Inbox Assistant work, then stop for the user's installed-app testing and feedback if they select that choice. Confirm the local or GitHub CI venue and reuse authorization for affected retries. When CI is selected, bind evidence to the task branch revision and use a passing matching-platform artifact for the requested native review.
 - Tie each test to requested acceptance or a concrete regression. Prove the critical contract early, freeze final-check inputs, and run agreed required gates. After freeze, fix only demonstrated acceptance blockers and rerun affected evidence; do not start unrelated audits or repeat unchanged broad checks. Honor wrap-up immediately.
 - Reuse existing harnesses/dependencies and the current toolchain. Do not add frameworks, feature flags or infrastructure without an in-scope need. Inspect manifests and actual flags rather than copying stale commands.
 
@@ -47,13 +52,14 @@ Exercise opt-in fixtures before using them as evidence. Preserve meaningful asse
 
 - Rune changes follow [fleetworks-rune-verify](../fleetworks-rune-verify/SKILL.md) and [native verification](../../../docs/wiki/code/native-verification.md). Test actual `State`/handlers with Rune Runtime, then select real-view PNG/tree/script captures through `fleetworks_verify.py native-ui --agent`. Use the shared debug graph, actual scene inventory and synthetic effects. Preserve two-node/child/deployment privacy, stale-reply, credential and protected-path cases when affected.
 - Native UI, transport, package validation, inspected captures and matching-hardware GUI/input/accessibility are separate evidence. Native view-only work needs neither terminal captures nor a backend engine installation. Embedded-storage changes still require their applicable gate below.
+- Inbox Assistant changes use the [workstation benchmark](../../../deploy/inbox-qa.md#workstation-question-benchmark) for real-model answers and evidence selection. Check fresh and reattached job citations, explicit comparisons, and sequential admission. Inspect applicable Rune PNGs and trees within the authorized scope and follow the selected installed-app handoff.
 - Linux backend/search changes require real isolated domain/outbox/index/gateway/dossier and restart/lease/pressure checks when affected. Native PNGs, optional Natural training and doc-only Rust-BERT compilation cannot establish real Linux model inference. Both Linux architectures and both physical Mac architectures remain explicit platform evidence.
 
 ## Execution restrictions
 
 Use the designated combined integration tree and one build owner. Worktrees are edit/format-only. Follow the [stable graph/resource policy](../../../docs/wiki/code/agent-workflow.md#keep-one-reusable-build-graph) and [cache hygiene](../../../docs/wiki/code/contributing.md#build-cache-hygiene); never bypass locks or clean active/user/global caches.
 
-All agent Rust build/check/clippy/test commands use `python3 scripts/agent_cargo.py … --locked`; `cargo fmt` is the direct exception. Preserve the chosen feature graph, including activating fixture targets. Target storage tests explicitly require `ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1`; inspect each harness for skips.
+All agent Rust build/check/clippy/test commands use `python3 scripts/agent_cargo.py … --locked`; `cargo fmt` is the direct exception. Run pre-push `clippy --all-targets -- -D warnings` on affected crates (included for desktop crates in `fleetworks_verify.py local`). Preserve the chosen feature graph, including activating fixture targets. Because `argos-osint-core` has `default = []`, crate-scoped embedded storage checks require `-p argos-osint-core --features embedded` with `ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1`; always verify non-zero executed tests (inspect each harness for skips or zero-test runs). Note that `fleetworks-jobs` unconditionally compiles C++ RocksDB (`surrealdb-rocksdb`), so prefer hosted GitHub CI per [Nightly GSD](../../../.agents/skills/gsd/SKILL.md#github-ci-first) over building backend crates on small/2-vCPU hosts.
 
 For the required full native embedded gate, leave parent storage-mode variables unset:
 

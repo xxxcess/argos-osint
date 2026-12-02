@@ -1,91 +1,109 @@
-//! Cold-launch backend choice and the Quiet Orbit handoff into the workstation.
+//! Guided backend selection and readiness checks before entering the workstation.
 
-use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Duration;
 
+use fleetworks_contracts::Client;
 use fleetworks_workstation::native::BackendKind;
 use rune::El;
 use rune::Key;
 use rune::KeyEvent;
 use rune::Mods;
+use rune::TextEdit;
 use rune::Transition;
 use rune::Tx;
+use rune_kit::glyphs;
 use rune_kit::Kit;
+use rune_kit::TextInput;
 
 use crate::accessibility::ViewPreferences;
 use crate::app;
+use crate::app::Load;
 use crate::connection::ConnectionStatus;
+use crate::connection::RequestTask;
+use crate::connection_profiles::EmbeddedTarget;
 use crate::icons;
+use crate::local_backend::BinaryDiscoveryStatus;
 use crate::material;
+use crate::material::GlassSurface;
+use crate::material::MetalFinish;
 use crate::orbit;
-use crate::startup_data;
+use crate::pairing::PairingFailure;
+use crate::startup_checks;
+use crate::startup_checks::CheckStatus;
 use crate::theme;
+use crate::theme::StatusTone;
+use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::views;
 use crate::State;
 
-/// The opening samples three seconds at the reference pace, then holds the final pose.
-pub(crate) const INTRO_SECONDS: f64 = 3.0;
 const LOCAL: &str = "startup-local";
-const REMOTE: &str = "startup-remote";
+const ADD_FOLDER: &str = "startup-add-folder";
+const CONTINUE_OFFLINE: &str = "startup-continue-offline";
+const BACK: &str = "startup-back";
+const GATEWAY_ORIGIN_INPUT: &str = "gateway-origin/value/input";
 const SETUP_MARK: &str = "startup-setup-mark";
 const RAIL_SLOT: &str = "startup-rail-mark-slot";
-const SETUP_SECONDS: f64 = 0.22;
-const RAIL_SECONDS: f64 = 0.21;
+const WIRING_HOLD_SECONDS: f64 = 1.0;
+const EMBEDDED_STAGE: &str = "startup-embedded-stage";
+const ENTER_WORKSTATION: &str = "startup-enter-workstation";
+const CONNECTION_DOT: &str = "startup-wiring-step-connection";
+const REGISTRATION_DOT: &str = "startup-wiring-step-registration";
+const HEALTH_CHECKS_DOT: &str = "startup-wiring-step-health-checks";
+const SWITCH_STATUS: &str = "startup-switch-status";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Dock {
-    Setup,
-    Rail,
+enum Destination {
+    Embedded(Option<String>),
+    Distributed(String),
 }
 
-impl Dock {
-    fn key(self) -> &'static str {
-        match self {
-            Self::Setup => SETUP_MARK,
-            Self::Rail => RAIL_SLOT,
+struct FolderValidation {
+    attempt: Arc<()>,
+    _request: RequestTask,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum WiringStage {
+    #[default]
+    Connection,
+    Registration,
+    HealthChecks,
+}
+
+#[derive(Default)]
+struct Wiring {
+    stage: WiringStage,
+    hold_until: Option<f64>,
+}
+
+impl Wiring {
+    fn hold(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let remaining = *self.hold_until.get_or_insert(now + WIRING_HOLD_SECONDS) - now;
+        if remaining > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(remaining));
+            return true;
         }
-    }
-
-    fn duration(self) -> f64 {
-        match self {
-            Self::Setup => SETUP_SECONDS,
-            Self::Rail => RAIL_SECONDS,
-        }
+        false
     }
 }
 
-#[derive(Clone, Copy)]
-struct Flight {
-    from: [f32; 4],
-    started_at: f64,
-    dock: Dock,
-}
-
-impl Flight {
-    fn progress(self, now: f64) -> f32 {
-        ((now - self.started_at) / self.dock.duration()).clamp(0.0, 1.0) as f32
-    }
-
-    fn rect(self, to: [f32; 4], progress: f32) -> [f32; 4] {
-        let eased = progress * progress * (3.0 - 2.0 * progress);
-        std::array::from_fn(|axis| self.from[axis] + (to[axis] - self.from[axis]) * eased)
-    }
-}
-
-/// Cold-launch presentation state. Scripted launches and ordinary fixtures skip it by default.
+/// Presentation state for cold launch and Workstation Setup.
 #[derive(Default)]
 pub struct Startup {
     active: bool,
-    pub(crate) data_step: Option<startup_data::Step>,
-    pub(crate) data_reset: [bool; 2],
-    pub(crate) data_checks: bool,
-    pub(crate) csv_inputs: startup_data::CsvInputs,
-    started_at: Option<f64>,
-    settled: bool,
-    reduced_motion: Cell<bool>,
-    mark_rect: Cell<Option<[f32; 4]>>,
-    docked_pose: f32,
-    flight: Option<Flight>,
+    reentry: bool,
+    distributed_dialog: bool,
+    return_focus: Option<&'static str>,
+    start_default_embedded: bool,
+    wiring: Option<Wiring>,
+    target_id: Option<String>,
+    pending_destination: Option<Destination>,
+    folder_validation: Option<FolderValidation>,
+    folder_validation_error: Option<String>,
+    pub(crate) distributed_origin_editing: bool,
+    pub(crate) distributed_origin: TextEdit,
+    pub(crate) distributed_origin_error: Option<String>,
 }
 
 impl Startup {
@@ -97,240 +115,103 @@ impl Startup {
         }
     }
 
-    /// Whether startup still owns the window.
+    pub(crate) fn request_default_embedded(&mut self) {
+        self.start_default_embedded = true;
+    }
+
+    /// Whether a startup or reentry flow is active.
     pub fn active(&self) -> bool {
         self.active
     }
 
-    pub(crate) fn data_setup_active(&self) -> bool {
-        self.data_step.is_some() || self.data_checks
+    pub(crate) fn distributed_dialog_open(&self) -> bool {
+        self.distributed_dialog
+    }
+
+    pub(crate) fn distributed_switch_pending(&self) -> bool {
+        self.distributed_dialog && self.pending_destination.is_some()
     }
 
     pub(crate) fn finish(&mut self) {
-        self.active = false;
-        self.data_step = None;
-        self.data_reset = [false; 2];
-        self.data_checks = false;
-        self.csv_inputs = startup_data::CsvInputs::default();
+        *self = Self::default();
     }
 
-    /// Start the orbit clock once, at the first visible frame.
-    pub(crate) fn begin(&mut self, now: f64) {
-        self.started_at.get_or_insert(now);
-    }
-
-    fn seconds(&self, now: f64) -> f64 {
-        if self.settled {
-            return INTRO_SECONDS;
-        }
-        self.started_at
-            .map_or(0.0, |started| (now - started).clamp(0.0, INTRO_SECONDS))
-    }
-
-    /// Continue drawing through the final pose, then let the window idle.
-    pub(crate) fn next_wake(&self, now: f64) -> Option<f64> {
-        if self.reduced_motion.get() {
-            return None;
-        }
-        let remaining = INTRO_SECONDS - self.seconds(now);
-        (remaining > 0.0).then_some(remaining.min(1.0 / 60.0))
-    }
-
-    fn start_flight(&mut self, dock: Dock, now: f64) {
-        self.flight = self.mark_rect.get().and_then(|from| {
-            (!self.reduced_motion.get()).then_some(Flight {
-                from,
-                started_at: now,
-                dock,
-            })
-        });
-    }
-
-    pub(crate) fn poll_flight(&mut self, now: f64, tx: &mut Tx) -> bool {
-        let Some(flight) = self.flight else {
-            return false;
-        };
-        let remaining = flight.started_at + flight.dock.duration() - now;
-        if self.reduced_motion.get() || remaining <= 0.0 {
-            self.flight = None;
-            if flight.dock == Dock::Rail {
-                // The first layout may change from the wide pane to the compact rail. Land
-                // any presence tracks from that change as the floating mark is replaced.
-                tx.settle();
-            }
-        } else {
-            tx.wake_after(std::time::Duration::from_secs_f64(
-                remaining.min(1.0 / 60.0),
-            ));
-        }
-        true
-    }
-
-    fn flying_to(&self, dock: Dock, preferences: ViewPreferences) -> bool {
-        !preferences.reduced_motion && self.flight.is_some_and(|flight| flight.dock == dock)
+    fn reset_setup(&mut self) {
+        self.start_default_embedded = false;
+        self.wiring = None;
+        self.distributed_origin_editing = false;
+        self.distributed_origin = TextEdit::default();
+        self.distributed_origin_error = None;
     }
 }
 
-fn remember_mark(state: &State, cx: &rune::Cx<State>, key: &str) {
-    if let Some(rect) = cx.layout(key) {
-        state.startup.mark_rect.set(Some(rect));
-    }
-}
-
-fn moving_mark(
-    state: &State,
-    cx: &rune::Cx<State>,
-    dock: Dock,
-    preferences: ViewPreferences,
-    root: Option<[f32; 4]>,
-) -> Option<El> {
-    let flight = state.startup.flight?;
-    if !state.startup.flying_to(dock, preferences) {
-        return None;
-    }
-    let to = cx.layout(dock.key()).unwrap_or(flight.from);
-    let progress = flight.progress(state.clock);
-    let rect = flight.rect(to, progress);
-    state.startup.mark_rect.set(Some(rect));
-    let [x, y, width, height] = rect;
-    let [root_x, root_y, _, _] = root.unwrap_or_default();
-    let settle = if dock == Dock::Rail {
-        ((progress - 0.55) / 0.45).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    Some(
-        orbit::handoff(state.startup.docked_pose, settle, width, height)
-            .key("startup-orbit-flight")
-            .absolute(x - root_x, y - root_y)
-            .transition(Transition::none())
-            .instant_changes()
-            .inert()
-            .a11y_hidden(),
-    )
-}
-
-/// Keep the rail mark's layout slot while the pointer-transparent orbit moves toward it.
-pub(crate) fn rail_mark(state: &State, height: f32, preferences: ViewPreferences) -> El {
-    let slot = rune::el()
+pub(crate) fn rail_mark(height: f32) -> El {
+    rune::el()
         .key(RAIL_SLOT)
         .size(height * orbit::ENVELOPE[0] / orbit::ENVELOPE[1], height)
-        .transition(Transition::none());
-    if state.startup.flying_to(Dock::Rail, preferences) {
-        slot
-    } else {
-        slot.child(orbit::mark(height).transition(Transition::none()))
-    }
+        .transition(Transition::none())
+        .child(orbit::static_mark("brand-mark", height))
 }
 
-pub(crate) fn rail_handoff(
-    state: &State,
-    cx: &rune::Cx<State>,
-    preferences: ViewPreferences,
-) -> Option<El> {
-    state.startup.reduced_motion.set(preferences.reduced_motion);
-    moving_mark(state, cx, Dock::Rail, preferences, None)
-}
-
-/// The chooser and both setup paths share the same canvas.
+/// Folder selection and setup stages share the same mark.
 pub(crate) fn view(
     state: &State,
     cx: &rune::Cx<State>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    state.startup.reduced_motion.set(preferences.reduced_motion);
+    let window = cx.layout_size("startup");
     let mut root = rune::col()
         .key("startup")
         .w_full()
         .h_full()
         .center()
-        .fill(theme::hex(theme::BACKGROUND))
         .transition(Transition::none());
     if preferences.reduced_motion {
         root = root.instant_changes();
     }
     if state.setup_gateway {
-        remember_mark(state, cx, SETUP_MARK);
-        let setup_mark_height = 47.0;
-        let setup_mark = orbit::view(
-            state.startup.docked_pose,
-            !preferences.reduced_motion,
-            setup_mark_height * orbit::ENVELOPE[0] / orbit::ENVELOPE[1],
-            setup_mark_height,
-        )
-        .key(SETUP_MARK)
-        .transition(Transition::none())
-        .instant_changes()
-        .opacity(if state.startup.flying_to(Dock::Setup, preferences) {
-            0.0
+        let embedded = state.is_local_backend() && !state.startup.distributed_origin_editing;
+        let (stage, body) = if embedded {
+            embedded_stage(state, preferences, kit)
         } else {
-            1.0
-        })
-        .inert();
-        let back = ActionButton::new("Back")
-            .key("startup-back")
-            .disabled(state.connected())
-            .on_press_tx(State::return_to_startup_choice)
-            .build(kit, preferences, None)
-            .on_key(|state: &mut State, event, tx| {
-                activate_on_return(state, event, tx, State::return_to_startup_choice)
-            });
-        let data_step = state
-            .startup
-            .data_step
-            .filter(|_| state.connected() && state.registration.context.is_some());
-        let data_checks =
-            state.startup.data_checks && state.connected() && state.registration.context.is_some();
-        let showing_data = data_step.is_some() || data_checks;
-        let mut header = rune::row()
-            .key("startup-setup-header")
-            .transition(Transition::none())
-            .instant_changes()
-            .w_full()
-            .px(20.0)
-            .gap(12.0)
-            .center_y();
-        if !showing_data {
-            header = header.child(back);
-        }
-        header = header.child(rune::spacer());
-        if !showing_data && state.connected() && state.registration.context.is_some() {
-            header = header
-                .child(
-                    ActionButton::new("Open Workstation")
-                        .key("startup-open-workstation")
-                        .on_press_tx(State::finish_startup)
-                        .build(kit, preferences, None)
-                        .on_key(|state: &mut State, event, tx| {
-                            activate_on_return(state, event, tx, State::finish_startup)
-                        }),
-                )
-                .child(
-                    ActionButton::new("Continue data setup")
-                        .key("gateway-setup-done")
-                        .icon(&icons::SHIELD_CHECK)
-                        .finish(crate::material::MetalFinish::GoldCta)
-                        .on_press_tx(State::finish_gateway_setup)
-                        .build(kit, preferences, None)
-                        .on_key(|state: &mut State, event, tx| {
-                            activate_on_return(state, event, tx, State::finish_gateway_setup)
-                        }),
-                );
-        }
-        header = header.child(setup_mark);
-        if showing_data {
-            header = header.child(rune::spacer());
-        }
-        let body = if data_checks {
-            startup_data::checks_view(state, preferences, kit)
-        } else if let Some(step) = data_step {
-            startup_data::view(state, step, preferences, kit)
+            (
+                "startup-stage-distributed",
+                rune::col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(
+                        rune::row()
+                            .px(20.0)
+                            .gap(8.0)
+                            .child(back_button(
+                                !state.can_return_to_startup_choice(),
+                                preferences,
+                                kit,
+                            ))
+                            .child(rune::spacer())
+                            .children(
+                                (state.connected()
+                                    && !state.startup.distributed_origin_editing
+                                    && state.registration.context.is_some())
+                                .then(|| {
+                                    ActionButton::new("Open Workstation")
+                                        .key("startup-open-workstation")
+                                        .finish(MetalFinish::Fractured)
+                                        .on_press_tx(State::finish_startup)
+                                        .build(kit, preferences, None)
+                                }),
+                            ),
+                    )
+                    .child(views::setup_gateway(state, cx, kit)),
+            )
+        };
+        let top_inset = if embedded {
+            let height = window.map_or(780.0, |size| size[1]);
+            ((height - 440.0) * 0.42).clamp(20.0, 168.0)
         } else {
-            views::setup_gateway(state, cx, kit).transition(app::surface_transition(
-                preferences.reduced_motion,
-                Transition::opacity().combined(Transition::offset(0.0, 6.0)),
-            ))
+            20.0
         };
         let setup = rune::col()
             .key("startup-setup")
@@ -338,128 +219,676 @@ pub(crate) fn view(
             .w_full()
             .max_w(820.0)
             .h_full()
-            .pt(20.0)
-            .child(header)
-            .child(body);
-        root = root.child(setup);
-        if let Some(mark) = moving_mark(state, cx, Dock::Setup, preferences, cx.layout("startup")) {
-            root = root.child(mark);
-        }
-        return root;
+            .pt(top_inset)
+            .child(
+                rune::row()
+                    .key("startup-setup-header")
+                    .transition(Transition::none())
+                    .instant_changes()
+                    .w_full()
+                    .center()
+                    .child(orbit::static_mark(SETUP_MARK, 47.0)),
+            )
+            .child(
+                rune::col()
+                    .key(stage)
+                    .transition(app::surface_transition(
+                        preferences.reduced_motion,
+                        Transition::opacity().combined(Transition::offset(18.0, 0.0)),
+                    ))
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(body),
+            );
+        return root.child(setup);
     }
-    remember_mark(state, cx, "startup-orbit");
-    root.child(choose(state, preferences, kit, cx.layout_size("startup")))
+    root.child(choose(state, preferences, kit, window))
 }
 
 fn choose(state: &State, preferences: ViewPreferences, kit: &Kit, window: Option<[f32; 2]>) -> El {
     let [width, height] = window.unwrap_or([640.0, 480.0]);
-    // Leave room for the controls before containing the complete orbit in the remaining space.
-    let [orbit_width, orbit_height] = orbit::display_size(Some([width, height - 210.0]));
-    let scrim = theme::hex(theme::CAST_SHADOW);
+    let controls_height = if state.startup.reentry { 276.0 } else { 258.0 };
+    let [_, orbit_height] = orbit::display_size(Some([width, height - controls_height]));
+    let creating = state.connection_profiles.embedded_folder.open;
+    let controls = if creating {
+        folder_form(state, preferences, kit)
+    } else {
+        folder_grid(state, preferences, kit, width)
+    };
+    let exit = (!creating).then(|| {
+        let (label, key, disabled) = if state.startup.reentry {
+            (
+                "Back to Workstation",
+                BACK,
+                state.startup.pending_destination.is_some(),
+            )
+        } else {
+            (
+                "Continue offline",
+                CONTINUE_OFFLINE,
+                !state.can_choose_startup_destination(),
+            )
+        };
+        ActionButton::new(label)
+            .key(key)
+            .finish(MetalFinish::Gunmetal)
+            .disabled(disabled)
+            .on_press_tx(State::leave_folder_chooser)
+            .build(kit, preferences, None)
+            .on_key(|state: &mut State, event, tx| {
+                activate_on_return(state, event, tx, State::leave_folder_chooser)
+            })
+    });
+    let (list_exit, footer_exit) = if state.startup.reentry {
+        (exit, None)
+    } else {
+        (None, exit)
+    };
     rune::col()
         .key("startup-choose")
         .transition(Transition::none())
         .w_full()
+        .h_full()
         .items_center()
-        .gap(8.0)
-        .child(
-            orbit::view(
-                state.startup.seconds(state.clock) as f32,
-                !preferences.reduced_motion,
-                orbit_width,
-                orbit_height,
-            )
-            .transition(Transition::none())
-            .inert(),
-        )
+        .gap(14.0)
+        .pt((height * 0.11).clamp(22.0, 88.0))
+        .pb(18.0)
+        .child(orbit::static_mark("startup-orbit", orbit_height))
         .child(
             rune::col()
                 .key("startup-choice-controls")
                 .w_full()
-                .max_w(400.0)
-                .items_center()
-                .radial_gradient(
-                    [0.5, 0.45],
-                    [200.0, 82.0],
-                    [(0.0, scrim.alpha(0.72)), (1.0, scrim.alpha(0.0))],
-                )
-                .gap(14.0)
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(
-                    rune::text("Choose a backend")
-                        .font(kit.ty.body_medium)
-                        .color(theme::hex(theme::TEXT_PRIMARY)),
-                )
-                .child(
-                    rune::row()
-                        .gap(14.0)
-                        .center()
-                        .child(destination(
-                            kit,
-                            preferences,
-                            LOCAL,
-                            &icons::WORKSTATION,
-                            "Embedded",
-                            "Run on this PC",
-                            BackendKind::Local,
+                    rune::col()
+                        .key(if creating {
+                            "startup-folder-form"
+                        } else {
+                            "startup-folder-list"
+                        })
+                        .transition(app::surface_transition(
+                            preferences.reduced_motion,
+                            Transition::opacity().combined(Transition::offset(12.0, 0.0)),
                         ))
-                        .child(destination(
-                            kit,
-                            preferences,
-                            REMOTE,
-                            &icons::SERVER,
-                            "Distributed",
-                            "Use a gateway",
-                            BackendKind::Remote,
-                        )),
+                        .w_full()
+                        .items_center()
+                        .gap(14.0)
+                        .px(16.0)
+                        .pb(22.0)
+                        .child(controls)
+                        .children(list_exit),
                 ),
         )
+        .children(footer_exit)
 }
 
-fn destination(
-    kit: &Kit,
+#[derive(Clone, Copy)]
+enum Choice<'a> {
+    Embedded(&'a EmbeddedTarget),
+    AddFolder,
+}
+
+fn folder_grid(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
+    const TILE_WIDTH: f32 = 172.0;
+    const GAP: f32 = 10.0;
+    let available = (width - 32.0).max(20.0);
+    let min_tile_width = if state.startup.reentry {
+        144.0
+    } else {
+        TILE_WIDTH
+    };
+    let columns = (((available + GAP) / (min_tile_width + GAP)).floor() as usize).clamp(1, 4);
+    let tile_width = ((available + GAP) / columns as f32 - GAP).min(TILE_WIDTH);
+    let can_select = state.can_choose_startup_destination();
+    let targets = state.embedded_targets();
+    let choices: Vec<_> = targets
+        .iter()
+        .map(Choice::Embedded)
+        .chain([Choice::AddFolder])
+        .collect();
+    let mut grid = rune::col()
+        .key("startup-folder-grid")
+        .w_full()
+        .gap(GAP)
+        .child(
+            rune::row().center().child(
+                views::heading(
+                    if state.startup.reentry {
+                        "Workstation Setup"
+                    } else {
+                        "Choose a workstation folder"
+                    },
+                    kit,
+                )
+                .role("heading"),
+            ),
+        );
+    for (index, row_choices) in choices.chunks(columns).enumerate() {
+        let mut row = rune::row().center().gap(GAP);
+        for &choice in row_choices {
+            let enabled = can_select
+                && match choice {
+                    Choice::Embedded(target) => {
+                        state.can_choose_embedded_target(target.id.as_deref())
+                    }
+                    Choice::AddFolder => state.fixture || state.workspaces.container.is_some(),
+                };
+            row = row.child(choice_tile(choice, enabled, tile_width, preferences, kit));
+        }
+        grid = grid.child(row.key(format!("startup-folder-row-{index}")));
+    }
+    let status = match &state.workspaces.snapshot {
+        _ if state.local_backend.stopping || state.startup.folder_validation.is_some() => {
+            let label = if state.local_backend.stopping {
+                "Stopping the Embedded backend…"
+            } else {
+                "Checking access to the workstation folder…"
+            };
+            Some(
+                views::quiet(label, kit)
+                    .key(SWITCH_STATUS)
+                    .role("status")
+                    .focusable(true)
+                    .tab_index(-1),
+            )
+        }
+        _ if state.startup.folder_validation_error.is_some() => Some(startup_error(
+            state
+                .startup
+                .folder_validation_error
+                .as_deref()
+                .unwrap_or_default(),
+            kit,
+        )),
+        Load::Failed(error) => Some(
+            rune::col().gap(7.0).child(startup_error(error, kit)).child(
+                ActionButton::new("Retry folder access")
+                    .key("startup-workspaces-retry")
+                    .on_press(State::retry_workspace_access)
+                    .build(kit, preferences, None),
+            ),
+        ),
+        Load::Pending | Load::Loading => Some(ui_components::skeleton_text_value(
+            "Opening workstation folders",
+            150.0,
+            StatusTone::Info,
+            preferences,
+        )),
+        _ => match &state.connection_profiles.catalog {
+            Load::Failed(error) => Some(
+                rune::col().gap(7.0).child(startup_error(error, kit)).child(
+                    ActionButton::new("Reload saved folders")
+                        .key("startup-folders-retry")
+                        .on_press(State::reload_embedded_targets)
+                        .build(kit, preferences, None),
+                ),
+            ),
+            _ if state.connection_profiles.busy => Some(ui_components::skeleton_text_value(
+                "Loading saved folders",
+                150.0,
+                StatusTone::Info,
+                preferences,
+            )),
+            _ => None,
+        },
+    };
+    grid.children(status.map(|body| {
+        rune::row()
+            .w_full()
+            .center()
+            .child(rune::col().w_full().max_w(360.0).child(body))
+    }))
+}
+
+fn choice_tile(
+    choice: Choice<'_>,
+    enabled: bool,
+    width: f32,
     preferences: ViewPreferences,
-    key: &'static str,
-    glyph: &'static rune::Icon,
-    title: &'static str,
-    detail: &'static str,
-    kind: BackendKind,
+    kit: &Kit,
 ) -> El {
+    let (key, glyph, title, path) = match choice {
+        Choice::Embedded(target) => (
+            folder_key(target.id.as_deref()),
+            &glyphs::FOLDER,
+            target.name.as_str(),
+            Some(target.path.as_str()),
+        ),
+        Choice::AddFolder => (ADD_FOLDER.to_owned(), &icons::PLUS, "Add folder", None),
+    };
+    let label = path.map_or_else(|| title.to_owned(), |path| format!("Open {title}. {path}"));
+    let help = match choice {
+        Choice::Embedded(_) => path.unwrap_or_default(),
+        Choice::AddFolder => "Choose a folder or enter its path",
+    };
+    let tone = StatusTone::Accent;
     let tile = rune::col()
         .key(key)
-        .size(150.0, 150.0)
+        .size(width, 108.0)
+        .px(9.0)
         .center()
-        .gap(7.0)
+        .gap(5.0)
         .radius(12.0)
         .hover(theme::hex(theme::SURFACE_ELEVATED))
         .press(theme::hex(theme::SURFACE))
         .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
         .role("button")
-        .focusable(true)
-        .label(format!("{title}. {detail}"))
-        .on_press_tx(move |state: &mut State, tx| state.open_startup_setup(kind, tx))
-        .on_key(move |state: &mut State, event, tx| {
-            activate_on_return(state, event, tx, |state, tx| {
-                state.open_startup_setup(kind, tx)
-            })
-        })
+        .disabled(!enabled)
+        .focusable(enabled)
+        .label(label)
+        .help(help)
         .child(
-            rune::icon(glyph, 27.0)
-                .color(theme::hex(theme::TEXT_SECONDARY))
+            rune::row()
+                .size(44.0, 44.0)
+                .radius(22.0)
+                .center()
+                .fill(tone.bg())
+                .border(1.0, tone.border())
+                .child(rune::icon(glyph, 21.0).color(tone.fg()))
                 .a11y_hidden(),
         )
         .child(
             rune::text(title)
                 .font(kit.ty.body_medium)
                 .color(theme::hex(theme::TEXT_PRIMARY))
+                .max_w(width - 18.0)
+                .truncate()
                 .a11y_hidden(),
         )
-        .child(
-            rune::text(detail)
+        .children(path.map(|path| {
+            rune::text(path)
                 .font(kit.ty.small)
                 .color(theme::hex(theme::TEXT_SECONDARY))
+                .max_w(width - 18.0)
+                .truncate_middle()
+                .a11y_hidden()
+        }));
+    let tile = match choice {
+        Choice::Embedded(target) => {
+            let pointer_id = target.id.clone();
+            let keyboard_id = target.id.clone();
+            tile.on_press_tx(move |state: &mut State, tx| {
+                state.open_startup_target(pointer_id.as_deref(), tx);
+            })
+            .on_key(move |state: &mut State, event, tx| {
+                activate_on_return(state, event, tx, |state, tx| {
+                    state.open_startup_target(keyboard_id.as_deref(), tx);
+                })
+            })
+        }
+        Choice::AddFolder => {
+            tile.on_press_tx(State::open_embedded_folder)
+                .on_key(|state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::open_embedded_folder)
+                })
+        }
+    };
+    material::glass_control(tile, preferences)
+}
+
+fn folder_key(id: Option<&str>) -> String {
+    id.map_or_else(|| LOCAL.to_owned(), |id| format!("startup-folder-{id}"))
+}
+
+fn folder_form(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let form = &state.connection_profiles.embedded_folder;
+    let ready = matches!(state.connection_profiles.catalog, Load::Ready(_));
+    let mut actions = rune::row()
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(
+            ActionButton::new("Choose folder")
+                .key("startup-folder-browse")
+                .icon(&glyphs::FOLDER_OPEN)
+                .finish(MetalFinish::Gunmetal)
+                .disabled(form.saving)
+                .on_press_tx(State::choose_embedded_folder)
+                .build(kit, preferences, None),
+        )
+        .child(rune::spacer())
+        .child(
+            ActionButton::new("Cancel")
+                .key("startup-folder-cancel")
+                .finish(MetalFinish::Gunmetal)
+                .disabled(form.saving)
+                .on_press_tx(State::close_embedded_folder)
+                .build(kit, preferences, None),
+        );
+    actions = actions.child(
+        ActionButton::new("Save folder")
+            .key("startup-folder-save")
+            .busy(form.saving)
+            .disabled(state.connection_profiles.busy || !ready || form.path.text.trim().is_empty())
+            .finish(MetalFinish::Fractured)
+            .on_press_tx(State::save_embedded_folder)
+            .build(kit, preferences, None),
+    );
+    material::glass(
+        rune::col()
+            .w_full()
+            .max_w(484.0)
+            .padding(24.0)
+            .gap(14.0)
+            .radius(16.0)
+            .child(views::heading("Add a workstation folder", kit).role("heading"))
+            .child(
+                TextInput::new(&form.path)
+                    .label("Folder path")
+                    .placeholder("/absolute/path/to/workstation")
+                    .width(None)
+                    .disabled(form.saving)
+                    .on_edit(|state: &mut State| {
+                        &mut state.connection_profiles.embedded_folder.path
+                    })
+                    .on_change(|state: &mut State, _| state.embedded_folder_path_changed())
+                    .on_submit(State::save_embedded_folder)
+                    .build(kit)
+                    .key("startup-folder-path"),
+            )
+            .children(form.error.as_deref().map(|error| startup_error(error, kit)))
+            .children(match &state.connection_profiles.catalog {
+                Load::Failed(error) if !form.saving => Some(
+                    rune::col().gap(7.0).child(startup_error(error, kit)).child(
+                        ActionButton::new("Reload saved folders")
+                            .key("startup-folders-retry")
+                            .on_press(State::reload_embedded_targets)
+                            .build(kit, preferences, None),
+                    ),
+                ),
+                _ if !ready && state.connection_profiles.busy => {
+                    Some(ui_components::skeleton_text_value(
+                        "Loading saved folders",
+                        150.0,
+                        StatusTone::Info,
+                        preferences,
+                    ))
+                }
+                _ => None,
+            })
+            .child(actions),
+        GlassSurface::Overlay,
+        preferences,
+    )
+}
+
+fn startup_error(detail: &str, kit: &Kit) -> El {
+    rune::text(detail)
+        .font(kit.ty.small)
+        .color(StatusTone::Err.fg())
+        .w_full()
+        .min_w(0.0)
+        .wrap_anywhere()
+        .role("alert")
+}
+
+fn back_button(disabled: bool, preferences: ViewPreferences, kit: &Kit) -> El {
+    ActionButton::new("Back")
+        .key(BACK)
+        .finish(MetalFinish::Gunmetal)
+        .disabled(disabled)
+        .on_press_tx(State::return_to_startup_choice)
+        .build(kit, preferences, None)
+        .on_key(|state: &mut State, event, tx| {
+            activate_on_return(state, event, tx, State::return_to_startup_choice)
+        })
+}
+
+fn check_divider() -> El {
+    rune::el()
+        .w_full()
+        .h(1.0)
+        .fill(theme::hex(theme::BORDER_SUBTLE).alpha(0.55))
+        .a11y_hidden()
+}
+
+fn embedded_stage(state: &State, preferences: ViewPreferences, kit: &Kit) -> (&'static str, El) {
+    let stage = if state.connected() {
+        state
+            .startup
+            .wiring
+            .as_ref()
+            .map_or(WiringStage::Registration, |wiring| wiring.stage)
+    } else {
+        WiringStage::Connection
+    };
+    let (key, dot, checks, detail, next) = match stage {
+        WiringStage::Connection => {
+            let (detail, next) = connection_actions(state, preferences, kit);
+            (
+                "startup-stage-starting",
+                CONNECTION_DOT,
+                connection_checks(state, preferences, kit),
+                detail,
+                next,
+            )
+        }
+        WiringStage::Registration => {
+            let (detail, next) = registration_actions(state, preferences, kit);
+            (
+                "startup-stage-registering",
+                REGISTRATION_DOT,
+                registration_checks(state, preferences, kit),
+                detail,
+                next,
+            )
+        }
+        WiringStage::HealthChecks => (
+            "startup-stage-embedded-health",
+            HEALTH_CHECKS_DOT,
+            startup_checks::embedded_content(
+                state,
+                state.startup_health_checks_pending(),
+                preferences,
+                kit,
+            ),
+            None,
+            None,
+        ),
+    };
+    let enter = (stage == WiringStage::HealthChecks).then(|| {
+        rune::row().w_full().justify_center().child(
+            ActionButton::new("Enter Workstation")
+                .key(ENTER_WORKSTATION)
+                .finish(MetalFinish::Fractured)
+                .on_press_tx(State::finish_startup)
+                .build(kit, preferences, None)
+                .on_key(|state: &mut State, event, tx| {
+                    activate_on_return(state, event, tx, State::finish_startup)
+                }),
+        )
+    });
+    let footer = (stage != WiringStage::HealthChecks).then(|| {
+        rune::row()
+            .key("startup-embedded-actions")
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(back_button(false, preferences, kit))
+            .child(rune::spacer())
+            .children(next)
+    });
+    let body = material::glass(
+        rune::col()
+            .key(EMBEDDED_STAGE)
+            .role("group")
+            .label("Workstation setup")
+            .focusable(true)
+            .tab_index(-1)
+            .w_full()
+            .max_w(520.0)
+            .padding(24.0)
+            .gap(14.0)
+            .radius(16.0)
+            .child(checks)
+            .children(enter)
+            .children(footer)
+            .children(detail),
+        GlassSurface::Overlay,
+        preferences,
+    );
+    let slide = rune::col()
+        .items_center()
+        .child(body)
+        .child(step_dots(dot, kit));
+    (key, views::scroll(slide, "startup-stage-scroll"))
+}
+
+fn step_dots(active: &str, kit: &Kit) -> El {
+    let steps = [CONNECTION_DOT, REGISTRATION_DOT, HEALTH_CHECKS_DOT];
+    let mut current = 1;
+    let mut dots = rune::row().key("startup-wiring-dots").center_y().gap(7.0);
+    for (index, step) in steps.into_iter().enumerate() {
+        if step == active {
+            current = index + 1;
+        }
+        dots = dots.child(
+            rune::el()
+                .key(step)
+                .size(7.0, 7.0)
+                .radius(8.0)
+                .fill(if step == active {
+                    kit.c.icon_accent
+                } else {
+                    kit.c.border_strong
+                })
                 .a11y_hidden(),
         );
-    material::glass_control(tile, preferences)
+    }
+    dots.role("status")
+        .label(format!("Step {current} of {}", steps.len()))
+}
+
+fn connection_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let companion = match &state.local_backend.binary_status {
+        _ if state.connected() => CheckStatus::Passed,
+        BinaryDiscoveryStatus::Ready(_) => CheckStatus::Passed,
+        BinaryDiscoveryStatus::Missing(_) => CheckStatus::Failed,
+        BinaryDiscoveryStatus::Unknown
+            if state.connection.status == ConnectionStatus::Connecting =>
+        {
+            CheckStatus::Checking
+        }
+        BinaryDiscoveryStatus::Unknown => CheckStatus::Pending,
+    };
+    let connection = match &state.connection.status {
+        ConnectionStatus::Connected => CheckStatus::Passed,
+        _ if companion == CheckStatus::Failed => CheckStatus::Pending,
+        ConnectionStatus::Connecting => CheckStatus::Checking,
+        ConnectionStatus::Failed(_) => CheckStatus::Failed,
+        ConnectionStatus::Disconnected => CheckStatus::Pending,
+    };
+    startup_checks::list(
+        "startup-wiring-connection-checks",
+        "Embedded connection checks",
+    )
+    .gap(8.0)
+    .child(startup_checks::row(
+        "startup-wiring-check-companion",
+        "Companion executable",
+        companion,
+        preferences,
+        kit,
+    ))
+    .child(check_divider())
+    .child(startup_checks::row(
+        "startup-wiring-check-connection",
+        "Private backend connection",
+        connection,
+        preferences,
+        kit,
+    ))
+}
+
+fn registration_checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let registration = match &state.registration.receipt {
+        _ if state.registration.context.is_some() => CheckStatus::Passed,
+        Load::Pending | Load::Loading => CheckStatus::Checking,
+        Load::Failed(_) => CheckStatus::Failed,
+        _ => CheckStatus::NeedsAttention,
+    };
+    startup_checks::list(
+        "startup-wiring-registration-checks",
+        "Workstation registration checks",
+    )
+    .gap(8.0)
+    .child(startup_checks::row(
+        "startup-wiring-check-connected",
+        "Embedded backend connection",
+        CheckStatus::Passed,
+        preferences,
+        kit,
+    ))
+    .child(check_divider())
+    .child(startup_checks::row(
+        "startup-wiring-check-registration",
+        "Registered workstation access",
+        registration,
+        preferences,
+        kit,
+    ))
+}
+
+fn connection_actions(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> (Option<El>, Option<El>) {
+    let start = |title| {
+        ActionButton::new(title)
+            .key("connect-local")
+            .disabled(state.local_backend.stopping || state.resource_save_pending())
+            .finish(MetalFinish::Fractured)
+            .on_press(State::connect_local)
+            .build(kit, preferences, None)
+    };
+    match &state.connection.status {
+        ConnectionStatus::Disconnected => (
+            match &state.local_backend.binary_status {
+                BinaryDiscoveryStatus::Missing(error) => Some(
+                    rune::col()
+                        .key("local-binary-status")
+                        .role("alert")
+                        .child(startup_error(error, kit).key("local-binary-status-detail")),
+                ),
+                _ => None,
+            },
+            Some(start("Start Embedded")),
+        ),
+        ConnectionStatus::Connecting | ConnectionStatus::Connected => (None, None),
+        ConnectionStatus::Failed(error) => {
+            (Some(startup_error(error, kit)), Some(start("Retry start")))
+        }
+    }
+}
+
+fn registration_actions(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> (Option<El>, Option<El>) {
+    match &state.registration.receipt {
+        _ if state.registration.context.is_some() => (None, None),
+        Load::Pending | Load::Loading => (None, None),
+        receipt => (
+            match receipt {
+                Load::Failed(error) => Some(startup_error(error, kit)),
+                _ => None,
+            },
+            state.can_register().then(|| {
+                ActionButton::new("Retry registration")
+                    .key("workstation-register")
+                    .finish(MetalFinish::Fractured)
+                    .on_press(State::ensure_registration)
+                    .build(kit, preferences, None)
+            }),
+        ),
+    }
 }
 
 fn activate_on_return(
@@ -478,24 +907,450 @@ fn activate_on_return(
 }
 
 impl State {
-    fn open_startup_setup(&mut self, kind: BackendKind, tx: &mut Tx) {
-        self.choose_startup_destination(kind);
-        // The input-triggered commit would otherwise fade newly mounted descendants, even
-        // when the setup container itself has no transition.
-        if self.startup.reduced_motion.get() {
-            tx.settle();
-        }
-        if self.startup.flight.is_some() {
-            tx.wake_after(std::time::Duration::from_secs_f64(1.0 / 60.0));
-        }
-        tx.focus("startup-back", tx.by_keys());
+    pub(crate) fn open_workstation_setup(&mut self, tx: &mut Tx) {
+        let return_focus = (tx.focused() == Some("nav-setup")).then_some("nav-setup");
+        self.open_workstation_setup_from(return_focus, tx);
     }
 
-    /// Render the settled backend choice through the production startup view in a fixture.
+    pub(crate) fn open_workstation_setup_from(
+        &mut self,
+        return_focus: Option<&'static str>,
+        tx: &mut Tx,
+    ) {
+        if self.startup.active() {
+            return;
+        }
+        self.startup = Startup {
+            active: true,
+            reentry: true,
+            return_focus,
+            ..Startup::default()
+        };
+        self.settings_open = false;
+        self.setup_gateway = false;
+        self.workstation_menu = None;
+        tx.instant();
+        let first =
+            if self.can_choose_embedded_target(None) && self.can_choose_startup_destination() {
+                LOCAL
+            } else {
+                BACK
+            };
+        tx.focus(first, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn dismiss_workstation_setup(&mut self, tx: &mut Tx) -> bool {
+        if !self.startup.reentry
+            || self.setup_gateway
+            || self.startup.pending_destination.is_some()
+            || self.connection_profiles.embedded_folder.open
+        {
+            return false;
+        }
+        let show_status = views::shows_workstation_status(self);
+        let focus = match self.startup.return_focus {
+            Some("inbox-toggle") if self.inbox_available() => "inbox-toggle",
+            Some("nav-setup") if !self.connected() => "nav-setup",
+            Some(views::WORKSTATION_CONNECTION_TOGGLE) if show_status => {
+                views::WORKSTATION_CONNECTION_TOGGLE
+            }
+            _ if show_status => views::WORKSTATION_FOLDER_TOGGLE,
+            _ => self.shell_focus_anchor(),
+        };
+        self.startup.finish();
+        tx.instant();
+        self.focus_workstation_return(focus, tx);
+        if matches!(
+            focus,
+            views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE
+        ) {
+            self.restore_workstation_scroll(tx);
+        } else {
+            tx.scroll_into_view(focus);
+        }
+        true
+    }
+
+    fn focus_workstation_return(&mut self, key: &'static str, tx: &mut Tx) {
+        let key = if key == views::WORKSTATION_CONNECTION_TOGGLE
+            && !self.connection_profiles.embedded_target_selected
+        {
+            views::WORKSTATION_FOLDER_TOGGLE
+        } else {
+            key
+        };
+        tx.focus(key, tx.by_keys() || tx.focus_visible());
+    }
+
+    fn leave_folder_chooser(&mut self, tx: &mut Tx) {
+        if self.startup.reentry {
+            self.dismiss_workstation_setup(tx);
+        } else if self.can_choose_startup_destination() {
+            self.connection_profiles.initial_selection_applied = true;
+            self.startup.finish();
+            self.page = app::Page::Workstation;
+            tx.instant();
+            tx.focus(
+                views::WORKSTATION_FOLDER_TOGGLE,
+                tx.by_keys() || tx.focus_visible(),
+            );
+        }
+    }
+
+    fn can_choose_startup_destination(&self) -> bool {
+        self.startup.active()
+            && !self.setup_gateway
+            && self.startup.folder_validation.is_none()
+            && !self.connection_profiles.embedded_folder.open
+            && self.connection.status != ConnectionStatus::Connecting
+            && !self.local_backend.stopping
+    }
+
+    pub(crate) fn active_embedded_backend(&self) -> bool {
+        self.is_local_backend() && (self.local_backend.active() || self.fixture && self.connected())
+    }
+
+    pub(crate) fn showing_gateway_setup_page(&self) -> bool {
+        self.setup_gateway && !self.startup.distributed_dialog_open()
+    }
+
+    fn can_open_workstation_backend_dialog(&self) -> bool {
+        !self.startup.active()
+            && !self.has_active_confirmation()
+            && !self.settings_open
+            && !self.commands.open
+            && !self.local_backend.stopping
+            && self.connection.status != ConnectionStatus::Connecting
+    }
+
+    pub(crate) fn open_distributed_dialog(&mut self, tx: &mut Tx) {
+        if !self.can_open_workstation_backend_dialog() {
+            return;
+        }
+        let opener = if self.is_local_backend() {
+            views::WORKSTATION_FOLDER_TOGGLE
+        } else {
+            views::WORKSTATION_CONNECTION_TOGGLE
+        };
+        self.open_workstation_setup_from(Some(opener), tx);
+        self.open_distributed_setup(tx);
+        self.startup.distributed_dialog = self.setup_gateway;
+    }
+
+    pub(crate) fn dismiss_distributed_dialog(&mut self, tx: &mut Tx) {
+        if !self.startup.distributed_dialog_open() {
+            return;
+        }
+        // An explicit backend switch can already be draining Embedded. Closing only drops the
+        // future connection attempt, while the companion finishes the requested shutdown.
+        self.startup.pending_destination = None;
+        if self.setup_gateway {
+            self.return_to_startup_choice(tx);
+        } else {
+            self.dismiss_workstation_setup(tx);
+        }
+    }
+
+    pub(crate) fn request_stop_embedded_confirmation(&mut self, tx: &mut Tx) {
+        if !self.can_open_workstation_backend_dialog() || !self.active_embedded_backend() {
+            return;
+        }
+        self.stop_embedded_confirmation = Some(self.connection.epoch);
+        tx.focus(
+            views::STOP_EMBEDDED_CANCEL,
+            tx.by_keys() || tx.focus_visible(),
+        );
+    }
+
+    pub(crate) fn dismiss_stop_embedded_confirmation(&mut self, tx: &mut Tx) {
+        if self.stop_embedded_confirmation.take().is_some() {
+            tx.focus(views::CONNECT_EMBEDDED, tx.by_keys() || tx.focus_visible());
+        }
+    }
+
+    pub(crate) fn confirm_stop_embedded(&mut self, tx: &mut Tx) {
+        let Some(epoch) = self.stop_embedded_confirmation.take() else {
+            return;
+        };
+        if self.connection.epoch == epoch
+            && self.active_embedded_backend()
+            && !self.local_backend.stopping
+            && self.connection.status != ConnectionStatus::Connecting
+        {
+            self.stop_local_backend();
+        }
+        self.focus_workstation_return(views::WORKSTATION_CONNECTION_TOGGLE, tx);
+    }
+
+    pub(crate) fn open_distributed_setup(&mut self, tx: &mut Tx) {
+        self.open_workstation_setup(tx);
+        if !self.can_choose_startup_destination() {
+            return;
+        }
+        self.startup.folder_validation_error = None;
+        if self.connected() || self.active_embedded_backend() {
+            let origin = if self.is_local_backend() {
+                self.pairing
+                    .saved_startup_origin()
+                    .unwrap_or(fleetworks_contracts::DEFAULT_API_ORIGIN)
+            } else {
+                self.connection.origin.text.as_str()
+            };
+            self.startup.distributed_origin = TextEdit::new(origin);
+            self.startup.distributed_origin_editing = true;
+            self.startup.start_default_embedded = false;
+            self.setup_gateway = true;
+        } else {
+            self.choose_startup_destination(BackendKind::Remote);
+        }
+        tx.instant();
+        tx.focus(GATEWAY_ORIGIN_INPUT, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn change_startup_distributed_origin(&mut self, tx: &mut Tx) {
+        if !self.startup.distributed_origin_editing {
+            return;
+        }
+        let draft = &self.startup.distributed_origin.text;
+        let Some(origin) = Client::canonical_origin(draft)
+            .ok()
+            .filter(|origin| origin.len() <= 2048)
+        else {
+            self.startup.distributed_origin_error =
+                Some(PairingFailure::InvalidOrigin.message().into());
+            tx.focus(GATEWAY_ORIGIN_INPUT, tx.by_keys() || tx.focus_visible());
+            return;
+        };
+        self.startup.reset_setup();
+        self.setup_gateway = false;
+        if !self.is_local_backend()
+            && self.connected()
+            && Client::canonical_origin(&self.connection.origin.text).as_ref() == Ok(&origin)
+        {
+            self.page = app::Page::Workstation;
+            self.dismiss_workstation_setup(tx);
+            return;
+        }
+        self.begin_startup_destination(Destination::Distributed(origin), tx);
+    }
+
+    fn open_startup_target(&mut self, id: Option<&str>, tx: &mut Tx) {
+        if !self.can_choose_startup_destination() || !self.can_choose_embedded_target(id) {
+            return;
+        }
+        if self.startup.reentry && self.embedded_target_is_active(id) {
+            self.connection_profiles.embedded_target_selected = true;
+            self.page = app::Page::Workstation;
+            self.dismiss_workstation_setup(tx);
+            return;
+        }
+        self.startup.folder_validation_error = None;
+        if !self.fixture && (self.connected() || self.active_embedded_backend()) {
+            let attempt = Arc::new(());
+            if let Some(request) = self.validate_embedded_target(id, Arc::clone(&attempt)) {
+                self.startup.folder_validation = Some(FolderValidation {
+                    attempt,
+                    _request: request,
+                });
+                tx.focus(SWITCH_STATUS, tx.by_keys() || tx.focus_visible());
+            } else {
+                self.startup.folder_validation_error =
+                    Some("Could not check the workstation folder. Try again.".into());
+            }
+            return;
+        }
+        self.begin_startup_destination(Destination::Embedded(id.map(str::to_owned)), tx);
+    }
+
+    pub(crate) fn complete_startup_folder_validation(
+        &mut self,
+        id: Option<String>,
+        attempt: &Arc<()>,
+        result: Result<(), String>,
+        tx: &mut Tx,
+    ) {
+        if !self
+            .startup
+            .folder_validation
+            .as_ref()
+            .is_some_and(|validation| Arc::ptr_eq(&validation.attempt, attempt))
+        {
+            return;
+        }
+        self.startup.folder_validation = None;
+        let result = result.and_then(|()| {
+            self.can_choose_embedded_target(id.as_deref())
+                .then_some(())
+                .ok_or_else(|| "That workstation folder is no longer available.".into())
+        });
+        if let Err(error) = result {
+            self.startup.folder_validation_error = Some(error);
+            tx.focus(
+                folder_key(id.as_deref()),
+                tx.by_keys() || tx.focus_visible(),
+            );
+            return;
+        }
+        self.begin_startup_destination(Destination::Embedded(id), tx);
+    }
+
+    fn begin_startup_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        if self.connected() || self.local_backend.session.is_some() {
+            self.disconnect();
+        }
+        if self.local_backend.stopping {
+            self.startup.pending_destination = Some(destination);
+            tx.instant();
+            tx.focus(SWITCH_STATUS, tx.by_keys() || tx.focus_visible());
+            return;
+        }
+        self.start_startup_destination(destination, tx);
+    }
+
+    fn start_startup_destination(&mut self, destination: Destination, tx: &mut Tx) {
+        match destination {
+            Destination::Embedded(id) => self.start_embedded_target(id.as_deref(), tx),
+            Destination::Distributed(origin) => {
+                self.set_backend_kind(BackendKind::Remote);
+                self.connection.origin = TextEdit::new(&origin);
+                self.profile_editor_changed(true);
+                self.setup_gateway = true;
+                self.connect();
+                tx.instant();
+                if !self.startup.distributed_dialog_open() {
+                    tx.focus(BACK, tx.by_keys() || tx.focus_visible());
+                }
+            }
+        }
+    }
+
+    fn start_embedded_target(&mut self, id: Option<&str>, tx: &mut Tx) {
+        if !self.select_embedded_target(id) {
+            self.startup.folder_validation_error =
+                Some("That workstation folder is no longer available.".into());
+            return;
+        }
+        self.startup.target_id = id.map(str::to_owned);
+        self.choose_startup_destination(BackendKind::Local);
+        self.startup.wiring = Some(Wiring::default());
+        self.connect_local();
+        tx.instant();
+        tx.focus(EMBEDDED_STAGE, tx.by_keys() || tx.focus_visible());
+        tx.wake_after(Duration::ZERO);
+    }
+
+    pub(crate) fn poll_startup_default(&mut self, tx: &mut Tx) -> bool {
+        if self.local_backend.stopping {
+            return false;
+        }
+        if let Some(destination) = self.startup.pending_destination.take() {
+            self.start_startup_destination(destination, tx);
+            return true;
+        }
+        if !self.startup.start_default_embedded
+            || self.workspaces.container.is_none()
+            || !self.can_choose_startup_destination()
+        {
+            return false;
+        }
+        self.startup.start_default_embedded = false;
+        self.open_startup_target(None, tx);
+        true
+    }
+
+    pub(crate) fn poll_startup_wiring(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.setup_gateway
+            || !self.is_local_backend()
+            || self.startup.distributed_origin_editing
+        {
+            return false;
+        }
+        let connected = self.connected();
+        let registered = self.registration.context.is_some();
+        let registration_failed = matches!(self.registration.receipt, Load::Failed(_));
+        let Some(wiring) = self.startup.wiring.as_mut() else {
+            return false;
+        };
+        if !connected {
+            let changed = wiring.stage != WiringStage::Connection;
+            *wiring = Wiring::default();
+            return changed;
+        }
+        if !registered && wiring.stage != WiringStage::Connection {
+            let changed = wiring.stage != WiringStage::Registration;
+            wiring.stage = WiringStage::Registration;
+            wiring.hold_until = None;
+            if changed {
+                tx.focus(EMBEDDED_STAGE, tx.focus_visible());
+            }
+            return changed;
+        }
+        match wiring.stage {
+            WiringStage::Connection => {
+                if !registration_failed && wiring.hold(now, tx) {
+                    return false;
+                }
+                wiring.stage = WiringStage::Registration;
+                wiring.hold_until = None;
+                if registered {
+                    // Registration can finish while the connection checks are still visible.
+                    // Schedule its own hold even when Reduced Motion produces no transition frames.
+                    wiring.hold(now, tx);
+                }
+                tx.focus(EMBEDDED_STAGE, tx.focus_visible());
+            }
+            WiringStage::Registration => {
+                if wiring.hold(now, tx) {
+                    return false;
+                }
+                wiring.stage = WiringStage::HealthChecks;
+                wiring.hold_until = None;
+                tx.focus(ENTER_WORKSTATION, tx.focus_visible());
+                if !self.readiness_pending()
+                    && self.readiness_error.is_none()
+                    && matches!(self.readiness, Load::Idle | Load::Ready(_))
+                    && !self.startup_health_observed_at(now)
+                {
+                    self.refresh_readiness();
+                }
+            }
+            WiringStage::HealthChecks => return false,
+        }
+        true
+    }
+
+    fn startup_health_checks_pending(&self) -> bool {
+        self.readiness_pending()
+            || matches!(self.readiness, Load::Idle | Load::Pending | Load::Loading)
+    }
+
+    pub(crate) fn showing_embedded_health_checks(&self) -> bool {
+        self.startup.active()
+            && self.setup_gateway
+            && self.is_local_backend()
+            && self.registration.context.is_some()
+            && self
+                .startup
+                .wiring
+                .as_ref()
+                .is_some_and(|wiring| wiring.stage == WiringStage::HealthChecks)
+    }
+
+    fn startup_health_observed_at(&self, now: f64) -> bool {
+        self.readiness_received_at.is_some()
+            && startup_checks::scoped_readiness(self).is_some_and(|readiness| {
+                readiness.checks.is_empty()
+                    || readiness.checks.iter().any(|check| {
+                        self.readiness_check_applies(check)
+                            && self.readiness_check_fresh_at(check, now)
+                    })
+            })
+    }
+
+    /// Render the settled Embedded folder chooser with synthetic effects.
     pub fn fixture_show_backend_choice(&mut self) {
         if self.fixture {
             self.startup = Startup::cold_launch();
-            self.startup.settled = true;
         }
     }
 
@@ -507,88 +1362,132 @@ impl State {
         }
     }
 
-    /// Select a setup path while retaining the explicit Start or Connect action.
+    /// Begin a connected Embedded fixture on the registration slide.
+    pub fn fixture_show_embedded_registration(&mut self) {
+        if self.fixture {
+            self.startup.wiring = Some(Wiring {
+                stage: WiringStage::Registration,
+                hold_until: None,
+            });
+        }
+    }
+
+    /// Begin a connected Embedded setup fixture on the initial health slide.
+    pub fn fixture_show_embedded_health_checks(&mut self) {
+        if self.fixture {
+            self.startup.wiring = Some(Wiring {
+                stage: WiringStage::HealthChecks,
+                hold_until: None,
+            });
+        }
+    }
+
+    /// Open setup after a user or fixture chooses a target.
     pub(crate) fn choose_startup_destination(&mut self, kind: BackendKind) {
         if !self.startup.active() || self.setup_gateway {
             return;
         }
         // An outstanding profile read can populate the catalog but must respect the explicit choice.
         self.connection_profiles.initial_selection_applied = true;
-        self.startup.docked_pose = self.startup.seconds(self.clock) as f32;
-        self.startup.start_flight(Dock::Setup, self.clock);
-        self.startup.settled = true;
+        self.startup.start_default_embedded = false;
         self.set_backend_kind(kind);
         self.setup_gateway = true;
         self.prefill_startup_distributed_url();
     }
 
+    fn can_return_to_startup_choice(&self) -> bool {
+        self.startup.active()
+            && self.setup_gateway
+            && (self.startup.reentry || self.is_local_backend() || !self.connected())
+    }
+
     pub(crate) fn return_to_startup_choice(&mut self, tx: &mut Tx) {
-        if !self.startup.active() || !self.setup_gateway || self.connected() {
+        if !self.can_return_to_startup_choice() {
             return;
         }
+        let draft = self.startup.distributed_origin_editing;
+        let distributed = draft || !self.is_local_backend();
         // Leaving a pending attempt uses the same cancellation and stale-response fence as setup.
-        if self.connection.status == ConnectionStatus::Connecting
-            || self.pairing.busy()
-            || self.pairing.paused
+        if !draft
+            && (self.is_local_backend()
+                || self.connection.status == ConnectionStatus::Connecting
+                || self.pairing.busy()
+                || self.pairing.paused)
         {
             self.disconnect();
         }
         self.setup_gateway = false;
-        self.startup.flight = None;
-        if self.startup.reduced_motion.get() {
-            tx.settle();
+        self.startup.reset_setup();
+        if distributed
+            && self.startup.distributed_dialog_open()
+            && self.dismiss_workstation_setup(tx)
+        {
+            return;
         }
-        tx.focus(
-            if self.is_local_backend() {
-                LOCAL
+        tx.instant();
+        let key = if self.local_backend.stopping {
+            SWITCH_STATUS.to_owned()
+        } else if distributed {
+            if self.can_choose_embedded_target(None) {
+                LOCAL.to_owned()
+            } else if self.startup.reentry {
+                BACK.to_owned()
             } else {
-                REMOTE
-            },
-            tx.by_keys(),
-        );
+                CONTINUE_OFFLINE.to_owned()
+            }
+        } else {
+            folder_key(self.startup.target_id.as_deref())
+        };
+        tx.focus(key, tx.by_keys() || tx.focus_visible());
     }
 
     pub(crate) fn finish_gateway_setup(&mut self, tx: &mut Tx) {
-        if !self.startup.active() {
-            self.setup_gateway = false;
-            if self.settings_open {
-                self.settings_open = false;
-                tx.focus("open-workstation-settings", tx.by_keys());
-            }
+        if self.startup.active() {
+            self.finish_startup(tx);
             return;
         }
-        if !self.connected() || self.registration.context.is_none() {
-            return;
+        self.setup_gateway = false;
+        if self.settings_open {
+            self.settings_open = false;
+            tx.focus("open-workstation-settings", tx.by_keys());
         }
-        self.startup.start_flight(Dock::Setup, self.clock);
-        if self.startup.flight.is_some() {
-            tx.wake_after(std::time::Duration::from_secs_f64(1.0 / 60.0));
-        }
-        self.startup.data_step = startup_data::first_unfinished(self);
-        self.startup.data_checks = self.startup.data_step.is_none();
-        self.backend_read(crate::backend::ReadRequest::Profile);
-        if !self.readiness_pending() {
-            self.refresh_readiness();
-        }
-        self.drive_startup_dataset();
-        tx.instant();
-        tx.focus("startup-data-stage", tx.by_keys());
     }
 
     pub(crate) fn finish_startup(&mut self, tx: &mut Tx) {
-        if !self.startup.active() || !self.connected() || self.registration.context.is_none() {
+        if !self.startup.active()
+            || !self.connected()
+            || self.registration.context.is_none()
+            || self.startup.distributed_origin_editing
+        {
             return;
         }
-        self.startup.start_flight(Dock::Rail, self.clock);
-        if self.startup.flight.is_some() {
-            tx.wake_after(std::time::Duration::from_secs_f64(1.0 / 60.0));
+        if self.is_local_backend()
+            && !self
+                .startup
+                .wiring
+                .as_ref()
+                .is_some_and(|wiring| wiring.stage == WiringStage::HealthChecks)
+        {
+            return;
         }
+        let focus = if self.startup.reentry {
+            self.startup
+                .return_focus
+                .filter(|key| {
+                    matches!(
+                        *key,
+                        views::WORKSTATION_FOLDER_TOGGLE | views::WORKSTATION_CONNECTION_TOGGLE
+                    )
+                })
+                .unwrap_or(views::WORKSTATION_FOLDER_TOGGLE)
+        } else {
+            "nav-workstation"
+        };
         self.startup.finish();
         self.setup_gateway = false;
         self.page = app::Page::Workstation;
-        // Mount the shell on this commit, so it does not animate over the mark's own flight.
         tx.instant();
-        tx.focus("nav-workstation", tx.by_keys());
+        self.focus_workstation_return(focus, tx);
     }
 }
 
@@ -599,24 +1498,10 @@ mod tests {
     use crate::app::Intent;
     use fleetworks_contracts::connect::RegistrationReceipt;
     use fleetworks_contracts::context::RegisteredContext;
-    use fleetworks_contracts::readiness::{
-        DatasetKind, DatasetRef, MaintenanceOperation, ReadinessAction, ReadinessActionId,
-        ReadinessCheck, ReadinessCheckId, ReadinessState, WorkstationReadiness,
-    };
-    use fleetworks_contracts::DatasetUpload;
-
-    #[test]
-    fn opening_clock_runs_once_and_holds_the_last_pose() {
-        let mut startup = Startup::cold_launch();
-        startup.begin(10.0);
-        startup.begin(15.0);
-        assert_eq!(startup.seconds(11.5), 1.5);
-        assert!(startup.next_wake(11.5).is_some());
-        assert_eq!(startup.seconds(15.0), INTRO_SECONDS);
-        assert_eq!(startup.next_wake(15.0), None);
-        startup.reduced_motion.set(true);
-        assert_eq!(startup.next_wake(11.5), None);
-    }
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
 
     fn runtime(size: (f32, f32), reduced_motion: bool) -> rune::Runtime<State> {
         let mut state = State::fixture();
@@ -653,6 +1538,15 @@ mod tests {
         runtime.pointer_up(x, y);
     }
 
+    fn assert_focused(runtime: &rune::Runtime<State>, key: &str) {
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.focused && !element.exiting
+            }),
+            "expected focus on {key}"
+        );
+    }
+
     fn assert_opaque(runtime: &rune::Runtime<State>, key: &str) {
         let (_, opacity) = runtime
             .presented(key)
@@ -677,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn both_paths_are_keyboard_usable_on_the_first_frame_and_back_does_not_replay() {
+    fn folder_tiles_and_static_mark_are_visible_immediately_on_open_and_return() {
         for (size, reduced) in [
             ((640.0, 480.0), false),
             ((640.0, 480.0), true),
@@ -697,10 +1591,16 @@ mod tests {
                 orbit_y + orbit_h <= controls_y,
                 "controls backing must leave the full orbit visible"
             );
-            for (choice, name) in [(LOCAL, "Embedded"), (REMOTE, "Distributed")] {
+            for (choice, name) in [
+                (LOCAL, "Open Default folder"),
+                (ADD_FOLDER, "Add folder"),
+                (CONTINUE_OFFLINE, "Continue offline"),
+            ] {
                 let ([x, y, w, h], alpha) = runtime.presented(choice).expect("first-frame tile");
-                assert_eq!(w, h, "backend choice must be square");
-                assert_eq!(alpha, 1.0, "the tile must be visible immediately");
+                assert_eq!(
+                    alpha, 1.0,
+                    "folder choices must be ready on the first frame"
+                );
                 assert!(x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1);
                 assert!(runtime.elements().iter().any(|element| {
                     element.key.as_deref() == Some(choice)
@@ -710,59 +1610,462 @@ mod tests {
                             .is_some_and(|v| v.starts_with(name))
                 }));
             }
+            assert!(runtime.find("startup-distributed").is_none());
+            assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+            tick(&mut runtime, 0.7);
+            assert_opaque(&runtime, LOCAL);
+            assert_opaque(&runtime, ADD_FOLDER);
             key(&mut runtime, rune::Key::Tab);
-            runtime.frame(0.02);
+            runtime.frame(0.03);
             key(&mut runtime, rune::Key::Enter);
             runtime.frame(0.30);
+            tick(&mut runtime, 3.02);
+            tick(&mut runtime, 3.25);
             assert_eq!(runtime.state.backend_kind, BackendKind::Local);
-            assert!(runtime.find("connect-local").is_some());
+            assert_eq!(
+                runtime.state.connection.status,
+                ConnectionStatus::Connecting
+            );
+            assert!(runtime.find("startup-stage-starting").is_some());
+            assert!(runtime.find("connect-local").is_none());
+            assert!(runtime.state.intents.contains(&Intent::Connect));
 
             click(&mut runtime, "startup-back");
-            if reduced {
-                runtime.frame(0.0);
-                assert_opaque(&runtime, LOCAL);
-                assert_opaque(&runtime, REMOTE);
-                assert_opaque(&runtime, "startup-orbit");
-            }
             runtime.frame(0.60);
-            assert_eq!(runtime.state.startup.seconds(0.6), INTRO_SECONDS);
+            assert_opaque(&runtime, LOCAL);
+            assert_opaque(&runtime, ADD_FOLDER);
+            assert_opaque(&runtime, "startup-orbit");
             assert!(runtime.find("startup-orbit").is_some());
-            assert!(runtime.find(REMOTE).is_some());
+            assert!(runtime.find(ADD_FOLDER).is_some());
 
             key(&mut runtime, rune::Key::Tab);
             runtime.frame(0.62);
             key(&mut runtime, rune::Key::Text(" ".into()));
-            if reduced {
-                runtime.frame(0.0);
-                assert_opaque(&runtime, "gateway-origin");
-                assert_opaque(&runtime, "connect");
-            }
             runtime.frame(0.90);
-            assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
-            assert!(runtime.find("gateway-origin").is_some());
-            assert!(runtime.find("connect").is_some());
+            assert!(runtime.find("startup-folder-browse").is_some());
+            assert!(runtime.find("startup-folder-path/value/input").is_some());
             assert!(runtime.find("nav-workstation").is_none());
             assert!(!runtime.state.connected());
             assert!(runtime.state.client.is_none());
-            assert!(!runtime
-                .state
-                .intents
-                .iter()
-                .any(|intent| { matches!(intent, Intent::Connect | Intent::PairingConnect) }));
+            assert_eq!(
+                runtime
+                    .state
+                    .intents
+                    .iter()
+                    .filter(|intent| matches!(intent, Intent::Connect))
+                    .count(),
+                1
+            );
         }
+    }
+
+    #[test]
+    fn workstation_setup_exit_and_active_folder_keep_the_embedded_connection() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin =
+            TextEdit::new(fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN);
+        let epoch = state.connection.epoch;
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.on_key = crate::app::spec().on_key;
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        let opener = views::WORKSTATION_FOLDER_TOGGLE;
+        for (time, exit_key) in [
+            (0.1, Some(Key::Escape)),
+            (1.1, Some(Key::Enter)),
+            (2.1, None),
+        ] {
+            click(&mut runtime, opener);
+            runtime.frame(time);
+            click(&mut runtime, "workstation-folder-choose");
+            runtime.frame(time + 0.1);
+            assert!(runtime.find("workstation-stop-local-backend").is_none());
+            assert!(runtime.find(ADD_FOLDER).is_some());
+            assert!(!runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Stop Embedded"));
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(LOCAL) && element.focused && !element.exiting
+            }));
+            let ([x, y, width, height], _) = runtime.presented("startup-folder-grid").unwrap();
+            let back = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(BACK))
+                .expect("Back to Workstation");
+            assert!(back
+                .path
+                .split('/')
+                .any(|part| part == "startup-folder-list"));
+            assert_eq!(back.visible, back.rect);
+            assert!(back.rect[1] >= y + height);
+            assert!((back.rect[0] + back.rect[2] / 2.0 - (x + width / 2.0)).abs() < 1.0);
+            if let Some(exit_key) = exit_key {
+                key(&mut runtime, exit_key);
+            } else {
+                click(&mut runtime, BACK);
+            }
+            runtime.frame(time + 0.2);
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+            assert!(runtime.state.registration.context.is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(opener) && element.focused && !element.exiting
+            }));
+        }
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+        assert!(!runtime.state.intents.contains(&Intent::StopLocalBackend));
+    }
+
+    #[test]
+    fn editing_distributed_origin_keeps_active_backends_until_valid_submission() {
+        use crate::pairing::PairingStage;
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        for (kind, active_origin) in [
+            (BackendKind::Local, DEFAULT_LOCAL_ORIGIN),
+            (BackendKind::Remote, "https://existing.example.test/"),
+        ] {
+            let opener = match kind {
+                BackendKind::Local => views::WORKSTATION_FOLDER_TOGGLE,
+                _ => views::WORKSTATION_CONNECTION_TOGGLE,
+            };
+            let mut state = crate::tests::registered_fixture();
+            state.backend_kind = kind;
+            state.connection.origin = TextEdit::new(active_origin);
+            state.pairing.fixture_enabled = true;
+            let epoch = state.connection.epoch;
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::app::view,
+                (1280.0, 800.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            click(&mut runtime, opener);
+            runtime.frame(0.05);
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
+            runtime.frame(0.2);
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find("workstation-status").is_some());
+            assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
+            assert!(runtime.find("gateway-setup-done").is_none());
+            let continue_button = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("gateway-change-origin"))
+                .expect("Continue to pairing");
+            assert!(continue_button.rect[3] > 0.0);
+            assert_eq!(continue_button.visible, continue_button.rect);
+            let registration = runtime.state.registration.context.clone();
+            runtime.update(|state, _| {
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("http://gateway.example.test");
+            });
+            runtime.frame(0.3);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.4);
+            assert!(runtime.state.startup.distributed_origin_error.is_some());
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+            assert_eq!(runtime.state.connection.origin.text, active_origin);
+
+            key(&mut runtime, Key::Escape);
+            runtime.frame(0.5);
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.find("distributed-connection-dialog").is_none());
+            assert!(runtime.find("workstation-folder-options").is_none());
+            assert!(runtime.find("workstation-connection-options").is_none());
+            assert_focused(&runtime, opener);
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.connection.epoch, epoch);
+
+            click(&mut runtime, opener);
+            runtime.frame(0.6);
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
+            runtime.frame(0.65);
+            runtime.update(|state, _| {
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("https://replacement.example.test");
+            });
+            runtime.frame(0.7);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.8);
+            assert!(runtime.state.setup_gateway);
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find("workstation-status").is_some());
+            assert!(!runtime.state.startup.distributed_origin_editing);
+            assert_ne!(runtime.state.connection.epoch, epoch);
+            assert!(runtime.state.registration.context.is_none());
+            assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
+            assert_eq!(
+                runtime.state.connection.origin.text,
+                "https://replacement.example.test/"
+            );
+            assert!(matches!(
+                runtime.state.pairing.stage,
+                PairingStage::Working(_)
+            ));
+            assert!(runtime.state.intents.contains(&Intent::PairingConnect));
+
+            runtime.update(|state, _| {
+                state.connection.status = ConnectionStatus::Connected;
+                state.pairing.stage = PairingStage::Connected;
+                state.registration.context = registration;
+            });
+            runtime.frame(0.9);
+            click(&mut runtime, "gateway-setup-done");
+            runtime.frame(1.0);
+            assert!(!runtime.state.startup.active());
+            assert!(runtime.find("distributed-connection-dialog").is_none());
+            assert_focused(&runtime, opener);
+            assert!(runtime.state.connected());
+            assert_eq!(runtime.state.backend_kind, BackendKind::Remote);
+        }
+    }
+
+    #[test]
+    fn folder_selection_reveals_connect_while_embedded_is_offline() {
+        const CHOOSE_FOLDER: &str = "workstation-folder-choose";
+        const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.frame(0.0);
+        assert!(runtime.find("startup-distributed").is_none());
+        click(&mut runtime, CONTINUE_OFFLINE);
+        runtime.frame(0.1);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.find("screen-workstation").is_some());
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+        assert_focused(&runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
+        assert!(runtime.find("inbox-toggle").is_none());
+
+        click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        runtime.frame(0.15);
+        assert_focused(&runtime, CHOOSE_FOLDER);
+        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
+        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
+        let workstation = runtime
+            .presented(views::WORKSTATION_FOLDER_TOGGLE)
+            .expect("Workstation avatar")
+            .0;
+        let choose = runtime.presented(CHOOSE_FOLDER).expect("Choose folder").0;
+        let chevron = runtime.presented(FOLDER_CHEVRON).expect("upward chevron").0;
+        let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
+        assert_eq!(center_x(choose), center_x(workstation));
+        assert_eq!(center_x(chevron), center_x(workstation));
+        assert!(choose[1] + choose[3] <= chevron[1]);
+        assert!(chevron[1] + chevron[3] <= workstation[1]);
+
+        click(&mut runtime, CHOOSE_FOLDER);
+        runtime.frame(0.2);
+        assert!(!runtime.state.connection_profiles.embedded_target_selected);
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.25);
+        assert!(runtime.state.connection_profiles.embedded_target_selected);
+        assert!(runtime.state.intents.contains(&Intent::Connect));
+        click(&mut runtime, BACK);
+        runtime.frame(0.3);
+        click(&mut runtime, BACK);
+        runtime.frame(0.35);
+        assert!(runtime.find("screen-workstation").is_some());
+        assert!(runtime.find("inbox-toggle").is_none());
+        let epoch = runtime.state.connection.epoch;
+        assert!(runtime.find("workstation-folder-options").is_none());
+        assert!(runtime.find("workstation-connection-options").is_none());
+        click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+        runtime.frame(0.45);
+        assert_focused(&runtime, views::CONNECT_EMBEDDED);
+        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
+        click(&mut runtime, views::CONNECT_EMBEDDED);
+        runtime.frame(0.5);
+        assert!(runtime.state.startup.active());
+        assert!(runtime.find("startup-folder-grid").is_some());
+        assert!(!runtime.state.connected());
+        assert_eq!(runtime.state.connection.epoch, epoch);
+        click(&mut runtime, BACK);
+        runtime.frame(0.55);
+        assert!(!runtime.state.startup.active());
+        assert!(runtime.find("screen-workstation").is_some());
+        assert!(runtime.find("workstation-folder-options").is_none());
+        assert!(runtime.find("workstation-connection-options").is_none());
+        assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
+    }
+
+    #[test]
+    fn distributed_dialog_stays_open_while_embedded_shuts_down() {
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        for cancel in [false, true] {
+            let mut state = crate::tests::registered_fixture();
+            state.backend_kind = BackendKind::Local;
+            state.connection.origin = TextEdit::new(DEFAULT_LOCAL_ORIGIN);
+            state.pairing.fixture_enabled = true;
+            let mut runtime = rune::Runtime::new(
+                state,
+                crate::app::view,
+                (640.0, 480.0),
+                rune::Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+            runtime.frame(0.05);
+            assert!(runtime.find("workstation-connection-options").is_none());
+            click(&mut runtime, views::CONNECT_DISTRIBUTED);
+            runtime.frame(0.2);
+            assert!(runtime.state.connected());
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            runtime.update(|state, _| {
+                state.local_backend.stopping = true;
+                state
+                    .startup
+                    .distributed_origin
+                    .replace_text("https://gateway.example.test");
+            });
+            runtime.frame(0.3);
+            click(&mut runtime, "gateway-change-origin");
+            runtime.frame(0.4);
+            assert!(runtime.state.startup.distributed_switch_pending());
+            assert!(runtime.find("distributed-connection-dialog").is_some());
+            assert!(runtime.find(SWITCH_STATUS).is_some());
+            assert!(!runtime.state.intents.contains(&Intent::PairingConnect));
+
+            if cancel {
+                key(&mut runtime, Key::Escape);
+                runtime.frame(0.5);
+                assert!(!runtime.state.startup.active());
+                assert!(!runtime.state.startup.distributed_switch_pending());
+            }
+            runtime.update(|state, _| state.local_backend.stopping = false);
+            tick(&mut runtime, 0.6);
+            assert_eq!(
+                runtime.find("distributed-connection-dialog").is_some(),
+                !cancel
+            );
+            assert_eq!(
+                runtime.state.intents.contains(&Intent::PairingConnect),
+                !cancel
+            );
+            if !cancel {
+                key(&mut runtime, Key::Escape);
+                runtime.frame(0.7);
+                assert!(!runtime.state.startup.active());
+                assert!(!runtime.state.pairing.busy());
+                assert!(!runtime.state.connected());
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_a_new_embedded_folder_waits_for_shutdown_before_starting() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.update(|state, tx| {
+            state.backend_kind = BackendKind::Local;
+            state.local_backend.state_dir = Some("/fixture/old-folder".into());
+            state.local_backend.stopping = true;
+            state.begin_startup_destination(Destination::Embedded(None), tx);
+        });
+        tick(&mut runtime, 0.1);
+        assert!(runtime.find(SWITCH_STATUS).is_some());
+        assert!(!runtime.state.setup_gateway);
+        assert!(runtime.state.local_backend.state_dir.is_some());
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        runtime.update(|state, _| state.local_backend.stopping = false);
+        tick(&mut runtime, 0.2);
+        assert!(runtime.state.setup_gateway);
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert_eq!(
+            runtime.state.connection.status,
+            ConnectionStatus::Connecting
+        );
+        assert!(runtime.state.intents.contains(&Intent::Connect));
     }
 
     fn tick(runtime: &mut rune::Runtime<State>, clock: f64) {
         runtime.update(|state, tx| {
             state.clock = clock;
-            state.startup.begin(0.0);
-            state.startup.poll_flight(clock, tx);
+            if state.setup_gateway {
+                state.poll_startup_wiring(clock, tx);
+            } else {
+                state.poll_startup_default(tx);
+            }
         });
         runtime.frame(0.02);
     }
 
     #[test]
-    fn selected_pose_docks_and_finishing_setup_mounts_status_without_waiting_for_the_mark() {
+    fn requested_default_start_waits_for_protected_folders_and_connects_once() {
+        use std::sync::Arc;
+
+        use fleetworks_workstation::native::NativeContainer;
+        use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
+
+        let mut runtime = runtime((640.0, 480.0), true);
+        runtime.state.startup.request_default_embedded();
+        runtime.state.connection_profiles.selected_id = Some("last-saved-folder".into());
+        runtime.state.local_backend.state_dir = Some("/fixture/saved-folder".into());
+        tick(&mut runtime, 1.0);
+        assert!(!runtime.state.intents.contains(&Intent::Connect));
+
+        let directory = tempfile::tempdir().expect("isolated fixture home");
+        let home = directory.path().canonicalize().expect("real fixture home");
+        let container = NativeContainer::open_settings(&home).expect("protected fixture folders");
+        runtime.state.workspaces.container = Some(Arc::new(container));
+        tick(&mut runtime, 1.1);
+        assert_eq!(
+            runtime.state.connection.status,
+            ConnectionStatus::Connecting
+        );
+        assert_eq!(runtime.state.connection.origin.text, DEFAULT_LOCAL_ORIGIN);
+        assert!(runtime.state.connection_profiles.selected_id.is_none());
+        assert!(runtime.state.local_backend.state_dir.is_none());
+        assert!(runtime.state.setup_gateway);
+        assert!(runtime.state.startup.wiring.is_some());
+        assert!(runtime.find(ENTER_WORKSTATION).is_none());
+
+        runtime.update(State::return_to_startup_choice);
+        tick(&mut runtime, 1.2);
+        assert!(!runtime.state.setup_gateway);
+        assert_eq!(
+            runtime
+                .state
+                .intents
+                .iter()
+                .filter(|intent| matches!(intent, Intent::Connect))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn early_folder_selection_finishes_the_checklists_and_waits_for_enter() {
         for (size, reduced) in [
             ((640.0, 480.0), false),
             ((640.0, 480.0), true),
@@ -771,27 +2074,17 @@ mod tests {
         ] {
             let mut runtime = runtime(size, reduced);
             tick(&mut runtime, 1.0);
-            let (chooser, _) = runtime.presented("startup-orbit").expect("chooser mark");
             click(&mut runtime, LOCAL);
             runtime.frame(0.02);
-            assert_eq!(runtime.state.startup.docked_pose, 1.0);
-            assert!(runtime.find("connect-local").is_some());
-            if reduced {
-                assert_opaque(&runtime, "connect-local");
-            }
-            tick(&mut runtime, 1.11);
-            let (dock, _) = runtime.presented(SETUP_MARK).expect("setup mark slot");
-            if reduced {
-                assert!(runtime.find("startup-orbit-flight").is_none());
-            } else {
-                let (in_flight, _) = runtime
-                    .presented("startup-orbit-flight")
-                    .expect("handoff frame");
-                assert!(in_flight[2] > dock[2] && in_flight[2] < chooser[2]);
-                assert!((in_flight[2] / in_flight[3] - chooser[2] / chooser[3]).abs() < 0.01);
-            }
-            tick(&mut runtime, 1.24);
-            assert_eq!(runtime.presented(SETUP_MARK).unwrap().1, 1.0);
+            assert_eq!(
+                runtime.state.connection.status,
+                ConnectionStatus::Connecting
+            );
+            assert!(runtime.state.intents.contains(&Intent::Connect));
+            assert!(runtime.find("startup-stage-starting").is_some());
+            assert_opaque(&runtime, SETUP_MARK);
+            assert!(runtime.find("startup-orbit-flight").is_none());
+            let stable_setup_mark = runtime.presented(SETUP_MARK);
 
             runtime.update(|state, _| {
                 state.page = app::Page::Brain;
@@ -813,27 +2106,65 @@ mod tests {
                     )
                     .unwrap(),
                 );
-                complete_data_checks(
-                    state,
-                    receipt,
-                    [
-                        ReadinessState::Ready,
-                        ReadinessState::Ready,
-                        ReadinessState::NotApplicable,
-                    ],
-                );
+                observe_health_checks(state, receipt, ReadinessState::Ready);
             });
+            let checklist_at = 1.05;
+            tick(&mut runtime, checklist_at);
+            assert_eq!(runtime.presented(SETUP_MARK), stable_setup_mark);
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("Private backend connection: Passed"));
+            tick(&mut runtime, checklist_at + 0.99);
+            assert!(runtime.find("startup-wiring-connection-checks").is_some());
+            assert!(runtime.find("startup-wiring-registration-checks").is_none());
+
+            let registering_at = checklist_at + 1.01;
+            tick(&mut runtime, registering_at);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Registered workstation access: Passed"));
+            assert!(tree.contains("Step 2 of 3"));
+            tick(&mut runtime, registering_at + 0.99);
+            assert!(runtime.find("startup-wiring-registration-checks").is_some());
+            assert!(runtime.find("screen-workstation").is_none());
+
+            let health_at = registering_at + 1.01;
+            tick(&mut runtime, health_at);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(!tree.contains("Embedded health checks"));
+            assert!(!tree.contains("Workstation folder · Default folder"));
+            assert!(tree.contains("Gateway: Passed"));
+            assert!(tree.contains("Actor catalog: Passed"));
+            assert!(tree.contains("Step 3 of 3"));
+            assert!(runtime.find("startup-embedded-actions").is_none());
+            assert!(runtime.find("startup-back").is_none());
+            let (checks, _) = runtime
+                .presented("startup-wiring-health-checklist")
+                .expect("health checklist");
+            let (enter, _) = runtime
+                .presented(ENTER_WORKSTATION)
+                .expect("Enter Workstation");
+            assert!(enter[1] >= checks[1] + checks[3], "{size:?}");
+            let center_x = |rect: [f32; 4]| rect[0] + rect[2] * 0.5;
+            assert!((center_x(enter) - center_x(checks)).abs() < 0.5, "{size:?}");
+            assert!(runtime.find("screen-workstation").is_none());
+            let workstation_at = health_at + 25.0;
+            tick(&mut runtime, workstation_at);
+            assert!(runtime.find("startup-wiring-health-checklist").is_some());
+            assert!(runtime.find("screen-workstation").is_none());
+            if reduced {
+                click(&mut runtime, ENTER_WORKSTATION);
+            } else {
+                key(&mut runtime, rune::Key::Enter);
+            }
             runtime.frame(0.02);
-            click(&mut runtime, "gateway-setup-done");
-            runtime.frame(0.02);
-            assert!(runtime.find("startup-data-setup").is_some());
-            assert!(runtime.find("startup-open-workstation").is_none());
-            click(&mut runtime, "startup-data-continue");
-            runtime.frame(0.02);
+            assert!(!runtime.state.startup.active());
             assert_eq!(runtime.state.page, app::Page::Workstation);
             assert!(runtime.find("screen-workstation").is_some());
-            assert_eq!(runtime.find("startup-orbit-flight").is_some(), !reduced);
-            tick(&mut runtime, 1.48);
+            assert!(runtime.find("inbox-qa-toggle").is_none());
+            assert!(runtime.find("startup-orbit-flight").is_none());
+            assert_opaque(&runtime, "brand-mark");
+            tick(&mut runtime, workstation_at + 0.24);
             assert!(runtime.find("startup-orbit-flight").is_none());
             let (rail, opacity) = runtime.presented("brand-mark").expect("landed rail mark");
             assert_eq!(opacity, 1.0);
@@ -841,823 +2172,273 @@ mod tests {
         }
     }
 
-    fn complete_data_checks(
+    fn reach_embedded_health_checks(
+        runtime: &mut rune::Runtime<State>,
+        readiness: Load<WorkstationReadiness>,
+    ) {
+        tick(runtime, 1.0);
+        click(runtime, LOCAL);
+        runtime.frame(0.02);
+        let registered = crate::tests::registered_fixture();
+        runtime.update(|state, _| {
+            state.connection.status = registered.connection.status;
+            state.connection.capabilities = registered.connection.capabilities;
+            state.registration.context = registered.registration.context;
+            state.readiness = readiness;
+        });
+        tick(runtime, 2.0);
+        tick(runtime, 3.01);
+        tick(runtime, 4.02);
+        assert!(runtime.find("startup-wiring-health-checklist").is_some());
+        assert!(runtime.find("screen-workstation").is_none());
+        assert!(runtime.find(ENTER_WORKSTATION).is_some());
+    }
+
+    #[test]
+    fn a_new_workstation_can_enter_with_catalog_and_search_setup_pending() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        reach_embedded_health_checks(&mut runtime, Load::Idle);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(runtime.state.intents.contains(&Intent::Readiness));
+        assert!(tree.contains("Gateway: Checking"));
+        assert!(tree.contains("Actor catalog: Checking"));
+        assert!(tree.contains("Actor search: Checking"));
+        assert!(runtime.find("startup-wiring-health-check-jobs").is_none());
+
+        runtime.update(|state, _| {
+            let context = state
+                .registration
+                .context
+                .as_ref()
+                .expect("registered fixture");
+            let receipt = RegistrationReceipt::new(
+                context.deployment_id.clone(),
+                context.workstation_id.clone(),
+                context.registration_id.clone(),
+                context.workstation_ip,
+                context.registration_revision,
+            );
+            observe_health_checks(state, receipt, ReadinessState::NotReady);
+        });
+        tick(&mut runtime, 4.1);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Actor catalog: Needs setup"));
+        assert!(tree.contains("Actor search: Needs setup"));
+        assert!(runtime.find("screen-workstation").is_none());
+        click(&mut runtime, ENTER_WORKSTATION);
+        runtime.frame(0.02);
+        assert!(runtime.find("screen-workstation").is_some());
+        assert!(!runtime.state.intents.iter().any(|intent| matches!(
+            intent,
+            Intent::Maintenance { .. }
+                | Intent::UploadDataset { .. }
+                | Intent::DownloadGithubDataset { .. }
+        )));
+    }
+
+    #[test]
+    fn pending_and_failed_health_checks_leave_enter_workstation_available() {
+        for (readiness, label) in [
+            (
+                Load::Failed("Checks unreachable".into()),
+                "Gateway: Unavailable",
+            ),
+            (Load::Loading, "Gateway: Checking"),
+        ] {
+            let mut runtime = runtime((640.0, 480.0), true);
+            reach_embedded_health_checks(&mut runtime, readiness);
+
+            assert!(runtime.accessibility_json().to_string().contains(label));
+            click(&mut runtime, ENTER_WORKSTATION);
+            runtime.frame(0.02);
+            assert!(runtime.find("screen-workstation").is_some());
+        }
+    }
+
+    #[test]
+    fn embedded_health_checks_refresh_while_waiting_to_enter() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        reach_embedded_health_checks(&mut runtime, Load::Failed("Checks unreachable".into()));
+        runtime.state.scoped_logs.window_focused = true;
+        tick(&mut runtime, 4.03);
+        assert!(runtime.find(ENTER_WORKSTATION).is_some());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Gateway: Unavailable"));
+        assert!(runtime.state.maintenance_checks_due(4.03));
+
+        runtime.update(|state, _| {
+            state.refresh_readiness();
+            let context = state
+                .registration
+                .context
+                .as_ref()
+                .expect("registered fixture");
+            let receipt = RegistrationReceipt::new(
+                context.deployment_id.clone(),
+                context.workstation_id.clone(),
+                context.registration_id.clone(),
+                context.workstation_ip,
+                context.registration_revision,
+            );
+            observe_health_checks(state, receipt, ReadinessState::NotReady);
+            let Load::Ready(readiness) = &mut state.readiness else {
+                panic!("expected registered health");
+            };
+            for check in &mut readiness.checks {
+                check.fresh_for_ms = 3_000;
+            }
+        });
+        tick(&mut runtime, 4.04);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Gateway: Passed"));
+        assert!(tree.contains("Actor catalog: Needs setup"));
+        assert!(runtime.find(ENTER_WORKSTATION).is_some());
+        assert!(!runtime.state.maintenance_checks_due(6.5));
+        assert!(runtime.state.maintenance_checks_due(7.1));
+        tick(&mut runtime, 7.1);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Gateway: Last ready"));
+    }
+
+    #[test]
+    fn embedded_wiring_stays_on_pending_and_failed_checks_until_the_user_can_retry() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        tick(&mut runtime, 1.0);
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.02);
+        runtime.update(|state, _| {
+            state.local_backend.binary_status =
+                BinaryDiscoveryStatus::Ready("/fixture/bundle/argos-api-host".into());
+            state.connection.status =
+                ConnectionStatus::Failed("The private backend timed out.".into());
+        });
+        tick(&mut runtime, 3.0);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Private backend connection: Failed"));
+        click(&mut runtime, "connect-local");
+        runtime.frame(0.02);
+        runtime.update(|state, _| {
+            state.connection.status = ConnectionStatus::Connected;
+            state.registration.receipt = Load::Loading;
+        });
+        tick(&mut runtime, 4.0);
+        tick(&mut runtime, 5.01);
+        tick(&mut runtime, 6.1);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Registered workstation access: Checking"));
+        assert!(runtime.find("screen-workstation").is_none());
+
+        runtime.update(|state, _| {
+            let mut capabilities = fleetworks_contracts::capabilities::Capabilities::default();
+            capabilities
+                .permissions
+                .push(fleetworks_contracts::context::Permission::RegisterWorkstation);
+            state.connection.capabilities = Some(capabilities);
+            state.registration.receipt = Load::Failed("The workstation could not register.".into());
+        });
+        tick(&mut runtime, 6.2);
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Registered workstation access: Failed"));
+        click(&mut runtime, "workstation-register");
+        runtime.frame(0.02);
+        assert!(runtime.state.intents.contains(&Intent::Register));
+
+        let registration = crate::tests::registered_fixture().registration.context;
+        runtime.update(|state, _| state.registration.context = registration);
+        tick(&mut runtime, 6.3);
+        click(&mut runtime, "startup-back");
+        runtime.frame(0.02);
+        tick(&mut runtime, 6.4);
+        assert!(runtime.find(LOCAL).is_some());
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.02);
+        tick(&mut runtime, 7.4);
+        assert!(runtime.find("startup-wiring-connection-checks").is_some());
+        assert!(runtime.find("screen-workstation").is_none());
+    }
+
+    #[test]
+    fn registration_failure_shows_its_recovery_during_the_connection_hold() {
+        let mut runtime = runtime((640.0, 480.0), true);
+        tick(&mut runtime, 1.0);
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.02);
+        runtime.update(|state, _| {
+            let mut capabilities = fleetworks_contracts::capabilities::Capabilities::default();
+            capabilities
+                .permissions
+                .push(fleetworks_contracts::context::Permission::RegisterWorkstation);
+            state.connection.capabilities = Some(capabilities);
+            state.connection.status = ConnectionStatus::Connected;
+            state.registration.receipt = Load::Loading;
+        });
+        tick(&mut runtime, 2.0);
+        assert!(runtime.find("startup-wiring-connection-checks").is_some());
+
+        runtime.update(|state, _| {
+            state.registration.receipt = Load::Failed("The workstation could not register.".into());
+        });
+        tick(&mut runtime, 2.1);
+        assert!(runtime.find("workstation-register").is_some());
+        assert!(runtime.find(ENTER_WORKSTATION).is_none());
+    }
+
+    fn observe_health_checks(
         state: &mut State,
         receipt: RegistrationReceipt,
-        states: [ReadinessState; 3],
+        actor_state: ReadinessState,
     ) {
         let observed = "2026-11-19T00:00:00Z";
-        let mut checks: Vec<_> = [
-            (
-                ReadinessCheckId::ActorCatalog,
-                ReadinessActionId::SeedActors,
-            ),
-            (
-                ReadinessCheckId::ActorSearch,
-                ReadinessActionId::RebuildActorIndex,
-            ),
-            (
-                ReadinessCheckId::ClassifierTraining,
-                ReadinessActionId::TrainClassifier,
-            ),
-        ]
-        .into_iter()
-        .zip(states)
-        .map(|((id, action), observation)| {
-            let mut check = ReadinessCheck::new(
-                id,
-                observation,
-                "synthetic_state".into(),
-                String::new(),
-                observed.into(),
-            );
-            check.fresh_for_ms = 60_000;
-            check.actions.push(ReadinessAction::new(
-                action,
-                fleetworks_contracts::context::Permission::MaintainBackend,
-                true,
-            ));
-            check
-        })
-        .collect();
-        for (id, status, reason, freshness) in [
+        let checks = [
             (
                 ReadinessCheckId::Gateway,
                 ReadinessState::Ready,
                 "gateway_reachable",
-                60_000,
             ),
             (
                 ReadinessCheckId::Jobs,
-                ReadinessState::NotReady,
-                "process_not_ready",
-                60_000,
+                ReadinessState::NotApplicable,
+                "embedded_backend",
             ),
             (
-                ReadinessCheckId::ClassifierInference,
-                ReadinessState::Ready,
-                "model_verified",
-                60_000,
+                ReadinessCheckId::ActorCatalog,
+                actor_state,
+                "database_seed_incomplete",
             ),
             (
-                ReadinessCheckId::Datastore,
-                ReadinessState::Ready,
-                "datastore_reachable",
-                0,
+                ReadinessCheckId::ActorSearch,
+                actor_state,
+                "index_not_built",
             ),
-        ] {
-            let mut check =
-                ReadinessCheck::new(id, status, reason.into(), String::new(), observed.into());
-            check.fresh_for_ms = freshness;
-            checks.push(check);
-        }
+        ]
+        .into_iter()
+        .map(|(id, observation, reason)| {
+            let mut check = ReadinessCheck::new(
+                id,
+                observation,
+                reason.into(),
+                String::new(),
+                observed.into(),
+            );
+            check.fresh_for_ms = 60_000;
+            check
+        })
+        .collect();
         let mut readiness =
             WorkstationReadiness::new(receipt.deployment_id.clone(), observed.into(), checks);
         readiness.registration = Some(receipt);
-        // The motion fixture sets its context without making a real capabilities request.
-        state.readiness = app::Load::Ready(readiness);
+        state.readiness = Load::Ready(readiness);
         state.readiness_received_at = Some(state.clock);
-    }
-
-    fn observe_job(
-        state: &mut State,
-        operation: MaintenanceOperation,
-        wire_operation: &str,
-        job_state: &str,
-        error_summary: &str,
-        result: serde_json::Value,
-    ) {
-        let id = format!("fixture-{wire_operation}");
-        if state.maintenance.operation_job(operation).is_none() {
-            state
-                .maintenance
-                .set_operation_job(operation, id.clone(), false);
-        }
-        let detail = serde_json::from_value(serde_json::json!({
-            "job": {
-                "id": id,
-                "app": "fixture",
-                "title": "Fixture maintenance",
-                "operation": wire_operation,
-                "state": job_state,
-                "phase": "reading data",
-                "progress_done": 8,
-                "progress_total": 20,
-                "error_summary": error_summary,
-                "private_details_available": true,
-                "activity_actions_available": false,
-                "status_only": false
-            },
-            "stages": [],
-            "private_details_available": true,
-            "activity_actions_available": false,
-            "maintenance_result": result
-        }))
-        .expect("valid scoped fixture job detail");
-        state
-            .maintenance
-            .update_operation_job_detail(operation, &id, detail);
-    }
-
-    #[test]
-    fn actor_seed_pressure_uses_only_matching_committed_progress() {
-        let kind = DatasetKind::ActorCatalog;
-        let (mut runtime, _) = data_setup_runtime([ReadinessState::NotReady; 3]);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        let dataset = DatasetRef::new("fixture-actors".into(), kind, "a".repeat(64), 120).unwrap();
-        let mut upload = DatasetUpload::new(dataset.clone(), 60);
-        upload.row_count = Some(94_987);
-        runtime.update(|state, _| {
-            state.complete_dataset_upload(
-                state.connection.epoch,
-                state.maintenance.upload_revision,
-                state.origin_revision(),
-                kind,
-                Ok(upload),
-            );
-        });
-        let checkpoint = serde_json::json!({
-            "operation": "actor_seed",
-            "dataset_sha256": dataset.sha256,
-            "processed": 822,
-            "total": 94_987,
-            "database_seeded": false
-        });
-        for (job_state, error, label, message) in [
-            (
-                "queued",
-                "setup_worker_memory_pressure",
-                "Retrying",
-                "The backend reached its memory limit.",
-            ),
-            (
-                "failed",
-                "setup_worker_disk_pressure",
-                "Needs attention",
-                "Free space in the backend workspace fell below its disk limit.",
-            ),
-            (
-                "failed",
-                "setup_worker_pressure_unavailable",
-                "Needs attention",
-                "The backend could not measure memory use or free workspace space.",
-            ),
-        ] {
-            runtime.update(|state, _| {
-                observe_job(
-                    state,
-                    MaintenanceOperation::SeedActors,
-                    "actor_seed",
-                    job_state,
-                    error,
-                    checkpoint.clone(),
-                );
-            });
-            runtime.frame(0.02);
-            let tree = runtime.accessibility_json().to_string();
-            assert!(tree.contains(label), "{job_state}: {tree}");
-            assert!(tree.contains(message), "{error}: {tree}");
-            assert!(tree.contains("822 / 94,987 actor rows committed"));
-            assert!(!tree.contains("8 / 20 processed"));
-            assert!(!tree.contains("Ready to seed"));
-            assert!(runtime.find("startup-data-continue").is_none());
-            assert!(runtime.find("maintenance-confirm").is_none());
-        }
-
-        let mut other_dataset = checkpoint.clone();
-        other_dataset["dataset_sha256"] = "b".repeat(64).into();
-        let mut seeded = checkpoint;
-        seeded["database_seeded"] = true.into();
-        for result in [other_dataset, seeded, serde_json::Value::Null] {
-            runtime.update(|state, _| {
-                observe_job(
-                    state,
-                    MaintenanceOperation::SeedActors,
-                    "actor_seed",
-                    "failed",
-                    "setup_worker_disk_pressure",
-                    result,
-                );
-            });
-            runtime.frame(0.02);
-            assert!(runtime.find("startup-seed-committed").is_none());
-            assert!(runtime.find("startup-data-continue").is_none());
-        }
-    }
-
-    fn data_setup_runtime(
-        checks: [ReadinessState; 3],
-    ) -> (rune::Runtime<State>, RegistrationReceipt) {
-        let mut runtime = runtime((640.0, 480.0), true);
-        let mut state = crate::tests::registered_fixture();
-        state.startup = Startup::cold_launch();
-        state.setup_gateway = true;
-        state.accessibility.fixture_override = Some(FixtureAccessibility {
-            reduced_motion: true,
-            ..FixtureAccessibility::default()
-        });
-        state.backend.profile = app::Load::Ready(crate::backend::ProfileSnapshot {
-            configuration_revision: 0,
-            configuration_format: 1,
-            accounts: vec![],
-            tool_credentials: vec![],
-            setup_required: false,
-            portable_schema_version: 4,
-        });
-        let receipt = RegistrationReceipt::new(
-            "synthetic-deployment".into(),
-            "synthetic-node".into(),
-            "synthetic-registration".into(),
-            Some("192.0.2.42".parse().unwrap()),
-            1,
-        );
-        complete_data_checks(&mut state, receipt.clone(), checks);
-        runtime.state = state;
-        (runtime, receipt)
-    }
-
-    #[test]
-    fn registered_backend_can_open_workstation_before_data_setup() {
-        let (mut runtime, _) = data_setup_runtime([ReadinessState::NotReady; 3]);
-        let registration = runtime.state.registration.context.take();
-        runtime.state.page = app::Page::Brain;
-        runtime.frame(0.0);
-        assert!(runtime.find("startup-open-workstation").is_none());
-
-        runtime.update(|state, _| state.registration.context = registration);
-        runtime.frame(0.02);
-        let ([x, y, width, height], _) = runtime
-            .presented("startup-open-workstation")
-            .expect("registered backend offers a direct workstation entry");
-        assert!(x >= 0.0 && y >= 0.0 && x + width <= 640.0 && y + height <= 480.0);
-        assert!(runtime.find("gateway-setup-done").is_some());
-
-        click(&mut runtime, "startup-open-workstation");
-        runtime.frame(0.02);
-        assert!(!runtime.state.startup.active());
-        assert!(!runtime.state.setup_gateway);
-        assert!(runtime.state.startup.data_step.is_none());
-        assert_eq!(runtime.state.page, app::Page::Workstation);
-        assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("nav-workstation").is_some());
-    }
-
-    #[test]
-    fn startup_github_csv_is_opt_in_and_only_downloads_after_press() {
-        let kind = DatasetKind::ActorCatalog;
-        let (mut runtime, _) = data_setup_runtime([ReadinessState::NotReady; 3]);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        assert!(runtime.find("startup-csv-github-url").is_none());
-        click(&mut runtime, "startup-csv-source/segment1");
-        runtime.frame(0.01);
-        let default = crate::github_dataset::default_url(kind).expect("default CSV URL");
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains(default));
-        assert!(tree.contains("Local CSV"));
-        assert!(tree.contains("Download & validate"));
-        assert!(runtime.find("startup-csv-ready").is_none());
-        assert!(!runtime
-            .state
-            .intents
-            .contains(&Intent::DownloadGithubDataset { kind }));
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.04);
-        assert!(runtime
-            .state
-            .intents
-            .contains(&Intent::DownloadGithubDataset { kind }));
-        assert!(runtime.state.maintenance.confirmation.is_none());
-    }
-
-    #[test]
-    fn startup_validates_bundled_actor_csv_once_then_waits_for_confirmation() {
-        let kind = DatasetKind::ActorCatalog;
-        let operation = MaintenanceOperation::SeedActors;
-        let ready_label = "Ready to seed";
-        let action_label = "Seed actors";
-        let (mut runtime, _) = data_setup_runtime([ReadinessState::NotReady; 3]);
-        runtime.state.fixture_bundled_csv = true;
-        runtime.state.intents.clear();
-        let profile = std::mem::replace(&mut runtime.state.backend.profile, app::Load::Idle);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        assert!(!runtime
-            .state
-            .intents
-            .contains(&Intent::UploadDataset { kind }));
-        runtime.update(|state, _| {
-            state.backend.profile = profile;
-            assert!(state.drive_startup_dataset());
-        });
-        runtime.frame(0.02);
-        assert!(runtime
-            .state
-            .intents
-            .contains(&Intent::UploadDataset { kind }));
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("Bundled CSV"));
-        assert!(tree.contains("Validating"));
-        assert!(!tree.contains(action_label));
-        let complete = move |state: &mut State, result| {
-            state.complete_dataset_upload(
-                state.connection.epoch,
-                state.maintenance.upload_revision,
-                state.origin_revision(),
-                kind,
-                result,
-            );
-        };
-        runtime.update(|state, _| {
-            assert!(!state.drive_startup_dataset());
-            complete(state, Err("Could not validate the bundled CSV".into()));
-            assert!(!state.drive_startup_dataset());
-        });
-        runtime.frame(0.02);
-        assert!(!runtime
-            .accessibility_json()
-            .to_string()
-            .contains(action_label));
-        assert_eq!(
-            runtime
-                .state
-                .intents
-                .iter()
-                .filter(|intent| matches!(intent, Intent::UploadDataset { .. }))
-                .count(),
-            1
-        );
-        runtime.update(|_, tx| tx.scroll_into_view(startup_data::PRIMARY));
-        runtime.frame(0.02);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.02);
-        let dataset = DatasetRef::new("fixture-bundle".into(), kind, "b".repeat(64), 120)
-            .expect("validated dataset");
-        let mut upload = DatasetUpload::new(dataset.clone(), 60);
-        upload.row_count = Some(94_987);
-        runtime.update(|state, _| complete(state, Ok(upload)));
-        runtime.frame(0.02);
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains(ready_label));
-        assert!(tree.contains("Bundled CSV · 94,987 rows validated"));
-        assert!(runtime.state.maintenance.confirmation.is_none());
-        runtime.update(|_, tx| tx.scroll_into_view(startup_data::PRIMARY));
-        runtime.frame(0.02);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.02);
-        assert_eq!(
-            runtime
-                .state
-                .maintenance
-                .confirmation
-                .as_ref()
-                .and_then(|confirmation| confirmation.dataset.as_ref()),
-            Some(&dataset)
-        );
-        assert!(!runtime
-            .state
-            .intents
-            .contains(&Intent::Maintenance { operation }));
-    }
-
-    #[test]
-    fn startup_github_csv_requires_validation_and_discards_stale_edits_and_uploads() {
-        const URL_EDITOR: &str = "startup-csv-github-url/value/input";
-        const LOCAL_SOURCE: &str = "startup-csv-source/segment0";
-
-        let kind = DatasetKind::ActorCatalog;
-        let (mut runtime, _) = data_setup_runtime([ReadinessState::NotReady; 3]);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        click(&mut runtime, "startup-csv-source/segment1");
-        runtime.frame(0.01);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.update(|state, _| {
-            state.maintenance.github_downloading = true;
-            state.maintenance.upload = app::Load::Loading;
-        });
-        runtime.frame(0.04);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Downloading"));
-        runtime.update(|state, _| state.maintenance.github_downloading = false);
-        runtime.frame(0.06);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Validating"));
-        let complete = move |state: &mut State, result| {
-            state.complete_dataset_upload(
-                state.connection.epoch,
-                state.maintenance.upload_revision,
-                state.origin_revision(),
-                kind,
-                result,
-            );
-        };
-        runtime.update(|state, _| {
-            complete(state, Err("CSV row 2 is missing a required field".into()));
-        });
-        runtime.frame(0.08);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("CSV row 2"));
-        assert!(runtime.find("startup-csv-ready").is_none());
-        assert!(runtime.find("maintenance-confirm").is_none());
-
-        runtime.state.intents.clear();
-        runtime.update(|_, tx| tx.scroll_into_view(startup_data::PRIMARY));
-        runtime.frame(0.09);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.01);
-        assert!(runtime
-            .state
-            .intents
-            .contains(&Intent::DownloadGithubDataset { kind }));
-        let dataset = DatasetRef::new("fixture-actors".into(), kind, "a".repeat(64), 120)
-            .expect("validated dataset");
-        let mut receipt = DatasetUpload::new(dataset.clone(), 60);
-        receipt.row_count = Some(12);
-        runtime.update(|state, _| complete(state, Ok(receipt.clone())));
-        runtime.frame(0.10);
-        assert!(runtime.find("maintenance-confirm").is_none());
-        assert!(runtime.find("startup-csv-ready").is_some());
-        runtime.update(|_, tx| tx.scroll_into_view("startup-csv-ready"));
-        runtime.frame(0.01);
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("Ready to seed"));
-        assert!(tree.contains("GitHub CSV URL · 12 rows validated"));
-
-        runtime.update(|_, tx| tx.scroll_into_view(startup_data::PRIMARY));
-        runtime.frame(0.12);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.14);
-        assert_eq!(
-            runtime
-                .state
-                .maintenance
-                .confirmation
-                .as_ref()
-                .and_then(|confirmation| confirmation.dataset.as_ref()),
-            Some(&dataset)
-        );
-        assert!(!runtime.state.intents.contains(&Intent::Maintenance {
-            operation: MaintenanceOperation::SeedActors,
-        }));
-
-        runtime.update(|state, tx| state.dismiss_maintenance_confirmation(tx));
-        runtime.frame(0.16);
-        runtime.update(|_, tx| tx.scroll_into_view(URL_EDITOR));
-        runtime.frame(0.17);
-        let editor = runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.path.ends_with(URL_EDITOR) && !element.exiting)
-            .expect("compact GitHub URL editor");
-        let [x, y, width, height] = editor.rect;
-        assert_eq!(editor.visible, editor.rect, "the editor must not clip");
-        assert!(
-            x >= 0.0 && y >= 0.0 && x + width <= 640.5 && y + height <= 480.5,
-            "the editor must fit the compact window"
-        );
-        click(&mut runtime, URL_EDITOR);
-        runtime.frame(0.175);
-        assert!(runtime.elements().iter().any(|element| {
-            element.path.ends_with(URL_EDITOR) && !element.exiting && element.focused
-        }));
-        let revision = runtime.state.maintenance.upload_revision;
-        let select_all = rune::KeyEvent {
-            key: rune::Key::Command('a'),
-            mods: rune::Mods {
-                cmd: true,
-                ..rune::Mods::default()
-            },
-        };
-        runtime.key(select_all.clone());
-        runtime.key_up(select_all);
-        let custom = "https://raw.githubusercontent.com/example/fixture/main/small.csv";
-        key(&mut runtime, rune::Key::Text(custom.into()));
-        runtime.frame(0.18);
-        assert!(runtime.accessibility_json().to_string().contains(custom));
-        assert!(runtime.state.maintenance.selected_dataset.is_none());
-        assert!(runtime.find("startup-csv-ready").is_none());
-        runtime.update(|state, _| {
-            state.complete_dataset_upload(
-                state.connection.epoch,
-                revision,
-                state.origin_revision(),
-                kind,
-                Ok(receipt),
-            );
-        });
-        runtime.frame(0.20);
-        assert!(runtime.state.maintenance.selected_dataset.is_none());
-        runtime.update(|_, tx| tx.scroll_into_view(LOCAL_SOURCE));
-        runtime.frame(0.21);
-        click(&mut runtime, LOCAL_SOURCE);
-        runtime.frame(0.22);
-        assert!(runtime.find("startup-csv-github-url").is_none());
-        assert!(runtime.state.maintenance.confirmation.is_none());
-    }
-
-    #[test]
-    fn data_setup_waits_for_scoped_work_and_only_advances_from_verified_results() {
-        use ReadinessState::{NotReady, Ready};
-        let (mut runtime, receipt) = data_setup_runtime([NotReady, NotReady, Ready]);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        assert_eq!(
-            runtime.state.startup.data_step,
-            Some(startup_data::Step::Seed)
-        );
-        assert!(runtime.find("screen-workstation").is_none());
-        let (mark, opacity) = runtime.presented(SETUP_MARK).unwrap();
-        assert_eq!(opacity, 1.0);
-        let (panel, _) = runtime.presented("startup-data-panel").unwrap();
-        let (dots, _) = runtime.presented("startup-data-dots").unwrap();
-        assert!(panel[1] + panel[3] <= dots[1]);
-        let center = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
-        assert!((center(mark) - center(panel)).abs() < 0.5);
-        assert!((center(dots) - center(panel)).abs() < 0.5);
-        assert!(dots[0] >= 0.0 && dots[0] + dots[2] <= 640.0);
-
-        click(&mut runtime, "startup-csv-source/segment0");
-        runtime.frame(0.03);
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.04);
-        if cfg!(target_os = "linux") {
-            runtime.update(|state, _| {
-                let prompt = state
-                    .maintenance
-                    .csv_path_prompt
-                    .as_mut()
-                    .expect("CSV prompt");
-                assert_eq!(prompt.kind, DatasetKind::ActorCatalog);
-                prompt.input.text = "/fixture/actors.csv".into();
-            });
-            runtime.frame(0.045);
-            click(&mut runtime, "maintenance-csv-path-submit");
-            runtime.frame(0.05);
-            assert!(runtime.state.intents.contains(&Intent::UploadDataset {
-                kind: DatasetKind::ActorCatalog,
-            }));
-        } else {
-            assert!(runtime.state.intents.contains(&Intent::ChooseDataset {
-                kind: DatasetKind::ActorCatalog,
-            }));
-        }
-        runtime.update(|state, _| {
-            state.maintenance.set_operation_job(
-                MaintenanceOperation::SeedActors,
-                "fixture-actor_seed".into(),
-                false,
-            );
-        });
-        runtime.frame(0.06);
-        assert!(runtime.find("startup-data-continue").is_none());
-        assert!(runtime.find(startup_data::PRIMARY).is_none());
-
-        runtime.update(|state, _| {
-            observe_job(
-                state,
-                MaintenanceOperation::SeedActors,
-                "actor_seed",
-                "retry_scheduled",
-                "",
-                serde_json::Value::Null,
-            );
-        });
-        runtime.frame(0.08);
-        let tree = runtime.accessibility_json().to_string();
-        assert!(tree.contains("Retrying"));
-        assert!(tree.contains("8 / 20 processed"));
-        assert!(runtime.find("startup-data-continue").is_none());
-        runtime.update(|state, _| {
-            observe_job(
-                state,
-                MaintenanceOperation::SeedActors,
-                "actor_seed",
-                "completed",
-                "",
-                serde_json::Value::Null,
-            );
-        });
-        runtime.frame(0.1);
-        assert!(runtime
-            .accessibility_json()
-            .to_string()
-            .contains("Verifying"));
-        assert!(runtime.find("startup-data-continue").is_none());
-
-        runtime.update(|state, _| {
-            complete_data_checks(state, receipt.clone(), [Ready, NotReady, Ready]);
-        });
-        runtime.frame(0.12);
-        click(&mut runtime, "startup-data-continue");
-        runtime.frame(0.14);
-        assert_eq!(
-            runtime.state.startup.data_step,
-            Some(startup_data::Step::Index)
-        );
-        click(&mut runtime, startup_data::PRIMARY);
-        runtime.frame(0.16);
-        assert!(runtime.find("maintenance-confirm").is_some());
-        assert!(!runtime.state.confirm_maintenance_dialog);
-        click(&mut runtime, "maintenance-confirm");
-        runtime.frame(0.18);
-        assert!(runtime.state.intents.contains(&Intent::Maintenance {
-            operation: MaintenanceOperation::ReindexActors,
-        }));
-        assert!(runtime.find("startup-data-continue").is_none());
-
-        runtime.update(|state, _| complete_data_checks(state, receipt, [Ready, Ready, Ready]));
-        runtime.frame(0.2);
-        click(&mut runtime, "startup-data-continue");
-        runtime.frame(0.22);
-        assert!(runtime.state.startup.data_step.is_none());
-        assert!(runtime.find("startup-data-step-classifier").is_none());
-        assert!(runtime
-            .find("startup-data-check-classifier_training")
-            .is_none());
-        assert!(!runtime.state.intents.contains(&Intent::UploadDataset {
-            kind: DatasetKind::ClassifierTraining,
-        }));
-        assert!(!runtime.state.intents.contains(&Intent::Maintenance {
-            operation: MaintenanceOperation::TrainClassifier,
-        }));
-        assert!(runtime.state.startup.data_checks);
-        assert!(runtime.find("screen-workstation").is_none());
-        assert!(runtime.find("startup-data-checklist").is_some());
-        click(&mut runtime, "startup-data-continue");
-        runtime.frame(0.28);
-        assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("startup-data-setup").is_none());
-        assert!(runtime.find("nav-seed").is_none());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn canceling_typed_startup_csv_restores_focus_without_an_error_or_a_job() {
-        use ReadinessState::NotReady;
-
-        for (dismiss_with_escape, dismissal) in [(false, "Cancel"), (true, "Escape")] {
-            let (mut runtime, _) = data_setup_runtime([NotReady; 3]);
-            runtime.on_key = app::spec().on_key;
-            runtime.frame(0.0);
-            click(&mut runtime, "gateway-setup-done");
-            runtime.frame(0.02);
-            runtime.state.intents.clear();
-
-            click(&mut runtime, "startup-csv-source/segment0");
-            runtime.frame(0.03);
-            click(&mut runtime, startup_data::PRIMARY);
-            runtime.frame(0.04);
-            let prompt = runtime
-                .state
-                .maintenance
-                .csv_path_prompt
-                .as_ref()
-                .expect("opening typed entry shows the CSV prompt");
-            assert_eq!(prompt.kind, DatasetKind::ActorCatalog);
-            assert!(prompt.input.focused);
-            assert!(prompt.error.is_none());
-            assert!(
-                runtime.state.intents.is_empty(),
-                "opening typed entry must not browse"
-            );
-
-            if dismiss_with_escape {
-                key(&mut runtime, rune::Key::Escape);
-            } else {
-                click(&mut runtime, "maintenance-csv-path-cancel");
-            }
-            runtime.frame(0.06);
-
-            let maintenance = &runtime.state.maintenance;
-            assert!(
-                maintenance.csv_path_prompt.is_none(),
-                "{dismissal} must dismiss the CSV prompt"
-            );
-            assert!(maintenance.message.is_none());
-            assert!(maintenance.local_dataset.is_none());
-            assert!(maintenance.confirmation.is_none());
-            assert!(matches!(maintenance.receipt, app::Load::Idle));
-            assert!(
-                runtime.state.intents.is_empty(),
-                "{dismissal} must not submit work"
-            );
-            assert!(
-                runtime.elements().iter().any(|element| {
-                    element.key.as_deref() == Some(startup_data::PRIMARY) && element.focused
-                }),
-                "{dismissal} must return focus to the CSV entry"
-            );
-        }
-    }
-
-    #[test]
-    fn ready_steps_can_reset_their_own_drafts_without_changing_backend_data() {
-        use ReadinessState::{NotApplicable, Ready};
-        let (mut runtime, _) = data_setup_runtime([Ready, Ready, NotApplicable]);
-        runtime.frame(0.0);
-        click(&mut runtime, "gateway-setup-done");
-        runtime.frame(0.02);
-        assert!(runtime.state.startup.data_checks);
-        assert!(runtime.find("startup-data-step-checks").is_some());
-        for (key, label) in [
-            ("startup-data-check-gateway", "Gateway: Passed"),
-            ("startup-data-check-jobs", "Jobs: Failed"),
-            (
-                "startup-data-check-classifier_inference",
-                "Atlas BERT inference: Passed",
-            ),
-            ("startup-data-check-datastore", "Datastore: Pending"),
-        ] {
-            let row = runtime
-                .elements()
-                .into_iter()
-                .find(|element| element.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("expected checklist row {key}"));
-            assert_eq!(row.label.as_deref(), Some(label));
-        }
-        for key in [
-            "startup-data-review-seed",
-            "startup-data-review-index",
-            "startup-data-reset-seed",
-            "startup-data-reset-index",
-            "startup-data-checklist",
-            "startup-data-continue",
-            "startup-data-step-seed",
-            "startup-data-step-index",
-            "startup-data-step-checks",
-        ] {
-            let element = runtime
-                .elements()
-                .into_iter()
-                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
-                .unwrap_or_else(|| panic!("missing registered setup control {key}"));
-            let [x, y, width, height] = element.rect;
-            assert_eq!(element.scrolled, [0.0, 0.0], "{key} required scrolling");
-            assert_eq!(element.visible, element.rect, "{key} is clipped");
-            assert!(
-                x >= 0.0 && y >= 0.0 && x + width <= 640.5 && y + height <= 472.5,
-                "{key} must stay inside the compact window"
-            );
-        }
-
-        runtime.state.maintenance.selected_dataset = Some(
-            fleetworks_contracts::readiness::DatasetRef::new(
-                "saved-training".into(),
-                DatasetKind::ClassifierTraining,
-                "a".repeat(64),
-                100,
-            )
-            .unwrap(),
-        );
-        runtime.state.intents.clear();
-        runtime.update(|_, tx| tx.scroll_into_view("startup-data-reset-seed"));
-        runtime.frame(0.06);
-        click(&mut runtime, "startup-data-reset-seed");
-        runtime.frame(0.08);
-        assert_eq!(
-            runtime.state.startup.data_step,
-            Some(startup_data::Step::Seed)
-        );
-        assert!(!runtime.state.startup.data_checks);
-        assert!(runtime.find(startup_data::PRIMARY).is_some());
-        assert!(runtime.state.intents.is_empty());
-        assert!(runtime
-            .state
-            .maintenance
-            .selected_dataset
-            .as_ref()
-            .is_some_and(|dataset| dataset.kind == DatasetKind::ClassifierTraining));
-        let Some(readiness) = startup_data::scoped_readiness(&runtime.state) else {
-            panic!("reset must preserve the authoritative readiness observation");
-        };
-        assert!(readiness
-            .checks
-            .iter()
-            .any(|check| { check.id == ReadinessCheckId::ActorCatalog && check.state == Ready }));
-
-        runtime.update(|_, tx| tx.scroll_into_view("startup-data-skip"));
-        runtime.frame(0.09);
-        click(&mut runtime, "startup-data-skip");
-        runtime.frame(0.1);
-        assert!(runtime.state.startup.data_checks);
-        assert!(runtime.find("startup-data-checklist").is_some());
-        assert!(runtime.find("screen-workstation").is_none());
-        click(&mut runtime, "startup-data-continue");
-        runtime.frame(0.12);
-        assert!(runtime.find("screen-workstation").is_some());
     }
 
     #[test]

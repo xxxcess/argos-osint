@@ -1,4 +1,4 @@
-//! Test-only checkpoint worker. Pause after the first cited finding or conversational draft.
+//! Test-only checkpoint worker. Hold the first Thinking reply and the start of each Writing stream.
 
 #[allow(dead_code)]
 #[path = "../src/main.rs"]
@@ -32,11 +32,27 @@ fn block_release_signal() -> io::Result<libc::sigset_t> {
     }
 }
 
+fn wait_for_release(blocked: &libc::sigset_t) -> io::Result<()> {
+    let mut signal = 0;
+    // SAFETY: The set is initialized and this process blocked SIGUSR1 before
+    // creating its input reader. The stack output remains valid through sigwait.
+    let error = unsafe { libc::sigwait(blocked, &mut signal) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let blocked = block_release_signal()?;
     let mut output = BufWriter::new(io::stdout().lock());
+    let mut held_thinking = false;
     let mut held_turn = None;
     worker::run(|reply, kind| {
+        if !held_thinking && matches!(&reply, QaWorkerReply::Thinking { .. }) {
+            held_thinking = true;
+            wait_for_release(&blocked)?;
+        }
         worker::frame::write(&mut output, &reply)?;
         let conversational = kind.is_some_and(|kind| kind != QaDialogueKind::Operational);
         let turn_id = match reply {
@@ -52,13 +68,6 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         held_turn = Some(turn_id);
-        let mut signal = 0;
-        // SAFETY: The set is initialized and this process blocked SIGUSR1 before
-        // creating its input reader. The stack output remains valid through sigwait.
-        let error = unsafe { libc::sigwait(&blocked, &mut signal) };
-        if error != 0 {
-            return Err(io::Error::from_raw_os_error(error));
-        }
-        Ok(())
+        wait_for_release(&blocked)
     })
 }

@@ -149,7 +149,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -178,7 +180,9 @@ describe("Nexus Desk Bulletin", () => {
   it("selects categories, searches only on submit and clears back to the feed", async () => {
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -236,7 +240,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const search = await screen.findByRole("textbox", {
       name: "Search articles and actors",
     });
@@ -283,7 +289,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const search = await screen.findByRole("textbox", {
       name: "Search articles and actors",
     });
@@ -357,7 +365,7 @@ describe("Nexus Desk Bulletin", () => {
       const user = userEvent.setup();
       render(<App />);
       await user.click(
-        await screen.findByRole("button", { name: "Open Intel" }),
+        await screen.findByRole("button", { name: "Open Bulletin" }),
       );
       await user.type(
         await screen.findByRole("textbox", {
@@ -388,7 +396,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const search = await screen.findByRole("textbox", {
       name: "Search articles and actors",
     });
@@ -421,7 +431,9 @@ describe("Nexus Desk Bulletin", () => {
   it("moves category focus with arrows, selects with Enter and opens the whole article card", async () => {
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -468,7 +480,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -494,7 +508,9 @@ describe("Nexus Desk Bulletin", () => {
     });
     mswServer.use(http.get(`${testBase}/api/v1/articles`, () => pending));
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("status", { name: "Loading bulletin…" });
     expect(screen.getAllByTestId("bulletin-skeleton")).toHaveLength(3);
     expect(
@@ -514,7 +530,9 @@ describe("Nexus Desk Bulletin", () => {
   it("replaces the feed category stamp with an overlay date filter", async () => {
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const article = await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -550,7 +568,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const retry = await screen.findByRole(
       "button",
       { name: "Retry bulletin" },
@@ -604,7 +624,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     await screen.findByRole("button", {
       name: `Open Focus Brief: ${row.title}`,
     });
@@ -621,7 +643,9 @@ describe("Nexus Desk Bulletin", () => {
       name: "Retry connection",
     });
     expect(
-      screen.getByLabelText(/API connection unsynced.*Temporary readiness outage/),
+      screen.getByLabelText(
+        /API connection unsynced.*Temporary readiness outage/,
+      ),
     ).toHaveTextContent("◇");
     expect(screen.queryByText(/stale/i)).not.toBeInTheDocument();
     // Workspace stayed mounted and preserved the selected category filter.
@@ -657,7 +681,7 @@ describe("Nexus Desk Bulletin", () => {
       const user = userEvent.setup();
       render(<App />);
       await user.click(
-        await screen.findByRole("button", { name: "Open Intel" }),
+        await screen.findByRole("button", { name: "Open Bulletin" }),
       );
       await screen.findByRole("button", {
         name: `Open Focus Brief: ${row.title}`,
@@ -666,7 +690,9 @@ describe("Nexus Desk Bulletin", () => {
       window.dispatchEvent(new Event("visibilitychange"));
       await screen.findByRole("button", { name: "Connect / retry" });
       expect(
-        screen.queryByRole("button", { name: `Open Focus Brief: ${row.title}` }),
+        screen.queryByRole("button", {
+          name: `Open Focus Brief: ${row.title}`,
+        }),
       ).not.toBeInTheDocument();
     },
   );
@@ -704,7 +730,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const search = await screen.findByRole("textbox", {
       name: "Search articles and actors",
     });
@@ -719,7 +747,9 @@ describe("Nexus Desk Bulletin", () => {
 
     actorStatus = 200;
     await user.click(retryActors);
-    await screen.findByRole("link", { name: "Open actor dossier: Orion Group" });
+    await screen.findByRole("link", {
+      name: "Open actor dossier: Orion Group",
+    });
 
     // Resubmitting unchanged query refetches both searches; a 503 on actors retains cached actor hits.
     actorStatus = 503;
@@ -759,7 +789,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     const user = userEvent.setup();
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Open Intel" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Open Bulletin" }),
+    );
     const unavailableBadge = await screen.findByLabelText(
       "Article count for Politics & Governance: unavailable",
     );
@@ -774,7 +806,9 @@ describe("Nexus Desk Bulletin", () => {
     );
     await user.click(screen.getByRole("button", { name: "Day 2026-10-28" }));
     expect(
-      await screen.findByLabelText("Article count for Politics & Governance: 0"),
+      await screen.findByLabelText(
+        "Article count for Politics & Governance: 0",
+      ),
     ).toHaveTextContent("0");
     expect(
       screen.getByLabelText("Article count for Security & Conflict: 4"),

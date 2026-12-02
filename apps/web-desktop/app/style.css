@@ -197,21 +197,28 @@ select {
   min-height: max(320px, calc(100dvh - 128px));
 }
 #intel-home [data-testid="intel-launcher-tile"] {
+  transform: translateY(var(--intel-launcher-lift, 0px))
+    scale(var(--intel-launcher-scale, 1));
   transition:
+    transform 120ms cubic-bezier(0.2, 0.7, 0.2, 1),
     border-color 120ms,
     background-color 120ms;
 }
-#intel-home [data-testid="intel-globe"],
-#intel-home-launcher:is(:hover, :focus-visible) [data-testid="intel-globe"] {
+#intel-home [data-testid="intel-globe"] {
   filter: none;
 }
-#intel-home-launcher:is(:hover, :focus-visible)
+#intel-home-launcher:has([role="button"]:is(:hover, :focus-visible))
   [data-testid="intel-launcher-tile"] {
+  --intel-launcher-lift: -2px;
   background-color: var(--glass-overlay);
   box-shadow: inset 0 1px 0 var(--fleetworks-specular-rim);
   -webkit-backdrop-filter: var(--glass-panel-blur);
   backdrop-filter: var(--glass-panel-blur);
   border-color: #24dce3;
+}
+#intel-home-launcher:has([role="button"]:active, [data-launcher-pressed="true"])
+  [data-testid="intel-launcher-tile"] {
+  --intel-launcher-scale: 0.98;
 }
 [data-testid^="article-card-"] {
   transition: border-color 120ms;
@@ -342,8 +349,7 @@ select {
   background-color: transparent;
   border-top-color: var(--glass-hairline);
 }
-/* Keep the blur off the taskbar itself so the compact fixed Jobs menu stays
-   viewport-relative in both material preferences. */
+/* Keep surface paint behind the keyboard controls and their focus rings. */
 #intel-status-bar::before {
   content: "";
   position: absolute;
@@ -382,6 +388,48 @@ select {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+#intel-jobs-pane {
+  --intel-jobs-duration: 180ms;
+  bottom: 96px;
+  width: min(300px, calc(100% - 32px));
+  opacity: 0;
+  visibility: hidden;
+  transform: translateX(12px);
+  transition:
+    opacity var(--intel-jobs-duration),
+    transform var(--intel-jobs-duration) cubic-bezier(0.2, 0.7, 0.2, 1),
+    visibility 0s var(--intel-jobs-duration);
+}
+#intel-jobs-pane:not([aria-hidden="true"]) {
+  opacity: 1;
+  visibility: visible;
+  transform: none;
+  transition-delay: 0s;
+}
+#intel-jobs-list {
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 1120px) {
+  #intel-workspace-shell:has(> #intel-jobs-pane:not([aria-hidden="true"]))
+    > #intel-content-frame {
+    width: calc(100% - 316px);
+    margin-inline-end: 316px;
+  }
+}
+@media (max-width: 1119px) {
+  #intel-jobs-pane {
+    top: auto;
+    bottom: 76px;
+    max-height: calc(100% - 88px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #intel-jobs-pane {
+    transition: none;
+    transform: none;
+  }
+}
 @media (forced-colors: active) {
   [data-glass-texture="crescent"] {
     visibility: hidden;
@@ -406,11 +454,6 @@ select {
   #intel-feed-header {
     padding-bottom: 4px;
   }
-  #intel-job-menu {
-    position: fixed;
-    right: 16px;
-    bottom: 64px;
-  }
 }
 @media (max-width: 599px) and (pointer: coarse) {
   #intel-content-frame[data-testid="intel-bulletin-frame"] {
@@ -422,6 +465,8 @@ select {
 }
 @media (pointer: coarse) {
   #intel-bulletin :is([role="button"], input),
+  #intel-home [role="button"],
+  #intel-jobs-pane [role="button"],
   #intel-status-bar [role="button"],
   #intel-landing [role="button"] {
     /* The desk is zoomed; preserve the measured CSS-pixel target size. */
@@ -472,4 +517,37 @@ select {
   /* The WebGL crescent reaches about 8.2% of scene height below center. */
   top: max(calc(50% + 40px), calc(59% + 12px));
   padding-top: 0;
+}
+
+/* Low-energy deep-space ambient backdrop for Intel Web Home and Connect entry. */
+#intel-home,
+#intel-connect-page {
+  background-color: #060709;
+  background-image:
+    radial-gradient(
+      ellipse 56% 52% at 68% 40%,
+      rgba(229, 184, 105, 0.11) 0%,
+      rgba(196, 148, 86, 0.055) 26%,
+      rgba(168, 125, 87, 0.018) 48%,
+      rgba(229, 184, 105, 0) 70%
+    ),
+    radial-gradient(
+      ellipse 50% 48% at 24% 26%,
+      rgba(36, 220, 227, 0.085) 0%,
+      rgba(36, 220, 227, 0.032) 32%,
+      rgba(36, 220, 227, 0) 64%
+    ),
+    radial-gradient(
+      ellipse 46% 44% at 76% 80%,
+      rgba(186, 119, 242, 0.055) 0%,
+      rgba(186, 119, 242, 0.018) 34%,
+      rgba(186, 119, 242, 0) 62%
+    );
+  background-repeat: no-repeat;
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  #intel-home,
+  #intel-connect-page {
+    background-image: none;
+  }
 }

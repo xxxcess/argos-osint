@@ -509,14 +509,19 @@ async fn jobs_pane_stop_and_clear_history_on_the_repository() {
         "busy job trees retain their lifecycle history"
     );
 
-    // Stopped filter clears `paused` (and `cancelled` / `superseded`) roots.
+    // Stopped history can be cleared while paused work remains available to resume.
+    let paused = view::get_job(&db, "paused_root").await.unwrap().unwrap();
+    assert_eq!(paused.state, "paused");
     assert_eq!(
         view::clear_jobs(&db, JobStatusFilter::Stopped)
             .await
             .unwrap(),
-        2
+        1
     );
-    assert!(view::get_job(&db, "paused_root").await.unwrap().is_none());
+    assert_eq!(
+        view::get_job(&db, "paused_root").await.unwrap(),
+        Some(paused)
+    );
     assert!(view::get_job(&db, "run").await.unwrap().is_none());
 }
 

@@ -147,6 +147,7 @@ pub struct LogCopy {
 
 /// The log table's element key, for scroll requests.
 pub const TABLE_KEY: &str = "scoped-logs-table";
+pub(crate) const SECTION_KEY: &str = "scoped-operational-logs";
 
 #[derive(Default)]
 pub struct LogState {
@@ -342,8 +343,13 @@ impl LogState {
     }
 
     pub fn set_following(&mut self, following: bool) {
-        self.following =
-            following && self.visible && self.available && self.status != LogStatus::Unavailable;
+        self.following = following
+            && self.visible
+            && self.available
+            && !matches!(
+                self.status,
+                LogStatus::Unavailable | LogStatus::DisplayLimit
+            );
         if !self.following
             && self
                 .active
@@ -368,6 +374,44 @@ impl LogState {
             self.message = None;
             self.following = true;
             true
+        } else {
+            false
+        }
+    }
+
+    /// Reconcile live follow state with the selected job's latest lifecycle observation.
+    ///
+    /// Returns `true` when the caller should issue a scoped refresh read (for example,
+    /// when no follow cursor is available or transient follow recovery cannot reuse the
+    /// loaded page).
+    #[must_use]
+    pub(crate) fn sync_for_selected_job(
+        &mut self,
+        active: bool,
+        transition_detected: bool,
+    ) -> bool {
+        if !self.visible {
+            return false;
+        }
+        if !active {
+            // Keep the current reply eligible so it can deliver the job's last summaries.
+            self.following = false;
+            return false;
+        }
+        if self.busy() || self.status == LogStatus::DisplayLimit {
+            return false;
+        }
+        if self.status == LogStatus::Unavailable {
+            return !self.resume_follow();
+        }
+        if transition_detected {
+            if !self.following {
+                self.set_following(true);
+            }
+            !self.following || !self.has_follow_cursor()
+        } else if self.available {
+            self.set_following(true);
+            !self.has_follow_cursor()
         } else {
             false
         }
@@ -551,9 +595,10 @@ impl LogState {
                     ClientError::Status(401 | 403 | 409) | ClientError::InvalidResponse
                 );
             if transient_loaded {
+                let retry_follow = ticket.action == LogAction::Follow && self.following;
                 self.following = false;
                 self.status = LogStatus::Unavailable;
-                self.message = Some(if ticket.action == LogAction::Follow {
+                self.message = Some(if retry_follow {
                     "Operational log follow was interrupted. Syncing again with worker status…"
                         .into()
                 } else {
@@ -635,7 +680,9 @@ impl LogState {
         if action != LogAction::Refresh && self.rows.len() + fresh.len() > DISPLAY_LIMIT {
             self.following = false;
             self.status = LogStatus::DisplayLimit;
-            self.message = Some("The received page exceeds the 500-summary display bound. Narrow filters or prepare a separate export; its cursor was not advanced.".into());
+            self.message = Some(format!(
+                "The next page would exceed the {DISPLAY_LIMIT}-summary limit. Live log updates are paused. Scroll to review the loaded summaries."
+            ));
             return Ok(());
         }
         match action {
@@ -674,7 +721,9 @@ impl LogState {
         if self.rows.len() >= DISPLAY_LIMIT {
             self.following = false;
             self.status = LogStatus::DisplayLimit;
-            self.message = Some("The display reached 500 safe summaries. Follow is paused; narrow filters or prepare a separate export.".into());
+            self.message = Some(format!(
+                "Showing {DISPLAY_LIMIT} safe summaries. Live log updates are paused. Use Back to jobs to select another job."
+            ));
         } else {
             self.status = LogStatus::Ready;
             self.message = None;

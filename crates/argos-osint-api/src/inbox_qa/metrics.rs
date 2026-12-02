@@ -2,17 +2,21 @@
 
 use std::time::Duration;
 
+use argos_osint_core::nlp::conversation::Metric;
+use argos_osint_core::provider_diag;
 use argos_osint_core::storage::inbox_qa::MAX_EVIDENCE_AGE_MS;
 use argos_osint_core::storage::jobs_view;
 use chrono::DateTime;
 use chrono::Utc;
 use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
+use fleetworks_contracts::chat::QA_MAX_FINDINGS;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::job_display_name;
 use tokio::time::Instant;
 
-use super::question::Metric;
 use super::question::Question;
 use crate::activity;
 use crate::host_metrics;
@@ -28,6 +32,122 @@ pub(super) struct Fact {
     pub(super) text: String,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) measurement: QaMeasurement,
+    pressure: Option<&'static str>,
+}
+
+impl Fact {
+    pub(super) fn add_pressure(&mut self) {
+        if let Some(pressure) = self.pressure {
+            self.text = format!(
+                "The {} is {} ({pressure} pressure).",
+                self.label,
+                percentage(self.measurement.value),
+            );
+        }
+    }
+}
+
+fn percentage(tenths: u64) -> String {
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// An overview uses one citation for the host observation and reserves the
+/// other two slots for readiness and Jobs. Use the oldest contributing sample.
+pub(super) fn host_overview(facts: &[(Metric, Fact)]) -> Option<(String, DateTime<Utc>)> {
+    let earliest = facts.iter().map(|(_, fact)| fact.observed_at).min()?;
+    let reading = |metric| {
+        facts
+            .iter()
+            .find(|(kind, _)| *kind == metric)
+            .and_then(|(_, fact)| {
+                Some(format!(
+                    "{} ({})",
+                    percentage(fact.measurement.value),
+                    fact.pressure?,
+                ))
+            })
+            .unwrap_or_else(|| "unavailable".into())
+    };
+    Some((
+        format!(
+            "On the API host, CPU is {}, memory is {}, and disk is {}.",
+            reading(Metric::Cpu),
+            reading(Metric::Memory),
+            reading(Metric::Disk),
+        ),
+        earliest,
+    ))
+}
+
+pub(super) struct RunningJobs {
+    pub(super) count: u64,
+    pub(super) names: Vec<(ChatSourceReference, String)>,
+    pub(super) observed_at: DateTime<Utc>,
+}
+
+/// Observe the exact running bucket, keeping private job names out of status-only rows.
+pub(super) async fn running_jobs(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    boundary: i64,
+    deadline: Instant,
+) -> Option<RunningJobs> {
+    tokio::time::timeout_at(deadline, async {
+        let scope = activity::scope_for_request(&state.repo, context, None)
+            .await
+            .ok()?;
+        let observed_at = super::observation_start(boundary).await;
+        let (count, rows) = jobs_view::running_activity_jobs(
+            state.repo.db(),
+            context.scope_id(),
+            &scope,
+            QA_MAX_FINDINGS - 1,
+        )
+        .await
+        .ok()?;
+        if !fresh(observed_at, boundary, Utc::now()) {
+            return None;
+        }
+        let names = rows
+            .into_iter()
+            .filter_map(|row| {
+                let title = running_job_name(&row);
+                let source = ChatSourceReference::new(ChatSourceKind::Job, row.job_id).ok()?;
+                Some((source, title))
+            })
+            .collect();
+        Some(RunningJobs {
+            count,
+            names,
+            observed_at,
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn running_job_name(row: &jobs_view::RunningActivityJob) -> String {
+    format_running_job_name(&row.job_id, &row.operation, &row.title)
+}
+
+fn format_running_job_name(job_id: &str, operation: &str, title: &str) -> String {
+    let label = job_display_name(operation, &provider_diag::sanitize(title));
+    let sanitized = provider_diag::sanitize(&label);
+    let name = sanitized
+        .split(|character: char| character.is_whitespace() || character.is_control())
+        .filter(|word| !word.is_empty())
+        .take(16)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = if name.is_empty() {
+        format!("Job {job_id}")
+    } else {
+        name
+    };
+    name[..name.floor_char_boundary(100.min(name.len()))]
+        .trim_end()
+        .to_owned()
 }
 
 /// Capture the available measurements from the authorized host and Jobs scope.
@@ -36,12 +156,18 @@ pub(super) async fn collect_snapshot(
     context: &ResolvedRequest,
     sampler: Option<&SharedSampler>,
     intent: Question,
+    general: bool,
     boundary: i64,
     deadline: Instant,
 ) -> Vec<(Metric, Fact)> {
     if Instant::now() >= deadline {
         return Vec::new();
     }
+    let intent = if general && intent == Question::Summary {
+        Question::HostResources
+    } else {
+        intent
+    };
     let (mut facts, jobs) = tokio::join!(
         async {
             if let Some(sampler) = sampler.filter(|_| context.permits(Permission::ReadBackend)) {
@@ -149,13 +275,21 @@ fn host_fact(
         return None;
     }
     let value = (reading.value * 10.0).round() as u64;
+    let pressure = if reading.value >= 95.0 {
+        "critical"
+    } else if reading.value >= 85.0 {
+        "elevated"
+    } else {
+        "normal"
+    };
     Some(Fact {
         kind: ChatSourceKind::HostMetric,
         id,
         label,
-        text: format!("The {label} is {}.{}%.", value / 10, value % 10),
+        text: format!("The {label} is {}.", percentage(value)),
         observed_at: reading.observed_at,
         measurement: QaMeasurement::new(value, QaMeasurementUnit::PercentTenths, label.to_owned()),
+        pressure: Some(pressure),
     })
 }
 
@@ -198,6 +332,7 @@ async fn observe_jobs(
                 text: format!("{count} {noun} failed on this workstation in the last 24 hours."),
                 observed_at,
                 measurement: QaMeasurement::new(count, QaMeasurementUnit::Jobs, label.to_owned()),
+                pressure: None,
             },
         )]);
     }
@@ -242,6 +377,7 @@ async fn observe_jobs(
                         QaMeasurementUnit::Jobs,
                         label.to_owned(),
                     ),
+                    pressure: None,
                 },
             ))
         })
@@ -259,6 +395,48 @@ fn fresh(observed_at: DateTime<Utc>, boundary: i64, now: DateTime<Utc>) -> bool 
 mod tests {
     use super::*;
     use crate::host_metrics::ObservedPercent;
+
+    #[test]
+    fn overview_preserves_pressure_bands_and_uses_oldest_host_reading() {
+        let now = DateTime::from_timestamp_millis(10_000).unwrap();
+        let oldest = DateTime::from_timestamp_millis(9_999).unwrap();
+        let sample = TimedHostMetrics {
+            cpu: Some(ObservedPercent {
+                value: 84.96,
+                observed_at: now,
+            }),
+            memory: Some(ObservedPercent {
+                value: 85.0,
+                observed_at: oldest,
+            }),
+            disk: Some(ObservedPercent {
+                value: 95.0,
+                observed_at: now,
+            }),
+            next_sample_at: std::time::Instant::now(),
+        };
+        let mut facts = [Metric::Cpu, Metric::Memory, Metric::Disk]
+            .into_iter()
+            .map(|metric| (metric, host_fact(&sample, metric, 0, now).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            host_overview(&facts),
+            Some((
+                "On the API host, CPU is 85.0% (normal), memory is 85.0% (elevated), and disk is 95.0% (critical).".into(),
+                oldest,
+            ))
+        );
+        facts[1].1.add_pressure();
+        assert_eq!(
+            facts[1].1.text,
+            "The API host memory usage is 85.0% (elevated pressure)."
+        );
+        facts.remove(1);
+        let (text, observed_at) = host_overview(&facts).unwrap();
+        assert!(text.contains("memory is unavailable"));
+        assert_eq!(observed_at, now);
+        assert!(host_overview(&[]).is_none());
+    }
 
     #[test]
     fn host_facts_freeze_exact_values_units_subjects_and_independent_timestamps() {
@@ -466,7 +644,7 @@ mod tests {
         .unwrap();
         // Only job execution state is synthetic. The provenance and membership
         // checked below were produced by ordinary registration/dispatch admission.
-        db.query("UPDATE $job SET state='running' RETURN NONE")
+        db.query("UPDATE $job SET state='running', title='Intelligence summary batch' RETURN NONE")
             .bind(("job", RecordId::new("job", "metric-fixture-job")))
             .await
             .unwrap()
@@ -482,6 +660,7 @@ mod tests {
                 request,
                 None,
                 Question::JobsSummary,
+                false,
                 0,
                 Instant::now() + Duration::from_secs(4),
             )
@@ -522,6 +701,20 @@ mod tests {
                 )
             );
             assert_eq!(fact.text, text);
+            let running = running_jobs(&state, request, 0, Instant::now() + Duration::from_secs(4))
+                .await
+                .unwrap();
+            assert_eq!(running.count, expected as u64);
+            let expected_names = if expected == 1 {
+                vec![(
+                    ChatSourceReference::new(ChatSourceKind::Job, "metric-fixture-job".into())
+                        .unwrap(),
+                    "Intelligence summary batch".into(),
+                )]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(running.names, expected_names);
         }
 
         db.query("UPDATE $job SET state='failed', finished_at=<datetime>$at RETURN NONE")
@@ -537,6 +730,7 @@ mod tests {
                 request,
                 None,
                 Question::Metric(Metric::FailedJobs),
+                false,
                 0,
                 Instant::now() + Duration::from_secs(4),
             )
@@ -566,5 +760,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn running_job_name_delegates_to_canonical_display_names_with_bounds() {
+        assert_eq!(
+            format_running_job_name("job-seed-1", "actor_seed", ""),
+            "Seed Actor Catalog"
+        );
+        assert_eq!(
+            format_running_job_name("job-reindex-1", "actor_reindex", "Custom internal label"),
+            "Rebuild Actor Search Index"
+        );
+        let long_title = "日本語".repeat(100);
+        assert!(format_running_job_name("job-long-1", "custom_op", &long_title).len() <= 100);
     }
 }

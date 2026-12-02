@@ -57,6 +57,6 @@ The synthetic corpus supports offline Atlas BERT fitting and held-out comparison
 
 ## Versioned v2 dataset and policy
 
-The default `argos_atlas_strategic_domains_v2.csv` contains 1,020 distinct scenarios, with Train/Calibration/Development/Test counts 440/230/165/185. Complete memberships allow 0–6 domains. Editorial annotations never replace the complete truth set. The frozen original CSV keeps its v1 exact-two interpretation when explicitly selected. Dataset versions are allowlisted; unknown versions fail.
+The default `argos_atlas_strategic_domains_v2.csv` contains 1,020 distinct scenarios, with Train/Calibration/Development/Test counts 440/230/165/185. Complete memberships allow 0–6 domains. Editorial annotations never replace the complete truth set. A separately retained copy of the original CSV keeps its v1 exact-two interpretation when explicitly selected. The loader accepts only allowlisted dataset versions.
 
 The taxonomy IDs remain `strategic-domains-v1`; admission is versioned separately as `primary-optional-secondary-v2`, receipts as `classifier-receipt-v2`, and domain context as `domain-context-v2`. Legacy exact-two receipts are explicitly decoded as legacy and cannot authorize current publication. Synthetic baseline provenance remains visible regardless of synthetic evaluation scores.

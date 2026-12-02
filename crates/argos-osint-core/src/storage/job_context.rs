@@ -422,11 +422,20 @@ async fn record_admission_inner(
     let key = request_key(context, operation, &origin.request_id);
     let mut response = jobs::run(
         tx,
-        tx.query("RETURN record::exists($job)")
-            .bind(("job", jobs::rid("job", job_id))),
+        tx.query(
+            "LET $root = $job.root;
+             IF $root != NONE {
+                 UPSERT type::record('job_guard', record::id($root))
+                   SET rev=(rev ?? 0)+1 RETURN NONE;
+             };
+             RETURN $root!=NONE
+               AND !record::exists(type::record('job_retirement', record::id($job)))
+               AND !record::exists(type::record('job_retirement', record::id($root)));",
+        )
+        .bind(("job", jobs::rid("job", job_id))),
     )
     .await?;
-    if jobs::take::<Option<bool>>(&mut response, 0)? != Some(true) {
+    if jobs::take::<Option<bool>>(&mut response, 2)? != Some(true) {
         return Err(abort("durable request job is unavailable"));
     }
     let request_record = jobs::rid("job_request", &key);

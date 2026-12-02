@@ -37,16 +37,23 @@ use tokio::task::JoinHandle;
 use crate::capabilities::Capabilities;
 use crate::chat::ChatTurnRequest;
 use crate::chat::QaCancelRequest;
+use crate::chat::QaDeleteThreadRequest;
 use crate::chat::QaEventQuery;
+use crate::chat::QaOpenThreadRequest;
 use crate::chat::QaRelatedActivityRequest;
 use crate::chat::QaSettingsUpdate;
+use crate::chat::QaThreadScope;
 use crate::chat::QaTurnRequest;
 use crate::chat::CHAT_TURNS_PATH;
 use crate::chat::QA_CANCEL_PATH;
 use crate::chat::QA_EVENTS_PATH;
+use crate::chat::QA_HISTORY_PATH;
 use crate::chat::QA_LATEST_PATH;
 use crate::chat::QA_RELATED_ACTIVITY_PATH;
 use crate::chat::QA_SETTINGS_PATH;
+use crate::chat::QA_THREADS_PATH;
+use crate::chat::QA_THREAD_DELETE_PATH;
+use crate::chat::QA_THREAD_HISTORY_PATH;
 use crate::chat::QA_TURNS_PATH;
 use crate::classifier_activation::ActivationRequest;
 use crate::classifier_activation::ACTIVATION_PATH;
@@ -69,12 +76,15 @@ use crate::cycle_history::CYCLE_HISTORY_DELETE_PATH;
 use crate::cycle_history::CYCLE_HISTORY_PATH;
 use crate::dataset_upload::DatasetUploadRequest;
 use crate::dataset_upload::DATASET_UPLOADS_PATH;
+use crate::job_actions::JobAction;
 use crate::operational_logs::LogQuery;
 use crate::readiness::MaintenanceRequest;
 use crate::readiness::ACTOR_SEED_PATH;
 use crate::readiness::CLASSIFIER_TRAIN_PATH;
 use crate::readiness::WORKSTATION_READINESS_PATH;
+use crate::search::ActorBrowseQuery;
 use crate::search::ActorSearchQuery;
+use crate::search::ACTOR_BROWSE_PATH;
 use crate::search::ACTOR_DETAIL_PATH;
 use crate::search::ACTOR_REINDEX_PATH;
 use crate::search::ACTOR_SEARCH_PATH;
@@ -84,9 +94,7 @@ use crate::ToolRunRequest;
 use crate::ATLAS_CYCLES_PATH;
 use crate::CAPABILITIES_PATH;
 use crate::JOBS_PATH;
-use crate::JOB_CANCEL_PATH;
 use crate::JOB_DETAIL_PATH;
-use crate::JOB_RETRY_PATH;
 use crate::READY_PATH;
 use crate::TOOL_RESULT_PATH;
 use crate::TOOL_RUN_PATH;
@@ -573,14 +581,7 @@ pub struct RegistrationRetireRequest {
     pub expected_revision: u64,
 }
 
-/// Request payload for `/api/v1/jobs/retry` and `/api/v1/jobs/cancel`.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct JobActionRequest {
-    pub id: String,
-    pub request_id: String,
-}
+pub use crate::job_actions::JobActionRequest;
 
 /// Request payload for `/api/v1/models/defaults/set`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -679,6 +680,7 @@ pub enum IpcOperation {
     ModelsDefaults,
     ProfileRead,
     ActorsSearch(ActorSearchQuery),
+    ActorsBrowse(ActorBrowseQuery),
     ActorDetail(ActorDetailQuery),
     ArticlesList(ArticlesListQuery),
     ArticlesSearch(ArticlesSearchQuery),
@@ -703,6 +705,9 @@ pub enum IpcOperation {
     ToolRun(ToolRunRequest),
     JobRetry(JobActionRequest),
     JobCancel(JobActionRequest),
+    JobStop(JobActionRequest),
+    JobResume(JobActionRequest),
+    JobDelete(JobActionRequest),
     DatasetUploadStart(DatasetUploadRequest),
     DatasetUploadChunk {
         upload_id: String,
@@ -726,6 +731,11 @@ pub enum IpcOperation {
     QaTurnSubmit(QaTurnRequest),
     QaRelatedActivity(QaRelatedActivityRequest),
     QaLatest,
+    QaHistory,
+    QaThreads,
+    QaOpenThread(QaOpenThreadRequest),
+    QaThreadHistory(QaThreadScope),
+    QaDeleteThread(QaDeleteThreadRequest),
     QaEvents(QaEventQuery),
     QaCancel(QaCancelRequest),
     ModelRoleSet(ModelRoleSetRequest),
@@ -753,6 +763,7 @@ impl fmt::Debug for IpcOperation {
             Self::ModelsDefaults => f.write_str("ModelsDefaults"),
             Self::ProfileRead => f.write_str("ProfileRead"),
             Self::ActorsSearch(q) => f.debug_tuple("ActorsSearch").field(q).finish(),
+            Self::ActorsBrowse(_) => f.write_str("ActorsBrowse(..)"),
             Self::ActorDetail(q) => f.debug_tuple("ActorDetail").field(q).finish(),
             Self::ArticlesList(q) => f.debug_tuple("ArticlesList").field(q).finish(),
             Self::ArticlesSearch(q) => f.debug_tuple("ArticlesSearch").field(q).finish(),
@@ -784,6 +795,9 @@ impl fmt::Debug for IpcOperation {
             Self::ToolRun(r) => f.debug_tuple("ToolRun").field(r).finish(),
             Self::JobRetry(r) => f.debug_tuple("JobRetry").field(r).finish(),
             Self::JobCancel(r) => f.debug_tuple("JobCancel").field(r).finish(),
+            Self::JobStop(r) => f.debug_tuple("JobStop").field(r).finish(),
+            Self::JobResume(r) => f.debug_tuple("JobResume").field(r).finish(),
+            Self::JobDelete(r) => f.debug_tuple("JobDelete").field(r).finish(),
             Self::DatasetUploadStart(r) => f.debug_tuple("DatasetUploadStart").field(r).finish(),
             Self::DatasetUploadChunk {
                 upload_id,
@@ -814,6 +828,11 @@ impl fmt::Debug for IpcOperation {
             Self::QaTurnSubmit(_) => f.write_str("QaTurnSubmit(..)"),
             Self::QaRelatedActivity(_) => f.write_str("QaRelatedActivity(..)"),
             Self::QaLatest => f.write_str("QaLatest"),
+            Self::QaHistory => f.write_str("QaHistory"),
+            Self::QaThreads => f.write_str("QaThreads"),
+            Self::QaOpenThread(_) => f.write_str("QaOpenThread(..)"),
+            Self::QaThreadHistory(_) => f.write_str("QaThreadHistory(..)"),
+            Self::QaDeleteThread(_) => f.write_str("QaDeleteThread(..)"),
             Self::QaEvents(_) => f.write_str("QaEvents(..)"),
             Self::QaCancel(_) => f.write_str("QaCancel(..)"),
             Self::ModelRoleSet(r) => f.debug_tuple("ModelRoleSet").field(r).finish(),
@@ -852,6 +871,7 @@ impl IpcOperation {
         "models_defaults",
         "profile_read",
         "actors_search",
+        "actors_browse",
         "actor_detail",
         "articles_list",
         "articles_search",
@@ -876,9 +896,13 @@ impl IpcOperation {
         "tool_run",
         "job_retry",
         "job_cancel",
+        "job_stop",
+        "job_resume",
+        "job_delete",
         "dataset_upload_start",
         "dataset_upload_chunk",
         "dataset_upload_finish",
+        "dataset_upload_cancel",
         "seed_actors",
         "train_classifier",
         "reindex_actors",
@@ -889,6 +913,11 @@ impl IpcOperation {
         "qa_turn_submit",
         "qa_related_activity",
         "qa_latest",
+        "qa_history",
+        "qa_threads",
+        "qa_open_thread",
+        "qa_thread_history",
+        "qa_delete_thread",
         "qa_events",
         "qa_cancel",
         "model_role_set",
@@ -899,9 +928,49 @@ impl IpcOperation {
         "configuration_import",
     ];
 
+    /// If this operation is one of the guarded job lifecycle actions, return its
+    /// canonical action and request payload.
+    #[must_use]
+    pub const fn job_action(&self) -> Option<(JobAction, &JobActionRequest)> {
+        match self {
+            Self::JobCancel(request) => Some((JobAction::Cancel, request)),
+            Self::JobStop(request) => Some((JobAction::Stop, request)),
+            Self::JobResume(request) => Some((JobAction::Resume, request)),
+            Self::JobRetry(request) => Some((JobAction::Retry, request)),
+            Self::JobDelete(request) => Some((JobAction::Delete, request)),
+            _ => None,
+        }
+    }
+
+    /// Consume this operation as a guarded job lifecycle action if applicable.
+    #[allow(clippy::result_large_err)]
+    pub fn into_job_action(self) -> Result<(JobAction, JobActionRequest), Self> {
+        match self {
+            Self::JobCancel(request) => Ok((JobAction::Cancel, request)),
+            Self::JobStop(request) => Ok((JobAction::Stop, request)),
+            Self::JobResume(request) => Ok((JobAction::Resume, request)),
+            Self::JobRetry(request) => Ok((JobAction::Retry, request)),
+            Self::JobDelete(request) => Ok((JobAction::Delete, request)),
+            other => Err(other),
+        }
+    }
+
+    fn from_job_action(action: JobAction, request: JobActionRequest) -> Self {
+        match action {
+            JobAction::Cancel => Self::JobCancel(request),
+            JobAction::Stop => Self::JobStop(request),
+            JobAction::Resume => Self::JobResume(request),
+            JobAction::Retry => Self::JobRetry(request),
+            JobAction::Delete => Self::JobDelete(request),
+        }
+    }
+
     /// Return the stable canonical snake_case operation name for this [`IpcOperation`].
     #[must_use]
     pub const fn operation_name(&self) -> &'static str {
+        if let Some((action, _)) = self.job_action() {
+            return action.ipc_operation_name();
+        }
         match self {
             Self::Ready => "ready",
             Self::Capabilities => "capabilities",
@@ -912,6 +981,7 @@ impl IpcOperation {
             Self::ModelsDefaults => "models_defaults",
             Self::ProfileRead => "profile_read",
             Self::ActorsSearch(_) => "actors_search",
+            Self::ActorsBrowse(_) => "actors_browse",
             Self::ActorDetail(_) => "actor_detail",
             Self::ArticlesList(_) => "articles_list",
             Self::ArticlesSearch(_) => "articles_search",
@@ -934,8 +1004,11 @@ impl IpcOperation {
             Self::AtlasCycleSubmit(_) => "atlas_cycle_submit",
             Self::CycleDelete(_) => "cycle_delete",
             Self::ToolRun(_) => "tool_run",
-            Self::JobRetry(_) => "job_retry",
-            Self::JobCancel(_) => "job_cancel",
+            Self::JobRetry(_)
+            | Self::JobCancel(_)
+            | Self::JobStop(_)
+            | Self::JobResume(_)
+            | Self::JobDelete(_) => unreachable!(),
             Self::DatasetUploadStart(_) => "dataset_upload_start",
             Self::DatasetUploadChunk { .. } => "dataset_upload_chunk",
             Self::DatasetUploadFinish { .. } => "dataset_upload_finish",
@@ -950,6 +1023,11 @@ impl IpcOperation {
             Self::QaTurnSubmit(_) => "qa_turn_submit",
             Self::QaRelatedActivity(_) => "qa_related_activity",
             Self::QaLatest => "qa_latest",
+            Self::QaHistory => "qa_history",
+            Self::QaThreads => "qa_threads",
+            Self::QaOpenThread(_) => "qa_open_thread",
+            Self::QaThreadHistory(_) => "qa_thread_history",
+            Self::QaDeleteThread(_) => "qa_delete_thread",
             Self::QaEvents(_) => "qa_events",
             Self::QaCancel(_) => "qa_cancel",
             Self::ModelRoleSet(_) => "model_role_set",
@@ -964,6 +1042,9 @@ impl IpcOperation {
     /// Map this typed IPC operation to its corresponding logical API method and route.
     #[must_use]
     pub fn into_typed_route(&self) -> (IpcMethod, &'static str) {
+        if let Some((action, _)) = self.job_action() {
+            return (IpcMethod::Post, action.route());
+        }
         match self {
             Self::Ready => (IpcMethod::Get, READY_PATH),
             Self::Capabilities => (IpcMethod::Get, CAPABILITIES_PATH),
@@ -974,6 +1055,7 @@ impl IpcOperation {
             Self::ModelsDefaults => (IpcMethod::Get, MODELS_DEFAULTS_PATH),
             Self::ProfileRead => (IpcMethod::Get, PROFILE_PATH),
             Self::ActorsSearch(_) => (IpcMethod::Get, ACTOR_SEARCH_PATH),
+            Self::ActorsBrowse(_) => (IpcMethod::Get, ACTOR_BROWSE_PATH),
             Self::ActorDetail(_) => (IpcMethod::Get, ACTOR_DETAIL_PATH),
             Self::ArticlesList(_) => (IpcMethod::Get, ARTICLES_PATH),
             Self::ArticlesSearch(_) => (IpcMethod::Get, ARTICLES_SEARCH_PATH),
@@ -995,8 +1077,11 @@ impl IpcOperation {
             Self::AtlasCycleSubmit(_) => (IpcMethod::Post, ATLAS_CYCLES_PATH),
             Self::CycleDelete(_) => (IpcMethod::Post, CYCLE_HISTORY_DELETE_PATH),
             Self::ToolRun(_) => (IpcMethod::Post, TOOL_RUN_PATH),
-            Self::JobRetry(_) => (IpcMethod::Post, JOB_RETRY_PATH),
-            Self::JobCancel(_) => (IpcMethod::Post, JOB_CANCEL_PATH),
+            Self::JobRetry(_)
+            | Self::JobCancel(_)
+            | Self::JobStop(_)
+            | Self::JobResume(_)
+            | Self::JobDelete(_) => unreachable!(),
             Self::DatasetUploadStart(_) => (IpcMethod::Post, DATASET_UPLOADS_PATH),
             Self::DatasetUploadChunk { .. } => (IpcMethod::Post, DATASET_UPLOAD_CHUNK_PATH),
             Self::DatasetUploadFinish { .. } => (IpcMethod::Post, DATASET_UPLOAD_FINISH_PATH),
@@ -1011,6 +1096,11 @@ impl IpcOperation {
             Self::QaTurnSubmit(_) => (IpcMethod::Post, QA_TURNS_PATH),
             Self::QaRelatedActivity(_) => (IpcMethod::Post, QA_RELATED_ACTIVITY_PATH),
             Self::QaLatest => (IpcMethod::Get, QA_LATEST_PATH),
+            Self::QaHistory => (IpcMethod::Get, QA_HISTORY_PATH),
+            Self::QaThreads => (IpcMethod::Get, QA_THREADS_PATH),
+            Self::QaOpenThread(_) => (IpcMethod::Post, QA_THREADS_PATH),
+            Self::QaThreadHistory(_) => (IpcMethod::Post, QA_THREAD_HISTORY_PATH),
+            Self::QaDeleteThread(_) => (IpcMethod::Post, QA_THREAD_DELETE_PATH),
             Self::QaEvents(_) => (IpcMethod::Get, QA_EVENTS_PATH),
             Self::QaCancel(_) => (IpcMethod::Post, QA_CANCEL_PATH),
             Self::ModelRoleSet(_) => (IpcMethod::Post, MODELS_DEFAULTS_SET_PATH),
@@ -1039,6 +1129,8 @@ impl IpcOperation {
             LOGS_PATH => Ok(Self::LogsPage(LogQuery::default())),
             QA_SETTINGS_PATH => Ok(Self::QaSettings),
             QA_LATEST_PATH => Ok(Self::QaLatest),
+            QA_HISTORY_PATH => Ok(Self::QaHistory),
+            QA_THREADS_PATH => Ok(Self::QaThreads),
             _ => Err(ClientError::InvalidRoute),
         }
     }
@@ -1052,6 +1144,7 @@ impl IpcOperation {
         let value = query_to_json_object(query)?;
         match route {
             ACTOR_SEARCH_PATH => decode_query(value).map(Self::ActorsSearch),
+            ACTOR_BROWSE_PATH => decode_query(value).map(Self::ActorsBrowse),
             ACTOR_DETAIL_PATH => decode_query(value).map(Self::ActorDetail),
             ARTICLES_PATH => decode_query(value).map(Self::ArticlesList),
             ARTICLES_SEARCH_PATH => decode_query(value).map(Self::ArticlesSearch),
@@ -1084,6 +1177,9 @@ impl IpcOperation {
         if body_bytes.len() > MAX_REQUEST_BYTES {
             return Err(ClientError::RequestTooLarge);
         }
+        if let Some(action) = JobAction::from_route(route) {
+            return decode_body(body_bytes).map(|req| Self::from_job_action(action, req));
+        }
         match route {
             REGISTRATION_ENSURE_PATH => decode_body(body_bytes).map(Self::RegistrationEnsure),
             REGISTRATION_CONTEXT_PATH => decode_body(body_bytes).map(Self::RegistrationContext),
@@ -1093,8 +1189,6 @@ impl IpcOperation {
             ATLAS_CYCLES_PATH => decode_body(body_bytes).map(Self::AtlasCycleSubmit),
             CYCLE_HISTORY_DELETE_PATH => decode_body(body_bytes).map(Self::CycleDelete),
             TOOL_RUN_PATH => decode_body(body_bytes).map(Self::ToolRun),
-            JOB_RETRY_PATH => decode_body(body_bytes).map(Self::JobRetry),
-            JOB_CANCEL_PATH => decode_body(body_bytes).map(Self::JobCancel),
             DATASET_UPLOADS_PATH => decode_body(body_bytes).map(Self::DatasetUploadStart),
             ACTOR_SEED_PATH => decode_body(body_bytes).map(Self::SeedActors),
             CLASSIFIER_TRAIN_PATH => decode_body(body_bytes).map(Self::TrainClassifier),
@@ -1104,6 +1198,9 @@ impl IpcOperation {
             QA_SETTINGS_PATH => decode_body(body_bytes).map(Self::QaSettingsUpdate),
             QA_TURNS_PATH => decode_body(body_bytes).map(Self::QaTurnSubmit),
             QA_RELATED_ACTIVITY_PATH => decode_body(body_bytes).map(Self::QaRelatedActivity),
+            QA_THREADS_PATH => decode_body(body_bytes).map(Self::QaOpenThread),
+            QA_THREAD_HISTORY_PATH => decode_body(body_bytes).map(Self::QaThreadHistory),
+            QA_THREAD_DELETE_PATH => decode_body(body_bytes).map(Self::QaDeleteThread),
             QA_CANCEL_PATH => decode_body(body_bytes).map(Self::QaCancel),
             MODELS_DEFAULTS_SET_PATH => decode_body(body_bytes).map(Self::ModelRoleSet),
             PROFILE_ACCOUNTS_UPSERT_PATH => decode_body(body_bytes).map(Self::ProfileAccountUpsert),
@@ -2206,11 +2303,9 @@ where
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let mut guard = buffer.lock().expect("stderr buffer lock");
-                if guard.len() < MAX_IPC_STDERR_BYTES {
-                    let remaining = MAX_IPC_STDERR_BYTES - guard.len();
-                    let keep = n.min(remaining);
-                    guard.extend_from_slice(&chunk[..keep]);
-                }
+                let discard = (guard.len() + n).saturating_sub(MAX_IPC_STDERR_BYTES);
+                drop(guard.drain(..discard));
+                guard.extend_from_slice(&chunk[..n]);
             }
         }
     }
@@ -2787,16 +2882,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stderr_capture_never_buffers_beyond_limit() {
+    async fn stderr_capture_keeps_the_latest_bytes_within_the_limit() {
         let (mut w, r) = tokio::io::duplex(4096);
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn(drain_bounded_stderr(r, Arc::clone(&buffer)));
-        let total = MAX_IPC_STDERR_BYTES + 16 * 1024;
-        let payload = vec![b'e'; total];
+        let mut payload = vec![b'e'; MAX_IPC_STDERR_BYTES + 16 * 1024];
+        payload.extend_from_slice(b"late settings diagnostic\n");
         w.write_all(&payload).await.unwrap();
         drop(w);
         task.await.unwrap();
-        assert_eq!(buffer.lock().unwrap().len(), MAX_IPC_STDERR_BYTES);
+        let captured = buffer.lock().unwrap();
+        assert_eq!(
+            &captured[..],
+            &payload[payload.len() - MAX_IPC_STDERR_BYTES..]
+        );
+    }
+
+    #[test]
+    fn inbox_thread_posts_preserve_the_typed_source() {
+        let source = crate::chat::ChatSourceReference::new(
+            crate::chat::ChatSourceKind::Job,
+            "fixture-job".into(),
+        )
+        .unwrap();
+        let open = QaOpenThreadRequest::new(source.clone()).unwrap();
+        let scope = QaThreadScope::Source { source };
+        let receipt =
+            RegistrationReceipt::new("dep-1".into(), "node-1".into(), "reg-1".into(), None, 7);
+        let registration =
+            RegisteredContext::new(receipt, 11, 12, "cfg-1".into(), "acc-1".into()).unwrap();
+        let context = crate::context::MutationContext::new(&registration);
+        let delete = QaDeleteThreadRequest::new(context.clone(), scope.clone(), 1).unwrap();
+        assert!(QaDeleteThreadRequest::new(context.clone(), QaThreadScope::General, 1).is_err());
+        assert!(QaDeleteThreadRequest::new(context, scope.clone(), 0).is_err());
+        for (route, body, expected) in [
+            (
+                QA_THREADS_PATH,
+                serde_json::to_vec(&open).unwrap(),
+                IpcOperation::QaOpenThread(open),
+            ),
+            (
+                QA_THREAD_HISTORY_PATH,
+                serde_json::to_vec(&scope).unwrap(),
+                IpcOperation::QaThreadHistory(scope),
+            ),
+            (
+                QA_THREAD_DELETE_PATH,
+                serde_json::to_vec(&delete).unwrap(),
+                IpcOperation::QaDeleteThread(delete),
+            ),
+        ] {
+            let op = IpcOperation::from_post_bytes(route, &body).unwrap();
+            assert_eq!(op, expected);
+            assert_eq!(op.into_typed_route(), (IpcMethod::Post, route));
+        }
     }
 
     #[test]
@@ -2810,6 +2949,8 @@ mod tests {
             TOOLS_PATH,
             MODELS_DEFAULTS_PATH,
             PROFILE_PATH,
+            QA_HISTORY_PATH,
+            QA_THREADS_PATH,
         ] {
             let op = IpcOperation::from_get(route).unwrap();
             assert_eq!(op.into_typed_route(), (IpcMethod::Get, route));
@@ -2818,6 +2959,12 @@ mod tests {
         let op =
             IpcOperation::from_get_with_query(ACTOR_DETAIL_PATH, &[("id", "actor-1")]).unwrap();
         assert_eq!(op.into_typed_route(), (IpcMethod::Get, ACTOR_DETAIL_PATH));
+
+        let browse = ActorBrowseQuery::new(Some("actor-1".into()), 2).unwrap();
+        let op = IpcOperation::from_get_with_query(ACTOR_BROWSE_PATH, &browse).unwrap();
+        assert_eq!(op.into_typed_route(), (IpcMethod::Get, ACTOR_BROWSE_PATH));
+        assert_eq!(op.operation_name(), "actors_browse");
+        assert_eq!(op, IpcOperation::ActorsBrowse(browse));
 
         let op = IpcOperation::from_get_with_query(
             LOGS_PATH,
@@ -2855,6 +3002,42 @@ mod tests {
             "operation_name must stay aligned with ALL_OPERATION_NAMES"
         );
         assert!(seen.contains(&IpcOperation::Ready.operation_name()));
+    }
+
+    #[test]
+    fn job_action_operations_round_trip_and_all_operation_names_include_recent_ops() {
+        let request = JobActionRequest::new("job-1".into(), "req-job-action-1".into());
+        let body = serde_json::to_vec(&request).expect("serialize job action request");
+        for action in [
+            JobAction::Cancel,
+            JobAction::Stop,
+            JobAction::Resume,
+            JobAction::Retry,
+            JobAction::Delete,
+        ] {
+            let op = IpcOperation::from_post_bytes(action.route(), &body)
+                .expect("decode job action route");
+            assert_eq!(op.operation_name(), action.ipc_operation_name());
+            assert_eq!(op.into_typed_route(), (IpcMethod::Post, action.route()));
+            assert_eq!(op.job_action(), Some((action, &request)));
+            assert_eq!(op.into_job_action(), Ok((action, request.clone())));
+        }
+        assert!(IpcOperation::Ready.job_action().is_none());
+        assert_eq!(
+            IpcOperation::Ready.into_job_action(),
+            Err(IpcOperation::Ready)
+        );
+        for expected in [
+            "qa_threads",
+            "qa_open_thread",
+            "qa_thread_history",
+            "dataset_upload_cancel",
+        ] {
+            assert!(
+                IpcOperation::ALL_OPERATION_NAMES.contains(&expected),
+                "ALL_OPERATION_NAMES must include {expected}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2958,6 +3141,12 @@ mod tests {
                                     .unwrap(),
                                 ))
                             }
+                            IpcOperation::QaDeleteThread(req) => {
+                                assert_eq!(req.scope.source().unwrap().id, "job-1");
+                                assert_eq!(req.context.registration_id, "reg-1");
+                                assert_eq!(req.expected_updated_at, 1);
+                                IpcOutcome::Ok(IpcPayload::Empty)
+                            }
                             IpcOperation::ReindexActors(req) => {
                                 assert_eq!(req.request_id, "req-reindex-1");
                                 let receipt = crate::readiness::MaintenanceReceipt::new(
@@ -3054,6 +3243,13 @@ mod tests {
             .await
             .unwrap();
         assert!(del.hidden);
+        let source =
+            crate::chat::ChatSourceReference::new(crate::chat::ChatSourceKind::Job, "job-1".into())
+                .unwrap();
+        let delete_thread =
+            QaDeleteThreadRequest::new(mutation.clone(), QaThreadScope::Source { source }, 1)
+                .unwrap();
+        client.delete_qa_thread(&delete_thread).await.unwrap();
         let maint = client
             .reindex_actors(
                 &MaintenanceRequest::for_reindex("req-reindex-1".into(), mutation).unwrap(),

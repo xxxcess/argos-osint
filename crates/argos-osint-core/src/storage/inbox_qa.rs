@@ -1,42 +1,67 @@
 //! Transactional Inbox state. Model processes never receive this repository.
 
-use std::future::Future;
+pub mod threads;
 
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::time::Duration;
+
+use chrono::DateTime;
 use chrono::Utc;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaConversationReply;
 use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaEvent;
+use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaFinding;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaInboxNotificationGroup;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaNextRoute;
+use fleetworks_contracts::chat::QaNextSelection;
 use fleetworks_contracts::chat::QaRelatedActivity;
+use fleetworks_contracts::chat::QaThinkingTrace;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurn;
+use fleetworks_contracts::chat::QaTurnLimitation;
 use fleetworks_contracts::chat::QaTurnNotice;
 use fleetworks_contracts::chat::QaTurnRequest;
+use fleetworks_contracts::chat::QaTurnStage;
 use fleetworks_contracts::chat::QaTurnState;
 use fleetworks_contracts::chat::QA_MAX_FINDINGS;
+use fleetworks_contracts::chat::QA_MAX_RETAINED_TURNS;
 use fleetworks_contracts::chat::QA_MAX_WORDS;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::qa_worker::valid_dialogue_reply;
 use fleetworks_contracts::qa_worker::valid_draft_delta;
+use fleetworks_contracts::qa_worker::valid_operational_draft;
+use fleetworks_contracts::qa_worker::valid_uncited_reply;
 use fleetworks_contracts::qa_worker::verified_operational_sources;
 use fleetworks_contracts::qa_worker::QaContextUsage;
 use fleetworks_contracts::qa_worker::QaDialogueExchange;
 use fleetworks_contracts::qa_worker::QaDialogueKind;
+use fleetworks_contracts::qa_worker::QaGuidance;
+use fleetworks_contracts::qa_worker::QaWorkerPlan;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
+use fleetworks_contracts::qa_worker::QaWorkerThinking;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_HISTORY;
 use fleetworks_contracts::qa_worker::QA_MAX_DIALOGUE_MESSAGE_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_BYTES;
 use fleetworks_contracts::qa_worker::QA_MAX_DRAFT_EVENTS;
+use fleetworks_contracts::qa_worker::QA_REPORTED_INBOX_PREFIX;
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
+use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
+
+use crate::nlp::conversation::Focus;
+use crate::nlp::conversation::PendingClarification;
+use crate::nlp::Status;
 
 use super::connect_registry;
 use super::connect_registry::RegistryAuthority;
@@ -52,11 +77,13 @@ use super::tx::TxError;
 
 /// Shared Jobs dispatch pool, dedicated to QA.
 pub const POOL: &str = "assistant_qa";
-const REPLICA_LEASE_MS: i64 = 12_000;
+/// Duration of a replica permit from the datastore's authorized claim or renewal.
+pub const REPLICA_LEASE: Duration = Duration::from_secs(12);
+const REPLICA_LEASE_MS: i64 = REPLICA_LEASE.as_millis() as i64;
 const EXCHANGE_TTL_MS: i64 = 15 * 60_000;
 const MAX_ACTIVE_AGE_MS: i64 = 90_000;
 const MAX_ACTIVE: i64 = 16;
-const MAX_PER_REGISTRATION: i64 = 16;
+const MAX_PER_REGISTRATION: i64 = QA_MAX_RETAINED_TURNS as i64;
 const MAX_RETAINED: i64 = 512;
 
 /// Apply after registry and durable Jobs dispatch schemas.
@@ -67,6 +94,7 @@ DEFINE FIELD IF NOT EXISTS revision ON inbox_qa_settings TYPE int;
 DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_settings TYPE int;
 DEFINE FIELD IF NOT EXISTS epoch ON inbox_qa_settings TYPE string;
 DEFINE FIELD IF NOT EXISTS admission ON inbox_qa_settings TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS thread_floor ON inbox_qa_settings TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS changed_at ON inbox_qa_settings TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS model_target ON inbox_qa_settings TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS generator_preference ON inbox_qa_settings TYPE option<string>;
@@ -80,6 +108,21 @@ DEFINE FIELD IF NOT EXISTS lease_until ON inbox_qa_replica TYPE int;
 DEFINE FIELD IF NOT EXISTS ready ON inbox_qa_replica TYPE bool DEFAULT false;
 DEFINE INDEX IF NOT EXISTS inbox_qa_replica_ready ON inbox_qa_replica FIELDS generation, lease_until;
 DEFINE INDEX IF NOT EXISTS inbox_qa_replica_owner ON inbox_qa_replica FIELDS owner;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS owner ON inbox_qa_thread TYPE string;
+DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_thread TYPE int;
+DEFINE FIELD IF NOT EXISTS scope ON inbox_qa_thread TYPE string;
+DEFINE FIELD IF NOT EXISTS updated_at ON inbox_qa_thread TYPE int;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_owner ON inbox_qa_thread FIELDS owner, generation, updated_at;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread_erasure SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS version ON inbox_qa_thread_erasure TYPE int;
+DEFINE FIELD IF NOT EXISTS expires_at ON inbox_qa_thread_erasure TYPE int;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_erasure_expiry ON inbox_qa_thread_erasure FIELDS expires_at;
+DEFINE TABLE IF NOT EXISTS inbox_qa_thread_turn SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS thread ON inbox_qa_thread_turn TYPE record<inbox_qa_thread>;
+DEFINE FIELD IF NOT EXISTS completed_at ON inbox_qa_thread_turn TYPE int;
+DEFINE FIELD IF NOT EXISTS payload ON inbox_qa_thread_turn TYPE string;
+DEFINE INDEX IF NOT EXISTS inbox_qa_thread_turn_completed ON inbox_qa_thread_turn FIELDS thread, completed_at;
 DEFINE TABLE IF NOT EXISTS inbox_qa_exchange SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS generation ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS owner ON inbox_qa_exchange TYPE string;
@@ -88,7 +131,9 @@ DEFINE FIELD IF NOT EXISTS active ON inbox_qa_exchange TYPE bool;
 DEFINE FIELD IF NOT EXISTS accepted_at ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS completed_at ON inbox_qa_exchange TYPE int;
 DEFINE FIELD IF NOT EXISTS payload ON inbox_qa_exchange TYPE string;
+DEFINE FIELD IF NOT EXISTS thread ON inbox_qa_exchange TYPE option<record<inbox_qa_thread>>;
 DEFINE INDEX IF NOT EXISTS inbox_qa_owner ON inbox_qa_exchange FIELDS owner, accepted_at;
+DEFINE INDEX IF NOT EXISTS inbox_qa_exchange_thread ON inbox_qa_exchange FIELDS owner, generation, thread, completed_at;
 DEFINE INDEX IF NOT EXISTS inbox_qa_active ON inbox_qa_exchange FIELDS active, generation;
 DEFINE INDEX IF NOT EXISTS inbox_qa_workstation ON inbox_qa_exchange FIELDS workstation, active;
 DEFINE INDEX IF NOT EXISTS inbox_qa_expiry ON inbox_qa_exchange FIELDS completed_at;
@@ -172,25 +217,14 @@ impl Actor {
 
 /// Maximum age of evidence admitted to an Inbox turn.
 pub const MAX_EVIDENCE_AGE_MS: i64 = 5_000;
-
-/// Decide whether a frozen request is answered from an exact fact or sent to the model.
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-pub enum AnswerMode {
-    #[default]
-    Model,
-    /// Publish complete, measured facts without model selection.
-    Grounded,
-}
+/// Label for the approved historical side of an observation comparison.
+pub const PREVIOUS_OBSERVATION_LABEL: &str = "Previous observation";
+/// The cited aggregate for a Workstation Status check report.
+pub const STATUS_CHECKS_SOURCE_ID: &str = "workstation_status_checks";
 
 /// Frozen evidence and metadata retained inside the coordinator during execution.
 #[derive(Clone, Deserialize, Serialize)]
 pub struct FrozenEvidence {
-    #[serde(default)]
-    pub answer_mode: AnswerMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notice: Option<QaTurnNotice>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation: Option<QaConversationReply>,
     pub request: QaWorkerRequest,
     pub sources: Vec<Source>,
     pub sampled_at_ms: i64,
@@ -204,6 +238,8 @@ pub struct Source {
     pub label: String,
     pub observed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<QaEvidenceProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measurement: Option<QaMeasurement>,
     /// For summary selections, display the complete observed state from the chosen passage.
     #[serde(default)]
@@ -211,6 +247,26 @@ pub struct Source {
 }
 
 impl Source {
+    /// Verify timing without conflating source time with retrieval time.
+    #[must_use]
+    pub fn observation_is_valid(&self, sampled_at_ms: i64, now_ms: i64) -> bool {
+        DateTime::parse_from_rfc3339(&self.observed_at).is_ok_and(|at| {
+            let observed_ms = at.timestamp_millis();
+            match self.provenance {
+                Some(QaEvidenceProvenance::PreviousObservation) => observed_ms < sampled_at_ms,
+                Some(QaEvidenceProvenance::Historical {
+                    sequence,
+                    coverage_start_ms,
+                    ..
+                }) => sequence > 0 && (coverage_start_ms..=sampled_at_ms).contains(&observed_ms),
+                None | Some(QaEvidenceProvenance::Current) => {
+                    (0..=MAX_EVIDENCE_AGE_MS).contains(&now_ms.saturating_sub(observed_ms))
+                }
+                _ => false,
+            }
+        })
+    }
+
     /// Attach frozen, server-side citation metadata to an exact source span.
     #[must_use]
     pub fn finding(&self, text: String, start: u32, end: u32) -> QaFinding {
@@ -223,6 +279,7 @@ impl Source {
             self.observed_at.clone(),
         );
         finding.measurement = self.measurement.clone();
+        finding.provenance = self.provenance;
         finding
     }
 }
@@ -241,34 +298,423 @@ pub enum ObservationValue {
     Measurement(QaMeasurement),
 }
 
+/// Failed and unresolved checks in the authorized Workstation Status sample.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct StatusCheckTally {
+    pub failed: usize,
+    pub unresolved: usize,
+}
+
+/// Proposed conversational state. Only verified terminal replies make it reusable.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct ConversationState {
+    pub focus: Option<Focus>,
+    pub pending: Option<PendingClarification>,
+    pub parser_status: Option<Status>,
+    pub guidance: Option<QaGuidance>,
+    pub history_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_notifications: Option<Vec<QaInboxNotificationGroup>>,
+    /// A distinct related subject may have a comparable observation of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_observation: Option<Observation>,
+}
+
+impl ConversationState {
+    fn source_references(&self) -> impl Iterator<Item = &ChatSourceReference> {
+        self.focus
+            .iter()
+            .chain(self.pending.iter().flat_map(|pending| &pending.choices))
+            .filter_map(|focus| focus.source.as_ref())
+            .chain(
+                self.related_observation
+                    .iter()
+                    .map(|observation| &observation.source),
+            )
+    }
+
+    fn private_source_ids(&self) -> impl Iterator<Item = &str> {
+        self.source_references()
+            .filter(|source| private_subject(source))
+            .map(|source| source.id.as_str())
+    }
+}
+
+/// Lease-scoped inputs for response planning. Facts remain in the frozen snapshot.
+pub struct PlanContext {
+    pub focus: Option<Focus>,
+    pub pending: Option<PendingClarification>,
+    pub guidance: Option<QaGuidance>,
+    pub history_requested: bool,
+    pub inbox_notifications: Option<Vec<QaInboxNotificationGroup>>,
+    pub decision_preference: QaDecisionPreference,
+    pub decision_generation: i64,
+}
+
+impl PlanContext {
+    /// Render the resolved focus and any display metadata supplied for this turn.
+    #[must_use]
+    pub fn worker_focus(&self) -> String {
+        worker_focus(self.focus.as_ref(), self.inbox_notifications.as_deref())
+    }
+}
+
+fn worker_focus(
+    focus: Option<&Focus>,
+    notifications: Option<&[QaInboxNotificationGroup]>,
+) -> String {
+    let Some(notifications) = notifications else {
+        return focus.map_or_else(String::new, Focus::compact);
+    };
+    if notifications.is_empty() {
+        return format!("{QA_REPORTED_INBOX_PREFIX} No groups were shared for this question.");
+    }
+    let groups = notifications
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(". ");
+    format!("{QA_REPORTED_INBOX_PREFIX} {groups}.")
+}
+
+/// The way the generator may respond to the admitted turn.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseMode {
+    Conversation,
+    Current,
+    Historical,
+    Recheck,
+    Clarification,
+}
+
+/// Stable task discriminator for the retained response plan.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseTask {
+    ResponsePlan,
+}
+
+/// Selected plan and exactly one instruction bound to the admitted snapshot.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct ResponsePlan {
+    pub task: ResponseTask,
+    pub version: u8,
+    pub snapshot: String,
+    pub decision_generation: i64,
+    pub mode: ResponseMode,
+    pub focus: Option<Focus>,
+    pub clarification: Option<PendingClarification>,
+    pub ordered_passages: Vec<String>,
+    pub worker: Option<QaWorkerPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<QaWorkerThinking>,
+    pub requires_worker_support: bool,
+    pub negotiated: bool,
+    pub note: String,
+}
+
+impl FrozenEvidence {
+    /// Bind the plan to the exact serialized passages and citation metadata.
+    #[must_use]
+    pub fn binding(&self) -> Option<String> {
+        Some(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).ok()?)
+        ))
+    }
+
+    /// Whether this frozen snapshot carries live evidence governed by freshness bounds.
+    #[must_use]
+    pub fn uses_evidence(&self) -> bool {
+        self.request
+            .dialogue
+            .as_ref()
+            .is_some_and(|dialogue| dialogue.kind.uses_evidence())
+    }
+
+    /// Whether the snapshot or any live (`Current`) source has exceeded the freshness window.
+    #[must_use]
+    pub fn expired_at(&self, now_ms: i64) -> bool {
+        let stale =
+            |sampled_at| !(0..=MAX_EVIDENCE_AGE_MS).contains(&now_ms.saturating_sub(sampled_at));
+        self.uses_evidence()
+            && (stale(self.sampled_at_ms)
+                || self.sources.iter().any(|source| {
+                    matches!(
+                        source.provenance,
+                        None | Some(QaEvidenceProvenance::Current)
+                    ) && DateTime::parse_from_rfc3339(&source.observed_at)
+                        .is_ok_and(|reading| stale(reading.timestamp_millis()))
+                }))
+    }
+
+    /// Minimum remaining freshness budget in milliseconds across `sampled_at_ms`
+    /// and every live (`None` or `Current`) source after subtracting `reserve_ms`.
+    ///
+    /// Returns `None` when this turn does not use live evidence, and `Some(0)`
+    /// once any live timestamp is past the reserved budget or ahead of `now_ms`.
+    #[must_use]
+    pub fn remaining_freshness_ms(&self, now_ms: i64, reserve_ms: i64) -> Option<u64> {
+        if !self.uses_evidence() {
+            return None;
+        }
+        let window = MAX_EVIDENCE_AGE_MS.saturating_sub(reserve_ms.max(0));
+        let remaining_for = |observed_ms: i64| -> u64 {
+            let age = now_ms.saturating_sub(observed_ms);
+            if age < 0 {
+                return 0;
+            }
+            u64::try_from(window.saturating_sub(age)).unwrap_or(0)
+        };
+        let mut remaining = remaining_for(self.sampled_at_ms);
+        for source in &self.sources {
+            if matches!(
+                source.provenance,
+                None | Some(QaEvidenceProvenance::Current)
+            ) {
+                if let Ok(reading) = DateTime::parse_from_rfc3339(&source.observed_at) {
+                    remaining = remaining.min(remaining_for(reading.timestamp_millis()));
+                }
+            }
+        }
+        Some(remaining)
+    }
+}
+
+impl ResponsePlan {
+    fn matches(&self, evidence: &FrozenEvidence, conversation: &ConversationState) -> bool {
+        if self.version != 1
+            || evidence.binding().as_deref() != Some(self.snapshot.as_str())
+            || self.focus != conversation.focus
+            || self.clarification != conversation.pending
+            || self.note.is_empty()
+            || self.note.len() > 256
+            || self.ordered_passages.len() > 3
+            || self.ordered_passages.iter().collect::<BTreeSet<_>>().len()
+                != self.ordered_passages.len()
+            || self.ordered_passages.iter().any(|id| {
+                !evidence.request.passages.iter().any(|p| &p.source_id == id)
+                    || !evidence.sources.iter().any(|s| &s.opaque_id == id)
+            })
+        {
+            return false;
+        }
+        if let Some(worker) = &self.worker {
+            let compact = worker_focus(
+                conversation.focus.as_ref(),
+                conversation.inbox_notifications.as_deref(),
+            );
+            if worker.note != self.note
+                || worker.focus != compact
+                || worker.guidance.is_some() && worker.guidance != conversation.guidance
+                || !self.ordered_passages.starts_with(&worker.required_passages)
+            {
+                return false;
+            }
+            return self.request(evidence).is_some();
+        }
+        !self.requires_worker_support && self.ordered_passages.is_empty() && self.thinking.is_none()
+    }
+
+    /// Reconstruct the negotiated request without changing the frozen snapshot.
+    #[must_use]
+    pub fn request(&self, evidence: &FrozenEvidence) -> Option<QaWorkerRequest> {
+        let mut request = evidence.request.clone();
+        if self.negotiated {
+            if let Some(worker) = &self.worker {
+                request.passages = self
+                    .ordered_passages
+                    .iter()
+                    .map(|id| {
+                        evidence
+                            .request
+                            .passages
+                            .iter()
+                            .find(|p| &p.source_id == id)
+                            .cloned()
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                request.plan = Some(worker.clone());
+                request.thinking = self.thinking.clone();
+            }
+        } else {
+            if self.thinking.is_some() {
+                return None;
+            }
+            request.passages.retain(|passage| !passage.job_log_tail);
+        }
+        request.validate().ok()?;
+        Some(request)
+    }
+}
+
 /// Trusted request metadata that is independent of any model reply.
 pub struct AdmissionMetadata {
     pub subject: Option<ChatSourceReference>,
     pub observation: Option<Observation>,
     pub related_activity: Option<QaRelatedActivity>,
+    pub status_check_tally: Option<StatusCheckTally>,
+    pub used_previous_exchange: bool,
+    pub response_started_at_ms: Option<i64>,
+    pub conversation: ConversationState,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 struct Exchange {
     actor: Actor,
     source: Option<ChatSourceReference>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    job_notification: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_selection: Option<QaNextSelection>,
     turn: QaTurn,
+    #[serde(skip)]
+    accepted_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_started_at_ms: Option<i64>,
     events: Vec<QaEvent>,
     evidence: Option<FrozenEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_question: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved_source: Option<ChatSourceReference>,
+    /// Keep the submitted source for replay matching when routing ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    source_ignored: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     observation: Option<Observation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status_check_tally: Option<StatusCheckTally>,
     /// Older rows used the history generation for both the worker and transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generator_generation: Option<i64>,
+    #[serde(default)]
+    conversation: ConversationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<ResponsePlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    thinking_sources: Vec<ChatSourceReference>,
 }
 
 impl Exchange {
+    fn evidence_matches_thread(&self) -> bool {
+        let (Some(thread), Some(evidence)) = (&self.turn.thread, &self.evidence) else {
+            return true;
+        };
+        let kind = evidence
+            .request
+            .dialogue
+            .as_ref()
+            .map(|dialogue| dialogue.kind);
+        let scoped_reply = matches!(
+            kind,
+            Some(QaDialogueKind::Operational | QaDialogueKind::Clarification)
+        );
+        match thread {
+            QaThreadScope::Source { source } => {
+                scoped_reply
+                    && evidence
+                        .sources
+                        .iter()
+                        .all(|fact| &fact.reference == source)
+            }
+            QaThreadScope::General => {
+                (scoped_reply
+                    || kind == Some(QaDialogueKind::General)
+                        && self.conversation.inbox_notifications.is_some())
+                    && evidence
+                        .request
+                        .passages
+                        .iter()
+                        .all(|passage| !passage.job_log_tail)
+                    && evidence.sources.iter().all(|fact| {
+                        matches!(fact.provenance, None | Some(QaEvidenceProvenance::Current))
+                            && matches!(
+                                fact.reference.kind,
+                                ChatSourceKind::Readiness
+                                    | ChatSourceKind::HostMetric
+                                    | ChatSourceKind::Job
+                                    | ChatSourceKind::JobCount
+                            )
+                            && !fact.label.starts_with("Job log recorded ")
+                            && fact.label != "Job log (recorded time unavailable)"
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn clear_thinking(&mut self) {
+        self.turn.thinking_trace = None;
+        self.turn.thinking_sources.clear();
+        self.thinking_sources.clear();
+        if let Some(plan) = &mut self.plan {
+            plan.thinking = None;
+        }
+        for event in &mut self.events {
+            event.thinking_trace = None;
+        }
+    }
+
+    fn mark_evidence_expired(&mut self) {
+        self.clear_thinking();
+        self.turn.next_routes = None;
+        self.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
+        self.turn.limitation = Some(QaTurnLimitation::ObservationExpired);
+    }
+
+    fn hide_fenced_additions(&mut self, caller: &Actor) {
+        if !self.actor.context.same_request_context(&caller.context) {
+            self.clear_thinking();
+            self.turn.next_routes = None;
+        }
+    }
+
+    fn response_time_ms(&self, completed_at: i64) -> Option<u64> {
+        let started_at = self.response_started_at_ms.unwrap_or(self.accepted_at_ms);
+        u64::try_from(completed_at.checked_sub(started_at)?).ok()
+    }
+
     fn subject(&self) -> Option<&ChatSourceReference> {
-        self.resolved_source.as_ref().or(self.source.as_ref())
+        self.resolved_source
+            .as_ref()
+            .or_else(|| self.source.as_ref().filter(|_| !self.source_ignored))
+    }
+
+    fn private_citation_ids(&self) -> impl Iterator<Item = &str> {
+        let frozen = self
+            .evidence
+            .iter()
+            .flat_map(|evidence| &evidence.sources)
+            .map(|source| &source.reference);
+        self.subject()
+            .into_iter()
+            .chain(self.turn.thread.as_ref().and_then(QaThreadScope::source))
+            .chain(frozen)
+            .chain(self.turn.findings.iter().map(|finding| &finding.source))
+            .chain(&self.thinking_sources)
+            .chain(
+                self.turn
+                    .next_routes
+                    .iter()
+                    .flatten()
+                    .filter_map(|route| route.source.as_ref()),
+            )
+            .filter(|source| private_subject(source))
+            .map(|source| source.id.as_str())
+    }
+
+    fn private_subject_ids(&self) -> impl Iterator<Item = &str> {
+        let related = match &self.turn.related_activity {
+            Some(QaRelatedActivity::Found { target, .. }) => Some(target),
+            _ => None,
+        };
+        self.private_citation_ids().chain(
+            related
+                .filter(|source| private_subject(source))
+                .map(|source| source.id.as_str()),
+        )
     }
 }
 
@@ -276,16 +722,33 @@ fn private_subject(source: &ChatSourceReference) -> bool {
     matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Cycle)
 }
 
-async fn subject_visible_in(
+async fn private_subjects_visible_in<'a>(
     tx: &Tx,
     actor: &Actor,
-    source: Option<&ChatSourceReference>,
+    ids: impl Iterator<Item = &'a str>,
 ) -> Result<bool, TxError> {
-    let Some(source) = source.filter(|source| private_subject(source)) else {
-        return Ok(true);
-    };
+    let ids: BTreeSet<_> = ids.collect();
+    let jobs = ids.iter().map(|id| jobs::rid("job", id)).collect();
+    Ok(visible_private_subjects_in(tx, actor, jobs).await?.len() == ids.len())
+}
+
+#[derive(SurrealValue)]
+struct PrivateSubject {
+    job_id: String,
+    operation: String,
+    title: String,
+}
+
+async fn visible_private_subjects_in(
+    tx: &Tx,
+    actor: &Actor,
+    subjects: Vec<RecordId>,
+) -> Result<Vec<PrivateSubject>, TxError> {
+    if subjects.is_empty() {
+        return Ok(Vec::new());
+    }
     let query = format!(
-        "SELECT VALUE true FROM ONLY $job WHERE kind != 'service' AND {} AND ({}) AND ({})",
+        "SELECT record::id(id) AS job_id, operation, title FROM $subjects WHERE kind != 'service' AND {} AND ({}) AND ({})",
         jobs_view::ELIGIBLE,
         jobs_view::activity_membership(),
         jobs_view::activity_private()
@@ -293,7 +756,7 @@ async fn subject_visible_in(
     let mut result = jobs::run(
         tx,
         tx.query(query)
-            .bind(("job", jobs::rid("job", &source.id)))
+            .bind(("subjects", subjects))
             .bind(("activity_scope", actor.scope.clone()))
             .bind(("activity_deployment", actor.context.deployment_id.clone()))
             .bind(("activity_node", actor.context.workstation_id.clone()))
@@ -303,7 +766,7 @@ async fn subject_visible_in(
             )),
     )
     .await?;
-    Ok(jobs::take::<Option<bool>>(&mut result, 0)? == Some(true))
+    jobs::take(&mut result, 0)
 }
 
 #[derive(Clone, Debug, Default, SurrealValue)]
@@ -314,7 +777,6 @@ struct SettingsRow {
     epoch: String,
     changed_at: i64,
     generator_preference: Option<String>,
-    decision_preference: Option<String>,
     history_generation: Option<i64>,
     decision_generation: Option<i64>,
 }
@@ -324,6 +786,7 @@ struct ExchangeRow {
     generation: i64,
     owner: String,
     active: bool,
+    accepted_at: i64,
     completed_at: i64,
     payload: String,
 }
@@ -347,15 +810,12 @@ pub struct Setting {
 impl SettingsRow {
     fn state(&self, epoch: &str) -> Result<Setting, TxError> {
         let generator_preference = match self.generator_preference.as_deref() {
-            None | Some("automatic") => QaGeneratorPreference::Automatic,
+            None => QaGeneratorPreference::default(),
+            Some("automatic") => QaGeneratorPreference::Automatic,
             Some("flan_t5_small") => QaGeneratorPreference::FlanT5Small,
             Some("flan_t5_base") => QaGeneratorPreference::FlanT5Base,
-            Some(_) => return Err(abort("invalid_store")),
-        };
-        let decision_preference = match self.decision_preference.as_deref() {
-            None | Some("rules_only") => QaDecisionPreference::RulesOnly,
-            Some("julia1_q8") => QaDecisionPreference::Julia1Q8,
-            Some("vllm_d3_edge_q8") => QaDecisionPreference::VllmD3EdgeQ8,
+            Some("gpt2_small") => QaGeneratorPreference::Gpt2Small,
+            Some("gpt2_medium") => QaGeneratorPreference::Gpt2Medium,
             Some(_) => return Err(abort("invalid_store")),
         };
         Ok(Setting {
@@ -366,7 +826,7 @@ impl SettingsRow {
             revision: self.revision,
             changed_at_ms: self.changed_at,
             generator_preference,
-            decision_preference,
+            decision_preference: QaDecisionPreference::RulesOnly,
         })
     }
 }
@@ -379,8 +839,30 @@ fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn decode(payload: &str) -> Result<Exchange, TxError> {
-    serde_json::from_str(payload).map_err(|_| abort("invalid_store"))
+impl ExchangeRow {
+    fn retained_at(&self, now: i64) -> bool {
+        !self.payload.is_empty()
+            && (self.completed_at == 0 || self.completed_at > now - EXCHANGE_TTL_MS)
+    }
+
+    fn decode(&self) -> Result<Exchange, TxError> {
+        let mut exchange: Exchange =
+            serde_json::from_str(&self.payload).map_err(|_| abort("invalid_store"))?;
+        if exchange.turn.thinking_trace.is_some() {
+            exchange.turn.thinking_sources = exchange.thinking_sources.clone();
+        }
+        // Use row metadata so transcripts retained from earlier versions have the same times.
+        exchange.accepted_at_ms = self.accepted_at;
+        exchange.turn.accepted_at = Some(self.accepted_at.div_euclid(1_000));
+        if exchange.turn.state.is_terminal() && self.completed_at > 0 {
+            exchange.turn.completed_at = Some(self.completed_at.div_euclid(1_000));
+            exchange.turn.response_time_ms = exchange.response_time_ms(self.completed_at);
+        } else {
+            exchange.turn.completed_at = None;
+            exchange.turn.response_time_ms = None;
+        }
+        Ok(exchange)
+    }
 }
 
 async fn settings_row(tx: &Tx) -> Result<SettingsRow, TxError> {
@@ -388,8 +870,7 @@ async fn settings_row(tx: &Tx) -> Result<SettingsRow, TxError> {
         tx,
         tx.query(
             "SELECT enabled,revision,generation,epoch,changed_at,
-                    (generator_preference ?? 'automatic') AS generator_preference,
-                    (decision_preference ?? 'rules_only') AS decision_preference,
+                    (generator_preference ?? 'gpt2_small') AS generator_preference,
                     (history_generation ?? generation) AS history_generation,
                     (decision_generation ?? generation) AS decision_generation
              FROM ONLY inbox_qa_settings:current",
@@ -488,7 +969,7 @@ pub async fn event_changes(
     }))
 }
 
-/// Toggle backend inference while preserving both saved preferences.
+/// Toggle backend inference while preserving the saved generator preference.
 pub async fn set(
     repo: &Repository,
     actor: &Actor,
@@ -512,6 +993,7 @@ pub async fn set(
 pub struct SettingUpdate {
     pub enabled: Option<bool>,
     pub generator_preference: Option<QaGeneratorPreference>,
+    /// Obsolete preference accepted from older clients.
     pub decision_preference: Option<QaDecisionPreference>,
 }
 
@@ -532,11 +1014,9 @@ pub async fn update(
         let current = row.state(&deployment.configuration_epoch)?;
         let enabled = update.enabled.unwrap_or(current.enabled);
         let generator_preference = update.generator_preference.unwrap_or(current.generator_preference);
-        let decision_preference = update.decision_preference.unwrap_or(current.decision_preference);
         let enablement_changed = enabled != current.enabled;
         let generator_changed = generator_preference != current.generator_preference;
-        let decision_changed = decision_preference != current.decision_preference;
-        if !enablement_changed && !generator_changed && !decision_changed {
+        if !enablement_changed && !generator_changed {
             return Ok(current);
         }
         let advance = |value: i64, changed| {
@@ -550,10 +1030,10 @@ pub async fn update(
         let next = Setting {
             enabled,
             generator_preference,
-            decision_preference,
+            decision_preference: current.decision_preference,
             revision: advance(current.revision, true)?,
             generation: advance(current.generation, generator_replaced)?,
-            decision_generation: advance(current.decision_generation, enablement_changed || decision_changed)?,
+            decision_generation: advance(current.decision_generation, enablement_changed)?,
             history_generation: advance(current.history_generation, enablement_changed)?,
             changed_at_ms: if generator_replaced { now_ms() } else { current.changed_at_ms },
         };
@@ -561,22 +1041,18 @@ pub async fn update(
             QaGeneratorPreference::Automatic => "automatic",
             QaGeneratorPreference::FlanT5Small => "flan_t5_small",
             QaGeneratorPreference::FlanT5Base => "flan_t5_base",
-            _ => return Err(abort("invalid_store")),
-        };
-        let decision_preference = match next.decision_preference {
-            QaDecisionPreference::RulesOnly => "rules_only",
-            QaDecisionPreference::Julia1Q8 => "julia1_q8",
-            QaDecisionPreference::VllmD3EdgeQ8 => "vllm_d3_edge_q8",
+            QaGeneratorPreference::Gpt2Small => "gpt2_small",
+            QaGeneratorPreference::Gpt2Medium => "gpt2_medium",
             _ => return Err(abort("invalid_store")),
         };
         jobs::run(&tx, tx.query(
             "UPSERT inbox_qa_settings:current SET enabled=$enabled, revision=$revision, generation=$generation,
                     decision_generation=$decision_generation, history_generation=$history_generation,
-                    generator_preference=$generator_preference, decision_preference=$decision_preference,
+                    generator_preference=$generator_preference,
                     epoch=$epoch, changed_at=$at RETURN NONE;",
         ).bind(("enabled", next.enabled)).bind(("revision", next.revision)).bind(("generation", next.generation))
           .bind(("decision_generation", next.decision_generation)).bind(("history_generation", next.history_generation))
-          .bind(("generator_preference", generator_preference)).bind(("decision_preference", decision_preference))
+          .bind(("generator_preference", generator_preference))
           .bind(("epoch", deployment.configuration_epoch)).bind(("at", next.changed_at_ms))).await?;
         if enablement_changed {
             // Master Off retires private transcripts and open Jobs leases.
@@ -584,7 +1060,7 @@ pub async fn update(
                 "SELECT VALUE record::id(id) FROM inbox_qa_exchange LIMIT $limit;",
             ).bind(("limit", MAX_RETAINED))).await?;
             retire_in(&tx, jobs::take::<Vec<String>>(&mut reply, 0)?).await?;
-            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
+            jobs::run(&tx, tx.query("DELETE inbox_qa_latest RETURN NONE; DELETE inbox_qa_exchange RETURN NONE; DELETE inbox_qa_thread_turn RETURN NONE; DELETE inbox_qa_thread RETURN NONE; DELETE inbox_qa_thread_erasure RETURN NONE; DELETE inbox_qa_health:current RETURN NONE;")).await?;
         } else if generator_changed {
             seal_replaced_generator_in(&tx).await?;
         }
@@ -605,7 +1081,7 @@ async fn seal_replaced_generator_in(tx: &Tx) -> Result<(), TxError> {
     let active = jobs::take::<Vec<String>>(&mut response, 0)?;
     for id in &active {
         if let Some(row) = exchange_in(tx, id).await? {
-            let mut exchange = decode(&row.payload)?;
+            let mut exchange = row.decode()?;
             exchange.turn.findings.clear();
             exchange.turn.related_activity = None;
             exchange.events.clear();
@@ -771,7 +1247,7 @@ pub fn accepted_turn_id(
 async fn exchange_in(tx: &Tx, turn_id: &str) -> Result<Option<ExchangeRow>, TxError> {
     let mut reply = jobs::run(
         tx,
-        tx.query("SELECT generation,owner,active,completed_at,payload FROM ONLY $turn")
+        tx.query("SELECT generation,owner,active,accepted_at,completed_at,payload FROM ONLY $turn")
             .bind(("turn", jobs::rid("inbox_qa_exchange", turn_id))),
     )
     .await?;
@@ -779,7 +1255,12 @@ async fn exchange_in(tx: &Tx, turn_id: &str) -> Result<Option<ExchangeRow>, TxEr
 }
 
 fn matching_request(existing: &Exchange, request: &QaTurnRequest) -> bool {
-    existing.turn.question == request.question && existing.source == request.source
+    existing.turn.question == request.question
+        && existing.turn.thread == request.thread
+        && existing.source == request.source
+        && existing.job_notification == request.job_notification
+        && existing.next_selection == request.next_route
+        && existing.conversation.inbox_notifications == request.inbox_notifications
 }
 
 /// Resolve an accepted request before fetching evidence, including during a temporary outage.
@@ -793,6 +1274,7 @@ pub async fn replay(
         let key = &key;
         async move {
             actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
             let state = settings_in(&tx).await?;
             if !state.enabled {
                 return Err(abort("off"));
@@ -801,17 +1283,21 @@ pub async fn replay(
             let Some(row) = exchange_in(&tx, &id).await? else {
                 return Ok(None);
             };
-            if row.owner != *key
-                || row.generation != state.history_generation
-                || (row.completed_at > 0 && row.completed_at + EXCHANGE_TTL_MS <= now_ms())
-            {
+            if row.owner != *key || row.generation != state.history_generation {
                 return Ok(None);
             }
-            let exchange = decode(&row.payload)?;
+            if row.payload.is_empty() {
+                return Err(abort("missing"));
+            }
+            if !row.retained_at(now_ms()) {
+                return Ok(None);
+            }
+            let mut exchange = row.decode()?;
             if !matching_request(&exchange, request) {
                 return Err(abort("id_conflict"));
             }
-            if !subject_visible_in(&tx, actor, exchange.subject()).await? {
+            exchange.hide_fenced_additions(actor);
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Err(abort("missing"));
             }
             Ok(Some(exchange.turn))
@@ -819,6 +1305,70 @@ pub async fn replay(
     })
     .await?
     .value)
+}
+
+/// Authorize a new follow-up against the current verified exchange before evidence lookup.
+pub async fn verify_next_route(
+    repo: &Repository,
+    actor: &Actor,
+    request: &QaTurnRequest,
+) -> Result<(), TxError> {
+    if request.next_route.is_none() {
+        return Ok(());
+    }
+    let owner = actor.key()?;
+    write(repo, |tx| {
+        let owner = &owner;
+        async move {
+            actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
+            let setting = settings_in(&tx).await?;
+            if !setting.enabled {
+                return Err(abort("off"));
+            }
+            verify_next_route_in(&tx, actor, owner, setting.history_generation, request).await
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+async fn verify_next_route_in(
+    tx: &Tx,
+    actor: &Actor,
+    owner: &str,
+    generation: i64,
+    request: &QaTurnRequest,
+) -> Result<(), TxError> {
+    let Some(selection) = &request.next_route else {
+        return Ok(());
+    };
+    if current_turn_in(tx, owner, generation).await?.as_deref() != Some(selection.turn_id.as_str())
+    {
+        return Err(abort("missing"));
+    }
+    let row = exchange_in(tx, &selection.turn_id)
+        .await?
+        .filter(|row| !row.active && row.retained_at(now_ms()))
+        .ok_or_else(|| abort("missing"))?;
+    let exchange = row.decode()?;
+    let route_matches = exchange.turn.next_routes.as_ref().is_some_and(|routes| {
+        routes.iter().any(|route| {
+            route.id == selection.route_id
+                && route.prompt == request.question
+                && route.source == request.source
+        })
+    });
+    if !route_matches
+        || exchange.turn.thread != request.thread
+        || !exchange.actor.context.same_request_context(&actor.context)
+        || exchange.turn.findings.is_empty()
+        || retained_generated_reply(&exchange.turn).is_none()
+        || !private_subjects_visible_in(tx, actor, exchange.private_subject_ids()).await?
+    {
+        return Err(abort("missing"));
+    }
+    Ok(())
 }
 
 /// Timestamp of the last terminal turn in the current generation.
@@ -852,58 +1402,6 @@ async fn boundary_in(tx: &Tx, key: &str, generation: i64) -> Result<i64, TxError
     Ok(own.max(jobs::take::<Option<i64>>(&mut global, 0)?.unwrap_or_default()))
 }
 
-fn grounded_findings(evidence: &FrozenEvidence) -> Result<Vec<QaFinding>, TxError> {
-    evidence
-        .request
-        .validate()
-        .map_err(|_| abort("invalid_part"))?;
-    let passages = &evidence.request.passages;
-    if passages.len() != evidence.sources.len() || passages.len() > QA_MAX_FINDINGS {
-        return Err(abort("invalid_part"));
-    }
-    passages
-        .iter()
-        .zip(&evidence.sources)
-        .map(|(passage, source)| {
-            if passage.source_id != source.opaque_id {
-                return Err(abort("invalid_part"));
-            }
-            let end =
-                u32::try_from(passage.text.chars().count()).map_err(|_| abort("invalid_part"))?;
-            Ok(source.finding(passage.text.clone(), 0, end))
-        })
-        .collect()
-}
-
-fn fallback_findings(evidence: &FrozenEvidence) -> Result<Vec<QaFinding>, TxError> {
-    evidence
-        .request
-        .validate()
-        .map_err(|_| abort("invalid_part"))?;
-    let passages = &evidence.request.passages;
-    if passages.len() != evidence.sources.len() {
-        return Err(abort("invalid_part"));
-    }
-    let mut remaining_words = QA_MAX_WORDS;
-    let mut findings = Vec::new();
-    for (passage, source) in passages.iter().zip(&evidence.sources) {
-        if passage.source_id != source.opaque_id {
-            return Err(abort("invalid_part"));
-        }
-        let Some(words) = remaining_words.checked_sub(passage.text.split_whitespace().count())
-        else {
-            continue;
-        };
-        let end = u32::try_from(passage.text.chars().count()).map_err(|_| abort("invalid_part"))?;
-        findings.push(source.finding(passage.text.clone(), 0, end));
-        remaining_words = words;
-        if findings.len() == QA_MAX_FINDINGS {
-            break;
-        }
-    }
-    Ok(findings)
-}
-
 fn dialogue_line(text: &str) -> &str {
     text[..text.floor_char_boundary(QA_MAX_DIALOGUE_MESSAGE_BYTES.min(text.len()))].trim()
 }
@@ -914,16 +1412,22 @@ async fn recent_completed_in(
     generation: i64,
     now: i64,
     limit: i64,
+    scope: Option<&QaThreadScope>,
 ) -> Result<Vec<ExchangeRow>, TxError> {
+    let thread = scope
+        .map(|scope| threads::record_id(owner, generation, scope))
+        .transpose()?;
     let mut reply = jobs::run(
         tx,
         tx.query(
-            "SELECT generation,owner,active,completed_at,payload FROM inbox_qa_exchange
+            "SELECT generation,owner,active,accepted_at,completed_at,payload FROM inbox_qa_exchange
          WHERE owner=$owner AND generation=$generation AND active=false AND completed_at>$cutoff
-         ORDER BY completed_at DESC LIMIT $limit;",
+            AND thread=$thread AND payload!=''
+         ORDER BY completed_at DESC, accepted_at DESC, id DESC LIMIT $limit;",
         )
         .bind(("owner", owner.to_owned()))
         .bind(("generation", generation))
+        .bind(("thread", thread))
         .bind(("cutoff", now - EXCHANGE_TTL_MS))
         .bind(("limit", limit)),
     )
@@ -931,50 +1435,69 @@ async fn recent_completed_in(
     jobs::take(&mut reply, 0)
 }
 
+fn retained_generated_reply(turn: &QaTurn) -> Option<&str> {
+    // Earlier verified workers recorded usage before model metadata was added.
+    let model_used = turn.context.is_some_and(|usage| {
+        if let Some(output_tokens) = turn.writing_output_tokens {
+            turn.model_target
+                .is_some_and(|target| bounded_writing_usage(target, usage, output_tokens))
+        } else {
+            usage.model_windows > 0
+                && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
+                && QaModelTarget::ALL
+                    .iter()
+                    .any(|target| usage.window_tokens == target.input_tokens())
+        }
+    });
+    if turn.state != QaTurnState::Answered || !model_used {
+        return None;
+    }
+    turn.reply
+        .as_deref()
+        .filter(|reply| valid_dialogue_reply(reply))
+}
+
+fn bounded_writing_usage(target: QaModelTarget, usage: QaContextUsage, output_tokens: u16) -> bool {
+    target.is_gpt2()
+        && usage.model_windows == 1
+        && (1..=usage.window_tokens).contains(&usage.peak_input_tokens)
+        && (1..=target.output_tokens()).contains(&output_tokens)
+        && usage.window_tokens <= target.input_tokens()
+}
+
 async fn recent_dialogue_in(
     tx: &Tx,
+    actor: &Actor,
     owner: &str,
     generation: i64,
     now: i64,
+    scope: Option<&QaThreadScope>,
 ) -> Result<Vec<QaDialogueExchange>, TxError> {
-    let retained = recent_completed_in(tx, owner, generation, now, MAX_PER_REGISTRATION).await?;
+    if scope == Some(&QaThreadScope::General) {
+        return Ok(Vec::new());
+    }
+    let retained =
+        recent_completed_in(tx, owner, generation, now, MAX_PER_REGISTRATION, scope).await?;
     let mut history = Vec::with_capacity(QA_MAX_DIALOGUE_HISTORY);
     for row in retained {
-        let exchange = decode(&row.payload)?;
-        // Keep private job and cycle observations outside the model history.
-        if exchange.subject().is_some_and(private_subject)
+        let exchange = row.decode()?;
+        if !exchange.actor.context.same_request_context(&actor.context)
+            || exchange.subject().is_some_and(private_subject)
             || exchange.turn.findings.iter().any(|finding| {
                 private_subject(&finding.source) || finding.source.kind == ChatSourceKind::JobCount
             })
+            || scope.is_some()
+                && !private_subjects_visible_in(tx, actor, exchange.private_subject_ids()).await?
         {
+            // Keep private job and cycle observations outside generic model recall.
             continue;
         }
-        let turn = exchange.turn;
-        let answer = if let Some(reply) = turn.reply {
-            reply
-        } else if turn.state == QaTurnState::Answered && !turn.findings.is_empty() {
-            turn.findings
-                .into_iter()
-                .map(|finding| finding.text)
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else if turn.notice == Some(QaTurnNotice::Greeting) {
-            match turn.conversation {
-                Some(QaConversationReply::Acknowledgement) => {
-                    "Of course. What else can I help with?"
-                }
-                Some(QaConversationReply::Help) => {
-                    "I can answer questions about workstation status and resources."
-                }
-                _ => "Hi! How can I help?",
-            }
-            .to_owned()
-        } else {
+        let Some(reply) = retained_generated_reply(&exchange.turn) else {
             continue;
         };
         history.push(QaDialogueExchange {
-            question: dialogue_line(&turn.question).to_owned(),
-            reply: dialogue_line(&answer).to_owned(),
+            question: dialogue_line(&exchange.turn.question).to_owned(),
+            reply: reply.to_owned(),
         });
         if history.len() == QA_MAX_DIALOGUE_HISTORY {
             break;
@@ -993,6 +1516,28 @@ pub async fn admit(
     metadata: AdmissionMetadata,
     expected_generation: i64,
 ) -> Result<QaTurn, TxError> {
+    admit_fenced(
+        repo,
+        actor,
+        request,
+        evidence,
+        metadata,
+        expected_generation,
+        None,
+    )
+    .await
+}
+
+/// Publish evidence only if its source-thread scope was not erased while it was collected.
+pub async fn admit_fenced(
+    repo: &Repository,
+    actor: &Actor,
+    request: &QaTurnRequest,
+    evidence: FrozenEvidence,
+    metadata: AdmissionMetadata,
+    expected_generation: i64,
+    thread_fence: Option<&threads::AdmissionFence>,
+) -> Result<QaTurn, TxError> {
     let key = actor.key()?;
     Ok(write(repo, |tx| {
         let key = &key;
@@ -1000,6 +1545,7 @@ pub async fn admit(
         let metadata = &metadata;
         async move {
             actor.validate_in(&tx).await?;
+            threads::validate_binding(request)?;
             let state = settings_in(&tx).await?;
             if !state.enabled || state.generation != expected_generation {
                 return Err(abort("off"));
@@ -1011,16 +1557,36 @@ pub async fn admit(
                 if row.owner != *key || row.generation != generation {
                     return Err(abort("id_conflict"));
                 }
-                let exchange = decode(&row.payload)?;
+                if !row.retained_at(now_ms()) {
+                    return Err(abort("missing"));
+                }
+                let mut exchange = row.decode()?;
                 if !matching_request(&exchange, request) {
                     return Err(abort("id_conflict"));
                 }
-                if !subject_visible_in(&tx, actor, exchange.subject()).await? {
+                exchange.hide_fenced_additions(actor);
+                if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                     return Err(abort("missing"));
                 }
                 return Ok(exchange.turn);
             }
-            if !subject_visible_in(&tx, actor, metadata.subject.as_ref()).await? {
+            threads::verify_admission_in(&tx, key, generation, request.thread.as_ref(), thread_fence).await?;
+            verify_next_route_in(&tx, actor, key, generation, request).await?;
+            if request.next_route.is_some()
+                && request.source.is_some()
+                && request.source != metadata.subject
+            {
+                return Err(abort("missing"));
+            }
+            let private_sources = metadata
+                .subject
+                .iter()
+                .chain(request.thread.as_ref().and_then(QaThreadScope::source))
+                .chain(evidence.sources.iter().map(|source| &source.reference))
+                .filter(|source| private_subject(source))
+                .map(|source| source.id.as_str())
+                .chain(metadata.conversation.private_source_ids());
+            if !private_subjects_visible_in(&tx, actor, private_sources).await? {
                 return Err(abort("missing"));
             }
             let boundary = boundary_in(&tx, key, generation).await?;
@@ -1028,6 +1594,9 @@ pub async fn admit(
             if evidence.sampled_at_ms <= boundary
                 || evidence.sampled_at_ms < now.timestamp_millis() - MAX_EVIDENCE_AGE_MS
                 || evidence.sampled_at_ms > now.timestamp_millis()
+                || evidence.sources.iter().any(|source| {
+                    !source.observation_is_valid(evidence.sampled_at_ms, now.timestamp_millis())
+                })
             {
                 return Err(abort("freshness"));
             }
@@ -1037,77 +1606,109 @@ pub async fn admit(
                  SELECT VALUE true FROM inbox_qa_replica WHERE generation=$gen AND lease_until > $now AND ready=true LIMIT $active_cap;
                  SELECT VALUE true FROM inbox_qa_exchange WHERE workstation=$workstation AND active=true LIMIT 1;
                  RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE active=true LIMIT $active_cap);
-                 RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE owner=$owner LIMIT $owner_cap);
+                 RETURN count(SELECT VALUE id FROM inbox_qa_exchange WHERE owner=$owner AND payload!='' LIMIT $owner_cap);
                  RETURN count(SELECT VALUE id FROM inbox_qa_exchange LIMIT $retained_cap);",
             ).bind(("gen", state.generation)).bind(("now", timestamp)).bind(("owner", key.clone()))
               .bind(("workstation", actor.workstation())).bind(("active_cap", MAX_ACTIVE)).bind(("owner_cap", MAX_PER_REGISTRATION))
               .bind(("retained_cap", MAX_RETAINED))).await?;
             let ready = jobs::take::<Vec<bool>>(&mut reply, 1)?.len() as i64;
-            let needs_model = matches!(evidence.answer_mode, AnswerMode::Model) && ready > 0;
+            if ready == 0 {
+                return Err(abort("generator_unavailable"));
+            }
             if !jobs::take::<Vec<bool>>(&mut reply, 2)?.is_empty() {
                 return Err(abort("active"));
             }
             let active = jobs::take::<Option<i64>>(&mut reply, 3)?.ok_or_else(|| abort("invalid_store"))?;
             let owner_retained = jobs::take::<Option<i64>>(&mut reply, 4)?.ok_or_else(|| abort("invalid_store"))?;
             let total_retained = jobs::take::<Option<i64>>(&mut reply, 5)?.ok_or_else(|| abort("invalid_store"))?;
-            if (needs_model && active >= MAX_ACTIVE.min(ready * 2))
-                || owner_retained >= MAX_PER_REGISTRATION
-                || total_retained >= MAX_RETAINED
-            {
+            if active >= MAX_ACTIVE.min(ready * 2) || total_retained >= MAX_RETAINED {
                 return Err(abort("busy"));
             }
             let mut frozen = evidence.clone();
-            if let Some(dialogue) = frozen.request.dialogue.as_mut().filter(|_| needs_model) {
-                dialogue.history = recent_dialogue_in(&tx, key, generation, timestamp).await?;
+            let general = request.thread.as_ref() == Some(&QaThreadScope::General);
+            if general {
+                if frozen.sources.iter().any(|source| {
+                    source.provenance == Some(QaEvidenceProvenance::PreviousObservation)
+                }) {
+                    return Err(abort("invalid_part"));
+                }
+                frozen.request.previous_exchange = None;
+            }
+            let dialogue = frozen.request.dialogue.as_mut().ok_or_else(|| abort("invalid_part"))?;
+            if general {
+                dialogue.history.clear();
+            }
+            if dialogue.kind == QaDialogueKind::Operational {
+                // The snapshot already resolves the approved subject and comparison.
+                frozen.request.question = request.question.clone();
+            } else if dialogue.kind == QaDialogueKind::Recall {
+                dialogue.history = recent_dialogue_in(&tx, actor, key, generation, timestamp, request.thread.as_ref()).await?;
+                if dialogue.history.is_empty() {
+                    dialogue.kind = QaDialogueKind::Clarification;
+                }
+            }
+            frozen.request.validate().map_err(|_| abort("invalid_part"))?;
+            let thread = match request.thread.as_ref() {
+                Some(scope) => {
+                    Some(threads::reserve_in(&tx, actor, key, generation, scope).await?.0)
+                }
+                None => None,
+            };
+            if owner_retained >= MAX_PER_REGISTRATION {
+                let mut oldest = jobs::run(&tx, tx.query(
+                    "SELECT VALUE record::id(id) FROM inbox_qa_exchange
+                     WHERE owner=$owner AND generation=$gen AND active=false AND completed_at>0 AND payload!=''
+                     ORDER BY completed_at ASC, accepted_at ASC, id ASC LIMIT 1;",
+                ).bind(("owner", key.clone())).bind(("gen", generation))).await?;
+                let retired = jobs::take::<Vec<String>>(&mut oldest, 0)?;
+                let [oldest] = retired.as_slice() else {
+                    return Err(abort("busy"));
+                };
+                // Erase the transcript, but keep its ID reserved until the normal
+                // expiry so a late retry cannot recreate the same Jobs lease identity.
+                jobs::run(
+                    &tx,
+                    tx.query("UPDATE $oldest SET payload='' RETURN NONE")
+                        .bind(("oldest", jobs::rid("inbox_qa_exchange", oldest))),
+                ).await?;
+                retire_in(&tx, retired).await?;
             }
             let mut exchange = Exchange {
                 actor: actor.clone(),
                 source: request.source.clone(),
+                job_notification: request.job_notification,
+                next_selection: request.next_route.clone(),
                 turn: QaTurn::queued(id.to_owned(), request.request_id.clone(), request.question.clone()),
+                accepted_at_ms: timestamp,
+                response_started_at_ms: metadata.response_started_at_ms.filter(|started_at| *started_at <= timestamp),
                 events: Vec::new(),
                 evidence: Some(frozen),
                 resolved_question: (request.question != evidence.request.question)
                     .then(|| evidence.request.question.clone()),
                 resolved_source: metadata.subject.as_ref().filter(|source| Some(*source) != request.source.as_ref()).cloned(),
+                source_ignored: metadata.subject.is_none() && request.source.is_some(),
                 observation: metadata.observation.clone(),
+                status_check_tally: metadata.status_check_tally,
                 generator_generation: Some(state.generation),
+                conversation: ConversationState {
+                    inbox_notifications: request.inbox_notifications.clone(),
+                    ..metadata.conversation.clone()
+                },
+                plan: None,
+                thinking_sources: Vec::new(),
             };
+            exchange.turn.thread.clone_from(&request.thread);
+            exchange.turn.accepted_at = Some(timestamp.div_euclid(1_000));
+            exchange.turn.used_previous_exchange = !general && metadata.used_previous_exchange;
             exchange.turn.related_activity = metadata.related_activity.clone();
             let payload = serde_json::to_string(&exchange).map_err(|_| abort("invalid_store"))?;
             jobs::run(&tx, tx.query(
-                "CREATE $turn SET generation=$gen, owner=$owner, workstation=$workstation, active=true, accepted_at=$at, completed_at=0, payload=$payload RETURN NONE;
+                "CREATE $turn SET generation=$gen, owner=$owner, workstation=$workstation, active=true, accepted_at=$at, completed_at=0, payload=$payload, thread=$thread RETURN NONE;
                  UPSERT $latest SET generation=$gen, turn=$turn, required_after=$boundary RETURN NONE;",
             ).bind(("turn", jobs::rid("inbox_qa_exchange", id))).bind(("gen", generation))
               .bind(("owner", key.clone())).bind(("workstation", actor.workstation())).bind(("at", timestamp)).bind(("payload", payload))
+              .bind(("thread", thread))
               .bind(("latest", jobs::rid("inbox_qa_latest", key))).bind(("boundary", boundary))).await?;
-            if !needs_model {
-                // Exact facts need no worker lease. Publish the canonical turn and its
-                // events in the admission transaction so Off need not race settlement.
-                let findings = if (0..=MAX_EVIDENCE_AGE_MS)
-                    .contains(&now_ms().saturating_sub(evidence.sampled_at_ms))
-                {
-                    if matches!(evidence.answer_mode, AnswerMode::Grounded) {
-                        grounded_findings(evidence)?
-                    } else {
-                        fallback_findings(evidence)?
-                    }
-                } else {
-                    Vec::new()
-                };
-                let terminal = if findings.is_empty() {
-                    exchange.turn.notice = evidence.notice.or(Some(QaTurnNotice::ObservationUnavailable));
-                    exchange.turn.conversation = evidence.conversation;
-                    QaTurnState::InsufficientContext
-                } else {
-                    for finding in findings {
-                        append_in(&tx, key, generation, &mut exchange, QaTurnState::Running, Some(finding)).await?;
-                    }
-                    QaTurnState::Answered
-                };
-                exchange.turn.context = Some(QaContextUsage::new(QaModelTarget::default().input_tokens(), 0, 0));
-                append_in(&tx, key, generation, &mut exchange, terminal, None).await?;
-                return Ok(exchange.turn);
-            }
             job_dispatch::submit_in(&tx, &jobs::NewJob {
                 id, kind: POOL, operation: POOL, parent: None, created_at: now,
             }, &jobs::NewTask {
@@ -1138,18 +1739,9 @@ pub async fn latest(
         .map(|exchange| (exchange.turn, exchange.events)))
 }
 
-/// The latest answered intent and its typed subject after registration validation.
-pub struct AnsweredPrompt {
-    pub question: String,
-    pub subject: Option<ChatSourceReference>,
-    pub observation: Option<Observation>,
-}
-
-/// Use the most recent cited topic within the short conversation window.
-pub async fn last_answered_prompt(
-    repo: &Repository,
-    actor: &Actor,
-) -> Result<Option<AnsweredPrompt>, TxError> {
+/// Read this registration's retained terminal exchanges, newest first.
+/// Private subjects and citations must still be visible to the caller.
+pub async fn history(repo: &Repository, actor: &Actor) -> Result<Vec<QaTurn>, TxError> {
     let key = actor.key()?;
     Ok(write(repo, |tx| {
         let key = &key;
@@ -1157,37 +1749,211 @@ pub async fn last_answered_prompt(
             actor.validate_in(&tx).await?;
             let setting = settings_in(&tx).await?;
             if !setting.enabled {
+                return Ok(Vec::new());
+            }
+            let rows = recent_completed_in(
+                &tx,
+                key,
+                setting.history_generation,
+                now_ms(),
+                MAX_PER_REGISTRATION,
+                None,
+            )
+            .await?;
+            let exchanges: Vec<Exchange> = rows
+                .into_iter()
+                .map(|row| -> Result<Exchange, TxError> {
+                    let mut exchange = row.decode()?;
+                    exchange.hide_fenced_additions(actor);
+                    Ok(exchange)
+                })
+                .collect::<Result<_, _>>()?;
+            let subjects: BTreeSet<&str> = exchanges
+                .iter()
+                .flat_map(Exchange::private_subject_ids)
+                .collect();
+            let jobs = subjects
+                .into_iter()
+                .map(|id| jobs::rid("job", id))
+                .collect();
+            let visible: BTreeSet<String> = visible_private_subjects_in(&tx, actor, jobs)
+                .await?
+                .into_iter()
+                .map(|job| job.job_id)
+                .collect();
+            Ok(exchanges
+                .into_iter()
+                .filter(|exchange| {
+                    exchange.turn.state.is_terminal()
+                        && exchange
+                            .private_subject_ids()
+                            .all(|id| visible.contains(id))
+                })
+                .map(|mut exchange| {
+                    exchange.turn.provisional_reply = None;
+                    exchange.turn
+                })
+                .collect())
+        }
+    })
+    .await?
+    .value)
+}
+
+/// The latest answered intent and its typed subject after registration validation.
+pub struct AnsweredPrompt {
+    pub question: String,
+    pub reply: String,
+    pub subject: Option<ChatSourceReference>,
+    pub observation: Option<Observation>,
+    pub related_observation: Option<Observation>,
+    /// True when an intervening completed turn did not have an answer with citations.
+    pub intervening_turn: bool,
+    /// The cited aggregate for an answered status report, when present.
+    pub status_check_summary: Option<String>,
+    pub status_check_tally: Option<StatusCheckTally>,
+    pub focus: Option<Focus>,
+}
+
+/// Use the most recent cited topic within the short conversation window.
+pub async fn last_answered_prompt(
+    repo: &Repository,
+    actor: &Actor,
+) -> Result<Option<AnsweredPrompt>, TxError> {
+    last_answered_prompt_in_thread(repo, actor, None).await
+}
+
+/// Read the short-lived verified focus for an exact thread. General has no memory.
+pub async fn last_answered_prompt_in_thread(
+    repo: &Repository,
+    actor: &Actor,
+    scope: Option<&QaThreadScope>,
+) -> Result<Option<AnsweredPrompt>, TxError> {
+    let key = actor.key()?;
+    Ok(write(repo, |tx| {
+        let key = &key;
+        async move {
+            actor.validate_in(&tx).await?;
+            let setting = settings_in(&tx).await?;
+            if !setting.enabled || scope == Some(&QaThreadScope::General) {
                 return Ok(None);
             }
-            for row in recent_completed_in(
+            for (index, row) in recent_completed_in(
                 &tx,
                 key,
                 setting.history_generation,
                 now_ms(),
                 QA_MAX_DIALOGUE_HISTORY as i64,
+                scope,
             )
             .await?
+            .into_iter()
+            .enumerate()
             {
-                let exchange = decode(&row.payload)?;
-                if exchange.turn.state == QaTurnState::Answered
-                    && !exchange.turn.findings.is_empty()
+                let exchange = row.decode()?;
+                if !exchange.actor.context.same_request_context(&actor.context) {
+                    continue;
+                }
+                if let Some(reply) = retained_generated_reply(&exchange.turn)
+                    .filter(|_| !exchange.turn.findings.is_empty())
                 {
-                    if !subject_visible_in(&tx, actor, exchange.subject()).await? {
+                    let reply = reply.to_owned();
+                    if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids())
+                        .await?
+                    {
                         return Ok(None);
                     }
                     let subject = exchange.subject().cloned();
-                    let observation = exchange.observation.filter(|observation| {
+                    let was_cited = |observation: &Observation| {
                         exchange.turn.findings.iter().any(|finding| {
                             finding.source == observation.source
                                 && finding.observed_at == observation.observed_at
                         })
+                    };
+                    let observation = exchange.observation.filter(&was_cited);
+                    let related_observation =
+                        exchange.conversation.related_observation.filter(was_cited);
+                    let status_check_summary = exchange.turn.findings.iter().find_map(|finding| {
+                        (finding.source.kind == ChatSourceKind::Readiness
+                            && finding.source.id == STATUS_CHECKS_SOURCE_ID)
+                            .then(|| finding.text.clone())
                     });
                     return Ok(Some(AnsweredPrompt {
                         subject,
+                        intervening_turn: index > 0,
+                        status_check_summary,
+                        status_check_tally: exchange.status_check_tally,
+                        focus: exchange.conversation.focus,
                         observation,
+                        related_observation,
                         question: exchange.resolved_question.unwrap_or(exchange.turn.question),
+                        reply,
                     }));
                 }
+            }
+            Ok(None)
+        }
+    })
+    .await?
+    .value)
+}
+
+/// Recover an open clarification from the latest verified reply in this
+/// registration and conversation generation.
+pub async fn pending_clarification(
+    repo: &Repository,
+    actor: &Actor,
+) -> Result<Option<PendingClarification>, TxError> {
+    pending_clarification_in_thread(repo, actor, None).await
+}
+
+/// Read a retained clarification only inside the same exact source thread.
+pub async fn pending_clarification_in_thread(
+    repo: &Repository,
+    actor: &Actor,
+    scope: Option<&QaThreadScope>,
+) -> Result<Option<PendingClarification>, TxError> {
+    let key = actor.key()?;
+    Ok(write(repo, |tx| {
+        let key = &key;
+        async move {
+            actor.validate_in(&tx).await?;
+            let setting = settings_in(&tx).await?;
+            if !setting.enabled || scope == Some(&QaThreadScope::General) {
+                return Ok(None);
+            }
+            let completed = recent_completed_in(
+                &tx,
+                key,
+                setting.history_generation,
+                now_ms(),
+                MAX_PER_REGISTRATION,
+                scope,
+            )
+            .await?;
+            for row in completed {
+                let exchange = row.decode()?;
+                if !exchange.actor.context.same_request_context(&actor.context)
+                    || exchange.turn.state != QaTurnState::Answered
+                    || exchange.turn.reply.is_none()
+                {
+                    continue;
+                }
+                if !private_subjects_visible_in(
+                    &tx,
+                    actor,
+                    exchange
+                        .conversation
+                        .private_source_ids()
+                        .chain(exchange.private_subject_ids()),
+                )
+                .await?
+                {
+                    return Ok(None);
+                }
+                // A verified reply supersedes the previous question even when
+                // it did not open another clarification.
+                return Ok(exchange.conversation.pending);
             }
             Ok(None)
         }
@@ -1209,11 +1975,15 @@ async fn latest_exchange(repo: &Repository, actor: &Actor) -> Result<Option<Exch
             let Some(turn_id) = current_turn_in(&tx, key, state.history_generation).await? else {
                 return Ok(None);
             };
-            let Some(row) = exchange_in(&tx, &turn_id).await? else {
+            let Some(row) = exchange_in(&tx, &turn_id)
+                .await?
+                .filter(|row| row.retained_at(now_ms()))
+            else {
                 return Ok(None);
             };
-            let exchange = decode(&row.payload)?;
-            if !subject_visible_in(&tx, actor, exchange.subject()).await? {
+            let mut exchange = row.decode()?;
+            exchange.hide_fenced_additions(actor);
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Ok(None);
             }
             Ok(Some(exchange))
@@ -1243,6 +2013,16 @@ async fn append_event_in(
     finding: Option<QaFinding>,
     provisional_delta: Option<String>,
 ) -> Result<(), TxError> {
+    record_event(exchange, state, finding, provisional_delta)?;
+    persist_events_in(tx, owner, generation, exchange).await
+}
+
+fn record_event(
+    exchange: &mut Exchange,
+    state: QaTurnState,
+    finding: Option<QaFinding>,
+    provisional_delta: Option<String>,
+) -> Result<(), TxError> {
     if let Some(part) = &finding {
         let words = exchange
             .turn
@@ -1258,33 +2038,67 @@ async fn append_event_in(
         }
         exchange.turn.findings.push(part.clone());
     }
-    // Serialize a publication with a generation transition or a placement handover.
-    jobs::run(
-        tx,
-        tx.query("UPDATE inbox_qa_settings:current SET admission += 1 RETURN NONE"),
-    )
-    .await?;
-    let terminal = state.is_terminal();
     exchange.turn.cursor += 1;
     exchange.turn.state = state;
-    if terminal {
+    if state.is_terminal() {
+        if state != QaTurnState::Answered
+            && exchange
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.expired_at(now_ms()))
+        {
+            exchange.clear_thinking();
+        }
+        exchange.turn.stage = None;
+        if state != QaTurnState::Answered {
+            exchange.conversation.focus = None;
+            exchange.conversation.pending = None;
+        }
+        if exchange.plan.is_some()
+            && matches!(
+                state,
+                QaTurnState::Failed | QaTurnState::InsufficientContext
+            )
+        {
+            exchange.turn.findings.clear();
+            for event in &mut exchange.events {
+                event.finding = None;
+            }
+        }
+        exchange.evidence = None;
         exchange.turn.provisional_reply = None;
         for event in &mut exchange.events {
             event.provisional_delta = None;
         }
     }
     let mut event = QaEvent::new(exchange.turn.cursor, state, finding);
+    event.stage = exchange.turn.stage;
     event.provisional_delta = provisional_delta;
     exchange.events.push(event);
+    Ok(())
+}
+
+async fn persist_events_in(
+    tx: &Tx,
+    owner: &str,
+    generation: i64,
+    exchange: &mut Exchange,
+) -> Result<(), TxError> {
+    let terminal = exchange.turn.state.is_terminal();
     let at = if terminal { now_ms() } else { 0 };
-    if terminal {
-        exchange.evidence = None;
-    }
+    exchange.turn.completed_at = terminal.then(|| at.div_euclid(1_000));
+    exchange.turn.response_time_ms = if terminal {
+        exchange.response_time_ms(at)
+    } else {
+        None
+    };
     let payload = serde_json::to_string(exchange).map_err(|_| abort("invalid_store"))?;
     jobs::run(
         tx,
+        // Serialize the publication with a generation transition or placement handover.
         tx.query(
-            "UPDATE $turn SET payload=$payload, active=$active, completed_at=$at RETURN NONE;",
+            "UPDATE inbox_qa_settings:current SET admission += 1 RETURN NONE;
+             UPDATE $turn SET payload=$payload, active=$active, completed_at=$at RETURN NONE;",
         )
         .bind((
             "turn",
@@ -1296,6 +2110,7 @@ async fn append_event_in(
     )
     .await?;
     if terminal {
+        threads::archive_in(tx, owner, generation, exchange, at).await?;
         jobs::run(tx, tx.query("UPSERT inbox_qa_health:current SET required_after=math::max([required_after ?? 0,$at]) RETURN NONE; UPDATE $latest SET required_after=$at WHERE generation=$gen AND turn=$turn RETURN NONE;")
             .bind(("latest", jobs::rid("inbox_qa_latest", owner))).bind(("at", at))
             .bind(("gen", generation)).bind(("turn", jobs::rid("inbox_qa_exchange", &exchange.turn.turn_id)))).await?;
@@ -1325,10 +2140,12 @@ pub async fn cancel(repo: &Repository, actor: &Actor, id: &str) -> Result<QaTurn
                     state.enabled
                         && row.generation == state.history_generation
                         && row.owner == *owner
+                        && row.retained_at(now_ms())
                 })
                 .ok_or_else(|| abort("missing"))?;
-            let mut exchange = decode(&row.payload)?;
-            if !subject_visible_in(&tx, actor, exchange.subject()).await? {
+            let mut exchange = row.decode()?;
+            exchange.hide_fenced_additions(actor);
+            if !private_subjects_visible_in(&tx, actor, exchange.private_subject_ids()).await? {
                 return Err(abort("missing"));
             }
             if row.active {
@@ -1372,14 +2189,27 @@ async fn live_exchange_in(
     {
         return Ok(None);
     }
-    let mut exchange = decode(&row.payload)?;
+    let mut exchange = row.decode()?;
     if exchange.generator_generation.unwrap_or(row.generation) != state.generation {
         return Ok(None);
     }
     exchange.actor.validate_in(tx).await?;
-    if !subject_visible_in(tx, &exchange.actor, exchange.subject()).await? {
+    if exchange
+        .plan
+        .as_ref()
+        .is_some_and(|plan| plan.decision_generation != state.decision_generation)
+        || !private_subjects_visible_in(
+            tx,
+            &exchange.actor,
+            exchange
+                .private_subject_ids()
+                .chain(exchange.conversation.private_source_ids()),
+        )
+        .await?
+    {
         exchange.turn.findings.clear();
         exchange.turn.related_activity = None;
+        exchange.clear_thinking();
         exchange.events.clear();
         append_in(
             tx,
@@ -1396,17 +2226,29 @@ async fn live_exchange_in(
     Ok(Some((row, exchange)))
 }
 
-/// Load the frozen request under a live lease, then expose Running exactly once.
+/// Server-owned inputs for executing a turn under its delivery lease.
+pub struct StartedTurn {
+    /// The admitted observations and input to the selected worker.
+    pub evidence: FrozenEvidence,
+    /// The authoritative thread scope for server-side suggestion selection.
+    pub thread: Option<QaThreadScope>,
+}
+
+/// Load the frozen request and its thread under a live lease, then expose Running exactly once.
 pub async fn start(
     repo: &Repository,
     lease: &job_dispatch::DeliveryLease,
-) -> Result<Option<FrozenEvidence>, TxError> {
+) -> Result<Option<StartedTurn>, TxError> {
     Ok(write(repo, |tx| async move {
         let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
             return Ok(None);
         };
-        if !exchange.turn.findings.is_empty() || exchange.turn.provisional_reply.is_some() {
-            // A replacement process must not append to an interrupted stream.
+        if exchange.plan.is_some()
+            || !exchange.turn.findings.is_empty()
+            || exchange.turn.provisional_reply.is_some()
+            || !exchange.evidence_matches_thread()
+        {
+            // A replacement process must not resume interrupted or out-of-scope evidence.
             append_in(
                 &tx,
                 &row.owner,
@@ -1419,6 +2261,7 @@ pub async fn start(
             return Ok(None);
         }
         if exchange.turn.state == QaTurnState::Queued {
+            exchange.turn.stage = Some(QaTurnStage::Working);
             append_in(
                 &tx,
                 &row.owner,
@@ -1429,7 +2272,192 @@ pub async fn start(
             )
             .await?;
         }
-        Ok(exchange.evidence)
+        Ok(exchange.evidence.map(|evidence| StartedTurn {
+            evidence,
+            thread: exchange.turn.thread,
+        }))
+    })
+    .await?
+    .value)
+}
+
+/// Publish the planning stage under the same lease that owns the snapshot.
+pub async fn begin_planning(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+) -> Result<Option<PlanContext>, TxError> {
+    Ok(write(repo, |tx| async move {
+        let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
+            return Ok(None);
+        };
+        if exchange.turn.state != QaTurnState::Running || exchange.plan.is_some() {
+            return Ok(None);
+        }
+        if exchange.turn.stage != Some(QaTurnStage::Thinking) {
+            exchange.turn.stage = Some(QaTurnStage::Thinking);
+            append_in(
+                &tx,
+                &row.owner,
+                row.generation,
+                &mut exchange,
+                QaTurnState::Running,
+                None,
+            )
+            .await?;
+        }
+        let setting = settings_in(&tx).await?;
+        Ok(Some(PlanContext {
+            focus: exchange.conversation.focus,
+            pending: exchange.conversation.pending,
+            guidance: exchange.conversation.guidance,
+            history_requested: exchange.conversation.history_requested,
+            inbox_notifications: exchange.conversation.inbox_notifications,
+            decision_preference: setting.decision_preference,
+            decision_generation: setting.decision_generation,
+        }))
+    })
+    .await?
+    .value)
+}
+
+/// Accept exactly one bounded plan and move to generator work atomically.
+pub async fn accept_plan(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+    plan: &ResponsePlan,
+) -> Result<bool, TxError> {
+    Ok(write(repo, |tx| async move {
+        let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
+            return Ok(false);
+        };
+        if exchange.turn.stage != Some(QaTurnStage::Thinking) || exchange.plan.is_some() {
+            return Ok(false);
+        }
+        let evidence = exchange
+            .evidence
+            .as_ref()
+            .ok_or_else(|| abort("invalid_part"))?;
+        if plan.decision_generation != settings_in(&tx).await?.decision_generation
+            || !plan.matches(evidence, &exchange.conversation)
+            || plan.requires_worker_support && !plan.negotiated
+        {
+            return Err(abort("invalid_part"));
+        }
+        if let Some(thinking) = &plan.thinking {
+            if evidence.expired_at(now_ms()) {
+                exchange.mark_evidence_expired();
+                append_in(
+                    &tx,
+                    &row.owner,
+                    row.generation,
+                    &mut exchange,
+                    QaTurnState::InsufficientContext,
+                    None,
+                )
+                .await?;
+                return Ok(false);
+            }
+            let references = evidence
+                .sources
+                .iter()
+                .filter(|source| thinking.source_ids.contains(&source.opaque_id))
+                .map(|source| &source.reference)
+                .chain(exchange.conversation.source_references());
+            for reference in references {
+                if !exchange.thinking_sources.contains(reference) {
+                    exchange.thinking_sources.push(reference.clone());
+                }
+            }
+            exchange.turn.thinking_trace = Some(
+                QaThinkingTrace::new(
+                    thinking.text.clone(),
+                    thinking.thinking_duration_ms,
+                    thinking.input_tokens,
+                    thinking.output_tokens,
+                )
+                .with_input_window_tokens(thinking.input_window_tokens()),
+            );
+        }
+        exchange.plan = Some(plan.clone());
+        exchange.turn.stage = Some(QaTurnStage::Writing);
+        record_event(&mut exchange, QaTurnState::Running, None, None)?;
+        if let Some(event) = exchange.events.last_mut() {
+            event.thinking_trace = exchange.turn.thinking_trace.clone();
+        }
+        persist_events_in(&tx, &row.owner, row.generation, &mut exchange).await?;
+        Ok(true)
+    })
+    .await?
+    .value)
+}
+
+/// Record unavailable plan capability or context overflow as terminal status.
+pub async fn publish_unavailable(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+    limitation: QaTurnLimitation,
+) -> Result<bool, TxError> {
+    Ok(write(repo, |tx| async move {
+        let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
+            return Ok(false);
+        };
+        let expected_stage = match limitation {
+            QaTurnLimitation::CapabilityUnavailable => QaTurnStage::Thinking,
+            QaTurnLimitation::QuestionTooLong => QaTurnStage::Writing,
+            _ => return Err(abort("invalid_part")),
+        };
+        if exchange.turn.stage != Some(expected_stage) {
+            return Err(abort("invalid_part"));
+        }
+        exchange.turn.notice = Some(QaTurnNotice::ObservationUnavailable);
+        exchange.turn.limitation = Some(limitation);
+        append_in(
+            &tx,
+            &row.owner,
+            row.generation,
+            &mut exchange,
+            QaTurnState::InsufficientContext,
+            None,
+        )
+        .await?;
+        Ok(true)
+    })
+    .await?
+    .value)
+}
+
+/// Seal operational work when its evidence budget expires under the current lease.
+pub async fn publish_expired_evidence(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+) -> Result<bool, TxError> {
+    Ok(write(repo, |tx| async move {
+        let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
+            return Ok(false);
+        };
+        if exchange.turn.state != QaTurnState::Running
+            || !matches!(
+                exchange.turn.stage,
+                Some(QaTurnStage::Working | QaTurnStage::Thinking | QaTurnStage::Writing)
+            )
+            || !exchange
+                .evidence
+                .as_ref()
+                .is_some_and(FrozenEvidence::uses_evidence)
+        {
+            return Err(abort("invalid_part"));
+        }
+        exchange.mark_evidence_expired();
+        append_in(
+            &tx,
+            &row.owner,
+            row.generation,
+            &mut exchange,
+            QaTurnState::InsufficientContext,
+            None,
+        )
+        .await?;
+        Ok(true)
     })
     .await?
     .value)
@@ -1475,6 +2503,14 @@ pub async fn publish_draft(
             let Some(dialogue) = evidence.request.dialogue.as_ref() else {
                 return Err(abort("invalid_part"));
             };
+            let planned_request = exchange
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.request(evidence));
+            let request = planned_request.as_ref().unwrap_or(&evidence.request);
+            if request.calculated_reply().is_some() {
+                return Err(abort("invalid_part"));
+            }
             let draft = exchange
                 .turn
                 .provisional_reply
@@ -1492,9 +2528,12 @@ pub async fn publish_draft(
                 return Err(abort("invalid_part"));
             }
             draft.push_str(&text);
-            if dialogue.kind == QaDialogueKind::Operational
-                && verified_operational_sources(&evidence.request, draft).is_none()
-            {
+            let valid = if dialogue.kind == QaDialogueKind::Operational {
+                valid_operational_draft(request, draft)
+            } else {
+                valid_uncited_reply(request, draft)
+            };
+            if !valid {
                 return Err(abort("invalid_part"));
             }
             append_event_in(
@@ -1520,6 +2559,36 @@ pub struct ModelResult {
     pub context: Option<QaContextUsage>,
     pub reply: Option<String>,
     pub model_target: Option<QaModelTarget>,
+    /// A pair offered only after the corresponding verified reply commits.
+    pub next_routes: Option<[QaNextRoute; 2]>,
+}
+
+fn next_routes_match(exchange: &Exchange, routes: &[QaNextRoute; 2]) -> bool {
+    let [first, second] = routes;
+    let related = match &exchange.turn.related_activity {
+        Some(QaRelatedActivity::Found { target, .. }) => Some(target),
+        _ => None,
+    };
+    first.id != second.id
+        && first.prompt != second.prompt
+        && routes.iter().all(|route| {
+            route.validate().is_ok()
+                && exchange
+                    .turn
+                    .thread
+                    .as_ref()
+                    .is_none_or(|scope| route.source.as_ref() == scope.source())
+                && route.source.as_ref().is_none_or(|source| {
+                    exchange.subject() == Some(source)
+                        || related == Some(source)
+                        || exchange.evidence.as_ref().is_some_and(|evidence| {
+                            evidence
+                                .sources
+                                .iter()
+                                .any(|item| &item.reference == source)
+                        })
+                })
+        })
 }
 
 /// Commit model usage with the same terminal transition and execution lease as the answer.
@@ -1530,65 +2599,249 @@ pub async fn publish_with_model_result(
     finding: Option<QaFinding>,
     result: ModelResult,
 ) -> Result<bool, TxError> {
+    publish_parts(repo, lease, state, finding, None, result).await
+}
+
+/// Commit generator-selected findings and the terminal state under the live lease.
+/// Rechecks operational freshness after acquiring the writer, before recording the batch.
+pub async fn publish_findings_and_complete(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+    state: QaTurnState,
+    findings: &[QaFinding],
+    result: ModelResult,
+) -> Result<bool, TxError> {
+    if !state.is_terminal() || (state != QaTurnState::Answered && !findings.is_empty()) {
+        return Err(abort("invalid_part"));
+    }
+    publish_parts(repo, lease, state, None, Some(findings), result).await
+}
+
+async fn publish_parts(
+    repo: &Repository,
+    lease: &job_dispatch::DeliveryLease,
+    state: QaTurnState,
+    finding: Option<QaFinding>,
+    terminal_findings: Option<&[QaFinding]>,
+    result: ModelResult,
+) -> Result<bool, TxError> {
     Ok(write(repo, |tx| {
         let finding = finding.clone();
         let ModelResult {
             context,
-            reply,
+            mut reply,
             model_target,
+            next_routes,
         } = result.clone();
         async move {
             let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
                 return Ok(false);
             };
-            let dialogue_evidence = exchange
+            let mut state = state;
+            let checked_at = now_ms();
+            let expired = matches!(
+                state,
+                QaTurnState::Answered | QaTurnState::InsufficientContext
+            ) && exchange
                 .evidence
                 .as_ref()
-                .filter(|evidence| evidence.request.dialogue.is_some());
-            if reply.as_deref().is_some_and(|text| {
-                dialogue_evidence.is_none()
-                    || state != QaTurnState::Answered
-                    || !valid_dialogue_reply(text)
-            }) || (state == QaTurnState::Answered
-                && exchange.turn.findings.is_empty()
-                && reply.is_none())
-            {
+                .is_some_and(|evidence| evidence.expired_at(checked_at));
+            if expired {
+                exchange.mark_evidence_expired();
+                state = QaTurnState::InsufficientContext;
+                reply = None;
+            }
+            let pending_findings = terminal_findings.filter(|_| !expired).unwrap_or_default();
+            if !pending_findings.is_empty() {
+                let evidence = exchange
+                    .evidence
+                    .as_ref()
+                    .ok_or_else(|| abort("invalid_part"))?;
+                if pending_findings.iter().any(|finding| {
+                    !evidence.sources.iter().any(|source| {
+                        source.reference == finding.source
+                            && source.observed_at == finding.observed_at
+                            && source.provenance == finding.provenance
+                            && source.observation_is_valid(evidence.sampled_at_ms, checked_at)
+                    })
+                }) {
+                    return Err(abort("invalid_part"));
+                }
+            }
+            let dialogue = exchange
+                .evidence
+                .as_ref()
+                .and_then(|evidence| evidence.request.dialogue.as_ref());
+            let has_model_usage = context.is_some_and(|usage| usage.model_windows > 0);
+            if state == QaTurnState::Answered {
+                if dialogue.is_none()
+                    || !has_model_usage
+                    || model_target.is_none()
+                    || !reply.as_deref().is_some_and(valid_dialogue_reply)
+                    || (dialogue.is_some_and(|dialogue| dialogue.kind.needs_general_support())
+                        && exchange.plan.as_ref().is_none_or(|plan| !plan.negotiated))
+                {
+                    return Err(abort("invalid_part"));
+                }
+                if let Some((plan, evidence)) =
+                    exchange.plan.as_ref().zip(exchange.evidence.as_ref())
+                {
+                    let request = plan
+                        .request(evidence)
+                        .ok_or_else(|| abort("invalid_part"))?;
+                    if let Some(thinking) = &request.thinking {
+                        let profile = thinking.profile;
+                        let valid_writing =
+                            model_target.zip(context).is_some_and(|(target, usage)| {
+                                [profile.writing_input_target, profile.writing_input_max]
+                                    .contains(&usage.window_tokens)
+                                    && usage.writing_duration_ms.is_some()
+                                    && usage.output_tokens.is_some_and(|output_tokens| {
+                                        bounded_writing_usage(target, usage, output_tokens)
+                                    })
+                            });
+                        if !valid_writing {
+                            return Err(abort("invalid_part"));
+                        }
+                    }
+                    let valid = reply.as_deref().is_some_and(|reply| {
+                        if dialogue.is_some_and(|dialogue| dialogue.kind.uses_evidence()) {
+                            let passages = if dialogue
+                                .is_some_and(|dialogue| dialogue.kind == QaDialogueKind::Contextual)
+                            {
+                                valid_uncited_reply(&request, reply)
+                                    .then(|| request.passages.iter().collect())
+                            } else {
+                                verified_operational_sources(&request, reply)
+                            };
+                            passages.is_some_and(|passages| {
+                                if !plan.negotiated {
+                                    return true;
+                                }
+                                let findings =
+                                    exchange.turn.findings.iter().chain(pending_findings);
+                                passages.len()
+                                    == exchange.turn.findings.len() + pending_findings.len()
+                                    && passages.into_iter().zip(findings).all(
+                                        |(passage, finding)| {
+                                            evidence
+                                                .sources
+                                                .iter()
+                                                .find(|source| {
+                                                    source.opaque_id == passage.source_id
+                                                })
+                                                .is_some_and(|source| {
+                                                    source.observation_is_valid(
+                                                        evidence.sampled_at_ms,
+                                                        checked_at,
+                                                    ) && *finding
+                                                        == source.finding(
+                                                            passage.text.clone(),
+                                                            0,
+                                                            passage.text.chars().count() as u32,
+                                                        )
+                                                })
+                                        },
+                                    )
+                            })
+                        } else if let Some(calculated) = request.calculated_reply() {
+                            reply == calculated.as_str()
+                        } else {
+                            valid_uncited_reply(&request, reply)
+                        }
+                    });
+                    if plan.decision_generation != settings_in(&tx).await?.decision_generation
+                        || !valid
+                    {
+                        return Err(abort("invalid_part"));
+                    }
+                }
+            } else if reply.is_some() {
                 return Err(abort("invalid_part"));
             }
             if state.is_terminal() {
-                exchange.turn.context = context;
-                exchange.turn.reply = reply;
-                if let Some(target) =
-                    model_target.filter(|_| context.is_some_and(|usage| usage.model_windows > 0))
+                if exchange.plan.as_ref().is_none_or(|plan| !plan.negotiated) {
+                    exchange.conversation.pending = None;
+                }
+                if state == QaTurnState::Answered {
+                    match dialogue.map(|dialogue| dialogue.kind) {
+                        Some(QaDialogueKind::Greeting) => {
+                            exchange.turn.notice = Some(QaTurnNotice::Greeting);
+                        }
+                        Some(QaDialogueKind::Help) => {
+                            exchange.turn.conversation = Some(QaConversationReply::Help);
+                        }
+                        Some(QaDialogueKind::Acknowledgement) => {
+                            exchange.turn.conversation = Some(QaConversationReply::Acknowledgement);
+                        }
+                        _ => {}
+                    }
+                    if let Some(routes) = next_routes.filter(|routes| {
+                        (!exchange.turn.findings.is_empty() || !pending_findings.is_empty())
+                            && exchange
+                                .conversation
+                                .focus
+                                .as_ref()
+                                .is_none_or(Focus::allows_suggestions)
+                            && next_routes_match(&exchange, routes)
+                    }) {
+                        let private_routes = routes
+                            .iter()
+                            .filter_map(|route| route.source.as_ref())
+                            .filter(|source| private_subject(source))
+                            .map(|source| source.id.as_str());
+                        if private_subjects_visible_in(&tx, &exchange.actor, private_routes).await?
+                        {
+                            exchange.turn.next_routes = Some(routes);
+                        }
+                    }
+                }
+                if state == QaTurnState::Answered
+                    && dialogue.is_some_and(|dialogue| {
+                        dialogue.kind == QaDialogueKind::Recall && !dialogue.history.is_empty()
+                    })
                 {
+                    exchange.turn.used_previous_exchange = true;
+                }
+                if state == QaTurnState::Answered {
+                    // Validation and route authorization can cross the deadline.
+                    if exchange
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|evidence| evidence.expired_at(now_ms()))
+                    {
+                        exchange.mark_evidence_expired();
+                        state = QaTurnState::InsufficientContext;
+                        reply = None;
+                    } else {
+                        for finding in pending_findings {
+                            record_event(
+                                &mut exchange,
+                                QaTurnState::Running,
+                                Some(finding.clone()),
+                                None,
+                            )?;
+                        }
+                    }
+                }
+                exchange.turn.writing_output_tokens = context.and_then(|usage| usage.output_tokens);
+                exchange.turn.writing_duration_ms =
+                    context.and_then(|usage| usage.writing_duration_ms);
+                exchange.turn.context = context.map(|mut usage| {
+                    // The nested usage object is also decoded by older desktop clients.
+                    usage.output_tokens = None;
+                    usage.writing_duration_ms = None;
+                    usage
+                });
+                exchange.turn.reply = reply;
+                if let Some(target) = model_target.filter(|_| has_model_usage) {
                     exchange.turn.model_target = Some(target);
                     exchange.turn.model_generation =
                         u64::try_from(exchange.generator_generation.unwrap_or(row.generation)).ok();
                 }
-                if let Some(evidence) = dialogue_evidence.filter(|_| {
-                    matches!(
-                        state,
-                        QaTurnState::Answered | QaTurnState::InsufficientContext
-                    )
-                }) {
-                    exchange.turn.notice = evidence.notice;
-                    exchange.turn.conversation = evidence.conversation;
-                    if exchange.turn.reply.is_none() {
-                        if let Some(dialogue) = evidence
-                            .request
-                            .dialogue
-                            .as_ref()
-                            .filter(|dialogue| dialogue.kind == QaDialogueKind::Recall)
-                        {
-                            exchange.turn.reply = dialogue
-                                .history
-                                .last()
-                                .map(|exchange| format!("You asked “{}”", exchange.question))
-                                .filter(|text| valid_dialogue_reply(text));
-                        }
-                    }
-                }
             }
+            let finding = finding
+                .filter(|_| exchange.turn.limitation != Some(QaTurnLimitation::ObservationExpired));
             append_in(
                 &tx,
                 &row.owner,
@@ -1739,17 +2992,17 @@ async fn retire_in(tx: &Tx, ids: Vec<String>) -> Result<(), TxError> {
 /// Retire expired private payloads and ensure an absent executor cannot leave an open turn.
 pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
     write(repo, |tx| async move {
-        let enabled = settings_in(&tx).await?.enabled;
+        let state = settings_in(&tx).await?;
         let mut expired = jobs::run(&tx, tx.query(
             "SELECT VALUE record::id(id) FROM inbox_qa_exchange
                 WHERE active=true AND (!$enabled OR accepted_at < $active_cutoff) LIMIT 16;
              SELECT VALUE record::id(id) FROM inbox_qa_exchange WHERE completed_at>0 AND completed_at<$retained_cutoff LIMIT 16;",
-        ).bind(("enabled", enabled)).bind(("active_cutoff", now_ms() - MAX_ACTIVE_AGE_MS))
+        ).bind(("enabled", state.enabled)).bind(("active_cutoff", now_ms() - MAX_ACTIVE_AGE_MS))
          .bind(("retained_cutoff", now_ms() - EXCHANGE_TTL_MS))).await?;
         let mut retire = Vec::new();
         for id in jobs::take::<Vec<String>>(&mut expired, 0)? {
             if let Some(row) = exchange_in(&tx, &id).await?.filter(|row| row.active) {
-                let mut exchange = decode(&row.payload)?;
+                let mut exchange = row.decode()?;
                 append_in(&tx, &row.owner, row.generation, &mut exchange, QaTurnState::Failed, None).await?;
                 retire.push(id);
             }
@@ -1765,7 +3018,231 @@ pub async fn cleanup(repo: &Repository) -> Result<(), TxError> {
             ).bind(("turns", turns)).bind(("cutoff", now_ms() - EXCHANGE_TTL_MS))).await?;
             bump_event_revision(&tx).await?;
         }
+        threads::cleanup_erasures_in(&tx).await?;
+        threads::cleanup_orphaned_in(&tx, state.history_generation).await?;
         Ok(())
     }).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+    use fleetworks_contracts::qa_worker::QaPassage;
+    use fleetworks_contracts::qa_worker::QaWorkerDialogue;
+
+    use super::{retained_generated_reply, ChatSourceKind, ChatSourceReference};
+    use super::{FrozenEvidence, QaDialogueKind, QaEvidenceProvenance, QaWorkerRequest, Source};
+    use super::{QaContextUsage, QaFinding, QaTurn, QaTurnNotice, QaTurnState};
+
+    #[test]
+    fn writing_usage_accepts_the_exact_model_window_and_output_reserve() {
+        let target = super::QaModelTarget::Gpt2Small;
+        let window = target.input_tokens();
+        let output = target.output_tokens();
+        assert!(super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window, window, 1),
+            output
+        ));
+        assert!(!super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window + 1, window, 1),
+            output
+        ));
+        assert!(!super::bounded_writing_usage(
+            target,
+            QaContextUsage::new(window, window, 1),
+            output + 1
+        ));
+    }
+
+    #[test]
+    fn current_reading_expires_even_when_the_snapshot_is_newer() {
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Is the gateway ready?".into(),
+            vec![QaPassage::new("current".into(), "Gateway is ready.".into())],
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Operational,
+            history: Vec::new(),
+        });
+        let mut evidence = FrozenEvidence {
+            request,
+            sampled_at_ms: 10_000,
+            sources: vec![Source {
+                opaque_id: "current".into(),
+                reference: ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into())
+                    .unwrap(),
+                label: "Gateway".into(),
+                observed_at: DateTime::from_timestamp_millis(9_000).unwrap().to_rfc3339(),
+                provenance: Some(QaEvidenceProvenance::Current),
+                measurement: None,
+                whole_passage: false,
+            }],
+        };
+        assert!(!evidence.expired_at(14_000));
+        assert!(evidence.expired_at(14_001));
+        evidence.sources[0].provenance = Some(QaEvidenceProvenance::PreviousObservation);
+        assert!(!evidence.expired_at(14_001));
+        assert!(evidence.expired_at(15_001));
+    }
+
+    #[test]
+    fn remaining_freshness_and_expiry_honor_oldest_current_source_over_newer_snapshot() {
+        let now = 20_000;
+        let mut request = QaWorkerRequest::new(
+            "turn".into(),
+            "snapshot".into(),
+            "Is the gateway ready?".into(),
+            vec![QaPassage::new("current".into(), "Gateway is ready.".into())],
+        );
+        request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Operational,
+            history: Vec::new(),
+        });
+        let mut evidence = FrozenEvidence {
+            request,
+            sampled_at_ms: now - 4_900,
+            sources: vec![Source {
+                opaque_id: "current".into(),
+                reference: ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into())
+                    .unwrap(),
+                label: "Gateway".into(),
+                observed_at: DateTime::from_timestamp_millis(now - 5_050)
+                    .unwrap()
+                    .to_rfc3339(),
+                provenance: Some(QaEvidenceProvenance::Current),
+                measurement: None,
+                whole_passage: false,
+            }],
+        };
+        assert!(evidence.uses_evidence());
+        assert!(evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 0), Some(0));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), Some(0));
+
+        // A fresher live source still constrains budget below sampled_at_ms when older.
+        evidence.sampled_at_ms = now - 1_000;
+        evidence.sources[0].observed_at = DateTime::from_timestamp_millis(now - 3_000)
+            .unwrap()
+            .to_rfc3339();
+        assert!(!evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), Some(1_500));
+
+        // Non-evidence turns do not have a live freshness budget.
+        evidence.request.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::General,
+            history: Vec::new(),
+        });
+        assert!(!evidence.uses_evidence());
+        assert!(!evidence.expired_at(now));
+        assert_eq!(evidence.remaining_freshness_ms(now, 500), None);
+    }
+
+    #[test]
+    fn recall_requires_a_stored_answer_with_verified_generator_usage() {
+        let mut turn = QaTurn::queued("turn".into(), "request".into(), "Check the gateway.".into());
+        turn.state = QaTurnState::Answered;
+        turn.context = Some(QaContextUsage::new(512, 72, 1));
+
+        turn.notice = Some(QaTurnNotice::Greeting);
+        assert_eq!(retained_generated_reply(&turn), None);
+        turn.notice = None;
+        turn.findings.push(QaFinding::new(
+            ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into()).unwrap(),
+            "Gateway".into(),
+            "Gateway is ready.".into(),
+            0,
+            17,
+            "2026-11-26T00:00:00Z".into(),
+        ));
+        assert_eq!(retained_generated_reply(&turn), None);
+
+        turn.reply = Some("Gateway is ready.".into());
+        assert!(turn.model_target.is_none());
+        assert!(turn.model_generation.is_none());
+        assert_eq!(retained_generated_reply(&turn), Some("Gateway is ready."));
+
+        turn.state = QaTurnState::InsufficientContext;
+        assert_eq!(retained_generated_reply(&turn), None);
+        turn.state = QaTurnState::Answered;
+        for usage in [
+            None,
+            Some(QaContextUsage::new(512, 0, 0)),
+            Some(QaContextUsage::new(512, 0, 1)),
+            Some(QaContextUsage::new(512, 513, 1)),
+        ] {
+            turn.context = usage;
+            assert_eq!(retained_generated_reply(&turn), None);
+        }
+        turn.context = Some(QaContextUsage::new(896, 724, 1));
+        assert_eq!(retained_generated_reply(&turn), Some("Gateway is ready."));
+        for reply in ["", "  ", "Current user: Check the gateway."] {
+            turn.reply = Some(reply.into());
+            assert_eq!(retained_generated_reply(&turn), None);
+        }
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn cleanup_reclaims_orphaned_generation_threads_and_preserves_current() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = crate::storage::repo::Repository::connect(
+            &crate::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "inbox_qa_thread_cleanup",
+        )
+        .await
+        .unwrap();
+        crate::storage::bootstrap::ensure_network_identity(repo.db())
+            .await
+            .unwrap();
+        let deployment = crate::storage::connect_registry::initialize_control(repo.db())
+            .await
+            .unwrap();
+        let scope = fleetworks_contracts::chat::QaThreadScope::General;
+        let scope_json = serde_json::to_string(&scope).unwrap();
+        let stale = super::threads::record_id("owner-a", 2, &scope).unwrap();
+        let current = super::threads::record_id("owner-a", 3, &scope).unwrap();
+
+        repo.db()
+            .query(
+                "UPSERT inbox_qa_settings:current
+                   SET enabled=true, revision=1, generation=3, epoch=$epoch, history_generation=3 RETURN NONE;
+                 CREATE $stale SET owner='owner-a', generation=2, scope=$scope, updated_at=100 RETURN NONE;
+                 CREATE inbox_qa_thread_turn:stale_1 SET thread=$stale, completed_at=100, payload='{}' RETURN NONE;
+                 CREATE $current SET owner='owner-a', generation=3, scope=$scope, updated_at=200 RETURN NONE;
+                 CREATE inbox_qa_thread_turn:current_1 SET thread=$current, completed_at=200, payload='{}' RETURN NONE;",
+            )
+            .bind(("epoch", deployment.configuration_epoch))
+            .bind(("stale", stale))
+            .bind(("current", current))
+            .bind(("scope", scope_json))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        super::cleanup(&repo).await.unwrap();
+
+        let mut rows = repo
+            .db()
+            .query(
+                "SELECT VALUE generation FROM inbox_qa_thread;
+                 SELECT VALUE record::id(id) FROM inbox_qa_thread_turn;",
+            )
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let generations: Vec<i64> = rows.take(0).unwrap();
+        let turns: Vec<String> = rows.take(1).unwrap();
+        assert_eq!(generations, vec![3]);
+        assert_eq!(turns, vec!["current_1".to_owned()]);
+    }
 }

@@ -47,8 +47,18 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  inbox_qa_pack:
+    name: Verified Assistant pack
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.expected-head }}
+      target: ${{ inputs.target }}
+      runner: ${{ inputs.runner }}
+      stream-gate: ${{ inputs.inbox-qa }}
+
   package:
     name: Native app and real-view fixtures
+    needs: inbox_qa_pack
     runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.target == 'x86_64-apple-darwin' && 100 || 60 }}
     outputs:
@@ -142,18 +152,58 @@ jobs:
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/shell-settings" \
             --scene registration-ready --scene workstation-partial-seed \
+            --scene maintenance-partial-seed-progress --scene maintenance-running-seed-progress \
+            --scene maintenance-paused-seed-progress \
             --scene atlas-articles-ready --scene jobs-page-two \
             --scene assistant-open --scene assistant-opaque \
             --scene command-panel --scene command-panel-opaque \
             --scene catalog --scene catalog-opaque \
             --scene workstation-settings --scene workstation-settings-matte \
-            --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-resources \
+            --scene workstation-settings-assistant --scene workstation-settings-compute-off \
+            --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
             --scene workstation-status-checks-mixed --scene workstation-status-checks-mixed-matte \
             --scene inbox-drawer --scene inbox-drawer-matte \
             --scene jobs-related-activity --scene inbox-related-activity-limited \
+            --scene job-cancel-available --scene job-cancel-preview --scene job-cancel-receipt \
+            --scene job-stop-available --scene job-stop-preview --scene job-stop-receipt \
+            --scene job-stop-seed-preview --scene job-stop-seed-receipt \
+            --scene job-resume-preview --scene job-resume-receipt --scene job-cancel-paused-preview \
+            --scene job-delete-cancelled-preview --scene jobs-grouped-list \
+            --scene job-delete-available --scene job-delete-preview --scene job-delete-receipt \
             --size 1440x860 --size 640x480 --scale 1 \
             --script registration-ready=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-open.json \
-            --script-expect-key registration-ready=workstation-settings-body
+            --script-expect-key registration-ready=workstation-settings-body \
+            --script workstation-settings-assistant-pack-error=apps/fleetworks-desktop/tests/fixtures/scripts/workstation-settings-compute-scroll.json \
+            --script-expect-key workstation-settings-assistant-pack-error=inbox-qa-availability-details
+      - name: Capture workstation flows
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/workstation-flows" \
+            --scene pairing-connected --scene pairing-denied --scene pairing-expired \
+            --scene pairing-keychain-denied --scene pairing-gateway-unavailable \
+            --scene setup-connected-distributed-advanced-collapsed \
+            --scene workstation-status-checks-mixed --scene workstation-stale --scene workstation-checks-error \
+            --scene workstation-permission-denied --scene workstation-inference-unverified --scene workstation-inference-error \
+            --scene jobs-grouped-list --scene jobs-filters-ready --scene jobs-page-two \
+            --scene jobs-page-expired --scene jobs-no-matches --scene jobs-query-error \
+            --scene jobs-permission-required --scene jobs-status-only \
+            --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
+            --scene logs-export-partial --scene logs-cohort-unavailable \
+            --scene models-edit-preview --scene redesign-models --scene tools-catalog-ready --scene tool-provider-keys \
+            --script "redesign-models=$scripts/models-role-open.json" \
+            --script-expect-key redesign-models=model-primary-provider-trigger \
+            --script "jobs-grouped-list=$scripts/jobs-open-logs.json" \
+            --script-expect-key jobs-grouped-list=scoped-logs-table \
+            --script "workstation-status-checks-mixed=$scripts/workstation-diagnostics-open.json" \
+            --script-expect-key workstation-status-checks-mixed=workstation-connection-details \
+            --script "setup-connected-distributed-advanced-collapsed=$scripts/setup-advanced-toggle.json" \
+            --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
+            --size 1280x800 --size 640x480 --scale 1
       - name: Capture synthetic local pairing approval screen
         shell: bash
         run: |
@@ -167,16 +217,86 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          scripts=apps/fleetworks-desktop/tests/fixtures/scripts
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/inbox-qa" \
             --scene inbox-qa-off-embedded --scene inbox-qa-off-distributed --scene inbox-qa-pending \
-            --scene inbox-qa-answered --scene inbox-qa-stopped \
+            --scene inbox-qa-queued --scene inbox-qa-thinking --scene inbox-qa-writing \
+            --scene inbox-qa-answered --scene inbox-qa-stopped --scene inbox-qa-evidence-expired \
+            --scene inbox-qa-job-expired-worker-failed --scene inbox-qa-job-expired-retry \
+            --scene inbox-qa-busy-retry \
+            --scene inbox-qa-trace-writing --scene inbox-qa-trace-answered \
+            --scene inbox-qa-math-trace \
+            --scene inbox-qa-trace-matte --scene inbox-qa-trace-reduced-motion \
+            --scene inbox-qa-job-follow-up \
+            --scene inbox-qa-thread-preview --scene inbox-qa-thread-conversation --scene inbox-qa-thread-list \
+            --scene inbox-qa-thread-collapsed --scene inbox-qa-thread-reopened \
+            --scene inbox-qa-general-collapsed --scene inbox-qa-threads-open-from-strip \
+            --scene inbox-qa-thread-delete-confirm \
+            --scene inbox-qa-sources --scene jobs-assistant-explain --scene inbox-qa-explain-notification \
             --scene inbox-qa-pack-missing \
             --scene inbox-qa-pack-invalid \
             --scene inbox-qa-sandbox-unsupported \
             --scene inbox-qa-worker-start-failed \
             --scene gateway-qa-sandbox-unsupported \
+            --scene workstation-settings-assistant --scene workstation-settings-assistant-provisioning \
+            --scene workstation-settings-assistant-pack-error \
+            --script "inbox-qa-sources=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-sources=inbox-qa-sources-back \
+            --script "inbox-qa-job-follow-up=$scripts/inbox-qa-sources-open.json" \
+            --script-expect-key inbox-qa-job-follow-up=inbox-qa-sources-back \
+            --script "inbox-qa-thread-list=$scripts/inbox-qa-switch-thread.json" \
+            --script-expect-key inbox-qa-thread-list=inbox-qa-live-answer \
+            --script "inbox-qa-thread-conversation=$scripts/inbox-qa-thread-cited.json" \
+            --script-expect-key inbox-qa-thread-conversation=inbox-qa-sources-back \
+            --script "inbox-qa-thread-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-thread-collapsed=inbox-qa-transcript-collapsed \
+            --script "inbox-qa-thread-reopened=$scripts/inbox-qa-thread-reopen.json" \
+            --script-expect-key inbox-qa-thread-reopened=inbox-qa-context \
+            --script "inbox-qa-general-collapsed=$scripts/inbox-qa-thread-collapse.json" \
+            --script-expect-key inbox-qa-general-collapsed=inbox-qa-collapsed-threads \
+            --script "inbox-qa-threads-open-from-strip=$scripts/inbox-qa-threads-open-from-strip.json" \
+            --script-expect-key inbox-qa-threads-open-from-strip=inbox-qa-threads \
+            --script "inbox-qa-thread-delete-confirm=$scripts/inbox-qa-thread-delete-confirm.json" \
+            --script-expect-key inbox-qa-thread-delete-confirm=inbox-qa-thread-job-fixture-actor-seed-progress-delete-confirm \
+            --script "inbox-qa-evidence-expired=$scripts/inbox-qa-expiry-retry-draft.json" \
+            --script-expect-key inbox-qa-evidence-expired=inbox-qa-send \
+            --script "inbox-qa-job-expired-retry=$scripts/inbox-qa-retry-attached.json" \
+            --script-expect-key inbox-qa-job-expired-retry=inbox-qa-question-recovery-status \
+            --script "jobs-assistant-explain=$scripts/inbox-qa-explain-job.json" \
+            --script-expect-key jobs-assistant-explain=inbox-qa-live-answer \
+            --script "inbox-qa-explain-notification=$scripts/inbox-qa-attach-evidence.json" \
+            --script-expect-key inbox-qa-explain-notification=inbox-qa-live-answer \
             --size 1280x800 --size 640x480 --scale 1
+      - name: Select the exact Inbox QA pack for this Mac
+        id: inbox_pack
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$FLEETWORKS_HEAD"
+          python3 -B .github/scripts/inbox_qa_artifact.py --family "Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET"
+      - name: Download the Inbox QA pack and verify its Actions digest
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.inbox_pack.outputs.id }}
+          path: ${{ runner.temp }}/inbox-qa-pack
+          digest-mismatch: error
+      - name: Verify the pack receipt matches this run and selected attempt
+        env:
+          PACK_ATTEMPT: ${{ steps.inbox_pack.outputs.attempt }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          archive="$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz"
+          [[ -f "$archive" && ! -L "$archive" ]]
+          [[ -f "$pack/digests.json" && ! -L "$pack/digests.json" ]]
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg target "$NATIVE_TARGET" \
+            --arg run "$GITHUB_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
+            '.source_sha == $head and .target == $target and .run_id == $run and .run_attempt == $attempt' \
+            "$pack/digests.json" >/dev/null
       - name: Build, archive, extract-verify and smoke-test the debug app for pull-request review
         if: inputs.release-version == ''
         shell: bash
@@ -186,12 +306,15 @@ jobs:
           extracted="$RUNNER_TEMP/fleetworks-native-debug-extracted"
           evidence="$RUNNER_TEMP/fleetworks-native-evidence"
           mkdir -p "$evidence"
-          python3 scripts/fleetworks_candidate.py build-native --agent \
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
             --target "$NATIVE_TARGET" --profile debug \
             --output "$dist" \
             --revision "$FLEETWORKS_HEAD" \
             --workflow "${{ github.workflow }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
-            --archive --require-clean | tee "$evidence/build-$NATIVE_TARGET.out"
+            --archive --require-clean \
+            --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz" \
+            --inbox-pack-digests "$pack/digests.json" | tee "$evidence/build-$NATIVE_TARGET.out"
           DIST_DIR="$dist" EXTRACT_DIR="$extracted" SIZES_OUT="$evidence/package-sizes-$NATIVE_TARGET.json" python3 - <<'PY'
           import json
           import os
@@ -274,10 +397,13 @@ jobs:
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/fleetworks-native-candidate"
-          python3 scripts/fleetworks_candidate.py build-native --agent \
+          pack="$RUNNER_TEMP/inbox-qa-pack"
+          python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
             --target "$NATIVE_TARGET" --profile release --output "$output" --version "$RELEASE_VERSION" \
             --revision "$FLEETWORKS_HEAD" --run-id "$GITHUB_RUN_ID" \
-            --run-attempt "$GITHUB_RUN_ATTEMPT" --archive --require-clean
+            --run-attempt "$GITHUB_RUN_ATTEMPT" --archive --require-clean \
+            --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz" \
+            --inbox-pack-digests "$pack/digests.json"
           CANDIDATE_DIRECTORY="$output" python3 - <<'PY'
           import json
           import os

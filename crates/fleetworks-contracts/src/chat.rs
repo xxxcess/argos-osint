@@ -11,8 +11,10 @@
 //! registration; submit needs `SubmitInteractive` and a registration.
 
 mod qa;
+mod qa_threads;
 
 pub use qa::*;
+pub use qa_threads::*;
 
 use std::fmt;
 
@@ -63,6 +65,10 @@ pub enum ChatInputError {
     PageTooLarge,
     InvalidLimit,
     InvalidWait,
+    InvalidInboxNotifications,
+    InvalidJobNotification,
+    InvalidNextRoute,
+    InvalidThreadScope,
 }
 
 impl fmt::Display for ChatInputError {
@@ -80,6 +86,10 @@ impl fmt::Display for ChatInputError {
             Self::PageTooLarge => "Chat page is over its size limit",
             Self::InvalidLimit => "Invalid chat page limit",
             Self::InvalidWait => "Invalid chat wait",
+            Self::InvalidInboxNotifications => "Invalid Inbox notification summary",
+            Self::InvalidJobNotification => "A job notification needs a job source",
+            Self::InvalidNextRoute => "Invalid Inbox follow-up route",
+            Self::InvalidThreadScope => "Invalid Inbox thread scope",
         })
     }
 }
@@ -161,7 +171,7 @@ pub enum ChatSourceKind {
     JobCount,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct ChatSourceReference {

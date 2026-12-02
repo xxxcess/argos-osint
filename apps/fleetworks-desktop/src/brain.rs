@@ -1,5 +1,8 @@
 //! Bounded actor discovery and authoritative selected-dossier state.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use fleetworks_contracts::search::ActorSearchResponse;
 use rune::TextEdit;
 use serde::Deserialize;
@@ -50,6 +53,7 @@ pub struct Brain {
     pub selected_actor: Option<String>,
     pub dossier: Load<ActorDossier>,
     pub showing_detail: bool,
+    pub(crate) results_scroll: Rc<Cell<f32>>,
     pub(crate) query_revision: u64,
     pub(crate) detail_revision: u64,
     pub(crate) pending_at: Option<f64>,
@@ -65,6 +69,7 @@ impl Default for Brain {
             selected_actor: None,
             dossier: Load::Idle,
             showing_detail: false,
+            results_scroll: Rc::default(),
             query_revision: 0,
             detail_revision: 0,
             pending_at: None,

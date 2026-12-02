@@ -36,6 +36,8 @@ pub(crate) enum MetalFinish {
     FracturedConfirm,
     /// The destructive confirmation itself, such as Delete, with a rose tint.
     FracturedDanger,
+    /// Round Connect control with the same texture as committing actions.
+    FracturedAvatar(StatusTone),
 }
 
 impl MetalFinish {
@@ -43,7 +45,10 @@ impl MetalFinish {
     pub(crate) fn fractured(self) -> bool {
         matches!(
             self,
-            Self::Fractured | Self::FracturedConfirm | Self::FracturedDanger
+            Self::Fractured
+                | Self::FracturedConfirm
+                | Self::FracturedDanger
+                | Self::FracturedAvatar(_)
         )
     }
 }
@@ -110,9 +115,9 @@ pub(crate) fn glass_recipe(
             rim_alpha: 0.16,
         },
         GlassSurface::Overlay => GlassRecipe {
-            alpha: 0.88,
+            alpha: 0.82,
             blur: 16.0,
-            rim_alpha: 0.20,
+            rim_alpha: 0.22,
         },
     })
 }
@@ -139,6 +144,30 @@ pub(crate) fn glass(el: El, surface: GlassSurface, preferences: ViewPreferences)
 /// Repeated and nested panels share the glass tint over a backdrop that is already flat or blurred.
 pub(crate) fn glass_panel(el: El, preferences: ViewPreferences) -> El {
     glass(el, GlassSurface::Panel, preferences).backdrop_blur(0.0)
+}
+
+/// The Inbox dock shares the window canvas. Floating panes frost the workspace below them.
+pub(crate) fn inbox_surface(el: El, docked: bool, preferences: ViewPreferences) -> El {
+    let matte = preferences.matte();
+    let alpha = match (matte, docked) {
+        (true, _) => 1.0,
+        (false, true) => 0.58,
+        (false, false) => 0.86,
+    };
+    let edge = if matte {
+        theme::hex(theme::BORDER_CONTROL)
+    } else {
+        theme::hex(theme::BORDER_SUBTLE).alpha(0.62)
+    };
+    let pane = el.fill(theme::hex(theme::SURFACE).alpha(alpha));
+    if docked {
+        pane.border_sides([0.0, 0.0, 0.0, 1.0], edge)
+    } else if matte {
+        pane.border(1.0, edge)
+    } else {
+        pane.border_gradient(1.0, rim_color(0.11), edge)
+            .backdrop_blur(10.0)
+    }
 }
 
 /// A routine control keeps a crisp functional outline in both appearances.
@@ -325,6 +354,7 @@ fn finish_colors(finish: MetalFinish) -> (Color, Color, Color) {
         MetalFinish::Fractured => (theme::hex("#10262C"), control, theme::hex("#12282E")),
         MetalFinish::FracturedConfirm => (theme::hex("#10281F"), control, theme::hex("#122A21")),
         MetalFinish::FracturedDanger => (theme::hex("#2B1823"), control, theme::hex("#2D1A25")),
+        MetalFinish::FracturedAvatar(tone) => (tone.bg(), tone.border(), shade(tone.bg(), 2)),
     }
 }
 
@@ -405,6 +435,7 @@ pub(crate) fn apply_liquid_metal(
 ) -> El {
     let radius = match finish {
         MetalFinish::ObsidianPill => 14.0,
+        MetalFinish::FracturedAvatar(_) => 22.0,
         finish if finish.fractured() => 10.0,
         _ => 7.0,
     };
@@ -482,6 +513,7 @@ pub(crate) fn finish_ink(finish: MetalFinish) -> Color {
         MetalFinish::FracturedDanger | MetalFinish::CrimsonDanger => theme::hex(theme::STATUS_ERR),
         MetalFinish::FracturedConfirm => theme::hex(theme::STATUS_OK),
         MetalFinish::Fractured | MetalFinish::GoldCta => theme::hex(theme::ACCENT),
+        MetalFinish::FracturedAvatar(tone) => tone.fg(),
         MetalFinish::Gunmetal | MetalFinish::ObsidianPill => theme::hex(theme::TEXT_PRIMARY),
     }
 }
@@ -509,10 +541,19 @@ pub(crate) fn skeleton_block(
     tone: StatusTone,
     preferences: ViewPreferences,
 ) -> El {
+    // Tint by feature context. Reserve success, warning, and error colors for resolved states.
+    let tint = match tone {
+        StatusTone::Accent | StatusTone::Cyan | StatusTone::Info | StatusTone::Violet => {
+            Some(tone.fg())
+        }
+        _ => None,
+    };
+    let base = theme::hex(SKELETON_BASE);
+    let sheen = theme::hex(SHEEN);
     let mut block = el()
         .h(height)
         .radius(radius)
-        .fill(theme::hex(SKELETON_BASE))
+        .fill(tint.map_or(base, |tint| base.mix(tint, 0.08)))
         .a11y_hidden();
     if let Some(frac) = width_frac {
         block = block.w_frac(frac);
@@ -524,8 +565,6 @@ pub(crate) fn skeleton_block(
     if preferences.reduced_motion {
         return block;
     }
-    // One sheen color for every tone: loading is not a status.
-    let _ = tone;
     let sweep = el()
         .key("skeleton-shimmer-band")
         .absolute(0.0, 0.0)
@@ -535,7 +574,11 @@ pub(crate) fn skeleton_block(
             PI * 0.5,
             [
                 (0.0, Color::TRANSPARENT),
-                (0.5, theme::hex(SHEEN).alpha(SHEEN_PEAK)),
+                (
+                    0.5,
+                    tint.map_or(sheen, |tint| sheen.mix(tint, 0.4))
+                        .alpha(SHEEN_PEAK),
+                ),
                 (1.0, Color::TRANSPARENT),
             ],
         )
@@ -602,7 +645,7 @@ mod glass_tests {
 mod finish_tests {
     use super::*;
 
-    const ALL: [MetalFinish; 7] = [
+    const ALL: [MetalFinish; 8] = [
         MetalFinish::GoldCta,
         MetalFinish::Gunmetal,
         MetalFinish::CrimsonDanger,
@@ -610,16 +653,18 @@ mod finish_tests {
         MetalFinish::Fractured,
         MetalFinish::FracturedConfirm,
         MetalFinish::FracturedDanger,
+        MetalFinish::FracturedAvatar(StatusTone::Warn),
     ];
 
     #[test]
-    fn only_submit_confirm_and_delete_finishes_carry_texture() {
+    fn committing_actions_and_the_connect_avatar_carry_texture() {
         for finish in ALL {
             let textured = matches!(
                 finish,
                 MetalFinish::Fractured
                     | MetalFinish::FracturedConfirm
                     | MetalFinish::FracturedDanger
+                    | MetalFinish::FracturedAvatar(_)
             );
             assert_eq!(finish.fractured(), textured, "{finish:?}");
         }

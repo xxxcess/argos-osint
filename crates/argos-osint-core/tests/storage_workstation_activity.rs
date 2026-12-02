@@ -2,11 +2,10 @@
 #![cfg(feature = "surreal")]
 
 mod support;
+#[path = "support/workstation.rs"]
+mod workstation;
 
 use argos_osint_core::jobs_view::JobFilter;
-use argos_osint_core::storage::bootstrap;
-use argos_osint_core::storage::connect_registry;
-use argos_osint_core::storage::connect_registry::RegistryAuthority;
 use argos_osint_core::storage::inbox_qa as qa;
 use argos_osint_core::storage::job_context::InteractiveAdmission;
 use argos_osint_core::storage::job_dispatch;
@@ -21,62 +20,28 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaDecisionPreference;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurnRequest;
 use fleetworks_contracts::chat::QaTurnState;
-use fleetworks_contracts::connect::RegistrationEnsureRequest;
 use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::JobOrigin;
 use fleetworks_contracts::context::MutationContext;
 use fleetworks_contracts::context::OriginSource;
 use fleetworks_contracts::context::RegisteredContext;
+use fleetworks_contracts::qa_worker::QaContextUsage;
+use fleetworks_contracts::qa_worker::QaDialogueKind;
 use fleetworks_contracts::qa_worker::QaPassage;
+use fleetworks_contracts::qa_worker::QaWorkerDialogue;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use support::Server;
 use surrealdb::engine::any::Any;
 use surrealdb::types::RecordId;
 use surrealdb::Surreal;
-
-const QA_WORKER: &str = "qa-model-fixture";
-const QA_PLACEMENT: &str = "qa-placement-fixture";
-
-fn authority() -> RegistryAuthority {
-    RegistryAuthority::new("scope-a", "fixture-native", "fixture-access")
-        .expect("fixture authority")
-}
-
-async fn register(repo: &Repository, node: &str, child: &str) -> RegisteredContext {
-    bootstrap::ensure_network_identity(repo.db())
-        .await
-        .expect("explicit fixture bootstrap identity");
-    connect_registry::initialize_control(repo.db())
-        .await
-        .expect("explicit fixture control");
-    let ip = if node == "node-a" {
-        "192.0.2.42"
-    } else {
-        "198.51.100.42"
-    };
-    let receipt = connect_registry::ensure(
-        repo,
-        &authority(),
-        &RegistrationEnsureRequest::new(
-            format!("ensure-{node}-{child}"),
-            Some(ip.parse().expect("synthetic IP")),
-            format!("installation-{node}"),
-        ),
-    )
-    .await
-    .expect("actual fixture registration")
-    .receipt;
-    connect_registry::registration_context(
-        repo,
-        &authority(),
-        &receipt.registration_id,
-        receipt.revision,
-    )
-    .await
-    .expect("actual current registration context")
-}
+use workstation::{
+    authority, ready_qa_replica, register, start_qa_delivery, start_qa_fixture, QA_PLACEMENT,
+    QA_WORKER,
+};
 
 fn scope(context: &RegisteredContext, child: bool) -> ActivityScope {
     let _ = child;
@@ -268,6 +233,54 @@ async fn node_child_deployment_and_causal_membership_filter_before_limits_and_fa
             .expect("other authority")
             .is_empty()
     );
+    db.query("UPDATE job SET state='running', updated_at=<datetime>$updated WHERE id IN $selected RETURN NONE")
+        .bind(("updated", ordering_epoch.to_rfc3339()))
+        .bind(("selected", ["owned-a", "owned-b", "other-node"].map(|id| RecordId::new("job", id)).to_vec()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let (running, names) = view::running_activity_jobs(db, "scope-a", &node, 1)
+        .await
+        .unwrap();
+    assert_eq!(running, 2);
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].job_id, "owned-a");
+    assert_eq!(names[0].title, "private-title-owned-a");
+
+    db.query("UPDATE $running SET state='running', progress_done=3, progress_total=9, updated_at=<datetime>$at RETURN NONE;
+              UPDATE $queued SET state='queued', updated_at=<datetime>$at RETURN NONE;")
+        .bind(("running", RecordId::new("job", "owned-a")))
+        .bind(("queued", RecordId::new("job", "owned-b")))
+        .bind(("at", ordering_epoch.to_rfc3339()))
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let (page, complete) = view::active_activity_jobs(db, "scope-a", &node, 1)
+        .await
+        .unwrap();
+    assert!(!complete);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].job_id, "owned-a");
+    assert_eq!(page[0].title, "private-title-owned-a");
+    assert_eq!(page[0].state, "running");
+    assert_eq!(
+        (page[0].progress_done, page[0].progress_total),
+        (Some(3), Some(9))
+    );
+    let (page, complete) = view::active_activity_jobs(db, "scope-a", &node, 2)
+        .await
+        .unwrap();
+    assert!(complete);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[1].job_id, "owned-b");
+    assert_eq!(page[1].state, "queued");
+    let (page, complete) = view::active_activity_jobs(db, "different-scope", &node, 2)
+        .await
+        .unwrap();
+    assert!(complete);
+    assert!(page.is_empty());
 }
 
 #[tokio::test]
@@ -281,6 +294,16 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
     let other = register(&repo, "node-b", "analysis").await;
     associate(&repo, &first, "shared", "original", "task").await;
     let first_scope = scope(&first, true);
+    db.query("UPDATE job:shared SET state='running' RETURN NONE")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let (running, names) = view::running_activity_jobs(db, "scope-a", &first_scope, 1)
+        .await
+        .unwrap();
+    assert_eq!(running, 1);
+    assert_eq!(names[0].title, "private-title-shared");
     let before = view::get_activity_job(db, "scope-a", &first_scope, "shared")
         .await
         .expect("original job")
@@ -299,41 +322,52 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
     let request = QaTurnRequest::new(
         "private-job-answer".into(),
         MutationContext::new(&first),
-        "What happened?".into(),
-        Some(source.clone()),
+        "What jobs are running?".into(),
+        None,
     )
     .unwrap();
     let id = qa::accepted_turn_id(&actor, &request, setting.history_generation).unwrap();
     let at = Utc::now();
+    let text = "Private-title-shared is running.";
+    let mut worker_request = QaWorkerRequest::new(
+        id.clone(),
+        id,
+        request.question.clone(),
+        vec![QaPassage::new("passage-0".into(), text.into())],
+    );
+    worker_request.dialogue = Some(QaWorkerDialogue {
+        kind: QaDialogueKind::Operational,
+        history: Vec::new(),
+    });
     let evidence = qa::FrozenEvidence {
-        answer_mode: qa::AnswerMode::Grounded,
-        notice: None,
-        conversation: None,
-        request: QaWorkerRequest::new(
-            id.clone(),
-            id,
-            request.question.clone(),
-            vec![QaPassage::new(
-                "passage-0".into(),
-                "Selected job is queued.".into(),
-            )],
-        ),
+        request: worker_request,
         sources: vec![qa::Source {
             opaque_id: "passage-0".into(),
             reference: source.clone(),
             label: "Selected job".into(),
             observed_at: at.to_rfc3339(),
+            provenance: None,
             measurement: None,
             whole_passage: false,
         }],
         sampled_at_ms: at.timestamp_millis(),
     };
     let metadata = || qa::AdmissionMetadata {
-        subject: Some(source.clone()),
+        subject: None,
         observation: None,
         related_activity: None,
+        status_check_tally: None,
+        used_previous_exchange: false,
+        response_started_at_ms: None,
+        conversation: Default::default(),
     };
-    let answer = qa::admit(
+    assert!(matches!(
+        qa::admit(&repo, &actor, &request, evidence.clone(), metadata(), setting.generation).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:generator_unavailable"
+    ));
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    ready_qa_replica(&repo, setting.generation).await;
+    let queued = qa::admit(
         &repo,
         &actor,
         &request,
@@ -342,12 +376,36 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
         setting.generation,
     )
     .await
-    .expect("private job answer");
+    .expect("admit private job question with a ready worker");
+    assert_eq!(queued.state, QaTurnState::Queued);
+    let lease = start_qa_delivery(&repo).await;
+    let target = QaModelTarget::default();
+    assert!(qa::publish_findings_and_complete(
+        &repo,
+        &lease,
+        QaTurnState::Answered,
+        &[evidence.sources[0].finding(text.into(), 0, text.chars().count() as u32)],
+        qa::ModelResult {
+            context: Some(QaContextUsage::new(target.input_tokens(), 48, 1)),
+            reply: Some(text.into()),
+            model_target: Some(target),
+            next_routes: None,
+        },
+    )
+    .await
+    .unwrap());
+    let answer = qa::latest(&repo, &actor).await.unwrap().unwrap().0;
+    assert!(
+        qa::beat(&repo, QA_PLACEMENT, QA_WORKER, setting.generation, false)
+            .await
+            .unwrap()
+    );
     assert_eq!(answer.state, QaTurnState::Answered);
     assert_eq!(
         qa::replay(&repo, &actor, &request).await.unwrap(),
-        Some(answer)
+        Some(answer.clone())
     );
+    assert_eq!(qa::history(&repo, &actor).await.unwrap(), vec![answer]);
 
     associate(&repo, &other, "shared", "reuse-other-node", "task").await;
     assert!(matches!(
@@ -361,6 +419,10 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
         Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
     ));
     assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(
+        qa::history(&repo, &actor).await.unwrap().is_empty(),
+        "A retained exchange cannot reveal private details after the job is shared",
+    );
     assert!(qa::last_answered_prompt(&repo, &actor)
         .await
         .unwrap()
@@ -375,8 +437,21 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
             row.status_only && !row.private_details_available && !row.activity_actions_available
         );
         assert_eq!(row.job.id, "shared");
-        assert_eq!(row.job.state, "queued");
+        assert_eq!(row.job.state, "running");
         assert!(!row.job.cancellable);
+        let (running, names) = view::running_activity_jobs(db, "scope-a", &selected, 1)
+            .await
+            .unwrap();
+        assert_eq!(running, 1);
+        assert!(names.is_empty());
+        let (active, complete) = view::active_activity_jobs(db, "scope-a", &selected, 2)
+            .await
+            .unwrap();
+        assert!(
+            !complete,
+            "shared activity makes the private projection incomplete"
+        );
+        assert!(active.is_empty());
         let json = serde_json::to_string(&row).expect("row wire serialization");
         for private in [
             "private-title",
@@ -417,7 +492,305 @@ async fn shared_reuse_preserves_creator_but_private_fields_and_search_stay_unava
 }
 
 #[tokio::test]
-async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_independent() {
+async fn qa_job_thread_anchor_stays_private_when_the_question_ignores_its_attachment() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_private_thread").await;
+    let first = register(&repo, "node-a", "research").await;
+    let other = register(&repo, "node-b", "analysis").await;
+    associate(&repo, &first, "thread-job", "original", "task").await;
+    let actor_for = |context: &RegisteredContext| {
+        qa::Actor::new(
+            "scope-a".into(),
+            "fixture-native".into(),
+            "fixture-access".into(),
+            context.clone(),
+        )
+    };
+    let actor = actor_for(&first);
+    let stranger = actor_for(&other);
+    let setting = qa::set(&repo, &actor, 0, true).await.unwrap();
+    let source = ChatSourceReference::new(ChatSourceKind::Job, "thread-job".into()).unwrap();
+    let thread = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    assert_eq!(thread.scope.source(), Some(&source));
+    assert!(qa::threads::history(&repo, &actor, &thread.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(qa::threads::list(&repo, &stranger)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        qa::threads::open(&repo, &stranger, &source).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &stranger, &thread.scope, thread.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let request = QaTurnRequest::new(
+        "anchored-standalone".into(),
+        MutationContext::new(&first),
+        "What is the capital of Japan?".into(),
+        Some(source.clone()),
+    )
+    .unwrap()
+    .with_thread(thread.scope.clone())
+    .unwrap();
+    ready_qa_replica(&repo, setting.generation).await;
+    let id = qa::accepted_turn_id(&actor, &request, setting.history_generation).unwrap();
+    let mut worker = QaWorkerRequest::new(id.clone(), id, request.question.clone(), Vec::new());
+    worker.dialogue = Some(QaWorkerDialogue {
+        kind: QaDialogueKind::General,
+        history: Vec::new(),
+    });
+    let evidence = qa::FrozenEvidence {
+        request: worker,
+        sources: Vec::new(),
+        sampled_at_ms: Utc::now().timestamp_millis(),
+    };
+    let metadata = || qa::AdmissionMetadata {
+        subject: None,
+        observation: None,
+        related_activity: None,
+        status_check_tally: None,
+        used_previous_exchange: false,
+        response_started_at_ms: None,
+        conversation: Default::default(),
+    };
+    let queued = qa::admit(
+        &repo,
+        &actor,
+        &request,
+        evidence.clone(),
+        metadata(),
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    let canceled = qa::cancel(&repo, &actor, &queued.turn_id).await.unwrap();
+    assert_eq!(canceled.state, QaTurnState::Canceled);
+    assert_eq!(
+        qa::threads::history(&repo, &actor, &thread.scope)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(qa::history(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::threads::history(&repo, &actor, &QaThreadScope::General)
+        .await
+        .unwrap()
+        .is_empty());
+    let mut changed = request.clone();
+    changed.thread = None;
+    assert!(matches!(
+        qa::replay(&repo, &actor, &changed).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:id_conflict"
+    ));
+
+    associate(&repo, &other, "thread-job", "reuse-other-node", "task").await;
+    assert!(qa::threads::list(&repo, &actor).await.unwrap().is_empty());
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(matches!(
+        qa::threads::history(&repo, &actor, &thread.scope).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::cancel(&repo, &actor, &queued.turn_id).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::replay(&repo, &actor, &request).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let mut pending = request;
+    pending.request_id = "private-anchor-race".into();
+    assert!(matches!(
+        qa::admit(&repo, &actor, &pending, evidence, metadata(), setting.generation).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+}
+
+#[tokio::test]
+async fn qa_source_thread_erasure_fences_reopen_and_preserves_general() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let repo = server.repo("argos", "assistant_thread_erasure").await;
+    let context = register(&repo, "node-a", "research").await;
+    let actor = qa::Actor::new(
+        "scope-a".into(),
+        "fixture-native".into(),
+        "fixture-access".into(),
+        context.clone(),
+    );
+    let setting = qa::set(&repo, &actor, 0, true).await.unwrap();
+    ready_qa_replica(&repo, setting.generation).await;
+    let source = ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into()).unwrap();
+    let initial = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    let make_request = |id: &str, scope: &QaThreadScope| {
+        QaTurnRequest::new(
+            id.into(),
+            MutationContext::new(&context),
+            "Thank you".into(),
+            scope.source().cloned(),
+        )
+        .unwrap()
+        .with_thread(scope.clone())
+        .unwrap()
+    };
+    let inputs = |request: &QaTurnRequest| {
+        let id = qa::accepted_turn_id(&actor, request, setting.history_generation).unwrap();
+        let mut worker = QaWorkerRequest::new(id.clone(), id, request.question.clone(), Vec::new());
+        worker.dialogue = Some(QaWorkerDialogue {
+            kind: QaDialogueKind::Acknowledgement,
+            history: Vec::new(),
+        });
+        (
+            qa::FrozenEvidence {
+                request: worker,
+                sources: Vec::new(),
+                sampled_at_ms: Utc::now().timestamp_millis(),
+            },
+            qa::AdmissionMetadata {
+                subject: None,
+                observation: None,
+                related_activity: None,
+                status_check_tally: None,
+                used_previous_exchange: false,
+                response_started_at_ms: None,
+                conversation: Default::default(),
+            },
+        )
+    };
+    let general = make_request("surviving-general", &QaThreadScope::General);
+    let (evidence, metadata) = inputs(&general);
+    let general_turn = qa::admit(
+        &repo,
+        &actor,
+        &general,
+        evidence,
+        metadata,
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    qa::cancel(&repo, &actor, &general_turn.turn_id)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+    let original = make_request("erased-source", &initial.scope);
+    let (evidence, metadata) = inputs(&original);
+    let turn = qa::admit(
+        &repo,
+        &actor,
+        &original,
+        evidence,
+        metadata,
+        setting.generation,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &initial.scope, initial.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:active"
+    ));
+    qa::cancel(&repo, &actor, &turn.turn_id).await.unwrap();
+    let confirmed = qa::threads::list(&repo, &actor)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|thread| thread.scope == initial.scope)
+        .unwrap();
+    assert!(confirmed.updated_at > initial.updated_at);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &initial.scope, initial.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    let pending = make_request("pending-before-erasure", &initial.scope);
+    let fence = qa::threads::prepare_admission(&repo, &actor, pending.thread.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..2 {
+        qa::threads::delete_thread(&repo, &actor, &confirmed.scope, confirmed.updated_at)
+            .await
+            .unwrap();
+    }
+    assert!(qa::latest(&repo, &actor).await.unwrap().is_none());
+    assert!(matches!(
+        qa::replay(&repo, &actor, &original).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(matches!(
+        qa::threads::prepare_admission(&repo, &actor, pending.thread.as_ref()).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    assert!(qa::threads::history(&repo, &actor, &initial.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    let threads = qa::threads::list(&repo, &actor).await.unwrap();
+    let [general_thread] = threads.as_slice() else {
+        panic!("expected only the General thread");
+    };
+    assert_eq!(general_thread.scope, QaThreadScope::General);
+    let history = qa::threads::history(&repo, &actor, &general_thread.scope)
+        .await
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].turn.turn_id, general_turn.turn_id);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &general_thread.scope, general_thread.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"
+    ));
+    let reopened = qa::threads::open(&repo, &actor, &source).await.unwrap();
+    assert!(reopened.updated_at > confirmed.updated_at);
+    assert!(matches!(
+        qa::threads::delete_thread(&repo, &actor, &confirmed.scope, confirmed.updated_at).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    let (evidence, metadata) = inputs(&pending);
+    assert!(matches!(
+        qa::admit_fenced(&repo, &actor, &pending, evidence, metadata, setting.generation, Some(&fence)).await,
+        Err(TxError::Abort(reason)) if reason == "inbox_qa:revision"
+    ));
+    assert!(qa::threads::history(&repo, &actor, &reopened.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    let next = make_request("after-explicit-reopen", &reopened.scope);
+    let fence = qa::threads::prepare_admission(&repo, &actor, next.thread.as_ref())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        qa::beat(&repo, QA_PLACEMENT, QA_WORKER, setting.generation, true)
+            .await
+            .unwrap()
+    );
+    let (evidence, metadata) = inputs(&next);
+    let queued = qa::admit_fenced(
+        &repo,
+        &actor,
+        &next,
+        evidence,
+        metadata,
+        setting.generation,
+        Some(&fence),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued.state, QaTurnState::Queued);
+}
+
+#[tokio::test]
+async fn qa_generator_replacement_fences_output_and_ignores_retired_decision_preferences() {
     let Some(server) = Server::start() else {
         return;
     };
@@ -432,18 +805,46 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
         context.clone(),
     );
     let db = repo.db();
+    assert_eq!(
+        qa::setting(&repo).await.unwrap().generator_preference,
+        QaGeneratorPreference::Gpt2Small
+    );
     db.query("CREATE inbox_qa_settings:current SET enabled=false, revision=4, generation=3, epoch='', model_target='flan_t5_base' RETURN NONE")
         .await.unwrap().check().unwrap();
     let migrated = qa::setting(&repo).await.unwrap();
     assert_eq!(
         migrated.generator_preference,
-        QaGeneratorPreference::Automatic
+        QaGeneratorPreference::Gpt2Small
     );
     assert_eq!(
         migrated.decision_preference,
         QaDecisionPreference::RulesOnly
     );
-    let enabled = qa::set(&repo, &actor, migrated.revision, true)
+    for obsolete in ["julia1_q8", "vllm_d3_edge_q8", "rules_only"] {
+        db.query("UPDATE inbox_qa_settings:current SET decision_preference=$obsolete RETURN NONE")
+            .bind(("obsolete", obsolete))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(qa::setting(&repo).await.unwrap(), migrated);
+    }
+    let automatic = qa::update(
+        &repo,
+        &actor,
+        migrated.revision,
+        qa::SettingUpdate {
+            generator_preference: Some(QaGeneratorPreference::Automatic),
+            ..qa::SettingUpdate::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        qa::setting(&repo).await.unwrap().generator_preference,
+        QaGeneratorPreference::Automatic
+    );
+    let enabled = qa::set(&repo, &actor, automatic.revision, true)
         .await
         .unwrap();
 
@@ -467,7 +868,7 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
     )
     .await
     .unwrap();
-    assert_eq!(decision.generation, enabled.generation);
+    assert_eq!(decision, enabled);
     assert!(
         qa::beat(&repo, QA_PLACEMENT, QA_WORKER, enabled.generation, true)
             .await
@@ -487,6 +888,10 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
     )
     .await
     .unwrap();
+    assert_eq!(
+        generator.generator_preference,
+        QaGeneratorPreference::FlanT5Small
+    );
     assert_eq!(generator.decision_generation, decision.decision_generation);
     assert!(
         !qa::beat(&repo, QA_PLACEMENT, QA_WORKER, enabled.generation, true)
@@ -500,94 +905,6 @@ async fn qa_generator_replacement_fences_leased_output_and_leaves_decision_indep
     assert_eq!(canceled.turn_id, running.turn_id);
     assert_eq!(canceled.state, QaTurnState::Canceled);
     assert!(canceled.findings.is_empty());
-}
-
-async fn start_qa_fixture(
-    repo: &Repository,
-    actor: &qa::Actor,
-    context: &RegisteredContext,
-    enabled: qa::Setting,
-    request_id: &str,
-) -> (QaTurnRequest, Box<job_dispatch::DeliveryLease>) {
-    let db = repo.db();
-    assert_eq!(
-        qa::claim_replica(repo, QA_PLACEMENT, QA_WORKER, enabled.generation)
-            .await
-            .unwrap(),
-        qa::ReplicaClaim::Warm,
-    );
-    assert!(
-        qa::beat(repo, QA_PLACEMENT, QA_WORKER, enabled.generation, true)
-            .await
-            .unwrap()
-    );
-    job_dispatch::enable_pool(db, qa::POOL).await.unwrap();
-    let request = QaTurnRequest::new(
-        request_id.into(),
-        MutationContext::new(context),
-        "Is the gateway ready?".into(),
-        None,
-    )
-    .unwrap();
-    let id = qa::accepted_turn_id(actor, &request, enabled.history_generation).unwrap();
-    let at = Utc::now();
-    let evidence = qa::FrozenEvidence {
-        answer_mode: qa::AnswerMode::Model,
-        notice: None,
-        conversation: None,
-        request: QaWorkerRequest::new(
-            id.clone(),
-            id,
-            request.question.clone(),
-            vec![QaPassage::new(
-                "passage-0".into(),
-                "Gateway is ready.".into(),
-            )],
-        ),
-        sources: vec![qa::Source {
-            opaque_id: "passage-0".into(),
-            reference: ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into())
-                .unwrap(),
-            label: "Gateway".into(),
-            observed_at: at.to_rfc3339(),
-            measurement: None,
-            whole_passage: false,
-        }],
-        sampled_at_ms: at.timestamp_millis(),
-    };
-    let queued = qa::admit(
-        repo,
-        actor,
-        &request,
-        evidence,
-        qa::AdmissionMetadata {
-            subject: None,
-            observation: None,
-            related_activity: None,
-        },
-        enabled.generation,
-    )
-    .await
-    .unwrap();
-    assert_eq!(queued.state, QaTurnState::Queued);
-    let claim = job_dispatch::claim_ready(db, qa::POOL, "qa-fixture-relay", Utc::now())
-        .await
-        .unwrap()
-        .expect("model delivery");
-    let job_dispatch::DeliveryClaim::Claimed(lease) = job_dispatch::claim_delivery(
-        db,
-        &claim.envelope,
-        QA_WORKER,
-        30,
-        Utc::now(),
-        "qa-fixture-claim",
-    )
-    .await
-    .unwrap() else {
-        panic!("model delivery must be leased");
-    };
-    assert!(qa::start(repo, &lease).await.unwrap().is_some());
-    (request, lease)
 }
 
 #[tokio::test]

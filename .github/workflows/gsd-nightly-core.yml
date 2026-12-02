@@ -191,9 +191,10 @@ jobs:
           python3 scripts/fleetworks_verify.py timed --phase storage-affected -- \
             python3 scripts/agent_cargo.py test --timings --locked -p argos-osint-core \
               --no-default-features --features server,nlp,classifier,fixtures \
-              --test storage_contracts --test storage_jobs --test storage_brief --test storage_brief_publish \
+              --test storage_contracts --test storage_jobs --test storage_jobs_view --test storage_brief --test storage_brief_publish \
               --test storage_provider_pacer --test storage_provider_account --test storage_credits \
-              --test storage_actor_catalog --test storage_atlas_delete
+              --test storage_actor_catalog --test storage_atlas_delete \
+              --test storage_setup_jobs --test storage_actor_seed_execution --test storage_job_actions
       - name: Test shared Atlas provider quota reservations
         if: inputs.queue && !inputs.full
         env:

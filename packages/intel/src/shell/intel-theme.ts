@@ -35,13 +35,14 @@ export const intelColors = {
   warning: "#F1C84B",
   fab: "#121820",
 };
-/** Channel identifiers, not severity, confidence or API-health indicators. */
-export const intelMetricColors = {
-  cpu: "#24DCE3",
-  memory: "#BA77F2",
-  disk: "#35AFFF",
-  network: "#F28C65",
+export const intelHostPressureColors = {
+  normal: intelColors.success,
+  elevated: intelColors.warning,
+  critical: intelColors.danger,
+  unavailable: intelColors.muted,
 };
+/** Network throughput has no utilization ceiling. */
+export const intelNetworkThroughputColor = "#F28C65";
 export const intelKindColors = {
   actor: "#FFB347",
   claim: "#21D9EE",
@@ -58,6 +59,12 @@ export const intelKindFills = {
   inference: "rgba(180,142,255,0.14)",
   link: "rgba(255,106,150,0.14)",
   focus: intelColors.selectionSurface,
+};
+export const intelLoadingTints = {
+  search: { baseColor: "#20363D", sheenColor: "rgba(116,216,221,0.06)" },
+  article: { baseColor: "#263831", sheenColor: "rgba(146,215,177,0.06)" },
+  actor: { baseColor: "#382D26", sheenColor: "rgba(221,175,130,0.06)" },
+  dossier: { baseColor: "#2E283F", sheenColor: "rgba(182,156,224,0.06)" },
 };
 export const intelEffects = {
   accentGlow: "none",

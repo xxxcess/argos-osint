@@ -4,9 +4,10 @@ import { describe, expect, it } from "vitest";
 import { colors } from "../src";
 import {
   intelColors,
+  intelHostPressureColors,
   intelKindColors,
   intelKindFills,
-  intelMetricColors,
+  intelNetworkThroughputColor,
   intelStatus,
   topologyColors,
 } from "../../intel/src/shell/intel-theme";
@@ -227,15 +228,15 @@ describe("Fleetworks palette compositing contracts (rendered verification remain
   it("keeps labeled status, evidence and metric colors independent of the accent", () => {
     expect(intelStatus.succeeded.color).toBe(intelColors.success);
     expect(intelStatus.succeeded.color).not.toBe(intelColors.accent);
-    expect(new Set(Object.values(intelMetricColors)).size).toBe(4);
-    // The matte canvas theme assigns CPU the interactive cyan, so metric colors may equal it.
+    expect(new Set(Object.values(intelHostPressureColors)).size).toBe(4);
     for (const color of [
       colors.success,
       colors.warning,
       colors.danger,
       colors.accent2,
       ...Object.values(intelKindColors),
-      ...Object.values(intelMetricColors),
+      ...Object.values(intelHostPressureColors),
+      intelNetworkThroughputColor,
       ...Object.values(intelStatus).map((status) => status.color),
     ])
       expect(

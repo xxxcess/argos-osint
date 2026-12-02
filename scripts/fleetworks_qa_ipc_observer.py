@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -14,6 +15,7 @@ from fleetworks_local_backend_smoke import encode_frame, read_wire_frame, spawn_
 OBSERVED = {"seed_actors", "qa_turn_submit", "qa_events", "qa_cancel"}
 MAX_RECORDS = 128
 AUDIT_REQUEST_ID = 1 << 63
+MAX_STDERR_SEGMENT_BYTES = 1024 * 1024
 
 
 def finding_digest(finding):
@@ -33,7 +35,47 @@ def memory_observation(findings):
     return None
 
 
-def observe(companion, journal, args):
+def _open_private_log(path):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return os.fdopen(fd, "wb", buffering=0)
+
+
+def drain_companion_stderr(pipe, log_path, *, max_segment_bytes=MAX_STDERR_SEGMENT_BYTES):
+    """Forward companion stderr to the parent while keeping a bounded on-disk tail."""
+    written = 0
+    log_file = _open_private_log(log_path)
+    forward_open = True
+    read_chunk = pipe.read1 if hasattr(pipe, "read1") else pipe.read
+    try:
+        while True:
+            chunk = read_chunk(4096)
+            if not chunk:
+                break
+            target = getattr(sys.stderr, "buffer", None)
+            if forward_open and target is not None:
+                try:
+                    target.write(chunk)
+                    target.flush()
+                except OSError:
+                    forward_open = False
+            if written + len(chunk) > max_segment_bytes and written > 0:
+                log_file.close()
+                os.replace(log_path, log_path.with_suffix(".prev"))
+                log_file = _open_private_log(log_path)
+                written = 0
+            if len(chunk) > max_segment_bytes:
+                chunk = chunk[-max_segment_bytes:]
+            log_file.write(chunk)
+            written += len(chunk)
+    finally:
+        log_file.close()
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+
+def observe(companion, journal, args, *, stderr_log=None):
     fd_index = args.index("--ipc-fd")
     upstream = socket.socket(fileno=int(args[fd_index + 1]))
     upstream.set_inheritable(False)
@@ -44,7 +86,18 @@ def observe(companion, journal, args):
     reader_failures = []
 
     with upstream, upstream.makefile("rb") as client_reader, journal.open("x", encoding="utf-8", buffering=1) as output:
-        actual, downstream = spawn_ipc_child(command)
+        actual, downstream = spawn_ipc_child(
+            command,
+            **({"stderr": subprocess.PIPE} if stderr_log is not None else {}),
+        )
+        stderr_thread = None
+        if stderr_log is not None and actual.stderr is not None:
+            stderr_thread = threading.Thread(
+                target=drain_companion_stderr,
+                args=(actual.stderr, stderr_log),
+                daemon=True,
+            )
+            stderr_thread.start()
 
         def client_requests():
             try:
@@ -160,7 +213,16 @@ def observe(companion, journal, args):
                     actual.wait(timeout=5)
             if input_thread.ident is not None:
                 input_thread.join(timeout=5)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2)
+
+
+def parse_cli_args(argv):
+    if len(argv) >= 4 and argv[0] == "--stderr-log":
+        return Path(argv[1]), argv[2], Path(argv[3]), argv[4:]
+    return None, argv[0], Path(argv[1]), argv[2:]
 
 
 if __name__ == "__main__":
-    raise SystemExit(observe(sys.argv[1], Path(sys.argv[2]), sys.argv[3:]))
+    stderr_log, companion, journal, rest = parse_cli_args(sys.argv[1:])
+    raise SystemExit(observe(companion, journal, rest, stderr_log=stderr_log))

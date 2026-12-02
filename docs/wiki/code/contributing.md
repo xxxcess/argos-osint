@@ -4,11 +4,21 @@
 
 Detailed agent rules, loaded before editing or running checks.
 
+## Choose a verification scope
+
+Ask the user once unless they have already authorized the scope. Offer the applicable choices and confirm where builds and tests run.
+
+1. **Scoped checks and native review.** Run static checks and targeted feature tests through the affected code paths. Agree on local or GitHub CI execution and include the requested native review.
+2. **Local checks and workstation benchmark, then pause for user review.** Offer this for changes that affect the Inbox Assistant. Run scoped static and feature checks locally, then run the [packaged workstation benchmark](../../../deploy/inbox-qa.md#workstation-question-benchmark) against a matching app and verified worker pack in isolated state. Hand off the app path, benchmark report, and exact installed-app review steps. Stop for the user to test locally and provide feedback before starting any further checks.
+3. **All applicable gates through resolution.** Run the affected checks under the resource and platform rules below. Resolve implementation failures and record remaining blockers.
+
+For either scoped choice, report the executed checks and outcomes alongside any pending native, Docker, embedded, or platform evidence. Carry the selected scope and handoff into the named plan. Reuse that authorization for affected retries.
+
+When the user selects GitHub CI, push a task branch and inspect checks for its exact revision. Reserve local compilation for a requested native review that the hosted artifact cannot support.
+
 ## Build and test
 
-For Nightly GSD, use [GitHub Actions first](../../../.agents/skills/gsd/SKILL.md#github-ci-first). Apply this to scoped checks and retries as well as full gates. Use the local recipes below only for necessary host-specific evidence within the authorized scope.
-
-Before running verification tests, ask the user to choose the scope once unless it is already authorized in the session: (1) verify feature functionality through scoped checks, then hand off native review on the user's local machine, or (2) run all applicable verification checks until implementation issues are resolved. Scope (1) has three phases: static formatting/contract checks, targeted feature tests through the real affected code path, and a handoff listing exact native review steps plus any unrun Docker, embedded, installed-app or platform gates. Confirm where builds and tests run. When the user selects GitHub CI, push a task branch and inspect checks for its exact revision; do not compile locally until a requested native review requires it. Scope (2) continues through all applicable gates under the resource and platform rules below. The gate commands below describe authorized verification; they do not override this scope choice.
+For Nightly GSD, use [GitHub Actions first](../../../.agents/skills/gsd/SKILL.md#github-ci-first). Apply this to scoped checks and retries as well as full gates. Prefer building in GitHub CI over slow local full builds; if opening the app locally on this computer, pull down the CI package matching the exact host platform/architecture and replace only the changed files in the locally synced shared cache under the repository root `target/` folder. Use the local recipes below only for necessary host-specific evidence within the authorized scope.
 
 For first-pass native UI changes, review the exact-head Linux app package and inspect the Rune captures in the CI artifact. Record the visual verdict on the PR. The [visual review workflow](native-verification.md#dispatchable-ui-visual-review) supplies additional selected captures after the first pass. Record durable evidence in the affected docs or an exact-head release.
 
@@ -27,7 +37,7 @@ Rust 1.95.0 is pinned. Agents build through `python3 scripts/agent_cargo.py … 
 
 Run `cargo fmt --all -- --check` before costly Rust checks. If it fails, inspect the dirty diff, format the affected task-owned files under the existing authorization, preserve semantics and unrelated work, then rerun the check. Formatting failure must be resolved or reported; never silently waive the gate.
 
-For Fleetworks client, service, deployment or web work, start with the [scope planner](ci.md#fleetworksyml--scoped-branch-checks). `local` runs the selected host-native iteration checks and includes working-tree paths. Native client contract and workstation unit tests need no datastore. Run the selected hosted checks for platform, server and packaged evidence. Use the embedded gate for affected compatibility and embedded-storage behavior.
+For Fleetworks client, service, deployment or web work, start with the [scope planner](ci.md#fleetworksyml--scoped-branch-checks). `local` runs the selected host-native iteration checks and includes working-tree paths. Native client contract and workstation unit tests need no datastore. Run the selected hosted checks for platform, server and packaged evidence within the authorized scope. Use the embedded gate when verification reaches affected compatibility and embedded-storage behavior.
 
 <a id="development-loops-local-cli-and-docker"></a>
 
@@ -52,12 +62,15 @@ Fleetworks has a Rune macOS and Linux x86_64 client, an Embedded companion, a Di
 ```sh
 python3 scripts/fleetworks_verify.py platform --format json
 python3 scripts/agent_cargo.py test --locked -p fleetworks-desktop -p fleetworks-workstation -p fleetworks-contracts
-python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
 Use [selected native verification](native-verification.md) for affected Runtime/PNG/tree/script evidence. The helper streams Cargo progress/diagnostics and stage markers live on stderr, then packages/validates and prints the `.app` path and result metadata. Only `--open` opens the validated app; an already running app is preserved. Native build/fixture commands do not provision a backend. Installed-app, minimum-OS and platform validation stay separate from fixture generation.
 
-**2. Runtime image loop (service changes).** Service roles run from the `runtime` image, so a host build alone does not change them. Run the single helper command to auto-initialize `native-local` if missing, rebuild the backend service images, redeploy the Docker Compose containers, and trigger `fleetworks_candidate.py build-native --target host --profile debug --open` on supported macOS (`x86_64-apple-darwin` or `aarch64-apple-darwin`) and Linux x86_64 (`x86_64-unknown-linux-gnu`) hosts (pass `--backend-only` or run on unsupported architectures such as Linux ARM64 to skip the native build):
+For a macOS build and restart with Embedded, use Quick Start with `--start-embedded`. Select `nightly`, a PR head, or a commit for an isolated source build. Pass `--source-dir .` to include compatible edits from your development checkout. Quick Start uses the main repository checkout’s `target/` across source selections. It verifies the revision-matching Assistant pack with Embedded smoke evidence before compiling and replaces a matching running app after the new bundle is ready. A desktop-only refresh can retain the verified CI companion and worker. [Quick Start flags and profile](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+
+**2. Runtime image loop (service changes).** Service roles run from the `runtime` image, so a host build alone does not change them. Run the single helper command to auto-initialize `native-local` if missing, rebuild the backend service images, redeploy the Docker Compose containers, and trigger `fleetworks_candidate.py build-native --target host --profile debug --without-companion --open` on supported macOS (`x86_64-apple-darwin` or `aarch64-apple-darwin`) and Linux x86_64 (`x86_64-unknown-linux-gnu`) hosts (pass `--backend-only` or run on unsupported architectures such as Linux ARM64 to skip the native build):
 
 ```sh
 python3 deploy/native_review.py up
@@ -161,20 +174,21 @@ In RustRover, use the **Test fleetworks-desktop** run configuration (`.idea/runC
 
 ```sh
 cargo check --manifest-path services/api-host/Cargo.toml
-python3 scripts/fleetworks_candidate.py build-native --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
-**Workspace-wide backend tests.** For an affected embedded contract, keep the workspace's compatibility features `embedded,nlp,classifier`:
+**Workspace-wide backend tests.** `argos-osint-core` has `default = []`, so crate-scoped embedded storage checks require `--features embedded` (running `cargo test -p argos-osint-core` without `--features embedded` compiles zero storage tests — always verify non-zero executed tests). Note that `fleetworks-jobs` unconditionally links C++ RocksDB (`surrealdb-rocksdb`), which is expensive to compile on small/2-vCPU hosts; prefer hosted GitHub CI per [Nightly GSD](../../../.agents/skills/gsd/SKILL.md#github-ci-first) for backend and storage builds when local CPU/RAM is constrained (leaving only the desktop crates RocksDB-free). Before pushing, run `clippy --all-targets -- -D warnings` on affected crates (also scheduled for desktop crates by `python3 scripts/fleetworks_verify.py local`). For an affected embedded contract, keep the workspace's compatibility features `embedded,nlp,classifier`:
 
 ```sh
-python3 scripts/agent_cargo.py check --locked -p argos-osint-core
+python3 scripts/agent_cargo.py check --locked -p argos-osint-core --features embedded
 python3 scripts/agent_cargo.py clippy --workspace --all-targets --locked -- -D warnings
 ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
-  python3 scripts/agent_cargo.py test --locked --workspace \
-  --test storage_jobs <filter> -- --nocapture
+  python3 scripts/agent_cargo.py test --locked -p argos-osint-core \
+  --features embedded --test storage_jobs <filter> -- --nocapture
 ```
 
-Use `--lib`, `--bin <bin>` or `--test <name>` for the relevant target. Preserve activating targets when matching workspace features. Confirm that tests ran. `python3 scripts/test_surreal.py --mode embedded --no-fail-fast` runs required embedded contracts. Native, API and administrative process checks follow the affected contract in [CI](ci.md).
+Use `--lib`, `--bin <bin>` or `--test <name>` for the relevant target (or `--workspace` when matching full compatibility features). Preserve activating targets when matching workspace features and confirm non-zero tests executed. `python3 scripts/test_surreal.py --mode embedded --no-fail-fast` runs required embedded contracts. Native, API and administrative process checks follow the affected contract in [CI](ci.md).
 
 Future smaller gateway test lanes or reduced-debug profiles remain unvalidated follow-ups. Plan profile/feature changes separately, budget a fresh build and rerun affected checks.
 
@@ -207,9 +221,9 @@ Pull requests into `dev`, `nightly` and `main` run affected Linux x86_64 app and
 
 - Fleetworks uses a workspace-specific network datastore. See [direct backend deployment](../../../deploy/README.md).
 - Network service builds use `--no-default-features --features server,nlp,classifier`.
-- The compatibility build and embedded storage contracts use `embedded,nlp,classifier`.
-- Domain storage uses SurrealDB. Only `fleetworks-jobs` may directly depend on SQLite (`rusqlite`); CI enforces that boundary and rejects LanceDB.
-- Storage tests pick their mode from `ARGOS_SURREAL_MODE` and skip without it (and without `ARGOS_SURREAL_BIN`); run them via `test_surreal.py`.
+- The compatibility build and embedded storage contracts use `embedded,nlp,classifier` (crate-scoped `argos-osint-core` storage checks require `--features embedded` because its `default = []`).
+- Domain storage uses SurrealDB. Only `fleetworks-jobs` may directly depend on SQLite (`rusqlite`), and `fleetworks-jobs` unconditionally links `surrealdb-rocksdb` (incurring C++ RocksDB build cost across backend crates on small/2-vCPU hosts); CI enforces the SQLite boundary and rejects LanceDB.
+- Storage tests pick their mode from `ARGOS_SURREAL_MODE` and skip without it (and without `ARGOS_SURREAL_BIN`); run them via `test_surreal.py` or with `ARGOS_SURREAL_REQUIRED=1` and verify non-zero executed tests.
 
 
 ## Classifier dataset resolution order
@@ -220,7 +234,7 @@ The seed corpus resolution order for the classifier is:
 2. `ARGOS_CLASSIFIER_CSV` environment variable — **authoritative**: an invalid or missing env selection is an error, never a silent fallback to the next candidate
 3. Saved Profile `[data_paths].article_csv` — relative to `ARGOS_HOME`; a missing saved selection is an error.
 4. Repo `dataset/` (**singular** directory) — the resolver looks for `dataset/argos_atlas_strategic_domains_v2.csv` **inside it**.
-5. Repo `datasets/` (**plural** directory, the customer's directory) — the default seed CSV is `datasets/argos_atlas_strategic_domains_v2.csv`; 1,020 distinct synthetic scenarios with Train/Calibration/Development/Test partitions. The original unversioned CSV remains the frozen v1 fixture and is selectable explicitly. The seed corpus is **synthetic development material** and is never ingested into live Atlas/Brain evidence. Do not mix with `datasets/argos_actors.csv` or the old seven-topic corpus
+5. Repo `datasets/` (**plural** directory, the customer's directory) — the default seed CSV is `datasets/argos_atlas_strategic_domains_v2.csv`, with 1,020 distinct synthetic scenarios in the Train, Calibration, Development, and Test partitions. A separately retained v1 CSV can be selected explicitly. The seed corpus is **synthetic development material** for classifier evaluation. Keep it separate from live Atlas/Brain evidence, `datasets/argos_actors.csv`, and the old seven-topic corpus.
 6. `<ARGOS_HOME>/dataset/` (runtime default)
 
 **Rust dataset resolver (unit U4) rules:**

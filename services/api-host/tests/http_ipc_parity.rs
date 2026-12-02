@@ -31,7 +31,11 @@ mod tests {
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::io::Read;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,18 +64,21 @@ use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::ChatTurnAck;
 use fleetworks_contracts::chat::QaCancelRequest;
-use fleetworks_contracts::chat::QaDecisionAvailabilityReason;
 use fleetworks_contracts::chat::QaDecisionPreference;
+use fleetworks_contracts::chat::QaDeleteThreadRequest;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaGeneratorPreference;
+use fleetworks_contracts::chat::QaOpenThreadRequest;
 use fleetworks_contracts::chat::QaPhase;
 use fleetworks_contracts::chat::QaRelatedActivity;
 use fleetworks_contracts::chat::QaRelatedActivityRequest;
 use fleetworks_contracts::chat::QaRelationshipReason;
 use fleetworks_contracts::chat::QaSettingsUpdate;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurnRequest;
-use fleetworks_contracts::chat::QaTurnState;
 use fleetworks_contracts::chat::CHAT_TURNS_PATH;
+use fleetworks_contracts::chat::QA_GPT2_GENERATORS_FEATURE;
+use fleetworks_contracts::chat::QA_HISTORY_FEATURE;
 use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
 use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
 use fleetworks_contracts::classifier_activation::ActivationRequest;
@@ -124,8 +131,11 @@ use fleetworks_contracts::ATLAS_CYCLES_PATH;
 use fleetworks_contracts::CAPABILITIES_PATH;
 use fleetworks_contracts::JOBS_PATH;
 use fleetworks_contracts::JOB_CANCEL_PATH;
+use fleetworks_contracts::JOB_DELETE_PATH;
 use fleetworks_contracts::JOB_DETAIL_PATH;
+use fleetworks_contracts::JOB_RESUME_PATH;
 use fleetworks_contracts::JOB_RETRY_PATH;
+use fleetworks_contracts::JOB_STOP_PATH;
 use fleetworks_contracts::TOOL_RESULT_PATH;
 use fleetworks_contracts::TOOL_RUN_PATH;
 use fleetworks_search_index::config::LocalEngineConfig;
@@ -527,6 +537,9 @@ impl HttpHarness {
             Permission::ReadWorkstationActivity,
             Permission::RetryJob,
             Permission::CancelJob,
+            Permission::StopJob,
+            Permission::ResumeJob,
+            Permission::DeleteJob,
         ]);
         let credential = ScopedCredential::new(
             "parity-http-native-cred".to_owned(),
@@ -625,6 +638,60 @@ struct SharedFlowResult {
     canonical_actor_id: String,
 }
 
+async fn delete_finished_seed(
+    client: &Client,
+    result: &SharedFlowResult,
+    transport: &str,
+    report: &mut ParityReport,
+) {
+    let query = [("id", result.seed_job_id.as_str())];
+    let before: serde_json::Value = client
+        .get_with_query(JOB_DETAIL_PATH, &query)
+        .await
+        .expect("finished seed detail");
+    assert_eq!(before["job"]["can_delete"], true, "{transport}: {before}");
+    let input = json!({
+        "id": result.seed_job_id,
+        "request_id": format!("parity-delete-finished-{transport}"),
+    });
+    let receipt: serde_json::Value = client
+        .post(JOB_DELETE_PATH, &input)
+        .await
+        .expect("delete the isolated finished seed and logs");
+    assert_eq!(receipt["done"], true);
+    assert_eq!(receipt["receipt"]["state"], "deleted");
+    assert_eq!(receipt["receipt"]["job_id"], result.seed_job_id);
+    assert_eq!(
+        client
+            .post::<serde_json::Value>(JOB_DELETE_PATH, &input)
+            .await
+            .unwrap(),
+        receipt,
+        "{transport}: Delete returns its original receipt after removal"
+    );
+    assert_eq!(
+        client
+            .get_with_query::<serde_json::Value>(JOB_DETAIL_PATH, &query)
+            .await
+            .unwrap_err(),
+        ClientError::Status(404)
+    );
+    let readiness = client
+        .workstation_readiness()
+        .await
+        .expect("post-delete readiness");
+    assert!(readiness.checks.iter().any(|check| {
+        check.id == ReadinessCheckId::ActorCatalog && check.state == ReadinessState::Ready
+    }));
+    let summary =
+        "Finished job disappears, deletion receipt replays, and Actor Catalog stays ready";
+    if transport == "http" {
+        report.record_http("job_delete", "live_parity", summary);
+    } else {
+        report.record_ipc("job_delete", "live_parity", summary);
+    }
+}
+
 async fn run_shared_flow(
     base_client: &Client,
     unauthenticated_http_client: Option<&Client>,
@@ -661,6 +728,13 @@ async fn run_shared_flow(
     assert!(caps.features.iter().any(|f| f == "workstation-readiness"));
     let local = transport == "ipc";
     assert_eq!(caps.features.iter().any(|f| f == "inbox-qa-v2"), local);
+    assert_eq!(caps.features.iter().any(|f| f == QA_HISTORY_FEATURE), local);
+    assert_eq!(
+        caps.features
+            .iter()
+            .any(|f| f == QA_GPT2_GENERATORS_FEATURE),
+        local,
+    );
     assert!(caps.features.iter().any(|f| f == "jobs"));
     assert!(caps.features.iter().any(|f| f == "logs"));
     let local_nlp = local && cfg!(feature = "nlp");
@@ -1000,6 +1074,23 @@ async fn run_shared_flow(
         )
         .await
         .expect("upload actor catalog dataset");
+    let bad_sha256 = "0".repeat(64);
+    let bad_csv_file = tokio::fs::File::open(csv_path)
+        .await
+        .expect("open fixture csv for cancel check");
+    assert_eq!(
+        client
+            .upload_dataset(
+                DatasetKind::ActorCatalog,
+                &bad_sha256,
+                bad_csv_file,
+                csv_bytes.len() as u64,
+            )
+            .await
+            .unwrap_err(),
+        ClientError::Status(422),
+        "{transport}: digest mismatch must fail with 422 and clean up partial upload"
+    );
     record(
         &mut *report,
         "dataset_upload_start",
@@ -1017,6 +1108,12 @@ async fn run_shared_flow(
         "dataset_upload_finish",
         "live_parity",
         "dataset upload commit and SHA-256 verification parity",
+    );
+    record(
+        &mut *report,
+        "dataset_upload_cancel",
+        "live_parity",
+        "failed/aborted dataset upload cleanup and IPC cancel parity",
     );
 
     let datasets: serde_json::Value = client
@@ -1242,6 +1339,25 @@ async fn run_shared_flow(
         "actor detail parity",
     );
 
+    let browse: fleetworks_contracts::search::ActorBrowsePage = client
+        .get_with_query(
+            fleetworks_contracts::search::ACTOR_BROWSE_PATH,
+            &fleetworks_contracts::search::ActorBrowseQuery::new(None, 25).expect("browse query"),
+        )
+        .await
+        .expect("browse actor catalog");
+    assert!(browse
+        .rows
+        .iter()
+        .any(|actor| actor.actor_id == canonical_actor_id));
+    assert!(browse.rows.len() <= 25);
+    record(
+        &mut *report,
+        "actors_browse",
+        "live_parity",
+        "bounded canonical actor catalog page on both transports",
+    );
+
     let readiness: WorkstationReadiness = client
         .workstation_readiness()
         .await
@@ -1257,6 +1373,25 @@ async fn run_shared_flow(
     }));
     if local {
         assert!(readiness.atlas_preflight.is_none());
+    }
+    for id in [
+        ReadinessCheckId::Jobs,
+        ReadinessCheckId::Brain,
+        ReadinessCheckId::Control,
+        ReadinessCheckId::Classifier,
+        ReadinessCheckId::ClassifierInference,
+    ] {
+        let check = readiness
+            .checks
+            .iter()
+            .find(|check| check.id == id)
+            .expect("backend-specific readiness check");
+        if local {
+            assert_eq!(check.state, ReadinessState::NotApplicable, "{id}");
+            assert_eq!(check.reason_code, "distributed_service_only", "{id}");
+        } else {
+            assert_ne!(check.state, ReadinessState::NotApplicable, "{id}");
+        }
     }
 
     assert!(readiness
@@ -1457,6 +1592,18 @@ async fn run_shared_flow(
             .expect("valid readiness source"),
     )
     .expect("valid triage lookup");
+    let delete_thread = |expected_updated_at| {
+        QaDeleteThreadRequest::new(
+            qa_context.clone(),
+            QaThreadScope::Source {
+                source: related.source.clone(),
+            },
+            expected_updated_at,
+        )
+        .expect("valid source thread deletion")
+    };
+    let open_thread = QaOpenThreadRequest::new(related.source.clone())
+        .expect("valid readiness thread open request");
     assert_eq!(
         caps.features
             .iter()
@@ -1476,11 +1623,13 @@ async fn run_shared_flow(
         assert!(qa_settings.can_manage);
         assert_eq!(
             qa_settings.generator.unwrap().preference,
-            QaGeneratorPreference::Automatic
+            QaGeneratorPreference::Gpt2Small,
+            "A fresh Embedded registration uses the default GPT-2 Small preference"
         );
-        assert_eq!(
-            qa_settings.decision.unwrap().preference,
-            QaDecisionPreference::RulesOnly
+        assert!(
+            qa_settings.decision.is_none()
+                && qa_settings.supports_next_routes
+                && qa_settings.supports_threads
         );
         assert_eq!(
             client
@@ -1497,6 +1646,25 @@ async fn run_shared_flow(
                 .is_none(),
             "A fresh Embedded registration has no accepted Assistant exchange",
         );
+        assert!(client
+            .qa_history()
+            .await
+            .expect("history while Off")
+            .is_empty());
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("threads while Off")
+            .is_empty());
+        assert!(client
+            .qa_thread_history(&QaThreadScope::General)
+            .await
+            .expect("general thread history while Off")
+            .is_empty());
+        assert_eq!(
+            client.open_qa_thread(&open_thread).await.unwrap_err(),
+            ClientError::Status(503),
+        );
         assert_eq!(
             client
                 .update_qa_settings(&QaSettingsUpdate::new(
@@ -1512,6 +1680,14 @@ async fn run_shared_flow(
             client.submit_qa_turn(&qa_turn).await.unwrap_err(),
             ClientError::Status(503),
         );
+        assert_eq!(
+            client
+                .delete_qa_thread(&delete_thread(1))
+                .await
+                .unwrap_err(),
+            ClientError::Status(503),
+            "Embedded Assistant is Off",
+        );
         let enabled = client
             .update_qa_settings(&QaSettingsUpdate::new(
                 qa_context.clone(),
@@ -1521,6 +1697,36 @@ async fn run_shared_flow(
             .await
             .expect("enable Embedded Assistant without a pack");
         assert_ne!(enabled.phase, QaPhase::Ready);
+        let opened_thread = client
+            .open_qa_thread(&open_thread)
+            .await
+            .expect("open readiness thread while enabled");
+        assert_eq!(opened_thread.scope.source(), Some(&related.source));
+        let threads = client
+            .qa_threads()
+            .await
+            .expect("list saved threads after open");
+        assert!(
+            threads
+                .iter()
+                .any(|thread| thread.scope == opened_thread.scope),
+            "opened readiness thread must be listed by qa_threads"
+        );
+        assert!(client
+            .qa_thread_history(&opened_thread.scope)
+            .await
+            .expect("thread history for newly opened thread")
+            .is_empty());
+        client
+            .delete_qa_thread(&delete_thread(opened_thread.updated_at))
+            .await
+            .expect("delete the confirmed source thread without a model");
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("list source threads after deletion")
+            .iter()
+            .all(|thread| thread.scope != opened_thread.scope));
         let lookup = client
             .qa_related_activity(&related)
             .await
@@ -1538,24 +1744,24 @@ async fn run_shared_flow(
                 .is_none(),
             "inline triage must not create a transcript"
         );
-        let count = QaTurnRequest::new(
-            format!("parity-failed-count-{transport}"),
-            qa_context.clone(),
-            "How many jobs failed?".into(),
-            None,
-        )
-        .expect("valid scoped count question");
-        let answered = client.submit_qa_turn(&count).await.expect("direct answer");
-        assert_eq!(answered.state, QaTurnState::Answered);
-        assert_eq!(answered.findings.len(), 1);
-        assert_eq!(answered.findings[0].source.kind, ChatSourceKind::JobCount);
-        let usage = answered.context.expect("direct answer context usage");
-        assert_eq!(usage.model_windows, 0);
-        assert_eq!(usage.peak_input_tokens, 0);
-        assert_eq!(
-            client.submit_qa_turn(&count).await.expect("direct replay"),
-            answered
-        );
+        for (suffix, question) in [
+            ("failed-count", "How many jobs failed?"),
+            ("running-list", "What jobs are running?"),
+            ("recall", "What did I ask?"),
+        ] {
+            let request = QaTurnRequest::new(
+                format!("parity-{suffix}-{transport}"),
+                qa_context.clone(),
+                question.into(),
+                None,
+            )
+            .expect("valid Assistant question");
+            assert_eq!(
+                client.submit_qa_turn(&request).await.unwrap_err(),
+                ClientError::Status(503),
+                "No generator is running for {question}",
+            );
+        }
 
         let job = ChatSourceReference::new(ChatSourceKind::Job, seed_receipt.job_id.clone())
             .expect("private seed job reference");
@@ -1568,79 +1774,43 @@ async fn run_shared_flow(
             QaRelatedActivity::Found { target, .. }
                 if target.kind == ChatSourceKind::Readiness && target.id == "actor_catalog"
         ));
-        assert_eq!(
-            client.latest_qa_turn().await.expect("read latest QA"),
-            Some(answered)
-        );
         let explain = QaTurnRequest::new(
             format!("parity-explain-job-{transport}"),
             qa_context.clone(),
             "What happened?".into(),
-            Some(job.clone()),
+            Some(job),
         )
         .expect("selected job question");
-        let explanation = client
-            .submit_qa_turn(&explain)
-            .await
-            .expect("direct job explanation");
-        assert_eq!(explanation.state, QaTurnState::Answered);
-        assert_eq!(explanation.findings[0].source, job);
-        assert_eq!(explanation.related_activity, Some(related_job));
-        let follow_up = QaTurnRequest::new(
-            format!("parity-follow-job-{transport}"),
-            qa_context.clone(),
-            "What about now?".into(),
-            None,
-        )
-        .expect("follow-up after focus was cleared");
-        let refreshed = client
-            .submit_qa_turn(&follow_up)
-            .await
-            .expect("new observation for the retained subject");
-        assert_eq!(refreshed.state, QaTurnState::Answered);
-        assert_eq!(refreshed.question, follow_up.question);
-        assert_eq!(refreshed.findings[0].source, job);
-        assert!(refreshed.findings[0].observed_at > explanation.findings[0].observed_at);
-        assert_eq!(refreshed.findings.len(), 2);
-        assert_eq!(refreshed.findings[1].source, job);
-        assert_eq!(refreshed.findings[1].label, "Previous observation");
         assert_eq!(
-            refreshed.findings[1].observed_at,
-            explanation.findings[0].observed_at,
+            client.submit_qa_turn(&explain).await.unwrap_err(),
+            ClientError::Status(503),
         );
+        assert!(client
+            .latest_qa_turn()
+            .await
+            .expect("read latest QA")
+            .is_none());
+        assert!(client.qa_history().await.expect("read history").is_empty());
 
-        let julia_update = QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
-            .with_decision_preference(QaDecisionPreference::Julia1Q8);
-        let julia = client
-            .update_qa_settings(&julia_update)
-            .await
-            .expect("retain Julia preference without an eligible pack");
-        let decision = julia.decision.unwrap();
-        assert_eq!(decision.preference, QaDecisionPreference::Julia1Q8);
-        assert_eq!(decision.effective, QaDecisionPreference::RulesOnly);
-        assert_eq!(
-            decision.reason,
-            Some(QaDecisionAvailabilityReason::AwaitingQualification)
-        );
-        assert_eq!(
-            julia.generation, enabled.generation,
-            "decision save keeps FLAN warm"
-        );
-        assert_eq!(
-            client.update_qa_settings(&julia_update).await.unwrap_err(),
-            ClientError::Status(409),
-        );
-        let same = client
-            .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), julia.revision)
-                    .with_decision_preference(QaDecisionPreference::Julia1Q8),
-            )
-            .await
-            .expect("save unchanged authoritative preference");
-        assert_eq!(same.revision, julia.revision);
+        for obsolete in [
+            QaDecisionPreference::Julia1Q8,
+            QaDecisionPreference::VllmD3EdgeQ8,
+            QaDecisionPreference::RulesOnly,
+        ] {
+            let unchanged = client
+                .update_qa_settings(
+                    &QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
+                        .with_decision_preference(obsolete),
+                )
+                .await
+                .expect("accept the obsolete preference shape");
+            assert!(unchanged.decision.is_none());
+            assert_eq!(unchanged.generation, enabled.generation);
+            assert_eq!(unchanged.revision, enabled.revision);
+        }
         let small = client
             .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), same.revision)
+                &QaSettingsUpdate::preferences(qa_context.clone(), enabled.revision)
                     .with_generator_preference(QaGeneratorPreference::FlanT5Small),
             )
             .await
@@ -1649,28 +1819,42 @@ async fn run_shared_flow(
             small.generator.unwrap().preference,
             QaGeneratorPreference::FlanT5Small
         );
+        assert!(small.decision.is_none());
+        assert!(small.generation > enabled.generation);
+        assert!(client
+            .qa_history()
+            .await
+            .expect("read history after generator switch")
+            .is_empty());
         assert_eq!(
-            small.decision.unwrap().preference,
-            QaDecisionPreference::Julia1Q8
+            client.submit_qa_turn(&explain).await.unwrap_err(),
+            ClientError::Status(503),
         );
-        assert!(small.generation > same.generation);
-        assert_eq!(
-            client
-                .latest_qa_turn()
+        let mut previous = small;
+        for preference in [
+            QaGeneratorPreference::Gpt2Small,
+            QaGeneratorPreference::Gpt2Medium,
+        ] {
+            let saved = client
+                .update_qa_settings(
+                    &QaSettingsUpdate::preferences(qa_context.clone(), previous.revision)
+                        .with_generator_preference(preference),
+                )
                 .await
-                .expect("history after generator switch"),
-            Some(refreshed)
-        );
-        assert_eq!(
-            client
-                .submit_qa_turn(&explain)
+                .expect("save explicit GPT-2 generator");
+            assert_eq!(saved.generator.unwrap().preference, preference);
+            assert_eq!(saved.decision, previous.decision);
+            assert!(saved.generation > previous.generation);
+            let fetched = client
+                .qa_settings()
                 .await
-                .expect("replay after generator switch"),
-            explanation
-        );
+                .expect("read saved GPT-2 generator");
+            assert_eq!(fetched.generator.unwrap().preference, preference);
+            previous = saved;
+        }
         let base = client
             .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), small.revision)
+                &QaSettingsUpdate::preferences(qa_context.clone(), previous.revision)
                     .with_generator_preference(QaGeneratorPreference::FlanT5Base),
             )
             .await
@@ -1679,26 +1863,11 @@ async fn run_shared_flow(
             base.generator.unwrap().preference,
             QaGeneratorPreference::FlanT5Base
         );
-        assert!(base.generation > small.generation);
-        let edge = client
-            .update_qa_settings(
-                &QaSettingsUpdate::preferences(qa_context.clone(), base.revision)
-                    .with_decision_preference(QaDecisionPreference::VllmD3EdgeQ8),
-            )
-            .await
-            .expect("retain d3-edge preference without an eligible pack");
-        let decision = edge.decision.unwrap();
-        assert_eq!(decision.preference, QaDecisionPreference::VllmD3EdgeQ8);
-        assert_eq!(decision.effective, QaDecisionPreference::RulesOnly);
-        assert_eq!(
-            decision.reason,
-            Some(QaDecisionAvailabilityReason::AwaitingQualification)
-        );
-        assert_eq!(edge.generation, base.generation);
+        assert!(base.generation > previous.generation);
         let off = client
             .update_qa_settings(&QaSettingsUpdate::new(
                 qa_context.clone(),
-                edge.revision,
+                base.revision,
                 false,
             ))
             .await
@@ -1708,10 +1877,22 @@ async fn run_shared_flow(
             off.generator.unwrap().preference,
             QaGeneratorPreference::FlanT5Base
         );
-        assert_eq!(
-            off.decision.unwrap().preference,
-            QaDecisionPreference::VllmD3EdgeQ8
-        );
+        assert!(off.decision.is_none());
+        assert!(client
+            .qa_history()
+            .await
+            .expect("history after Off")
+            .is_empty());
+        assert!(client
+            .qa_threads()
+            .await
+            .expect("threads after Off")
+            .is_empty());
+        assert!(client
+            .qa_thread_history(&QaThreadScope::General)
+            .await
+            .expect("general thread history after Off")
+            .is_empty());
     } else {
         let missing = ClientError::Status(404);
         assert_eq!(client.qa_settings().await.unwrap_err(), missing);
@@ -1720,6 +1901,19 @@ async fn run_shared_flow(
             missing
         );
         assert_eq!(client.latest_qa_turn().await.unwrap_err(), missing);
+        assert_eq!(client.qa_history().await.unwrap_err(), missing);
+        assert_eq!(client.qa_threads().await.unwrap_err(), missing);
+        assert_eq!(
+            client.open_qa_thread(&open_thread).await.unwrap_err(),
+            missing
+        );
+        assert_eq!(
+            client
+                .qa_thread_history(&QaThreadScope::General)
+                .await
+                .unwrap_err(),
+            missing
+        );
         assert_eq!(
             client
                 .update_qa_settings(&QaSettingsUpdate::new(qa_context.clone(), 0, true))
@@ -1728,6 +1922,13 @@ async fn run_shared_flow(
             missing,
         );
         assert_eq!(client.submit_qa_turn(&qa_turn).await.unwrap_err(), missing);
+        assert_eq!(
+            client
+                .delete_qa_thread(&delete_thread(1))
+                .await
+                .unwrap_err(),
+            missing,
+        );
     }
     let missing_turn_id = "missing-parity-turn";
     assert_eq!(
@@ -1753,6 +1954,11 @@ async fn run_shared_flow(
         "qa_turn_submit",
         "qa_related_activity",
         "qa_latest",
+        "qa_history",
+        "qa_threads",
+        "qa_open_thread",
+        "qa_thread_history",
+        "qa_delete_thread",
         "qa_events",
         "qa_cancel",
     ] {
@@ -1786,35 +1992,49 @@ async fn run_shared_flow(
         "id": "missing-job-1",
         "request_id": format!("parity-job-act-{transport}"),
     });
-    assert_eq!(
-        client
-            .post::<serde_json::Value>(JOB_RETRY_PATH, &missing_job_action)
-            .await
-            .unwrap_err(),
-        ClientError::Status(404),
-        "{transport}: missing job_retry returns 404"
-    );
-    record(
-        &mut *report,
-        "job_retry",
-        "live_parity",
-        "missing job_retry 404 parity",
-    );
-
-    assert_eq!(
-        client
-            .post::<serde_json::Value>(JOB_CANCEL_PATH, &missing_job_action)
-            .await
-            .unwrap_err(),
-        ClientError::Status(404),
-        "{transport}: missing job_cancel returns 404"
-    );
-    record(
-        &mut *report,
-        "job_cancel",
-        "live_parity",
-        "missing job_cancel 404 parity",
-    );
+    for (path, operation) in [
+        (JOB_RETRY_PATH, "job_retry"),
+        (JOB_CANCEL_PATH, "job_cancel"),
+        (JOB_STOP_PATH, "job_stop"),
+        (JOB_RESUME_PATH, "job_resume"),
+        (JOB_DELETE_PATH, "job_delete"),
+    ] {
+        assert_eq!(
+            client
+                .post::<serde_json::Value>(path, &missing_job_action)
+                .await
+                .unwrap_err(),
+            ClientError::Status(404),
+            "{transport}: {operation} on an absent job returns 404"
+        );
+        if matches!(path, JOB_RETRY_PATH | JOB_CANCEL_PATH) {
+            record(
+                &mut *report,
+                operation,
+                "live_parity",
+                "Absent job returns 404",
+            );
+        }
+    }
+    for (path, operation) in [(JOB_STOP_PATH, "job_stop"), (JOB_RESUME_PATH, "job_resume")] {
+        assert_eq!(
+            client
+                .post::<serde_json::Value>(
+                    path,
+                    &json!({"id":seed_receipt.job_id,"request_id":format!("parity-{operation}-finished-{transport}")})
+                )
+                .await
+                .unwrap_err(),
+            ClientError::Status(409),
+            "{transport}: {operation} conflicts with a completed job"
+        );
+        record(
+            &mut *report,
+            operation,
+            "live_parity",
+            "Absent job returns 404. A completed job returns 409.",
+        );
+    }
 
     // Both transports retire Natural writes and retain protected historical reads.
     let candidate = CandidateIdentity::new(
@@ -2035,6 +2255,15 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
             .is_some_and(|obs| obs.status == "complete"),
         "durable setup_jobs seed observation must persist in embedded SurrealDB"
     );
+    let registered_http_client = http_client
+        .with_registered_context(&http_res.registered_context)
+        .expect("bind HTTP delete to the original registration");
+    delete_finished_seed(&registered_http_client, &http_res, "http", &mut report).await;
+    let context_db = Path::new("context").join("workstation-context.sqlite3");
+    assert!(
+        !http.root.join(&context_db).exists(),
+        "the HTTP backend does not own an Embedded observation journal"
+    );
     http.shutdown().await;
 
     // 2. Run exact same shared scenario suite against compiled `argos-api-host --role local-ipc`.
@@ -2067,6 +2296,8 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
             "qa_turn_submit",
             "qa_related_activity",
             "qa_latest",
+            "qa_history",
+            "qa_delete_thread",
             "qa_events",
             "qa_cancel",
         ]
@@ -2087,6 +2318,19 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         .await
         .expect("IPC graceful shutdown ack");
     assert!(shutdown_ack.checkpointed);
+
+    #[cfg(unix)]
+    let journal_identity = {
+        let path = ipc_root.join(&context_db);
+        let mut file = std::fs::File::open(path).expect("Embedded workstation observation journal");
+        let mut signature = [0; 16];
+        file.read_exact(&mut signature)
+            .expect("journal SQLite header");
+        assert_eq!(&signature, b"SQLite format 3\0");
+        let metadata = file.metadata().expect("journal metadata");
+        assert_eq!(metadata.mode() & 0o077, 0, "journal is owner-only");
+        (metadata.dev(), metadata.ino())
+    };
 
     // Check protocol mismatch intentional exception on fresh non-destructive handshake probe.
     let mismatch_dir = create_private_dir("fleetworks-ipc-mismatch");
@@ -2111,6 +2355,12 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         .with_registered_context(&ipc_res.registered_context)
         .expect("attach saved registered context after restart");
 
+    #[cfg(unix)]
+    {
+        let metadata = std::fs::metadata(ipc_root.join(&context_db)).expect("reopened journal");
+        assert_eq!((metadata.dev(), metadata.ino()), journal_identity);
+    }
+
     let restarted_qa = ipc_client2
         .qa_settings()
         .await
@@ -2120,10 +2370,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         restarted_qa.generator.unwrap().preference,
         QaGeneratorPreference::FlanT5Base
     );
-    assert_eq!(
-        restarted_qa.decision.unwrap().preference,
-        QaDecisionPreference::VllmD3EdgeQ8
-    );
+    assert!(restarted_qa.decision.is_none());
 
     let restarted_readiness = ipc_client2
         .workstation_readiness()
@@ -2188,6 +2435,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         http_res.canonical_actor_id, ipc_res.canonical_actor_id,
         "HTTP and IPC must derive identical deterministic canonical actor IDs for the same CSV input"
     );
+    delete_finished_seed(&ipc_client2, &ipc_res, "ipc", &mut report).await;
 
     // Record executable intentional-exception scenarios.
     report.record_exception(IntentionalExceptionRecord {

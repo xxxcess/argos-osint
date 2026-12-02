@@ -40,7 +40,7 @@ The native Models page reads and saves the selected backend's configured role de
 
 | Boundary | Owner and rule |
 | --- | --- |
-| Native controls | Model Assignments edits configured keys/routes; Tools is cards/key modal; no Profile, manual execution or portable configuration screen. [Control allowlist](native-design-system.md) |
+| Native controls | Roles edits model-provider settings and routes. Tools shows the tool catalog, and Vault edits tool-provider keys. Profile, manual execution, and portable configuration are operator workflows. [Control allowlist](native-design-system.md) |
 | Workstation identity | Contract 2 uses authenticated scope + installation marker; opaque workstation ID is Connect ID, IP is optional metadata. New requests have no workspace narrowing. [Registry](../../diagrams/connect-registry.html) |
 | Historical authority | Atomic migration keeps IDs/mappings/origins, fences legacy admission and revokes old sessions. Original request/context is recovered read-only; no replacement submission. [Connections](native-connections.md) |
 | Local settings | Origin-bound Keychain references and durable pairing recovery, not token bytes. URL-only setup creates no default child; preserved folders/journals are historical. [Identity](native-workspaces.md) |
@@ -217,7 +217,7 @@ The existing [native verifier](../../../scripts/fleetworks_verify.py) selects an
 
 ## Assistant chat turn endpoint
 
-`POST /api/v1/workstation/chat/turns` (and IPC `chat_turn_submit`) accepts one typed turn from a native registered caller with `SubmitInteractive`. It checks the turn and the caller's registration and answers `{"status":"ok"}`. It stores nothing, starts no job and never writes an assistant reply. The browser relay does not carry it. The backend advertises `chat` for the V1 composer. The [Inbox QA V2 contract](assistant-chat-contract.md#inbox-qa-v2) provides the latest exchange, cited findings, and resumable events over the Embedded companion's private IPC. A dedicated executor isolates Assistant work from other Jobs pools and supervises one selected model process. Distributed keeps Inbox notifications and omits the V2 inference routes. The HTTP and IPC parity suite verifies both behaviors.
+`POST /api/v1/workstation/chat/turns` (and IPC `chat_turn_submit`) accepts one typed turn from a native registered caller with `SubmitInteractive`. It checks the turn and the caller's registration and answers `{"status":"ok"}`. It stores nothing, starts no job and never writes an assistant reply. The browser relay does not carry it. The backend advertises `chat` for the V1 composer. The [Inbox QA V2 contract](assistant-chat-contract.md#inbox-qa-v2) provides saved source and General threads, cited findings, and resumable events over the Embedded companion's private IPC. Saved transcript views and short-lived inference state have separate retention. A dedicated executor isolates Assistant work from other Jobs pools and supervises one selected model process. Distributed keeps Inbox notifications and omits the V2 inference routes. The HTTP and IPC parity suite verifies both behaviors.
 
 ## Async runtime safety
 

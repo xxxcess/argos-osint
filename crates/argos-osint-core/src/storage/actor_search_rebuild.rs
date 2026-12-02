@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ops::Bound;
 
 use chrono::DateTime;
 use chrono::Duration;
@@ -19,6 +20,9 @@ use fleetworks_contracts::actor_index::ACTOR_INDEX_PROTOCOL;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use serde::Deserialize;
 use serde::Serialize;
+use surrealdb::types::RecordId;
+use surrealdb::types::RecordIdKey;
+use surrealdb::types::RecordIdKeyRange;
 use surrealdb::types::SurrealValue;
 
 use super::canonical_many_in;
@@ -53,6 +57,7 @@ pub struct RebuildProgress {
     pub visible_checkpoint: i64,
     pub scan_after: String,
     pub scanned: i64,
+    pub scan_expected_total: Option<i64>,
     pub scan_complete: bool,
     pub scan_streak: i64,
     pub barrier: i64,
@@ -61,8 +66,31 @@ pub struct RebuildProgress {
     pub repair_attempts: i64,
 }
 
+impl RebuildProgress {
+    /// Expected canonical actor rows in the scan, or the exact row count once
+    /// the scan closes. A live scan can extend past the initial key population.
+    pub fn scan_total(&self) -> Option<u64> {
+        let done = u64::try_from(self.scanned).ok()?;
+        if self.scan_complete || self.phase == "completed" {
+            return (done > 0).then_some(done);
+        }
+        let expected = u64::try_from(self.scan_expected_total?).ok()?;
+        (expected > done).then_some(expected)
+    }
+}
+
+const REBUILD_COLUMNS: &str = "job_id,original_job_id,request_id,phase,expected_generation,
+    replacement_generation,base_checkpoint,visible_checkpoint,scan_after,scanned,
+    scan_expected_total,scan_complete,scan_streak,barrier,pending_json,reason_code,repair_attempts";
+
 async fn row(tx: &Tx) -> Result<Option<RebuildProgress>, TxError> {
-    let mut response=jobs::run(tx,tx.query("SELECT job_id,original_job_id,request_id,phase,expected_generation,replacement_generation,base_checkpoint,visible_checkpoint,scan_after,scanned,scan_complete,scan_streak,barrier,pending_json,reason_code,repair_attempts FROM ONLY actor_search_rebuild:catalog")).await?;
+    let mut response = jobs::run(
+        tx,
+        tx.query(format!(
+            "SELECT {REBUILD_COLUMNS} FROM ONLY actor_search_rebuild:catalog"
+        )),
+    )
+    .await?;
     jobs::take(&mut response, 0)
 }
 
@@ -70,8 +98,14 @@ pub async fn observe_rebuild(
     repo: &Repository,
     job_id: &str,
 ) -> Result<Option<RebuildProgress>, TxError> {
-    let mut response=repo.db().query("SELECT job_id,original_job_id,request_id,phase,expected_generation,replacement_generation,base_checkpoint,visible_checkpoint,scan_after,scanned,scan_complete,scan_streak,barrier,pending_json,reason_code,repair_attempts FROM ONLY actor_search_rebuild:catalog WHERE job_id=$job")
-        .bind(("job",job_id.to_owned())).await?.check()?;
+    let mut response = repo
+        .db()
+        .query(format!(
+            "SELECT {REBUILD_COLUMNS} FROM ONLY actor_search_rebuild:catalog WHERE job_id=$job"
+        ))
+        .bind(("job", job_id.to_owned()))
+        .await?
+        .check()?;
     Ok(response.take(0)?)
 }
 
@@ -108,7 +142,7 @@ pub async fn request_rebuild(repo: &Repository, claimed: &ClaimedTask) -> Result
                 return Ok(());
             }
         }
-        jobs::run(&tx,tx.query("UPSERT actor_search_rebuild:catalog SET job_id=$job,original_job_id=$job,request_id=$job,phase='requested',expected_generation='',replacement_generation='',base_checkpoint=0,visible_checkpoint=0,scan_after='',scanned=0,scan_complete=false,scan_streak=0,barrier=0,pending_json='',reason_code='',repair_attempts=0 RETURN NONE;
+        jobs::run(&tx,tx.query("UPSERT actor_search_rebuild:catalog SET job_id=$job,original_job_id=$job,request_id=$job,phase='requested',expected_generation='',replacement_generation='',base_checkpoint=0,visible_checkpoint=0,scan_after='',scanned=0,scan_expected_total=NONE,scan_complete=false,scan_streak=0,barrier=0,pending_json='',reason_code='',repair_attempts=0 RETURN NONE;
             UPDATE actor_search_control:catalog SET blocked=false,failures=0,retry_at=<datetime>$now RETURN NONE")
             .bind(("job",claimed.job_id.clone())).bind(("now",now.to_rfc3339()))).await?;
         Ok(())
@@ -286,6 +320,9 @@ pub async fn next_rebuild(
             // Reconcile an uncertain repair response from the authenticated
             // current-source status; the new reader remains unbuilt until scan.
             rebuild.phase="requested".into();
+            rebuild.scan_after.clear();
+            rebuild.scanned=0;
+            rebuild.scan_expected_total=None;
             reset_after_repair(&tx).await?;
         }
         if rebuild.phase=="repairing" || status.recovery_available || (rebuild.phase=="requested"&&status.active.is_none()) {
@@ -309,6 +346,9 @@ pub async fn next_rebuild(
             rebuild.expected_generation=active.generation.clone();rebuild.base_checkpoint=base;rebuild.visible_checkpoint=base;rebuild.phase="starting".into();
             jobs::run(&tx,tx.query("UPDATE actor_search_rebuild:catalog SET phase='starting',expected_generation=$generation,base_checkpoint=$base,visible_checkpoint=$base RETURN NONE")
                 .bind(("generation",rebuild.expected_generation.clone())).bind(("base",rebuild.base_checkpoint))).await?;
+        }
+        if matches!(rebuild.phase.as_str(), "starting" | "scanning") && rebuild.scan_expected_total.is_none() {
+            pin_scan_total(&tx, &rebuild).await?;
         }
         if rebuild.phase=="starting" {return Ok(Some(RebuildAction::Start {request:request(&rebuild,&status,&lease),lease}));}
         if rebuild.phase=="promoting" {
@@ -343,6 +383,28 @@ pub async fn next_rebuild(
         jobs::run(&tx,tx.query("UPDATE actor_search_rebuild:catalog SET pending_json=$body RETURN NONE").bind(("body",serde_json::to_string(&pending).map_err(|_|invalid("actor_index_rebuild_encoding"))?))).await?;
         Ok(Some(RebuildAction::Deliver {lease,batch:pending.batch}))
     }}).await?.value)
+}
+
+async fn pin_scan_total(tx: &Tx, rebuild: &RebuildProgress) -> Result<(), TxError> {
+    // The key range matches the shadow scan, including rows that yield a
+    // tombstone. Resumed older jobs count the remaining range after their cursor.
+    let actors = RecordId::new(
+        "brain_actor",
+        RecordIdKey::Range(Box::new(RecordIdKeyRange {
+            start: Bound::Excluded(rebuild.scan_after.clone().into()),
+            end: Bound::Unbounded,
+        })),
+    );
+    jobs::run(
+        tx,
+        tx.query(
+            "LET $remaining = (SELECT count() AS total FROM $actors GROUP ALL)[0].total ?? 0;
+             UPDATE actor_search_rebuild:catalog SET scan_expected_total=scanned+$remaining RETURN NONE;",
+        )
+        .bind(("actors", actors)),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn scan_batch(
@@ -545,7 +607,7 @@ pub async fn rebuild_repaired(
 }
 
 async fn reset_after_repair(tx: &Tx) -> Result<(), TxError> {
-    jobs::run(tx,tx.query("UPDATE actor_search_rebuild:catalog SET phase='requested',expected_generation='',replacement_generation='',base_checkpoint=0,visible_checkpoint=0,scan_after='',scanned=0,scan_complete=false,scan_streak=0,barrier=0,pending_json='',reason_code='',repair_attempts+=1 RETURN NONE")).await?;
+    jobs::run(tx,tx.query("UPDATE actor_search_rebuild:catalog SET phase='requested',expected_generation='',replacement_generation='',base_checkpoint=0,visible_checkpoint=0,scan_after='',scanned=0,scan_expected_total=NONE,scan_complete=false,scan_streak=0,barrier=0,pending_json='',reason_code='',repair_attempts+=1 RETURN NONE")).await?;
     Ok(())
 }
 

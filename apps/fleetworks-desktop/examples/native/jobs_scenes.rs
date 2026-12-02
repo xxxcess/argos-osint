@@ -36,6 +36,8 @@ fn row(id: &str, app: &str, operation: &str, state: &str) -> ActivityJob {
         operation: operation.into(),
         state: state.into(),
         phase: state.into(),
+        active_since: String::new(),
+        finished_at: String::new(),
         progress_done: None,
         progress_total: None,
         error_summary: String::new(),
@@ -44,6 +46,10 @@ fn row(id: &str, app: &str, operation: &str, state: &str) -> ActivityJob {
         status_only: false,
         can_cancel: false,
         can_retry: false,
+        can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
+        can_delete: false,
         action_reason_code: "not_offered".into(),
     }
 }
@@ -62,10 +68,10 @@ fn response(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect(),
+        activity_actions_available: rows.iter().any(|row| row.activity_actions_available),
         rows,
         activity_scope: scope,
         relation_counts_available: false,
-        activity_actions_available: false,
         counts: Some(JobsDashboardCounts {
             active: 7,
             queued: 12,
@@ -96,11 +102,67 @@ pub fn install(state: &mut State, rows: Vec<ActivityJob>) {
     state.complete_scoped_jobs(ticket, Ok(page));
 }
 
+pub fn inbox_activity(state: &mut State) {
+    install(
+        state,
+        vec![
+            row(
+                "synthetic-inbox-index",
+                "Workstation",
+                "actor_reindex",
+                "queued",
+            ),
+            row(
+                "synthetic-inbox-seed",
+                "Workstation",
+                "actor_seed",
+                "running",
+            ),
+        ],
+    );
+}
+
 fn setup(state: &mut State) {
     super::registered(state);
     state.page = Page::Jobs;
     state.sync_jobs_binding();
 }
+pub fn grouped_list(state: &mut State) {
+    setup(state);
+    let rows = [
+        (
+            "synthetic-tools-job",
+            "tools",
+            "Run tool check",
+            "completed",
+        ),
+        (
+            "synthetic-completed",
+            "brain",
+            "Index actor catalog",
+            "completed",
+        ),
+        ("synthetic-failed", "jobs", "Actor seed", "failed"),
+        ("synthetic-queued", "jobs", "Actor seed", "queued"),
+        ("synthetic-paused", "jobs", "Actor seed", "paused"),
+        (
+            "synthetic-running",
+            "brain",
+            "Index actor catalog",
+            "running",
+        ),
+    ];
+    let jobs = rows
+        .into_iter()
+        .map(|(id, app, title, status)| {
+            let mut job = row(id, app, "", status);
+            job.title = title.into();
+            job
+        })
+        .collect();
+    install(state, jobs);
+}
+
 pub fn filters_ready(state: &mut State) {
     setup(state);
     state.scoped_jobs.draft.status = JobsStatusFilter::Failed;
@@ -235,6 +297,7 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
         JobsStatusFilter::Completed => "completed",
         JobsStatusFilter::Stopped => "cancelled",
         JobsStatusFilter::Retrying => "retry_scheduled",
+        JobsStatusFilter::Paused => "paused",
         JobsStatusFilter::Active => "running",
         JobsStatusFilter::All => "queued",
     };

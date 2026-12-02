@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{ensure, Context, Result};
 use argos_osint_core::actor_catalog::{self, Actor};
+use argos_osint_core::storage::setup_jobs;
 use argos_osint_core::storage::{actor_catalog::seed_actors_pinned, repo::Repository};
 use sha2::{Digest, Sha256};
 
@@ -19,7 +20,7 @@ const BOOTSTRAP_ACTOR_CSV_BYTES: usize = 139_885_998;
 const BOOTSTRAP_ACTOR_CSV_SHA256: &str =
     "c1866dd7b295ef1e62bd0b818d30c6eafd5c3a59f7b2c1417d22653295dbfedd";
 
-/// Seed the configured pinned catalog only when storage has no complete actor seed.
+/// Seed the pinned catalog when storage needs an unclaimed initial import.
 pub(crate) async fn seed_bootstrap(repo: &Repository) -> Result<()> {
     let Some(source) = std::env::var_os("FLEETWORKS_BOOTSTRAP_ACTOR_CSV").map(PathBuf::from) else {
         return Ok(());
@@ -28,9 +29,13 @@ pub(crate) async fn seed_bootstrap(repo: &Repository) -> Result<()> {
         source.is_absolute(),
         "bootstrap actor catalog path must be absolute"
     );
-    if !argos_osint_core::storage::actor_catalog::status(repo.db())
-        .await?
-        .needs_seed
+    if setup_jobs::active_actor_seed_state(repo).await?.is_some()
+        || !argos_osint_core::storage::actor_catalog::status(repo.db())
+            .await?
+            .needs_seed
+        || setup_jobs::actor_seed_observation(repo)
+            .await?
+            .is_some_and(|seed| seed.status == "cancelled")
     {
         return Ok(());
     }

@@ -112,15 +112,31 @@ fn text(value: &str, bytes: usize) -> Option<String> {
 }
 
 async fn root_guard_in(tx: &Tx, job: &str) -> Result<(), TxError> {
+    if guard_job_history_in(tx, job).await? {
+        Ok(())
+    } else {
+        Err(invalid("actor_index_job_missing"))
+    }
+}
+
+/// Fence Jobs progress against retirement when the history row still exists.
+/// An already-admitted index cause can settle after Jobs history is removed.
+async fn guard_job_history_in(tx: &Tx, job: &str) -> Result<bool, TxError> {
+    #[derive(SurrealValue)]
+    struct JobHistory {
+        root_id: String,
+    }
     let mut response = jobs::run(
         tx,
-        tx.query("SELECT VALUE record::id(root) FROM ONLY $job")
+        tx.query("SELECT record::id(root) AS root_id FROM ONLY $job")
             .bind(("job", jobs::rid("job", job))),
     )
     .await?;
-    let root = jobs::take::<Option<String>>(&mut response, 0)?
-        .ok_or_else(|| invalid("actor_index_job_missing"))?;
-    jobs::bump(tx, "job_guard", &root).await
+    let Some(history): Option<JobHistory> = jobs::take(&mut response, 0)? else {
+        return Ok(false);
+    };
+    jobs::bump(tx, "job_guard", &history.root_id).await?;
+    Ok(true)
 }
 
 pub(super) async fn guard(tx: &Tx) -> Result<(), TxError> {
@@ -793,11 +809,29 @@ pub async fn acknowledge_with_retirement(
         jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET acknowledged_sequence=$through,pending_json='',failures=0,last_error='',retry_at=<datetime>$now RETURN NONE;
             IF array::len($events)>0 { DELETE $events RETURN NONE; };")
             .bind(("through",through)).bind(("events",events)).bind(("now",now.to_rfc3339()))).await?;
-        for (cause,count) in prepared.cause_counts {
-            root_guard_in(&tx,&cause).await?;
-            jobs::run(&tx,tx.query("UPDATE $cause SET acknowledged_events+=$count RETURN NONE;
-                UPDATE $job SET progress_done=(SELECT VALUE acknowledged_events FROM ONLY $cause),updated_at=<datetime>$now RETURN NONE;")
-                .bind(("cause",jobs::rid("actor_search_cause",&cause))).bind(("job",jobs::rid("job",&cause))).bind(("count",count as i64)).bind(("now",now.to_rfc3339()))).await?;
+        for (cause, count) in prepared.cause_counts {
+            let history = guard_job_history_in(&tx, &cause).await?;
+            let mut response = jobs::run(
+                &tx,
+                tx.query(
+                    "LET $updated = (UPDATE $cause SET acknowledged_events+=$count
+                        RETURN VALUE acknowledged_events);
+                     IF $history AND array::len($updated)=1 {
+                         UPDATE $job SET progress_done=$updated[0],updated_at=<datetime>$now
+                         RETURN NONE;
+                     };
+                     RETURN array::len($updated)=1;",
+                )
+                .bind(("cause", jobs::rid("actor_search_cause", &cause)))
+                .bind(("job", jobs::rid("job", &cause)))
+                .bind(("count", count as i64))
+                .bind(("history", history))
+                .bind(("now", now.to_rfc3339())),
+            )
+            .await?;
+            if jobs::take::<Option<bool>>(&mut response, 2)? != Some(true) {
+                return Err(invalid("actor_index_cause_missing"));
+            }
         }
         finish_causes_in(&tx,receipt.visible_checkpoint,now).await?;
         Ok(())
@@ -815,9 +849,34 @@ async fn finish_causes_in(tx: &Tx, checkpoint: u64, now: DateTime<Utc>) -> Resul
         .bind(("through",checkpoint as i64))).await?;
     let causes: Vec<Cause> = jobs::take(&mut response, 0)?;
     for cause in causes {
-        root_guard_in(tx, &cause.job_id).await?;
-        jobs::run(tx,tx.query("UPDATE $cause SET done=true,acknowledged_events=total_events RETURN NONE; UPDATE $job SET progress_done=progress_total,state='completed',finished_at=<datetime>$now,updated_at=<datetime>$now,result_ref=$result WHERE state NOT IN ['cancelled','failed','completed'] RETURN NONE;")
-            .bind(("cause",jobs::rid("actor_search_cause",&cause.job_id))).bind(("job",jobs::rid("job",&cause.job_id))).bind(("now",now.to_rfc3339())).bind(("result",if cause.partial_source {"reader-visible committed partial catalog"} else {"reader-visible actor index"}))).await?;
+        let history = guard_job_history_in(tx, &cause.job_id).await?;
+        jobs::run(
+            tx,
+            tx.query(
+                "UPDATE $cause SET done=true,acknowledged_events=total_events RETURN NONE;
+                 IF $history {
+                     UPDATE $job SET progress_done=progress_total,state='completed',
+                       finished_at=<datetime>$now,updated_at=<datetime>$now,result_ref=$result
+                       WHERE state NOT IN ['cancelled','failed','completed'] RETURN NONE;
+                 };",
+            )
+            .bind(("cause", jobs::rid("actor_search_cause", &cause.job_id)))
+            .bind(("job", jobs::rid("job", &cause.job_id)))
+            .bind(("history", history))
+            .bind(("now", now.to_rfc3339()))
+            .bind((
+                "result",
+                if cause.partial_source {
+                    "reader-visible committed partial catalog"
+                } else {
+                    "reader-visible actor index"
+                },
+            )),
+        )
+        .await?;
+        if !history {
+            continue;
+        }
         jobs::log_transition_in(
             tx,
             &cause.job_id,

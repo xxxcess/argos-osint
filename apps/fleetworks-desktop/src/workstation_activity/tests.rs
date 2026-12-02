@@ -120,6 +120,19 @@ fn activate(runtime: &mut Runtime<State>, key: &str) {
 
 #[test]
 fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
+    fn filter_state(node: &serde_json::Value, key: &str, expected: &str) -> bool {
+        if node["key"].as_str() == Some(key) {
+            return node["states"]
+                .as_array()
+                .is_some_and(|states| states.iter().any(|state| state.as_str() == Some(expected)));
+        }
+        node["children"].as_array().is_some_and(|children| {
+            children
+                .iter()
+                .any(|child| filter_state(child, key, expected))
+        })
+    }
+
     let mut state = crate::tests::registered_fixture();
     readiness(&mut state, ReadinessState::Ready);
     state.fixture_observe_workstation_activity(at(0));
@@ -130,6 +143,9 @@ fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
     activate(&mut runtime, Filter::Tools.key());
     assert!(runtime.find("workstation-activity-event-1").is_none());
     activate(&mut runtime, Filter::Health.key());
+    let tree = runtime.accessibility_json();
+    assert!(filter_state(&tree, Filter::Health.key(), "checked"));
+    assert!(filter_state(&tree, Filter::Tools.key(), "unchecked"));
     activate(&mut runtime, "workstation-activity-event-1-toggle");
     assert_eq!(runtime.state.workstation_activity.expanded, Some(1));
     assert_eq!(runtime.state.inbox.unread(), 1);

@@ -749,6 +749,7 @@ fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) ->
                 .key(filter.key())
                 .role("button")
                 .label(filter.label())
+                .checked(selected)
                 .focusable(true)
                 .focus_selected(selected)
                 .focus_ring(2.0, 2.0, kit.c.border_focus)

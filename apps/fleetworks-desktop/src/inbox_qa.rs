@@ -2134,15 +2134,31 @@ impl State {
                 .scoped_jobs
                 .iter_rows()
                 .any(|job| crate::backend::job_is_active(&job.state));
-        let pressure = self
-            .host_resource_readings()
-            .map(|reading| reading.pressure().0);
-        let resource_usage =
-            can_read_backend && pressure.iter().any(|tone| *tone != StatusTone::Neutral);
-        let resource_pressure = resource_usage
-            && pressure
+        let readings = self.host_resource_readings();
+        let resource_usage = can_read_backend
+            && readings
                 .iter()
-                .any(|tone| matches!(tone, StatusTone::Warn | StatusTone::Err));
+                .any(|reading| reading.pressure().0 != StatusTone::Neutral);
+        let pressure_question = [
+            ("cpu", "How much CPU are we using?"),
+            ("memory", "How much memory is in use?"),
+            ("disk", "How much disk space is being used at the moment?"),
+        ]
+        .into_iter()
+        .zip(readings)
+        .filter_map(|(question, reading)| {
+            reading
+                .value
+                .filter(|_| {
+                    resource_usage
+                        && matches!(reading.pressure().0, StatusTone::Warn | StatusTone::Err)
+                })
+                .map(|value| (question, value))
+        })
+        .max_by(|(_, left), (_, right)| left.total_cmp(right))
+        .map(|(question, _)| question);
+        let (resource_key, resource_prompt) =
+            pressure_question.unwrap_or(("resources", "What is our resource usage?"));
         let jobs_only = can_read_jobs && !can_read_backend;
         [
             (
@@ -2156,11 +2172,7 @@ impl State {
                 unresolved_checks,
             ),
             ("jobs", "What is the current job activity?", active_jobs),
-            (
-                "resources",
-                "What is our resource usage?",
-                resource_pressure,
-            ),
+            (resource_key, resource_prompt, pressure_question.is_some()),
             (
                 "status",
                 "What is the current workstation status?",
@@ -2172,9 +2184,9 @@ impl State {
                 can_read_backend,
             ),
             (
-                "resources",
-                "What is our resource usage?",
-                resource_usage && !resource_pressure,
+                resource_key,
+                resource_prompt,
+                resource_usage && pressure_question.is_none(),
             ),
             (
                 "status-checks",
@@ -5264,6 +5276,8 @@ mod tests {
 
         const NOTICES: &str = "inbox-qa-starter-notifications";
         const RESOURCES: &str = "inbox-qa-starter-resources";
+        const MEMORY: &str = "inbox-qa-starter-memory";
+        const DISK: &str = "inbox-qa-starter-disk";
         const STATUS_CHECKS: &str = "inbox-qa-starter-status-checks";
         let mut runtime = qa_drawer((640.0, 480.0), None);
         let starter_keys = |runtime: &Runtime<State>| {
@@ -5304,7 +5318,7 @@ mod tests {
             keys,
             [
                 NOTICES,
-                RESOURCES,
+                MEMORY,
                 "inbox-qa-starter-status",
                 "inbox-qa-starter-catalog"
             ]
@@ -5314,6 +5328,29 @@ mod tests {
         assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert!(runtime.state.inbox_qa.draft.focused);
+
+        runtime.update(|state, _| {
+            state.apply_host_metrics(Ok(HostMetrics {
+                memory_percent: Some(88.0),
+                disk_percent: Some(97.0),
+                ..HostMetrics::default()
+            }));
+        });
+        runtime.frame(1.6);
+        assert!(runtime.find(MEMORY).is_none());
+        assert!(runtime.find(DISK).is_some());
+        runtime.update(|state, _| {
+            state.apply_host_metrics(Ok(HostMetrics {
+                memory_percent: Some(55.0),
+                disk_percent: Some(65.0),
+                ..HostMetrics::default()
+            }));
+        });
+        runtime.frame(1.7);
+        assert!(runtime.find(DISK).is_none());
+        assert!(runtime.find(RESOURCES).is_some());
+        assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
+        assert!(runtime.state.inbox_qa.pending.is_none());
 
         runtime.key(KeyEvent {
             key: Key::Enter,

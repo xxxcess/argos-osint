@@ -266,6 +266,12 @@ jobs:
             --scene inbox-qa-writing-reduced-motion \
             --scene inbox-qa-stopped-restored \
             --size 640x480 --size 1280x800 --size 1600x900 --scale 1 --scale 2
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/supplemental-native-ui/popout" \
+            --scene inbox-qa-writing --scene inbox-qa-writing-matte \
+            --scene inbox-qa-writing-reduced-motion \
+            --size 1600x900 --scale 2 --at 0.25
       - name: Retain exact-revision PNGs, trees, and fixture manifest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

@@ -227,6 +227,16 @@ pub(super) fn priority(fact: &HealthFact) -> u8 {
     }
 }
 
+/// A mixed overview preserves both the first observed blocker and a passed check.
+pub(super) fn mixed_summary_facts(facts: &[HealthFact]) -> Option<[&HealthFact; 2]> {
+    let blocker = facts
+        .iter()
+        .filter(|fact| priority(fact) <= 2)
+        .min_by_key(|fact| (priority(fact), guidance(fact).is_none()))?;
+    let passed = facts.iter().find(|fact| fact.status == "ready")?;
+    Some([blocker, passed])
+}
+
 /// Promote a model-selected readiness subject, state, or reason to its complete
 /// authorized observation. A partial name, description fragment, or negated
 /// status word alone cannot select an observation.
@@ -263,6 +273,7 @@ pub fn validated_summary_finding<'a>(
 mod tests {
     use super::answer;
     use super::guidance;
+    use super::mixed_summary_facts;
     use super::retained_status_check_tally;
     use super::status_check_summary;
     use super::validated_summary_finding;
@@ -280,6 +291,20 @@ mod tests {
             explanation: "This old generic statement is irrelevant to the result.".into(),
             reason: reason.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn mixed_overview_keeps_a_passed_check_and_an_observed_blocker() {
+        let facts = [
+            fact("gateway", "ready", None),
+            fact("nlp", "unknown", None),
+            fact("actor_catalog", "not ready", None),
+        ];
+        let [blocker, passed] = mixed_summary_facts(&facts).expect("mixed readiness");
+        assert_eq!(blocker.id, "actor_catalog");
+        assert_eq!(passed.id, "gateway");
+        assert!(mixed_summary_facts(&facts[..2]).is_none());
+        assert!(mixed_summary_facts(&facts[1..]).is_none());
     }
 
     #[test]

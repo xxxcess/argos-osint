@@ -35,14 +35,14 @@ CASES = (
     ("catalog", "Does the catalog need seeding?", "catalog"),
     ("overview", "How's everything looking?", "overview"),
     ("big-picture", "Can you give me the big picture on this workstation?", "overview"),
-    ("blockers", "What needs attention?", "overview"),
+    ("workstation-status", "What is the current workstation status?", "overview"),
+    ("blockers", "What needs attention?", "blockers"),
     ("greeting", "Hi!", "greeting"),
     ("scope-boundary", "Can you reboot this workstation for me?", "unsupported"),
     ("general-resource-pressure", "What is the current resource consumption in workstation?", "resources"),
     ("general-running-jobs", "How many jobs are running?", "running"),
     ("job-progress", "How far along is it?", "job_progress"),
     ("job-progress-follow-up", "And now?", "job_progress"),
-    ("workstation-status", "What is the current workstation status?", "overview"),
     ("paused-job-details-shortcut", qa.JOB_DETAILS_QUESTION, "job_progress"),
     ("job-progress-reattached", "What percentage of this job is complete?", "job_progress"),
     ("paused-job-notification-shortcut", qa.JOB_NOTIFICATION_QUESTION, "job_notification"),
@@ -59,6 +59,10 @@ READINESS_PHRASES = {
     "not_applicable": "readiness is not applicable.",
     "degraded": "is degraded.",
     "running": "work is in progress.",
+}
+MIXED_OVERVIEW_SOURCES = {
+    ("readiness", "actor_catalog"): "Actor catalog",
+    ("readiness", "gateway"): "Gateway",
 }
 JOB_COUNTS = {"running": "active", "failed_last_24_hours": "failed"}
 RESOURCES = {"cpu", "memory", "disk"}
@@ -300,7 +304,15 @@ def factual_errors(turn, kind, oracle, previous_reading):
                 or (kind == "failed_last_24_hours" and "24 hours" not in findings[0]["text"])):
             errors.append("job count or reporting window disagrees with scoped activity")
     else:
-        catalog_expected = kind == "catalog" or oracle["checks"]["actor_catalog"] == "not_ready"
+        if kind == "overview" and (
+            set(sources) != MIXED_OVERVIEW_SOURCES.keys()
+            or len(sources) != len(MIXED_OVERVIEW_SOURCES)
+            or any(not finding["text"].startswith(f"{MIXED_OVERVIEW_SOURCES[source]} ")
+                   or finding.get("provenance", {}).get("kind") != "current"
+                   for finding, source in zip(findings, sources))
+        ):
+            errors.append("mixed overview must cite both the ready Gateway and the Actor catalog blocker")
+        catalog_expected = kind in {"catalog", "blockers"} or oracle["checks"]["actor_catalog"] == "not_ready"
         if ((catalog_expected and ("readiness", "actor_catalog") not in sources)
                 or (kind == "catalog" and len(sources) != 1)):
             errors.append("answer missed the current catalog readiness")
@@ -498,13 +510,17 @@ def run_iteration(args, binary, target, profile_overrides):
                 if kind in {"job_progress", "job_logs", "job_notification"}:
                     case_oracle = {**oracle, "job": job, "pause_log": pause_log}
                     previous_reading = previous_job_reading
-                if kind in {"catalog", "overview"}:
+                if kind in {"catalog", "overview", "blockers"}:
                     case_oracle = {**oracle, "checks": observe_readiness(session, registration)}
+                    if kind == "overview":
+                        qa.require(case_oracle["checks"]["actor_catalog"] == "not_ready"
+                                   and case_oracle["checks"]["gateway"] == "ready",
+                                   "The mixed overview must run before the catalog blocker is seeded")
                 turn, timings, admitted_to_worker = read_turn(
                     request, context, key, question, source=source, thread=thread, shortcut=shortcut,
                     job_notification=source is not None and (thread is None or kind == "job_notification"),
                 )
-                if kind in {"catalog", "overview"}:
+                if kind in {"catalog", "overview", "blockers"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
                 row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
                 if thread is not None:

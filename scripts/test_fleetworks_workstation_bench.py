@@ -61,7 +61,8 @@ class WorkstationBenchTests(unittest.TestCase):
     def test_operational_replies_must_copy_entire_passages(self):
         def finding(key, text):
             return {"source": {"kind": "readiness", "id": key}, "text": text,
-                    "observed_at": "2026-11-25T18:00:00Z", "start": 0, "end": len(text)}
+                    "observed_at": "2026-11-25T18:00:00Z", "start": 0, "end": len(text),
+                    "provenance": {"kind": "current"}}
 
         catalog = "Actor catalog is not ready. No completed seed was verified."
         gateway = "Gateway is ready."
@@ -73,6 +74,10 @@ class WorkstationBenchTests(unittest.TestCase):
         self.assertIn("published reply differs from its complete cited passages",
                       bench.factual_errors(turn, "overview", oracle, None))
         turn["findings"] = [finding("actor_catalog", catalog)]
+        turn["reply"] = catalog
+        self.assertIn("mixed overview must cite both the ready Gateway and the Actor catalog blocker",
+                      bench.factual_errors(turn, "overview", oracle, None))
+        self.assertEqual(bench.factual_errors(turn, "blockers", oracle, None), [])
         turn["reply"] = f"{catalog} {bench.CATALOG_GUIDANCE}"
         self.assertEqual(bench.factual_errors(turn, "catalog", oracle, None), [])
 

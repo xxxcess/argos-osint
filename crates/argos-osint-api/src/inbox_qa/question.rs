@@ -1542,25 +1542,19 @@ fn readiness(question: &str, query: &str) -> Option<ReadinessCheckId> {
 }
 
 fn summary(question: &str, query: &str) -> bool {
-    if matches!(
-        question,
-        "how's everything"
-            | "how's everything doing"
-            | "how's everything looking"
-            | "how is everything"
-            | "how is everything doing"
-            | "how is everything looking"
-            | "is everything okay"
-            | "is everything ok"
-            | "what needs attention"
-            | "does anything need attention"
-            | "is anything wrong"
-            | "any problems with this workstation"
-            | "any problems with the workstation"
-            | "any blockers on this workstation"
-            | "are there any problems with this workstation"
-            | "is anything wrong with this workstation"
-    ) {
+    if readiness_blockers(question)
+        || matches!(
+            question,
+            "how's everything"
+                | "how's everything doing"
+                | "how's everything looking"
+                | "how is everything"
+                | "how is everything doing"
+                | "how is everything looking"
+                | "is everything okay"
+                | "is everything ok"
+        )
+    {
         return true;
     }
     let query = strip_any_prefix(question, &["summarize ", "summarise "]).unwrap_or(query);
@@ -1592,6 +1586,27 @@ fn summary(question: &str, query: &str) -> bool {
                 strip_any_prefix(subject, &["the ", "this ", "my ", "our "]).unwrap_or(subject);
             matches!(subject, "backend" | "workstation")
         })
+}
+
+pub(super) fn asks_for_readiness_blockers(question: &str) -> bool {
+    let normalized = normalized_question(question);
+    readiness_blockers(without_closing_courtesy(without_opening_courtesy(
+        trim_sentence_end(&normalized),
+    )))
+}
+
+fn readiness_blockers(question: &str) -> bool {
+    matches!(
+        question,
+        "what needs attention"
+            | "does anything need attention"
+            | "is anything wrong"
+            | "any problems with this workstation"
+            | "any problems with the workstation"
+            | "any blockers on this workstation"
+            | "are there any problems with this workstation"
+            | "is anything wrong with this workstation"
+    )
 }
 
 fn health_subject(query: &str) -> Option<&str> {

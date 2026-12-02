@@ -2080,14 +2080,30 @@ async fn snapshot(
             if let Some(sample) = health.as_ref().filter(|sample| !sample.facts.is_empty()) {
                 let at = chrono::DateTime::from_timestamp_millis(sample.sampled_at_ms)
                     .ok_or_else(current_health_unavailable)?;
-                let mut facts = sample
-                    .facts
-                    .iter()
-                    .filter(|fact| {
-                        !matches!(fact.status.as_str(), "not applicable" | "not_applicable")
-                    })
-                    .collect::<Vec<_>>();
-                facts.sort_by_key(|fact| readiness::priority(fact));
+                // Two complete current passages bind the same mixed overview
+                // through planning, publication, and evidence fallback.
+                let mixed = if legacy
+                    && !runtime.contextual
+                    && !question::asks_for_readiness_blockers(&request.question)
+                {
+                    readiness::mixed_summary_facts(&sample.facts)
+                } else {
+                    None
+                };
+                let facts = mixed.map_or_else(
+                    || {
+                        let mut facts = sample
+                            .facts
+                            .iter()
+                            .filter(|fact| {
+                                !matches!(fact.status.as_str(), "not applicable" | "not_applicable")
+                            })
+                            .collect::<Vec<_>>();
+                        facts.sort_by_key(|fact| readiness::priority(fact));
+                        facts
+                    },
+                    Vec::from,
+                );
                 for fact in facts.into_iter().take(MAX_SUMMARY_PASSAGES) {
                     let reference =
                         ChatSourceReference::new(ChatSourceKind::Readiness, fact.id.clone())
@@ -2098,7 +2114,7 @@ async fn snapshot(
                         readiness::answer(fact),
                         at,
                         None,
-                        true,
+                        mixed.is_none(),
                     );
                 }
             }

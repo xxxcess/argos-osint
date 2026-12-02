@@ -217,6 +217,8 @@ jobs:
           minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/fleetworks-desktop/resources/Info.plist)"
           [[ "$minimum" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
           printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$minimum" >> "$GITHUB_ENV"
+          # The pinned Torch C++ wrappers specialize a trait that recent Apple libc++ marks restricted.
+          printf 'CXXFLAGS_aarch64_apple_darwin=%s\n' '-Wno-error=invalid-specialization' >> "$GITHUB_ENV"
       - name: Select CPython 3.11 for the pinned Torch wheel
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:

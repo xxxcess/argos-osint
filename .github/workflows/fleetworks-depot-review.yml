@@ -1,0 +1,327 @@
+name: Fleetworks Depot review
+
+on:
+  workflow_call:
+    inputs:
+      base:
+        type: string
+        required: true
+      head:
+        type: string
+        required: true
+      lane:
+        type: string
+        required: true
+      arch:
+        type: string
+        default: amd64
+      full:
+        type: boolean
+        default: false
+      capture-ui:
+        type: boolean
+        default: false
+      inbox-qa:
+        type: boolean
+        default: false
+      scoped:
+        type: boolean
+        default: false
+      storage:
+        type: boolean
+        default: false
+      queue:
+        type: boolean
+        default: false
+      development:
+        type: boolean
+        default: false
+    secrets:
+      token:
+        required: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  prepare:
+    name: Prepare exact Depot review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      native-pack: ${{ steps.render.outputs.native-pack }}
+    env:
+      EXPECTED_HEAD: ${{ inputs.head }}
+      TRUSTED_BASE: ${{ inputs.base }}
+      LANE: ${{ inputs.lane }}
+      ARCH: ${{ inputs.arch }}
+      FULL: ${{ inputs.full }}
+      CAPTURE_UI: ${{ inputs.capture-ui }}
+      SCOPED: ${{ inputs.scoped }}
+      STORAGE: ${{ inputs.storage }}
+      QUEUE: ${{ inputs.queue }}
+      DEVELOPMENT: ${{ inputs.development }}
+      ALLOWED: >-
+        ${{ (github.event_name == 'pull_request' &&
+            github.event.pull_request.base.ref == 'nightly' &&
+            github.event.pull_request.base.sha == inputs.base &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.head.sha == inputs.head) ||
+            (github.event_name == 'workflow_dispatch' &&
+            github.event.inputs.stage == 'second' && github.ref_type == 'branch' &&
+            github.sha == inputs.head) }}
+    steps:
+      - name: Require a staged same-repository review
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$ALLOWED" = true
+          [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ && "$TRUSTED_BASE" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.head }}
+          persist-credentials: false
+          lfs: false
+      - name: Render the selected job with public inputs
+        id: render
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          flags=()
+          if [[ "$FULL" == true ]]; then flags+=(--full); fi
+          if [[ "$CAPTURE_UI" == true ]]; then flags+=(--capture-ui); fi
+          if [[ "$SCOPED" == true ]]; then flags+=(--scoped); fi
+          if [[ "$STORAGE" == true ]]; then flags+=(--storage); fi
+          if [[ "$QUEUE" == true ]]; then flags+=(--queue); fi
+          if [[ "$DEVELOPMENT" == true ]]; then flags+=(--development); fi
+          python3 -I scripts/depot_review_ci.py --lane "$LANE" --arch "$ARCH" \
+            --sha "$EXPECTED_HEAD" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" \
+            --output "$RUNNER_TEMP/depot-review.yml" "${flags[@]}"
+          if [[ "$LANE" == native ]] && grep -xq '  actions: read' "$RUNNER_TEMP/depot-review.yml"; then
+            printf '%s\n' 'native-pack=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retain the exact job definition for the isolated broker
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Depot-Review-Definition-${{ inputs.lane }}-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review.yml
+          if-no-files-found: error
+          retention-days: 7
+
+  native_pack:
+    name: Verify the Assistant pack for the Depot Linux candidate
+    needs: prepare
+    if: needs.prepare.outputs.native-pack == 'true'
+    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
+    with:
+      head: ${{ inputs.head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      stream-gate: ${{ inputs.inbox-qa }}
+      probe-all-models: ${{ inputs.inbox-qa }}
+
+  verify:
+    name: Run and verify on Depot CI
+    needs: [prepare, native_pack]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.native_pack.result == 'success' || needs.native_pack.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      EXPECTED_HEAD: ${{ inputs.head }}
+      TRUSTED_BASE: ${{ inputs.base }}
+      SOURCE_REF: ${{ github.head_ref && format('refs/heads/{0}', github.head_ref) || github.ref }}
+      LANE: ${{ inputs.lane }}
+      ARCH: ${{ inputs.arch }}
+      CAPTURE_UI: ${{ inputs.capture-ui }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+          sparse-checkout: scripts/depot_native_ci.py
+          sparse-checkout-cone-mode: false
+      - name: Download the reviewed job definition
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Fleetworks-Depot-Review-Definition-${{ inputs.lane }}-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review-definition
+          digest-mismatch: error
+      - name: Dispatch the candidate and collect exact-revision evidence
+        env:
+          DEPOT_CI_TOKEN: ${{ secrets.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$DEPOT_CI_TOKEN" ]]; then
+            echo '::error::Configure the DEPOT_REVIEW_CI_TOKEN secret for the selected Depot review lanes'
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$TRUSTED_BASE"
+          git check-ref-format "$SOURCE_REF"
+          [[ "$SOURCE_REF" == refs/heads/* ]]
+          python3 -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import signal
+          import stat
+          import sys
+          import time
+          from zipfile import ZipFile
+
+          # Only the validated base supplies executable repository code in this job.
+          sys.path.insert(0, str(Path.cwd() / "scripts"))
+          from depot_native_ci import depot_request, download_artifact, interrupt
+
+          signal.signal(signal.SIGTERM, interrupt)
+          token, repo, head, ref, lane, arch, temporary = (
+              os.environ[key] for key in ("DEPOT_CI_TOKEN", "GITHUB_REPOSITORY",
+                                          "EXPECTED_HEAD", "SOURCE_REF", "LANE", "ARCH", "RUNNER_TEMP")
+          )
+          suffix = f"{os.environ['GITHUB_RUN_ID']}.{os.environ['GITHUB_RUN_ATTEMPT']}"
+          identity = f"{head}-{suffix}"
+          directory = Path(temporary)
+          workflow_file = directory / "depot-review-definition" / "depot-review.yml"
+          if not workflow_file.is_file() or workflow_file.stat().st_size > 256 * 1024:
+              raise SystemExit("Expected a bounded Depot job definition")
+          workflow = workflow_file.read_text(encoding="utf-8")
+          envelope = (
+              f"name: Fleetworks Depot review {lane} {arch}\n"
+              "on: workflow_dispatch\npermissions:\n  contents: read\n"
+          )
+          if not workflow.startswith(envelope):
+              raise SystemExit("Invalid Depot review workflow envelope")
+          created = depot_request("Run", token, repo=repo, sha=head, ref=ref, workflowContent=[workflow])
+          run_id = created["runId"]
+          url = f"https://depot.dev/orgs/{created['orgId']}/workflows/{run_id}"
+          print(f"Depot run for {head} · {url}", flush=True)
+          terminal = False
+          previous = None
+          try:
+              deadline = time.monotonic() + 100 * 60
+              while time.monotonic() < deadline:
+                  run = depot_request("GetRun", token, runId=run_id)
+                  status = run["status"]
+                  if status != previous:
+                      print(f"Depot verification: {status}", flush=True)
+                      previous = status
+                  if status in {"failed", "cancelled", "finished"}:
+                      terminal = True
+                      break
+                  time.sleep(15)
+              if not terminal:
+                  raise RuntimeError("Depot review timed out")
+          finally:
+              if not terminal:
+                  depot_request("CancelRun", token, runId=run_id)
+          if status != "finished" or run["sha"] != head or run["repo"].lower() != repo.lower():
+              raise SystemExit(f"Depot run failed verification or source identity: {url}")
+          status = depot_request("GetRunStatus", token, runId=run_id)
+          jobs = [job for selected in status["workflows"] for job in selected["jobs"]]
+          if len(jobs) != 1:
+              raise SystemExit(f"Expected one selected Depot job: {url}")
+          job_id = jobs[0]["jobId"]
+          job = depot_request("GetJob", token, jobId=job_id)
+          if job["jobConclusion"] != "success" or job["currentAttempt"] != 1:
+              raise SystemExit(f"Depot review did not pass the selected lane: {url}")
+          output = directory / "depot-review"
+          output.mkdir()
+          receipt = {
+              "repository": repo, "head": head, "ref": ref, "lane": lane, "arch": arch,
+              "depot_run_id": run_id, "depot_job_id": job_id, "depot_url": url,
+              "actions_run": suffix, "artifacts": {},
+          }
+          artifacts = {
+              "native": {
+                  "app": f"Fleetworks-Linux-Desktop-App-x86_64-debug-{identity}",
+                  "verification": f"Fleetworks-Linux-Desktop-Verification-x86_64-debug-{identity}",
+              },
+              "web": {"web": f"Fleetworks-Intel-Web-Playwright-Reports-and-Captures-{identity}"},
+              "server": {"results": f"Fleetworks-Backend-Test-Timings-Linux-{arch}"},
+              "bert": {
+                  "bundle": f"Fleetworks-Atlas-BERT-Worker-Bundle-Linux-{arch}-{identity.replace('.', '-')}",
+                  "results": f"Fleetworks-Atlas-BERT-Runtime-Checks-Linux-{arch}-{identity.replace('.', '-')}",
+              },
+              "embedded": {},
+          }[lane]
+          if lane == "native" and os.environ["CAPTURE_UI"] == "true":
+              artifacts["ui"] = f"Fleetworks-Linux-Desktop-UI-Captures-x86_64-debug-{identity}"
+          if artifacts:
+              listing = depot_request("ListArtifacts", token, runId=run_id, jobId=job_id)["artifacts"]
+              for kind, name in artifacts.items():
+                  matches = [item for item in listing if item["name"] == name]
+                  if len(matches) != 1:
+                      raise SystemExit(f"Expected one {name} artifact from {url}")
+                  artifact = matches[0]
+                  limit = 8 * 1024**3
+                  if not 0 < int(artifact["sizeBytes"]) <= limit:
+                      raise SystemExit(f"The {kind} artifact exceeds the review size limit")
+                  archive = output / f"{kind}.zip"
+                  download_artifact(token, artifact, archive)
+                  with ZipFile(archive) as package:
+                      members = package.infolist()
+                      if len(members) > 50_000 or sum(member.file_size for member in members) > limit:
+                          raise SystemExit(f"The {kind} evidence exceeds the unpacked review bounds")
+                      for member in members:
+                          path = PurePosixPath(member.filename)
+                          if (path.is_absolute() or ".." in path.parts or "\\" in member.filename
+                                  or stat.S_ISLNK(member.external_attr >> 16)):
+                              raise SystemExit("Unsafe entry in the Depot evidence archive")
+                      package.extractall(output / kind)
+                  archive.unlink()
+                  receipt["artifacts"][kind] = name
+          if lane == "bert":
+              manifests = list((output / "results").rglob("evidence.json"))
+              if len(manifests) != 1:
+                  raise SystemExit("Expected one classifier runtime evidence manifest")
+              evidence = json.loads(manifests[0].read_text(encoding="utf-8"))
+              if (evidence["source_sha"] != head or evidence["arch"] != arch or evidence["dirty"]
+                      or evidence["status"] != "passed" or evidence["unit_tests_passed"] < 1
+                      or any(evidence[key]["status"] != "passed"
+                             for key in ("build_inference", "extracted_inference"))
+                      or not evidence.get("actions_artifact", {}).get("id")):
+                  raise SystemExit("Missing or mismatched native classifier runtime evidence")
+          (output / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              print(f"Verified {lane} ({arch}) at `{head}` on [Depot CI]({url}).", file=summary)
+          PY
+      - name: Retain Depot run identity and verification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Depot-Review-${{ inputs.lane }}-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/depot-review/receipt.json
+            ${{ runner.temp }}/depot-review/results/
+            ${{ runner.temp }}/depot-review/verification/
+            ${{ runner.temp }}/depot-review/bundle/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Relocate the exact native candidate for Actions package consumers
+        if: inputs.lane == 'native'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Desktop-App-x86_64-debug-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/app/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Relocate exact Linux UI captures
+        if: inputs.lane == 'native' && inputs.capture-ui
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Desktop-UI-Captures-x86_64-debug-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/ui/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Relocate exact Web captures for review
+        if: inputs.lane == 'web'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Intel-Web-Playwright-Reports-and-Captures-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/web/
+          if-no-files-found: error
+          retention-days: 7

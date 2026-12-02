@@ -22,7 +22,9 @@ Before a comment or push, read the PR with `gh api repos/xxxcess/argos-osint/pul
 
 Use GitHub Actions for every applicable check, test, build, image or Compose smoke, benchmark, and Rune or Playwright capture that can run there. Plan the affected lanes, push the scoped changes, and verify evidence on the exact PR head. Use an existing scoped dispatch when the regular lane lacks a required test or capture. Reuse successful results when the relevant inputs still match.
 
-Follow the repository's [build provider selection](../../../docs/wiki/code/ci.md#switch-the-default-provider) for image and Linux native jobs. GitHub-hosted builds are the default. Select Depot for a manual comparison when the task calls for it.
+Follow the repository's [per-pass provider selection](../../../docs/wiki/code/ci.md#switch-the-default-provider). The first pass defaults to GitHub runners and Buildx. The second defaults to Depot CI for affected Linux backend and Web jobs and Depot Container Builds for affected images. Both physical Mac targets run on GitHub. Standard diagnostics and release builds use their own provider settings.
+
+For an authorized early package, [dispatch both Mac targets](../../../docs/wiki/code/ci.md#start-mac-packages-early) at the exact candidate head while Linux runs. Use a workflow branch with the candidate's packaging contract when dispatching an open Nightly PR by number. Keep the preview and the required same-head second pass separate in the verification record.
 
 Apply this to Core, UI, integration owners, and subagents. Local work covers source inspection, edits, formatting, Git and commit-policy preflight, and inspecting hosted artifacts. Use a passing hosted build for an authorized live native review. Run a local check or build only for necessary evidence GitHub CI cannot supply and within the user's authorized scope. Report missing coverage as pending with the reason.
 

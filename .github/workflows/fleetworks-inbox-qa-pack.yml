@@ -15,6 +15,9 @@ on:
       probe-all-models:
         type: boolean
         default: false
+      stream-gate:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -120,6 +123,7 @@ jobs:
           retention-days: 14
       - &build_fixture
         name: Build the fixture worker that holds after its first real finding
+        if: inputs.stream-gate
         shell: bash
         run: |
           set -euo pipefail
@@ -157,6 +161,7 @@ jobs:
           PY
       - &upload_fixture
         name: Retain the separate Inbox QA streaming fixture worker
+        if: inputs.stream-gate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Fleetworks-Inbox-QA-Stream-Gate-${{ inputs.target }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}

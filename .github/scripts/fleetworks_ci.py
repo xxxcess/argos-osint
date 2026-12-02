@@ -18,9 +18,12 @@ POLICY_SCOPES = {
     ".github/workflows/gsd-nightly-ui.yml": {"desktop", "local_backend", "web"},
     ".github/workflows/fleetworks-native-linux-route.yml": {"desktop", "local_backend"},
     ".github/workflows/fleetworks-native-linux-depot-pilot.yml": {"desktop", "local_backend"},
+    ".github/workflows/fleetworks-depot-review.yml": {"desktop", "local_backend", "server", "storage", "queue", "bert", "web"},
     ".github/scripts/fleetworks_ci.py": {"desktop", "local_backend"},
     ".github/scripts/test_fleetworks_ci.py": {"desktop", "local_backend"},
     "scripts/depot_native_ci.py": {"desktop", "local_backend"},
+    "scripts/depot_review_ci.py": {"desktop", "local_backend", "server", "storage", "queue", "bert", "web"},
+    ".github/scripts/test_depot_review_ci.py": {"desktop", "local_backend", "server", "storage", "queue", "bert", "web"},
     "scripts/fleetworks_verify.py": {"desktop", "local_backend"},
     "scripts/test_fleetworks_verify.py": {"desktop", "local_backend"},
     "deploy/compose.yml": {"server", "compose", "web", "web_dev"},
@@ -265,6 +268,28 @@ def build_providers(repository_provider, requested_builder):
     return automatic, automatic if requested_builder in ("", "auto") else requested_builder
 
 
+def review_providers(stage, nightly_review, fork, repository_provider, requested_builder,
+                     first_provider="", second_provider="", first_builder="", second_builder=""):
+    """Select review compute independently from the standard or release provider."""
+    automatic, selected = build_providers(repository_provider, requested_builder)
+    if not nightly_review or fork or stage == "standard":
+        return automatic, selected, "github"
+    provider, image_builder = {
+        "first": (first_provider or "github", first_builder),
+        "second": (second_provider or "depot", second_builder),
+    }[stage]
+    prefix = f"FLEETWORKS_{stage.upper()}_PASS"
+    if provider not in {"github", "depot"}:
+        raise ValueError(f"{prefix}_PROVIDER must be github, depot, or unset")
+    if image_builder not in {"", "buildx", "depot"}:
+        raise ValueError(f"{prefix}_IMAGE_BUILDER must be buildx, depot, or unset")
+    selected = (
+        requested_builder if requested_builder not in ("", "auto")
+        else image_builder or ("depot" if provider == "depot" else "buildx")
+    )
+    return automatic, selected, provider
+
+
 def exact_revision(value):
     return isinstance(value, str) and bool(re.fullmatch(r"(?!0{40}$)[a-f0-9]{40}", value))
 
@@ -384,13 +409,19 @@ def main():
             print(f"head={head}", file=output)
     elif args.command == "providers":
         try:
-            automatic, selected = build_providers(os.environ["REPOSITORY_CI_PROVIDER"],
-                                                  os.environ["REQUESTED_IMAGE_BUILDER"])
+            automatic, selected, runner = review_providers(
+                os.environ["FLEETWORKS_STAGE"], os.environ["NIGHTLY_REVIEW"] == "true",
+                os.environ["FORK_PR"] == "true", os.environ["REPOSITORY_CI_PROVIDER"],
+                os.environ["REQUESTED_IMAGE_BUILDER"], os.environ["FIRST_PASS_PROVIDER"],
+                os.environ["SECOND_PASS_PROVIDER"], os.environ["FIRST_PASS_IMAGE_BUILDER"],
+                os.environ["SECOND_PASS_IMAGE_BUILDER"],
+            )
         except ValueError as error:
             raise SystemExit(str(error)) from error
         with args.output.open("a", encoding="utf-8") as output:
             print(f"automatic={automatic}", file=output)
             print(f"selected={selected}", file=output)
+            print(f"review_runner={runner}", file=output)
     else:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         inbox_qa = os.environ.get("INBOX_QA_ELIGIBLE") == "true" and inbox_qa_affected(plan["scope"])

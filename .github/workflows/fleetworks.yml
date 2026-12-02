@@ -178,6 +178,8 @@ jobs:
       review_image_skip_reason: ${{ steps.image_execution.outputs.skip_reason }}
       trusted_nightly_release: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' }}
       automatic_image_builder: ${{ steps.builders.outputs.automatic }}
+      review_runner: ${{ steps.builders.outputs.review_runner }}
+      review_base: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha }}
       selected_image_builder: ${{ steps.builders.outputs.selected }}
       local_backend: ${{ steps.verification.outputs.local_backend }}
       server: ${{ steps.verification.outputs.server }}
@@ -203,11 +205,30 @@ jobs:
           ref: ${{ env.FLEETWORKS_HEAD }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Validate second pass against the open PR and green first pass
+        if: inputs.stage == 'second'
+        id: promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          STANDARD_BASE: ${{ inputs.base }}
+          COMPONENTS: ${{ inputs.components }}
+        run: python3 .github/scripts/fleetworks_ci.py promote --output "$GITHUB_OUTPUT"
+
       - name: Select CI build providers
         id: builders
         env:
           REPOSITORY_CI_PROVIDER: ${{ vars.FLEETWORKS_CI_PROVIDER }}
           REQUESTED_IMAGE_BUILDER: ${{ inputs.image_builder }}
+          FIRST_PASS_PROVIDER: ${{ vars.FLEETWORKS_FIRST_PASS_PROVIDER }}
+          SECOND_PASS_PROVIDER: ${{ vars.FLEETWORKS_SECOND_PASS_PROVIDER }}
+          FIRST_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_FIRST_PASS_IMAGE_BUILDER }}
+          SECOND_PASS_IMAGE_BUILDER: ${{ vars.FLEETWORKS_SECOND_PASS_IMAGE_BUILDER }}
+          FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          NIGHTLY_REVIEW: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
+                (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') }}
         run: python3 .github/scripts/fleetworks_ci.py providers --output "$GITHUB_OUTPUT"
       - name: Validate explicitly requested image build
         if: github.event_name == 'workflow_dispatch' && (inputs.image_builder != 'auto' || inputs.native_embedded_image)
@@ -239,17 +260,6 @@ jobs:
             echo '::error::The native Embedded image requires a standard full dispatch with components=native or all'
             exit 1
           fi
-      - name: Validate second pass against the open PR and green first pass
-        if: inputs.stage == 'second'
-        id: promotion
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr }}
-          EXPECTED_HEAD: ${{ inputs.head }}
-          STANDARD_BASE: ${{ inputs.base }}
-          COMPONENTS: ${{ inputs.components }}
-        run: python3 .github/scripts/fleetworks_ci.py promote --output "$GITHUB_OUTPUT"
-
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version-file: .node-version
@@ -518,6 +528,8 @@ jobs:
       needs.scope.outputs.storage == 'true' || needs.scope.outputs.bert == 'true'
     uses: ./.github/workflows/gsd-nightly-core.yml
     with:
+      review-runner: ${{ needs.scope.outputs.review_runner }}
+      review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
       full: ${{ needs.scope.outputs.full == 'true' }}
       publish: ${{ needs.scope.outputs.publish == 'true' }}
@@ -529,7 +541,9 @@ jobs:
       storage: ${{ needs.scope.outputs.storage == 'true' }}
       queue: ${{ needs.scope.outputs.queue == 'true' }}
       bert: ${{ needs.scope.outputs.bert == 'true' }}
+      inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
     secrets:
+      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
       depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.core_native_linux == 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
 
   gsd_ui:
@@ -540,6 +554,8 @@ jobs:
       needs.scope.outputs.desktop_macos == 'true' || needs.scope.outputs.web == 'true'
     uses: ./.github/workflows/gsd-nightly-ui.yml
     with:
+      review-runner: ${{ needs.scope.outputs.review_runner }}
+      review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
       full: ${{ needs.scope.outputs.full == 'true' }}
       publish: ${{ needs.scope.outputs.publish == 'true' }}
@@ -550,6 +566,7 @@ jobs:
       web-dev: ${{ needs.scope.outputs.web_dev == 'true' }}
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
     secrets:
+      depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
       depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
 
   inbox_qa_packs:

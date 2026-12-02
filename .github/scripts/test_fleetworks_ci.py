@@ -32,6 +32,37 @@ class BuildProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Image builder"):
             ci.build_providers("github", "unknown")
 
+    def test_nightly_defaults_split_staged_compute_and_image_builds(self):
+        self.assertEqual(ci.review_providers("first", True, False, "depot", "auto"),
+                         ("depot", "buildx", "github"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "auto"),
+                         ("buildx", "depot", "depot"))
+
+    def test_review_passes_and_image_builders_override_independently(self):
+        variables = {
+            "first_provider": "depot", "first_builder": "buildx",
+            "second_provider": "github", "second_builder": "depot",
+        }
+        self.assertEqual(ci.review_providers("first", True, False, "", "auto", **variables),
+                         ("buildx", "buildx", "depot"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "auto", **variables),
+                         ("buildx", "depot", "github"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "buildx", **variables),
+                         ("buildx", "buildx", "github"))
+
+    def test_standard_release_non_nightly_and_fork_runners_keep_existing_route(self):
+        for stage, nightly, fork in (("standard", True, False), ("second", False, False),
+                                      ("first", True, True)):
+            with self.subTest(stage=stage, nightly=nightly, fork=fork):
+                self.assertEqual(ci.review_providers(stage, nightly, fork, "depot", "auto"),
+                                 ("depot", "depot", "github"))
+
+    def test_invalid_pass_configuration_names_the_failed_variable(self):
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_FIRST_PASS_PROVIDER"):
+            ci.review_providers("first", True, False, "", "auto", first_provider="other")
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_SECOND_PASS_IMAGE_BUILDER"):
+            ci.review_providers("second", True, False, "", "", second_builder="other")
+
 
 class MacOSPreviewTests(unittest.TestCase):
     def test_preview_pins_the_dispatched_branch_when_no_pr_is_given(self):

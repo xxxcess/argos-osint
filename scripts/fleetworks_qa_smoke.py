@@ -124,6 +124,7 @@ SEED_PHASE_ELAPSED = re.compile(r'\belapsed_us=([0-9]{1,20})(?=$|[\s,])')
 CATALOG_PHASE = re.compile(r'\bphase="?([a-z_]{1,40})"?(?=$|[\s,])')
 SEED_PHASES = {"admission", "csv_spool_validation", "job_progress", "job_log", "final_progress"}
 SHUTDOWN_PHASES = {
+    "ipc_input_stopped", "ipc_uploads_stopped", "maintenance_stopped", "shutdown_ack_queued",
     "ipc_drained", "health_stopped", "qa_stopped", "context_released",
     "runtime_shutdown_started", "runtime_shutdown_finished",
 }
@@ -228,8 +229,13 @@ def until(probe, ready, description, *, timeout=90, interval=0.25):
 
 def report_diagnostics(logs):
     stages = set()
+    shutdown_phases = []
     lines = ANSI.sub("", logs).splitlines()
     for line in lines:
+        if "embedded_backend_shutdown_phase" in line:
+            phases = CATALOG_PHASE.findall(line)
+            if len(phases) == 1 and phases[0] in SHUTDOWN_PHASES and phases[0] not in shutdown_phases:
+                shutdown_phases.append(phases[0])
         for code in CONTEXT_DIAGNOSTIC.findall(line):
             stages.add(("workstation_context", code, ()))
         for stage, code in DIAGNOSTIC.findall(line):
@@ -239,6 +245,7 @@ def report_diagnostics(logs):
         "qa_failure_stages": [
             {"stage": stage, "code": code, **dict(details)} for stage, code, details in sorted(stages)
         ],
+        "backend_shutdown_phases": shutdown_phases,
         "diagnostic_log_lines": len(lines),
     }), file=sys.stderr)
 
@@ -1829,10 +1836,12 @@ def run_catalog(args):
 
 @contextmanager
 def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
-                        isolated_root=None, inference_profile=None, pack_override=None, installation_marker=None):
+                        isolated_root=None, inference_profile=None, pack_override=None, installation_marker=None,
+                        log_filter=None):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
                                        qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
-                                       qa_inference_profile=inference_profile, qa_pack_override=pack_override)
+                                       qa_inference_profile=inference_profile, qa_pack_override=pack_override,
+                                       log_filter=log_filter)
     try:
         session.hello()
         ensured, _ = session.request_json({"op": "registration_ensure", "args": {

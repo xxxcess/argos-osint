@@ -137,18 +137,11 @@ pub(crate) async fn run_with_config(
     let tools = Arc::new(manual::Tools::default());
     let relinquished = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
-    let index_interval = if relinquish_on_shutdown {
-        // Poll between the writer admission windows so local batches don't
-        // miss a full window to scheduling jitter. Write pacing is unchanged.
-        Duration::from_millis(250)
-    } else {
-        Duration::from_secs(1)
-    };
     tasks.spawn(index_loop(
         repo.clone(),
         index,
         receive.clone(),
-        index_interval,
+        relinquish_on_shutdown,
     ));
     let runtime = LaneRuntime {
         repo: repo.clone(),
@@ -204,18 +197,34 @@ async fn index_loop(
     repo: Repository,
     mut index: Option<ActorIndexWorker>,
     mut stop: watch::Receiver<bool>,
-    interval: Duration,
+    embedded: bool,
 ) -> Result<()> {
+    let interval = if embedded {
+        // Poll between writer admission windows without changing write pacing.
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(1)
+    };
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            _ = stop.changed() => break,
+            biased;
+            _ = wait_stop(&mut stop) => break,
             _ = tick.tick() => {
                 if let Some(index) = index.as_mut() {
-                    // The durable lease and persisted body reconcile an uncertain
-                    // outcome. Never start another concurrent tick locally.
-                    if index.tick(&repo).await.is_err() {
+                    let work = index.tick(&repo);
+                    let result = if embedded {
+                        // Shutdown can leave a prepared batch replayable. The
+                        // coordinator releases its fenced lease after this loop.
+                        let Some(result) = index_tick_until_stop(&mut stop, work).await else {
+                            break;
+                        };
+                        result
+                    } else {
+                        work.await
+                    };
+                    if result.is_err() {
                         tracing::warn!(code = "actor_index_tick_failed", "Actor index coordinator will reconcile durable state");
                     }
                 }
@@ -229,6 +238,17 @@ async fn index_loop(
         let _ = index.release(&repo).await;
     }
     Ok(())
+}
+
+async fn index_tick_until_stop<T>(
+    stop: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = wait_stop(stop) => None,
+        result = work => Some(result),
+    }
 }
 
 async fn relay(
@@ -677,6 +697,26 @@ async fn handle(
 #[cfg(all(test, feature = "embedded"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn embedded_index_tick_yields_to_shutdown_before_the_write_returns() {
+        let (stop, mut stopping) = watch::channel(false);
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let write = async {
+            started.send(()).expect("report that the write started");
+            std::future::pending::<()>().await;
+        };
+        let signal = async {
+            writing.await.expect("wait for the in-flight write");
+            stop.send(true).expect("signal shutdown");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(index_tick_until_stop(&mut stopping, write), signal)
+        })
+        .await
+        .expect("an in-flight index tick must yield to Embedded shutdown");
+        assert!(result.is_none());
+    }
 
     #[tokio::test]
     async fn relinquish_on_shutdown_preserves_retry_budget_and_resumes_same_job_id() {

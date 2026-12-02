@@ -465,17 +465,21 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
         satin.frame(0.0);
         matte.frame(0.0);
         if page == Page::Workstation {
-            let alpha = |runtime: &Runtime<State>| {
+            let alpha = |runtime: &Runtime<State>, key: &str| {
                 runtime
                     .elements()
                     .into_iter()
-                    .find(|element| element.key.as_deref() == Some("workstation-status-actions"))
-                    .expect("status controls surface")
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("expected {key}"))
                     .fill
                     .a
             };
-            assert!(alpha(&satin) > 0.0 && alpha(&satin) < 1.0);
-            assert_eq!(alpha(&matte), 1.0);
+            assert_eq!(alpha(&satin, "workstation-status-actions"), 0.0);
+            assert_eq!(alpha(&matte, "workstation-status-actions"), 0.0);
+            let avatar = crate::views::WORKSTATION_FOLDER_TOGGLE;
+            let satin_alpha = alpha(&satin, avatar);
+            assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
+            assert_eq!(alpha(&matte, avatar), 1.0);
             for runtime in [&mut satin, &mut matte] {
                 assert!(runtime
                     .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)

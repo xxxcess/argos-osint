@@ -1408,14 +1408,12 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
     rune::el()
         .key("workstation-control-strip")
         .pin(Some(20.0), None, None, Some(14.0))
-        .child(workstation_control_surface(
+        .child(
             rune::row()
                 .key("workstation-status-actions")
                 .padding(6.0)
-                .radius(28.0)
                 .child(controls),
-            preferences,
-        ))
+        )
 }
 
 fn workstation_connection_control(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1438,11 +1436,6 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
         .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
 }
 
-fn workstation_control_surface(controls: El, preferences: ViewPreferences) -> El {
-    let alpha = if preferences.matte() { 1.0 } else { 0.68 };
-    controls.fill(theme::hex(theme::SURFACE).alpha(alpha))
-}
-
 fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let distributed_label = "Connect to a Distributed backend";
     let busy = state.connection_action_pending();
@@ -1453,13 +1446,12 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
     } else {
         ("Start Embedded", StatusTone::Ok)
     };
-    let options = rune::col()
+    rune::col()
         .key("workstation-connection-options")
         .role("group")
         .label("Backend and actor actions")
         .pin(Some(-6.0), None, None, Some(44.0))
         .padding(6.0)
-        .radius(28.0)
         .items_end()
         .gap(6.0)
         .focus_return(WORKSTATION_CONNECTION_TOGGLE)
@@ -1517,8 +1509,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                     .color(kit.c.icon_muted)
                     .a11y_hidden(),
             ),
-        );
-    workstation_control_surface(options, preferences)
+        )
 }
 
 fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

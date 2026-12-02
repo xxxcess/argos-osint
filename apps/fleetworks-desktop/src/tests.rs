@@ -690,7 +690,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let bottom_gap = top + height - folder.rect[1] - folder.rect[3];
         assert!((0.0..=36.0).contains(&left_gap));
         assert!((0.0..=36.0).contains(&bottom_gap));
-        assert!(controls.fill.a > 0.0 && controls.fill.a < 1.0);
+        assert_eq!(controls.fill.a, 0.0);
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
         let table = status_check_element(&runtime, "readiness-status-table");
@@ -704,6 +704,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         press_status_check(&mut runtime, &mut frame);
         let horizontal = assert_status_check_fully_visible(&runtime, FOLDER_OPTIONS);
         let expanded_controls = assert_status_check_fully_visible(&runtime, ACTIONS);
+        assert_eq!(expanded_controls.fill.a, 0.0);
         let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
         assert!(avatar.path.starts_with(&horizontal.path));
         assert!(folder.rect[0] + folder.rect[2] <= avatar.rect[0]);
@@ -715,8 +716,9 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert!(runtime.find(OPTIONS).is_none());
 
         press_status_check(&mut runtime, &mut frame);
-        let options = assert_status_check_fully_visible(&runtime, OPTIONS).rect;
-        assert!(options[1] + options[3] <= avatar.rect[1] + 0.5);
+        let options = assert_status_check_fully_visible(&runtime, OPTIONS);
+        assert_eq!(options.fill.a, 0.0);
+        assert!(options.rect[1] + options.rect[3] <= avatar.rect[1] + 0.5);
         let expanded_avatar = status_check_element(&runtime, CONNECTION);
         assert_eq!(expanded_avatar.rect, avatar.rect);
         assert_eq!(expanded_avatar.expanded, Some(true));

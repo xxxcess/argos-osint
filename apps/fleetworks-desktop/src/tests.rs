@@ -805,6 +805,7 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     const POWER: &str = crate::views::CONNECT_EMBEDDED;
     const CHOOSE: &str = "workstation-folder-choose";
     const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
+    const WORKSTATION_CONNECT_CHEVRON: &str = "workstation-connect-chevron";
     const CONNECTION_CHEVRON: &str = "workstation-connection-chevron";
     const FOLDER_OPTIONS: &str = "workstation-folder-options";
     const CONNECTION_OPTIONS: &str = "workstation-connection-options";
@@ -875,16 +876,21 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     let workstation = assert_status_check_fully_visible(&runtime, WORKSTATION);
     assert!(runtime.find(FOLDER_OPTIONS).is_none());
     assert!(runtime.find(CONNECT).is_none());
+    assert!(runtime.find(WORKSTATION_CONNECT_CHEVRON).is_none());
 
     press_status_check(&mut runtime, &mut frame);
     let connect = assert_status_check_fully_visible(&runtime, CONNECT);
     let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
     let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
     let folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
+    let connect_chevron = assert_status_check_fully_visible(&runtime, WORKSTATION_CONNECT_CHEVRON);
     let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
     let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
     assert!(connect.focus_visible);
-    assert!(workstation.rect[0] + workstation.rect[2] <= connect.rect[0]);
+    assert!(workstation.rect[0] + workstation.rect[2] <= connect_chevron.rect[0]);
+    assert!(connect_chevron.rect[0] + connect_chevron.rect[2] <= connect.rect[0]);
+    assert_eq!(center_y(connect_chevron.rect), center_y(connect.rect));
+    assert!(!connect_chevron.focusable);
     assert_eq!(connect.rect[1], workstation.rect[1]);
     for action in [&cloud, &choose, &folder_chevron] {
         assert_eq!(center_x(action.rect), center_x(workstation.rect));
@@ -910,6 +916,7 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert!(!connection_chevron.focusable);
     let tree = runtime.accessibility_json().to_string();
     assert!(!tree.contains(FOLDER_CHEVRON));
+    assert!(!tree.contains(WORKSTATION_CONNECT_CHEVRON));
     assert!(!tree.contains(CONNECTION_CHEVRON));
     assert_eq!(
         status_check_element(&runtime, WORKSTATION).rect,

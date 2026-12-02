@@ -1216,6 +1216,7 @@ pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-t
 const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
+const WORKSTATION_CONNECT_CHEVRON: &str = "workstation-connect-chevron";
 const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
 const CONNECT_SEED_ACTORS: &str = "workstation-connection-seed";
 const WORKSTATION_AVATAR_SIZE: f32 = 44.0;
@@ -1415,13 +1416,14 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
     let controls = if !expanded {
         controls
     } else if state.connected_to_embedded() {
+        let connect_available = state.connection_profiles.embedded_target_selected;
         controls
             .child(embedded_folder_options(state, preferences, kit))
+            .children(connect_available.then(|| {
+                workstation_chevron(WORKSTATION_CONNECT_CHEVRON, &icons::CHEVRON_RIGHT, kit)
+            }))
             .children(
-                state
-                    .connection_profiles
-                    .embedded_target_selected
-                    .then(|| workstation_connection_control(state, preferences, kit)),
+                connect_available.then(|| workstation_connection_control(state, preferences, kit)),
             )
     } else {
         controls.child(workstation_folder_options(state, preferences, kit))

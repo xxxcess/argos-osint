@@ -1839,6 +1839,8 @@ mod tests {
 
     #[test]
     fn folder_selection_reveals_connect_while_embedded_is_offline() {
+        const CHOOSE_FOLDER: &str = "workstation-folder-choose";
+        const FOLDER_CHEVRON: &str = "workstation-folder-chevron";
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
         assert!(runtime.find("startup-distributed").is_none());
@@ -1854,35 +1856,50 @@ mod tests {
 
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
         runtime.frame(0.15);
-        assert_focused(&runtime, "workstation-folder-choose");
+        assert_focused(&runtime, CHOOSE_FOLDER);
         assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
-        click(&mut runtime, "workstation-folder-choose");
-        runtime.frame(0.05);
+        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
+        let workstation = runtime
+            .presented(views::WORKSTATION_FOLDER_TOGGLE)
+            .expect("Workstation avatar")
+            .0;
+        let choose = runtime.presented(CHOOSE_FOLDER).expect("Choose folder").0;
+        let chevron = runtime.presented(FOLDER_CHEVRON).expect("upward chevron").0;
+        let center_x = |rect: [f32; 4]| rect[0] + rect[2] / 2.0;
+        assert_eq!(center_x(choose), center_x(workstation));
+        assert_eq!(center_x(chevron), center_x(workstation));
+        assert!(choose[1] + choose[3] <= chevron[1]);
+        assert!(chevron[1] + chevron[3] <= workstation[1]);
+
+        click(&mut runtime, CHOOSE_FOLDER);
+        runtime.frame(0.2);
         assert!(!runtime.state.connection_profiles.embedded_target_selected);
         click(&mut runtime, LOCAL);
-        runtime.frame(0.05);
+        runtime.frame(0.25);
         assert!(runtime.state.connection_profiles.embedded_target_selected);
         assert!(runtime.state.intents.contains(&Intent::Connect));
         click(&mut runtime, BACK);
-        runtime.frame(0.05);
+        runtime.frame(0.3);
         click(&mut runtime, BACK);
-        runtime.frame(0.05);
+        runtime.frame(0.35);
         assert!(runtime.find("screen-workstation").is_some());
         assert!(runtime.find("inbox-toggle").is_none());
+        let epoch = runtime.state.connection.epoch;
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
-        runtime.frame(0.05);
+        runtime.frame(0.4);
         assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
         click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
-        runtime.frame(0.2);
-        click(&mut runtime, views::CONNECT_DISTRIBUTED);
-        runtime.frame(0.3);
-        assert!(runtime.find(GATEWAY_ORIGIN_INPUT).is_some());
-        assert!(runtime.find("distributed-connection-dialog").is_some());
-        assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("startup-folder-grid").is_none());
-        assert!(!runtime.state.intents.contains(&Intent::PairingConnect));
-        key(&mut runtime, Key::Escape);
-        runtime.frame(0.4);
+        runtime.frame(0.45);
+        assert_focused(&runtime, views::CONNECT_EMBEDDED);
+        assert!(runtime.find(views::CONNECT_DISTRIBUTED).is_none());
+        click(&mut runtime, views::CONNECT_EMBEDDED);
+        runtime.frame(0.5);
+        assert!(runtime.state.startup.active());
+        assert!(runtime.find("startup-folder-grid").is_some());
+        assert!(!runtime.state.connected());
+        assert_eq!(runtime.state.connection.epoch, epoch);
+        click(&mut runtime, BACK);
+        runtime.frame(0.55);
         assert!(!runtime.state.startup.active());
         assert!(runtime.find("screen-workstation").is_some());
         assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);

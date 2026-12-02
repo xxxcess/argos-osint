@@ -1251,7 +1251,7 @@ impl State {
                 Some(WorkstationMenu::Connection),
                 if self.connection_action_pending() {
                     WORKSTATION_CONNECTION_TOGGLE
-                } else if self.connected_to_embedded() {
+                } else if self.uses_embedded_workstation_layout() {
                     CONNECT_EMBEDDED
                 } else {
                     CONNECT_DISTRIBUTED
@@ -1274,8 +1274,10 @@ impl State {
         self.local_backend.stopping || self.connection.status == ConnectionStatus::Connecting
     }
 
-    fn connected_to_embedded(&self) -> bool {
-        self.is_local_backend() && self.connected()
+    fn uses_embedded_workstation_layout(&self) -> bool {
+        // The initial offline view defaults to the workstation folder chooser.
+        self.is_local_backend()
+            || (!self.connected() && !self.connection_profiles.embedded_target_selected)
     }
 
     fn toggle_embedded_from_status(&mut self, tx: &mut rune::Tx) {
@@ -1415,7 +1417,7 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
         .child(avatar);
     let controls = if !expanded {
         controls
-    } else if state.connected_to_embedded() {
+    } else if state.uses_embedded_workstation_layout() {
         let connect_available = state.connection_profiles.embedded_target_selected;
         controls
             .child(embedded_folder_options(state, preferences, kit))
@@ -1477,7 +1479,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
         State::toggle_embedded_from_status,
     )
     .help(power_label);
-    let (options, offset, label) = if state.connected_to_embedded() {
+    let (options, offset, label) = if state.uses_embedded_workstation_layout() {
         (
             rune::row()
                 .pin(
@@ -1546,9 +1548,7 @@ fn embedded_folder_options(state: &State, preferences: ViewPreferences, kit: &Ki
             Transition::offset(0.0, 12.0).combined(Transition::opacity()),
         ))
         .children(
-            state
-                .connection_profiles
-                .embedded_target_selected
+            (state.connected() && state.connection_profiles.embedded_target_selected)
                 .then(|| distributed_connection_button(state, preferences, kit)),
         )
         .child(choose_workstation_folder_button(preferences, kit))

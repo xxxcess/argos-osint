@@ -966,13 +966,34 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert_ne!(runtime.state.connection.epoch, epoch);
     assert!(runtime.state.registration.context.is_none());
     assert!(!runtime.state.startup.active());
-    let connect = assert_status_check_fully_visible(&runtime, CONNECT);
-    let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
-    assert!(connect.focused);
-    assert!(connect.rect[0] + connect.rect[2] <= choose.rect[0]);
-    assert_eq!(connect.rect[1], choose.rect[1]);
+    let stopped_workstation = assert_status_check_fully_visible(&runtime, WORKSTATION);
+    let stopped_connect = assert_status_check_fully_visible(&runtime, CONNECT);
+    let stopped_choose = assert_status_check_fully_visible(&runtime, CHOOSE);
+    let stopped_folder_chevron = assert_status_check_fully_visible(&runtime, FOLDER_CHEVRON);
+    assert_eq!(stopped_workstation.rect, workstation.rect);
+    assert_eq!(stopped_connect.rect, connect.rect);
+    assert_eq!(
+        assert_status_check_fully_visible(&runtime, WORKSTATION_CONNECT_CHEVRON).rect,
+        connect_chevron.rect
+    );
+    assert_eq!(stopped_folder_chevron.rect, folder_chevron.rect);
+    assert!(stopped_connect.focus_visible);
+    assert_eq!(center_x(stopped_choose.rect), center_x(workstation.rect));
+    assert!(stopped_choose.rect[1] + stopped_choose.rect[3] <= stopped_folder_chevron.rect[1]);
     assert!(runtime.find(CLOUD).is_none());
     assert!(runtime.find(POWER).is_none());
+    assert!(runtime.find("inbox-toggle").is_none());
+
+    press_status_check(&mut runtime, &mut frame);
+    let start = assert_status_check_fully_visible(&runtime, POWER);
+    assert_eq!(start.rect, power.rect);
+    assert_eq!(start.label.as_deref(), Some("Start Embedded"));
+    assert!(start.focus_visible);
+    assert_eq!(
+        assert_status_check_fully_visible(&runtime, CONNECTION_CHEVRON).rect,
+        connection_chevron.rect
+    );
+    assert!(runtime.find(CLOUD).is_none());
     assert!(runtime.find("inbox-toggle").is_none());
 
     runtime.update(|state, _| state.open_command_panel());
@@ -1043,7 +1064,10 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     assert!(disconnected.find(CONNECT).is_none());
 
     // Continue with an offline workstation that already has a selected folder.
-    disconnected.update(|state, _| state.connection_profiles.embedded_target_selected = true);
+    disconnected.update(|state, _| {
+        state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        state.connection_profiles.embedded_target_selected = true;
+    });
     disconnected.frame(0.31);
     disconnected.frame(0.5);
     let (x, y) = disconnected.find(CONNECT).expect("Connection control");

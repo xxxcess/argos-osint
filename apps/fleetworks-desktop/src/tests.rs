@@ -1896,6 +1896,10 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
             press_status_check(&mut runtime, &mut frame);
         }
         assert!(runtime.find("backend-readiness-checks").is_some());
+        assert_eq!(
+            runtime.find("readiness-status-table-header").is_some(),
+            setup
+        );
         assert!(runtime.find(FAILED_DETAIL).is_none());
 
         let failed = status_check_element(&runtime, FAILED_ROW);
@@ -2083,14 +2087,7 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     assert!(runtime.find("readiness-critical-action").is_none());
     assert_status_check_fully_visible(&runtime, "readiness-trigger-jobs");
     assert!(runtime.find("workstation-services").is_none());
-    let header = status_check_element(&runtime, "readiness-status-table-header");
-    let column_labels: Vec<_> = runtime
-        .elements()
-        .into_iter()
-        .filter(|element| element.path.starts_with(&format!("{}/", header.path)))
-        .filter_map(|element| element.text)
-        .collect();
-    assert_eq!(column_labels, ["Service", "Status", "Action"]);
+    assert!(runtime.find("readiness-status-table-header").is_none());
     let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
     let gateway_status = status_check_element(&runtime, "readiness-status-gateway");
     let jobs_status = status_check_element(&runtime, "readiness-status-jobs");

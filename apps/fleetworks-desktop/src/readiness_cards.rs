@@ -223,7 +223,8 @@ pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, k
         )
         .children(open.then(|| {
             if state.connected() {
-                checks(state, preferences, kit).focus_return("status-checks-toggle")
+                checks(state, preferences, kit, CheckTableHeader::Hidden)
+                    .focus_return("status-checks-toggle")
             } else {
                 quiet("Connect a backend to see status checks.", kit)
             }
@@ -246,7 +247,7 @@ pub(crate) fn setup_section(state: &State, preferences: ViewPreferences, kit: &K
         .children(
             state
                 .setup_advanced_open
-                .then(|| checks(state, preferences, kit)),
+                .then(|| checks(state, preferences, kit, CheckTableHeader::Visible)),
         )
 }
 
@@ -345,10 +346,16 @@ struct StatusCheckRow<'a> {
     primary: Option<ReadinessActionId>,
 }
 
-fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+#[derive(Clone, Copy)]
+enum CheckTableHeader {
+    Visible,
+    Hidden,
+}
+
+fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, header: CheckTableHeader) -> El {
     let assistant = state.assistant_health();
     let assistant_row = || assistant.map(|health| assistant_check_row(state, health, kit));
-    let assistant_table = || assistant_row().map(|row| status_table([row], kit));
+    let assistant_table = || assistant_row().map(|row| status_table([row], kit, header));
     let mut body = rune::col()
         .key("backend-readiness-checks")
         .w_full()
@@ -441,25 +448,28 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             .map(|row| check_row(state, row, preferences, kit))
             .chain(assistant_row()),
         kit,
+        header,
     ))
 }
 
-fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit) -> El {
-    let heading = |title: &'static str| {
-        rune::text(title)
-            .role("columnheader")
-            .font(kit.ty.text_xsmall)
-            .color(kit.c.text_muted)
-            .wrap()
-    };
-    let header = table_cells(
-        heading("Service").pl(SERVICE_LABEL_INSET),
-        heading("Status"),
-        heading("Action"),
-    )
-    .key("readiness-status-table-header")
-    .role("row")
-    .min_h(24.0);
+fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, header: CheckTableHeader) -> El {
+    let header = matches!(header, CheckTableHeader::Visible).then(|| {
+        let heading = |title: &'static str| {
+            rune::text(title)
+                .role("columnheader")
+                .font(kit.ty.text_xsmall)
+                .color(kit.c.text_muted)
+                .wrap()
+        };
+        table_cells(
+            heading("Service").pl(SERVICE_LABEL_INSET),
+            heading("Status"),
+            heading("Action"),
+        )
+        .key("readiness-status-table-header")
+        .role("row")
+        .min_h(24.0)
+    });
     rune::col()
         .key("readiness-status-table")
         .role("table")
@@ -467,7 +477,7 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(3.0)
-        .child(header)
+        .children(header)
         .children(rows)
 }
 

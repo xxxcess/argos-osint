@@ -1382,10 +1382,11 @@ fn workstation_button(
 
 fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let expanded = state.workstation_menu.is_some();
+    let (_, tone) = crate::readiness_cards::connect_health(state);
     let avatar = workstation_button(
         ActionButton::icon_only("Workstation", &icons::WORKSTATION)
             .key(WORKSTATION_FOLDER_TOGGLE)
-            .finish(MetalFinish::FracturedAvatar(StatusTone::Neutral)),
+            .finish(MetalFinish::FracturedAvatar(tone)),
         preferences,
         kit,
         |state, tx| state.toggle_workstation_menu(WorkstationMenu::Folder, tx),

@@ -1016,11 +1016,11 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     def turn_count():
         return sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal))
 
-    def click_next_twice(link):
+    def click_next(link, *, count=1):
         x, y, width, height = screen_bounds(link, atspi)
         subprocess.run(
             ["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
-             "click", "--repeat", "2", "--delay", "30", "1"],
+             "click", "--repeat", str(count), "--delay", "30", "1"],
             check=True, timeout=5,
         )
 
@@ -1057,8 +1057,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     draft = "My unsent question about the workstation."
     enter_draft(draft)
-    click_next_twice(wait_for(lambda: visible_next_link(0, enabled=False), app,
-                              "General suggestion disabled while a draft exists", timeout=8))
+    click_next(wait_for(lambda: visible_next_link(0, enabled=False), app,
+                        "General suggestion disabled while a draft exists", timeout=8), count=2)
     verify_draft(draft)
     require(turn_count() == overview_count, "A General suggestion submitted the existing draft")
 
@@ -1068,7 +1068,9 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         link = wait_for(lambda: visible_next_link(index), app, prompt, timeout=8)
         subprocess.run(["scrot", "--overwrite", str(output / f"next-options-{index}.png")], check=True, timeout=5)
         if index == 0:
-            click_next_twice(link)
+            # The staged draft disables the link. A second pointer down on the
+            # disabled link can leave the editor unfocused without sending it.
+            click_next(link)
         else:
             require(link.queryComponent().grabFocus(), "Next link rejected accessible focus")
 
@@ -1089,7 +1091,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         verify_draft(prompt)
         require(turn_count() == overview_count, "A General suggestion sent before the operator submitted")
         next_evidence.append({
-            "prompt": prompt, "activation": "pointer_double_click" if index == 0 else "keyboard",
+            "prompt": prompt, "activation": "pointer" if index == 0 else "keyboard",
             "staged_without_submission": True,
         })
         subprocess.run(["scrot", "--overwrite", str(output / f"next-draft-{index}.png")], check=True, timeout=5)

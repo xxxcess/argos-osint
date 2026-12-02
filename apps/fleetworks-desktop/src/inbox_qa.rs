@@ -5123,8 +5123,15 @@ mod tests {
         }));
         assert_eq!(runtime.state.inbox_qa.draft.text, EXISTING_DRAFT);
 
-        runtime.update(|state, _| state.inbox_qa.draft = TextEdit::new(""));
-        press_question_link(&mut runtime, LINK, 1.0);
+        runtime.update(|state, tx| {
+            state.inbox_qa.draft = TextEdit::new("");
+            tx.scroll_into_view(LINK);
+        });
+        runtime.frame(1.0);
+        let (x, y) = runtime.find(LINK).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.25);
         assert!(runtime.state.inbox_qa.pending.is_none());
         assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
         assert!(runtime.state.inbox_qa.draft.focused);

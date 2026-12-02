@@ -34,6 +34,11 @@ on:
         type: choice
         options: [auto, native, backend, all, macos]
         default: auto
+      macos_target:
+        description: Architecture for early Mac packages
+        type: choice
+        options: [both, aarch64-apple-darwin, x86_64-apple-darwin]
+        default: both
       image_builder:
         description: Use the repository CI provider, or override image builds for this exact-head dispatch
         type: choice
@@ -58,7 +63,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || inputs.stage || 'standard' }}
+  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}{1}', inputs.pr || inputs.head, inputs.macos_target && inputs.macos_target != 'both' && format('-{0}', inputs.macos_target) || '')) || inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -101,6 +106,7 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.source.outputs.head }}
+      matrix: ${{ steps.source.outputs.matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -112,6 +118,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr }}
           EXPECTED_HEAD: ${{ inputs.head }}
+          MACOS_PREVIEW_TARGET: ${{ inputs.macos_target }}
           STANDARD_BASE: ${{ inputs.base }}
           IMAGE_BUILDER: ${{ inputs.image_builder }}
           EMBEDDED_IMAGE: ${{ inputs.native_embedded_image }}
@@ -130,11 +137,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-          - target: aarch64-apple-darwin
-            runner: macos-15
+        include: ${{ fromJson(needs.macos_preview_scope.outputs.matrix) }}
     uses: ./.github/workflows/fleetworks-native.yml
     with:
       expected-head: ${{ needs.macos_preview_scope.outputs.head }}

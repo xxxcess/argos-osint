@@ -30,6 +30,10 @@ ARCHITECTURES = {
     "amd64": ("ubuntu-24.04", "x86_64", "ELF 64-bit.*x86-64"),
     "arm64": ("ubuntu-24.04-arm", "aarch64", "ELF 64-bit.*(aarch64|ARM aarch64)"),
 }
+MACOS_RUNNERS = {
+    "x86_64-apple-darwin": "macos-15-intel",
+    "aarch64-apple-darwin": "macos-15",
+}
 SCOPES = {
     "bert", "compose", "desktop", "images", "local_backend",
     "queue", "server", "storage", "web", "web_dev",
@@ -240,10 +244,7 @@ def verification(stage, plan, *, inbox_qa=False):
     if desktop_linux:
         qa_packs.append({"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"})
     if desktop_macos:
-        qa_packs.extend((
-            {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
-            {"runner": "macos-15", "target": "aarch64-apple-darwin"},
-        ))
+        qa_packs.extend(macos_preview_matrix("both"))
     return {
         **{name: name in scopes for name in sorted(SCOPES)},
         "desktop_linux": desktop_linux,
@@ -340,6 +341,16 @@ def macos_preview(repository, branch, number, head, revision):
     return head
 
 
+def macos_preview_matrix(selection):
+    if selection in ("", "both"):
+        targets = MACOS_RUNNERS
+    elif selection in MACOS_RUNNERS:
+        targets = (selection,)
+    else:
+        raise ValueError("Early macOS packages require a supported target")
+    return [{"target": target, "runner": MACOS_RUNNERS[target]} for target in targets]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -386,10 +397,12 @@ def main():
                 os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"], os.environ["PR_NUMBER"],
                 os.environ["EXPECTED_HEAD"], os.environ["GITHUB_SHA"],
             )
+            matrix = macos_preview_matrix(os.environ.get("MACOS_PREVIEW_TARGET", ""))
         except (ValueError, subprocess.CalledProcessError) as error:
             raise SystemExit(str(error)) from error
         with args.output.open("a", encoding="utf-8") as output:
             print(f"head={head}", file=output)
+            print(f"matrix={json.dumps(matrix, separators=(',', ':'))}", file=output)
     elif args.command == "providers":
         try:
             automatic, selected = build_providers(os.environ["REPOSITORY_CI_PROVIDER"],

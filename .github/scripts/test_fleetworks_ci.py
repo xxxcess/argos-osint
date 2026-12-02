@@ -56,6 +56,16 @@ class DepotNativeWorkflowTests(unittest.TestCase):
 
 
 class MacOSPreviewTests(unittest.TestCase):
+    def test_preview_keeps_exact_platforms_and_can_retry_each_runner(self):
+        intel = {"target": "x86_64-apple-darwin", "runner": "macos-15-intel"}
+        silicon = {"target": "aarch64-apple-darwin", "runner": "macos-15"}
+        self.assertEqual(ci.macos_preview_matrix(""), [intel, silicon])
+        self.assertEqual(ci.macos_preview_matrix("both"), [intel, silicon])
+        self.assertEqual(ci.macos_preview_matrix(intel["target"]), [intel])
+        self.assertEqual(ci.macos_preview_matrix(silicon["target"]), [silicon])
+        with self.assertRaisesRegex(ValueError, "supported target"):
+            ci.macos_preview_matrix("ubuntu-24.04-arm")
+
     def test_preview_pins_the_dispatched_branch_when_no_pr_is_given(self):
         head = "a" * 40
         with patch.object(ci, "github_json") as api:

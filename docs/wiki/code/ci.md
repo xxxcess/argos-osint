@@ -59,6 +59,7 @@ gh workflow run fleetworks.yml --ref "$workflow_branch" \
 ```
 
 For a cross-branch preview, the Actions run belongs to the workflow branch. Use the package manifest and artifact digest to verify the candidate source and target. Quick Start's `--app-artifact` handle requires the Actions run and package to have the same source SHA.
+To retry a single package on this launcher, add `-f macos_target=aarch64-apple-darwin` for Apple Silicon or `-f macos_target=x86_64-apple-darwin` for Intel. Single-target dispatches have their own concurrency groups.
 
 ## GitHub Actions and Depot build routing
 

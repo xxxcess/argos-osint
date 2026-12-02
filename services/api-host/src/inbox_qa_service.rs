@@ -833,6 +833,10 @@ impl Executor {
         publication.history_available = self.history_available;
         publication.thread.clone_from(&turn.thread);
         let started = Instant::now();
+        let writing_budget = deadline.saturating_duration_since(started);
+        let evidence_age_at_writing = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(evidence.sampled_at_ms);
         let (sender, mut receiver) = mpsc::channel(WORKER_EVENT_BUFFER);
         let cancel = CancellationToken::new();
         let inference = self
@@ -852,6 +856,8 @@ impl Executor {
                         tracing::info!(
                             qa_turn_stage = "writing_deadline",
                             writing_elapsed_ms = started.elapsed().as_millis() as u64,
+                            writing_budget_ms = writing_budget.as_millis() as u64,
+                            evidence_age_at_writing_ms = evidence_age_at_writing,
                             "Inbox QA Writing used the remaining evidence budget"
                         );
                         break self.finish_expired_evidence(lease).await;

@@ -362,7 +362,8 @@ def result_row(case, turn, timings, admitted_to_worker, oracle, previous_reading
     if contains_prompt_marker(reply):
         style_issues.append("model echoed a prompt marker")
     return {"case": key, "question": question, "subject": kind, "answer": answer,
-            "state": turn["state"], "notice": turn.get("notice"), "expected_route": expected_route, "route": route,
+            "state": turn["state"], "notice": turn.get("notice"), "limitation": turn.get("limitation"),
+            "expected_route": expected_route, "route": route,
             "route_passed": route == expected_route, "checks_passed": not errors, "errors": errors,
             "style_issues": style_issues,
             **timings, "model_windows": windows,

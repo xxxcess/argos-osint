@@ -97,6 +97,33 @@ class MacOSPreviewTests(unittest.TestCase):
                     ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
 
 
+class SupplementalReviewTests(unittest.TestCase):
+    def test_supplemental_source_requires_current_nightly_pr_and_base(self):
+        head, base = "a" * 40, "b" * 40
+        pr = {"state": "open", "head": {"sha": head, "repo": {"full_name": "owner/repo"}},
+              "base": {"ref": "nightly", "sha": base}}
+        with patch.object(ci, "github_json", return_value=pr) as api:
+            self.assertEqual(ci.supplemental_base("owner/repo", "refs/heads/launcher", "82", head), base)
+            api.assert_called_once_with("repos/owner/repo/pulls/82")
+            with self.assertRaisesRegex(ValueError, "pull request number"):
+                ci.supplemental_base("owner/repo", "refs/heads/launcher", "", head)
+            pr["base"]["sha"] = "0" * 40
+            with self.assertRaisesRegex(ValueError, "exact nightly base"):
+                ci.supplemental_base("owner/repo", "refs/heads/launcher", "82", head)
+
+    def test_amd64_supplement_uses_canonical_first_pass_matrix(self):
+        head, base = "a" * 40, "b" * 40
+        for paths in (["deploy/compose.yml"], ["services/api-host/src/inbox_qa_service.rs"]):
+            with self.subTest(paths=paths), patch.object(planner, "git_paths", return_value=paths):
+                scope = ci.compare(planner, base, head)
+                expected = ci.verification("first", {"scope": scope})["review_image_matrix"]
+                self.assertEqual(ci.amd64_review_images(planner, base, head), expected)
+                self.assertEqual([entry["arch"] for entry in expected], ["amd64"])
+        with patch.object(planner, "git_paths", return_value=["docs/index.md"]):
+            with self.assertRaisesRegex(ValueError, "No first-pass Linux AMD64 image checks"):
+                ci.amd64_review_images(planner, base, head)
+
+
 class VerificationPassTests(unittest.TestCase):
     def scopes(self, *paths):
         with patch.object(planner, "git_paths", return_value=[*paths, ""]):

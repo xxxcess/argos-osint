@@ -328,8 +328,13 @@ def macos_preview(repository, branch, number, head, revision):
         if head != revision:
             raise ValueError("Without a PR number, dispatch the candidate branch at its exact head")
         return head
+    nightly_pull_request(repository, number, head)
+    return head
+
+
+def nightly_pull_request(repository, number, head):
     if not re.fullmatch(r"[1-9][0-9]{0,8}", number):
-        raise ValueError("Early macOS packages require a valid pull request number")
+        raise ValueError("A valid pull request number is required")
     pr = github_json(f"repos/{repository}/pulls/{number}")
     if (
         pr["state"] != "open"
@@ -337,8 +342,25 @@ def macos_preview(repository, branch, number, head, revision):
         or pr["head"]["sha"] != head
         or pr["base"]["ref"] != "nightly"
     ):
-        raise ValueError("Early macOS packages require the current head of an open same-repository nightly PR")
-    return head
+        raise ValueError("Use the current head of an open same-repository nightly PR")
+    return pr
+
+
+def supplemental_base(repository, branch, number, head):
+    if not branch.startswith("refs/heads/") or not exact_revision(head):
+        raise ValueError("Supplemental review requires a branch dispatch and an exact head SHA")
+    base = nightly_pull_request(repository, number, head)["base"].get("sha")
+    if not exact_revision(base):
+        raise ValueError("Supplemental review requires an exact nightly base SHA")
+    return base
+
+
+def amd64_review_images(planner, base, head):
+    scope = compare(planner, base, head)
+    matrix = verification("first", {"scope": scope})["review_image_matrix"]
+    if not matrix:
+        raise ValueError("No first-pass Linux AMD64 image checks are affected for this PR")
+    return matrix
 
 
 def macos_preview_matrix(selection):
@@ -364,6 +386,12 @@ def main():
     providers_parser.add_argument("--output", required=True, type=Path)
     preview_parser = commands.add_parser("macos-preview")
     preview_parser.add_argument("--output", required=True, type=Path)
+    supplemental_parser = commands.add_parser("supplemental-source")
+    supplemental_parser.add_argument("--output", required=True, type=Path)
+    images_parser = commands.add_parser("amd64-review-images")
+    images_parser.add_argument("--base", required=True)
+    images_parser.add_argument("--head", required=True)
+    images_parser.add_argument("--output", required=True, type=Path)
     select_parser = commands.add_parser("select")
     select_parser.add_argument("--stage", choices=("first", "second", "standard"), required=True)
     select_parser.add_argument("--plan", required=True, type=Path)
@@ -402,6 +430,27 @@ def main():
             raise SystemExit(str(error)) from error
         with args.output.open("a", encoding="utf-8") as output:
             print(f"head={head}", file=output)
+            print(f"matrix={json.dumps(matrix, separators=(',', ':'))}", file=output)
+    elif args.command == "supplemental-source":
+        head = os.environ["EXPECTED_HEAD"]
+        try:
+            base = supplemental_base(os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_REF"],
+                                     os.environ["PR_NUMBER"], head)
+        except (ValueError, subprocess.CalledProcessError) as error:
+            raise SystemExit(str(error)) from error
+        with args.output.open("a", encoding="utf-8") as output:
+            print(f"head={head}", file=output)
+            print(f"base={base}", file=output)
+    elif args.command == "amd64-review-images":
+        import fleetworks_verify
+
+        if not all(exact_revision(value) for value in (args.base, args.head)):
+            parser.error("Image comparison requires exact base and head SHAs")
+        try:
+            matrix = amd64_review_images(fleetworks_verify, args.base, args.head)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        with args.output.open("a", encoding="utf-8") as output:
             print(f"matrix={json.dumps(matrix, separators=(',', ':'))}", file=output)
     elif args.command == "providers":
         try:

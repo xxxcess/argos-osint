@@ -16,7 +16,7 @@ on:
         options: [standard, second]
         default: standard
       pr:
-        description: Open pull request number for second pass or early Mac packages
+        description: Open pull request number for second pass or supplemental verification
         type: string
       mode:
         description: Run every hosted check or compare an exact base
@@ -30,9 +30,9 @@ on:
         description: Expected checked-out commit for an exact dispatch
         type: string
       components:
-        description: Standard dispatch component selection (macos starts early Mac package verification)
+        description: Standard dispatch component or exact-PR supplement
         type: choice
-        options: [auto, native, backend, all, macos]
+        options: [auto, native, backend, all, macos, amd64-buildx]
         default: auto
       macos_target:
         description: Architecture for early Mac packages
@@ -63,7 +63,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}{1}', inputs.pr || inputs.head, inputs.macos_target && inputs.macos_target != 'both' && format('-{0}', inputs.macos_target) || '')) || inputs.stage || 'standard' }}
+  group: >-
+    fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{
+    inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) ||
+    inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' ||
+    (inputs.stage == 'standard' && inputs.components == 'macos' &&
+    format('macos-preview-{0}{1}', inputs.pr || inputs.head, inputs.macos_target && inputs.macos_target != 'both' && format('-{0}', inputs.macos_target) || '')) ||
+    (inputs.stage == 'standard' && inputs.components == 'amd64-buildx' && format('amd64-buildx-{0}', inputs.pr)) ||
+    inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -145,9 +152,62 @@ jobs:
       runner: ${{ matrix.runner }}
       inbox-qa: true
 
+  supplemental_scope:
+    name: Verify the supplemental PR source
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
+      inputs.components == 'amd64-buildx' && !inputs.depot_linux_native_pilot &&
+      (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head: ${{ steps.source.outputs.head }}
+      matrix: ${{ steps.images.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          lfs: false
+      - name: Pin the open nightly PR
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          STANDARD_BASE: ${{ inputs.base }}
+          IMAGE_BUILDER: ${{ inputs.image_builder }}
+          EMBEDDED_IMAGE: ${{ inputs.native_embedded_image }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$STANDARD_BASE" || "$IMAGE_BUILDER" != auto || "$EMBEDDED_IMAGE" == true ]]; then
+            echo '::error::Supplemental verification uses the PR base and its selected first-pass image checks'
+            exit 1
+          fi
+          python3 .github/scripts/fleetworks_ci.py supplemental-source --output "$GITHUB_OUTPUT"
+      - name: Select affected first-pass AMD64 images
+        id: images
+        env:
+          BASE_SHA: ${{ steps.source.outputs.base }}
+          HEAD_SHA: ${{ steps.source.outputs.head }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git merge-base "$BASE_SHA" "$HEAD_SHA" >/dev/null
+          planner="$RUNNER_TEMP/supplemental-planner"
+          mkdir -p "$planner"
+          git archive "$BASE_SHA" scripts | tar -xf - -C "$planner"
+          PYTHONPATH="$planner/scripts" python3 .github/scripts/fleetworks_ci.py amd64-review-images \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --output "$GITHUB_OUTPUT"
+
   scope:
     name: Select verification scopes
-    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -597,11 +657,13 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      FLEETWORKS_HEAD: ${{ needs.scope.outputs.head }}
       IMAGE_BUILDER: buildx
+      IMAGE_REVIEW_PREFIX: ''
     steps: &image_check_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.scope.outputs.head }}
+          ref: ${{ env.FLEETWORKS_HEAD }}
           persist-credentials: false
           lfs: false
       - name: Test selected private search contracts
@@ -641,7 +703,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Fleetworks-Docker-Smoke-and-Timings-${{ env.IMAGE_BUILDER }}-Linux-${{ matrix.arch }}-${{ github.run_id }}.${{ github.run_attempt }}
+          name: Fleetworks-Docker-Smoke-and-Timings-${{ env.IMAGE_BUILDER }}-Linux-${{ matrix.arch }}-${{ env.IMAGE_REVIEW_PREFIX }}${{ github.run_id }}.${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/image-checks/*.json
             .agent-scratch/native-review/images-*/public-smoke-*.json
@@ -663,8 +725,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      FLEETWORKS_HEAD: ${{ needs.scope.outputs.head }}
       IMAGE_BUILDER: depot
+      IMAGE_REVIEW_PREFIX: ''
       DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
+    steps: *image_check_steps
+
+  supplemental_images_buildx:
+    name: Supplemental image checks (Buildx) / Linux amd64
+    needs: supplemental_scope
+    if: inputs.components == 'amd64-buildx'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.supplemental_scope.outputs.matrix) }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      FLEETWORKS_HEAD: ${{ needs.supplemental_scope.outputs.head }}
+      IMAGE_BUILDER: buildx
+      IMAGE_REVIEW_PREFIX: ${{ format('{0}-', needs.supplemental_scope.outputs.head) }}
     steps: *image_check_steps
 
   native_embedded_image:
@@ -772,7 +854,7 @@ jobs:
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -985,7 +1067,7 @@ jobs:
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, release_images, release_images_nightly]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
@@ -1089,7 +1171,7 @@ jobs:
   required:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check and publication

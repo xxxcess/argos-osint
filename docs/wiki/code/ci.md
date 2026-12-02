@@ -61,6 +61,15 @@ gh workflow run fleetworks.yml --ref "$workflow_branch" \
 For a cross-branch preview, the Actions run belongs to the workflow branch. Use the package manifest and artifact digest to verify the candidate source and target. Quick Start's `--app-artifact` handle requires the Actions run and package to have the same source SHA.
 To retry a single package on this launcher, add `-f macos_target=aarch64-apple-darwin` for Apple Silicon or `-f macos_target=x86_64-apple-darwin` for Intel. Single-target dispatches have their own concurrency groups.
 
+### Supplement AMD64 image and Compose verification
+
+On the operational CI launcher, `components=amd64-buildx` builds the affected first-pass Linux AMD64 image targets with Buildx and runs Compose smoke. The dispatch requires the current head of an open same-repository Nightly PR and reads its base from GitHub. It supplies separate image evidence alongside the regular Nightly checks.
+
+```sh
+gh workflow run fleetworks.yml --ref ci/macos-preview-assistant-heads \
+  -f stage=standard -f components=amd64-buildx -f pr="$pr_number" -f head="$pr_head"
+```
+
 ## GitHub Actions and Depot build routing
 
 GitHub-hosted runners are the default. They build Docker images with Buildx and run the selected smoke and publication checks on the matching architecture. This covers review images, nightly release images and the optional Embedded desktop image. Linux desktop packaging also uses a GitHub-hosted runner by default.

@@ -795,6 +795,7 @@ impl State {
 
     pub(crate) fn inbox_available(&self) -> bool {
         self.connection_profiles.embedded_target_selected
+            && (!self.is_local_backend() || self.connected())
     }
 
     pub(crate) fn open_inbox(&mut self) {
@@ -812,7 +813,10 @@ impl State {
     }
 
     pub(crate) fn inbox_focus_return(&self) -> &'static str {
-        self.inbox.focus_return.unwrap_or("inbox-toggle")
+        match self.inbox.focus_return.unwrap_or("inbox-toggle") {
+            "inbox-toggle" if !self.inbox_available() => crate::views::WORKSTATION_FOLDER_TOGGLE,
+            trigger => trigger,
+        }
     }
 
     pub(crate) fn close_inbox(&mut self, tx: &mut Tx) {

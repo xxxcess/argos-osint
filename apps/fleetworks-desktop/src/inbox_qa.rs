@@ -5238,6 +5238,7 @@ mod tests {
             state.connection.status = crate::connection::ConnectionStatus::Disconnected;
         });
         runtime.frame(0.5);
+        assert!(runtime.find("inbox-toggle").is_none());
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some(ACTION)
                 && element.label.as_deref() == Some("Workstation setup")
@@ -5260,7 +5261,7 @@ mod tests {
         runtime.frame(0.6);
         assert!(!runtime.state.startup.active());
         assert!(runtime.elements().iter().any(|element| {
-            element.key.as_deref() == Some("inbox-toggle")
+            element.key.as_deref() == Some(crate::views::WORKSTATION_FOLDER_TOGGLE)
                 && element.focused
                 && element.rect == element.visible
         }));

@@ -812,6 +812,7 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
 
     let assert_running = |runtime: &Runtime<State>| {
         assert!(runtime.state.connected());
+        assert!(runtime.find("inbox-toggle").is_some());
         assert_eq!(runtime.state.connection.epoch, epoch);
         assert_eq!(runtime.state.registration.context, registration);
         assert!(!runtime.state.local_backend.stopping);
@@ -887,6 +888,15 @@ fn connect_power_requires_confirmation_before_stopping_embedded() {
     assert!(status_check_element(&runtime, AVATAR).focused);
     assert!(runtime.find("workstation-folder-options").is_some());
     assert!(runtime.find(POWER).is_none());
+    assert!(runtime.find("inbox-toggle").is_none());
+
+    runtime.update(|state, _| state.open_command_panel());
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find("command-panel-dialog").is_some());
+    assert!(!runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Open Inbox"));
 }
 
 #[test]

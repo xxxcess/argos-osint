@@ -949,7 +949,7 @@ impl State {
         }
         let show_status = views::shows_workstation_status(self);
         let focus = match self.startup.return_focus {
-            Some("inbox-toggle") => "inbox-toggle",
+            Some("inbox-toggle") if self.inbox_available() => "inbox-toggle",
             Some("nav-setup") if !self.connected() => "nav-setup",
             Some(views::WORKSTATION_CONNECTION_TOGGLE) if show_status => {
                 views::WORKSTATION_CONNECTION_TOGGLE
@@ -1838,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_and_inbox_appear_after_an_explicit_workstation_folder_selection() {
+    fn folder_selection_reveals_connect_while_embedded_is_offline() {
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
         assert!(runtime.find("startup-distributed").is_none());
@@ -1868,7 +1868,7 @@ mod tests {
         click(&mut runtime, BACK);
         runtime.frame(0.05);
         assert!(runtime.find("screen-workstation").is_some());
-        assert!(runtime.find("inbox-toggle").is_some());
+        assert!(runtime.find("inbox-toggle").is_none());
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
         runtime.frame(0.05);
         assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);

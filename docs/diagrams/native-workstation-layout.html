@@ -1,14 +1,13 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Native workstation shell and settings composition</title>
-<style>body{margin:0;padding:32px;color:#242424;background:#fff;font:16px/1.6 Geist,Arial,sans-serif}main{max-width:1200px;margin:auto}h1{font:36px/1.2 "Instrument Serif",Georgia,serif;margin:0 0 16px}p{max-width:88ch}svg{display:block;width:100%;height:auto;margin:24px 0}a{color:#a14b24}</style></head><body><main><h1>Native workstation shell and settings composition</h1><p>The native shell pairs a compact operations sidebar with the selected destination. On wide operations pages it can show a read-only context rail. The toolbar holds the Workstation folder control, navigation, telemetry and the Inbox bell. Select the brand avatar to open Workstation Status. Status checks opens expanded. The fixed bottom-left Connect avatar shows current health and reveals actor seeding, Distributed connection and Embedded power. Open Workstation for folder choices. Settings General contains the backend connection and runtime details. The Assistant is off by default; when on, it docks where the rail is, with a pinned context, a history and a glass composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs groups the jobs by status. Selecting a job slides into its details and logs. Settings opens a centered category-and-content dialog. Narrow windows keep the selected destination and hide the right panel. Installed-app evidence is tracked in native verification.</p>
+<style>body{margin:0;padding:32px;color:#242424;background:#fff;font:16px/1.6 Geist,Arial,sans-serif}main{max-width:1200px;margin:auto}h1{font:36px/1.2 "Instrument Serif",Georgia,serif;margin:0 0 16px}p{max-width:88ch}svg{display:block;width:100%;height:auto;margin:24px 0}a{color:#a14b24}</style></head><body><main><h1>Native workstation shell and settings composition</h1><p>The native shell pairs a compact operations sidebar with the selected destination. On wide operations pages it can show a read-only context rail. The toolbar holds navigation, telemetry and the Inbox bell. Select the brand avatar to open Workstation Status. Health opens expanded. The fixed bottom-left Connect avatar shows current health and opens cloud Connect, actor seeding and Embedded power upward. The Workstation avatar beside it opens Choose folder and Add folder to the right. Opening either group closes the other. Settings General contains the backend connection and runtime details. The Assistant is off by default; when on, it docks where the rail is, with a pinned context, a history and a glass composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs groups the jobs by status. Selecting a job slides into its details and logs. Settings opens a centered category-and-content dialog. Narrow windows keep the selected destination and hide the right panel. Installed-app evidence is tracked in native verification.</p>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workstation shell and settings composition</title>
-<desc id="native-workstation-layout-desc">A toolbar with the Workstation folder control, navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Status checks with row action icons. The bottom-left Connect avatar stays fixed as checks scroll beneath it. Its health tone follows the checklist. It reveals actor seeding, cloud Connect and Embedded power. Workstation opens the folder chooser. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
+<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks with row action icons. The Connect and Workstation avatars stay fixed at the bottom left as checks scroll under them. Connect shows overall health and opens cloud Connect, actor seeding and Embedded power upward. The Workstation avatar beside it opens Choose folder and Add folder to the right. Opening either group closes the other. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1.2px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.small{font-size:13px;fill:#666}.node{fill:#fff;stroke:#aaa;stroke-width:1}.focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}.lane{fill:#fafafa;stroke:#ddd;stroke-width:1}.pill{fill:#f4f4f4;stroke:#ccc;stroke-width:1}</style>
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
 <path d="M 32 98 H 1168 M 262 98 V 662 M 942 98 V 662" stroke="#bbb"/>
-<text x="52" y="72" class="small">Workstation</text>
 <text x="470" y="72" class="small">Data · Vault · Roles · Tools · Jobs</text>
 <text x="970" y="72" class="small">Telemetry · Inbox bell</text>
 <text x="52" y="129" class="zone">SIDEBAR</text>
@@ -24,7 +23,7 @@
 <text x="290" y="129" class="zone">SELECTED DESTINATION · SCROLLS INDEPENDENTLY</text>
 <rect x="282" y="144" width="640" height="204" rx="6" class="node"/>
 <rect x="282" y="144" width="640" height="48" rx="6" class="pill"/>
-<text x="302" y="175" class="label">Status checks</text>
+<text x="302" y="175" class="label">Health</text>
 <path d="M 888 163 L 894 169 L 900 163" fill="none" stroke="#555" stroke-width="2"/>
 <text x="302" y="207" class="small">Service</text>
 <text x="628" y="207" class="small">Status</text>
@@ -39,13 +38,14 @@
 <path d="M 801 278 Q 813 266 825 278 Q 813 290 801 278 Z" fill="none" stroke="#444" stroke-width="1.5"/>
 <circle cx="813" cy="278" r="2.5" fill="#444"/>
 <text x="302" y="325" class="small">Select a check for details or use its action icon</text>
-<text x="302" y="585" class="small">Connect reveals the actions to its right</text>
-<rect x="282" y="602" width="366" height="44" rx="22" class="pill"/>
+<path d="M304 595v-41m-6 6 6-6 6 6" fill="none" stroke="#555" stroke-width="1.5"/>
+<text x="326" y="559" class="small">Connect opens cloud Connect, Seed actors and Embedded power above</text>
 <circle cx="304" cy="624" r="19" class="focus"/>
 <path d="M301 616v5m6-5v5m-9 0h12v2a6 6 0 0 1-12 0v-2Zm6 8v3" fill="none" stroke="#555" stroke-width="1.4"/>
-<text x="334" y="630" class="note">Seed actors</text>
-<text x="440" y="630" class="note">Connect</text>
-<text x="530" y="630" class="note">Embedded power</text>
+<circle cx="350" cy="624" r="19" class="node"/>
+<rect x="342" y="616" width="16" height="11" rx="2" fill="none" stroke="#555" stroke-width="1.4"/>
+<path d="M350 627v4m-4 0h8m18-7h44m-6-6 6 6-6 6" fill="none" stroke="#555" stroke-width="1.5"/>
+<text x="430" y="629" class="small">Workstation opens Choose folder and Add folder to the right</text>
 <text x="966" y="129" class="zone">OPTIONAL RIGHT PANEL</text>
 <rect x="958" y="144" width="194" height="280" rx="6" class="lane"/>
 <text x="974" y="178" class="label">Overview</text>

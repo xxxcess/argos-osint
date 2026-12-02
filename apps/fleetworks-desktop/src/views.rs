@@ -1240,7 +1240,7 @@ impl WorkstationMenu {
 impl State {
     fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
         if self.workstation_menu == Some(menu) {
-            self.dismiss_workstation_menu(tx);
+            self.dismiss_workstation_actions(tx);
         } else {
             self.workstation_menu = Some(menu);
             let first = match menu {
@@ -1251,26 +1251,14 @@ impl State {
                 WorkstationMenu::Connection => CONNECT_DISTRIBUTED,
             };
             tx.focus(first, tx.by_keys() || tx.focus_visible());
-            if menu == WorkstationMenu::Folder {
-                tx.instant();
-            }
         }
     }
 
-    fn dismiss_workstation_menu(&mut self, tx: &mut rune::Tx) {
-        if let Some(menu) = self.workstation_menu.take() {
-            tx.focus(menu.trigger_key(), tx.by_keys() || tx.focus_visible());
-            if menu == WorkstationMenu::Folder {
-                tx.instant();
-            }
-        }
-    }
-
-    pub(crate) fn dismiss_connection_actions(&mut self, tx: &mut rune::Tx) -> bool {
-        if self.workstation_menu != Some(WorkstationMenu::Connection) {
+    pub(crate) fn dismiss_workstation_actions(&mut self, tx: &mut rune::Tx) -> bool {
+        let Some(menu) = self.workstation_menu.take() else {
             return false;
-        }
-        self.dismiss_workstation_menu(tx);
+        };
+        tx.focus(menu.trigger_key(), tx.by_keys() || tx.focus_visible());
         true
     }
 
@@ -1340,11 +1328,7 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .build(kit, layers);
         }
     }
-    if state.workstation_menu == Some(WorkstationMenu::Folder) {
-        layers.push(workstation_folder_options(state, preferences, kit));
-    }
-
-    // The final checklist row can scroll clear of the fixed Connect controls.
+    // The final checklist row can scroll clear of the fixed control groups.
     let body = rune::col()
         .key("workstation-status-content")
         .role("region")
@@ -1392,25 +1376,42 @@ fn workstation_button(
         })
 }
 
-pub(crate) fn workstation_folder_control(
-    state: &State,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    workstation_button(
-        ActionButton::new("Workstation")
+fn workstation_folder_control(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let expanded = state.workstation_menu == Some(WorkstationMenu::Folder);
+    let avatar = workstation_button(
+        ActionButton::icon_only("Workstation", &icons::WORKSTATION)
             .key(WORKSTATION_FOLDER_TOGGLE)
-            .icon(&icons::WORKSTATION)
-            .finish(MetalFinish::ObsidianPill),
+            .finish(MetalFinish::FracturedAvatar(StatusTone::Neutral)),
         preferences,
         kit,
         |state, tx| state.toggle_workstation_menu(WorkstationMenu::Folder, tx),
     )
-    .expanded(state.workstation_menu == Some(WorkstationMenu::Folder))
-    .focus_return(WORKSTATION_FOLDER_TOGGLE)
+    .help("Workstation")
+    .expanded(expanded);
+    let controls = rune::row()
+        .key("workstation-folder-controls")
+        .role("group")
+        .label("Workstation controls")
+        .padding(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(28.0)
+        .child(avatar)
+        .children(expanded.then(|| workstation_folder_options(state, preferences, kit)));
+    workstation_control_surface(controls, preferences)
 }
 
 fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    rune::row()
+        .key("workstation-control-strip")
+        .pin(Some(20.0), None, None, Some(14.0))
+        .items_end()
+        .gap(8.0)
+        .child(workstation_connection_control(state, preferences, kit))
+        .child(workstation_folder_control(state, preferences, kit))
+}
+
+fn workstation_connection_control(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let (health, tone) = crate::readiness_cards::connect_health(state);
     let expanded = state.workstation_menu == Some(WorkstationMenu::Connection);
     let label = format!("Connect · {health}");
@@ -1428,13 +1429,16 @@ fn workstation_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -
         .key("workstation-status-actions")
         .role("group")
         .label("Connection controls")
-        .pin(None, None, Some(20.0), Some(14.0))
         .padding(6.0)
         .gap(6.0)
         .items_end()
         .radius(28.0)
         .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
         .child(avatar);
+    workstation_control_surface(controls, preferences)
+}
+
+fn workstation_control_surface(controls: El, preferences: ViewPreferences) -> El {
     let controls =
         material::glass(controls, material::GlassSurface::Chrome, preferences).backdrop_blur(0.0);
     if preferences.matte() {
@@ -1521,26 +1525,26 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
 fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let option = |key, label, icon, action: fn(&mut State, &mut rune::Tx)| {
         workstation_button(
-            ActionButton::new(label)
+            ActionButton::icon_only(label, icon)
                 .key(key)
-                .icon(icon)
-                .finish(MetalFinish::ObsidianPill),
+                .finish(MetalFinish::FracturedAvatar(StatusTone::Accent)),
             preferences,
             kit,
             action,
         )
-        .w_full()
+        .help(label)
     };
-    let options = rune::col()
+    rune::row()
         .key("workstation-folder-options")
-        .role("dialog")
-        .label("Workstation")
-        .w(238.0)
-        .padding(8.0)
+        .role("group")
+        .label("Folder actions")
+        .center_y()
         .gap(6.0)
-        .radius(12.0)
         .focus_return(WORKSTATION_FOLDER_TOGGLE)
-        .modal_tx(true, State::dismiss_workstation_menu)
+        .transition(crate::app::surface_transition(
+            preferences.reduced_motion,
+            rune::Transition::offset(-12.0, 0.0).combined(rune::Transition::opacity()),
+        ))
         .child(option(
             CHOOSE_WORKSTATION_FOLDER,
             "Choose folder",
@@ -1558,14 +1562,7 @@ fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: 
                     },
                 )
             }),
-        );
-    rune_kit::popover::anchored(
-        kit,
-        material::glass(options, material::GlassSurface::Overlay, preferences),
-        WORKSTATION_FOLDER_TOGGLE,
-        rune_kit::Placement::BottomStart,
-        6.0,
-    )
+        )
 }
 
 pub(crate) fn workstation_connection_diagnostics(

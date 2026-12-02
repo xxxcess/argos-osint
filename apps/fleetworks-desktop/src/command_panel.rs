@@ -744,10 +744,11 @@ mod tests {
                     .unwrap_or_else(|| panic!("missing {key} at {width} / {sidebar}"))
             };
             let folder = element(crate::views::WORKSTATION_FOLDER_TOGGLE);
+            let connect = element(crate::views::WORKSTATION_CONNECTION_TOGGLE);
             let telemetry = element("toolbar-telemetry");
             let assistant = element("assistant-toggle");
             let bell = element("inbox-toggle");
-            for control in [folder, telemetry, assistant, bell] {
+            for control in [connect, folder, telemetry, assistant, bell] {
                 assert!(
                     control
                         .rect
@@ -757,24 +758,26 @@ mod tests {
                     "clipped control at {width} / {sidebar}: {control:?}"
                 );
             }
-            let toolbar = element("toolbar");
-            let leading = format!("{}/leading/", toolbar.path);
+            let strip = element("workstation-control-strip");
+            let folder_controls = element("workstation-folder-controls");
+            assert!(folder_controls
+                .path
+                .starts_with(&format!("{}/", strip.path)));
+            assert!(folder
+                .path
+                .starts_with(&format!("{}/", folder_controls.path)));
+            assert!(connect.rect[0] + connect.rect[2] <= folder.rect[0]);
+            let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+            assert!((center_y(folder.rect) - center_y(connect.rect)).abs() < 0.5);
             let telemetry = telemetry.rect;
             let assistant = assistant.rect;
             let bell = bell.rect;
             if runtime.find("route-tabs-bar").is_some() {
-                assert!(!folder.path.starts_with(&leading));
                 assert!(
                     assistant[1] + assistant[3] <= telemetry[1],
                     "{width} / {sidebar}"
                 );
             } else {
-                assert!(folder.path.starts_with(&leading));
-                assert!(
-                    folder.rect[0] + folder.rect[2] <= assistant[0],
-                    "Workstation {:?} and Assistant {assistant:?} at {width} / {sidebar}",
-                    folder.rect,
-                );
                 assert!(
                     assistant[0] + assistant[2] <= telemetry[0],
                     "{width} / {sidebar}"

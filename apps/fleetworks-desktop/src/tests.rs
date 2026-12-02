@@ -299,13 +299,13 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
         };
         assert!(metrics.path.split('/').any(|part| part == owner));
         assert!(bell.path.split('/').any(|part| part == owner));
-        assert!(folder.path.split('/').any(|part| part == owner));
+        assert!(folder.path.contains("/workstation-folder-controls/"));
         let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
-        assert!((center(folder.rect, 1) - center(bell.rect, 1)).abs() < 0.5);
+        assert!((center(metrics.rect, 1) - center(bell.rect, 1)).abs() < 0.5);
+        assert!(metrics.rect[0] + metrics.rect[2] <= bell.rect[0] + 0.5);
         if in_navigation {
             let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
             let band = status_check_element(&runtime, "route-tabs-bar").rect;
-            assert!(folder.rect[0] + folder.rect[2] + 6.0 <= tabs[0]);
             assert!(
                 (center(tabs, 0) - center(band, 0)).abs() < 0.5,
                 "tabs centered at {width}"
@@ -322,8 +322,6 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref() == Some("Online")));
-        } else {
-            assert!(folder.rect[0] + folder.rect[2] + 6.0 <= metrics.rect[0]);
         }
     }
 }
@@ -506,6 +504,10 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
 
 #[test]
 fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
+    const WORKSTATION: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
+    const OPTIONS: &str = "workstation-folder-options";
+    const CHOOSE: &str = "workstation-folder-choose";
+    const ADD: &str = "workstation-folder-add";
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -519,35 +521,74 @@ fn workstation_controls_keep_keyboard_focus_when_the_workspace_narrows() {
     runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
     runtime.frame(0.1);
-    const SWITCH: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
-    runtime.update(|_, tx| tx.focus(SWITCH, true));
+    runtime.update(|_, tx| tx.focus(WORKSTATION, true));
     runtime.frame(0.2);
-    let wide = status_check_element(&runtime, SWITCH);
+    let wide = assert_status_check_fully_visible(&runtime, WORKSTATION);
     assert!(wide.focused);
-    assert!(wide.path.split('/').any(|part| part == "route-tabs-bar"));
+    assert!(wide.path.contains("/workstation-folder-controls/"));
     runtime.set_viewport((640.0, 480.0), 1.0);
     runtime.frame(0.3);
     runtime.frame(0.4);
-    let compact = status_check_element(&runtime, SWITCH);
-    assert!(compact.path.split('/').any(|part| part == "toolbar"));
+    let compact = assert_status_check_fully_visible(&runtime, WORKSTATION);
+    assert!(compact.path.contains("/workstation-folder-controls/"));
     assert!(
         compact.focus_visible,
         "the Workstation control keeps keyboard focus"
     );
     let mut frame = 24;
     press_status_check(&mut runtime, &mut frame);
-    let popover = status_check_element(&runtime, "workstation-folder-options");
-    assert!(popover.rect[1] > compact.rect[1] + compact.rect[3]);
-    assert!(status_check_element(&runtime, "workstation-folder-choose").focus_visible);
+    let options = assert_status_check_fully_visible(&runtime, OPTIONS);
+    assert!(options.rect[0] > compact.rect[0] + compact.rect[2]);
+    let choose = assert_status_check_fully_visible(&runtime, CHOOSE);
+    let add = assert_status_check_fully_visible(&runtime, ADD);
+    for (action, label) in [(&choose, "Choose folder"), (&add, "Add folder")] {
+        assert!(action.path.starts_with(&options.path));
+        assert_eq!(action.role, "button");
+        assert_eq!(action.label.as_deref(), Some(label));
+        assert_eq!(action.help.as_deref(), Some(label));
+        assert_eq!((action.rect[2], action.rect[3]), (44.0, 44.0));
+        assert!((action.rect[1] + 22.0 - (compact.rect[1] + compact.rect[3] / 2.0)).abs() < 0.5);
+    }
+    assert!(choose.focus_visible);
+    assert!((add.rect[0] - choose.rect[0] - choose.rect[2] - 6.0).abs() < 0.5);
+    let expanded = status_check_element(&runtime, WORKSTATION);
+    assert_eq!(expanded.rect, compact.rect);
+    assert_eq!(expanded.expanded, Some(true));
+
+    let escape = || rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    };
+    runtime.key(escape());
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find(OPTIONS).is_none());
+    assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
+
+    press_status_check(&mut runtime, &mut frame);
+    focus_status_check(&mut runtime, WORKSTATION, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find(OPTIONS).is_none());
+    assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
+
+    press_status_check(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, CHOOSE).focus_visible);
     press_status_check(&mut runtime, &mut frame);
     assert!(runtime.state.startup.active());
     assert!(runtime.find("startup-folder-grid").is_some());
-    runtime.key(rune::KeyEvent {
-        key: rune::Key::Escape,
-        mods: rune::Mods::default(),
-    });
+    runtime.key(escape());
     tick_status_checks(&mut runtime, &mut frame);
-    assert!(status_check_element(&runtime, SWITCH).focus_visible);
+    assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
+
+    press_status_check(&mut runtime, &mut frame);
+    focus_status_check(&mut runtime, ADD, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find("startup-folder-path").is_some());
+    runtime.key(escape());
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find("startup-folder-grid").is_some());
+    runtime.key(escape());
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(status_check_element(&runtime, WORKSTATION).focus_visible);
 }
 
 #[test]
@@ -559,9 +600,13 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
     use fleetworks_contracts::readiness::ReadinessState;
     use fleetworks_contracts::readiness::WorkstationReadiness;
 
+    const STRIP: &str = "workstation-control-strip";
     const ACTIONS: &str = "workstation-status-actions";
     const CONNECTION: &str = crate::views::WORKSTATION_CONNECTION_TOGGLE;
     const OPTIONS: &str = "workstation-connection-options";
+    const FOLDER: &str = crate::views::WORKSTATION_FOLDER_TOGGLE;
+    const FOLDER_GROUP: &str = "workstation-folder-controls";
+    const FOLDER_OPTIONS: &str = "workstation-folder-options";
     const CLOUD: &str = crate::views::CONNECT_DISTRIBUTED;
     const POWER: &str = "workstation-connection-embedded";
     const SEED: &str = "workstation-connection-seed";
@@ -615,29 +660,40 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
-        let controls = status_check_element(&runtime, ACTIONS);
+        let strip = assert_status_check_fully_visible(&runtime, STRIP);
+        let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
         let avatar = assert_status_check_fully_visible(&runtime, CONNECTION);
+        let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
+        let folder = assert_status_check_fully_visible(&runtime, FOLDER);
+        assert!(controls.path.starts_with(&strip.path));
+        assert!(folder_group.path.starts_with(&strip.path));
+        assert!(avatar.path.starts_with(&controls.path));
+        assert!(folder.path.starts_with(&folder_group.path));
         assert_eq!((avatar.rect[2], avatar.rect[3]), (44.0, 44.0));
         assert_eq!(avatar.role, "button");
         assert_eq!(avatar.expanded, Some(false));
-        let [left, top, width, height] = status_check_element(&runtime, "workstation-status").rect;
-        let right_gap = left + width - avatar.rect[0] - avatar.rect[2];
+        assert_eq!(folder.expanded, Some(false));
+        let [left, top, _, height] = status_check_element(&runtime, "page-content").rect;
+        let left_gap = avatar.rect[0] - left;
         let bottom_gap = top + height - avatar.rect[1] - avatar.rect[3];
-        assert!((0.0..=36.0).contains(&right_gap));
+        assert!((0.0..=36.0).contains(&left_gap));
         assert!((0.0..=36.0).contains(&bottom_gap));
-        let folder = status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE);
-        assert_eq!(controls.rect, controls.visible);
+        let group_gap = folder_group.rect[0] - controls.rect[0] - controls.rect[2];
+        let group_baseline = |rect: [f32; 4]| rect[1] + rect[3];
+        let center_y = |rect: [f32; 4]| rect[1] + rect[3] / 2.0;
+        assert!((group_gap - 8.0).abs() < 0.5);
+        assert!((group_baseline(folder_group.rect) - group_baseline(controls.rect)).abs() < 0.5);
+        assert!((center_y(folder.rect) - center_y(avatar.rect)).abs() < 0.5);
         assert!(controls.fill.a < 1.0);
+        assert!(folder_group.fill.a < 1.0);
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
         let table = status_check_element(&runtime, "readiness-status-table");
         assert!(table.scrolled[1] > 1.0);
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
-        assert_eq!(
-            status_check_element(&runtime, crate::views::WORKSTATION_FOLDER_TOGGLE).rect,
-            folder.rect
-        );
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
+        assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
 
         let mut frame = 12;
         focus_status_check(&mut runtime, CONNECTION, &mut frame);
@@ -647,6 +703,8 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         let expanded_avatar = status_check_element(&runtime, CONNECTION);
         assert_eq!(expanded_avatar.rect, avatar.rect);
         assert_eq!(expanded_avatar.expanded, Some(true));
+        assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
         let cloud = assert_status_check_fully_visible(&runtime, CLOUD);
         let power = assert_status_check_fully_visible(&runtime, POWER);
         for action in [&cloud, &power] {
@@ -675,6 +733,23 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
             table.scrolled
         );
 
+        focus_status_check(&mut runtime, FOLDER, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find(OPTIONS).is_none());
+        assert!(runtime.find(FOLDER_OPTIONS).is_some());
+        assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
+        let expanded_folder = status_check_element(&runtime, FOLDER);
+        assert_eq!(expanded_folder.rect, folder.rect);
+        assert_eq!(expanded_folder.expanded, Some(true));
+        assert_eq!(
+            status_check_element(&runtime, "readiness-status-table").scrolled,
+            table.scrolled
+        );
+
+        focus_status_check(&mut runtime, CONNECTION, &mut frame);
+        press_status_check(&mut runtime, &mut frame);
+        assert!(runtime.find(OPTIONS).is_some());
+        assert!(runtime.find(FOLDER_OPTIONS).is_none());
         runtime.key(rune::KeyEvent {
             key: rune::Key::Escape,
             mods: rune::Mods::default(),
@@ -685,6 +760,7 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         assert_eq!(collapsed_avatar.rect, avatar.rect);
         assert_eq!(collapsed_avatar.expanded, Some(false));
         assert!(collapsed_avatar.focus_visible);
+        assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
     }
 }
 
@@ -828,6 +904,10 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .presented("workstation-connection-toggle")
         .unwrap()
         .0;
+    let workstation = disconnected
+        .presented(crate::views::WORKSTATION_FOLDER_TOGGLE)
+        .expect("Workstation control")
+        .0;
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
     for step in 1..=18 {
@@ -838,6 +918,13 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
                 .unwrap()
                 .0,
             avatar
+        );
+        assert_eq!(
+            disconnected
+                .presented(crate::views::WORKSTATION_FOLDER_TOGGLE)
+                .expect("Workstation control during Connect expansion")
+                .0,
+            workstation
         );
     }
     assert_status_check_fully_visible(&disconnected, "workstation-connection-embedded");

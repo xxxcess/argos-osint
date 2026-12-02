@@ -1,0 +1,301 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="AirCodeReview"><![CDATA[{}]]></component>
+  <component name="AutoImportSettings">
+    <option name="autoReloadType" value="ALL" />
+  </component>
+  <component name="CargoProjects">
+    <cargoProject FILE="$PROJECT_DIR$/Cargo.toml">
+      <package file="$PROJECT_DIR$/services/api-host">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/argos-osint-api">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/argos-osint-core">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/fleetworks-broker">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/fleetworks-contracts">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/apps/fleetworks-desktop">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/fleetworks-jobs">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/services/search-index">
+        <feature name="default" enabled="true" />
+      </package>
+      <package file="$PROJECT_DIR$/crates/fleetworks-workstation">
+        <feature name="default" enabled="true" />
+      </package>
+    </cargoProject>
+  </component>
+  <component name="ChangeListManager">
+    <list default="true" id="7154f37c-0adc-4212-bbbf-b2226612c08a" name="Changes" comment="" />
+    <option name="SHOW_DIALOG" value="false" />
+    <option name="HIGHLIGHT_CONFLICTS" value="true" />
+    <option name="HIGHLIGHT_NON_ACTIVE_CHANGELIST" value="false" />
+    <option name="LAST_RESOLUTION" value="IGNORE" />
+  </component>
+  <component name="ExecutionTargetManager" SELECTED_TARGET="RsBuildProfile:release" />
+  <component name="Git.Settings">
+    <option name="RECENT_GIT_ROOT_PATH" value="$PROJECT_DIR$" />
+  </component>
+  <component name="GitHubPullRequestSearchHistory">{
+  &quot;lastFilter&quot;: {
+    &quot;state&quot;: &quot;OPEN&quot;,
+    &quot;assignee&quot;: &quot;xxxcess&quot;
+  }
+}</component>
+  <component name="GitHubPullRequestState">{
+  &quot;prStates&quot;: [
+    {
+      &quot;id&quot;: {
+        &quot;id&quot;: &quot;PR_kwDOUpYrA88AAAABPejV6Q&quot;,
+        &quot;number&quot;: 69
+      },
+      &quot;lastSeen&quot;: 1795028554554
+    }
+  ]
+}</component>
+  <component name="GithubPullRequestsUISettings">{
+  &quot;selectedUrlAndAccountId&quot;: {
+    &quot;url&quot;: &quot;https://github.com/xxxcess/argos-osint.git&quot;,
+    &quot;accountId&quot;: &quot;4fd42dbd-b9b3-434c-a094-805f7faa23e0&quot;
+  }
+}</component>
+  <component name="HighlightingSettingsPerFile">
+    <setting file="mock:///Users/sakie/Desktop/Repos/argos-osint/docs/diagrams/local-ipc-companion.svg" root0="SKIP_INSPECTION" />
+  </component>
+  <component name="MacroExpansionManager">
+    <option name="directoryName" value="8d6rgQ5y" />
+  </component>
+  <component name="NextEditCompletionFeaturesState">
+    <decayedCancelled>
+      <entry key="MS100" value="1.0028202534297077" />
+      <entry key="MS500" value="1.3572432396334007" />
+      <entry key="S2" value="2.8724337999385168" />
+      <entry key="S5" value="4.719659550098953" />
+      <entry key="S10" value="6.713952255116966" />
+      <entry key="S30" value="10.277571507413521" />
+      <entry key="S60" value="11.885250152266764" />
+      <entry key="M2" value="12.871197187695948" />
+      <entry key="M5" value="14.353275423052438" />
+      <entry key="M10" value="20.120164344274112" />
+      <entry key="M15" value="27.16112691028889" />
+      <entry key="M30" value="44.821979511026456" />
+      <entry key="H1" value="66.09012496357983" />
+      <entry key="H2" value="97.31125256859534" />
+      <entry key="H4" value="163.87119299866805" />
+      <entry key="D1" value="953.3592407701473" />
+      <entry key="W1" value="2718.2623672586365" />
+    </decayedCancelled>
+    <decayedSelected>
+      <entry key="MS100" value="0.0" />
+      <entry key="MS500" value="0.0" />
+      <entry key="S2" value="0.0" />
+      <entry key="S5" value="0.0" />
+      <entry key="S10" value="0.0" />
+      <entry key="S30" value="0.0" />
+      <entry key="S60" value="0.0" />
+      <entry key="M2" value="0.0" />
+      <entry key="M5" value="9.072857879830598E-236" />
+      <entry key="M10" value="3.0121185036167955E-118" />
+      <entry key="M15" value="4.493465062623899E-79" />
+      <entry key="M30" value="6.703331308106402E-40" />
+      <entry key="H1" value="2.5890792394413768E-20" />
+      <entry key="H2" value="1.609061602442286E-10" />
+      <entry key="H4" value="1.2685056600201156E-5" />
+      <entry key="D1" value="0.17641908850419627" />
+      <entry key="W1" value="1.3504721340761041" />
+    </decayedSelected>
+    <decayedShown>
+      <entry key="MS100" value="0.9619694872477865" />
+      <entry key="MS500" value="1.3459971553464616" />
+      <entry key="S2" value="2.8663317821913936" />
+      <entry key="S5" value="4.715531059330169" />
+      <entry key="S10" value="6.710948805042848" />
+      <entry key="S30" value="10.27600088506746" />
+      <entry key="S60" value="11.884335292867393" />
+      <entry key="M2" value="12.870699923881194" />
+      <entry key="M5" value="14.353052888357352" />
+      <entry key="M10" value="20.120007238125872" />
+      <entry key="M15" value="27.160984169541987" />
+      <entry key="M30" value="44.82185740119835" />
+      <entry key="H1" value="66.09002743971689" />
+      <entry key="H2" value="97.31116854907096" />
+      <entry key="H4" value="163.87112669737775" />
+      <entry key="D1" value="953.5355540327936" />
+      <entry key="W1" value="2719.6127803394925" />
+    </decayedShown>
+  </component>
+  <component name="PackageJsonUpdateNotifier">
+    <dismissed value="$PROJECT_DIR$/package.json" />
+  </component>
+  <component name="ProjectColorInfo">{
+  &quot;associatedIndex&quot;: 1,
+  &quot;fromUser&quot;: false
+}</component>
+  <component name="ProjectId" id="3MHxpZ40S2xpF1fajJEhE8PbIRW" />
+  <component name="ProjectViewState">
+    <option name="hideEmptyMiddlePackages" value="true" />
+    <option name="showLibraryContents" value="true" />
+  </component>
+  <component name="PropertiesComponent"><![CDATA[{
+  "keyToString": {
+    "Cargo.Run argos-api-host.executor": "Run",
+    "Cargo.Test argos-osint.executor": "Run",
+    "Cargo.Test http_ipc_parity.executor": "Run",
+    "Git.Working.Tree.Tab.closed.by.user": "closed",
+    "ModuleVcsDetector.initialDetectionPerformed": "true",
+    "RunOnceActivity.ShowReadmeOnStart": "true",
+    "RunOnceActivity.git.unshallow": "true",
+    "RunOnceActivity.rust.reset.selective.auto.import": "true",
+    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
+    "Shell Script.Build and open Fleetworks (Embedded).executor": "Run",
+    "Shell Script.Fleetworks Embedded dry run.executor": "Run",
+    "Shell Script.Run Fleetworks (Embedded).executor": "Run",
+    "git-widget-placeholder": "#76 on feat/workstation-assistant-handoff",
+    "last_opened_file_path": "/Users/sakie/Desktop/Repos/argos-osint",
+    "node.js.detected.package.eslint": "true",
+    "node.js.detected.package.tslint": "true",
+    "node.js.selected.package.eslint": "(autodetect)",
+    "node.js.selected.package.tslint": "(autodetect)",
+    "nodejs_package_manager_path": "pnpm",
+    "org.rust.cargo.project.model.PROJECT_DISCOVERY": "true",
+    "org.rust.cargo.project.model.impl.CargoExternalSystemProjectAware.subscribe.first.balloon": "",
+    "org.rust.first.attach.projects": "true",
+    "settings.editor.selected.configurable": "com.intellij.mcpserver.settings"
+  }
+}]]></component>
+  <component name="RsRustcPrivateTracker">{
+  &quot;configuredWith&quot;: &quot;CHECK_METADATA_AND_SOURCES&quot;
+}</component>
+  <component name="RunManager" selected="Shell Script.Build and open Fleetworks (Embedded)">
+    <configuration name="Run argos-api-host" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+      <option name="buildProfileId" value="release" />
+      <option name="command" value="run --package argos-api-host --bin argos-api-host" />
+      <option name="workingDirectory" value="file://$PROJECT_DIR$" />
+      <envs />
+      <option name="emulateTerminal" value="true" />
+      <option name="channel" value="DEFAULT" />
+      <option name="requiredFeatures" value="true" />
+      <option name="allFeatures" value="false" />
+      <option name="withSudo" value="false" />
+      <option name="buildTarget" value="REMOTE" />
+      <option name="backtrace" value="SHORT" />
+      <option name="isRedirectInput" value="false" />
+      <option name="redirectInputPath" value="" />
+      <method v="2">
+        <option name="CARGO.BUILD_TASK_PROVIDER" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="Run fleetworks-desktop" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+      <option name="command" value="run --package fleetworks-desktop --bin fleetworks-desktop" />
+      <option name="workingDirectory" value="file://$PROJECT_DIR$" />
+      <envs />
+      <option name="emulateTerminal" value="true" />
+      <option name="channel" value="DEFAULT" />
+      <option name="requiredFeatures" value="true" />
+      <option name="allFeatures" value="false" />
+      <option name="withSudo" value="false" />
+      <option name="buildTarget" value="REMOTE" />
+      <option name="backtrace" value="SHORT" />
+      <option name="isRedirectInput" value="false" />
+      <option name="redirectInputPath" value="" />
+      <method v="2">
+        <option name="CARGO.BUILD_TASK_PROVIDER" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="Run fleetworks-search-index" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+      <option name="command" value="run --package fleetworks-search-index --bin fleetworks-search-index" />
+      <option name="workingDirectory" value="file://$PROJECT_DIR$" />
+      <envs />
+      <option name="emulateTerminal" value="true" />
+      <option name="channel" value="DEFAULT" />
+      <option name="requiredFeatures" value="true" />
+      <option name="allFeatures" value="false" />
+      <option name="withSudo" value="false" />
+      <option name="buildTarget" value="REMOTE" />
+      <option name="backtrace" value="SHORT" />
+      <option name="isRedirectInput" value="false" />
+      <option name="redirectInputPath" value="" />
+      <method v="2">
+        <option name="CARGO.BUILD_TASK_PROVIDER" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="Test argos-osint" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
+      <option name="buildProfileId" value="dev" />
+      <option name="command" value="test --workspace" />
+      <option name="workingDirectory" value="file://$PROJECT_DIR$" />
+      <envs />
+      <option name="emulateTerminal" value="true" />
+      <option name="channel" value="DEFAULT" />
+      <option name="requiredFeatures" value="true" />
+      <option name="allFeatures" value="false" />
+      <option name="withSudo" value="false" />
+      <option name="buildTarget" value="REMOTE" />
+      <option name="backtrace" value="SHORT" />
+      <option name="isRedirectInput" value="false" />
+      <option name="redirectInputPath" value="" />
+      <method v="2">
+        <option name="CARGO.BUILD_TASK_PROVIDER" enabled="true" />
+      </method>
+    </configuration>
+    <configuration name="Test http_ipc_parity" type="CargoCommandRunConfiguration" factoryName="Cargo Command" temporary="true">
+      <option name="buildProfileId" value="test" />
+      <option name="command" value="test --package argos-api-host --test http_ipc_parity" />
+      <option name="workingDirectory" value="file://$PROJECT_DIR$" />
+      <envs />
+      <option name="emulateTerminal" value="true" />
+      <option name="channel" value="DEFAULT" />
+      <option name="requiredFeatures" value="true" />
+      <option name="allFeatures" value="false" />
+      <option name="withSudo" value="false" />
+      <option name="buildTarget" value="REMOTE" />
+      <option name="backtrace" value="SHORT" />
+      <option name="isRedirectInput" value="false" />
+      <option name="redirectInputPath" value="" />
+      <method v="2">
+        <option name="CARGO.BUILD_TASK_PROVIDER" enabled="true" />
+      </method>
+    </configuration>
+    <recent_temporary>
+      <list>
+        <item itemvalue="Cargo.Test http_ipc_parity" />
+      </list>
+    </recent_temporary>
+  </component>
+  <component name="RustProjectSettings">
+    <option name="toolchainHomeDirectory" value="$USER_HOME$/.cargo/bin" />
+  </component>
+  <component name="TaskManager">
+    <task active="true" id="Default" summary="Default task">
+      <changelist id="7154f37c-0adc-4212-bbbf-b2226612c08a" name="Changes" comment="" />
+      <created>1795021478704</created>
+      <option name="number" value="Default" />
+      <option name="presentableId" value="Default" />
+      <updated>1795021478704</updated>
+    </task>
+    <servers />
+  </component>
+  <component name="TypeScriptGeneratedFilesManager">
+    <option name="version" value="3" />
+  </component>
+  <component name="Vcs.Log.Tabs.Properties">
+    <option name="TAB_STATES">
+      <map>
+        <entry key="MAIN">
+          <value>
+            <State />
+          </value>
+        </entry>
+      </map>
+    </option>
+  </component>
+</project>

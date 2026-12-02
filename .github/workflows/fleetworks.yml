@@ -35,9 +35,9 @@ on:
         options: [auto, native, backend, all, macos, amd64-buildx, linux-visuals]
         default: auto
       macos_target:
-        description: Architecture for early Mac packages
+        description: Architecture or Apple Silicon macOS 26 fallback for early Mac packages
         type: choice
-        options: [both, aarch64-apple-darwin, x86_64-apple-darwin]
+        options: [both, aarch64-apple-darwin, x86_64-apple-darwin, macos-26]
         default: both
       image_builder:
         description: Use the repository CI provider, or override image builds for this exact-head dispatch
@@ -151,6 +151,7 @@ jobs:
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       inbox-qa: true
+      macos-26-preview: ${{ matrix.runner == 'macos-26' }}
 
   supplemental_scope:
     name: Verify the supplemental PR source

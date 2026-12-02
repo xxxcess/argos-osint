@@ -19,6 +19,9 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      macos-26-preview:
+        type: boolean
+        default: false
     outputs:
       artifact-id:
         value: ${{ jobs.package.outputs.artifact-id }}
@@ -55,6 +58,7 @@ jobs:
       target: ${{ inputs.target }}
       runner: ${{ inputs.runner }}
       stream-gate: ${{ inputs.inbox-qa }}
+      macos-26-preview: ${{ inputs.macos-26-preview }}
 
   package:
     name: Native app and real-view fixtures
@@ -77,6 +81,7 @@ jobs:
         id: pin
         env:
           SELECTED_RUNNER: ${{ inputs.runner }}
+          MACOS_26_PREVIEW: ${{ inputs.macos-26-preview }}
         shell: bash
         run: |
           set -euo pipefail
@@ -90,6 +95,12 @@ jobs:
               "x86_64-apple-darwin": "macos-15-intel",
               "aarch64-apple-darwin": "macos-15",
           }
+          if os.environ["MACOS_26_PREVIEW"] == "true":
+              if (os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch" or os.environ["RELEASE_VERSION"]
+                      or os.environ["NATIVE_TARGET"] != "aarch64-apple-darwin"
+                      or os.environ["SELECTED_RUNNER"] != "macos-26"):
+                  raise SystemExit("macOS 26 fallback requires a manual Apple Silicon debug preview")
+              pairs["aarch64-apple-darwin"] = "macos-26"
           if pairs.get(os.environ["NATIVE_TARGET"]) != os.environ["SELECTED_RUNNER"]:
               raise SystemExit("Selected Mac target/runner pair is unsupported")
           match = re.search(r'^channel\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', Path("rust-toolchain.toml").read_text(), re.M)
@@ -98,6 +109,14 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("version=" + match[1], file=output)
           PY
+      - name: Compile the fallback for the app's declared macOS minimum
+        if: inputs.macos-26-preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/fleetworks-desktop/resources/Info.plist)"
+          [[ "$minimum" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$minimum" >> "$GITHUB_ENV"
       - name: Install the selected repository toolchain
         env:
           TOOLCHAIN: ${{ steps.pin.outputs.version }}
@@ -114,6 +133,7 @@ jobs:
           printf 'LIBCLANG_PATH=%s\n' "$clang_dir" >> "$GITHUB_ENV"
           python3 scripts/fleetworks_verify.py platform --format json
       - uses: Swatinem/rust-cache@v2
+        if: '!inputs.macos-26-preview'
         with:
           key: desktop-${{ inputs.target }}-${{ steps.pin.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml') }}
           workspaces: . -> target/agents
@@ -378,6 +398,60 @@ jobs:
             FLEETWORKS_PARITY_REPORT_PATH="$evidence/http-ipc-parity-$NATIVE_TARGET.json" \
             python3 scripts/agent_cargo.py test --locked --target "$NATIVE_TARGET" \
             -p argos-api-host --features embedded --test http_ipc_parity -- --nocapture --test-threads=1
+      - name: Verify the fallback package and Assistant pack support macOS 26.3
+        if: inputs.macos-26-preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import plistlib
+          import re
+          import subprocess
+
+          def macos_version(value):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?", value):
+                  raise ValueError(f"Invalid macOS version {value!r}")
+              parts = tuple(map(int, value.split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          host = "26.3"
+          temporary = Path(os.environ["RUNNER_TEMP"])
+          app = temporary / "fleetworks-native-debug-extracted" / "Fleetworks.app"
+          pack = app / "Contents/Resources/inbox-qa-pack"
+          with (app / "Contents/Info.plist").open("rb") as source:
+              declared = plistlib.load(source)["LSMinimumSystemVersion"]
+          if declared != os.environ["MACOSX_DEPLOYMENT_TARGET"] or macos_version(declared) > macos_version(host):
+              raise SystemExit(f"Fallback app declares macOS {declared}; review host is {host}")
+          libraries = sorted((pack / "lib").glob("*.dylib"))
+          if not libraries:
+              raise SystemExit("Fallback Assistant pack must include its CPU libraries")
+          binaries = [
+              app / "Contents/MacOS/fleetworks-desktop",
+              app / "Contents/MacOS/argos-api-host",
+              pack / "bin/fleetworks-assistant-bert",
+              pack / "bin/fleetworks-assistant-bert-listener",
+              *libraries,
+          ]
+          minimums = {}
+          for binary in binaries:
+              output = subprocess.check_output(
+                  ["xcrun", "vtool", "-arch", "arm64", "-show-build", binary],
+                  text=True, timeout=30,
+              )
+              modern = re.search(r"(?m)^[ \t]*platform[ \t]+MACOS[ \t]*\n[ \t]*minos[ \t]+([0-9.]+)", output)
+              legacy = re.search(r"cmd LC_VERSION_MIN_MACOSX\n[ \t]*cmdsize[^\n]*\n[ \t]*version[ \t]+([0-9.]+)", output)
+              minimum = modern or legacy
+              relative = str(binary.relative_to(app))
+              if not minimum or macos_version(minimum[1]) > macos_version(host):
+                  raise SystemExit(f"{relative} has no verifiable arm64 macOS minimum compatible with {host}")
+              minimums[relative] = minimum[1]
+          evidence = temporary / "fleetworks-native-evidence" / "macos-deployment-targets.json"
+          evidence.write_text(json.dumps({"review_macos": host, "bundle_minimum": declared,
+                                          "macho_minimums": minimums}, indent=2) + "\n")
+          PY
       - name: Retain the verified debug app for the offline Inbox QA smoke
         if: inputs.inbox-qa && inputs.release-version == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

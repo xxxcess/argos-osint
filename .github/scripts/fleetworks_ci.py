@@ -364,6 +364,8 @@ def amd64_review_images(planner, base, head):
 
 
 def macos_preview_matrix(selection):
+    if selection == "macos-26":
+        return [{"target": "aarch64-apple-darwin", "runner": "macos-26"}]
     if selection in ("", "both"):
         targets = MACOS_RUNNERS
     elif selection in MACOS_RUNNERS:

@@ -60,6 +60,7 @@ gh workflow run fleetworks.yml --ref "$workflow_branch" \
 
 For a cross-branch preview, the Actions run belongs to the workflow branch. Use the package manifest and artifact digest to verify the candidate source and target. Quick Start's `--app-artifact` handle requires the Actions run and package to have the same source SHA.
 To retry a single package on this launcher, add `-f macos_target=aarch64-apple-darwin` for Apple Silicon or `-f macos_target=x86_64-apple-darwin` for Intel. Single-target dispatches have their own concurrency groups.
+If the Apple Silicon runner remains unavailable, `-f macos_target=macos-26` requests the Apple Silicon debug preview on GitHub's macOS 26 runner. That run uses a separate concurrency group and verifies the packaged app, companion and Assistant binaries' minimum OS against the macOS 26.3 review host before uploading the app.
 
 ### Supplement AMD64 image and Compose verification
 

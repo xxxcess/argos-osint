@@ -63,6 +63,7 @@ class MacOSPreviewTests(unittest.TestCase):
         self.assertEqual(ci.macos_preview_matrix("both"), [intel, silicon])
         self.assertEqual(ci.macos_preview_matrix(intel["target"]), [intel])
         self.assertEqual(ci.macos_preview_matrix(silicon["target"]), [silicon])
+        self.assertEqual(ci.macos_preview_matrix("macos-26"), [{**silicon, "runner": "macos-26"}])
         with self.assertRaisesRegex(ValueError, "supported target"):
             ci.macos_preview_matrix("ubuntu-24.04-arm")
 

@@ -18,6 +18,9 @@ on:
       stream-gate:
         type: boolean
         default: false
+      macos-26-preview:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -79,6 +82,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - &cache
         uses: Swatinem/rust-cache@v2
+        if: '!inputs.macos-26-preview'
         with:
           key: inbox-qa-${{ inputs.target }}-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/assistant-bert/Cargo.lock') }}
           workspaces: tools/assistant-bert -> ../../target/agents
@@ -199,6 +203,20 @@ jobs:
     steps:
       - *checkout
       - *pin
+      - name: Compile the fallback worker for the app's declared macOS minimum
+        if: inputs.runner == 'macos-26'
+        env:
+          MACOS_26_PREVIEW: ${{ inputs.macos-26-preview }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$MACOS_26_PREVIEW" = true
+          test "$QA_TARGET" = aarch64-apple-darwin
+          test "$(uname -m)" = arm64
+          minimum="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/fleetworks-desktop/resources/Info.plist)"
+          [[ "$minimum" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]
+          printf 'MACOSX_DEPLOYMENT_TARGET=%s\n' "$minimum" >> "$GITHUB_ENV"
       - name: Select CPython 3.11 for the pinned Torch wheel
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:

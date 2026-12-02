@@ -13,7 +13,9 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use rune::El;
 use rune::Icon;
+use rune::Key;
 use rune::LiveRegion;
+use rune::Mods;
 use rune::Tx;
 use rune_kit::glyphs;
 use rune_kit::ControlSize;
@@ -201,6 +203,7 @@ pub(crate) fn can_seed_actor_catalog(state: &State) -> bool {
 pub(crate) fn workstation_section(
     state: &State,
     width: f32,
+    compact: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -256,8 +259,13 @@ pub(crate) fn workstation_section(
         )
         .children(open.then(|| {
             if state.connected() {
-                checks(state, preferences, kit, CheckLayout::Workstation { width })
-                    .focus_return("status-checks-toggle")
+                checks(
+                    state,
+                    preferences,
+                    kit,
+                    CheckLayout::Workstation { width, compact },
+                )
+                .focus_return("status-checks-toggle")
             } else {
                 quiet("Connect a backend to see status checks.", kit)
             }
@@ -301,6 +309,7 @@ impl State {
         } else {
             self.workstation_status_checks_open = true;
             self.workstation_status_checks_were_ready = connect_health(self).1 == StatusTone::Ok;
+            self.workstation_status.health_anchor = Some(HealthCard::Check(id));
         }
         self.expanded_readiness.insert(id);
         self.selected_readiness = Some(id.as_str().to_owned());
@@ -371,6 +380,15 @@ const SERVICE_ICON_SIZE: f32 = 16.0;
 const SERVICE_LABEL_INSET: f32 = 8.0 + SERVICE_ICON_SIZE + 6.0;
 const STATUS_COLUMN_WIDTH: f32 = 148.0;
 const ACTION_COLUMN_WIDTH: f32 = 52.0;
+const HEALTH_CARD_GAP: f32 = 6.0;
+const HEALTH_CARD_MIN_WIDTH: f32 = 190.0;
+const HEALTH_STACKED_PAGE_SIZE: usize = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HealthCard {
+    Check(ReadinessCheckId),
+    Assistant,
+}
 
 struct StatusCheckRow<'a> {
     check: &'a ReadinessCheck,
@@ -382,18 +400,41 @@ struct StatusCheckRow<'a> {
 #[derive(Clone, Copy)]
 enum CheckLayout {
     Setup,
-    Workstation { width: f32 },
+    Workstation { width: f32, compact: bool },
 }
 
 impl CheckLayout {
-    fn cell_width(self) -> Option<f32> {
-        const CELL_GAP: f32 = 6.0;
+    fn columns(self) -> usize {
         match self {
-            Self::Workstation { width } if width >= 720.0 => {
-                let columns = (width / 190.0).floor().min(4.0);
-                Some(((width - CELL_GAP * (columns - 1.0)) / columns).floor())
+            Self::Workstation {
+                width,
+                compact: false,
+            } => ((width + HEALTH_CARD_GAP) / (HEALTH_CARD_MIN_WIDTH + HEALTH_CARD_GAP)) as usize,
+            _ => 0,
+        }
+    }
+
+    fn cell_width(self) -> Option<f32> {
+        let columns = self.columns() as f32;
+        match self {
+            Self::Workstation { width, .. } if columns >= 2.0 => {
+                Some(((width - HEALTH_CARD_GAP * (columns - 1.0)) / columns).floor())
             }
             _ => None,
+        }
+    }
+
+    fn page_size(self) -> Option<usize> {
+        match self {
+            Self::Workstation { .. } => {
+                let columns = self.columns();
+                Some(if columns >= 2 {
+                    columns
+                } else {
+                    HEALTH_STACKED_PAGE_SIZE
+                })
+            }
+            Self::Setup => None,
         }
     }
 }
@@ -489,13 +530,129 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, layout: CheckL
             row.check.id,
         )
     });
+    let page = layout.page_size().map(|size| {
+        let cards: Vec<_> = rows
+            .iter()
+            .map(|row| HealthCard::Check(row.check.id))
+            .chain(assistant.map(|_| HealthCard::Assistant))
+            .collect();
+        let current = state
+            .workstation_status
+            .health_anchor
+            .and_then(|anchor| cards.iter().position(|card| *card == anchor))
+            .unwrap_or(0)
+            / size;
+        let anchors = cards.chunks(size).map(|chunk| chunk[0]).collect::<Vec<_>>();
+        (size, current, anchors)
+    });
+    let rows = rows
+        .into_iter()
+        .map(|row| check_row(state, row, layout, preferences, kit))
+        .chain(assistant_row());
+    let Some((size, current, anchors)) = page else {
+        return body.child(status_table(rows, kit, layout));
+    };
     body.child(status_table(
-        rows.into_iter()
-            .map(|row| check_row(state, row, layout, preferences, kit))
-            .chain(assistant_row()),
+        rows.skip(current * size).take(size),
         kit,
         layout,
     ))
+    .children((anchors.len() > 1).then(|| health_pagination(&anchors, current, kit)))
+}
+
+fn health_page_key(page: usize) -> String {
+    format!("workstation-health-page-{}", page + 1)
+}
+
+fn page_control(control: El, anchor: HealthCard, focus_page: Option<usize>) -> El {
+    let select = move |state: &mut State, tx: &mut Tx| {
+        state.workstation_status.health_anchor = Some(anchor);
+        tx.scroll_into_view("workstation-health-pagination");
+        if let Some(page) = focus_page {
+            tx.focus(health_page_key(page), tx.by_keys() || tx.focus_visible());
+        }
+    };
+    control
+        .on_press_tx(select)
+        .on_key(move |state: &mut State, event, tx| {
+            if event.mods != Mods::default()
+                || !(event.key == Key::Enter
+                    || matches!(&event.key, Key::Text(text) if text == " "))
+            {
+                return false;
+            }
+            if !tx.key_repeat() {
+                select(state, tx);
+            }
+            true
+        })
+}
+
+fn health_pagination(anchors: &[HealthCard], current: usize, kit: &Kit) -> El {
+    let total = anchors.len();
+    let arrow = |key, icon, label, target: Option<usize>| {
+        let control = IconButton::new(icon)
+            .variant(IconButtonVariant::Ghost)
+            .label(label)
+            .help(label)
+            .disabled(target.is_none())
+            .build(kit)
+            .key(key);
+        match target {
+            Some(page) => {
+                let boundary = page == 0 || page + 1 == total;
+                page_control(control, anchors[page], boundary.then_some(page))
+            }
+            None => control,
+        }
+    };
+    rune::row()
+        .key("workstation-health-pagination")
+        .role("group")
+        .label("Health pages")
+        .a11y_value(format!("{} of {total}", current + 1))
+        .w_full()
+        .center()
+        .gap(3.0)
+        .child(arrow(
+            "workstation-health-previous",
+            &icons::CHEVRON_LEFT,
+            "Previous health page",
+            current.checked_sub(1),
+        ))
+        .children(anchors.iter().enumerate().map(|(page, &anchor)| {
+            let selected = page == current;
+            let color = if selected {
+                crate::theme::hex(crate::theme::MOLTEN_ACCENT)
+            } else {
+                kit.c.icon_muted
+            };
+            let control = rune::row()
+                .key(health_page_key(page))
+                .role("button")
+                .label(format!("Health page {} of {total}", page + 1))
+                .checked(selected)
+                .focusable(true)
+                .focus_ring(2.0, 0.0, kit.c.border_focus)
+                .size(26.0, 26.0)
+                .center()
+                .radius(13.0)
+                .hover(kit.c.layer_02)
+                .child(
+                    rune::el()
+                        .size(7.0, 7.0)
+                        .radius(3.5)
+                        .fill(color)
+                        .a11y_hidden(),
+                );
+            page_control(control, anchor, None)
+        }))
+        .child(arrow(
+            "workstation-health-next",
+            &icons::CHEVRON_RIGHT,
+            "Next health page",
+            (current + 1 < total).then_some(current + 1),
+        ))
 }
 
 fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayout) -> El {
@@ -517,10 +674,14 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayo
         .min_h(24.0)
     });
     let table = if let Some(width) = layout.cell_width() {
-        rune::row().flex_wrap().items_start().gap(6.0).children(
-            rows.into_iter()
-                .map(|row| row.w(width).radius(6.0).border(1.0, kit.c.border_weak)),
-        )
+        rune::row()
+            .flex_wrap()
+            .items_start()
+            .gap(HEALTH_CARD_GAP)
+            .children(
+                rows.into_iter()
+                    .map(|row| row.w(width).radius(6.0).border(1.0, kit.c.border_weak)),
+            )
     } else {
         rune::col().gap(3.0).children(header).children(rows)
     };
@@ -636,6 +797,9 @@ fn toggle_details(state: &mut State, id: ReadinessCheckId) {
     } else {
         state.expanded_readiness.insert(id);
         state.selected_readiness = Some(check_id.to_owned());
+        if !state.setup_gateway {
+            state.workstation_status.health_anchor = Some(HealthCard::Check(id));
+        }
     }
 }
 

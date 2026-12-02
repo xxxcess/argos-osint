@@ -30,20 +30,27 @@ use crate::jobs_query::JobsLoad;
 use crate::jobs_query::JobsPage;
 use crate::jobs_query::JobsQueryState;
 use crate::material;
+use crate::readiness_cards::HealthCard;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::views::quiet;
 
 const SCROLL: &str = "workstation-body";
+const TOP: &str = "workstation-status-top";
 const HEALTH: &str = "workstation-health-card";
 const ACTIVE: &str = "workstation-active-work";
 const GAP: f32 = 8.0;
+const CONTENT_PADDING: f32 = 20.0;
+const PANEL_PADDING: f32 = 8.0;
+const SIDE_BY_SIDE_WIDTH: f32 = 840.0;
+const COMPACT_HEALTH_WIDTH: f32 = 600.0;
 const CONTROLS_SPACE: f32 = 78.0;
 const ACTIVITY_MIN_HEIGHT: f32 = 220.0;
 
 #[derive(Default)]
 pub(crate) struct WorkstationStatus {
     scroll: Rc<Cell<f32>>,
+    pub(crate) health_anchor: Option<HealthCard>,
     pub(crate) active_jobs: JobsQueryState,
     pub(crate) next_read_at: f64,
     failed_reads: u8,
@@ -55,6 +62,7 @@ impl WorkstationStatus {
         self.active_jobs.bind(binding, permitted);
         let changed = self.active_jobs.revision() != revision;
         if changed {
+            self.health_anchor = None;
             self.next_read_at = 0.0;
             self.failed_reads = 0;
         }
@@ -63,6 +71,7 @@ impl WorkstationStatus {
 
     pub(crate) fn invalidate_origin(&mut self) {
         self.active_jobs.invalidate_origin();
+        self.health_anchor = None;
         self.scroll.set(0.0);
         self.next_read_at = 0.0;
         self.failed_reads = 0;
@@ -113,28 +122,54 @@ pub(crate) fn view(
     kit: &Kit,
     health_notice: Option<El>,
 ) -> El {
+    let top_size = cx.layout_size(TOP);
+    let content_width = top_size.map(|size| size[0]).unwrap_or_else(|| {
+        cx.layout_size("page-content")
+            .map_or(0.0, |size| (size[0] - 2.0 * CONTENT_PADDING).max(0.0))
+    });
+    let side_by_side = content_width >= SIDE_BY_SIDE_WIDTH;
+    let active_width = (0.38 * content_width).clamp(320.0, 440.0);
+    let health_width = if side_by_side {
+        content_width - active_width - GAP
+    } else {
+        content_width
+    };
     let health = material::glass_panel(
         rune::col()
             .key(HEALTH)
             .w_full()
+            .min_w(0.0)
             .gap(6.0)
-            .padding(8.0)
+            .padding(PANEL_PADDING)
             .radius(12.0)
             .child(crate::readiness_cards::workstation_section(
                 state,
-                cx.layout_size("backend-readiness-checks")
-                    .map_or(0.0, |size| size[0]),
+                (health_width - 2.0 * PANEL_PADDING).max(0.0),
+                content_width <= COMPACT_HEALTH_WIDTH,
                 preferences,
                 kit,
             ))
             .children(health_notice),
         preferences,
     );
-    // Size the nested feed from the space left by the two measured cards.
-    let height = |key| cx.layout_size(key).map_or(0.0, |size| size[1]);
+    let active = active_work(state, preferences, kit);
+    let top = if side_by_side {
+        rune::row()
+            .items_start()
+            .child(health.w(health_width).shrink())
+            .child(active.w(active_width).min_w(0.0).shrink())
+    } else {
+        rune::col().child(health).child(active)
+    }
+    .key(TOP)
+    .w_full()
+    .min_w(0.0)
+    .gap(GAP);
+    // Leave the remainder of the viewport for Activity in either orientation.
+    let viewport_height = cx.layout_size(SCROLL).map_or(0.0, |size| size[1]);
+    let top_height = top_size.map_or(0.0, |size| size[1]);
     let activity_height =
-        (height(SCROLL) - height(HEALTH) - height(ACTIVE) - 2.0 * GAP - CONTROLS_SPACE)
-            .max(ACTIVITY_MIN_HEIGHT);
+        (viewport_height - top_height - GAP - CONTROLS_SPACE).max(ACTIVITY_MIN_HEIGHT);
     let offset = Rc::clone(&state.workstation_status.scroll);
 
     rune::col()
@@ -153,11 +188,10 @@ pub(crate) fn view(
                 .role("region")
                 .label("Workstation Status")
                 .w_full()
-                .px(20.0)
+                .px(CONTENT_PADDING)
                 .pb(CONTROLS_SPACE)
                 .gap(GAP)
-                .child(health)
-                .child(active_work(state, preferences, kit))
+                .child(top)
                 .child(
                     rune::col().w_full().h(activity_height).child(
                         crate::workstation_activity::section(state, preferences, kit)
@@ -238,7 +272,7 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .role("region")
         .label("Active work")
         .w_full()
-        .padding(8.0)
+        .padding(PANEL_PADDING)
         .gap(4.0)
         .radius(12.0)
         .child(

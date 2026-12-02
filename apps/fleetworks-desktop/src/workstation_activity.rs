@@ -182,6 +182,8 @@ fn can_read_assistant(state: &State) -> bool {
 pub(crate) struct ActivityState {
     scope: Option<Scope>,
     events: VecDeque<Event>,
+    pending: VecDeque<Event>,
+    pending_truncated: bool,
     sequence: u64,
     inbox_watermark: u64,
     assistant_cursors: HashMap<String, u64>,
@@ -191,7 +193,6 @@ pub(crate) struct ActivityState {
     query: TextEdit,
     expanded: Option<u64>,
     scroll_offset: Rc<Cell<f32>>,
-    seen_through: Rc<Cell<u64>>,
 }
 
 impl ActivityState {
@@ -203,26 +204,44 @@ impl ActivityState {
         at: DateTime<Utc>,
         tone: StatusTone,
     ) {
-        if self.events.len() == inbox::MAX_ITEMS {
-            let dropped = self.events.pop_front().expect("retained window is full");
-            if self.expanded == Some(dropped.sequence) {
-                self.expanded = None;
-            }
-        }
         self.sequence += 1;
-        self.events.push_back(Event {
+        let event = Event {
             sequence: self.sequence,
             source,
             title: title.into(),
             detail: detail.into(),
             at,
             tone,
-        });
+        };
+        // Keep the entire reading window in place until the user returns to live.
+        // The visible and waiting windows each share the Inbox's retention cap.
+        if self.scroll_offset.get() > LIVE_TOLERANCE || !self.pending.is_empty() {
+            if self.pending.len() == inbox::MAX_ITEMS {
+                self.pending.pop_front();
+                self.pending_truncated = true;
+            }
+            self.pending.push_back(event);
+        } else {
+            self.append_visible(event);
+        }
     }
 
-    fn return_to_live(&self, tx: &mut Tx) {
+    fn append_visible(&mut self, event: Event) {
+        if self.events.len() == inbox::MAX_ITEMS {
+            let dropped = self.events.pop_front().expect("retained window is full");
+            if self.expanded == Some(dropped.sequence) {
+                self.expanded = None;
+            }
+        }
+        self.events.push_back(event);
+    }
+
+    fn return_to_live(&mut self, tx: &mut Tx) {
+        while let Some(event) = self.pending.pop_front() {
+            self.append_visible(event);
+        }
+        self.pending_truncated = false;
         self.scroll_offset.set(0.0);
-        self.seen_through.set(self.sequence);
         tx.scroll_to_y(FEED_SCROLL, 0.0);
     }
 
@@ -526,9 +545,6 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, tx: Option<&mut Tx>) -> bool
             event.observed_at,
         );
     }
-    if activity.scroll_offset.get() <= LIVE_TOLERANCE {
-        activity.seen_through.set(activity.sequence);
-    }
     scope_changed || previous_sequence != activity.sequence
 }
 
@@ -557,14 +573,11 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
         .filter(|event| current && event.matches(activity.filter, &query))
         .collect();
     visible.sort_unstable_by_key(|event| std::cmp::Reverse((event.at, event.sequence)));
-    let new_count = if activity.scroll_offset.get() > LIVE_TOLERANCE {
-        visible
-            .iter()
-            .filter(|event| event.sequence > activity.seen_through.get())
-            .count()
-    } else {
-        0
-    };
+    let new_count = activity
+        .pending
+        .iter()
+        .filter(|event| current && event.matches(activity.filter, &query))
+        .count();
     let title = rune::row()
         .w_full()
         .h(28.0)
@@ -584,6 +597,11 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
         .children((new_count > 0).then(|| {
             let label = if new_count == 1 {
                 "1 new event · Return to live".to_owned()
+            } else if activity.pending_truncated
+                && activity.filter == Filter::All
+                && query.is_empty()
+            {
+                format!("{new_count}+ new events · Return to live")
             } else {
                 format!("{new_count} new events · Return to live")
             };
@@ -627,8 +645,6 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
         rows
     };
     let offset = Rc::clone(&activity.scroll_offset);
-    let seen_through = Rc::clone(&activity.seen_through);
-    let sequence = activity.sequence;
     let scroll = rune::col()
         .key(FEED_SCROLL)
         .role("region")
@@ -640,12 +656,7 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
             stick_bottom: false,
         })
         .scroll_anchor()
-        .on_scroll_offset(move |position| {
-            offset.set(position.offset[1]);
-            if position.offset[1] <= LIVE_TOLERANCE {
-                seen_through.set(sequence);
-            }
-        })
+        .on_scroll_offset(move |position| offset.set(position.offset[1]))
         .child(list);
     let (health_failed, jobs_failed) = (
         state.connected()

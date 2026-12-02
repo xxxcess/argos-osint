@@ -2060,7 +2060,7 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
 }
 
 #[test]
-fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
+fn desktop_status_health_cells_align_and_expose_the_granted_row_action() {
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_contracts::readiness::ReadinessActionId;
     use fleetworks_contracts::readiness::ReadinessCheck;
@@ -2140,13 +2140,14 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
     let gateway_status = status_check_element(&runtime, "readiness-status-gateway");
     let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
-    let catalog_icon =
-        assert_status_check_fully_visible(&runtime, "readiness-service-icon-actor_catalog");
+    let mut previous_cell = None;
     for (check, status) in [
+        ("jobs", &jobs_status),
         ("actor_catalog", &catalog_status),
         ("gateway", &gateway_status),
-        ("jobs", &jobs_status),
     ] {
+        let cell = assert_status_check_fully_visible(&runtime, &format!("readiness-{check}"));
+        let [left, top, width, height] = cell.rect;
         let icon =
             assert_status_check_fully_visible(&runtime, &format!("readiness-service-icon-{check}"));
         let service = status_check_element(&runtime, &format!("readiness-trigger-{check}"));
@@ -2155,14 +2156,19 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
             .into_iter()
             .find(|element| element.text.is_some() && element.path.starts_with(&service.path))
             .expect("service name");
-        assert_eq!(icon.rect[0], catalog_icon.rect[0]);
+        if let Some((previous_left, previous_top, previous_width)) = previous_cell {
+            assert!(previous_left + previous_width <= left);
+            assert_eq!(previous_top, top);
+            assert_eq!(previous_width, width);
+        }
+        previous_cell = Some((left, top, width));
+        assert!(left < icon.rect[0]);
         assert!(icon.rect[0] + icon.rect[2] <= name.rect[0]);
-        assert!(name.rect[0] < status.rect[0]);
+        assert!(status.rect[1] >= service.rect[1] + service.rect[3]);
+        assert!(status.rect[0] >= left && status.rect[0] + status.rect[2] <= left + width);
+        assert!(status.rect[1] + status.rect[3] <= top + height);
         assert!(!icon.focusable);
     }
-    assert!(jobs_status.target[1] < catalog_status.target[1]);
-    assert_eq!(catalog_status.target[0], gateway_status.target[0]);
-    assert!(catalog_status.target[1] < gateway_status.target[1]);
     assert!(runtime.find("readiness-details-actor_catalog").is_none());
     let seed = status_check_element(&runtime, SEED);
     assert!(seed.focusable);
@@ -2196,10 +2202,12 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
         state.complete_readiness(Ok(next));
     });
     tick_status_checks(&mut runtime, &mut frame);
+    tick_status_checks(&mut runtime, &mut frame);
     assert!(runtime.find("actor-seed-wizard-dialog").is_none());
-    let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
-    let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
-    assert!(jobs_status.target[1] < catalog_status.target[1]);
+    let jobs_cell = assert_status_check_fully_visible(&runtime, "readiness-jobs");
+    let catalog_cell = assert_status_check_fully_visible(&runtime, "readiness-actor_catalog");
+    assert_eq!(jobs_cell.target[1], catalog_cell.target[1]);
+    assert!(jobs_cell.target[0] + jobs_cell.target[2] <= catalog_cell.target[0]);
     assert!(runtime.find(SEED).is_none());
     const CATALOG_ROW: &str = "readiness-trigger-actor_catalog";
     runtime.update(|_, tx| {

@@ -207,13 +207,20 @@ mod tests {
     fn assert_shortcut_response(runtime: &Runtime<State>, question: &str) {
         assert!(runtime.find("inbox-qa-exchange").is_some());
         assert!(runtime.find("inbox-qa-live-answer").is_some());
-        assert!(runtime.find("inbox-qa-question-row").is_none());
+        let (_, question_y) = runtime
+            .find("inbox-qa-question-row")
+            .expect("submitted question");
+        let (_, phase_y) = runtime.find("inbox-qa-phase-queued").expect("queued phase");
+        assert!(question_y < phase_y);
         assert!(runtime.find("inbox-qa-explain-preview").is_none());
-        assert!(!runtime
-            .elements()
-            .iter()
-            .any(|element| { !element.exiting && element.text.as_deref() == Some(question) }));
-        assert!(!runtime.accessibility_json().to_string().contains(question));
+        assert!(runtime.elements().iter().any(|element| {
+            !element.exiting
+                && element.text.as_deref() == Some(question)
+                && element.visible == element.rect
+        }));
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains(question));
+        assert!(tree.contains("Waiting for the backend to accept this question."));
     }
 
     #[test]
@@ -227,7 +234,10 @@ mod tests {
         assert!(tree.contains("View status"));
         assert!(tree.contains("Preparing the selected Assistant generator"));
         assert!(!tree.contains(QUESTION));
-        assert!(runtime.find("inbox-qa-composer").is_none());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("inbox-qa-composer") && !element.focusable
+        }));
+        assert!(runtime.find("inbox-qa-send").is_none());
         assert!(runtime.find("inbox-qa-exchange").is_none());
         assert!(runtime
             .elements()

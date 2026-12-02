@@ -2500,8 +2500,12 @@ mod tests {
                     && element.visible[2] > 0.0
                     && element.visible[3] > 0.0
             }));
-            assert!(!elements.iter().any(|element| {
-                element.path.starts_with(&trigger_path) && element.text.as_deref() == Some("Health")
+            assert!(elements.iter().any(|element| {
+                !element.exiting
+                    && element.path.starts_with(&trigger_path)
+                    && element.text.as_deref() == Some("Health")
+                    && element.visible[2] > 0.0
+                    && element.visible[3] > 0.0
             }));
         };
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
@@ -2509,10 +2513,32 @@ mod tests {
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Workstation Status"));
             assert_health(&runtime, "Health · Backend offline");
-            assert!(!runtime
-                .elements()
+            let elements = runtime.elements();
+            let status = elements
                 .iter()
-                .any(|element| element.text.as_deref() == Some("Workstation Status")));
+                .find(|element| element.key.as_deref() == Some("workstation-status-content"))
+                .expect("Workstation Status region");
+            let status_path = format!("{}/", status.path);
+            for key in [
+                "workstation-health-card",
+                "workstation-active-work",
+                "workstation-activity",
+            ] {
+                assert!(
+                    elements.iter().any(|element| {
+                        element.key.as_deref() == Some(key)
+                            && element.path.starts_with(&status_path)
+                    }),
+                    "{key} must be in the main Status display"
+                );
+            }
+            assert!(!elements
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .any(|text| {
+                    text.eq_ignore_ascii_case("Workstation Status")
+                        || text == "Embedded · Connected"
+                }));
             assert!(runtime.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
             assert!(runtime.find(super::WORKSTATION_CONNECTION_TOGGLE).is_none());
             assert!(runtime.find("backend-readiness-checks").is_none());

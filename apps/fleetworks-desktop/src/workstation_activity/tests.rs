@@ -134,7 +134,11 @@ fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
     assert_eq!(runtime.state.workstation_activity.expanded, Some(1));
     assert_eq!(runtime.state.inbox.unread(), 1);
 
-    runtime.update(|_, tx| tx.focus("workstation-activity-search/value/input", true));
+    let (x, y) = runtime
+        .find("workstation-activity-search/value/input")
+        .expect("visible Activity search editor");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
     runtime.frame(0.1);
     runtime.key(KeyEvent {
         key: Key::Text("no such event".into()),
@@ -200,7 +204,31 @@ fn activity_preserves_the_scrolled_anchor_when_events_arrive() {
         "{before:?} moved to {after:?}"
     );
     assert!(runtime.find("workstation-activity-return-live").is_some());
+    assert!(runtime.find("workstation-activity-event-25").is_none());
+
+    runtime.update(|state, _| {
+        for i in 1..=inbox::MAX_ITEMS + 1 {
+            state.workstation_activity.push(
+                Source::Connection,
+                "Another new observation",
+                "",
+                at(25 + i as i64),
+                StatusTone::Cyan,
+            );
+        }
+    });
+    runtime.frame(0.1);
+    assert_eq!(
+        runtime.state.workstation_activity.pending.len(),
+        inbox::MAX_ITEMS
+    );
+    assert_eq!(runtime.presented(anchor).expect("retained anchor").0, after);
     activate(&mut runtime, "workstation-activity-return-live");
+    assert!(runtime.state.workstation_activity.pending.is_empty());
+    assert_eq!(
+        runtime.state.workstation_activity.events.len(),
+        inbox::MAX_ITEMS
+    );
     assert!(runtime.state.workstation_activity.scroll_offset.get() <= LIVE_TOLERANCE);
     assert!(runtime.find("workstation-activity-return-live").is_none());
 }

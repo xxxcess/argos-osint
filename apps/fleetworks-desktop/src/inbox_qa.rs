@@ -1305,6 +1305,7 @@ impl State {
         self.inbox_qa.sources_turn_id = Some(turn_id.to_owned());
         self.inbox_qa.threads.returning = false;
         self.inbox_qa.trace_returning = false;
+        tx.scroll_to_y(inbox::SCROLL, 0.0);
         tx.focus(SOURCES_BACK, tx.focus_visible());
         tx.scroll_into_view(SOURCES_BACK);
     }
@@ -1321,6 +1322,7 @@ impl State {
         }
         self.inbox_qa.reset_sources_view();
         self.inbox_qa.threads.returning = false;
+        self.restore_inbox_transcript_scroll(tx);
         tx.focus(SOURCES_TOGGLE, tx.focus_visible());
         tx.scroll_into_view(SOURCES_TOGGLE);
         true
@@ -3852,12 +3854,18 @@ fn conversation(
         let height = cx
             .layout_with(execution::EXECUTION, |rect| rect[3])
             .unwrap_or(0.0);
-        let question_height = if show_question {
-            cx.layout_with(QUESTION_ROW, |rect| rect[3]).unwrap_or(0.0) + 8.0
+        let (question_height, minimum_gap) = if show_question {
+            (
+                cx.layout_with(QUESTION_ROW, |rect| rect[3]).unwrap_or(0.0),
+                1.0,
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let top = ((min_height - height) * 0.5 - question_height).max(0.0);
+        // Use the available space after the question to center execution inside
+        // the whole viewport. A fixed inter-message gap can push the timeline
+        // off center even when the question and centered timeline would fit.
+        let top = ((min_height - height) * 0.5 - question_height).max(minimum_gap);
         rune::row()
             .w_full()
             .min_w(0.0)
@@ -3867,7 +3875,7 @@ fn conversation(
     });
     let bubbles = rune::col()
         .w_full()
-        .gap(8.0)
+        .gap(if has_status { 0.0 } else { 8.0 })
         .instant_changes()
         .transition(rune::Transition::none())
         .children(question_row)
@@ -3919,7 +3927,9 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
             .on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]))
             .children(chat.map(|content| content.padding(padding)));
     }
-    let separate_view = state.displayed_trace_open() || state.inbox_qa.explanation().is_some();
+    let separate_view = state.displayed_trace_open()
+        || state.displayed_sources_open()
+        || state.inbox_qa.explanation().is_some();
     let scroll = rune::col()
         .key(crate::inbox::SCROLL)
         .w_full()
@@ -3936,9 +3946,6 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
     let scroll = scroll.on_at_bottom(|state: &mut State, at_bottom| {
         state.inbox.transcript_at_bottom = at_bottom;
     });
-    if state.displayed_sources_open() {
-        return scroll.on_scroll_offset(move |position| disclosure_offset.set(position.offset[1]));
-    }
     let offset = Rc::clone(&state.inbox_qa.reply_scroll_offset);
     scroll.on_scroll_offset(move |position| offset.set(position.offset[1]))
 }
@@ -3953,11 +3960,10 @@ fn transcript_reply(turn: &QaTurn) -> Option<&str> {
 }
 
 fn follows_transcript_reply(state: &State) -> bool {
-    state.displayed_sources_open()
-        || state
-            .displayed_inbox_qa_turn()
-            .and_then(transcript_reply)
-            .is_some()
+    state
+        .displayed_inbox_qa_turn()
+        .and_then(transcript_reply)
+        .is_some()
 }
 
 pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
@@ -6880,11 +6886,15 @@ mod tests {
         completed.cursor = 3;
         completed.state = QaTurnState::Canceled;
         runtime.update(move |state, _| {
-            state.inbox_qa.sources_turn_id = Some(running.turn_id.clone());
             state.inbox_qa.adopt(Some(running));
             state.inbox_qa.draft = TextEdit::new("An unsent follow-up");
         });
         runtime.frame(0.75);
+        let reply_offset = runtime.state.inbox_qa.reply_scroll_offset.get();
+        press_disclosure(&mut runtime, SOURCES_TOGGLE, 0.75);
+        assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(false));
+        runtime.update(|_, tx| tx.scroll_to_bottom_instant(crate::inbox::SCROLL));
+        runtime.frame(1.0);
         assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(true));
 
         runtime.update(|state, _| state.seed_inbox_qa_overflow_fixture());
@@ -6921,6 +6931,10 @@ mod tests {
         );
         assert_eq!(runtime.presented(SOURCES_BACK).unwrap().0, sources_back);
         assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(false));
+        assert_eq!(
+            runtime.state.inbox_qa.reply_scroll_offset.get(),
+            reply_offset
+        );
         assert_eq!(runtime.state.inbox_qa.draft.text, "An unsent follow-up");
     }
 
@@ -8458,7 +8472,9 @@ mod tests {
             press_disclosure(&mut runtime, JOB_EXPLAIN, 0.25);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains(&heading));
-            assert!(!tree.contains("How far along is it?"));
+            assert!(tree.contains("How far along is it?"));
+            assert!(tree.contains("Waiting for the backend to accept this question."));
+            assert!(runtime.find(QUESTION_ROW).is_some());
             assert!(runtime.find(ANSWER_ROW).is_some());
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
             press_disclosure(&mut runtime, HISTORY_PREVIOUS, 0.25);

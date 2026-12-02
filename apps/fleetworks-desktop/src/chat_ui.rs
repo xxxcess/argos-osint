@@ -41,13 +41,9 @@ impl Role {
 pub(crate) enum TurnState {
     Queued,
     Running,
-    Thinking,
-    Writing,
     Streaming,
     Retrying { attempt: u32 },
     Final,
-    Stopped,
-    Unavailable { reason: &'static str },
     Failed { reason: String },
 }
 
@@ -57,15 +53,11 @@ impl TurnState {
         match self {
             Self::Queued => Some(("Queued".to_owned(), StatusTone::Neutral)),
             Self::Running => Some(("Working".to_owned(), StatusTone::Info)),
-            Self::Thinking => Some(("Thinking".to_owned(), StatusTone::Info)),
-            Self::Writing => Some(("Writing".to_owned(), StatusTone::Info)),
             Self::Streaming => Some(("Draft · unverified".to_owned(), StatusTone::Info)),
             Self::Retrying { attempt } => {
                 Some((format!("Retrying, attempt {attempt}"), StatusTone::Warn))
             }
             Self::Final => None,
-            Self::Stopped => Some(("Stopped".to_owned(), StatusTone::Neutral)),
-            Self::Unavailable { reason } => Some(((*reason).to_owned(), StatusTone::Warn)),
             Self::Failed { reason } => Some((format!("Failed: {reason}"), StatusTone::Err)),
         }
     }
@@ -73,12 +65,7 @@ impl TurnState {
     pub(crate) fn is_pending(&self) -> bool {
         matches!(
             self,
-            Self::Queued
-                | Self::Running
-                | Self::Thinking
-                | Self::Writing
-                | Self::Streaming
-                | Self::Retrying { .. }
+            Self::Queued | Self::Running | Self::Streaming | Self::Retrying { .. }
         )
     }
 }

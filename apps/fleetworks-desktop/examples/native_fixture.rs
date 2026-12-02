@@ -1144,8 +1144,8 @@ mod native {
             disk_percent: None,
             ..Default::default()
         });
-        readiness_scenes::status_activity(state);
         state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
+        readiness_scenes::status_activity(state);
         state.workstation_status_checks_open = true;
     }
 

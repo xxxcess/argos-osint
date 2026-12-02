@@ -53,8 +53,10 @@ pub mod ui_components;
 mod views;
 mod workspace_lifecycle;
 pub mod workspaces;
+mod workstation_activity;
 pub mod workstation_dashboard;
 mod workstation_settings;
+mod workstation_status;
 
 pub use app::Page;
 pub use app::State;

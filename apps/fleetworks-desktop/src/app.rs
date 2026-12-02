@@ -1,9 +1,7 @@
 //! Shared production state and shell; all boundary results are revision fenced.
 
-use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -282,7 +280,8 @@ pub struct State {
     pub setup_advanced_open: bool,
     pub(crate) workstation_menu: Option<crate::views::WorkstationMenu>,
     pub(crate) stop_embedded_confirmation: Option<u64>,
-    pub(crate) workstation_scroll: Rc<Cell<f32>>,
+    pub(crate) workstation_status: crate::workstation_status::WorkstationStatus,
+    pub(crate) workstation_activity: crate::workstation_activity::ActivityState,
     pub workstation_status_checks_open: bool,
     // Close on a readiness transition so a manual expansion survives healthy refreshes.
     pub(crate) workstation_status_checks_were_ready: bool,
@@ -371,7 +370,8 @@ impl Default for State {
             setup_advanced_open: false,
             workstation_menu: None,
             stop_embedded_confirmation: None,
-            workstation_scroll: Rc::default(),
+            workstation_status: Default::default(),
+            workstation_activity: Default::default(),
             workstation_status_checks_open: true,
             workstation_status_checks_were_ready: false,
             seed_stage: SeedStage::Seed,
@@ -552,6 +552,7 @@ impl State {
         self.job_actions.request = None;
         self.scoped_logs.cancel_requests();
         self.scoped_jobs.cancel_reads();
+        self.workstation_status.suspend();
         self.brain.in_flight = false;
     }
 
@@ -679,7 +680,6 @@ impl State {
         self.activity_tab = ActivityTab::Jobs;
         self.workstation_menu = None;
         self.stop_embedded_confirmation = None;
-        self.workstation_scroll.set(0.0);
         self.workstation_status_checks_open = true;
         self.workstation_status_checks_were_ready = false;
         self.setup_advanced_open = false;
@@ -1098,7 +1098,7 @@ impl State {
     }
 
     pub(crate) fn refresh_active_job_status(&mut self, now: f64) {
-        self.jobs_refresh_at = now + 2.0;
+        self.jobs_refresh_at = now + JOBS_ACTIVE_POLL_SECS;
         if let Some(id) = self.backend.selected_job.clone() {
             if self.selected_job_needs_status_refresh()
                 && !self.backend.in_flight(crate::backend::ReadKind::JobDetail)
@@ -1283,7 +1283,8 @@ impl State {
 /// Seconds between discovery reads when no active job is known on the Jobs page.
 const JOBS_DISCOVERY_SECS: f64 = 5.0;
 /// Low-cadence registered aggregate refresh while focused on another page.
-const JOBS_BACKGROUND_DISCOVERY_SECS: f64 = 15.0;
+pub(crate) const JOBS_BACKGROUND_DISCOVERY_SECS: f64 = 15.0;
+pub(crate) const JOBS_ACTIVE_POLL_SECS: f64 = 2.0;
 
 /// Jobs scheduling. On the Jobs page, two independent loops share the tick:
 /// - follow known active work and recover its unavailable logs;
@@ -1351,6 +1352,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= state.sync_assistant();
     changed |= state.poll_scoped_logs();
     changed |= state.sync_jobs_binding();
+    changed |= crate::workstation_activity::observe(state, tx);
     let maintenance_visible = state.workstation_maintenance_visible();
     if (maintenance_visible || state.showing_embedded_health_checks())
         && !state.fixture
@@ -1373,6 +1375,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(2));
     }
     changed |= poll_jobs(state, now, tx);
+    changed |= state.poll_workstation_active_jobs(now, tx);
     if state.page == Page::Workstation
         && !state.fixture
         && state.connected()

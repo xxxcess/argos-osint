@@ -198,7 +198,12 @@ pub(crate) fn can_seed_actor_catalog(state: &State) -> bool {
         .is_some_and(|check| admitted_action(state, check) == Some(ReadinessActionId::SeedActors))
 }
 
-pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+pub(crate) fn workstation_section(
+    state: &State,
+    width: f32,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let open = state.workstation_status_checks_open;
     let (health, tone) = connect_health(state);
     rune::col()
@@ -208,14 +213,42 @@ pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, k
         .child(
             disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
                 .fill(kit.c.layer_01)
-                .child(ui_components::status_dot(tone, preferences).key("workstation-health-dot"))
                 .child(
                     rune::icon(&icons::SHIELD_CHECK, 16.0)
                         .key("workstation-health-icon")
                         .color(kit.c.std_text)
                         .a11y_hidden(),
                 )
-                .child(rune::spacer())
+                .child(
+                    rune::text("Health")
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.std_text)
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::row().grow(1.0).min_w(0.0).center_y().child(
+                        rune::row()
+                            .min_w(0.0)
+                            .min_h(22.0)
+                            .px(7.0)
+                            .gap(5.0)
+                            .center_y()
+                            .radius(12.0)
+                            .fill(tone.bg())
+                            .border(1.0, tone.border())
+                            .child(
+                                ui_components::status_dot(tone, preferences)
+                                    .key("workstation-health-dot"),
+                            )
+                            .child(
+                                rune::text(health)
+                                    .font(kit.ty.text_xsmall)
+                                    .color(tone.fg())
+                                    .wrap()
+                                    .a11y_hidden(),
+                            ),
+                    ),
+                )
                 .child(chevron(open, kit))
                 .on_press(|state: &mut State| {
                     state.workstation_status_checks_open = !state.workstation_status_checks_open;
@@ -223,7 +256,7 @@ pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, k
         )
         .children(open.then(|| {
             if state.connected() {
-                checks(state, preferences, kit, CheckTableHeader::Hidden)
+                checks(state, preferences, kit, CheckLayout::Workstation { width })
                     .focus_return("status-checks-toggle")
             } else {
                 quiet("Connect a backend to see status checks.", kit)
@@ -247,7 +280,7 @@ pub(crate) fn setup_section(state: &State, preferences: ViewPreferences, kit: &K
         .children(
             state
                 .setup_advanced_open
-                .then(|| checks(state, preferences, kit, CheckTableHeader::Visible)),
+                .then(|| checks(state, preferences, kit, CheckLayout::Setup)),
         )
 }
 
@@ -347,15 +380,28 @@ struct StatusCheckRow<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum CheckTableHeader {
-    Visible,
-    Hidden,
+enum CheckLayout {
+    Setup,
+    Workstation { width: f32 },
 }
 
-fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, header: CheckTableHeader) -> El {
+impl CheckLayout {
+    fn cell_width(self) -> Option<f32> {
+        const CELL_GAP: f32 = 6.0;
+        match self {
+            Self::Workstation { width } if width >= 720.0 => {
+                let columns = (width / 190.0).floor().min(4.0);
+                Some(((width - CELL_GAP * (columns - 1.0)) / columns).floor())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, layout: CheckLayout) -> El {
     let assistant = state.assistant_health();
-    let assistant_row = || assistant.map(|health| assistant_check_row(state, health, kit));
-    let assistant_table = || assistant_row().map(|row| status_table([row], kit, header));
+    let assistant_row = || assistant.map(|health| assistant_check_row(state, health, layout, kit));
+    let assistant_table = || assistant_row().map(|row| status_table([row], kit, layout));
     let mut body = rune::col()
         .key("backend-readiness-checks")
         .w_full()
@@ -445,15 +491,15 @@ fn checks(state: &State, preferences: ViewPreferences, kit: &Kit, header: CheckT
     });
     body.child(status_table(
         rows.into_iter()
-            .map(|row| check_row(state, row, preferences, kit))
+            .map(|row| check_row(state, row, layout, preferences, kit))
             .chain(assistant_row()),
         kit,
-        header,
+        layout,
     ))
 }
 
-fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, header: CheckTableHeader) -> El {
-    let header = matches!(header, CheckTableHeader::Visible).then(|| {
+fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, layout: CheckLayout) -> El {
+    let header = matches!(layout, CheckLayout::Setup).then(|| {
         let heading = |title: &'static str| {
             rune::text(title)
                 .role("columnheader")
@@ -470,15 +516,20 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit, header: CheckTabl
         .role("row")
         .min_h(24.0)
     });
-    rune::col()
+    let table = if let Some(width) = layout.cell_width() {
+        rune::row().flex_wrap().items_start().gap(6.0).children(
+            rows.into_iter()
+                .map(|row| row.w(width).radius(6.0).border(1.0, kit.c.border_weak)),
+        )
+    } else {
+        rune::col().gap(3.0).children(header).children(rows)
+    };
+    table
         .key("readiness-status-table")
         .role("table")
         .label("Service status checks")
         .w_full()
         .min_w(0.0)
-        .gap(3.0)
-        .children(header)
-        .children(rows)
 }
 
 fn table_cells(service: El, status: El, action: El) -> El {
@@ -492,7 +543,32 @@ fn table_cells(service: El, status: El, action: El) -> El {
         .child(rune::row().w(ACTION_COLUMN_WIDTH).child(action))
 }
 
-fn assistant_check_row(state: &State, health: AssistantHealth, kit: &Kit) -> El {
+fn check_cells(service: El, status: El, action: El, layout: CheckLayout) -> El {
+    if layout.cell_width().is_none() {
+        return table_cells(service, status, action);
+    }
+    rune::row()
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .py(5.0)
+                .child(service)
+                .child(status.pl(8.0)),
+        )
+        .child(action)
+}
+
+fn assistant_check_row(
+    state: &State,
+    health: AssistantHealth,
+    layout: CheckLayout,
+    kit: &Kit,
+) -> El {
     let service = rune::row()
         .pl(8.0)
         .py(4.0)
@@ -532,7 +608,7 @@ fn assistant_check_row(state: &State, health: AssistantHealth, kit: &Kit) -> El 
         } else {
             rune::el().a11y_hidden()
         };
-    let mut row = table_cells(service, rune::row().child(status), action)
+    let mut row = check_cells(service, rune::row().child(status), action, layout)
         .key("readiness-assistant-health")
         .role("row")
         .label(format!("Assistant: {}", health.caption()))
@@ -695,6 +771,7 @@ fn check_action(state: &State, row: &StatusCheckRow<'_>, expanded: bool, kit: &K
 fn check_row(
     state: &State,
     row: StatusCheckRow<'_>,
+    layout: CheckLayout,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -727,13 +804,22 @@ fn check_row(
         .key(format!("readiness-status-cell-{check_id}"))
         .center_y()
         .gap(5.0)
-        .child(status_tag(
-            status.label(),
-            check_id,
-            Some(status.glyph()),
-            tone,
-            kit,
-        ))
+        .child(
+            status_tag(
+                if status == CheckStatus::Unknown
+                    && matches!(layout, CheckLayout::Workstation { .. })
+                {
+                    "—"
+                } else {
+                    status.label()
+                },
+                check_id,
+                Some(status.glyph()),
+                tone,
+                kit,
+            )
+            .label(status.label()),
+        )
         .children(stale_reason.map(|description| {
             unsynced_glyph(&format!("readiness-unsynced-{check_id}"), description, kit)
                 .a11y_hidden()
@@ -744,7 +830,7 @@ fn check_row(
         .role("row")
         .w_full()
         .min_w(0.0)
-        .child(table_cells(service, status_cell, action));
+        .child(check_cells(service, status_cell, action, layout));
     if expanded {
         let mut detail = rune::col()
             .key(format!("readiness-details-{check_id}"))

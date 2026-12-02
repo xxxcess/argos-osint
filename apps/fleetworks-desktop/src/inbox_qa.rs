@@ -80,9 +80,12 @@ use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::State;
 
+mod execution;
 mod threads;
 #[cfg(test)]
 mod transcript_layout_tests;
+
+pub(crate) use execution::AssistantLifecycle;
 
 const SETTINGS_REFRESH: f64 = 5.0;
 const HISTORY_REFRESH: f64 = 15.0;
@@ -154,6 +157,7 @@ struct Pending {
     origin: SubmissionOrigin,
     sent_at: i64,
     attachment: Option<SubmittedAttachment>,
+    confirming: bool,
 }
 
 struct SubmittedAttachment {
@@ -186,6 +190,7 @@ impl Pending {
             origin,
             sent_at: Utc::now().timestamp(),
             attachment: None,
+            confirming: false,
         }
     }
 }
@@ -343,12 +348,17 @@ impl SelectedSource {
 enum QaStatus {
     Settings(&'static str),
     Composer(&'static str),
+    TurnRead(&'static str),
+    Conversation(&'static str),
 }
 
 impl QaStatus {
     fn message(self) -> &'static str {
         match self {
-            Self::Settings(message) | Self::Composer(message) => message,
+            Self::Settings(message)
+            | Self::Composer(message)
+            | Self::TurnRead(message)
+            | Self::Conversation(message) => message,
         }
     }
 }
@@ -416,6 +426,8 @@ pub(crate) struct InboxQa {
     binding: Option<Binding>,
     settings: Option<QaSettings>,
     latest: Option<QaTurn>,
+    execution: execution::ObservedPhases,
+    lifecycle: VecDeque<AssistantLifecycle>,
     history: TranscriptHistory,
     threads: threads::Threads,
     pending: Option<Pending>,
@@ -451,6 +463,8 @@ impl Default for InboxQa {
             binding: None,
             settings: None,
             latest: None,
+            execution: execution::ObservedPhases::default(),
+            lifecycle: VecDeque::new(),
             history: TranscriptHistory::default(),
             threads: threads::Threads::default(),
             pending: None,
@@ -571,6 +585,8 @@ impl InboxQa {
 
     fn retire(&mut self) {
         self.latest = None;
+        self.execution = execution::ObservedPhases::default();
+        self.lifecycle.clear();
         self.history = TranscriptHistory::default();
         self.threads.retire();
         self.reset_transcript_view();
@@ -629,11 +645,23 @@ impl InboxQa {
                 .is_some_and(|task| task.kind == Kind::Update)
     }
 
-    fn adopt(&mut self, turn: Option<QaTurn>) {
+    fn adopt(&mut self, mut turn: Option<QaTurn>) {
         if let (Some(old), Some(next)) = (&self.latest, &turn) {
-            if old.turn_id == next.turn_id && next.cursor < old.cursor {
+            if old.turn_id == next.turn_id
+                && (old.thread != next.thread || next.cursor < old.cursor)
+            {
                 return;
             }
+        }
+        if turn.as_ref().map(|turn| &turn.turn_id) != self.latest.as_ref().map(|turn| &turn.turn_id)
+        {
+            self.execution = execution::ObservedPhases::default();
+        }
+        if let Some(turn) = &mut turn {
+            if turn.state.is_terminal() {
+                turn.provisional_reply = None;
+            }
+            self.record_execution(&turn.turn_id, turn.cursor, turn.state, turn.stage);
         }
         if self.admitted_question.as_ref().is_some_and(|admitted| {
             turn.as_ref().is_none_or(|turn| {
@@ -663,6 +691,58 @@ impl InboxQa {
         }
         self.latest = turn;
         self.reconcile_history_selection();
+    }
+
+    fn adopt_events(&mut self, mut page: QaEventPage) -> bool {
+        let Some(previous) = self.latest.as_ref().filter(|previous| {
+            previous.turn_id == page.turn.turn_id
+                && previous.thread == page.turn.thread
+                && previous.cursor <= page.turn.cursor
+        }) else {
+            return false;
+        };
+        let previous_cursor = previous.cursor;
+        // A page can deliver several stages at once. Apply only events within its
+        // advancing cursor range and use the canonical snapshot for the final cursor.
+        page.events.sort_unstable_by_key(|event| event.sequence);
+        for event in page.events {
+            if event.sequence > previous_cursor
+                && event.sequence < page.turn.cursor
+                && active(event.state)
+            {
+                self.record_execution(&page.turn.turn_id, event.sequence, event.state, event.stage);
+            }
+        }
+        self.adopt(Some(page.turn));
+        true
+    }
+
+    fn record_execution(
+        &mut self,
+        turn_id: &str,
+        cursor: u64,
+        state: QaTurnState,
+        stage: Option<QaTurnStage>,
+    ) {
+        if !self.execution.observe(cursor, state, stage) {
+            return;
+        }
+        if self.lifecycle.back().is_some_and(|last| {
+            last.turn_id == turn_id
+                && (cursor <= last.cursor || (last.state == state && last.stage == stage))
+        }) {
+            return;
+        }
+        self.lifecycle.push_back(AssistantLifecycle {
+            turn_id: turn_id.to_owned(),
+            cursor,
+            state,
+            stage,
+            observed_at: Utc::now(),
+        });
+        if self.lifecycle.len() > inbox::MAX_ITEMS {
+            self.lifecycle.pop_front();
+        }
     }
 
     fn primary_turn(&self) -> Option<&QaTurn> {
@@ -788,19 +868,13 @@ impl InboxQa {
             .settings
             .as_ref()
             .is_some_and(|old| settings.generation != old.generation);
-        let model_settings = settings.generator.is_some();
         let threads_removed = !settings.supports_threads && self.selected_thread().is_some();
-        if !settings.enabled || threads_removed || (generation_changed && !model_settings) {
+        if !settings.enabled || threads_removed {
             self.retire();
             self.resume = true;
         } else if generation_changed {
-            // Completed exchanges remain usable across worker generations. Recover the canonical state of
-            // any previously active exchange instead of showing its stale draft.
-            self.pending = None;
-            if self.active().is_some() {
-                self.latest = None;
-                self.reset_transcript_view();
-            }
+            // Settings describe worker readiness. Only a turn observation can
+            // settle the outstanding admission or change the accepted lifecycle.
             self.request_resume();
         }
         if self.settings.and_then(|old| old.availability_reason) != settings.availability_reason {
@@ -870,7 +944,7 @@ impl InboxQa {
             .as_ref()
             .filter(|_| same_thread)
             .map(|pending| pending.origin);
-        if same_thread && matches!(error, ClientError::Status(429)) {
+        if same_thread && !denied(error) {
             let can_restore = |attachment: &SubmittedAttachment| {
                 attachment.draft_text == self.draft.text
                     && self.source.as_ref().is_none_or(|current| {
@@ -1112,12 +1186,19 @@ impl State {
         }
     }
 
+    pub(crate) fn workstation_assistant_events(&self) -> impl Iterator<Item = &AssistantLifecycle> {
+        let authorized =
+            self.inbox_qa_visible() && self.permission(Permission::ReadWorkstationActivity);
+        self.inbox_qa.lifecycle.iter().filter(move |_| authorized)
+    }
+
     pub(crate) fn has_inbox_qa_exchange(&self) -> bool {
         self.inbox_qa_visible()
             && !self.inbox_threads_open()
-            && self.inbox_qa.explanation().is_none()
-            && (self.displayed_inbox_qa_turn().is_some()
-                || self.inbox_qa.displayed_pending().is_some())
+            && (execution::has_contextual_issue(self)
+                || (self.inbox_qa.explanation().is_none()
+                    && (self.displayed_inbox_qa_turn().is_some()
+                        || self.inbox_qa.displayed_pending().is_some())))
     }
 
     fn toggle_inbox_transcript(&mut self, tx: &mut Tx) {
@@ -1144,7 +1225,7 @@ impl State {
             || qa.explanation().is_some()
         {
             tx.scroll_to_y(inbox::SCROLL, qa.disclosure_scroll_offset.get());
-        } else if self.inbox.transcript_at_bottom {
+        } else if self.inbox.transcript_at_bottom && follows_transcript_reply(self) {
             tx.scroll_to_bottom_instant(inbox::SCROLL);
         } else {
             tx.scroll_to_y(inbox::SCROLL, qa.reply_scroll_offset.get());
@@ -1381,7 +1462,11 @@ impl State {
     }
 
     pub(crate) fn inbox_qa_visible(&self) -> bool {
-        self.assistant_settings_visible()
+        (self.assistant_settings_visible()
+            || (self
+                .inbox_qa_settings()
+                .is_some_and(|settings| settings.enabled)
+                && (self.inbox_qa.active().is_some() || self.inbox_qa.pending.is_some())))
             && (self.supports_workstation_triage()
                 || self.permission(Permission::ReadWorkstationActivity))
     }
@@ -1926,16 +2011,22 @@ impl State {
             }
             Reply::Submit(Err(_)) => {
                 let qa = &mut self.inbox_qa;
-                if qa.displayed_pending().is_some() {
-                    qa.status = Some(QaStatus::Composer(
-                        "Checking whether the backend accepted this question…",
-                    ));
+                if let Some(pending) = qa.pending.as_mut() {
+                    pending.confirming = true;
                 }
                 qa.resume = true;
                 qa.next_turn_at = qa.retry_after(now);
             }
             Reply::Latest(Ok(turn)) => {
+                let generator_ready = self.inbox_generator_ready();
                 let qa = &mut self.inbox_qa;
+                if turn.is_none() && qa.active().is_some() && !generator_ready {
+                    // A worker restart can briefly leave Latest empty. Reconcile
+                    // the accepted turn again without inferring that it ended.
+                    qa.resume = true;
+                    qa.next_turn_at = qa.retry_after(now);
+                    return;
+                }
                 qa.resume = false;
                 qa.retry_count = 0;
                 let had_exchange = qa.primary_turn().is_some() || qa.displayed_pending().is_some();
@@ -1946,12 +2037,15 @@ impl State {
                 if qa.pending.is_none() {
                     qa.adopt(turn);
                 }
+                if matches!(qa.status, Some(QaStatus::TurnRead(_))) {
+                    qa.status = None;
+                }
                 if transcript_visible
                     && self.inbox.transcript_at_bottom
                     && same_thread
                     && !qa.threads.list_open
                 {
-                    if !had_exchange {
+                    if !had_exchange && follows_transcript_reply(self) {
                         tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
                     }
                     if accepted_pending == Some(SubmissionOrigin::Composer) {
@@ -1975,15 +2069,10 @@ impl State {
             }
             Reply::Events(Ok(page)) => {
                 let qa = &mut self.inbox_qa;
-                if qa
-                    .latest
-                    .as_ref()
-                    .is_some_and(|turn| turn.turn_id == page.turn.turn_id)
-                {
+                let same_thread = qa.matches_thread(page.turn.thread.as_ref());
+                if qa.adopt_events(page) {
                     // Each page carries the cumulative draft. Apply it once per page so visual
                     // updates are bounded and a lost event or reconnect can recover the turn.
-                    let same_thread = qa.matches_thread(page.turn.thread.as_ref());
-                    qa.adopt(Some(page.turn));
                     if same_thread {
                         qa.status = None;
                     }
@@ -2010,7 +2099,7 @@ impl State {
             }
             Reply::Latest(Err(error)) | Reply::Events(Err(error)) | Reply::Cancel(Err(error)) => {
                 if global_reload || self.inbox_qa.displayed_active().is_some() {
-                    self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
+                    self.inbox_qa.status = Some(QaStatus::TurnRead(status_message(error)));
                 }
                 if denied(error) {
                     let retry_count = self.inbox_qa.retry_count;
@@ -2332,7 +2421,7 @@ impl State {
             return false;
         }
         self.inbox_qa.begin_submission(request, origin);
-        tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+        tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
         true
     }
 
@@ -2602,21 +2691,6 @@ fn problem_status(problem: &EmbeddedProblem, kit: &Kit) -> El {
         .live_region(LiveRegion::Polite)
 }
 
-fn problem_content(state: &State, problem: EmbeddedProblem, kit: &Kit) -> El {
-    rune::col()
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(problem_status(&problem, kit))
-        .child(rune::row().child(problem_toggle(state, kit)))
-        .children(
-            state
-                .inbox_qa
-                .details_open
-                .then(|| hint(problem.details, kit).key(DETAILS)),
-        )
-}
-
 pub(crate) fn assistant_health_row(
     state: &State,
     key: &'static str,
@@ -2804,38 +2878,6 @@ fn citation_kind(kind: ChatSourceKind) -> &'static str {
         ChatSourceKind::HostMetric => "Host metric",
         ChatSourceKind::JobCount => "Job count",
         _ => "Evidence",
-    }
-}
-
-fn answer_state(turn: &QaTurn, has_text: bool) -> chat_ui::TurnState {
-    use chat_ui::TurnState;
-    match turn.state {
-        QaTurnState::Queued => TurnState::Queued,
-        QaTurnState::Running if has_text => TurnState::Streaming,
-        QaTurnState::Running => match turn.stage {
-            Some(QaTurnStage::Working) => TurnState::Queued,
-            Some(QaTurnStage::Thinking) => TurnState::Thinking,
-            Some(QaTurnStage::Writing) => TurnState::Writing,
-            _ => TurnState::Running,
-        },
-        QaTurnState::Answered if has_text => TurnState::Final,
-        QaTurnState::Answered => TurnState::Unavailable {
-            reason: "Reply unavailable",
-        },
-        QaTurnState::InsufficientContext => TurnState::Unavailable {
-            reason: match turn.limitation {
-                Some(QaTurnLimitation::CapabilityUnavailable) => "Model capability unavailable",
-                Some(QaTurnLimitation::QuestionTooLong) => {
-                    "Question exceeds the model context window"
-                }
-                Some(QaTurnLimitation::ObservationExpired) => "Workstation data expired",
-                _ => "Verified answer unavailable",
-            },
-        },
-        QaTurnState::Canceled => TurnState::Stopped,
-        _ => TurnState::Failed {
-            reason: "Backend inference could not finish".into(),
-        },
     }
 }
 
@@ -3404,57 +3446,22 @@ fn message_row(message: El, key: &str) -> El {
     )
 }
 
-fn qa_turn_state_chip(state: &chat_ui::TurnState, kit: &Kit) -> Option<El> {
-    let (label, tone) = match state {
-        chat_ui::TurnState::Queued => ("Queued".to_owned(), StatusTone::Neutral),
-        chat_ui::TurnState::Running => ("Working".to_owned(), StatusTone::Info),
-        chat_ui::TurnState::Thinking => ("Thinking".to_owned(), StatusTone::Info),
-        chat_ui::TurnState::Writing => ("Writing".to_owned(), StatusTone::Info),
-        chat_ui::TurnState::Streaming => ("Draft · unverified".to_owned(), StatusTone::Info),
-        chat_ui::TurnState::Retrying { attempt } => {
-            (format!("Retrying, attempt {attempt}"), StatusTone::Warn)
-        }
-        chat_ui::TurnState::Final => return None,
-        chat_ui::TurnState::Stopped => ("Stopped".to_owned(), StatusTone::Neutral),
-        chat_ui::TurnState::Unavailable { reason } => ((*reason).to_owned(), StatusTone::Warn),
-        chat_ui::TurnState::Failed { reason } => (format!("Failed: {reason}"), StatusTone::Err),
-    };
-    Some(
-        rune::row()
-            .px(7.0)
-            .py(2.0)
-            .radius(999.0)
-            .fill(tone.bg())
-            .border(1.0, tone.border())
-            .child(rune::text(label).font(kit.ty.small).color(tone.fg()).wrap()),
-    )
-}
-
 fn qa_message_bubble(
     message: &chat_ui::ChatMessage,
     centered: bool,
     trailing_header: Option<El>,
-    trailing_state: Option<El>,
     sources: Option<El>,
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> El {
     let operator = message.role == chat_ui::Role::Operator;
     let key = chat_ui::message_key(&message.id);
-    let state = qa_turn_state_chip(&message.state, kit)
-        .map(|chip| chip.key(format!("chat-state-{}", message.id)));
-    let state = match trailing_state {
-        Some(action) => Some(
-            rune::row()
-                .w_full()
-                .center_y()
-                .gap(6.0)
-                .children(state)
-                .child(rune::spacer())
-                .child(action),
-        ),
-        None => state,
-    };
+    let draft = (message.state == chat_ui::TurnState::Streaming).then(|| {
+        rune::text("Draft · unverified")
+            .key(format!("chat-state-{}", message.id))
+            .font(kit.ty.text_xsmall)
+            .color(StatusTone::Info.fg())
+    });
     let header =
         (operator || message.timestamp.is_some() || trailing_header.is_some()).then(|| {
             let header = rune::row()
@@ -3490,12 +3497,10 @@ fn qa_message_bubble(
                 .wrap_anywhere(),
         );
     }
-    let label = if message.text.is_empty() && !operator {
-        "Assistant status".to_owned()
-    } else if operator {
-        "You message".to_owned()
+    let label = if operator {
+        "You message"
     } else {
-        "Assistant message".to_owned()
+        "Assistant message"
     };
     let base = rune::col()
         .key(key)
@@ -3505,7 +3510,7 @@ fn qa_message_bubble(
         .px(10.0)
         .py(6.0)
         .radius(12.0)
-        .child(body.children(state).children(sources));
+        .child(body.children(draft).children(sources));
     let surface = if operator {
         let (fill, border) = if preferences.matte() {
             (
@@ -3604,7 +3609,6 @@ fn response_time(milliseconds: u64, kit: &Kit) -> El {
 fn explanation_preview(
     source: &SelectedSource,
     origin: ExplainOrigin,
-    min_height: f32,
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> El {
@@ -3656,7 +3660,6 @@ fn explanation_preview(
     rune::col()
         .key(EXPLAIN_PREVIEW)
         .w_full()
-        .min_h(min_height)
         .center()
         .gap(6.0)
         .transition(rune::Transition::none())
@@ -3680,9 +3683,10 @@ fn explanation_preview(
 
 pub(crate) fn exchange(
     state: &State,
+    cx: &Cx<State>,
     kit: &Kit,
     preferences: ViewPreferences,
-    min_height: f32,
+    padding: f32,
 ) -> Option<El> {
     if !state.inbox_qa_visible() {
         return None;
@@ -3690,32 +3694,42 @@ pub(crate) fn exchange(
     if state.inbox_threads_open() {
         return Some(threads::library(state, kit, preferences));
     }
+    let min_height = cx
+        .layout_with(inbox::SCROLL, move |rect| {
+            (rect[3] - 2.0 * padding).max(0.0)
+        })
+        .unwrap_or(0.0);
     if state.inbox_qa.threads.returning {
         let content_preferences = ViewPreferences {
             reduced_motion: true,
             ..preferences
         };
-        return conversation(state, kit, content_preferences, min_height)
+        return conversation(state, cx, kit, content_preferences, min_height)
             .map(|view| transcript_entrance(view, rune::Transition::opacity(), preferences));
     }
-    conversation(state, kit, preferences, min_height)
+    conversation(state, cx, kit, preferences, min_height)
 }
 
 fn conversation(
     state: &State,
+    cx: &Cx<State>,
     kit: &Kit,
     preferences: ViewPreferences,
     min_height: f32,
 ) -> Option<El> {
     let qa = &state.inbox_qa;
     if let Some((source, origin)) = qa.explanation() {
-        return Some(explanation_preview(
-            source,
-            origin,
-            min_height,
-            kit,
-            preferences,
-        ));
+        let status = execution::view(state, None, None, "", kit, preferences);
+        let preview = explanation_preview(source, origin, kit, preferences);
+        return Some(
+            rune::col()
+                .w_full()
+                .min_h(min_height)
+                .center()
+                .gap(10.0)
+                .child(preview)
+                .children(status),
+        );
     }
     let browsing = state.browsed_inbox_qa_turn().is_some();
     let pending = qa.displayed_pending().filter(|_| !browsing);
@@ -3743,36 +3757,45 @@ fn conversation(
                 .child(sources_view(turn, kit, preferences)),
         );
     }
-    let (question, stage, answer, findings, request_id, [accepted_at, completed_at]) =
-        if let Some(pending) = pending {
-            (
-                pending.request.question.as_str(),
-                chat_ui::TurnState::Queued,
-                String::new(),
-                &[][..],
-                pending.request.request_id.as_str(),
-                [Some(pending.sent_at), None],
-            )
-        } else if let Some(turn) = displayed_turn {
-            let reply = match turn.state {
-                QaTurnState::Answered => turn.reply.as_deref(),
-                QaTurnState::Running => turn.provisional_reply.as_deref(),
-                _ => None,
-            }
-            .filter(|reply| !reply.trim().is_empty());
-            (
-                turn.question.as_str(),
-                answer_state(turn, reply.is_some()),
-                reply.unwrap_or_default().to_owned(),
-                turn.findings.as_slice(),
-                turn.request_id.as_str(),
-                [turn.accepted_at, turn.completed_at],
-            )
-        } else {
-            return starter_questions(state, kit, preferences, min_height);
-        };
-    let show_question =
-        !question.trim().is_empty() && !request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX);
+    let reply = displayed_turn.and_then(|turn| transcript_reply(turn).map(|reply| (turn, reply)));
+    let final_reply = reply.is_some_and(|(turn, _)| turn.state == QaTurnState::Answered);
+    let (question, request_id, accepted_at) = if let Some(pending) = pending {
+        (
+            pending.request.question.as_str(),
+            pending.request.request_id.as_str(),
+            Some(pending.sent_at),
+        )
+    } else if let Some(turn) = displayed_turn {
+        (
+            turn.question.as_str(),
+            turn.request_id.as_str(),
+            turn.accepted_at,
+        )
+    } else {
+        let status = execution::view(state, None, None, "", kit, preferences);
+        return status.map_or_else(
+            || starter_questions(state, kit, preferences, min_height),
+            |status| {
+                Some(
+                    rune::col()
+                        .w_full()
+                        .min_h(min_height)
+                        .center()
+                        .child(status),
+                )
+            },
+        );
+    };
+    let status = execution::view(
+        state,
+        pending,
+        displayed_turn.filter(|_| !final_reply),
+        request_id,
+        kit,
+        preferences,
+    );
+    let show_question = !question.trim().is_empty()
+        && (!final_reply || !request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX));
     let question_row = show_question.then(|| {
         let question = chat_ui::ChatMessage {
             id: "inbox-qa-question".into(),
@@ -3784,53 +3807,79 @@ fn conversation(
         };
         crate::inbox::enter_from_below(
             message_row(
-                qa_message_bubble(&question, false, None, None, None, kit, preferences),
+                qa_message_bubble(&question, false, None, None, kit, preferences),
                 QUESTION_ROW,
             ),
             preferences,
         )
     });
-    let answer = chat_ui::ChatMessage {
-        id: "inbox-qa-answer".into(),
-        role: chat_ui::Role::Assistant,
-        timestamp: local_message_time(completed_at),
-        state: stage,
-        text: answer,
-        citations: Vec::new(),
-    };
-    let observations = answer_observations(findings, &answer.text, kit);
-    let recovery = question_recovery_view(state, displayed_turn, request_id, kit);
-    let timing = displayed_turn
-        .filter(|turn| turn.state.is_terminal())
-        .and_then(|turn| turn.response_time_ms)
-        .map(|milliseconds| response_time(milliseconds, kit));
-    let live_region = if answer.state == chat_ui::TurnState::Streaming {
-        LiveRegion::Off
-    } else {
-        LiveRegion::Polite
-    };
+    let answer = reply.map(|(turn, text)| {
+        let answer = chat_ui::ChatMessage {
+            id: "inbox-qa-answer".into(),
+            role: chat_ui::Role::Assistant,
+            timestamp: local_message_time(turn.completed_at),
+            state: if final_reply {
+                chat_ui::TurnState::Final
+            } else {
+                chat_ui::TurnState::Streaming
+            },
+            text: text.to_owned(),
+            citations: Vec::new(),
+        };
+        let timing = turn
+            .response_time_ms
+            .filter(|_| final_reply)
+            .map(|milliseconds| response_time(milliseconds, kit));
+        let observations = final_reply
+            .then(|| answer_observations(&turn.findings, text, kit))
+            .flatten();
+        qa_message_bubble(
+            &answer,
+            !show_question,
+            timing,
+            observations,
+            kit,
+            preferences,
+        )
+        .live_region(if final_reply {
+            LiveRegion::Polite
+        } else {
+            LiveRegion::Off
+        })
+    });
+    let has_status = status.is_some();
+    let status = status.map(|status| {
+        let height = cx
+            .layout_with(execution::EXECUTION, |rect| rect[3])
+            .unwrap_or(0.0);
+        let question_height = if show_question {
+            cx.layout_with(QUESTION_ROW, |rect| rect[3]).unwrap_or(0.0) + 8.0
+        } else {
+            0.0
+        };
+        let top = ((min_height - height) * 0.5 - question_height).max(0.0);
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .pt(top)
+            .justify_center()
+            .child(status.shrink())
+    });
     let bubbles = rune::col()
         .w_full()
         .gap(8.0)
         .instant_changes()
         .transition(rune::Transition::none())
         .children(question_row)
-        .child(crate::inbox::enter_from_below(
-            message_row(
-                qa_message_bubble(
-                    &answer,
-                    !show_question,
-                    timing,
-                    recovery,
-                    observations,
-                    kit,
-                    preferences,
-                ),
-                ANSWER_ROW,
-            )
-            .live_region(live_region),
-            preferences,
-        ))
+        .child(
+            rune::col()
+                .key(ANSWER_ROW)
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .children(status)
+                .children(answer),
+        )
         .children(next_routes(state, kit, preferences));
     // Admission and streaming keep the same request key as the queued draft.
     let turn = rune::col()
@@ -3844,15 +3893,16 @@ fn conversation(
     } else {
         turn
     };
-    Some(
-        rune::col()
-            .key("inbox-qa-exchange")
-            .w_full()
-            .min_w(0.0)
-            .min_h(min_height)
-            .justify_center()
-            .child(turn),
-    )
+    let exchange = rune::col()
+        .key("inbox-qa-exchange")
+        .w_full()
+        .min_w(0.0)
+        .min_h(min_height);
+    Some(if has_status {
+        exchange.child(turn)
+    } else {
+        exchange.justify_center().child(turn)
+    })
 }
 
 pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -> El {
@@ -3876,7 +3926,7 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec {
-            stick_bottom: !separate_view,
+            stick_bottom: !separate_view && follows_transcript_reply(state),
         })
         .scroll_anchor()
         .child(rune::col().w_full().padding(padding).children(chat));
@@ -3891,6 +3941,23 @@ pub(crate) fn transcript_scroll(state: &State, chat: Option<El>, padding: f32) -
     }
     let offset = Rc::clone(&state.inbox_qa.reply_scroll_offset);
     scroll.on_scroll_offset(move |position| offset.set(position.offset[1]))
+}
+
+fn transcript_reply(turn: &QaTurn) -> Option<&str> {
+    let text = match turn.state {
+        QaTurnState::Answered => turn.reply.as_deref(),
+        QaTurnState::Running => turn.provisional_reply.as_deref(),
+        _ => None,
+    }?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+fn follows_transcript_reply(state: &State) -> bool {
+    state.displayed_sources_open()
+        || state
+            .displayed_inbox_qa_turn()
+            .and_then(transcript_reply)
+            .is_some()
 }
 
 pub(crate) fn transcript_header(state: &State, kit: &Kit) -> El {
@@ -4109,16 +4176,6 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     }
     let ready = state.inbox_generator_ready();
     let mut content = rune::col().w_full().gap(7.0);
-    if !ready {
-        content = content.child(composer_availability(state, progress, kit, preferences));
-    }
-    if let Some(status) = qa.status.map(QaStatus::message) {
-        content = content.child(hint(status, kit).role("status"));
-    }
-    content = content.children(threads::conversation_status(state, kit));
-    if !ready && qa.displayed_active().is_none() {
-        return footer_layer(content, preferences);
-    }
     if !state.permission(Permission::SubmitInteractive) {
         return footer_layer(
             content
@@ -4132,7 +4189,11 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
     let editing_disabled = !ready || qa.composer_submission_pending();
     let input = rune_kit::TextArea::new(&qa.draft)
         .label("Question for the Inbox assistant")
-        .placeholder("Ask a question")
+        .placeholder(if ready || qa.displayed_active().is_some() {
+            "Ask a question"
+        } else {
+            "Assistant unavailable"
+        })
         .auto_grow(2, 6)
         .wrap_anywhere()
         .disabled(editing_disabled)
@@ -4161,26 +4222,30 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .min_w(0.0);
     let command = if let Some(turn) = qa.displayed_active() {
         let turn_id = turn.turn_id.clone();
-        ActionButton::new("Stop")
-            .key("inbox-qa-stop")
-            .finish(MetalFinish::Gunmetal)
-            .disabled(qa.mutation_in_flight())
-            .on_press(move |state: &mut State| state.stop_inbox_question(&turn_id))
-            .build(kit, preferences, None)
+        Some(
+            ActionButton::new("Stop reply")
+                .key("inbox-qa-stop")
+                .finish(MetalFinish::Gunmetal)
+                .disabled(qa.mutation_in_flight())
+                .on_press(move |state: &mut State| state.stop_inbox_question(&turn_id))
+                .build(kit, preferences, None),
+        )
     } else {
-        ActionButton::new("Send")
-            .key("inbox-qa-send")
-            .finish(MetalFinish::Fractured)
-            .disabled(!state.can_send_inbox_qa() || qa.draft.text.trim().is_empty())
-            .on_press_tx(State::send_inbox_question)
-            .build(kit, preferences, None)
+        ready.then(|| {
+            ActionButton::new("Send")
+                .key("inbox-qa-send")
+                .finish(MetalFinish::Fractured)
+                .disabled(!state.can_send_inbox_qa() || qa.draft.text.trim().is_empty())
+                .on_press_tx(State::send_inbox_question)
+                .build(kit, preferences, None)
+        })
     };
     let message_row = rune::row()
         .w_full()
         .gap(7.0)
         .center_y()
         .child(input)
-        .child(command);
+        .children(command);
     if qa.active().is_some() && qa.displayed_active().is_none() {
         content =
             content.child(hint("An answer is running in another thread.", kit).role("status"));
@@ -4283,41 +4348,8 @@ fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Opt
 
 fn composer_startup_status(label: &str, kit: &Kit) -> El {
     hint(label, kit)
+        .align(rune::Align::Center)
         .key("inbox-qa-startup-status")
-        .role("status")
-        .live_region(LiveRegion::Polite)
-}
-
-fn composer_availability(
-    state: &State,
-    progress: Option<&str>,
-    kit: &Kit,
-    preferences: ViewPreferences,
-) -> El {
-    if let Some(label) = progress {
-        return composer_startup_status(label, kit);
-    }
-    let settings = state.inbox_qa_settings();
-    let generator = settings.and_then(|settings| settings.generator);
-    let qa = &state.inbox_qa;
-    if qa.settings_refresh_required {
-        return inference_loading(
-            "inbox-qa-generator-status",
-            "Checking whether the selected Assistant generator is ready",
-            preferences,
-        );
-    }
-    let label = if let Some(problem) = embedded_problem(state) {
-        return problem_content(state, problem, kit);
-    } else if settings.is_some_and(|settings| settings.phase == QaPhase::Starting)
-        || generator.is_some_and(|generator| generator.phase == QaPhase::Starting)
-    {
-        "Preparing the selected Assistant generator…"
-    } else {
-        "The selected Assistant generator is unavailable. Check Settings → Computer."
-    };
-    hint(label, kit)
-        .key("inbox-qa-generator-status")
         .role("status")
         .live_region(LiveRegion::Polite)
 }
@@ -4355,31 +4387,39 @@ fn nudge(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
         },
         |text| hint(text, kit).role("status"),
     );
-    let mut content = rune::col().w_full().gap(7.0).child(status);
-    if !state.connected() || state.can_manage_inbox_qa() {
-        content = content.child(
-            ActionButton::new(if state.connected() {
-                "Computer settings"
-            } else {
-                "Workstation setup"
-            })
-            .key("inbox-qa-settings")
-            .finish(MetalFinish::Gunmetal)
-            .on_press_tx(|state: &mut State, tx| {
-                let return_focus = state.inbox_focus_return();
-                state.close_inbox(tx);
-                if state.connected() {
-                    state.open_computer_settings();
-                    tx.focus("settings-section-title", true);
-                } else {
-                    state.open_workstation_setup_from(Some(return_focus), tx);
-                }
-                state.inbox_qa.next_settings_at = 0.0;
-            })
-            .build(kit, preferences, None),
-        );
-    }
+    let content = rune::col()
+        .w_full()
+        .gap(7.0)
+        .child(status)
+        .children(settings_action(state, kit, preferences));
     footer_layer(content, preferences)
+}
+
+fn settings_action(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
+    (!state.connected() || state.can_manage_inbox_qa()).then(|| {
+        ActionButton::new(if state.connected() {
+            "Computer settings"
+        } else {
+            "Workstation setup"
+        })
+        .key("inbox-qa-settings")
+        .finish(MetalFinish::Gunmetal)
+        .on_press_tx(|state: &mut State, tx| {
+            if state.connected() && !state.can_manage_inbox_qa() {
+                return;
+            }
+            let return_focus = state.inbox_focus_return();
+            state.close_inbox(tx);
+            if state.connected() {
+                state.open_computer_settings();
+                tx.focus("settings-section-title", true);
+            } else {
+                state.open_workstation_setup_from(Some(return_focus), tx);
+            }
+            state.inbox_qa.next_settings_at = 0.0;
+        })
+        .build(kit, preferences, None)
+    })
 }
 
 fn footer_layer(content: El, preferences: ViewPreferences) -> El {
@@ -4529,12 +4569,7 @@ pub(crate) fn assistant_tab_panel(
     }
 
     const PADDING: f32 = 12.0;
-    let reply_min_height = cx
-        .layout_with(crate::inbox::SCROLL, |rect| {
-            (rect[3] - 2.0 * PADDING).max(0.0)
-        })
-        .unwrap_or(0.0);
-    let chat = exchange(state, kit, preferences, reply_min_height);
+    let chat = exchange(state, cx, kit, preferences, PADDING);
     let bottom = footer(state, kit, preferences);
     let has_bottom = bottom.is_some();
     tab.child(transcript_header(state, kit))
@@ -4588,12 +4623,7 @@ pub(crate) fn chat_popout(
                 .key(inbox::CHAT_POPOUT_CLOSE),
         );
     const PADDING: f32 = 10.0;
-    let reply_min_height = cx
-        .layout_with(crate::inbox::SCROLL, |rect| {
-            (rect[3] - 2.0 * PADDING).max(0.0)
-        })
-        .unwrap_or(0.0);
-    let chat = exchange(state, kit, preferences, reply_min_height);
+    let chat = exchange(state, cx, kit, preferences, PADDING);
     let bottom = footer(state, kit, preferences);
     let has_bottom = bottom.is_some();
     rune::col()
@@ -4697,17 +4727,129 @@ mod tests {
     #[test]
     fn running_turn_stages_use_existing_inbox_status_chrome() {
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
-            for (stage, label) in [
-                (QaTurnStage::Working, "Queued"),
-                (QaTurnStage::Thinking, "Thinking"),
-                (QaTurnStage::Writing, "Writing"),
+            for (stage, label, description) in [
+                (
+                    QaTurnStage::Working,
+                    "Queued",
+                    "Waiting for the backend to start.",
+                ),
+                (
+                    QaTurnStage::Thinking,
+                    "Thinking",
+                    "Preparing a response from workstation evidence.",
+                ),
+                (
+                    QaTurnStage::Writing,
+                    "Writing",
+                    "Drafting a reply from the provided context.",
+                ),
             ] {
                 let mut active = turn(QaTurnState::Running, 1);
                 active.stage = Some(stage);
                 let runtime = qa_drawer(size, Some(active));
-                assert!(runtime.accessibility_json().to_string().contains(label));
+                let tree = runtime.accessibility_json();
+                let text = tree.to_string();
+                assert!(text.contains(&format!("{label}, In progress")));
+                assert!(text.contains(description));
+                assert!(!text.contains("Queued, Request accepted"));
+                assert!(
+                    !text.contains("Thinking, Completed") && !text.contains("Writing, Completed")
+                );
+                assert_eq!(
+                    accessibility_nodes_with_key(&tree, "inbox-qa-execution-status"),
+                    1
+                );
+                let (_, question_y) = runtime.find(QUESTION_ROW).expect("submitted question");
+                let (_, phase_y) = runtime.find("inbox-qa-phase-queued").expect("first phase");
+                assert!(
+                    question_y < phase_y,
+                    "The question should precede the timeline"
+                );
             }
         }
+    }
+
+    #[test]
+    fn event_page_marks_only_observed_phases_and_retains_the_last_observation() {
+        let mut runtime = qa_drawer((1280.0, 800.0), Some(turn(QaTurnState::Queued, 1)));
+        runtime.update(|state, _| {
+            let mut writing =
+                fleetworks_contracts::chat::QaEvent::new(3, QaTurnState::Running, None);
+            writing.stage = Some(QaTurnStage::Writing);
+            let mut duplicate = writing.clone();
+            duplicate.sequence = 2;
+            let failed = turn(QaTurnState::Failed, 4);
+            let page = QaEventPage::new(failed, vec![writing, duplicate], false);
+            assert!(state.inbox_qa.adopt_events(page.clone()));
+            assert!(state.inbox_qa.adopt_events(page));
+            let phases: Vec<_> = state
+                .workstation_assistant_events()
+                .map(|event| (event.cursor, event.state, event.stage))
+                .collect();
+            assert_eq!(
+                phases,
+                [
+                    (1, QaTurnState::Queued, None),
+                    (2, QaTurnState::Running, Some(QaTurnStage::Writing)),
+                    (4, QaTurnState::Failed, None),
+                ]
+            );
+        });
+        runtime.frame(1.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Queued, Request accepted"));
+        assert!(tree.contains("Thinking, Unobserved"));
+        assert!(tree.contains("Writing, Last observed"));
+        assert!(tree.contains("Reply interrupted"));
+        assert!(!tree.contains("Writing, Completed"));
+    }
+
+    #[test]
+    fn uncertain_admission_and_worker_loss_retain_the_authoritative_turn() {
+        const QUESTION: &str = "Can actor search receive queries?";
+        let mut runtime = active_drawer((1280.0, 800.0));
+        runtime.update(|state, _| {
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.inbox_qa.adopt(None);
+            let context = MutationContext::new(state.registration.context.as_ref().unwrap());
+            let request =
+                QaTurnRequest::new("fixture-request".into(), context, QUESTION.into(), None)
+                    .unwrap();
+            state
+                .inbox_qa
+                .begin_submission(request, SubmissionOrigin::Composer);
+        });
+        receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Timeout)));
+        let unavailable = QaSettings::new(true, QaPhase::Unavailable, 2, 2, true);
+        receive_fixture_qa_reply(&mut runtime, Reply::Settings(Ok(unavailable)));
+        receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(None)));
+        runtime.frame(1.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Waiting for the backend to accept this question."));
+        assert!(tree.contains("Checking whether the backend accepted this question"));
+        let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_eq!(request.request_id, "fixture-request");
+        assert_eq!(request.question, QUESTION);
+
+        let mut accepted = turn(QaTurnState::Running, 2);
+        accepted.stage = Some(QaTurnStage::Writing);
+        receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(Some(accepted))));
+        receive_fixture_qa_reply(&mut runtime, Reply::Events(Err(ClientError::Timeout)));
+        receive_fixture_qa_reply(&mut runtime, Reply::Latest(Ok(None)));
+        runtime.frame(1.25);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Writing, In progress"));
+        assert!(tree.contains("Assistant unavailable"));
+        assert!(!tree.contains("Reply interrupted") && !tree.contains("Reply stopped"));
+        assert_eq!(runtime.state.inbox_qa.latest.as_ref().unwrap().cursor, 2);
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("inbox-qa-stop")
+                && element.label.as_deref() == Some("Stop reply")
+                && element.focusable
+        }));
     }
 
     fn assert_context_meter(runtime: &Runtime<State>, label: &str, input: u16, window: u16) {
@@ -5258,7 +5400,7 @@ mod tests {
                 tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
             });
             runtime.frame(1.0);
-            assert!(runtime.find(REPLY).is_some());
+            assert!(runtime.find(execution::EXECUTION).is_some());
             assert!(!runtime
                 .accessibility_json()
                 .to_string()
@@ -5408,31 +5550,25 @@ mod tests {
     }
 
     #[test]
-    fn transcript_centers_short_bubbles_and_keeps_long_bubbles_scrollable() {
+    fn transcript_centers_execution_and_keeps_long_drafts_scrollable() {
         for (size, expect_spare_room) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
             let mut runtime = active_drawer(size);
             let (viewport, _) = runtime.presented(crate::inbox::SCROLL).unwrap();
             let (context, _) = runtime.presented(CONTEXT_DIAL).unwrap();
-            let (pair, _) = runtime.presented("inbox-qa-turn-fixture-request").unwrap();
-            let (question, _) = runtime.presented("chat-message-inbox-qa-question").unwrap();
-            let (reply, _) = runtime.presented(REPLY).unwrap();
-            assert!((question[0] + question[2] - pair[0] - pair[2]).abs() < 0.5);
-            assert!((reply[0] - pair[0]).abs() < 0.5);
-            let fits = pair[3] + 24.0 <= viewport[3];
+            let (status, _) = runtime.presented(execution::EXECUTION).unwrap();
+            let (question, _) = runtime.presented(QUESTION_ROW).unwrap();
+            assert!((status[0] + status[2] * 0.5 - viewport[0] - viewport[2] * 0.5).abs() < 0.5);
+            assert!(question[1] + question[3] <= status[1]);
             if expect_spare_room {
                 assert!(
-                    fits,
-                    "short fixture must fit at {size:?}: {pair:?} vs {viewport:?}"
+                    (status[1] + status[3] * 0.5 - viewport[1] - viewport[3] * 0.5).abs() < 0.5,
+                    "status {status:?} should be centered in {viewport:?}"
                 );
-            }
-            if fits {
-                assert!((pair[1] + pair[3] * 0.5 - viewport[1] - viewport[3] * 0.5).abs() < 0.5);
-            } else {
-                assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(true));
             }
 
             runtime.update(|state, tx| {
                 let mut running = turn(QaTurnState::Running, 2);
+                running.stage = Some(QaTurnStage::Writing);
                 running.provisional_reply =
                     Some("The search service is still warming up. ".repeat(75));
                 state.inbox_qa.adopt(Some(running));
@@ -5443,6 +5579,35 @@ mod tests {
             assert!((question[1] - viewport[1] - 12.0).abs() < 0.5);
             assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(false));
             assert_eq!(runtime.presented(CONTEXT_DIAL).unwrap().0, context);
+        }
+    }
+
+    #[test]
+    fn assistant_tab_and_popout_center_the_same_execution_view() {
+        for (size, popout) in [((640.0, 480.0), false), ((1440.0, 800.0), true)] {
+            let mut thinking = turn(QaTurnState::Running, 1);
+            thinking.stage = Some(QaTurnStage::Thinking);
+            let mut runtime = qa_drawer(size, Some(thinking));
+            press_disclosure(&mut runtime, "inbox-tab-assistant", 1.0);
+            if popout {
+                press_disclosure(&mut runtime, inbox::WORKSTATION_QA_TRIGGER, 1.5);
+            }
+            runtime.frame(2.0);
+            let tree = runtime.accessibility_json();
+            assert_eq!(accessibility_nodes_with_key(&tree, execution::EXECUTION), 1);
+            assert!(tree.to_string().contains("Thinking, In progress"));
+            let (viewport, _) = runtime.presented(inbox::SCROLL).unwrap();
+            let (timeline, _) = runtime.presented(execution::EXECUTION).unwrap();
+            let (question, _) = runtime.presented(QUESTION_ROW).unwrap();
+            let (composer, _) = runtime.presented(COMPOSER).unwrap();
+            assert!(
+                (timeline[0] + timeline[2] * 0.5 - viewport[0] - viewport[2] * 0.5).abs() < 0.5
+            );
+            assert!(
+                (timeline[1] + timeline[3] * 0.5 - viewport[1] - viewport[3] * 0.5).abs() < 0.5
+            );
+            assert!(question[1] + question[3] <= timeline[1]);
+            assert!(viewport[1] + viewport[3] <= composer[1]);
         }
     }
 
@@ -5694,11 +5859,11 @@ mod tests {
             );
 
             assert!(runtime.find(EXPLAIN_PREVIEW).is_none());
-            assert!(runtime.find(QUESTION_ROW).is_none());
+            assert!(runtime.find(QUESTION_ROW).is_some());
             assert!(runtime.find(ANSWER_ROW).is_some());
             let tree = runtime.accessibility_json().to_string();
-            assert!(!tree.contains(expected));
-            assert!(tree.contains("Queued"));
+            assert!(tree.contains(expected));
+            assert!(tree.contains("Waiting for the backend to accept this question."));
             let follow_up = runtime
                 .state
                 .inbox_question_request(
@@ -5899,7 +6064,10 @@ mod tests {
 
         runtime.update(|state, _| state.inbox_qa.adopt(Some(turn(QaTurnState::Answered, 3))));
         runtime.frame(1.0);
-        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(COMPOSER) && !element.focusable }));
         press_disclosure(&mut runtime, HISTORY_PREVIOUS, 1.25);
         assert!(runtime
             .accessibility_json()
@@ -5912,7 +6080,7 @@ mod tests {
         assert_eq!(runtime.state.inbox_qa.draft.text, "Unsent follow-up");
         assert!(runtime.find(COMPOSER).is_some());
         assert!(runtime.find("inbox-qa-generator-picker-trigger").is_none());
-        assert!(runtime.find("inbox-qa-generator-status").is_none());
+        assert!(runtime.find(execution::EXECUTION).is_none());
         assert!(runtime.find(HISTORY_NEXT).is_some());
     }
 
@@ -6002,6 +6170,7 @@ mod tests {
         runtime.update(move |state, _| {
             let mut running = turn(QaTurnState::Running, 1);
             running.cursor = 2;
+            running.stage = Some(QaTurnStage::Writing);
             running.provisional_reply = Some(draft.into());
             state.inbox_qa.adopt(Some(running));
         });
@@ -6011,11 +6180,13 @@ mod tests {
         let rendered = tree.to_string();
         assert!(rendered.contains(draft));
         assert!(rendered.contains("Draft · unverified"));
+        assert!(rendered.contains("Writing, In progress"));
         assert!(runtime.find("inbox-qa-stop").is_some());
 
         runtime.update(move |state, _| {
             let mut recovered = turn(QaTurnState::Running, 1);
             recovered.cursor = 4;
+            recovered.stage = Some(QaTurnStage::Writing);
             recovered.provisional_reply = Some(format!("{draft} from a recovered page"));
             state.inbox_qa.adopt(Some(recovered));
         });
@@ -6296,12 +6467,12 @@ mod tests {
                 element.key.as_deref() == Some(SOURCES_TOGGLE) && element.focused
             }));
             let tree = runtime.accessibility_json();
-            assert_eq!(accessibility_nodes_with_key(&tree, REPLY), 1);
+            assert_eq!(accessibility_nodes_with_key(&tree, execution::EXECUTION), 1);
             let rendered = tree.to_string();
             assert!(!rendered.contains("Assistant message"));
-            assert!(rendered.contains("Assistant status"));
+            assert!(rendered.contains("Phase unavailable"));
             assert!(rendered.contains("live-polite"));
-            assert!(rendered.contains("Stopped"));
+            assert!(rendered.contains("Reply stopped"));
             assert_eq!(runtime.state.inbox.unread(), unread);
 
             press_disclosure(&mut runtime, SOURCES_TOGGLE, 2.5);
@@ -6581,7 +6752,8 @@ mod tests {
             );
             assert!(!tree.contains("Assistant message"));
             assert!(tree.contains("Reply unavailable"));
-            assert!(runtime.find(REPLY).is_some());
+            assert!(runtime.find(REPLY).is_none());
+            assert!(runtime.find(execution::EXECUTION).is_some());
             assert!(runtime.find(COMPOSER).is_some());
             assert!(runtime.find(SOURCES_TOGGLE).is_none());
         }
@@ -6591,12 +6763,8 @@ mod tests {
     fn terminal_states_remain_visible_without_supplying_assistant_text() {
         let mut runtime = active_drawer((640.0, 480.0));
         for (index, (state, limitation, status)) in [
-            (QaTurnState::Canceled, None, "Stopped"),
-            (
-                QaTurnState::Failed,
-                None,
-                "Backend inference could not finish",
-            ),
+            (QaTurnState::Canceled, None, "Reply stopped"),
+            (QaTurnState::Failed, None, "Reply interrupted"),
             (
                 QaTurnState::InsufficientContext,
                 None,
@@ -6626,23 +6794,19 @@ mod tests {
             runtime.frame(1.0 + index as f64 / 4.0);
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains(status), "{status}");
+            assert!(tree.contains("Phase unavailable"));
+            assert!(!tree.contains("Last observed"));
             assert!(!tree.contains("Assistant message"));
             assert!(!tree.contains("Superseded draft"));
+            assert!(runtime.find(RETRY_QUESTION).is_none());
             assert!(runtime.find("inbox-qa-stop").is_none());
             assert!(runtime.find(COMPOSER).is_some());
         }
     }
 
     #[test]
-    fn messages_slide_in_once_and_keep_their_slots_during_streaming() {
+    fn submitted_question_enters_once_and_execution_stays_mounted_during_streaming() {
         const TURN: &str = "inbox-qa-turn-fixture-queued";
-        let positions = |runtime: &Runtime<State>| {
-            let (turn, _) = runtime.presented(TURN).unwrap();
-            [QUESTION_ROW, ANSWER_ROW].map(|key| {
-                let (rect, opacity) = runtime.presented(key).unwrap();
-                (rect[1] - turn[1], rect[3], opacity)
-            })
-        };
         for reduced_motion in [false, true] {
             let mut runtime = active_drawer((1280.0, 800.0));
             runtime.update(move |state, _| {
@@ -6664,37 +6828,32 @@ mod tests {
                 )
                 .unwrap();
                 state.inbox_qa.pending = Some(Pending::new(request, SubmissionOrigin::Composer));
-                tx.scroll_to_bottom_instant(crate::inbox::SCROLL);
+                tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
             });
             runtime.frame(0.0);
-            let entering = positions(&runtime);
-            assert_eq!(runtime.scroll_at_bottom(crate::inbox::SCROLL), Some(true));
+            let entering = runtime.presented(QUESTION_ROW).unwrap();
             runtime.frame(0.5);
-            let settled = positions(&runtime);
+            let settled = runtime.presented(QUESTION_ROW).unwrap();
             if reduced_motion {
                 assert_eq!(entering, settled);
             } else {
-                for ((enter_y, _, enter_opacity), (settled_y, _, settled_opacity)) in
-                    entering.into_iter().zip(settled)
-                {
-                    assert!(enter_y > settled_y + 1.0);
-                    assert!(enter_opacity < settled_opacity);
-                }
+                assert!(entering.0[1] > settled.0[1] + 1.0);
+                assert!(entering.1 < settled.1);
             }
             runtime.update(|state, _| {
                 let mut accepted = turn(QaTurnState::Running, 1);
                 accepted.turn_id = "fixture-accepted".into();
                 accepted.request_id = "fixture-queued".into();
                 accepted.question = "What is the current memory usage?".into();
+                accepted.stage = Some(QaTurnStage::Writing);
                 assert!(state.inbox_qa.accept_pending(&accepted).is_some());
                 state.inbox_qa.adopt(Some(accepted));
             });
             runtime.frame(0.0);
-            let [(question_y, question_height, question_opacity), (answer_y, _, answer_opacity)] =
-                positions(&runtime);
-            assert!(question_y.abs() < 1.0);
-            assert!((answer_y - question_height - 8.0).abs() < 1.0);
-            assert_eq!((question_opacity, answer_opacity), (1.0, 1.0));
+            assert_eq!(runtime.presented(QUESTION_ROW).unwrap().1, 1.0);
+            assert!(runtime.find(TURN).is_some());
+            runtime.frame(0.25);
+            let status = runtime.presented(execution::EXECUTION).unwrap();
 
             for draft in ["Memory usage", "Memory usage is 51%."] {
                 runtime.update(move |state, _| {
@@ -6704,11 +6863,10 @@ mod tests {
                     state.inbox_qa.adopt(Some(streaming));
                 });
                 runtime.frame(0.0);
-                let [question, (streaming_y, _, streaming_opacity)] = positions(&runtime);
-                assert_eq!(question, (question_y, question_height, question_opacity));
-                assert!((streaming_y - answer_y).abs() < 1.0);
-                assert_eq!(streaming_opacity, 1.0);
-                assert!(runtime.accessibility_json().to_string().contains(draft));
+                assert_eq!(runtime.presented(QUESTION_ROW).unwrap().1, 1.0);
+                assert_eq!(runtime.presented(execution::EXECUTION).unwrap(), status);
+                let tree = runtime.accessibility_json().to_string();
+                assert!(tree.contains(draft) && tree.contains("Writing, In progress"));
             }
         }
     }
@@ -6832,7 +6990,10 @@ mod tests {
                 let tree = runtime.accessibility_json().to_string();
                 assert!(tree.contains(status), "{size:?} {reason:?}");
                 assert!(!tree.contains(details));
-                assert!(runtime.find(COMPOSER).is_none());
+                assert!(runtime.find("inbox-qa-stop").is_some());
+                assert!(runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some(COMPOSER) && !element.focusable
+                }));
                 assert!(runtime.find("inbox-filter").is_some());
                 assert!(runtime.find("inbox-group-connection-toggle").is_some());
                 assert_eq!(runtime.state.inbox.unread(), unread);
@@ -7045,7 +7206,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_startup_stages_appear_in_the_inbox_footer_and_computer_settings() {
+    fn embedded_startup_stages_appear_inline_and_in_computer_settings() {
         let stages = [
             (
                 QaPhase::Starting,
@@ -7088,7 +7249,8 @@ mod tests {
             );
             assert!(tree.to_string().contains(label));
             assert!(runtime.find(DETAILS_TOGGLE).is_none());
-            assert!(runtime.find(COMPOSER).is_none());
+            assert!(runtime.find(execution::EXECUTION).is_some());
+            assert!(runtime.find("inbox-qa-stop").is_some());
         }
 
         runtime.update(|state, _| {
@@ -7326,11 +7488,13 @@ mod tests {
                 .unwrap()
                 .0;
             assert!(notifications[3] > 0.0);
-            assert!(runtime.find(QUESTION_ROW).is_none());
-            let row = runtime.presented(ANSWER_ROW).unwrap().0;
+            let question = runtime.presented(QUESTION_ROW).unwrap().0;
+            let status = runtime.presented(execution::EXECUTION).unwrap().0;
+            let composer = runtime.presented(COMPOSER).unwrap().0;
+            assert!(question[1] + question[3] <= status[1]);
             assert!(
-                row[1] >= scroll[1] - 0.5 && row[1] + row[3] <= scroll[1] + scroll[3] + 0.5,
-                "answer {row:?} is clipped by transcript {scroll:?}"
+                scroll[1] + scroll[3] <= composer[1] + 0.5,
+                "the composer should stay below the transcript"
             );
         };
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
@@ -7411,7 +7575,9 @@ mod tests {
             let text = tree.to_string();
             assert!(text.contains(EXPIRED));
             assert!(text.contains(WORKER_FAILED));
+            assert!(text.contains("Writing, Last observed"));
             assert!(!text.contains(VERIFYING));
+            assert!(!text.contains("Reply interrupted"));
             assert_eq!(accessibility_nodes_with_key(&tree, DETAILS_TOGGLE), 1);
             assert!(runtime.find(RETRY_QUESTION).is_none());
             assert!(runtime.find(SOURCES_TOGGLE).is_none());
@@ -7426,12 +7592,15 @@ mod tests {
             assert!(runtime.accessibility_json().to_string().contains(EXPIRED));
             assert!(runtime.find(RETRY_QUESTION).is_some());
             assert_visible_exchange(&runtime);
-            let bubble = runtime.presented(REPLY).unwrap().0;
+            let description = runtime
+                .presented("inbox-qa-execution-issue-description")
+                .unwrap()
+                .0;
             let retry = runtime.presented(RETRY_QUESTION).unwrap().0;
-            assert!(retry[0] + retry[2] <= bubble[0] + bubble[2]);
-            assert!(retry[1] + retry[3] * 0.5 > bubble[1] + bubble[3] * 0.5);
-            assert!(retry[1] + retry[3] <= bubble[1] + bubble[3]);
-            assert!(bubble[0] + bubble[2] - retry[0] - retry[2] < 12.0);
+            assert!(retry[1] >= description[1] + description[3]);
+            assert!(
+                (retry[0] + retry[2] * 0.5 - description[0] - description[2] * 0.5).abs() < 0.5
+            );
 
             runtime.update(|_, tx| tx.focus(COMPOSER, true));
             runtime.frame(0.25);
@@ -7482,7 +7651,7 @@ mod tests {
                 let failed_at = retry_at + 0.25;
                 runtime.update(|state, tx| assert!(state.poll_inbox_qa(failed_at, tx)));
                 runtime.frame(0.0);
-                assert!(runtime.find(QUESTION_ROW).is_none());
+                assert!(runtime.find(QUESTION_ROW).is_some());
                 if attempt < QUESTION_RETRY_LIMIT {
                     retry_at += 0.25 + 2.0 * QUESTION_RETRY_DELAY;
                     assert_eq!(
@@ -8390,7 +8559,7 @@ mod tests {
             assert_eq!(scoped.thread.as_ref(), Some(&scope));
             assert_eq!(scoped.source.as_ref(), Some(&source));
             assert!(!scoped.job_notification);
-            assert!(runtime.find(QUESTION_ROW).is_none());
+            assert!(runtime.find(QUESTION_ROW).is_some());
         }
     }
 

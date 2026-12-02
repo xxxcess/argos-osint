@@ -822,7 +822,7 @@ impl State {
             }
             Reply::List(Err(error)) if denied(error) => {
                 self.retire_inbox_access(Some(tx));
-                self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
+                self.inbox_qa.status = Some(QaStatus::Conversation(status_message(error)));
             }
             Reply::List(Err(_)) => qa.threads.list_read = ReadState::Failed,
             Reply::Open(scope, result) if scope == qa.threads.scope => match result {
@@ -844,7 +844,7 @@ impl State {
                 }
                 Err(error) if denied(error) => {
                     self.retire_inbox_access(Some(tx));
-                    self.inbox_qa.status = Some(QaStatus::Composer(status_message(error)));
+                    self.inbox_qa.status = Some(QaStatus::Conversation(status_message(error)));
                 }
                 Err(_) => qa.threads.history_read = ReadState::Failed,
             },
@@ -865,7 +865,7 @@ impl State {
                 tx.focus(THREAD_TOGGLE, tx.focus_visible());
             }
         }
-        self.inbox_qa.status = Some(QaStatus::Composer(
+        self.inbox_qa.status = Some(QaStatus::Conversation(
             "This chat thread is no longer available.",
         ));
     }
@@ -1315,31 +1315,49 @@ fn delete_thread_button(
     }
 }
 
-pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
+fn conversation_problem(state: &State) -> Option<&'static str> {
     if !state.supports_inbox_threads() {
         return None;
     }
     let threads = &state.inbox_qa.threads;
     if threads.open_failed {
-        Some(retry_notice(
-            "Could not open this chat thread.",
-            "inbox-qa-thread-retry",
-            State::retry_inbox_thread_history,
-            kit,
-        ))
-    } else if threads.opening.is_some() {
+        Some("Could not open this chat thread.")
+    } else if threads.history_read == ReadState::Failed {
+        Some("Could not load this conversation.")
+    } else {
+        None
+    }
+}
+
+pub(super) fn has_conversation_status(state: &State) -> bool {
+    conversation_problem(state).is_some()
+        || (state.supports_inbox_threads() && state.inbox_qa.threads.opening.is_some())
+}
+
+pub(super) fn conversation_status(state: &State, kit: &Kit) -> Option<El> {
+    if let Some(message) = conversation_problem(state) {
+        let retry = rune_kit::Button::new("Retry")
+            .variant(rune_kit::ButtonVariant::Ghost)
+            .on_press_tx(State::retry_inbox_thread_history)
+            .build(kit)
+            .key("inbox-qa-thread-retry");
+        Some(
+            super::execution::inline_issue(
+                "Conversation unavailable",
+                message,
+                StatusTone::Warn,
+                vec![retry],
+                kit,
+            )
+            .key("inbox-qa-thread-load-status"),
+        )
+    } else if state.supports_inbox_threads() && state.inbox_qa.threads.opening.is_some() {
         Some(
             hint("Opening chat thread", kit)
+                .align(rune::Align::Center)
                 .role("status")
                 .live_region(LiveRegion::Polite),
         )
-    } else if threads.history_read == ReadState::Failed {
-        Some(retry_notice(
-            "Could not load this conversation.",
-            "inbox-qa-thread-retry",
-            State::retry_inbox_thread_history,
-            kit,
-        ))
     } else {
         None
     }
@@ -1529,6 +1547,7 @@ mod tests {
             press(&mut runtime, RETRY);
             assert!(runtime.state.inbox_qa.threads.history_read == ReadState::Needed);
             assert_eq!(runtime.state.inbox_qa.threads.scope, scope);
+            assert!(runtime.state.inbox_qa.pending.is_none());
             assert!(runtime.find(RETRY).is_none());
 
             receive(

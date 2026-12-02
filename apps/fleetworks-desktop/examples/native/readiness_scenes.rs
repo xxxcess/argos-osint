@@ -1,6 +1,8 @@
 //! Synthetic boundary observations through the unchanged production Workstation
 //! page. No scene submits work, reads the user's home or performs inference.
 
+use chrono::DateTime;
+use chrono::Utc;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::ReadinessAction;
@@ -164,8 +166,36 @@ pub fn unsupported(state: &mut State) {
     state.readiness = Load::Idle;
     state.page = Page::Workstation;
 }
+pub fn status_activity(state: &mut State) {
+    let reference = DateTime::parse_from_rfc3339("2026-11-12T12:00:00Z")
+        .expect("synthetic activity timestamp")
+        .with_timezone(&Utc);
+    let at = |seconds| reference + chrono::Duration::seconds(seconds);
+    let original = std::mem::replace(&mut state.connection.status, ConnectionStatus::Connecting);
+    state.fixture_observe_workstation_activity(at(-58));
+    state.connection.status = original;
+    state.fixture_observe_workstation_activity(at(-57));
+    let gateway = |state: &mut State, phase| {
+        if let Load::Ready(readiness) = &mut state.readiness {
+            if let Some(check) = readiness
+                .checks
+                .iter_mut()
+                .find(|check| check.id == ReadinessCheckId::Gateway)
+            {
+                check.state = phase;
+            }
+        }
+    };
+    gateway(state, ReadinessState::Degraded);
+    state.fixture_observe_workstation_activity(at(-50));
+    gateway(state, ReadinessState::Ready);
+    state.fixture_observe_workstation_activity(at(-40));
+    super::jobs_scenes::workstation_updates(state);
+}
+
 pub fn stale(state: &mut State) {
     observed(state);
+    status_activity(state);
     if let Load::Ready(readiness) = &mut state.readiness {
         for check in &mut readiness.checks {
             check.fresh_for_ms = 0;
@@ -174,6 +204,7 @@ pub fn stale(state: &mut State) {
 }
 pub fn checks_error(state: &mut State) {
     observed(state);
+    status_activity(state);
     state.readiness = Load::Failed("Synthetic gateway could not return current checks. Retry when the connection recovers; no maintenance was started.".into());
 }
 pub fn permission_denied(state: &mut State) {

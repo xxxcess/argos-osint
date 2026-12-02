@@ -403,6 +403,234 @@ fn registered_app() -> crate::app::State {
 }
 
 #[test]
+fn workstation_active_preview_keeps_jobs_filters_and_recovers_from_a_retained_failure() {
+    use crate::app;
+    use crate::app::Page;
+
+    const ROW: &str = "workstation-active-job-fixture-job-1";
+    const RETRY: &str = "workstation-active-work-retry";
+    let mut state = registered_app();
+    state.page = Page::Workstation;
+    state.workstation_status_checks_open = false;
+    state.scoped_jobs.draft.status = JobsStatusFilter::Failed;
+    state.scoped_jobs.draft.text = TextEdit::new("failed job filter");
+    state.request_jobs(JobsEvent::Apply);
+    let jobs = state.scoped_jobs.active_ticket().unwrap().clone();
+
+    state.retry_workstation_active_jobs();
+    let preview = &state.workstation_status.active_jobs;
+    let active = preview.active_ticket().unwrap().clone();
+    assert_eq!(
+        serde_json::to_value(&active.query).unwrap(),
+        json!({"sort":"newest","limit":6,"status":"active"})
+    );
+    assert_eq!(active.binding, jobs.binding);
+    state.retry_workstation_active_jobs();
+    assert_eq!(state.workstation_status.active_jobs.reads_begun(), 1);
+
+    let mut response = page(&active.binding, 1, Some(2));
+    response.matched_total = None;
+    let row = &mut response.rows[0];
+    row.state = "running".into();
+    row.phase = "Indexing".into();
+    row.active_since = "2026-11-12T11:59:18Z".into();
+    row.progress_done = Some(12);
+    row.progress_total = Some(20);
+    let duplicate = row.clone();
+    response.rows.push(duplicate);
+    state.complete_workstation_active_jobs(active, Ok(response));
+    assert_eq!(state.workstation_status.active_jobs.row_count(), 1);
+    assert_eq!(state.workstation_status.next_read_at, 2.0);
+    assert_eq!(
+        state.scoped_jobs.active_ticket().unwrap().query.status,
+        Some(JobsStatusFilter::Failed)
+    );
+    assert_eq!(state.scoped_jobs.draft.text.text, "failed job filter");
+
+    let mut runtime = Runtime::new(state, app::view, (1280.0, 800.0), Env::new(true, 1.0));
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains("Showing 1"), "{tree}");
+    assert!(tree.contains("Indexing · 00:42 · 12 of 20 complete"));
+    assert!(runtime.find(ROW).is_some());
+
+    runtime.update(|state, _| {
+        state.clock = 2.0;
+        state.retry_workstation_active_jobs();
+        let ticket = state
+            .workstation_status
+            .active_jobs
+            .active_ticket()
+            .unwrap()
+            .clone();
+        state.complete_workstation_active_jobs(ticket, Err(ClientError::Transport));
+        assert_eq!(state.workstation_status.next_read_at, 17.0);
+    });
+    runtime.frame(0.02);
+    assert!(runtime.find(ROW).is_some());
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Refresh failed. Showing the last observed active work."));
+    runtime.update(|_, tx| tx.scroll_into_view(RETRY));
+    runtime.frame(0.04);
+    let (x, y) = runtime.find(RETRY).expect("active preview retry");
+    let ([left, top, width, height], _) = runtime.presented("workstation-body").unwrap();
+    assert!((left..left + width).contains(&x) && (top..top + height).contains(&y));
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.06);
+    let retry = runtime
+        .state
+        .workstation_status
+        .active_jobs
+        .active_ticket()
+        .expect("retry started a preview read")
+        .clone();
+    let mut older = page(&retry.binding, 2, None);
+    older.observed_at = "2026-11-12T11:59:00Z".into();
+    runtime.update(move |state, _| state.complete_workstation_active_jobs(retry, Ok(older)));
+    runtime.frame(0.08);
+    assert!(runtime.find(ROW).is_some());
+    assert!(runtime
+        .find("workstation-active-job-fixture-job-2")
+        .is_none());
+
+    runtime.update(|state, _| {
+        state.retry_workstation_active_jobs();
+        let previous = state
+            .workstation_status
+            .active_jobs
+            .active_ticket()
+            .unwrap()
+            .clone();
+        let old_scope = page(&previous.binding, 3, None);
+        state.registration.context = Some(binding("b").context);
+        state.complete_workstation_active_jobs(previous, Ok(old_scope));
+        assert!(state.workstation_status.active_jobs.page.is_none());
+        assert_eq!(state.workstation_status.next_read_at, 0.0);
+    });
+    runtime.frame(0.1);
+    assert!(runtime.find(ROW).is_none());
+    assert!(runtime
+        .find("workstation-active-job-fixture-job-3")
+        .is_none());
+}
+
+#[test]
+fn workstation_active_preview_caps_rows_and_opens_the_selected_job() {
+    use crate::app;
+    use crate::app::Intent;
+    use crate::app::Page;
+    use crate::backend::ReadKind;
+
+    const ROW: &str = "workstation-active-job-fixture-job-1";
+    for key in [rune::Key::Enter, rune::Key::Text(" ".into())] {
+        let mut state = registered_app();
+        state.page = Page::Workstation;
+        state.workstation_status_checks_open = false;
+        let mut rows: Vec<_> = (1..=8)
+            .flat_map(|number| page(&binding("a"), number, None).rows)
+            .collect();
+        rows[0].progress_done = Some(4);
+        rows[0].progress_total = Some(3);
+        state.fixture_workstation_active_jobs(rows);
+        let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.workstation_status.active_jobs.row_count(), 6);
+        assert!(runtime
+            .find("workstation-active-job-fixture-job-6")
+            .is_some());
+        assert!(runtime
+            .find("workstation-active-job-fixture-job-7")
+            .is_none());
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Showing 6 of 8"), "{tree}");
+        assert!(!tree.contains("4 of 3 complete"));
+
+        runtime.update(|state, tx| {
+            state.intents.clear();
+            tx.scroll_into_view(ROW);
+            tx.focus(ROW, true);
+        });
+        runtime.frame(0.02);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(ROW)
+                && element.focused
+                && element.visible == element.rect
+        }));
+        let event = rune::KeyEvent {
+            key,
+            mods: rune::Mods::default(),
+        };
+        runtime.repeat_key(event.clone());
+        runtime.frame(0.04);
+        assert_eq!(runtime.state.page, Page::Workstation);
+        runtime.key(event);
+        runtime.frame(0.06);
+        assert_eq!(runtime.state.page, Page::Jobs);
+        assert_eq!(
+            runtime.state.backend.selected_job.as_deref(),
+            Some("fixture-job-1")
+        );
+        assert!(runtime.state.intents.contains(&Intent::BackendRead {
+            kind: ReadKind::JobDetail,
+        }));
+    }
+}
+
+#[test]
+fn workstation_active_preview_distinguishes_empty_partial_and_unavailable() {
+    use crate::app;
+    use crate::app::Page;
+
+    let mut state = registered_app();
+    state.page = Page::Workstation;
+    state.workstation_status_checks_open = false;
+    let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
+    runtime.frame(0.0);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Loading active work"));
+
+    runtime.update(|state, _| {
+        state.retry_workstation_active_jobs();
+        let pending = state
+            .workstation_status
+            .active_jobs
+            .active_ticket()
+            .unwrap()
+            .clone();
+        let mut partial = page(&pending.binding, 1, Some(2));
+        partial.rows.clear();
+        partial.matched_total = None;
+        state.complete_workstation_active_jobs(pending, Ok(partial));
+    });
+    runtime.frame(0.02);
+    let partial = runtime.accessibility_json().to_string();
+    assert!(partial.contains("Showing 0"));
+    assert!(!partial.contains("No active work."));
+
+    runtime.update(|state, _| state.fixture_workstation_active_jobs(Vec::new()));
+    runtime.frame(0.04);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("No active work."));
+
+    runtime.update(|state, _| state.invalidate_origin());
+    runtime.frame(0.06);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Workstation activity access is unavailable."));
+    assert!(runtime.find("workstation-active-work-view-jobs").is_none());
+}
+
+#[test]
 fn app_adapter_preserves_logs_drafts_but_drops_pages_on_permission_and_context_changes() {
     use crate::app::Load;
 

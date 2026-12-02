@@ -1213,7 +1213,6 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
 
 pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
-const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
 const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
@@ -1281,7 +1280,7 @@ impl State {
     }
 
     pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
-        tx.scroll_to_y(WORKSTATION_SCROLL, self.workstation_scroll.get());
+        self.workstation_status.restore_scroll(tx);
     }
 
     /// Show the expanded Connect actions in an effects-disabled fixture.
@@ -1332,31 +1331,17 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .build(kit, layers);
         }
     }
-    // The final checklist row can scroll clear of the fixed control groups.
-    let body = rune::col()
-        .key("workstation-status-content")
-        .role("region")
-        .label("Workstation Status")
-        .w_full()
-        .gap(8.0)
-        .pb(78.0)
-        .child(material::glass_panel(
-            crate::readiness_cards::workstation_section(state, preferences, kit)
-                .padding(8.0)
-                .radius(12.0),
-            preferences,
-        ))
-        .children(assistant_settings_warning(state, preferences, kit));
-    let offset = Rc::clone(&state.workstation_scroll);
     rune::el()
         .key("workstation-status")
         .w_full()
         .h_full()
-        .child(
-            scroll(rune::col().child(body), WORKSTATION_SCROLL)
-                .h_full()
-                .on_scroll_offset(move |position| offset.set(position.offset[1])),
-        )
+        .child(crate::workstation_status::view(
+            state,
+            cx,
+            preferences,
+            kit,
+            assistant_settings_warning(state, preferences, kit),
+        ))
         .child(workstation_actions(state, preferences, kit))
         .children(
             state

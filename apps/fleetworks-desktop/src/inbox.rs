@@ -56,7 +56,7 @@ pub(crate) const MAX_ITEMS: usize = QA_MAX_INBOX_NOTIFICATION_ITEMS as usize;
 /// Remembered job transitions, so one job transition is recorded once.
 const MAX_SEEN_JOB_EVENTS: usize = 200;
 /// Bounded map of tracked job states across pagination and filtering.
-const MAX_TRACKED_JOBS: usize = 512;
+pub(crate) const MAX_TRACKED_JOBS: usize = 512;
 const DAY_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 pub(crate) const DRAWER_WIDTH: f32 = 440.0;
 const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
@@ -254,10 +254,44 @@ pub struct Inbox {
     known_notice_keys: BTreeMap<String, JobNoticeKey>,
 }
 
+/// A read-only projection of the workstation checks and connection notices.
+pub(crate) struct WorkstationNotice<'a> {
+    pub check: Option<ReadinessCheckId>,
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub tone: StatusTone,
+}
+
 impl Inbox {
     #[cfg(test)]
     pub(crate) fn items(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().rev()
+    }
+
+    pub(crate) fn workstation_notices(
+        &self,
+        after: u64,
+    ) -> impl Iterator<Item = WorkstationNotice<'_>> {
+        self.items.iter().filter_map(move |item| {
+            if item.id <= after {
+                return None;
+            }
+            let check = match &item.topic {
+                Topic::Connection => None,
+                Topic::Readiness(check) => Some(*check),
+                Topic::Job(_) => return None,
+            };
+            Some(WorkstationNotice {
+                check,
+                title: &item.title,
+                detail: &item.detail,
+                tone: item.tone,
+            })
+        })
+    }
+
+    pub(crate) fn latest_notice_id(&self) -> u64 {
+        self.next_id
     }
 
     pub(crate) fn unread(&self) -> usize {
@@ -962,6 +996,14 @@ impl State {
         }
     }
 
+    /// Request the normal side popout when the synthetic window has room for it.
+    #[doc(hidden)]
+    pub fn fixture_open_inbox_chat_popout(&mut self) {
+        if self.fixture && self.inbox.open {
+            self.inbox.chat_popout = Some(ChatPopoutOpener::WorkstationQa);
+        }
+    }
+
     /// Open a synthetic Inbox whose notification history overflows for visual review.
     #[doc(hidden)]
     pub fn seed_inbox_qa_overflow_fixture(&mut self) {
@@ -1102,11 +1144,12 @@ impl State {
 
     /// Fold the current authorized activity and readiness snapshots into the Inbox.
     pub(crate) fn observe_inbox(&mut self) -> bool {
+        !self.fixture && self.observe_inbox_snapshot()
+    }
+
+    pub(crate) fn observe_inbox_snapshot(&mut self) -> bool {
         use crate::app::Load;
         use crate::connection::ConnectionStatus;
-        if self.fixture {
-            return false;
-        }
         let link = match &self.connection.status {
             ConnectionStatus::Connected => Link::Connected,
             ConnectionStatus::Connecting => Link::Connecting,
@@ -1980,29 +2023,25 @@ fn body(
                 .scroll_anchor()
                 .on_scroll_offset(move |position| scroll_offset.set(position.offset[1]))
                 .child(rows.px(12.0).py(4.0));
-            let transcript = (state.inbox_qa_visible()
-                && !layout.transcript_collapsed
-                && !layout.popout_active)
-                .then(|| {
-                    const PADDING: f32 = 12.0;
-                    let reply_min_height = cx
-                        .layout_with(SCROLL, |rect| (rect[3] - 2.0 * PADDING).max(0.0))
-                        .unwrap_or(0.0);
-                    let chat = crate::inbox_qa::exchange(state, kit, preferences, reply_min_height);
-                    rune::col()
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .children(chat.is_some().then(|| {
-                            rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
-                                .key("inbox-chat-divider")
-                                .w_full()
-                                .a11y_hidden()
-                        }))
-                        .child(crate::inbox_qa::transcript_header(state, kit))
-                        .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
-                        .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
-                });
+            let transcript =
+                (state.inbox_qa_visible() && !layout.transcript_collapsed && !layout.popout_active)
+                    .then(|| {
+                        const PADDING: f32 = 12.0;
+                        let chat = crate::inbox_qa::exchange(state, cx, kit, preferences, PADDING);
+                        rune::col()
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .children(chat.is_some().then(|| {
+                                rune::rule(1.0, theme::hex(theme::BORDER_SUBTLE))
+                                    .key("inbox-chat-divider")
+                                    .w_full()
+                                    .a11y_hidden()
+                            }))
+                            .child(crate::inbox_qa::transcript_header(state, kit))
+                            .child(crate::inbox_qa::transcript_scroll(state, chat, PADDING))
+                            .children(crate::inbox_qa::transcript_footer(state, kit, preferences))
+                    });
             let content = rune::col()
                 .w_full()
                 .grow(1.0)

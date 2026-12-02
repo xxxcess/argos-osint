@@ -630,6 +630,13 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
             "Checked the current jobs read. ".repeat(300),
             OBSERVED.into(),
         )];
+        checks.push(ReadinessCheck::new(
+            ReadinessCheckId::Gateway,
+            ReadinessState::Ready,
+            "synthetic_check".into(),
+            "The registered gateway is ready.".into(),
+            OBSERVED.into(),
+        ));
         if needs_seed {
             state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
                 configuration_revision: 1,
@@ -670,6 +677,24 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
+        let health = status_check_element(&runtime, "workstation-health-card");
+        let active = status_check_element(&runtime, "workstation-active-work");
+        let activity = status_check_element(&runtime, "workstation-activity");
+        let viewport = status_check_element(&runtime, "workstation-body");
+        assert_eq!(health.rect[1], viewport.rect[1]);
+        assert_eq!(health.rect[2], active.rect[2]);
+        assert_eq!(active.rect[2], activity.rect[2]);
+        assert!(active.rect[1] >= health.rect[1] + health.rect[3]);
+        assert!(activity.rect[1] >= active.rect[1] + active.rect[3]);
+        let gateway = status_check_element(&runtime, "readiness-gateway");
+        let jobs = status_check_element(&runtime, "readiness-jobs");
+        if size.0 > 1_000.0 {
+            assert_ne!(gateway.target[0], jobs.target[0]);
+            assert_eq!(gateway.target[1], jobs.target[1]);
+        } else {
+            assert_eq!(gateway.target[0], jobs.target[0]);
+            assert_ne!(gateway.target[1], jobs.target[1]);
+        }
         let strip = assert_status_check_fully_visible(&runtime, STRIP);
         let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
         let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
@@ -699,8 +724,10 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
         let table = status_check_element(&runtime, "readiness-status-table");
+        let activity = status_check_element(&runtime, "workstation-activity");
         assert!(table.scrolled[1] > 1.0);
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
+        assert!(activity.rect[1] + activity.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
         assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
@@ -1885,6 +1912,15 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
             assert!(summary.contains("1 failed"), "{summary}");
         } else {
             assert_eq!(summary, "Health · Service failure");
+            let region = status_check_element(&runtime, "workstation-status-content");
+            assert_eq!(region.role, "region");
+            assert_eq!(region.label.as_deref(), Some("Workstation Status"));
+            assert!(!runtime.elements().iter().any(|element| {
+                matches!(
+                    element.text.as_deref(),
+                    Some("Workstation status" | "Embedded · Connected")
+                )
+            }));
         }
         assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
         assert!(runtime.find(FAILED_DETAIL).is_none());

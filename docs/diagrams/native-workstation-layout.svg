@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workstation shell and settings composition</title>
-<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. The central scroll area shows expanded Health checks under a shield-check icon and status dot. Each check has a leading service icon and a row action. The Workstation avatar stays fixed at the bottom left as checks scroll under it. In Embedded mode, Workstation opens Choose folder upward. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. After selecting a folder, the separate Connect avatar stays fixed at the bottom right. It shows overall health and opens the Embedded power action above an up chevron. Opening either group closes the other. Escape closes the open group and restores focus to its avatar. In the view shown, Connect is open to Stop Embedded and Workstation is collapsed. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
+<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. Workstation Status stacks Health, Active work, and Activity. Health opens the current service checks. Active work previews authorized jobs and opens their details. Activity holds searchable transitions and maintains its scroll position as events arrive. The Workstation avatar stays fixed at the bottom left. In Embedded mode, Workstation opens Choose folder upward. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. After selecting a folder, the separate Connect avatar stays fixed at the bottom right. It shows overall health and opens the Embedded power action above an up chevron. Opening either group closes the other. Escape closes the open group and restores focus to its avatar. In the view shown, Connect is open to Stop Embedded and Workstation is collapsed. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1.2px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.small{font-size:13px;fill:#666}.node{fill:#fff;stroke:#aaa;stroke-width:1}.focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}.lane{fill:#fafafa;stroke:#ddd;stroke-width:1}.pill{fill:#f4f4f4;stroke:#ccc;stroke-width:1}</style>
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
@@ -22,6 +22,8 @@
 <rect x="282" y="144" width="640" height="48" rx="6" class="pill"/>
 <circle cx="306" cy="168" r="3.5" fill="#287b60"/>
 <path d="M325 160l5 2v3.8c0 3.2-2.1 5.4-5 6.2-2.9-.8-5-3-5-6.2V162Zm-2.4 6.1 1.6 1.6 3.3-3.3" fill="none" stroke="#555" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="340" y="174" class="label">Health</text>
+<text x="415" y="173" class="small">Applicable check summary</text>
 <path d="M 888 163 L 894 169 L 900 163" fill="none" stroke="#555" stroke-width="2"/>
 <g transform="translate(0 -24)">
 <path d="M 302 221 H 902 M 302 259 H 902 M 302 297 H 902" stroke="#ddd"/>
@@ -66,7 +68,14 @@
 <text x="958" y="492" class="small">Assistant can dock here</text>
 <text x="958" y="512" class="small">Context, history and composer</text>
 <text x="958" y="554" class="small">Inbox overlays this edge</text>
-<rect x="328" y="390" width="548" height="44" rx="6" class="focus"/>
-<text x="346" y="418" class="note">Settings → General → Backend diagnostics</text>
+<rect x="282" y="336" width="640" height="63" rx="6" class="node"/>
+<text x="302" y="360" class="label">Active work</text>
+<text x="302" y="383" class="small">Scoped job preview · View jobs</text>
+<rect x="282" y="411" width="640" height="109" rx="6" class="node"/>
+<text x="302" y="436" class="label">Activity</text>
+<text x="302" y="459" class="small">All · Health · Jobs · Assistant · Tools</text>
+<text x="762" y="459" class="small">Search activity</text>
+<path d="M302 470H902" stroke="#ddd"/>
+<text x="302" y="494" class="small">Timestamp · Event · Source</text>
 <text x="32" y="694" class="small">Diagram describes the source layout; actual Rune Runtime, GUI and accessibility evidence remain separate.</text>
 </svg>

@@ -113,6 +113,7 @@ mod native {
     })).expect("the synthetic capability fixture uses the current contract");
         state.connection.capabilities = Some(capabilities);
         state.connection.status = ConnectionStatus::Connected;
+        state.fixture_select_workstation_folder();
         state.fixture_effect = Some(reply);
     }
 

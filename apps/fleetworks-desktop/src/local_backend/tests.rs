@@ -66,6 +66,7 @@ fn local_ready() -> Ready {
 }
 
 fn register_local_state(state: &mut State, process: Arc<LocalBackendProcess>) {
+    state.connection_profiles.embedded_target_selected = true;
     state.backend_kind = BackendKind::Local;
     state.connection.origin = rune::TextEdit::new("local://embedded");
     state.connection.status = ConnectionStatus::Connected;

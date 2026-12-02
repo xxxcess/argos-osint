@@ -56,6 +56,8 @@ pub struct ConnectionProfiles {
     pub(crate) launch_override: bool,
     pub(crate) operator_token_override: bool,
     pub(crate) initial_selection_applied: bool,
+    /// An explicit Default or saved Embedded folder choice has been made in this launch.
+    pub(crate) embedded_target_selected: bool,
     pub(crate) draft_revision: u64,
     pub(crate) embedded_folder: EmbeddedFolderForm,
     revision: u64,

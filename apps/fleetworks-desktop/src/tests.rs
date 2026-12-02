@@ -894,6 +894,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
     let default_state = State::default();
     assert_eq!(default_state.page, Page::Workstation);
     assert!(!default_state.setup_gateway);
+    assert!(!default_state.connection_profiles.embedded_target_selected);
 
     let mut disconnected = Runtime::new(
         State::fixture(),
@@ -940,12 +941,19 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         disconnected.frame(f64::from(step) / 60.0);
         assert_eq!(disconnected.presented(WORKSTATION).unwrap().0, workstation);
     }
+    let choose = assert_status_check_fully_visible(&disconnected, "workstation-folder-choose");
+    assert_eq!(choose.label.as_deref(), Some("Choose folder"));
+    assert!(disconnected.find(CONNECT).is_none());
 
+    // Continue with an offline workstation that already has a selected folder.
+    disconnected.update(|state, _| state.connection_profiles.embedded_target_selected = true);
+    disconnected.frame(0.31);
+    disconnected.frame(0.5);
     let (x, y) = disconnected.find(CONNECT).expect("Connection control");
     let avatar = disconnected.presented(CONNECT).unwrap().0;
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    for step in 19..=36 {
+    for step in 31..=48 {
         disconnected.frame(f64::from(step) / 60.0);
         assert_eq!(disconnected.presented(CONNECT).unwrap().0, avatar);
         assert_eq!(
@@ -962,7 +970,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .expect("Embedded setup option");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(0.61);
+    disconnected.frame(0.81);
     assert!(disconnected.state.startup.active());
     assert!(!disconnected.state.settings_open);
     assert!(disconnected.find("startup-folder-grid").is_some());
@@ -971,7 +979,7 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         key: rune::Key::Escape,
         mods: rune::Mods::default(),
     });
-    disconnected.frame(0.62);
+    disconnected.frame(0.82);
     assert!(!disconnected.state.startup.active());
 
     let (x, y) = disconnected
@@ -979,12 +987,12 @@ fn real_shell_navigation_works_offline_without_boundary_effects() {
         .expect("Workstation Home logo");
     disconnected.pointer_down(x, y);
     disconnected.pointer_up(x, y);
-    disconnected.frame(0.63);
+    disconnected.frame(0.83);
     assert!(!disconnected.state.setup_gateway);
     assert_eq!(disconnected.state.page, Page::Workstation);
 
     disconnected.update(|state, _| state.navigate(Page::Brain));
-    disconnected.frame(0.64);
+    disconnected.frame(0.84);
     assert_eq!(
         disconnected.state.page,
         Page::Workstation,
@@ -1205,6 +1213,7 @@ fn workspace(name: &str) -> WorkspaceRow {
 
 pub(crate) fn registered_fixture() -> State {
     let mut state = State::fixture();
+    state.connection_profiles.embedded_target_selected = true;
     state.connection.status = ConnectionStatus::Connected;
     let mut capabilities = Capabilities::default();
     capabilities.deployment_id = Some("synthetic-deployment".into());

@@ -1232,9 +1232,14 @@ pub(crate) enum WorkstationMenu {
 impl State {
     fn toggle_workstation_menu(&mut self, menu: WorkstationMenu, tx: &mut rune::Tx) {
         let (next, focus) = match (menu, self.workstation_menu) {
-            (WorkstationMenu::Folder, None) => {
-                (Some(WorkstationMenu::Folder), WORKSTATION_CONNECTION_TOGGLE)
-            }
+            (WorkstationMenu::Folder, None) => (
+                Some(WorkstationMenu::Folder),
+                if self.connection_profiles.embedded_target_selected {
+                    WORKSTATION_CONNECTION_TOGGLE
+                } else {
+                    CHOOSE_WORKSTATION_FOLDER
+                },
+            ),
             (WorkstationMenu::Folder, Some(_)) => (None, WORKSTATION_FOLDER_TOGGLE),
             (WorkstationMenu::Connection, Some(WorkstationMenu::Connection)) => {
                 (Some(WorkstationMenu::Folder), WORKSTATION_CONNECTION_TOGGLE)
@@ -1282,6 +1287,7 @@ impl State {
     /// Show the expanded Connect actions in an effects-disabled fixture.
     pub fn fixture_show_connection_actions(&mut self) {
         if self.fixture {
+            self.fixture_select_workstation_folder();
             self.workstation_menu = Some(WorkstationMenu::Connection);
         }
     }
@@ -1528,7 +1534,12 @@ fn workstation_folder_options(state: &State, preferences: ViewPreferences, kit: 
                 .color(kit.c.icon_muted)
                 .a11y_hidden(),
         )
-        .child(workstation_connection_control(state, preferences, kit))
+        .children(
+            state
+                .connection_profiles
+                .embedded_target_selected
+                .then(|| workstation_connection_control(state, preferences, kit)),
+        )
         .child(
             workstation_button(
                 ActionButton::icon_only("Choose folder", &rune_kit::glyphs::FOLDER)

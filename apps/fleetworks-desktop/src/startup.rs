@@ -972,9 +972,14 @@ impl State {
     }
 
     fn focus_workstation_return(&mut self, key: &'static str, tx: &mut Tx) {
-        if key == views::WORKSTATION_CONNECTION_TOGGLE {
+        let key = if key != views::WORKSTATION_CONNECTION_TOGGLE {
+            key
+        } else if self.connection_profiles.embedded_target_selected {
             self.workstation_menu = Some(views::WorkstationMenu::Folder);
-        }
+            key
+        } else {
+            views::WORKSTATION_FOLDER_TOGGLE
+        };
         tx.focus(key, tx.by_keys() || tx.focus_visible());
     }
 
@@ -1130,6 +1135,7 @@ impl State {
             return;
         }
         if self.startup.reentry && self.embedded_target_is_active(id) {
+            self.connection_profiles.embedded_target_selected = true;
             self.page = app::Page::Workstation;
             self.dismiss_workstation_setup(tx);
             return;
@@ -1832,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_chooser_can_open_status_offline_and_keep_distributed_pairing_separate() {
+    fn connect_appears_after_an_explicit_workstation_folder_selection() {
         let mut runtime = runtime((640.0, 480.0), true);
         runtime.frame(0.0);
         assert!(runtime.find("startup-distributed").is_none());
@@ -1847,6 +1853,23 @@ mod tests {
 
         click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
         runtime.frame(0.15);
+        assert_focused(&runtime, "workstation-folder-choose");
+        assert!(runtime.find(views::WORKSTATION_CONNECTION_TOGGLE).is_none());
+        click(&mut runtime, "workstation-folder-choose");
+        runtime.frame(0.05);
+        assert!(!runtime.state.connection_profiles.embedded_target_selected);
+        click(&mut runtime, LOCAL);
+        runtime.frame(0.05);
+        assert!(runtime.state.connection_profiles.embedded_target_selected);
+        assert!(runtime.state.intents.contains(&Intent::Connect));
+        click(&mut runtime, BACK);
+        runtime.frame(0.05);
+        click(&mut runtime, BACK);
+        runtime.frame(0.05);
+        assert!(runtime.find("screen-workstation").is_some());
+        click(&mut runtime, views::WORKSTATION_FOLDER_TOGGLE);
+        runtime.frame(0.05);
+        assert_focused(&runtime, views::WORKSTATION_CONNECTION_TOGGLE);
         click(&mut runtime, views::WORKSTATION_CONNECTION_TOGGLE);
         runtime.frame(0.2);
         click(&mut runtime, views::CONNECT_DISTRIBUTED);

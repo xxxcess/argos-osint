@@ -314,7 +314,16 @@ impl State {
             self.connection.token_file = TextEdit::new("");
             self.local_backend.state_dir = None;
         }
+        self.connection_profiles.embedded_target_selected = true;
         true
+    }
+
+    /// Represent an explicitly selected folder in an effects-disabled preview.
+    #[doc(hidden)]
+    pub fn fixture_select_workstation_folder(&mut self) {
+        if self.fixture {
+            self.connection_profiles.embedded_target_selected = true;
+        }
     }
 }
 

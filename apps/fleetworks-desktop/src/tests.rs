@@ -1999,6 +1999,26 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
     let gateway_status = status_check_element(&runtime, "readiness-status-gateway");
     let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
+    let catalog_icon =
+        assert_status_check_fully_visible(&runtime, "readiness-service-icon-actor_catalog");
+    for (check, status) in [
+        ("actor_catalog", &catalog_status),
+        ("gateway", &gateway_status),
+        ("jobs", &jobs_status),
+    ] {
+        let icon =
+            assert_status_check_fully_visible(&runtime, &format!("readiness-service-icon-{check}"));
+        let service = status_check_element(&runtime, &format!("readiness-trigger-{check}"));
+        let name = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.text.is_some() && element.path.starts_with(&service.path))
+            .expect("service name");
+        assert_eq!(icon.rect[0], catalog_icon.rect[0]);
+        assert!(icon.rect[0] + icon.rect[2] <= name.rect[0]);
+        assert!(name.rect[0] < status.rect[0]);
+        assert!(!icon.focusable);
+    }
     assert!(jobs_status.target[1] < catalog_status.target[1]);
     assert_eq!(catalog_status.target[0], gateway_status.target[0]);
     assert!(catalog_status.target[1] < gateway_status.target[1]);

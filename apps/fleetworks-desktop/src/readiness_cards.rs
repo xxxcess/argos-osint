@@ -12,6 +12,7 @@ use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use rune::El;
+use rune::Icon;
 use rune::LiveRegion;
 use rune::Tx;
 use rune_kit::glyphs;
@@ -326,6 +327,8 @@ fn summary_label(state: &State) -> String {
     label
 }
 
+const SERVICE_ICON_SIZE: f32 = 16.0;
+const SERVICE_LABEL_INSET: f32 = 8.0 + SERVICE_ICON_SIZE + 6.0;
 const STATUS_COLUMN_WIDTH: f32 = 148.0;
 const ACTION_COLUMN_WIDTH: f32 = 52.0;
 
@@ -444,7 +447,7 @@ fn status_table(rows: impl IntoIterator<Item = El>, kit: &Kit) -> El {
             .wrap()
     };
     let header = table_cells(
-        heading("Service").pl(8.0),
+        heading("Service").pl(SERVICE_LABEL_INSET),
         heading("Status"),
         heading("Action"),
     )
@@ -474,20 +477,24 @@ fn table_cells(service: El, status: El, action: El) -> El {
 }
 
 fn assistant_check_row(state: &State, health: AssistantHealth, kit: &Kit) -> El {
-    let service = rune::col()
+    let service = rune::row()
         .pl(8.0)
         .py(4.0)
-        .gap(3.0)
+        .gap(6.0)
+        .items_start()
         .a11y_hidden()
+        .child(service_icon("assistant", &icons::ASSISTANT, kit))
         .child(
-            rune::text("Assistant")
-                .font(kit.ty.text_small_medium)
-                .color(kit.c.std_text),
-        )
-        .children(
-            health
-                .detail()
-                .map(|detail| quiet(detail, kit).wrap_anywhere()),
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(disclosure_text("Assistant", kit))
+                .children(
+                    health
+                        .detail()
+                        .map(|detail| quiet(detail, kit).wrap_anywhere()),
+                ),
         );
     let tone = health.tone();
     let status = status_tag(health.caption(), "assistant", None, tone, kit)
@@ -687,6 +694,7 @@ fn check_row(
         .then(|| format!("{name} observation unsynced. Open details for the last observation."));
     let label = format!("{name}: {}", status.label());
     let mut service = disclosure_trigger(check_trigger_key(id), label, expanded, kit)
+        .child(service_icon(check_id, check_icon(id), kit))
         .child(disclosure_text(name, kit))
         .child(chevron(expanded, kit))
         .on_press(move |state: &mut State| toggle_details(state, id));
@@ -796,6 +804,13 @@ fn check_row(
         row = row.child(detail);
     }
     row
+}
+
+fn service_icon(id: &str, icon: &'static Icon, kit: &Kit) -> El {
+    rune::icon(icon, SERVICE_ICON_SIZE)
+        .key(format!("readiness-service-icon-{id}"))
+        .color(kit.c.icon_muted)
+        .a11y_hidden()
 }
 
 fn status_tag(
@@ -1115,6 +1130,24 @@ pub(crate) fn title(check: ReadinessCheckId) -> &'static str {
     }
 }
 
+fn check_icon(check: ReadinessCheckId) -> &'static Icon {
+    match check {
+        ReadinessCheckId::Gateway => &icons::SERVER,
+        ReadinessCheckId::Datastore => &icons::DATA,
+        ReadinessCheckId::Jobs => &icons::JOBS,
+        ReadinessCheckId::Brain => &icons::BRAIN,
+        ReadinessCheckId::Control => &icons::SETTINGS,
+        ReadinessCheckId::Nlp => &glyphs::FILE_TEXT,
+        ReadinessCheckId::Classifier => &icons::MODELS,
+        ReadinessCheckId::Registration => &icons::SHIELD_CHECK,
+        ReadinessCheckId::ActorCatalog => &icons::ROLES,
+        ReadinessCheckId::ActorSearch => &glyphs::SEARCH,
+        ReadinessCheckId::ClassifierInference => &icons::CPU,
+        ReadinessCheckId::ClassifierTraining => &icons::THINKING,
+        _ => &icons::WORKSTATION,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1300,6 +1333,7 @@ mod tests {
             true,
         );
         assert!(runtime.find("readiness-assistant-health").is_some());
+        assert!(runtime.find("readiness-service-icon-assistant").is_some());
         assert!(runtime
             .elements()
             .iter()

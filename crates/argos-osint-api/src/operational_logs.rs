@@ -31,8 +31,6 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
-use chrono::DateTime;
-use chrono::Utc;
 use fleetworks_contracts::qa_worker::valid_dialogue_reply;
 use fleetworks_contracts::qa_worker::QA_MAX_FINDINGS;
 use serde::Deserialize;

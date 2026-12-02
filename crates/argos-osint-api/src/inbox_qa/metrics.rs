@@ -660,6 +660,7 @@ mod tests {
                 request,
                 None,
                 Question::JobsSummary,
+                false,
                 0,
                 Instant::now() + Duration::from_secs(4),
             )
@@ -729,6 +730,7 @@ mod tests {
                 request,
                 None,
                 Question::Metric(Metric::FailedJobs),
+                false,
                 0,
                 Instant::now() + Duration::from_secs(4),
             )

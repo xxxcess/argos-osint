@@ -49,9 +49,12 @@ remaining scope and dependencies that another contributor needs, without host
 session identifiers. Avoid links to ignored evidence in tracked records; preserve
 reproducible commands and results instead. Do not present planned checks as passed.
 
-At completion, consolidate useful knowledge before any cleanup. Retain active
-plans and unresolved evidence locally. Remove only task-owned obsolete artifacts
-when safe, and repair references first. Never delete unrelated plans or unresolved evidence.
+At closeout, use the [Fleetworks retrospective](../../../.opencode/skills/fleetworks-retro/SKILL.md)
+to retire the named plan files in scope once their features are implemented or
+their work has been superseded. Carry useful decisions, pending obligations, and
+verification evidence into maintained docs or an active handoff where needed.
+Repair references first, then remove obsolete files by exact path and verify the
+documentation links. Retain active plans and local files with user changes.
 TUI evidence follows [tui-verification.md](tui-verification.md).
 
 For the initial semantic-versioning setup, retain the curated

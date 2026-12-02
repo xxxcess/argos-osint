@@ -27,6 +27,7 @@ use argos_osint_core::storage::inbox_qa as store;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use axum::http::StatusCode;
+use fleetworks_contracts::chat::is_inbox_notification_question;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaAvailabilityReason;
@@ -35,7 +36,9 @@ use fleetworks_contracts::chat::QaDeleteThreadRequest;
 use fleetworks_contracts::chat::QaEventPage;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
+use fleetworks_contracts::chat::QaFinding;
 use fleetworks_contracts::chat::QaGeneratorSettings;
+use fleetworks_contracts::chat::QaInboxNotificationTopic;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::QaModelTarget;
@@ -49,12 +52,14 @@ use fleetworks_contracts::chat::QaThread;
 use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::QaTurn;
 use fleetworks_contracts::chat::QaTurnRequest;
+use fleetworks_contracts::chat::QaTurnState;
 use fleetworks_contracts::chat::INBOX_QA_V2_FEATURE;
 use fleetworks_contracts::chat::QA_MAX_FINDINGS;
 use fleetworks_contracts::chat::QA_MAX_WORDS;
 use fleetworks_contracts::context::CredentialPurpose;
 use fleetworks_contracts::context::MutationContext;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::qa_worker::QaClarification;
 use fleetworks_contracts::qa_worker::QaDialogueExchange;
 use fleetworks_contracts::qa_worker::QaDialogueKind;
 use fleetworks_contracts::qa_worker::QaPassage;
@@ -86,7 +91,6 @@ const MAX_ADMISSION_FRESHNESS_RETRIES: usize = 4;
 const ADMISSION_FRESHNESS_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_REUSED_HEALTH_AGE_MS: i64 = 250;
 const MAX_SUMMARY_PASSAGES: usize = 6;
-const GENERAL_BACKGROUND_BUDGET: Duration = Duration::from_millis(400);
 const JOB_LOG_TAIL_DEADLINE: Duration = Duration::from_secs(1);
 
 /// Cancellation remains observable to subscribers that join after it was raised.
@@ -831,7 +835,11 @@ pub(crate) async fn submit_request(
         Some(&request.context),
     )?;
     request.validate().map_err(|_| crate::bad())?;
-    if let Some(thread) = request.thread.as_ref() {
+    let thread = request.thread.as_ref();
+    if let Some(thread) = thread {
+        if request.source.as_ref() != thread.source() {
+            return Err(crate::bad());
+        }
         let permission = thread_permission(
             thread.source(),
             context.permits(Permission::ReadWorkstationActivity),
@@ -840,30 +848,50 @@ pub(crate) async fn submit_request(
             return Err(ContextFailure::forbidden().into());
         }
     }
+    let general = thread == Some(&QaThreadScope::General);
+    if general
+        && request.inbox_notifications.as_ref().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                let permission = match group.topic {
+                    QaInboxNotificationTopic::Jobs => Permission::ReadWorkstationActivity,
+                    _ => Permission::ReadBackend,
+                };
+                !context.permits(permission)
+            })
+        })
+    {
+        return Err(ContextFailure::forbidden().into());
+    }
     context.revalidate(&state.repo).await?;
-    let compare_job = request
-        .next_route
-        .as_ref()
-        .is_some_and(|route| route.route_id == decision::COMPARE_JOB_ROUTE);
-    let index_history = request
-        .next_route
-        .as_ref()
-        .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
-    let general = request.thread.as_ref() == Some(&QaThreadScope::General);
+    let compare_job = !general
+        && request
+            .next_route
+            .as_ref()
+            .is_some_and(|route| route.route_id == decision::COMPARE_JOB_ROUTE);
+    let index_history = !general
+        && request
+            .next_route
+            .as_ref()
+            .is_some_and(|route| route.route_id == decision::INDEX_HISTORY_ROUTE);
     let routing_question = &request.question;
     let intent = if compare_job {
         Question::ContextStatus(ChatSourceKind::Job)
     } else if index_history {
         Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
+    } else if general {
+        question::classify_general(routing_question)
+    } else if let Some(source) = thread.and_then(QaThreadScope::source) {
+        question::classify_source(routing_question, source)
     } else {
         question::classify_with_source(
             routing_question,
             request.source.as_ref().map(|source| source.kind),
         )
     };
-    let ignores_attachment = request.source.as_ref().is_some_and(|source| {
-        conversation::ignores_selected_source(&request.question, intent, source)
-    });
+    let ignores_attachment = thread.is_none()
+        && request.source.as_ref().is_some_and(|source| {
+            conversation::ignores_selected_source(&request.question, intent, source)
+        });
     let selected = request.source.as_ref().filter(|_| !ignores_attachment);
     require_evidence_permission(context, intent, selected, general)?;
     let thread_fence =
@@ -898,33 +926,42 @@ pub(crate) async fn submit_request(
         return Err(generator_unavailable());
     }
     let deadline = Instant::now() + Duration::from_secs(4);
-    let features = nlp::Service::parse_conversation(
-        routing_question,
-        ConversationContext::workstation(response_started_at_ms),
-        deadline,
-    )
-    .await;
-    let parsed_question = question::parsed_text(routing_question, &features, &features.exclusions);
+    let features = if thread.is_none() {
+        Some(
+            nlp::Service::parse_conversation(
+                routing_question,
+                ConversationContext::workstation(response_started_at_ms),
+                deadline,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let parsed_question = features.as_ref().and_then(|features| {
+        question::parsed_text(routing_question, features, &features.exclusions)
+    });
     let compare_previous = !general
         && (compare_job
-            || question::requests_comparison(
-                parsed_question.as_deref().unwrap_or(routing_question),
-            ));
-    let may_reuse = !general
-        && (compare_previous
-            || selected.is_none()
-                && (intent != Question::Unsupported || !ignores_attachment)
-                && matches!(
-                    intent,
-                    Question::JobProgress
-                        | Question::ContextStatus(_)
-                        | Question::ContextLogs(_)
-                        | Question::FollowUp
-                        | Question::StatusChecksFollowUp(..)
-                        | Question::ChooseSubject
-                        | Question::ExplainSelected
-                        | Question::Unsupported,
+            || (thread.is_none() || intent != Question::Unsupported)
+                && question::requests_comparison(
+                    parsed_question.as_deref().unwrap_or(routing_question),
                 ));
+    let may_reuse = compare_previous
+        || thread.is_none()
+            && selected.is_none()
+            && (intent != Question::Unsupported || !ignores_attachment)
+            && matches!(
+                intent,
+                Question::JobProgress
+                    | Question::ContextStatus(_)
+                    | Question::ContextLogs(_)
+                    | Question::FollowUp
+                    | Question::StatusChecksFollowUp(..)
+                    | Question::ChooseSubject
+                    | Question::ExplainSelected
+                    | Question::Unsupported,
+            );
     let read_previous = async {
         if may_reuse {
             store::last_answered_prompt_in_thread(&state.repo, &actor, request.thread.as_ref())
@@ -934,7 +971,12 @@ pub(crate) async fn submit_request(
         }
     };
     let read_pending = async {
-        if features.status == nlp::Status::Complete && may_reuse && request.source.is_none() {
+        if features
+            .as_ref()
+            .is_some_and(|features| features.status == nlp::Status::Complete)
+            && may_reuse
+            && request.source.is_none()
+        {
             store::pending_clarification_in_thread(&state.repo, &actor, request.thread.as_ref())
                 .await
         } else {
@@ -947,14 +989,18 @@ pub(crate) async fn submit_request(
     .await
     .map_err(|_| current_health_unavailable())?
     .map_err(storage_error)?;
-    let resolved = conversation::resolve(
-        routing_question,
-        request.source.as_ref(),
-        intent,
-        &features,
-        previous.as_ref().and_then(|prompt| prompt.focus.as_ref()),
-        pending.as_ref(),
-    );
+    let resolved = if let Some(features) = &features {
+        conversation::resolve(
+            routing_question,
+            request.source.as_ref(),
+            intent,
+            features,
+            previous.as_ref().and_then(|prompt| prompt.focus.as_ref()),
+            pending.as_ref(),
+        )
+    } else {
+        conversation::Resolution::scoped(intent, selected)
+    };
     let mut routed_request = request.clone();
     routed_request.source = resolved.source;
     let contextual = resolved.general_clause.is_some();
@@ -973,29 +1019,12 @@ pub(crate) async fn submit_request(
             .as_ref()
             .and_then(|focus| focus.temporal.as_ref())
     });
-    let active_job = if general
-        && request.source.is_none()
-        && request.next_route.is_none()
-        && !contextual
-        && historical.is_none()
-        && resolved.pending.is_none()
-        && matches!(
-            resolved.intent,
-            Question::Unsupported
-                | Question::JobProgress
-                | Question::ContextStatus(ChatSourceKind::Job)
-                | Question::ContextLogs(ChatSourceKind::Job)
-        ) {
-        question::active_job_query(parsed_question.as_deref().unwrap_or(routing_question))
-    } else {
-        None
-    };
     let (mut intent, mut used_previous) = (
         if route_history.is_some() {
             routed_request.source.clone_from(&request.source);
             Question::ReadinessExplanation(ReadinessCheckId::ActorSearch)
         } else {
-            active_job.map_or(resolved.intent, Question::ActiveJob)
+            resolved.intent
         },
         resolved.used_previous_exchange,
     );
@@ -1053,10 +1082,12 @@ pub(crate) async fn submit_request(
         status_check_follow_up,
         previous_observation: observation,
         previous_related_observation: previous
+            .filter(|_| thread.is_none())
             .and_then(|previous| previous.related_observation.as_ref()),
         previous_exchange: previous
             .filter(|previous| {
-                !previous.intervening_turn
+                thread.is_none()
+                    && !previous.intervening_turn
                     && context.permits(Permission::ReadBackend)
                     && context.permits(Permission::ReadWorkstationActivity)
                     && previous.question.len() <= QA_MAX_DIALOGUE_MESSAGE_BYTES
@@ -1071,7 +1102,7 @@ pub(crate) async fn submit_request(
         historical,
         focus: resolved.focus.as_ref(),
         pending: resolved.pending.as_ref(),
-        parser_status: features.status,
+        parser_status: features.as_ref().map(|features| features.status),
     };
     let mut freshness_retries = 0;
     loop {
@@ -1161,10 +1192,65 @@ fn source_permission(context: &ResolvedRequest, source: &ChatSourceReference) ->
     source_kind_permission(source.kind).is_some_and(|permission| context.permits(permission))
 }
 
+fn finding_matches_thread(thread: &QaThreadScope, finding: &QaFinding) -> bool {
+    if let Some(anchor) = thread.source() {
+        return &finding.source == anchor;
+    }
+    matches!(
+        finding.source.kind,
+        ChatSourceKind::Readiness
+            | ChatSourceKind::HostMetric
+            | ChatSourceKind::Job
+            | ChatSourceKind::JobCount
+    ) && matches!(
+        finding.provenance,
+        None | Some(QaEvidenceProvenance::Current)
+    ) && !finding.label.starts_with("Job log recorded ")
+        && finding.label != "Job log (recorded time unavailable)"
+        && !finding.text.starts_with("Job log entry (")
+}
+
+fn turn_matches_thread(turn: &QaTurn) -> bool {
+    let Some(thread) = &turn.thread else {
+        return true;
+    };
+    if !turn
+        .findings
+        .iter()
+        .all(|finding| finding_matches_thread(thread, finding))
+    {
+        return false;
+    }
+    if let Some(anchor) = thread.source() {
+        if turn.thinking_sources.iter().any(|source| source != anchor)
+            || matches!(&turn.related_activity, Some(QaRelatedActivity::Found { target, .. }) if target != anchor)
+        {
+            return false;
+        }
+    }
+    if turn.state != QaTurnState::Answered || !turn.findings.is_empty() {
+        return true;
+    }
+    let approved_clarification = turn.reply.as_deref().is_some_and(|reply| {
+        [
+            QaClarification::Subject,
+            QaClarification::Time,
+            QaClarification::HistoryUnavailable,
+        ]
+        .iter()
+        .any(|clarification| clarification.approved_replies().contains(&reply))
+    });
+    approved_clarification
+        || thread == &QaThreadScope::General && is_inbox_notification_question(&turn.question)
+}
+
 fn require_turn_evidence_permission(
     context: &ResolvedRequest,
     turn: &QaTurn,
 ) -> Result<(), ApiError> {
+    if !turn_matches_thread(turn) {
+        return Err(crate::missing());
+    }
     let visible = |source: &ChatSourceReference| source_permission(context, source);
     if turn.findings.iter().all(|finding| visible(&finding.source))
         && turn
@@ -1308,7 +1394,7 @@ struct SnapshotRuntime<'a> {
     historical: Option<&'a Interval>,
     focus: Option<&'a nlp::conversation::Focus>,
     pending: Option<&'a nlp::conversation::PendingClarification>,
-    parser_status: nlp::Status,
+    parser_status: Option<nlp::Status>,
 }
 
 fn attached_job_log_source<'a>(
@@ -1349,7 +1435,7 @@ fn dialogue_kind(
     }
 }
 
-fn limit_contextual_evidence(passages: &mut Vec<QaPassage>, sources: &mut Vec<store::Source>) {
+fn limit_visible_evidence(passages: &mut Vec<QaPassage>, sources: &mut Vec<store::Source>) {
     let mut words = 0;
     let mut bytes = 0;
     let retained = passages
@@ -1394,21 +1480,14 @@ fn matched_active_job(
     matching.next().is_none().then_some(job)
 }
 
-enum JobLogEvidence {
-    Supplemental,
-    Required,
-}
-
 fn append_job_log_evidence(
     passages: &mut Vec<QaPassage>,
     sources: &mut Vec<store::Source>,
     source: &ChatSourceReference,
     observed_at: chrono::DateTime<chrono::Utc>,
     excerpts: Vec<QaJobLogExcerpt>,
-    evidence: JobLogEvidence,
 ) {
     let introduction = QA_OPERATIONAL_OBSERVATIONS_INTRODUCTION;
-    let supplemental = matches!(evidence, JobLogEvidence::Supplemental);
     let mut words = introduction.split_whitespace().count();
     let mut bytes = introduction.len();
     for passage in passages.iter() {
@@ -1427,7 +1506,7 @@ fn append_job_log_evidence(
         let label = job_log_label(&excerpt);
         let opaque_id = format!("passage-{}", passages.len());
         let mut passage = QaPassage::new(opaque_id.clone(), excerpt.text);
-        passage.job_log_tail = supplemental;
+        passage.job_log_tail = true;
         passages.push(passage);
         sources.push(store::Source {
             opaque_id,
@@ -1451,10 +1530,11 @@ async fn snapshot(
 ) -> Result<Snapshot, ApiError> {
     let deadline = runtime.deadline;
     let general = request.thread.as_ref() == Some(&QaThreadScope::General);
+    let legacy = request.thread.is_none();
     let needs_probe = request.source.is_some()
         || runtime.historical.is_some()
         || question::is_operational(runtime.intent);
-    let permit = needs_probe
+    let _permit = needs_probe
         .then(|| target.probes.try_acquire())
         .transpose()
         .map_err(|_| {
@@ -1463,13 +1543,6 @@ async fn snapshot(
                 "Backend health observation is busy",
             )
         })?;
-    let background_permit = if general && permit.is_none() {
-        target.probes.try_acquire().ok()
-    } else {
-        None
-    };
-    let collect_general = general && (permit.is_some() || background_permit.is_some());
-    let background_deadline = deadline.min(Instant::now() + GENERAL_BACKGROUND_BUDGET);
     let terminal_boundary = store::freshness_boundary(&state.repo, actor)
         .await
         .map_err(storage_error)?;
@@ -1521,15 +1594,10 @@ async fn snapshot(
                     | Question::StatusChecks(_)
                     | Question::Summary
             );
-        if !context.permits(Permission::ReadBackend) || !(required || collect_general) {
+        if !context.permits(Permission::ReadBackend) || !required {
             return Ok(None);
         }
-        let probe_deadline = if required {
-            deadline
-        } else {
-            background_deadline
-        };
-        tokio::time::timeout_at(probe_deadline, async {
+        tokio::time::timeout_at(deadline, async {
             loop {
                 if let Some(sample) = target
                     .observe(state, runtime.generation, health_boundary, true)
@@ -1544,6 +1612,9 @@ async fn snapshot(
         .map_err(|_| current_health_unavailable())?
     };
     let collect_job_log_tail = async {
+        if general {
+            return None;
+        }
         let source = runtime.job_log_source?;
         let (activity, _) = selected_activity.as_ref()?;
         if activity.status == "unknown" {
@@ -1561,25 +1632,20 @@ async fn snapshot(
         (!excerpts.is_empty()).then_some((source, observed_at, excerpts))
     };
     let collect_general_activity = async {
-        if !collect_general {
+        if !general || !matches!(intent, Question::Summary | Question::ActiveJob(_)) {
             return general_jobs::Readings::default();
         }
-        let required = matches!(intent, Question::Summary | Question::ActiveJob(_));
-        let job_deadline = if required {
-            deadline
-        } else {
-            background_deadline
-        };
-        general_jobs::collect(state, context, boundary, job_deadline).await
+        general_jobs::collect(state, context, boundary, deadline).await
     };
     // Independent observations share the admission deadline.
-    let (health, measurements, job_log_tail, mut general_activity) = tokio::join!(
+    let (health, measurements, job_log_tail, general_activity) = tokio::join!(
         health_probe,
         metrics::collect_snapshot(
             state,
             context,
             target.sampler.as_ref(),
             intent,
+            general,
             boundary,
             deadline
         ),
@@ -1635,7 +1701,6 @@ async fn snapshot(
     let mut guidance = None;
     let mut status_check_tally = None;
     let mut diagnose_search = false;
-    let mut overview_log = None;
     match intent {
         Question::Readiness(check) | Question::ReadinessExplanation(check) => {
             let explanation = matches!(intent, Question::ReadinessExplanation(_));
@@ -1658,7 +1723,9 @@ async fn snapshot(
                 let at = chrono::DateTime::from_timestamp_millis(sample.sampled_at_ms)
                     .ok_or_else(current_health_unavailable)?;
                 observed_state = readiness::comparison_state(fact);
-                guidance = readiness::guidance(fact);
+                if legacy {
+                    guidance = readiness::guidance(fact);
+                }
                 diagnose_search = explanation && check == ReadinessCheckId::ActorSearch;
                 push(
                     reference,
@@ -1725,7 +1792,10 @@ async fn snapshot(
             }
         }
         Question::Metric(_) | Question::HostResources | Question::JobsSummary => {
-            for (_, fact) in measurements {
+            for (_, mut fact) in measurements {
+                if general {
+                    fact.add_pressure();
+                }
                 let reference = ChatSourceReference::new(fact.kind, fact.id.into())
                     .map_err(|_| crate::bad())?;
                 push(
@@ -1798,44 +1868,22 @@ async fn snapshot(
         }
         Question::ActiveJob(query) => {
             if let Some(job) = matched_active_job(&general_activity, query) {
-                match query.read {
-                    question::ActiveJobRead::Status | question::ActiveJobRead::Progress => {
-                        let text = if query.read == question::ActiveJobRead::Progress
-                            && !job.has_progress
-                        {
-                            format!(
-                                "{} No verified progress has been recorded for this job.",
-                                job.text
-                            )
-                        } else {
-                            job.text.clone()
-                        };
-                        push(
-                            job.source.clone(),
-                            job.label.clone(),
-                            text,
-                            job.observed_at,
-                            None,
-                            false,
-                        );
-                    }
-                    question::ActiveJobRead::Logs => {
-                        if let Some(log) = general_activity
-                            .logs
-                            .iter()
-                            .find(|log| log.source == job.source)
-                        {
-                            push(
-                                log.source.clone(),
-                                job_log_label(&log.excerpt),
-                                log.excerpt.text.clone(),
-                                log.observed_at,
-                                None,
-                                false,
-                            );
-                        }
-                    }
-                }
+                let text = if query.read == question::ActiveJobRead::Progress && !job.has_progress {
+                    format!(
+                        "{} No verified progress has been recorded for this job.",
+                        job.text
+                    )
+                } else {
+                    job.text.clone()
+                };
+                push(
+                    job.source.clone(),
+                    job.label.clone(),
+                    text,
+                    job.observed_at,
+                    None,
+                    false,
+                );
             }
         }
         Question::ContextStatus(kind) | Question::ContextLogs(kind) => {
@@ -1923,7 +1971,9 @@ async fn snapshot(
         Question::ExplainSelected => {
             if let Some((source, fact, observed_at)) = selected_readiness {
                 observed_state = readiness::comparison_state(fact);
-                guidance = readiness::guidance(fact);
+                if legacy {
+                    guidance = readiness::guidance(fact);
+                }
                 diagnose_search = source.id == ReadinessCheckId::ActorSearch.as_str();
                 push(
                     source.clone(),
@@ -1948,7 +1998,8 @@ async fn snapshot(
                 // A separate readiness lookup can spend the job observation's
                 // freshness budget. An attachment already supplies its subject.
                 if let Some(check) = activity.check.filter(|_| {
-                    runtime.job_log_source.is_none()
+                    legacy
+                        && runtime.job_log_source.is_none()
                         && activity.status != "running"
                         && context.permits(Permission::ReadBackend)
                 }) {
@@ -1964,8 +2015,7 @@ async fn snapshot(
             }
         }
         Question::Summary if general => {
-            overview_log = general_activity.logs.first();
-            let mut jobs_limit = QA_MAX_FINDINGS - usize::from(overview_log.is_some());
+            let mut jobs_limit = QA_MAX_FINDINGS;
             if let Some(sample) = &health {
                 let registration = readiness::verified_registration();
                 if let Some(report) = readiness::status_check_summary(
@@ -1992,20 +2042,29 @@ async fn snapshot(
                     jobs_limit -= 1;
                 }
             }
-            if let Some(index) = overview_log.and_then(|log| {
-                general_activity
-                    .jobs
-                    .iter()
-                    .position(|job| job.source == log.source)
-            }) {
-                general_activity.jobs.swap(0, index);
+            if let Some((text, observed_at)) = metrics::host_overview(&measurements) {
+                let reference = ChatSourceReference::new(
+                    ChatSourceKind::HostMetric,
+                    "resource_pressure".into(),
+                )
+                .map_err(|_| crate::bad())?;
+                push(
+                    reference,
+                    "API host resource pressure".into(),
+                    text,
+                    observed_at,
+                    None,
+                    false,
+                );
+                jobs_limit -= 1;
             }
             let sampled = !general_activity.complete || general_activity.jobs.len() > jobs_limit;
             for (index, job) in general_activity.jobs.iter().take(jobs_limit).enumerate() {
+                let status = job.overview_text();
                 let text = if sampled && index == 0 {
-                    format!("Active job sample. {}", job.text)
+                    format!("Active job sample. {status}")
                 } else {
-                    job.text.clone()
+                    status
                 };
                 push(
                     job.source.clone(),
@@ -2073,7 +2132,7 @@ async fn snapshot(
         }
     }
     let related_observation =
-        if diagnose_search && context.permits(Permission::ReadWorkstationActivity) {
+        if legacy && diagnose_search && context.permits(Permission::ReadWorkstationActivity) {
             let related = triage::indexing_activity(
                 state,
                 context,
@@ -2104,8 +2163,8 @@ async fn snapshot(
         } else {
             None
         };
-    if runtime.contextual {
-        limit_contextual_evidence(&mut passages, &mut sources);
+    if runtime.contextual || general {
+        limit_visible_evidence(&mut passages, &mut sources);
     }
     let observation = if intent == Question::RunningJobList {
         None
@@ -2136,32 +2195,12 @@ async fn snapshot(
         }
     }
     if runtime.contextual {
-        limit_contextual_evidence(&mut passages, &mut sources);
+        limit_visible_evidence(&mut passages, &mut sources);
     }
     // Keep the lifecycle observation available for follow-ups. The tail is
     // supplemental evidence for the explicitly attached job alone.
     if let Some((source, observed_at, excerpts)) = job_log_tail {
-        append_job_log_evidence(
-            &mut passages,
-            &mut sources,
-            source,
-            observed_at,
-            excerpts,
-            JobLogEvidence::Supplemental,
-        );
-    }
-    if let Some(log) = overview_log {
-        append_job_log_evidence(
-            &mut passages,
-            &mut sources,
-            &log.source,
-            log.observed_at,
-            vec![QaJobLogExcerpt {
-                text: log.excerpt.text.clone(),
-                recorded_at: log.excerpt.recorded_at,
-            }],
-            JobLogEvidence::Required,
-        );
+        append_job_log_evidence(&mut passages, &mut sources, source, observed_at, excerpts);
     }
     let sampled_at_ms = match earliest {
         Some(observed_at) => observed_at,
@@ -2175,8 +2214,14 @@ async fn snapshot(
         !passages.is_empty(),
         context.permits(Permission::ReadBackend),
         runtime.contextual,
-        request.inbox_notifications.is_some()
-            || !question::refers_to_workstation(&request.question),
+        if legacy {
+            request.inbox_notifications.is_some()
+                || !question::refers_to_workstation(&request.question)
+        } else {
+            general
+                && request.inbox_notifications.is_some()
+                && is_inbox_notification_question(&request.question)
+        },
     );
     bind_observation_times(&mut passages, &sources);
     let question = runtime
@@ -2213,7 +2258,7 @@ async fn snapshot(
             conversation: store::ConversationState {
                 focus: runtime.focus.cloned(),
                 pending: runtime.pending.cloned(),
-                parser_status: Some(runtime.parser_status),
+                parser_status: runtime.parser_status,
                 guidance,
                 history_requested: false,
                 inbox_notifications: request.inbox_notifications.clone(),
@@ -2461,7 +2506,7 @@ async fn historical_snapshot(
             conversation: store::ConversationState {
                 focus: runtime.focus.cloned(),
                 pending: runtime.pending.cloned(),
-                parser_status: Some(runtime.parser_status),
+                parser_status: runtime.parser_status,
                 guidance,
                 history_requested: true,
                 inbox_notifications: None,
@@ -2489,7 +2534,7 @@ pub(crate) async fn latest_request(
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;
-    if let Some((turn, _)) = latest {
+    if let Some((turn, _)) = latest.filter(|(turn, _)| turn_matches_thread(turn)) {
         require_turn_evidence_permission(context, &turn)?;
         Ok(Some(turn))
     } else {
@@ -2671,6 +2716,14 @@ pub(crate) async fn events_request(
             return Err(crate::missing());
         };
         require_turn_evidence_permission(context, &turn)?;
+        if turn.thread.as_ref().is_some_and(|thread| {
+            events
+                .iter()
+                .filter_map(|event| event.finding.as_ref())
+                .any(|finding| !finding_matches_thread(thread, finding))
+        }) {
+            return Err(crate::missing());
+        }
         let gap = query.after > turn.cursor
             || events
                 .first()
@@ -2715,6 +2768,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stored_scoped_turns_cannot_publish_logs_or_cross_source_facts() {
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "test-job".into()).unwrap();
+        let check = ChatSourceReference::new(ChatSourceKind::Readiness, "gateway".into()).unwrap();
+        let finding = |reference, label: &str, text: &str| {
+            QaFinding::new(
+                reference,
+                label.into(),
+                text.into(),
+                0,
+                text.len() as u32,
+                "2026-11-27T22:09:45Z".into(),
+            )
+        };
+        let mut turn = QaTurn::queued("turn".into(), "request".into(), "What happened?".into());
+        turn.state = QaTurnState::Answered;
+        turn.thread = Some(QaThreadScope::General);
+        turn.findings = vec![finding(
+            job.clone(),
+            "Seed Actor Catalog",
+            "Seed Actor Catalog is running.",
+        )];
+        assert!(turn_matches_thread(&turn));
+        let log = finding(
+            job.clone(),
+            "Job log recorded 2026-11-27T22:09:45Z",
+            "Job log entry (info): Started",
+        );
+        turn.findings.push(log.clone());
+        assert!(!turn_matches_thread(&turn));
+
+        turn.thread = Some(QaThreadScope::Source { source: job });
+        assert!(turn_matches_thread(&turn));
+        turn.findings
+            .push(finding(check, "Gateway", "Gateway is ready."));
+        assert!(!turn_matches_thread(&turn));
+        turn.findings.clear();
+        turn.reply = Some("An unrelated answer.".into());
+        assert!(!turn_matches_thread(&turn));
+        turn.reply = Some(QaClarification::Subject.text().into());
+        assert!(turn_matches_thread(&turn));
+
+        turn.thread = None;
+        turn.findings.push(log);
+        assert!(turn_matches_thread(&turn));
+    }
+
+    #[test]
     fn general_active_job_matching_requires_a_complete_scope_and_one_result() {
         let observed_at: chrono::DateTime<chrono::Utc> = "2026-11-27T22:09:45Z".parse().unwrap();
         let job = |id: &str, operation: &str, state: &str| general_jobs::ActiveJob {
@@ -2733,7 +2833,6 @@ mod tests {
             ],
             observed_at: Some(observed_at),
             complete: true,
-            ..general_jobs::Readings::default()
         };
         let active = question::active_job_query("Show my current job progress").unwrap();
         let running = question::active_job_query("How far along is the running job?").unwrap();
@@ -2772,7 +2871,6 @@ mod tests {
                 text: "Job log entry (info): Worker started.".into(),
                 recorded_at: Some(chrono::DateTime::parse_from_rfc3339(recorded_at).unwrap()),
             }],
-            JobLogEvidence::Supplemental,
         );
         bind_observation_times(&mut passages, &sources);
 

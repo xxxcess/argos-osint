@@ -264,13 +264,18 @@ impl Inbox {
         self.items.iter().filter(|item| !item.read).count()
     }
 
-    pub(crate) fn assistant_notifications(&self) -> Vec<QaInboxNotificationGroup> {
+    pub(crate) fn assistant_notifications(
+        &self,
+        include_job_activity: bool,
+    ) -> Vec<QaInboxNotificationGroup> {
         use QaInboxNotificationSeverity::{Critical, Informational, Warning};
         use QaInboxNotificationTopic::{Connection, Jobs, Readiness};
 
         let mut groups = BTreeMap::new();
         for item in self.items.iter().filter(|item| {
-            !item.private_job && (item.job_notice.is_none() || item.current_job_visibility)
+            !item.private_job
+                && (include_job_activity || !matches!(&item.topic, Topic::Job(_)))
+                && (item.job_notice.is_none() || item.current_job_visibility)
         }) {
             let topic = match &item.topic {
                 Topic::Connection => Connection,
@@ -2503,7 +2508,7 @@ mod tests {
             item.read = read;
             item.private_job = private;
         }
-        let groups = inbox.assistant_notifications();
+        let groups = inbox.assistant_notifications(true);
         assert_eq!(
             groups,
             [
@@ -2518,6 +2523,19 @@ mod tests {
             ]
         );
         let serialized = serde_json::to_string(&groups).unwrap();
+        assert_eq!(
+            inbox.assistant_notifications(false),
+            [
+                groups[0],
+                groups[1],
+                QaInboxNotificationGroup::new(
+                    Readiness(ReadinessCheckId::Registration),
+                    Informational,
+                    1,
+                    1,
+                ),
+            ]
+        );
         for private_value in ["private-1", "shared-1", "Private", "Untrusted"] {
             assert!(!serialized.contains(private_value));
         }

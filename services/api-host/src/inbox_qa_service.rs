@@ -11,6 +11,7 @@ use argos_osint_api::inbox_qa::decision;
 use argos_osint_api::inbox_qa::validated_summary_finding;
 use argos_osint_api::inbox_qa::CancellationToken;
 use argos_osint_api::inbox_qa::QaRuntimeAvailability;
+use argos_osint_core::storage::inbox_qa::StartedTurn;
 use argos_osint_core::storage::inbox_qa::{self as store, FrozenEvidence, POOL};
 use argos_osint_core::storage::job_dispatch::{
     self, DeliveryClaim, DeliveryFinish, DeliveryLease, DeliveryOutcome, Envelope,
@@ -21,6 +22,7 @@ use chrono::Utc;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
+use fleetworks_contracts::chat::QaThreadScope;
 use fleetworks_contracts::chat::{
     QaAvailabilityReason, QaFinding, QaStartupStage, QaTurnLimitation, QaTurnState,
 };
@@ -633,8 +635,8 @@ impl Executor {
             }
             DeliveryClaim::Claimed(lease) => lease,
         };
-        let mut evidence = match timeout(AUTH_TIMEOUT, store::start(&self.repo, &lease)).await {
-            Ok(Ok(Some(evidence))) => evidence,
+        let mut turn = match timeout(AUTH_TIMEOUT, store::start(&self.repo, &lease)).await {
+            Ok(Ok(Some(turn))) => turn,
             Ok(Ok(None)) => {
                 tracing::debug!(
                     qa_turn_stage = "start_fenced",
@@ -666,20 +668,27 @@ impl Executor {
             }
         };
         let now_ms = Utc::now().timestamp_millis();
-        let budget = inference_budget(&evidence, now_ms);
+        let budget = inference_budget(&turn.evidence, now_ms);
         tracing::debug!(
             qa_turn_stage = "planning_budget",
-            evidence_age_ms = now_ms.saturating_sub(evidence.sampled_at_ms),
+            evidence_age_ms = now_ms.saturating_sub(turn.evidence.sampled_at_ms),
             inference_budget_ms = budget.as_millis() as u64,
             "Inbox QA turn has a bounded inference budget"
         );
         let deadline = Instant::now() + budget;
         let prepared = self
-            .prepare(&mut evidence, &lease, &delivery, permit, stop, deadline)
+            .prepare(
+                &mut turn.evidence,
+                &lease,
+                &delivery,
+                permit,
+                stop,
+                deadline,
+            )
             .await;
         let (result, worker_ready) = match prepared {
             RunResult::More => (
-                self.infer(&evidence, &lease, &delivery, permit, stop, deadline)
+                self.infer(&turn, &lease, &delivery, permit, stop, deadline)
                     .await,
                 false,
             ),
@@ -799,13 +808,14 @@ impl Executor {
 
     async fn infer(
         &self,
-        evidence: &FrozenEvidence,
+        turn: &StartedTurn,
         lease: &DeliveryLease,
         delivery: &Received,
         permit: &mut ResidentPermit,
         stop: &CancellationToken,
         deadline: Instant,
     ) -> RunResult {
+        let evidence = &turn.evidence;
         // Only this executor can replace the generator while it owns the delivery lease.
         if stop.is_cancelled() {
             return RunResult::Stopped;
@@ -821,6 +831,7 @@ impl Executor {
         }
         let mut publication = Publication::new(model_target);
         publication.history_available = self.history_available;
+        publication.thread.clone_from(&turn.thread);
         let started = Instant::now();
         let (sender, mut receiver) = mpsc::channel(WORKER_EVENT_BUFFER);
         let cancel = CancellationToken::new();
@@ -1392,6 +1403,7 @@ struct Publication {
     cited: BTreeMap<String, QaFinding>,
     published_findings: BTreeSet<String>,
     history_available: bool,
+    thread: Option<QaThreadScope>,
 }
 
 impl Publication {
@@ -1402,6 +1414,7 @@ impl Publication {
             cited: BTreeMap::new(),
             published_findings: BTreeSet::new(),
             history_available: false,
+            thread: None,
         }
     }
 
@@ -1586,9 +1599,14 @@ impl Publication {
             }
             _ => return Err(anyhow!("unsupported Inbox QA event")),
         };
-        let next_routes = reply
-            .as_deref()
-            .and_then(|reply| decision::next_routes(evidence, reply, self.history_available));
+        let next_routes = reply.as_deref().and_then(|reply| {
+            decision::next_routes(
+                evidence,
+                reply,
+                self.history_available,
+                self.thread.as_ref(),
+            )
+        });
         let result = store::ModelResult {
             context,
             reply,

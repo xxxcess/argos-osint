@@ -68,14 +68,9 @@ fn supported_anchor(source: &ChatSourceReference) -> bool {
 pub(super) fn validate_binding(request: &QaTurnRequest) -> Result<(), TxError> {
     match request.thread.as_ref() {
         None => Ok(()),
-        Some(QaThreadScope::General)
-            if request.source.is_none() || request.next_route.is_some() =>
-        {
-            Ok(())
-        }
+        Some(QaThreadScope::General) if request.source.is_none() => Ok(()),
         Some(QaThreadScope::Source { source })
-            if supported_anchor(source)
-                && (request.source.as_ref() == Some(source) || request.next_route.is_some()) =>
+            if supported_anchor(source) && request.source.as_ref() == Some(source) =>
         {
             Ok(())
         }

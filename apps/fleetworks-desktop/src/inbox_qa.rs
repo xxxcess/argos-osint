@@ -19,6 +19,7 @@ use fleetworks_contracts::chat::QaCancelRequest;
 use fleetworks_contracts::chat::QaEventPage;
 use fleetworks_contracts::chat::QaEventQuery;
 use fleetworks_contracts::chat::QaFinding;
+use fleetworks_contracts::chat::QaInboxNotificationGroup;
 use fleetworks_contracts::chat::QaNextRoute;
 use fleetworks_contracts::chat::QaPhase;
 use fleetworks_contracts::chat::QaSettings;
@@ -45,6 +46,7 @@ use fleetworks_contracts::context::MutationContext;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::qa_worker::QaContextUsage;
+use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
 use fleetworks_workstation::native::BackendKind;
@@ -92,6 +94,8 @@ const QUESTION_ROW: &str = "inbox-qa-question-row";
 const SHORTCUT_REQUEST_ID_PREFIX: &str = "goto-thread-";
 const ANSWER_ROW: &str = "inbox-qa-live-answer";
 const COMPOSER: &str = "inbox-qa-composer";
+const STARTER_QUESTIONS: &str = "inbox-qa-starter-questions";
+const NOTIFICATIONS_QUESTION: &str = "How many unread notifications are in my Inbox?";
 const SOURCES_TOGGLE: &str = "inbox-qa-sources-toggle";
 const SOURCES_CAPTION: &str = "inbox-qa-sources-caption";
 const SOURCES_CONTENT: &str = "inbox-qa-sources";
@@ -1409,13 +1413,21 @@ impl State {
     }
 
     pub(crate) fn can_start_inbox_explanation(&self) -> bool {
-        self.supports_workstation_triage()
+        self.inbox_available()
+            && self.supports_workstation_triage()
             && self.inbox_qa_visible()
             && self.permission(Permission::SubmitInteractive)
             && (self.supports_inbox_threads()
-                || (self.inbox_generator_ready()
+                || (self.inbox_qa.selected_thread().is_none()
+                    && self.inbox_generator_ready()
                     && self.inbox_qa.pending.is_none()
                     && self.inbox_qa.active().is_none()))
+    }
+
+    fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
+        matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
+            && self.permits_chat_source(source)
+            && (source.kind != ChatSourceKind::Job || !self.triage_job_is_shared(&source.id))
     }
 
     pub(crate) fn explain_inbox_source(
@@ -1426,7 +1438,7 @@ impl State {
         tx: &mut Tx,
     ) {
         if !self.can_start_inbox_explanation()
-            || !matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
+            || !self.can_ask_about_inbox_source(source)
             || self.inbox_qa.queued_explanation.as_ref() == Some(source)
         {
             return;
@@ -1632,9 +1644,7 @@ impl State {
         };
         let original = std::mem::replace(&mut recovery.request.request_id, request_id);
         recovery.request.context = MutationContext::new(context);
-        if recovery.request.inbox_notifications.is_some() {
-            recovery.request.inbox_notifications = Some(self.inbox.assistant_notifications());
-        }
+        recovery.request.inbox_notifications = self.inbox_notification_context(&recovery.request);
         if self.submit_inbox_request(recovery.request.clone(), SubmissionOrigin::Recovery, tx) {
             self.inbox_qa
                 .record_recovery(original, RecoveryOutcome::Retried);
@@ -2070,8 +2080,139 @@ impl State {
         self.submit_inbox_request(request, SubmissionOrigin::Composer, tx);
     }
 
-    fn submit_next_route(&mut self, turn_id: &str, route_id: &str, tx: &mut Tx) {
-        if !self.inbox.open || !self.can_send_inbox_qa() {
+    fn next_route_matches_thread(&self, route: &QaNextRoute) -> bool {
+        self.inbox_qa
+            .selected_thread()
+            .and_then(QaThreadScope::source)
+            .is_none_or(|source| route.source.as_ref() == Some(source))
+    }
+
+    fn next_route_fills_composer(&self, route: &QaNextRoute) -> bool {
+        match self.inbox_qa.selected_thread() {
+            Some(scope) => scope == &QaThreadScope::General,
+            None => route.source.is_none() && self.inbox_qa.source.is_none(),
+        }
+    }
+
+    fn can_prefill_inbox_composer(&self) -> bool {
+        !self.inbox_qa.draft.is_composing() && self.inbox_qa.draft.text.trim().is_empty()
+    }
+
+    fn prefill_inbox_composer(&mut self, prompt: String, tx: &mut Tx) {
+        self.inbox_qa.draft = TextEdit::new(prompt);
+        self.inbox_qa.status = None;
+        tx.focus(COMPOSER, tx.by_keys() || tx.focus_visible());
+    }
+
+    fn empty_general_thread(&self) -> bool {
+        self.supports_inbox_threads()
+            && !self.inbox_threads_open()
+            && self.inbox_qa.selected_thread() == Some(&QaThreadScope::General)
+            && self.inbox_qa.source.is_none()
+            && !self.inbox_qa.resume
+            && self.inbox_qa.active().is_none()
+            && self.inbox_qa.pending.is_none()
+            && self.displayed_inbox_qa_turn().is_none()
+    }
+
+    fn inbox_starter_questions(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let can_read_backend = self.permission(Permission::ReadBackend);
+        let can_read_jobs = self.permission(Permission::ReadWorkstationActivity);
+        let unresolved_checks = can_read_backend
+            && crate::startup_checks::scoped_readiness(self).is_some_and(|readiness| {
+                readiness.checks.iter().any(|check| {
+                    check.state != ReadinessState::Ready
+                        && self.readiness_check_applies(check)
+                        && self.readiness_check_fresh(check)
+                })
+            });
+        let unread_notifications = self
+            .inbox_notification_groups()
+            .is_some_and(|groups| groups.iter().any(|group| group.unread > 0));
+        let active_jobs = can_read_jobs
+            && self
+                .scoped_jobs
+                .iter_rows()
+                .any(|job| crate::backend::job_is_active(&job.state));
+        let pressure = self
+            .host_resource_readings()
+            .map(|reading| reading.pressure().0);
+        let resource_usage =
+            can_read_backend && pressure.iter().any(|tone| *tone != StatusTone::Neutral);
+        let resource_pressure = resource_usage
+            && pressure
+                .iter()
+                .any(|tone| matches!(tone, StatusTone::Warn | StatusTone::Err));
+        let jobs_only = can_read_jobs && !can_read_backend;
+        [
+            (
+                "notifications",
+                NOTIFICATIONS_QUESTION,
+                unread_notifications,
+            ),
+            (
+                "unresolved-checks",
+                "Which status checks are unresolved?",
+                unresolved_checks,
+            ),
+            ("jobs", "What is the current job activity?", active_jobs),
+            (
+                "resources",
+                "What is our resource usage?",
+                resource_pressure,
+            ),
+            (
+                "status",
+                "What is the current workstation status?",
+                can_read_backend,
+            ),
+            (
+                "catalog",
+                "Does the catalog need seeding?",
+                can_read_backend,
+            ),
+            (
+                "resources",
+                "What is our resource usage?",
+                resource_usage && !resource_pressure,
+            ),
+            (
+                "status-checks",
+                "Show me the workstation status checks.",
+                can_read_backend && !unresolved_checks && !resource_usage,
+            ),
+            (
+                "jobs",
+                "What is the current job activity?",
+                jobs_only && !active_jobs,
+            ),
+            ("running-jobs", "What jobs are running?", jobs_only),
+            (
+                "queued-jobs",
+                "How many jobs are queued on this workstation?",
+                jobs_only,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(key, prompt, relevant)| relevant.then_some((key, prompt)))
+        .take(5)
+    }
+
+    fn can_activate_next_route(&self, route: &QaNextRoute) -> bool {
+        self.can_send_inbox_qa()
+            && self.next_route_matches_thread(route)
+            && if self.next_route_fills_composer(route) {
+                self.can_prefill_inbox_composer()
+            } else {
+                route
+                    .source
+                    .as_ref()
+                    .is_none_or(|source| self.can_ask_about_inbox_source(source))
+            }
+    }
+
+    fn activate_next_route(&mut self, turn_id: &str, route_id: &str, tx: &mut Tx) {
+        if !self.inbox.open {
             return;
         }
         let Some(route) = self
@@ -2079,9 +2220,15 @@ impl State {
             .filter(|turn| turn.turn_id == turn_id)
             .and_then(|turn| turn.next_routes.as_ref())
             .and_then(|routes| routes.iter().find(|route| route.id == route_id))
+            .filter(|route| self.can_activate_next_route(route))
         else {
             return;
         };
+        if self.next_route_fills_composer(route) {
+            let prompt = route.prompt.clone();
+            self.prefill_inbox_composer(prompt, tx);
+            return;
+        }
         let Some(context) = self.registration.context.as_ref() else {
             return;
         };
@@ -2129,9 +2276,7 @@ impl State {
                 && !self.inbox.transcript_collapsed
                 && !self.inbox_threads_open()
                 && self.can_start_inbox_explanation()
-                && self.permits_chat_source(reference)
-                && (reference.kind != ChatSourceKind::Job
-                    || !self.triage_job_is_shared(&reference.id))
+                && self.can_ask_about_inbox_source(reference)
                 && qa
                     .selected_thread()
                     .is_none_or(|scope| scope.source() == Some(reference))
@@ -2192,30 +2337,52 @@ impl State {
             question.to_owned(),
             source.map(|source| source.reference.clone()),
         )?;
-        let has_feature = |name: &str| {
-            self.connection
-                .capabilities
-                .as_ref()
-                .is_some_and(|caps| caps.features.iter().any(|feature| feature == name))
-        };
         let request = if source.is_some_and(|source| {
             source.reference.kind == ChatSourceKind::Job
                 && matches!(
                     source.origin,
                     SourceOrigin::Explain(ExplainOrigin::Notification)
                 )
-        }) && has_feature(QA_JOB_NOTIFICATION_LOGS_FEATURE)
+        }) && self.inbox_qa_supports(QA_JOB_NOTIFICATION_LOGS_FEATURE)
         {
             request.with_job_notification()
-        } else if source.is_none()
-            && is_inbox_notification_question(question)
-            && has_feature(QA_INBOX_NOTIFICATIONS_FEATURE)
-        {
-            request.with_inbox_notifications(self.inbox.assistant_notifications())
         } else {
             Ok(request)
         }?;
-        self.with_inbox_thread(request)
+        let request = self.with_inbox_thread(request)?;
+        match self.inbox_notification_context(&request) {
+            Some(groups) => request.with_inbox_notifications(groups),
+            None => Ok(request),
+        }
+    }
+
+    fn inbox_qa_supports(&self, name: &str) -> bool {
+        self.connection
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.features.iter().any(|feature| feature == name))
+    }
+
+    fn inbox_notification_context(
+        &self,
+        request: &QaTurnRequest,
+    ) -> Option<Vec<QaInboxNotificationGroup>> {
+        if request.source.is_some()
+            || request.next_route.is_some()
+            || !is_inbox_notification_question(&request.question)
+        {
+            return None;
+        }
+        self.inbox_notification_groups()
+    }
+
+    fn inbox_notification_groups(&self) -> Option<Vec<QaInboxNotificationGroup>> {
+        (self.permission(Permission::ReadBackend)
+            && self.inbox_qa_supports(QA_INBOX_NOTIFICATIONS_FEATURE))
+        .then(|| {
+            self.inbox
+                .assistant_notifications(self.permission(Permission::ReadWorkstationActivity))
+        })
     }
 
     fn with_inbox_thread(&self, request: QaTurnRequest) -> Result<QaTurnRequest, ChatInputError> {
@@ -3001,13 +3168,31 @@ fn next_route_link(
 ) -> El {
     let turn_id = turn_id.to_owned();
     let route_id = route.id.clone();
-    let submit = move |state: &mut State, tx: &mut Tx| {
-        state.submit_next_route(&turn_id, &route_id, tx);
+    let activate = move |state: &mut State, tx: &mut Tx| {
+        state.activate_next_route(&turn_id, &route_id, tx);
     };
+    question_link(
+        format!("inbox-qa-next-{index}"),
+        &route.prompt,
+        enabled,
+        activate,
+        kit,
+        preferences,
+    )
+}
+
+fn question_link(
+    key: String,
+    prompt: &str,
+    enabled: bool,
+    activate: impl Fn(&mut State, &mut Tx) + Clone + 'static,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
     let link = rune::row()
-        .key(format!("inbox-qa-next-{index}"))
+        .key(key)
         .role("link")
-        .label(route.prompt.clone())
+        .label(prompt)
         .focusable(true)
         .disabled(!enabled)
         .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
@@ -3017,18 +3202,18 @@ fn next_route_link(
         .w_full()
         .px(8.0)
         .py(5.0)
-        .on_press_tx(submit.clone())
+        .on_press_tx(activate.clone())
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != Default::default() {
                 return false;
             }
             if !tx.key_repeat() {
-                submit(state, tx);
+                activate(state, tx);
             }
             true
         })
         .child(
-            rune::text(route.prompt.as_str())
+            rune::text(prompt)
                 .font(kit.ty.small_medium)
                 .color(if enabled {
                     kit.c.text_accent
@@ -3043,10 +3228,57 @@ fn next_route_link(
     material::glass_panel(link, preferences)
 }
 
+fn starter_questions(
+    state: &State,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    min_height: f32,
+) -> Option<El> {
+    if !state.empty_general_thread() {
+        return None;
+    }
+    let enabled = state.can_send_inbox_qa() && state.can_prefill_inbox_composer();
+    Some(
+        rune::col()
+            .key(STARTER_QUESTIONS)
+            .role("group")
+            .label("Suggested questions")
+            .w_full()
+            .min_w(0.0)
+            .min_h(min_height)
+            .justify_center()
+            .gap(4.0)
+            .children(state.inbox_starter_questions().map(|(key, prompt)| {
+                question_link(
+                    format!("inbox-qa-starter-{key}"),
+                    prompt,
+                    enabled,
+                    move |state: &mut State, tx| {
+                        if state.inbox.open
+                            && state.empty_general_thread()
+                            && state.can_send_inbox_qa()
+                            && state.can_prefill_inbox_composer()
+                        {
+                            state.prefill_inbox_composer(prompt.to_owned(), tx);
+                        }
+                    },
+                    kit,
+                    preferences,
+                )
+            })),
+    )
+}
+
 fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
     let turn = state.next_route_turn()?;
     let routes = turn.next_routes.as_ref()?;
-    let enabled = state.can_send_inbox_qa();
+    let routes = routes
+        .iter()
+        .enumerate()
+        .filter(|(_, route)| state.next_route_matches_thread(route));
+    if routes.clone().next().is_none() {
+        return None;
+    }
     Some(
         rune::row()
             .key("inbox-qa-next-routes")
@@ -3063,11 +3295,22 @@ fn next_routes(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option
                     .pt(5.0)
                     .a11y_hidden(),
             )
-            .child(rune::col().min_w(0.0).grow(1.0).gap(4.0).children(
-                routes.iter().enumerate().map(|(index, route)| {
-                    next_route_link(&turn.turn_id, route, index, enabled, kit, preferences)
-                }),
-            )),
+            .child(
+                rune::col()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .gap(4.0)
+                    .children(routes.map(|(index, route)| {
+                        next_route_link(
+                            &turn.turn_id,
+                            route,
+                            index,
+                            state.can_activate_next_route(route),
+                            kit,
+                            preferences,
+                        )
+                    })),
+            ),
     )
 }
 
@@ -3516,7 +3759,7 @@ fn conversation(
                 [turn.accepted_at, turn.completed_at],
             )
         } else {
-            return None;
+            return starter_questions(state, kit, preferences, min_height);
         };
     let show_question =
         !question.trim().is_empty() && !request_id.starts_with(SHORTCUT_REQUEST_ID_PREFIX);
@@ -4365,6 +4608,7 @@ mod tests {
     use fleetworks_contracts::chat::QaGeneratorPreference;
     use fleetworks_contracts::chat::QaGeneratorSettings;
     use fleetworks_contracts::chat::QaModelTarget;
+    use fleetworks_contracts::chat::QaThread;
     use fleetworks_contracts::chat::QaTurnNotice;
     use rune::Env;
     use rune::Ime;
@@ -4835,6 +5079,118 @@ mod tests {
         }
     }
 
+    #[test]
+    fn general_next_prefills_editable_text_without_a_signed_submission() {
+        const LINK: &str = "inbox-qa-next-0";
+        const EXISTING_DRAFT: &str = "My original question";
+        const EDIT: &str = " Keep it brief.";
+        let mut answer = next_route_fixture();
+        answer.thread = Some(QaThreadScope::General);
+        // Old General history can still include a signed route with an attached source.
+        let route = &mut answer.next_routes.as_mut().unwrap()[0];
+        route.prompt = NOTIFICATIONS_QUESTION.into();
+        let mut runtime = qa_drawer((640.0, 480.0), Some(answer.clone()));
+        runtime.update(move |state, _| {
+            state.seed_inbox_threads_fixture(Vec::new(), vec![answer], QaThreadScope::General);
+            state
+                .inbox_qa
+                .settings
+                .as_mut()
+                .unwrap()
+                .supports_next_routes = true;
+            state.inbox_qa.draft = TextEdit::new(EXISTING_DRAFT);
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .push(QA_INBOX_NOTIFICATIONS_FEATURE.into());
+        });
+        runtime.frame(0.75);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(LINK) && !element.focusable && element.role == "link"
+        }));
+        assert_eq!(runtime.state.inbox_qa.draft.text, EXISTING_DRAFT);
+
+        runtime.update(|state, _| state.inbox_qa.draft = TextEdit::new(""));
+        press_question_link(&mut runtime, LINK, 1.0);
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(COMPOSER) && element.focused && element.focus_visible
+        }));
+
+        runtime.key(KeyEvent {
+            key: Key::Text(EDIT.into()),
+            mods: Mods::default(),
+        });
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.5);
+        let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_eq!(request.question, format!("{NOTIFICATIONS_QUESTION}{EDIT}"));
+        assert_eq!(request.thread, Some(QaThreadScope::General));
+        assert!(request.source.is_none());
+        assert!(request.next_route.is_none());
+        assert!(request
+            .inbox_notifications
+            .as_ref()
+            .is_some_and(|groups| !groups.is_empty()));
+    }
+
+    #[test]
+    fn source_next_only_submits_the_current_threads_source() {
+        const LINK: &str = "inbox-qa-next-0";
+        let mut answer = next_route_fixture();
+        let route = answer.next_routes.as_ref().unwrap()[0].clone();
+        let attached = route.source.unwrap();
+        let scope = QaThreadScope::Source {
+            source: attached.clone(),
+        };
+        answer.thread = Some(scope.clone());
+        let entry = QaThread::new(scope.clone(), "Actor search".into(), 1);
+        let mut runtime = qa_drawer((1280.0, 800.0), Some(answer.clone()));
+        runtime.update(|state, _| {
+            state.seed_inbox_threads_fixture(vec![entry], vec![answer.clone()], scope.clone());
+            state
+                .inbox_qa
+                .settings
+                .as_mut()
+                .unwrap()
+                .supports_next_routes = true;
+        });
+        runtime.frame(0.75);
+        assert!(runtime.find(LINK).is_some());
+        assert!(runtime.find("inbox-qa-next-1").is_none());
+        press_question_link(&mut runtime, LINK, 1.0);
+        let pending = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_eq!(pending.question, route.prompt);
+        assert_eq!(pending.thread.as_ref(), Some(&scope));
+        assert_eq!(pending.source.as_ref(), Some(&attached));
+        let selection = pending.next_route.as_ref().unwrap();
+        assert_eq!(selection.turn_id, answer.turn_id);
+        assert_eq!(selection.route_id, route.id);
+    }
+
+    fn press_question_link(runtime: &mut Runtime<State>, key: &'static str, now: f64) {
+        runtime.update(|_, tx| {
+            tx.scroll_into_view(key);
+            tx.focus(key, true);
+        });
+        runtime.frame(now);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(key) && element.focused && element.role == "link"
+        }));
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(now + 0.25);
+    }
+
     fn accessibility_nodes_with_key(node: &serde_json::Value, key: &str) -> usize {
         usize::from(node["key"] == key)
             + node["children"]
@@ -4902,6 +5258,96 @@ mod tests {
             let rendered = runtime.accessibility_json().to_string();
             assert!(rendered.contains("Assistant message") && rendered.contains(FINDING));
         }
+    }
+
+    #[test]
+    fn general_starters_prioritize_scoped_context_and_only_fill_the_composer() {
+        use crate::workstation_dashboard::HostMetrics;
+
+        const NOTICES: &str = "inbox-qa-starter-notifications";
+        const RESOURCES: &str = "inbox-qa-starter-resources";
+        const STATUS_CHECKS: &str = "inbox-qa-starter-status-checks";
+        let mut runtime = qa_drawer((640.0, 480.0), None);
+        let starter_keys = |runtime: &Runtime<State>| {
+            runtime
+                .elements()
+                .iter()
+                .filter(|el| el.role == "link")
+                .filter_map(|el| el.key.as_ref())
+                .filter(|key| key.starts_with("inbox-qa-starter-"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        runtime.update(|state, _| {
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+        });
+        runtime.frame(0.75);
+        assert!(runtime.find(STARTER_QUESTIONS).is_some());
+        assert_eq!(starter_keys(&runtime).len(), 3);
+        assert!(runtime.find(STATUS_CHECKS).is_some());
+        assert!(runtime.find(NOTICES).is_none());
+
+        runtime.update(|state, _| {
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .push(QA_INBOX_NOTIFICATIONS_FEATURE.into());
+            state.apply_host_metrics(Ok(HostMetrics {
+                memory_percent: Some(92.0),
+                ..HostMetrics::default()
+            }));
+        });
+        runtime.frame(1.0);
+        let keys = starter_keys(&runtime);
+        assert_eq!(
+            keys,
+            [
+                NOTICES,
+                RESOURCES,
+                "inbox-qa-starter-status",
+                "inbox-qa-starter-catalog"
+            ]
+        );
+        assert!(runtime.find(REPLY).is_none());
+        press_question_link(&mut runtime, NOTICES, 1.25);
+        assert_eq!(runtime.state.inbox_qa.draft.text, NOTIFICATIONS_QUESTION);
+        assert!(runtime.state.inbox_qa.pending.is_none());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|el| { el.key.as_deref() == Some(COMPOSER) && el.focused && el.focus_visible }));
+
+        runtime.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.75);
+        assert!(runtime.state.inbox_qa.pending.is_some());
+        assert!(runtime.find(STARTER_QUESTIONS).is_none());
+
+        let mut answer = turn(QaTurnState::Answered, 3);
+        answer.thread = Some(QaThreadScope::General);
+        runtime.update(|state, _| {
+            state.inbox_qa.pending = None;
+            state.inbox_qa.adopt(Some(answer));
+        });
+        runtime.frame(2.0);
+        assert!(runtime.find(REPLY).is_some());
+        assert!(runtime.find(STARTER_QUESTIONS).is_none());
+
+        let scope = QaThreadScope::Source {
+            source: ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into())
+                .unwrap(),
+        };
+        runtime.update(|state, _| {
+            let entry = QaThread::new(scope.clone(), "Actor search".into(), 1);
+            state.seed_inbox_threads_fixture(vec![entry], Vec::new(), scope);
+        });
+        runtime.frame(2.25);
+        assert!(runtime.find(STARTER_QUESTIONS).is_none());
     }
 
     #[test]
@@ -7907,6 +8353,7 @@ mod tests {
             assert_eq!(scoped.thread.as_ref(), Some(&scope));
             assert_eq!(scoped.source.as_ref(), Some(&source));
             assert!(!scoped.job_notification);
+            assert!(runtime.find(QUESTION_ROW).is_none());
         }
     }
 

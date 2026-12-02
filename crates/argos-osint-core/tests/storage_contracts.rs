@@ -670,7 +670,7 @@ async fn qa_selected_generator_seals_all_findings_atomically_under_the_live_leas
     .unwrap();
     let (request, lease) =
         start_qa_fixture(&repo, &actor, &context, enabled, "generated-batch").await;
-    let evidence = qa::start(&repo, &lease).await.unwrap().unwrap();
+    let evidence = qa::start(&repo, &lease).await.unwrap().unwrap().evidence;
     use fleetworks_contracts::chat::QaNextRoute;
     use fleetworks_contracts::chat::QaThinkingTrace;
     use fleetworks_contracts::chat::QaTurnRequest;
@@ -1208,7 +1208,12 @@ async fn qa_saved_thread_outlives_live_inference_and_keeps_next_scoped() {
             Some(gateway.clone()),
         )
         .unwrap(),
-        QaNextRoute::new("gateway-help".into(), "What can I do now?".into(), None).unwrap(),
+        QaNextRoute::new(
+            "gateway-explain".into(),
+            "What happened with this readiness check?".into(),
+            Some(gateway.clone()),
+        )
+        .unwrap(),
     ];
     let target = QaModelTarget::Gpt2Small;
     assert!(qa::publish_findings_and_complete(
@@ -1236,7 +1241,9 @@ async fn qa_saved_thread_outlives_live_inference_and_keeps_next_scoped() {
     .unwrap();
     let exact = next.clone().with_thread(selected.scope.clone()).unwrap();
     qa::verify_next_route(&repo, &actor, &exact).await.unwrap();
-    let wrong = next.with_thread(QaThreadScope::General).unwrap();
+    let mut wrong = next;
+    wrong.source = None;
+    let wrong = wrong.with_thread(QaThreadScope::General).unwrap();
     assert!(matches!(
         qa::verify_next_route(&repo, &actor, &wrong).await,
         Err(TxError::Abort(reason)) if reason == "inbox_qa:missing"

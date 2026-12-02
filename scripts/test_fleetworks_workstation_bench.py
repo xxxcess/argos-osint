@@ -99,6 +99,28 @@ class WorkstationBenchTests(unittest.TestCase):
         self.assertTrue(bench.factual_errors(turn, "follow_up", {}, prior))
         self.assertEqual(bench.factual_errors(turn, "comparison", {}, prior), [])
 
+    def test_explicit_general_matches_each_pressure_band_to_its_cited_measurement(self):
+        findings = []
+        for key, label, value, band in (
+            ("cpu", "API host CPU usage", 354, "normal"),
+            ("memory", "API host memory usage", 897, "elevated"),
+            ("disk", "API host storage volume usage", 953, "critical"),
+        ):
+            text = f"The {label} is {value / 10:.1f}% ({band} pressure)."
+            findings.append({
+                "source": {"kind": "host_metric", "id": key},
+                "text": text, "label": label, "start": 0, "end": len(text),
+                "observed_at": "2026-11-25T18:00:00Z",
+                "measurement": {"unit": "percent_tenths", "value": value, "subject": label},
+            })
+
+        turn = {"state": "answered", "findings": findings, "thread": {"kind": "general"}}
+        self.assertEqual(bench.factual_errors(turn, "resources", {}, None), [])
+        wrong_pressure = findings[2]["text"].replace("critical", "elevated")
+        findings[2] = {**findings[2], "text": wrong_pressure, "end": len(wrong_pressure)}
+        self.assertIn("resource percentage or source disagrees with the frozen measurement",
+                      bench.factual_errors(turn, "resources", {}, None))
+
     def test_reattached_job_progress_rejects_prior_job_evidence(self):
         text = "Actor catalog seed job is paused. Recorded progress is 1 of 3 actor rows processed (33%)."
         current = {"source": {"kind": "job", "id": "second-seed"}, "text": text,

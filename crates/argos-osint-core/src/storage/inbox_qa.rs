@@ -598,6 +598,53 @@ struct Exchange {
 }
 
 impl Exchange {
+    fn evidence_matches_thread(&self) -> bool {
+        let (Some(thread), Some(evidence)) = (&self.turn.thread, &self.evidence) else {
+            return true;
+        };
+        let kind = evidence
+            .request
+            .dialogue
+            .as_ref()
+            .map(|dialogue| dialogue.kind);
+        let scoped_reply = matches!(
+            kind,
+            Some(QaDialogueKind::Operational | QaDialogueKind::Clarification)
+        );
+        match thread {
+            QaThreadScope::Source { source } => {
+                scoped_reply
+                    && evidence
+                        .sources
+                        .iter()
+                        .all(|fact| &fact.reference == source)
+            }
+            QaThreadScope::General => {
+                (scoped_reply
+                    || kind == Some(QaDialogueKind::General)
+                        && self.conversation.inbox_notifications.is_some())
+                    && evidence
+                        .request
+                        .passages
+                        .iter()
+                        .all(|passage| !passage.job_log_tail)
+                    && evidence.sources.iter().all(|fact| {
+                        matches!(fact.provenance, None | Some(QaEvidenceProvenance::Current))
+                            && matches!(
+                                fact.reference.kind,
+                                ChatSourceKind::Readiness
+                                    | ChatSourceKind::HostMetric
+                                    | ChatSourceKind::Job
+                                    | ChatSourceKind::JobCount
+                            )
+                            && !fact.label.starts_with("Job log recorded ")
+                            && fact.label != "Job log (recorded time unavailable)"
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn clear_thinking(&mut self) {
         self.turn.thinking_trace = None;
         self.turn.thinking_sources.clear();
@@ -2179,11 +2226,19 @@ async fn live_exchange_in(
     Ok(Some((row, exchange)))
 }
 
-/// Load the frozen request under a live lease, then expose Running exactly once.
+/// Server-owned inputs for executing a turn under its delivery lease.
+pub struct StartedTurn {
+    /// The admitted observations and input to the selected worker.
+    pub evidence: FrozenEvidence,
+    /// The authoritative thread scope for server-side suggestion selection.
+    pub thread: Option<QaThreadScope>,
+}
+
+/// Load the frozen request and its thread under a live lease, then expose Running exactly once.
 pub async fn start(
     repo: &Repository,
     lease: &job_dispatch::DeliveryLease,
-) -> Result<Option<FrozenEvidence>, TxError> {
+) -> Result<Option<StartedTurn>, TxError> {
     Ok(write(repo, |tx| async move {
         let Some((row, mut exchange)) = live_exchange_in(&tx, lease).await? else {
             return Ok(None);
@@ -2191,8 +2246,9 @@ pub async fn start(
         if exchange.plan.is_some()
             || !exchange.turn.findings.is_empty()
             || exchange.turn.provisional_reply.is_some()
+            || !exchange.evidence_matches_thread()
         {
-            // A replacement process must not append to an interrupted stream.
+            // A replacement process must not resume interrupted or out-of-scope evidence.
             append_in(
                 &tx,
                 &row.owner,
@@ -2216,7 +2272,10 @@ pub async fn start(
             )
             .await?;
         }
-        Ok(exchange.evidence)
+        Ok(exchange.evidence.map(|evidence| StartedTurn {
+            evidence,
+            thread: exchange.turn.thread,
+        }))
     })
     .await?
     .value)
@@ -2514,6 +2573,11 @@ fn next_routes_match(exchange: &Exchange, routes: &[QaNextRoute; 2]) -> bool {
         && first.prompt != second.prompt
         && routes.iter().all(|route| {
             route.validate().is_ok()
+                && exchange
+                    .turn
+                    .thread
+                    .as_ref()
+                    .is_none_or(|scope| route.source.as_ref() == scope.source())
                 && route.source.as_ref().is_none_or(|source| {
                     exchange.subject() == Some(source)
                         || related == Some(source)

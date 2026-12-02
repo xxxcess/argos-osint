@@ -28,6 +28,17 @@ import fleetworks_qa_pack as pack
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"answered", "insufficient_context", "canceled", "failed"}
 SUMMARY_QUESTION = "What is the current workstation readiness?"
+GENERAL_THREAD = {"kind": "general"}
+JOB_DETAILS_QUESTION = "How far along is it?"
+JOB_NOTIFICATION_QUESTION = "What happened with this job?"
+READINESS_NOTIFICATION_QUESTION = "What happened with this readiness check?"
+SHORTCUT_REQUEST_ID_PREFIX = "goto-thread-"
+NOTIFICATION_QUESTION = "What are my most important notifications?"
+NOTIFICATION_GROUPS = [
+    {"topic": {"readiness": "registration"}, "severity": "warning", "unread": 1, "total": 1},
+    {"topic": "connection", "severity": "informational", "unread": 1, "total": 1},
+]
+NOTIFICATION_REPLY = "registration, warning (1 unread of 1). connection, informational (1 unread of 1)."
 GPT2_POSITIONS = 1024
 WRITING_OUTPUT_TOKENS = 128
 THINKING_OUTPUT_TOKENS = 96
@@ -243,6 +254,46 @@ def cited_finding(turn, kind, source_id, *, count=1):
     return finding
 
 
+def has_scoped_next_routes(turn, thread):
+    routes = turn.get("next_routes")
+    return (turn.get("thread") == thread and isinstance(routes, list) and len(routes) == 2
+            and all(isinstance(route, dict) and route.get("id") and route.get("prompt")
+                    and route.get("source") == thread.get("source") for route in routes)
+            and routes[0]["id"] != routes[1]["id"] and routes[0]["prompt"] != routes[1]["prompt"])
+
+
+def archived_turn(turn):
+    return {key: value for key, value in turn.items() if key not in ("next_routes", "provisional_reply")}
+
+
+def is_subject_clarification(turn):
+    return (not turn["findings"] and not turn.get("next_routes") and not turn.get("used_previous_exchange")
+            and turn.get("reply") in {
+                "Which workstation subject should I check?",
+                "What workstation subject should I check?",
+            })
+
+
+def host_pressure_texts(label, value):
+    pressure = {"critical"} if value >= 950 else {"elevated"} if value >= 850 else {"normal"}
+    # The pressure band uses the raw reading, which can round up to a displayed boundary.
+    if value == 850:
+        pressure.add("normal")
+    elif value == 950:
+        pressure.add("elevated")
+    whole, tenths = divmod(value, 10)
+    return {f"The {label} is {whole}.{tenths}% ({band} pressure)." for band in pressure}
+
+
+def matches_host_pressure(finding):
+    measurement = finding.get("measurement") or {}
+    value = measurement.get("value")
+    if measurement.get("unit") != "percent_tenths" or type(value) is not int or not 0 <= value <= 1000:
+        return False
+    label = finding["label"]
+    return measurement.get("subject") == label and finding["text"] in host_pressure_texts(label, value)
+
+
 def checked_inference_profile(overrides):
     require(isinstance(overrides, dict) and overrides.keys() <= DEFAULT_INFERENCE_PROFILE.keys(),
             "Unknown GPT-2 inference profile setting")
@@ -303,8 +354,9 @@ def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
 
 
 def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational",
-                 next_route=None, thread=None, profile=DEFAULT_INFERENCE_PROFILE):
-    payload = {"request_id": f"inbox-qa-smoke-{case}", "context": context, "question": question}
+                 next_route=None, thread=None, shortcut=False, profile=DEFAULT_INFERENCE_PROFILE):
+    prefix = SHORTCUT_REQUEST_ID_PREFIX if shortcut else ""
+    payload = {"request_id": f"{prefix}inbox-qa-smoke-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
     if inbox_notifications is not None:
@@ -361,9 +413,12 @@ def cited_metric(turn, source_id, label, *, previous=None):
             and measurement == {"subject": subject, "unit": "percent_tenths", "value": value},
             f"{source_id} evidence does not contain a valid utilization measurement")
     whole, tenths = divmod(value, 10)
-    require(finding["label"] == subject
-            and finding["text"] == f"The {subject} is {whole}.{tenths}%.",
-            f"{source_id} answer differs from its frozen measurement")
+    if turn.get("thread") == GENERAL_THREAD:
+        require(finding["label"] == subject and matches_host_pressure(finding),
+                f"{source_id} answer differs from its frozen pressure measurement")
+    else:
+        require(finding["label"] == subject and finding["text"] == f"The {subject} is {whole}.{tenths}%.",
+                f"{source_id} answer differs from its frozen measurement")
     if previous:
         prior = turn["findings"][1]
         prior_whole, prior_tenths = divmod(previous["value"], 10)
@@ -582,12 +637,12 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     evidence["started_with_running_seed"] = True
 
     scope = {"kind": "source", "source": source}
-    general = {"kind": "general"}
+    general = GENERAL_THREAD
     opened = request("open_thread", {"source": source})
     require(opened["scope"] == scope and opened["title"] == "Seed Actor Catalog",
             "The notification failed to open its short-named job thread")
-    payload = {"request_id": "qa-attached-job-expired-thinking", "context": context,
-               "thread": scope, "source": source, "job_notification": True, "question": "status?"}
+    payload = {"request_id": f"{SHORTCUT_REQUEST_ID_PREFIX}qa-attached-job-expired-thinking",
+               "context": context, "thread": scope, "source": source, "question": JOB_DETAILS_QUESTION}
     def submit(payload):
         accepted = request("turns", payload, expected=(200, 201, 202))
         return {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
@@ -679,19 +734,31 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
         health = next((entry for entry in overview["findings"] if entry["source"] == {
             "kind": "readiness", "id": "workstation_status_checks",
         }), None)
+        pressure = next((entry for entry in overview["findings"] if entry["source"] == {
+            "kind": "host_metric", "id": "resource_pressure",
+        }), None)
         active = [entry for entry in overview["findings"] if entry["source"] == source]
-        require(health is not None and health.get("provenance") == {"kind": "current"}
-                and any("running" in entry["text"] for entry in active)
-                and all(entry.get("provenance") == {"kind": "current"} for entry in active),
-                "General did not use current health checks and active job evidence")
-        log = next((entry for entry in active if entry["label"].startswith("Job log recorded ")), None)
-        require(log is not None and datetime.fromisoformat(log["label"].removeprefix("Job log recorded ")).tzinfo,
-                "General omitted the authorized recent job log or its recorded time")
+        require(health is not None and pressure is not None
+                and pressure["text"].startswith("On the API host, CPU is ")
+                and ", memory is " in pressure["text"] and ", and disk is " in pressure["text"]
+                and len(active) == 1 and "running" in active[0]["text"]
+                and all(entry["source"]["kind"] in {"readiness", "job", "job_count", "host_metric"}
+                        and entry.get("provenance") == {"kind": "current"}
+                        and not entry["label"].startswith("Job log recorded ")
+                        for entry in overview["findings"]),
+                "General overview did not use current health, active job states and host pressure without logs")
         general_context = require_context(overview)
         require(general_context["window_tokens"] == DEFAULT_INFERENCE_PROFILE["writing_input_target"],
                 "A short General overview needed the expanded Writing context")
-        require(not general_progress.get("used_previous_exchange") and not overview.get("used_previous_exchange")
-                and request("thread_history", general) == [overview, general_progress],
+        logs = finish_scoped_turn({
+            "request_id": "qa-general-forbidden-job-logs", "context": context,
+            "thread": general, "question": "Could you show the latest log for our running job?",
+        }, release)
+        require(is_subject_clarification(logs),
+                "General used operational logs to answer a direct request for them")
+        general_turns = [logs, overview, general_progress]
+        require(not any(turn.get("used_previous_exchange") for turn in general_turns)
+                and request("thread_history", general) == list(map(archived_turn, general_turns)),
                 "General reused a previous exchange or failed to retain each reply's own evidence")
 
     require(datetime.fromisoformat(finding["observed_at"]) > datetime.fromisoformat(retry_finding["observed_at"]),
@@ -699,11 +766,14 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
     require(retried["model_generation"] == followup["model_generation"] == ready["generation"] and model() == [worker]
             and request("settings")["phase"] == "ready", "The fresh scoped questions required a different worker")
     retained = request("thread_history", scope)
-    require(retained == [followup, retried, turn], "The saved thread changed the evidence paired with either reply")
+    require(retained == list(map(archived_turn, [followup, retried, turn])),
+            "The saved thread changed the evidence paired with either reply")
     evidence.update(retry_state=retried["state"], retry_rows=retry_rows, total_rows=RUNNING_SEED_ROWS,
                     worker_reused_for_retry=True, late_result_discarded=True,
                     followup_rows=followup_rows, same_thread_sources_refreshed=True,
-                    general_progress_rows=general_rows, general_health_and_active_job_log=True,
+                    general_progress_rows=general_rows, general_health_and_active_job_states=True,
+                    general_overview_resource_pressure=True,
+                    general_operational_logs_excluded=True,
                     general_overview_writing_context=general_context)
     stop_model(request, registration, model, ready)
 
@@ -985,13 +1055,10 @@ def exercise(request, registration, model, readiness, running_jobs):
     require(mixed["findings"][0]["source"] == {"kind": "host_metric", "id": "memory"},
             "the general explanation lost its current memory observation")
     inbox = settled_turn(
-        request, context, "general-with-inbox", "What are my most important notifications?", mode="dialogue",
-        inbox_notifications=[
-            {"topic": {"readiness": "registration"}, "severity": "warning", "unread": 1, "total": 1},
-            {"topic": "connection", "severity": "informational", "unread": 1, "total": 1},
-        ],
+        request, context, "general-with-inbox", NOTIFICATION_QUESTION, mode="dialogue",
+        inbox_notifications=NOTIFICATION_GROUPS,
     )
-    require(inbox["reply"] == "registration, warning (1 unread of 1). connection, informational (1 unread of 1).",
+    require(inbox["reply"] == NOTIFICATION_REPLY,
             "the generator changed the reported Inbox priority, severity, or counts")
     arithmetic = ask("arithmetic", "what is 5 * 5?", mode="dialogue")
     require("5 * 5 = 25." in arithmetic["thinking_trace"]["text"],
@@ -1908,7 +1975,7 @@ def exercise_threads(request, context):
     search = {"kind": "readiness", "id": "actor_search"}
     gateway_scope = {"kind": "source", "source": gateway}
     empty_scope = {"kind": "source", "source": search}
-    general = {"kind": "general"}
+    general = GENERAL_THREAD
     for scope in (gateway_scope, empty_scope, gateway_scope):
         opened = request("open_thread", {"source": scope["source"]})
         require(opened["scope"] == scope and opened["title"], "Ask Assistant did not open the selected source")
@@ -1916,33 +1983,65 @@ def exercise_threads(request, context):
     require(request("thread_history", empty_scope) == [], "The empty source acquired unrelated messages")
 
     authored = settled_turn(
-        request, context, "gateway-in-thread", "Is the gateway ready?",
-        source=gateway, thread=gateway_scope,
+        request, context, "gateway-in-thread", READINESS_NOTIFICATION_QUESTION,
+        source=gateway, thread=gateway_scope, shortcut=True,
     )
-    cited_finding(authored, "readiness", "gateway")
-    require(authored["thread"] == gateway_scope, "The explanation did not stay in its source thread")
+    initial = cited_finding(authored, "readiness", "gateway")
+    require(has_scoped_next_routes(authored, gateway_scope),
+            "The readiness shortcut did not offer two distinct reads bound to its source thread")
     request("turns", {
         "request_id": authored["request_id"], "context": context, "question": authored["question"],
         "source": search, "thread": empty_scope,
     }, expected=409)
+    route = authored["next_routes"][0]
+    selection = {"turn_id": authored["turn_id"], "route_id": route["id"]}
+    request("turns", {
+        "request_id": "inbox-qa-smoke-next-wrong-source", "context": context, "question": route["prompt"],
+        "source": search, "thread": empty_scope, "next_route": selection,
+    }, expected=404)
+    refreshed = settled_turn(
+        request, context, "source-next", route["prompt"], source=route["source"],
+        thread=gateway_scope, next_route=selection,
+    )
+    current = cited_finding(refreshed, "readiness", "gateway")
+    require(refreshed["thread"] == gateway_scope
+            and datetime.fromisoformat(current["observed_at"]) > datetime.fromisoformat(initial["observed_at"]),
+            "The readiness Next route did not obtain a fresh observation of its approved source")
+    cross_scope = settled_turn(
+        request, context, "source-cross-scope", "What is the current memory usage?",
+        mode="dialogue", source=gateway, thread=gateway_scope,
+    )
+    require(cross_scope["thread"] == gateway_scope and is_subject_clarification(cross_scope),
+            "A readiness thread answered with evidence from outside its attached source")
 
     question = settled_turn(
         request, context, "general-memory", "How much memory is the workstation using?", thread=general,
     )
     cited_metric(question, "memory", "memory usage")
+    require(has_scoped_next_routes(question, general),
+            "General's pressure answer did not offer two distinct unattached prompts")
+    notifications = settled_turn(
+        request, context, "general-inbox-notifications", NOTIFICATION_QUESTION,
+        mode="dialogue", thread=general, inbox_notifications=NOTIFICATION_GROUPS,
+    )
+    require(notifications["thread"] == general and notifications["reply"] == NOTIFICATION_REPLY,
+            "General changed the attached Inbox notification priorities or counts")
     follow_up = settled_turn(
         request, context, "general-recall", "Can you repeat your last answer?", mode="dialogue", thread=general,
     )
-    require(follow_up["thread"] == general and not follow_up.get("used_previous_exchange")
-            and follow_up["reply"] != question["reply"], "General reused the previous turn")
+    require(follow_up["thread"] == general and is_subject_clarification(follow_up),
+            "General reused the previous turn")
+    off_topic = settled_turn(
+        request, context, "general-off-topic", "what is 5 * 5?", mode="dialogue", thread=general,
+    )
+    require(off_topic["thread"] == general and is_subject_clarification(off_topic),
+            "Explicit General answered outside Inbox activity and workstation pressure")
 
     removed = settled_turn(
         request, context, "delete-saved-search-thread", "Is actor search ready?",
         source=search, thread=empty_scope,
     )
-    # Saved transcripts retain the completed reply and evidence. Follow-up controls and drafts are live only.
-    archived_reply = {key: value for key, value in removed.items() if key not in ("next_routes", "provisional_reply")}
-    require(request("thread_history", empty_scope) == [archived_reply],
+    require(request("thread_history", empty_scope) == [archived_turn(removed)],
             "The saved reply or its citations differ from the completed exchange")
     entry = next(thread for thread in request("threads") if thread["scope"] == empty_scope)
     deletion = {"context": context, "scope": empty_scope, "expected_updated_at": entry["updated_at"]}
@@ -1954,8 +2053,8 @@ def exercise_threads(request, context):
             "The latest exchange still exposes a deleted thread")
 
     expected = {
-        "source": [authored["turn_id"]],
-        "general": [follow_up["turn_id"], question["turn_id"]],
+        "source": [turn["turn_id"] for turn in (cross_scope, refreshed, authored)],
+        "general": [turn["turn_id"] for turn in (off_topic, follow_up, notifications, question)],
         "deletion": deletion,
     }
     verify_thread_history(request, gateway_scope, empty_scope, expected)
@@ -1963,7 +2062,7 @@ def exercise_threads(request, context):
 
 
 def verify_thread_history(request, gateway_scope, empty_scope, expected):
-    general = {"kind": "general"}
+    general = GENERAL_THREAD
     threads = request("threads")
     require(len(threads) == 2 and all(scope in [thread["scope"] for thread in threads]
                                      for scope in (general, gateway_scope)),
@@ -2089,6 +2188,7 @@ def named_default_startup(args, binary, digests):
         return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
                 "legacy_settings_kept_generator": True, "typed_next_routes": True,
                 "contextual_status_used_generator": True, "threads_survived_restart": True,
+                "bound_source_shortcut_and_next": True, "explicit_general_scope": True,
                 "general_fresh_turns": True, "thread_deletion_survived_restart": True}
 
 

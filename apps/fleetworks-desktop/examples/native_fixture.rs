@@ -33,6 +33,7 @@ mod native {
     use fleetworks_contracts::chat::QaTurnLimitation;
     use fleetworks_contracts::chat::QaTurnStage;
     use fleetworks_contracts::chat::QaTurnState;
+    use fleetworks_contracts::chat::QA_INBOX_NOTIFICATIONS_FEATURE;
     use fleetworks_contracts::chat::QA_JOB_NOTIFICATION_LOGS_FEATURE;
     use fleetworks_contracts::chat::QA_MODEL_SETTINGS_FEATURE;
     use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
@@ -1052,6 +1053,19 @@ mod native {
         state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
     }
 
+    fn inbox_qa_general_starters(state: &mut State) {
+        inbox_qa_general_thread_scene(state);
+        if let Some(capabilities) = &mut state.connection.capabilities {
+            capabilities
+                .features
+                .push(QA_INBOX_NOTIFICATIONS_FEATURE.into());
+        }
+        state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
+            memory_percent: Some(92.0),
+            ..Default::default()
+        });
+    }
+
     fn inbox_qa_job_follow_up(state: &mut State) {
         registered(state);
         state.seed_inbox_qa_drawer_fixture();
@@ -1407,6 +1421,7 @@ mod native {
                 ("inbox-qa-thread-list", |state| {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
+                ("inbox-qa-general-starters", inbox_qa_general_starters),
                 ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
                 ("inbox-qa-threads-open-from-strip", |state| {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);

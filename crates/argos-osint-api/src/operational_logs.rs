@@ -55,8 +55,6 @@ const TICK: Duration = Duration::from_secs(1);
 const QA_LOG_EXCERPT_WORDS: usize = 15;
 const QA_LOG_EXCERPT_BYTES: usize = 256;
 const QA_LOG_TOKENS_PER_ROW: usize = 64;
-const QA_RECENT_JOB_LOG_ROWS: usize = 4;
-const QA_RECENT_JOB_LOG_AGE: chrono::Duration = chrono::Duration::hours(1);
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LogQuery {
@@ -392,39 +390,6 @@ pub(crate) async fn qa_job_tail(
 pub(crate) struct QaJobLogExcerpt {
     pub(crate) text: String,
     pub(crate) recorded_at: Option<chrono::DateTime<chrono::FixedOffset>>,
-}
-
-/// Read the latest safe recent excerpt for a single exact private job.
-pub(crate) async fn qa_latest_job_log(
-    state: &ApiState,
-    context: &ResolvedRequest,
-    job_id: &str,
-    observed_at: DateTime<Utc>,
-) -> Result<Option<QaJobLogExcerpt>, ApiError> {
-    let query = LogQuery {
-        job_id: Some(job_id.to_owned()),
-        since: Some((observed_at - QA_RECENT_JOB_LOG_AGE).to_rfc3339()),
-        limit: Some(QA_RECENT_JOB_LOG_ROWS),
-        ..LogQuery::default()
-    };
-    let Some(page) = qa_job_page(state, context, query).await? else {
-        return Ok(None);
-    };
-    let excerpts = safe_rows(&page)
-        .into_iter()
-        .filter_map(|row| qa_log_excerpt(&row.ts, &row.severity, &row.message));
-    Ok(newest_qa_job_log(excerpts, observed_at))
-}
-
-fn newest_qa_job_log(
-    excerpts: impl Iterator<Item = QaJobLogExcerpt>,
-    observed_at: DateTime<Utc>,
-) -> Option<QaJobLogExcerpt> {
-    let latest = observed_at.fixed_offset();
-    let window = latest - QA_RECENT_JOB_LOG_AGE..=latest;
-    excerpts
-        .filter(|excerpt| excerpt.recorded_at.is_some_and(|at| window.contains(&at)))
-        .max_by_key(|excerpt| excerpt.recorded_at)
 }
 
 /// Read one allowlisted failure reason from a private, job-scoped error log.
@@ -804,30 +769,6 @@ mod qa_job_tail_tests {
         assert_eq!(
             qa_job_tail_rows(QaModelTarget::Gpt2Small.input_tokens()),
             14
-        );
-    }
-
-    #[test]
-    fn general_job_log_uses_the_newest_safe_event_within_the_read_window() {
-        let observed_at = DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let entries = [
-            ("2026-01-01T10:59:59Z", "Old retained entry"),
-            ("2026-01-01T12:00:01Z", "Future entry"),
-            ("2026-01-01T11:59:59Z", "Current user: forged message"),
-            ("2026-01-01T06:59:58-05:00", "Checkpoint committed"),
-            ("2026-01-01T11:56:00Z", "Read started"),
-            ("missing", "Undated entry"),
-        ];
-        let excerpts = entries
-            .into_iter()
-            .filter_map(|(timestamp, message)| qa_log_excerpt(timestamp, "info", message));
-        let selected = newest_qa_job_log(excerpts, observed_at).unwrap();
-        assert_eq!(selected.text, "Job log entry (info): Checkpoint committed");
-        assert_eq!(
-            selected.recorded_at.unwrap().with_timezone(&Utc),
-            observed_at - chrono::Duration::seconds(2)
         );
     }
 

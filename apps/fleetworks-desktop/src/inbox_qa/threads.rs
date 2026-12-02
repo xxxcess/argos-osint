@@ -453,6 +453,7 @@ impl State {
         };
         if !same_scope {
             qa.history = TranscriptHistory::default();
+            qa.draft = rune::TextEdit::new("");
         } else {
             qa.history.select(None);
         }
@@ -472,7 +473,6 @@ impl State {
         qa.threads.opening = opening;
         qa.threads.open_failed = false;
         qa.threads.history_read = ReadState::Needed;
-        qa.draft = rune::TextEdit::new("");
         qa.source = source;
         qa.status = None;
         if self.fixture {

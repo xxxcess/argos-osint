@@ -1,6 +1,5 @@
 //! Bounded private Jobs context for General Assistant questions.
 
-use std::cmp::Reverse;
 use std::time::Duration;
 
 use argos_osint_core::jobs_view::JobRow;
@@ -14,15 +13,12 @@ use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::job_display_name;
 use fleetworks_contracts::qa_worker::valid_dialogue_reply;
-use futures_util::future::join_all;
 use tokio::time::timeout_at;
 use tokio::time::Instant;
 
 use super::observation_start;
 use super::triage;
 use crate::activity;
-use crate::operational_logs::qa_latest_job_log;
-use crate::operational_logs::QaJobLogExcerpt;
 use crate::request_context::ResolvedRequest;
 use crate::ApiState;
 
@@ -39,24 +35,28 @@ pub(super) struct ActiveJob {
     pub(super) observed_at: DateTime<Utc>,
 }
 
-pub(super) struct ActiveJobLog {
-    pub(super) source: ChatSourceReference,
-    pub(super) excerpt: QaJobLogExcerpt,
-    pub(super) observed_at: DateTime<Utc>,
+impl ActiveJob {
+    pub(super) fn overview_text(&self) -> String {
+        let label = if self.label.split_whitespace().count() > 10 {
+            "Workstation job"
+        } else {
+            &self.label
+        };
+        format!("{label} is {}.", self.state)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Readings {
     pub(super) jobs: Vec<ActiveJob>,
-    pub(super) logs: Vec<ActiveJobLog>,
     /// Some after a verified Jobs read, including an empty cohort.
     pub(super) observed_at: Option<DateTime<Utc>>,
     /// True when the current scope included no additional or redacted active jobs.
     pub(super) complete: bool,
 }
 
-/// Collect the current private active cohort and one recent excerpt per retained job.
-/// The caller holds the shared snapshot probe permit. Optional reads share one deadline.
+/// Collect only current lifecycle state and recorded progress for the scoped active cohort.
+/// The caller holds the shared snapshot probe permit.
 pub(super) async fn collect(
     state: &ApiState,
     context: &ResolvedRequest,
@@ -90,32 +90,13 @@ pub(super) async fn collect(
             jobs,
             observed_at: Some(observed_at),
             complete,
-            ..Readings::default()
         })
     };
-    let Ok(Some(mut readings)) = timeout_at(deadline, current_jobs).await else {
-        return Readings::default();
-    };
-    let observed_at = Utc::now();
-    if observed_at.timestamp_millis() <= boundary {
-        return Readings::default();
-    }
-    let log_reads = readings.jobs.iter().map(|job| async move {
-        let read = qa_latest_job_log(state, context, &job.source.id, observed_at);
-        let Ok(Ok(Some(excerpt))) = timeout_at(deadline, read).await else {
-            return None;
-        };
-        Some(ActiveJobLog {
-            source: job.source.clone(),
-            excerpt,
-            observed_at,
-        })
-    });
-    readings.logs = join_all(log_reads).await.into_iter().flatten().collect();
-    readings
-        .logs
-        .sort_by_key(|log| Reverse(log.excerpt.recorded_at));
-    readings
+    timeout_at(deadline, current_jobs)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
 }
 
 fn project_job(row: ActiveActivityJob, observed_at: DateTime<Utc>) -> Option<ActiveJob> {
@@ -137,12 +118,13 @@ fn project_job(row: ActiveActivityJob, observed_at: DateTime<Utc>) -> Option<Act
     let activity = triage::activity_projection(&job, &label);
     let has_progress = activity.has_progress();
     let text = activity.progress_explanation(false);
+    let state = activity.status.to_owned();
     Some(ActiveJob {
         source,
         label,
         text,
         operation: job.operation,
-        state: job.state,
+        state,
         has_progress,
         observed_at,
     })

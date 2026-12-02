@@ -30,6 +30,13 @@ pub(super) struct Resolution {
 }
 
 impl Resolution {
+    pub(super) fn scoped(intent: Question, source: Option<&ChatSourceReference>) -> Self {
+        let source = source.filter(|_| intent != Question::Unsupported);
+        let mut resolution = Self::original(intent, source);
+        resolution.focus = make_focus(intent, source, Vec::new());
+        resolution
+    }
+
     fn original(intent: Question, source: Option<&ChatSourceReference>) -> Self {
         Self {
             intent,

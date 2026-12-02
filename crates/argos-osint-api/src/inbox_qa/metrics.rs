@@ -32,6 +32,51 @@ pub(super) struct Fact {
     pub(super) text: String,
     pub(super) observed_at: DateTime<Utc>,
     pub(super) measurement: QaMeasurement,
+    pressure: Option<&'static str>,
+}
+
+impl Fact {
+    pub(super) fn add_pressure(&mut self) {
+        if let Some(pressure) = self.pressure {
+            self.text = format!(
+                "The {} is {} ({pressure} pressure).",
+                self.label,
+                percentage(self.measurement.value),
+            );
+        }
+    }
+}
+
+fn percentage(tenths: u64) -> String {
+    format!("{}.{}%", tenths / 10, tenths % 10)
+}
+
+/// An overview uses one citation for the host observation and reserves the
+/// other two slots for readiness and Jobs. Use the oldest contributing sample.
+pub(super) fn host_overview(facts: &[(Metric, Fact)]) -> Option<(String, DateTime<Utc>)> {
+    let earliest = facts.iter().map(|(_, fact)| fact.observed_at).min()?;
+    let reading = |metric| {
+        facts
+            .iter()
+            .find(|(kind, _)| *kind == metric)
+            .and_then(|(_, fact)| {
+                Some(format!(
+                    "{} ({})",
+                    percentage(fact.measurement.value),
+                    fact.pressure?,
+                ))
+            })
+            .unwrap_or_else(|| "unavailable".into())
+    };
+    Some((
+        format!(
+            "On the API host, CPU is {}, memory is {}, and disk is {}.",
+            reading(Metric::Cpu),
+            reading(Metric::Memory),
+            reading(Metric::Disk),
+        ),
+        earliest,
+    ))
 }
 
 pub(super) struct RunningJobs {
@@ -111,12 +156,18 @@ pub(super) async fn collect_snapshot(
     context: &ResolvedRequest,
     sampler: Option<&SharedSampler>,
     intent: Question,
+    general: bool,
     boundary: i64,
     deadline: Instant,
 ) -> Vec<(Metric, Fact)> {
     if Instant::now() >= deadline {
         return Vec::new();
     }
+    let intent = if general && intent == Question::Summary {
+        Question::HostResources
+    } else {
+        intent
+    };
     let (mut facts, jobs) = tokio::join!(
         async {
             if let Some(sampler) = sampler.filter(|_| context.permits(Permission::ReadBackend)) {
@@ -224,13 +275,21 @@ fn host_fact(
         return None;
     }
     let value = (reading.value * 10.0).round() as u64;
+    let pressure = if reading.value >= 95.0 {
+        "critical"
+    } else if reading.value >= 85.0 {
+        "elevated"
+    } else {
+        "normal"
+    };
     Some(Fact {
         kind: ChatSourceKind::HostMetric,
         id,
         label,
-        text: format!("The {label} is {}.{}%.", value / 10, value % 10),
+        text: format!("The {label} is {}.", percentage(value)),
         observed_at: reading.observed_at,
         measurement: QaMeasurement::new(value, QaMeasurementUnit::PercentTenths, label.to_owned()),
+        pressure: Some(pressure),
     })
 }
 
@@ -273,6 +332,7 @@ async fn observe_jobs(
                 text: format!("{count} {noun} failed on this workstation in the last 24 hours."),
                 observed_at,
                 measurement: QaMeasurement::new(count, QaMeasurementUnit::Jobs, label.to_owned()),
+                pressure: None,
             },
         )]);
     }
@@ -317,6 +377,7 @@ async fn observe_jobs(
                         QaMeasurementUnit::Jobs,
                         label.to_owned(),
                     ),
+                    pressure: None,
                 },
             ))
         })
@@ -334,6 +395,48 @@ fn fresh(observed_at: DateTime<Utc>, boundary: i64, now: DateTime<Utc>) -> bool 
 mod tests {
     use super::*;
     use crate::host_metrics::ObservedPercent;
+
+    #[test]
+    fn overview_preserves_pressure_bands_and_uses_oldest_host_reading() {
+        let now = DateTime::from_timestamp_millis(10_000).unwrap();
+        let oldest = DateTime::from_timestamp_millis(9_999).unwrap();
+        let sample = TimedHostMetrics {
+            cpu: Some(ObservedPercent {
+                value: 84.96,
+                observed_at: now,
+            }),
+            memory: Some(ObservedPercent {
+                value: 85.0,
+                observed_at: oldest,
+            }),
+            disk: Some(ObservedPercent {
+                value: 95.0,
+                observed_at: now,
+            }),
+            next_sample_at: std::time::Instant::now(),
+        };
+        let mut facts = [Metric::Cpu, Metric::Memory, Metric::Disk]
+            .into_iter()
+            .map(|metric| (metric, host_fact(&sample, metric, 0, now).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            host_overview(&facts),
+            Some((
+                "On the API host, CPU is 85.0% (normal), memory is 85.0% (elevated), and disk is 95.0% (critical).".into(),
+                oldest,
+            ))
+        );
+        facts[1].1.add_pressure();
+        assert_eq!(
+            facts[1].1.text,
+            "The API host memory usage is 85.0% (elevated pressure)."
+        );
+        facts.remove(1);
+        let (text, observed_at) = host_overview(&facts).unwrap();
+        assert!(text.contains("memory is unavailable"));
+        assert_eq!(observed_at, now);
+        assert!(host_overview(&[]).is_none());
+    }
 
     #[test]
     fn host_facts_freeze_exact_values_units_subjects_and_independent_timestamps() {

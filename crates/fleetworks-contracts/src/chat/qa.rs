@@ -692,7 +692,7 @@ impl QaTurnRequest {
         }
         if let Some(scope) = &self.thread {
             scope.validate()?;
-            if self.next_route.is_none() && self.source.as_ref() != scope.source() {
+            if self.source.as_ref() != scope.source() {
                 return Err(ChatInputError::InvalidThreadScope);
             }
         }
@@ -1311,6 +1311,14 @@ mod tests {
         };
         assert_eq!(
             request.clone().with_thread(QaThreadScope::General),
+            Err(ChatInputError::InvalidThreadScope)
+        );
+        assert_eq!(
+            request
+                .clone()
+                .with_next_route("turn-1".into(), "next-1".into())
+                .unwrap()
+                .with_thread(QaThreadScope::General),
             Err(ChatInputError::InvalidThreadScope)
         );
         let other = ChatSourceReference::new(ChatSourceKind::Job, "seed-2".into()).unwrap();

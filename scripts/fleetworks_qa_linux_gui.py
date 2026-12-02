@@ -22,7 +22,9 @@ from fleetworks_qa_pack import install_gated_fixture
 from fleetworks_qa_smoke import (
     DEFAULT_INFERENCE_PROFILE,
     FIXTURE_MODEL_MEMORY_MIB,
+    NOTIFICATION_QUESTION,
     bundled_inbox_worker,
+    host_pressure_texts,
     report_diagnostics,
 )
 
@@ -30,9 +32,7 @@ MAX_STAGE_DIAGNOSTIC_BYTES = 256 * 1024
 
 GATEWAY_QUESTION = "Is the gateway ready?"
 MEMORY_QUESTION = "What is the current memory usage ?"
-TRACE_QUESTION = "hi"
-SEARCH_QUESTION = "Why isn't actor search ready?"
-NEXT_PROMPTS = ("Is actor search ready now?", "What changed in actor search indexing over the last hour?")
+TRACE_QUESTION = NOTIFICATION_QUESTION
 SOURCES_TOGGLE = "inbox-qa-sources-toggle"
 SOURCES_CONTENT = "inbox-qa-sources"
 SOURCES_BACK = "inbox-qa-sources-back"
@@ -553,7 +553,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                        if thinking_companion is not None else "focused editable QA composer")
         wait_for(ready_composer, app, description, timeout=timeout)
         subprocess.run(["xdotool", "key", "--clearmodifiers", "ctrl+a"], check=True, timeout=5)
-        subprocess.run(["xdotool", "type", "--clearmodifiers", text], check=True, timeout=5)
+        if text:
+            subprocess.run(["xdotool", "type", "--clearmodifiers", text], check=True, timeout=5)
+        else:
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "BackSpace"], check=True, timeout=5)
 
     def verify_draft(text):
         wait_for(focus_composer, app, "focused editable QA composer", timeout=8)
@@ -730,21 +733,21 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         require(turn["turn_id"] != final["turn_id"] and turn["state"] == "answered"
                 and len(turn["findings"]) == 1 and sample is not None,
                 "the metric did not resolve to one frozen memory observation")
-        whole, tenths = divmod(sample["value"], 10)
-        expected_text = f"The API host memory usage is {whole}.{tenths}%."
+        expected_texts = host_pressure_texts("API host memory usage", sample["value"])
         sources = sources_ready(turn["turn_id"], expanded=expanded)
         if sources is None:
             return None
         if expanded:
-            observation = ("API host memory usage", "memory", expected_text, f"Observed {sample['observed_at']}")
-            if citation_details(sources) != observation:
+            observation = citation_details(sources)
+            if (len(observation) != 4 or observation[:2] != ("API host memory usage", "memory")
+                    or observation[2] not in expected_texts or observation[3] != f"Observed {sample['observed_at']}"):
                 return None
             require(find("inbox-qa-sources-group-Host metric") is not None,
                     "the memory observation was not grouped as a host metric")
         else:
             answer = find("chat-message-inbox-qa-answer")
-            allowed_text = (expected_text, "Here is the current status. " + expected_text,
-                            "Here are the current checks. " + expected_text)
+            allowed_text = {intro + text for text in expected_texts
+                            for intro in ("", "Here is the current status. ", "Here are the current checks. ")}
             if answer is None or not any(
                 node.name in allowed_text and screen_bounds(node, atspi) is not None
                 for node in descendants(answer)
@@ -855,14 +858,14 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
 
     # Stop retires the worker held during Writing. Release the replacement's
-    # initial Thinking gate while it is ready, then hold its first draft delta.
+    # initial Thinking gate while it is ready, then hold its first notification draft delta.
     trace_admissions = 4
     trace_started = submit(TRACE_QUESTION, timeout=110, thinking_companion=cancel_companion)
-    wait_for(lambda: held_turn(trace_admissions, trace_started, "conversational startup"),
-             app, "the conversational turn to start after Stop", timeout=110)
+    wait_for(lambda: held_turn(trace_admissions, trace_started, "notification turn startup"),
+             app, "the notification turn to start after Stop", timeout=110)
 
-    def held_conversation():
-        held = held_turn(trace_admissions, trace_started, "conversational Writing")
+    def held_notification_reply():
+        held = held_turn(trace_admissions, trace_started, "notification Writing")
         if held is None or transcript_shows(TRACE_QUESTION) is None:
             return None
         brain = thinking_control()
@@ -905,10 +908,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         return None
 
     trace_early, trace_companion, brain = wait_for(
-        held_conversation, app, "timed Thinking control with the held conversational draft", timeout=16,
+        held_notification_reply, app, "timed Thinking control with the held notification draft", timeout=16,
     )
     require(trace_companion == companion and not trace_early["findings"],
-            "the trace fixture switched companion or acquired operational evidence")
+            "the notification-only trace fixture switched companions or acquired unrelated evidence")
     thinking_label = brain.name
     require(brain.queryAction().doAction(0), "Fleetworks could not open the Thinking trace")
     thinking_usage = wait_for(lambda: visible_trace(running=True), app,
@@ -918,7 +921,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button(TRACE_BACK, "Back to transcript", timeout=4)
     wait_for(lambda: focused_button(TRACE_TOGGLE, thinking_label), app,
              "focus returned to the timed Thinking control", timeout=4)
-    _, _, brain = wait_for(held_conversation, app, "held draft restored after the trace", timeout=4)
+    _, _, brain = wait_for(held_notification_reply, app, "held notification draft restored after the trace", timeout=4)
     require(brain.queryAction().doAction(0), "Fleetworks could not reopen the Thinking trace")
     require(wait_for(lambda: visible_trace(running=True), app, "reopened Thinking meter", timeout=4)
             == thinking_usage, "Thinking usage changed when reopening the same trace")
@@ -984,7 +987,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
             if len(admitted) < expected_admissions:
                 return None
-            require(len(admitted) == expected_admissions, "a Next activation submitted two turns")
+            require(len(admitted) == expected_admissions, "the composer admitted an unexpected turn")
             pages = event_pages(records, admitted[-1]["turn_id"])
             if not pages:
                 return None
@@ -998,89 +1001,105 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         wait_for(lambda: transcript_shows(question), app, f"submitted question {question}", timeout=20)
         page = wait_for(turn_page, app, f"accepted Writing or terminal state for {question}", timeout=22)
         if page["state"] not in TERMINAL:
-            # Comparisons keep their provisional evidence private until publication. Release
-            # the isolated worker once the visible Planning receipt confirms Writing started.
+            # Writing can hold grouped evidence until the turn seals.
             release_gate(companion, worker)
             page = wait_for(lambda: turn_page(terminal=True), app, f"terminal turn for {question}", timeout=22)
         return page
 
-    def ready_next_link(index):
-        node = find(f"inbox-qa-next-{index}", label=NEXT_PROMPTS[index])
+    def visible_next_link(index, *, enabled=True):
+        node = find(f"inbox-qa-next-{index}")
         if (screen_bounds(node, atspi) is not None and node.getRole() == atspi.ROLE_LINK
-                and node.getState().contains(atspi.STATE_ENABLED)):
+                and node.name and node.getState().contains(atspi.STATE_ENABLED) == enabled):
             return node
         return None
 
-    next_evidence = []
-    for index, prompt in enumerate(NEXT_PROMPTS):
-        # Recreate the same initiating question before choosing each independent route.
-        origin_count = trace_admissions + 1 + 2 * index
-        submit(SEARCH_QUESTION)
-        origin = settle_followup(SEARCH_QUESTION, origin_count)
-        require(origin["state"] == "answered" and origin["findings"],
-                "the originating diagnostic lacked a verified answer and source")
-        for route_index in range(len(NEXT_PROMPTS)):
-            wait_for(lambda: ready_next_link(route_index), app, NEXT_PROMPTS[route_index], timeout=8)
-        subprocess.run(["scrot", "--overwrite", str(output / f"next-options-{index}.png")], check=True, timeout=5)
+    def turn_count():
+        return sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal))
 
-        draft = "My unsent question about the workstation."
-        enter_draft(draft)
-        link = wait_for(lambda: ready_next_link(index), app, prompt, timeout=8)
-        if index == 0:
-            x, y, width, height = screen_bounds(link, atspi)
-            subprocess.run(
-                ["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
-                 "click", "--repeat", "2", "--delay", "30", "1"],
-                check=True, timeout=5,
-            )
-        else:
-            require(link.queryComponent().grabFocus(), "Next link rejected accessible focus")
-
-            def focused_link():
-                node = ready_next_link(index)
-                if node is not None and node.getState().contains(atspi.STATE_FOCUSED):
-                    return node
-                return None
-
-            wait_for(focused_link, app, "keyboard focus on the historical Next link", timeout=5)
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
-
-        followup = settle_followup(prompt, origin_count + 1)
-        require(followup["turn_id"] != origin["turn_id"], "Next reused the originating turn")
-        if index == 0:
-            require(followup["state"] == "answered" and followup["findings"],
-                    "the readiness Next link did not return a verified observation")
-        else:
-            require(followup["state"] in {"answered", "insufficient_context"},
-                    "the historical Next link did not report the scoped coverage")
-        verify_draft(draft)
-        next_evidence.append({
-            "prompt": prompt, "activation": "pointer_double_click" if index == 0 else "keyboard",
-            "state": followup["state"], "findings": len(followup["findings"]), "draft_preserved": True,
-        })
-        subprocess.run(["scrot", "--overwrite", str(output / f"next-reply-{index}.png")], check=True, timeout=5)
+    def click_next_twice(link):
+        x, y, width, height = screen_bounds(link, atspi)
+        subprocess.run(
+            ["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+             "click", "--repeat", "2", "--delay", "30", "1"],
+            check=True, timeout=5,
+        )
 
     overview_question = "What is our workstation status right now?"
-    admissions = sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal))
     submit(overview_question)
-    overview = settle_followup(overview_question, admissions + 1)
-    require(overview["state"] == "answered" and len(overview["findings"]) == 2,
-            "General did not answer with concise workstation health and verified empty activity")
+    overview_count = trace_admissions + 1
+    overview = settle_followup(overview_question, overview_count)
+    require(overview["state"] == "answered" and len(overview["findings"]) == 3,
+            "General did not answer with workstation health, verified empty activity, and host pressure")
     button(SOURCES_TOGGLE, timeout=4)
 
     def overview_sources():
         first = sources_ready(overview["turn_id"], expanded=True)
         if first is None or find("inbox-qa-sources-group-Readiness") is None:
             return None
+        pressure = find("inbox-qa-sources-group-Host metric")
         jobs = find("inbox-qa-sources-group-Job count")
-        if jobs is None:
+        if pressure is None or jobs is None:
+            return None
+        if not any((node.name or "").startswith("On the API host, CPU is ") for node in descendants(pressure)):
             return None
         return next((node for node in descendants(jobs)
                      if node.name == "No active jobs were observed for this workstation."
                      and screen_bounds(node, atspi) is not None), None)
 
-    wait_for(overview_sources, app, "General Sources with readiness and verified empty activity", timeout=4)
+    wait_for(overview_sources, app, "General Sources with readiness, verified empty activity, and pressure", timeout=4)
     subprocess.run(["scrot", "--overwrite", str(output / "general-overview-sources.png")], check=True, timeout=5)
+    button(SOURCES_BACK, "Back to reply", timeout=4)
+    prompts = [
+        wait_for(lambda: visible_next_link(index), app, f"General suggestion {index + 1}", timeout=8).name
+        for index in range(2)
+    ]
+    require(prompts[0] != prompts[1], "General offered duplicate suggested questions")
+
+    draft = "My unsent question about the workstation."
+    enter_draft(draft)
+    click_next_twice(wait_for(lambda: visible_next_link(0, enabled=False), app,
+                              "General suggestion disabled while a draft exists", timeout=8))
+    verify_draft(draft)
+    require(turn_count() == overview_count, "A General suggestion submitted the existing draft")
+
+    next_evidence = []
+    for index, prompt in enumerate(prompts):
+        enter_draft("")
+        link = wait_for(lambda: visible_next_link(index), app, prompt, timeout=8)
+        subprocess.run(["scrot", "--overwrite", str(output / f"next-options-{index}.png")], check=True, timeout=5)
+        if index == 0:
+            click_next_twice(link)
+        else:
+            require(link.queryComponent().grabFocus(), "Next link rejected accessible focus")
+
+            def focused_link():
+                node = visible_next_link(index)
+                if node is not None and node.getState().contains(atspi.STATE_FOCUSED):
+                    return node
+                return None
+
+            wait_for(focused_link, app, "keyboard focus on the second General suggestion", timeout=5)
+            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
+
+        def focused_suggested_draft():
+            field = shown_composer()
+            return field if field is not None and field.getState().contains(atspi.STATE_FOCUSED) else None
+
+        wait_for(focused_suggested_draft, app, "composer focused by a General suggestion", timeout=5)
+        verify_draft(prompt)
+        require(turn_count() == overview_count, "A General suggestion sent before the operator submitted")
+        next_evidence.append({
+            "prompt": prompt, "activation": "pointer_double_click" if index == 0 else "keyboard",
+            "staged_without_submission": True,
+        })
+        subprocess.run(["scrot", "--overwrite", str(output / f"next-draft-{index}.png")], check=True, timeout=5)
+
+    wait_for(lambda: find("inbox-qa-send", button=True), app, "enabled Send for the suggested draft", timeout=8)
+    subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
+    followup = settle_followup(prompts[1], overview_count + 1)
+    require(followup["turn_id"] != overview["turn_id"] and followup["state"] == "answered" and followup["findings"],
+            "Submitting the staged General draft did not obtain a new grounded answer")
+    subprocess.run(["scrot", "--overwrite", str(output / "next-reply.png")], check=True, timeout=5)
 
     require_no_seed()
     receipts = [row["transport_attestation"] for row in read_journal(journal) if "transport_attestation" in row]
@@ -1101,6 +1120,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "thinking_context": thinking_usage, "writing_context": writing_usage,
         "transcript_collapse_preserved_draft": True,
         "next_route_journeys": next_evidence,
+        "general_next_preserved_existing_draft": True,
+        "general_next_sent_only_on_submit": True,
         "general_overview_sources_visible": True,
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],

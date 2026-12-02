@@ -38,10 +38,14 @@ CASES = (
     ("blockers", "What needs attention?", "overview"),
     ("greeting", "Hi!", "greeting"),
     ("scope-boundary", "Can you reboot this workstation for me?", "unsupported"),
+    ("general-resource-pressure", "What is the current resource consumption in workstation?", "resources"),
+    ("general-running-jobs", "How many jobs are running?", "running"),
     ("job-progress", "How far along is it?", "job_progress"),
     ("job-progress-follow-up", "And now?", "job_progress"),
     ("workstation-status", "What is the current workstation status?", "overview"),
+    ("paused-job-details-shortcut", qa.JOB_DETAILS_QUESTION, "job_progress"),
     ("job-progress-reattached", "What percentage of this job is complete?", "job_progress"),
+    ("paused-job-notification-shortcut", qa.JOB_NOTIFICATION_QUESTION, "job_notification"),
     ("paused-job-logs", "Show the logs for this job.", "job_logs"),
     ("paused-job-greeting", "hello?", "greeting"),
 )
@@ -143,9 +147,11 @@ def paused_seed_fixture(session, registration):
     return job, logs[0]
 
 
-def read_turn(request, context, case, question, *, source=None, job_notification=False, thread=None):
+def read_turn(request, context, case, question, *, source=None, job_notification=False, thread=None,
+              shortcut=False):
     started = time.monotonic()
-    payload = {"request_id": f"workstation-bench-{case}", "context": context, "question": question}
+    prefix = qa.SHORTCUT_REQUEST_ID_PREFIX if shortcut else ""
+    payload = {"request_id": f"{prefix}workstation-bench-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
     if job_notification:
@@ -247,7 +253,8 @@ def factual_errors(turn, kind, oracle, previous_reading):
             else {("host_metric", "memory" if kind in {"follow_up", "comparison"} else kind)}
         )
         expected_count = 2 if kind == "comparison" else len(expected)
-        if set(sources) != expected or len(sources) != expected_count or not all(map(metric_matches, findings)):
+        matches = qa.matches_host_pressure if turn.get("thread") == qa.GENERAL_THREAD else metric_matches
+        if set(sources) != expected or len(sources) != expected_count or not all(map(matches, findings)):
             errors.append("resource percentage or source disagrees with the frozen measurement")
         if kind in {"follow_up", "comparison"} and (
             not turn.get("used_previous_exchange") or not previous_reading
@@ -262,15 +269,18 @@ def factual_errors(turn, kind, oracle, previous_reading):
             or findings[1].get("measurement") != previous_reading.get("measurement")
         ):
             errors.append("comparison did not cite the immediately preceding memory reading separately")
-    elif kind in {"job_progress", "job_logs"}:
+    elif kind in {"job_progress", "job_logs", "job_notification"}:
         job = oracle["job"]
         done, total = job["progress_done"], job["progress_total"]
-        expected = (f'Actor catalog seed job is {job["state"]}. Recorded progress is '
-                    f"{done} of {total} actor rows processed ({done * 100 // total}%).")
+        expected = f'Actor catalog seed job is {job["state"]}.'
+        if kind != "job_notification":
+            expected += f" Recorded progress is {done} of {total} actor rows processed ({done * 100 // total}%)."
         if (any(source != ("job", job["id"]) for source in sources) or findings[0]["text"] != expected
                 or any(finding.get("provenance", {}).get("kind") != "current" for finding in findings)
                 or (kind == "job_progress" and len(findings) != 1)):
-            errors.append("progress did not cite the selected job's current status, counts, and percentage")
+            errors.append("the notification did not cite the selected job's current status"
+                          if kind == "job_notification"
+                          else "progress did not cite the selected job's current status, counts, and percentage")
         if previous_reading and timestamp(findings[0]["observed_at"]) <= timestamp(previous_reading["observed_at"]):
             errors.append("progress reused its earlier observation timestamp")
         if kind == "job_logs":
@@ -467,46 +477,52 @@ def run_iteration(args, binary, target, profile_overrides):
                 key, question, kind = case
                 case_oracle = oracle
                 source = None
-                thread = None
+                thread = qa.GENERAL_THREAD if key.startswith("general-") else None
+                shortcut = key.endswith("-shortcut")
                 previous_reading = previous_memory
                 if key == "job-progress":
                     job = seed_actor_fixture(session, registration)
                     source = {"kind": "job", "id": job["id"]}
-                elif key == "job-progress-reattached":
+                elif key == "paused-job-details-shortcut":
                     job, pause_log = paused_seed_fixture(session, registration)
                     source = {"kind": "job", "id": job["id"]}
                     paused_scope = {"kind": "source", "source": source}
                     opened = request("open_thread", {"source": source})
                     qa.require(opened["scope"] == paused_scope, "The paused seed opened the wrong thread")
                     thread = paused_scope
-                elif key in {"paused-job-logs", "paused-job-greeting"}:
+                elif key in {"job-progress-reattached", "paused-job-notification-shortcut", "paused-job-logs"}:
                     source = paused_scope["source"]
                     thread = paused_scope
-                if kind in {"job_progress", "job_logs"}:
+                elif key == "paused-job-greeting":
+                    source = paused_scope["source"]
+                if kind in {"job_progress", "job_logs", "job_notification"}:
                     case_oracle = {**oracle, "job": job, "pause_log": pause_log}
                     previous_reading = previous_job_reading
                 if kind in {"catalog", "overview"}:
                     case_oracle = {**oracle, "checks": observe_readiness(session, registration)}
                 turn, timings, admitted_to_worker = read_turn(
-                    request, context, key, question, source=source, job_notification=source is not None, thread=thread,
+                    request, context, key, question, source=source, thread=thread, shortcut=shortcut,
+                    job_notification=source is not None and (thread is None or kind == "job_notification"),
                 )
                 if kind in {"catalog", "overview"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
                 row = result_row(case, turn, timings, admitted_to_worker, case_oracle, previous_reading)
                 if thread is not None:
-                    paused_turns.insert(0, turn)
                     row["thread"] = turn.get("thread")
-                    if row["thread"] != paused_scope:
-                        row["errors"].append("the answer did not belong to the paused job thread")
+                    if row["thread"] != thread:
+                        row["errors"].append("the answer did not belong to the submitted thread")
+                    if shortcut or thread == qa.GENERAL_THREAD:
+                        row["next_routes"] = turn.get("next_routes")
+                        if not qa.has_scoped_next_routes(turn, thread):
+                            row["errors"].append("the answer did not offer two distinct prompts for its scope")
+                    if thread == qa.GENERAL_THREAD and turn.get("used_previous_exchange"):
+                        row["errors"].append("General reused another turn")
+                    if thread == paused_scope:
+                        paused_turns.insert(0, qa.archived_turn(turn))
                     if kind == "job_logs":
                         row["job_log_id"] = pause_log["id"]
-                    if kind in {"job_logs", "greeting"}:
                         archived = request("thread_history", paused_scope)
-                        fields = ("turn_id", "thread", "reply", "findings", "notice")
-                        if len(archived) != len(paused_turns) or any(
-                            saved.get(field) != original.get(field)
-                            for saved, original in zip(archived, paused_turns) for field in fields
-                        ):
+                        if archived != paused_turns:
                             row["errors"].append("the saved job thread changed one of its replies or citations")
                     row["checks_passed"] = not row["errors"]
                 rows.append(row)

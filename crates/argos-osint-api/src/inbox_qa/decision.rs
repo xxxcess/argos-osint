@@ -7,8 +7,10 @@ use argos_osint_core::storage::inbox_qa::ResponseMode;
 use argos_osint_core::storage::inbox_qa::ResponsePlan;
 use argos_osint_core::storage::inbox_qa::ResponseTask;
 use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaNextRoute;
+use fleetworks_contracts::chat::QaThreadScope;
 
 use fleetworks_contracts::qa_calculation::calculate;
 use fleetworks_contracts::qa_worker::verified_operational_sources;
@@ -26,6 +28,7 @@ pub fn next_routes(
     evidence: &FrozenEvidence,
     reply: &str,
     history_available: bool,
+    thread: Option<&QaThreadScope>,
 ) -> Option<[QaNextRoute; 2]> {
     if suppresses_suggestions(&evidence.request.question)
         || evidence.sources.iter().any(|source| {
@@ -46,6 +49,19 @@ pub fn next_routes(
             })
         })
     };
+    match thread {
+        Some(QaThreadScope::Source { source }) => {
+            return cited()
+                .any(|fact| &fact.reference == source)
+                .then(|| source_next_routes(source))
+                .flatten();
+        }
+        Some(QaThreadScope::General) => {
+            return general_next_routes(cited().map(|fact| fact.reference.kind));
+        }
+        Some(_) => return None,
+        None => {}
+    }
     let readiness = cited().find(|source| {
         source.reference.kind == ChatSourceKind::Readiness
             && source.reference.id == ReadinessCheckId::ActorSearch.as_str()
@@ -74,6 +90,80 @@ pub fn next_routes(
         }
         .ok()?;
     Some([refresh, second])
+}
+
+fn source_next_routes(source: &ChatSourceReference) -> Option<[QaNextRoute; 2]> {
+    let prompts = match source.kind {
+        ChatSourceKind::Job => [
+            ("job-status", "What is the current status of this job?"),
+            ("job-progress", "What percentage of this job is complete?"),
+        ],
+        ChatSourceKind::Readiness => [
+            ("check-ready", "Is this readiness check ready now?"),
+            (
+                "check-reason",
+                "Why is this readiness check in its current state?",
+            ),
+        ],
+        _ => return None,
+    };
+    route_pair(prompts, Some(source))
+}
+
+fn general_next_routes(kinds: impl Iterator<Item = ChatSourceKind>) -> Option<[QaNextRoute; 2]> {
+    let (mut metrics, mut jobs, mut readiness) = (false, false, false);
+    for kind in kinds {
+        metrics |= kind == ChatSourceKind::HostMetric;
+        jobs |= matches!(kind, ChatSourceKind::Job | ChatSourceKind::JobCount);
+        readiness |= kind == ChatSourceKind::Readiness;
+    }
+    let mut available = [
+        (
+            metrics,
+            [
+                ("workstation-resources", "What is our resource usage?"),
+                ("workstation-memory", "How much memory is in use?"),
+            ],
+        ),
+        (
+            jobs,
+            [
+                ("workstation-running-jobs", "How many jobs are running?"),
+                (
+                    "workstation-queued-jobs",
+                    "How many jobs are queued on this workstation?",
+                ),
+            ],
+        ),
+        (
+            readiness,
+            [
+                (
+                    "workstation-unresolved-checks",
+                    "Which status checks are unresolved?",
+                ),
+                (
+                    "workstation-ready-checks",
+                    "Which status checks have passed?",
+                ),
+            ],
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(matched, pair)| matched.then_some(pair));
+    let [first, alternate] = available.next()?;
+    let second = available.next().map_or(alternate, |pair| pair[0]);
+    route_pair([first, second], None)
+}
+
+fn route_pair(
+    [first, second]: [(&str, &str); 2],
+    source: Option<&ChatSourceReference>,
+) -> Option<[QaNextRoute; 2]> {
+    let route = |(id, prompt): (&str, &str)| {
+        QaNextRoute::new(id.into(), prompt.into(), source.cloned()).ok()
+    };
+    Some([route(first)?, route(second)?])
 }
 
 fn suppresses_suggestions(question: &str) -> bool {
@@ -435,22 +525,38 @@ mod tests {
             sampled_at_ms: 1,
         };
         let reply = format!("{readiness} {job}");
-        let [refresh, compare] = next_routes(&evidence, &reply, true).unwrap();
+        let [refresh, compare] = next_routes(&evidence, &reply, true, None).unwrap();
         assert_eq!(refresh.prompt, "Is actor search ready now?");
         assert_eq!(compare.id, COMPARE_JOB_ROUTE);
         assert_eq!(compare.source.unwrap().id, "job-42");
-        assert!(next_routes(&evidence, readiness, false).is_none());
+        assert!(next_routes(&evidence, readiness, false, None).is_none());
         assert_eq!(
-            next_routes(&evidence, readiness, true).unwrap()[1].id,
+            next_routes(&evidence, readiness, true, None).unwrap()[1].id,
             INDEX_HISTORY_ROUTE
         );
         assert!(next_routes(
             &evidence,
             "Search is unavailable because the worker ran out of memory.",
-            true
+            true,
+            None,
         )
         .is_none());
+        let selected = evidence.sources[1].reference.clone();
+        let job_thread = QaThreadScope::Source {
+            source: selected.clone(),
+        };
+        let job_routes = next_routes(&evidence, job, false, Some(&job_thread)).unwrap();
+        assert!(job_routes
+            .iter()
+            .all(|route| route.source.as_ref() == Some(&selected)));
+        assert_ne!(job_routes[0].prompt, job_routes[1].prompt);
+        assert!(next_routes(&evidence, readiness, true, Some(&job_thread)).is_none());
+
+        let general = next_routes(&evidence, &reply, false, Some(&QaThreadScope::General)).unwrap();
+        assert!(general.iter().all(|route| route.source.is_none()));
+        assert_ne!(general[0].prompt, general[1].prompt);
         evidence.request.question.push_str(" No suggestions.");
-        assert!(next_routes(&evidence, &reply, true).is_none());
+        assert!(next_routes(&evidence, &reply, true, None).is_none());
+        assert!(next_routes(&evidence, job, false, Some(&job_thread)).is_none());
     }
 }

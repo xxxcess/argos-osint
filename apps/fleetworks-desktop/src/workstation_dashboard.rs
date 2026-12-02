@@ -28,7 +28,7 @@ impl HostResourceReading {
             .map_or_else(|| "—".to_owned(), |value| format!("{value:.0}%"))
     }
 
-    fn pressure(self) -> (StatusTone, &'static str) {
+    pub(crate) fn pressure(self) -> (StatusTone, &'static str) {
         match self.value {
             None => (StatusTone::Neutral, "unavailable"),
             Some(_) if self.stale => (StatusTone::Neutral, "stale"),

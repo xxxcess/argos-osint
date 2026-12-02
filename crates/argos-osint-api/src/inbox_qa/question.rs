@@ -5,6 +5,7 @@ pub(super) use argos_osint_core::nlp::conversation::Metric;
 use argos_osint_core::nlp::Span;
 use fleetworks_contracts::chat::is_inbox_notification_question;
 use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,7 +45,6 @@ pub(super) struct ActiveJobQuery {
 pub(super) enum ActiveJobRead {
     Status,
     Progress,
-    Logs,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,6 +93,87 @@ const CURRENT_TIME: &[&str] = &[" right now", " currently", " at the moment", " 
 
 pub(super) fn classify(question: &str) -> Question {
     classify_with_source(question, None)
+}
+
+/// Route an independent General turn to current workstation observations only.
+pub(super) fn classify_general(question: &str) -> Question {
+    let intent = classify(question);
+    match intent {
+        Question::Readiness(_)
+        | Question::ReadinessExplanation(_)
+        | Question::StatusChecks(_)
+        | Question::Metric(_)
+        | Question::HostResources
+        | Question::JobsSummary
+        | Question::RunningJobList
+        | Question::Summary => intent,
+        Question::Unsupported | Question::JobProgress | Question::ContextStatus(_) => {
+            active_job_query(question).map_or(Question::Unsupported, Question::ActiveJob)
+        }
+        _ => Question::Unsupported,
+    }
+}
+
+/// A selected anchor is the whole scope. A name or qualifier for a different
+/// subject cannot redirect the request or turn it into an explanation of the anchor.
+pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Question {
+    let normalized = normalized_question(question);
+    let text = without_closing_courtesy(without_opening_courtesy(trim_sentence_end(&normalized)));
+    let current = strip_any_suffix(text, CURRENT_TIME).unwrap_or(text);
+    let words = terms(current);
+    let intent = classify_with_source(question, Some(source.kind));
+    match source.kind {
+        ChatSourceKind::Job
+            if !includes(&words, &["cycle", "readiness", "indexing"])
+                && !words.windows(2).any(|pair| {
+                    matches!(
+                        pair,
+                        ["the" | "this" | "that" | "attached" | "selected", "check"]
+                            | ["which" | "what", "job" | "task"]
+                    )
+                }) =>
+        {
+            match intent {
+                Question::ExplainSelected
+                | Question::JobProgress
+                | Question::ContextStatus(ChatSourceKind::Job)
+                | Question::ContextLogs(ChatSourceKind::Job) => intent,
+                Question::Unsupported | Question::Greeting
+                    if matches!(current, "how is it" | "how's it going" | "what about it") =>
+                {
+                    Question::ContextStatus(ChatSourceKind::Job)
+                }
+                _ => Question::Unsupported,
+            }
+        }
+        ChatSourceKind::Readiness => match intent {
+            Question::Readiness(check) | Question::ReadinessExplanation(check)
+                if source.id == check.as_str() =>
+            {
+                Question::ExplainSelected
+            }
+            Question::ExplainSelected | Question::FollowUp
+                if !includes(&words, &["job", "task", "cycle", "indexing"]) =>
+            {
+                Question::ExplainSelected
+            }
+            Question::Unsupported
+                if matches!(
+                    current,
+                    "status"
+                        | "status of this readiness check"
+                        | "what is the status of this readiness check"
+                        | "is this readiness check ready"
+                        | "why is this readiness check in its current state"
+                        | "is it ready"
+                ) =>
+            {
+                Question::ExplainSelected
+            }
+            _ => Question::Unsupported,
+        },
+        _ => Question::Unsupported,
+    }
 }
 
 /// Recognize supported reads using an explicit or selected subject. Unrecognized
@@ -675,6 +756,7 @@ pub(super) fn active_job_query(question: &str) -> Option<ActiveJobQuery> {
             .any(|words| matches!(words, ["the", "job" | "task"]));
     if (!job && operation.is_none())
         || !active_scope
+        || includes(&words, LOG_WORDS)
         || operations.next().is_some()
         || words.windows(2).any(|words| {
             matches!(
@@ -691,7 +773,6 @@ pub(super) fn active_job_query(question: &str) -> Option<ActiveJobQuery> {
                 PRESENT_WORDS,
                 STATUS_WORDS,
                 PROGRESS_WORDS,
-                LOG_WORDS,
                 WORKSTATION_WORDS,
                 &[
                     "actor",
@@ -724,9 +805,7 @@ pub(super) fn active_job_query(question: &str) -> Option<ActiveJobQuery> {
     {
         return None;
     }
-    let read = if includes(&words, LOG_WORDS) {
-        ActiveJobRead::Logs
-    } else if asks_job_progress(&words) {
+    let read = if asks_job_progress(&words) {
         ActiveJobRead::Progress
     } else if includes(&words, STATUS_WORDS) {
         ActiveJobRead::Status
@@ -1287,6 +1366,10 @@ fn host_resources(query: &str) -> bool {
         | "system resources"
         | "resource snapshot"
         | "host resource snapshot"
+        | "resource pressure"
+        | "host resource pressure"
+        | "which resource is under the most pressure"
+        | "which resource has the highest usage"
         | "cpu, memory, and disk"
         | "cpu, memory and disk"
         | "cpu memory and disk"
@@ -1554,10 +1637,131 @@ mod tests {
     use super::Question;
     use super::StatusChecks;
     use fleetworks_contracts::chat::ChatSourceKind;
+    use fleetworks_contracts::chat::ChatSourceReference;
     use fleetworks_contracts::readiness::ReadinessCheckId;
 
     fn classify(prompt: &str) -> Question {
         super::classify(prompt)
+    }
+
+    #[test]
+    fn explicit_source_questions_keep_exact_kind_and_readiness_id() {
+        use super::classify_source;
+
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "one-job".into()).unwrap();
+        let readiness =
+            ChatSourceReference::new(ChatSourceKind::Readiness, "actor_search".into()).unwrap();
+        for (prompt, expected) in [
+            ("How much of this job is complete?", Question::JobProgress),
+            (
+                "What percentage of this job is complete?",
+                Question::JobProgress,
+            ),
+            ("How far along is it?", Question::JobProgress),
+            (
+                "What is the current status of this job?",
+                Question::ContextStatus(ChatSourceKind::Job),
+            ),
+            ("What happened with this job?", Question::ExplainSelected),
+            (
+                "Show the selected job's logs.",
+                Question::ContextLogs(ChatSourceKind::Job),
+            ),
+        ] {
+            assert_eq!(classify_source(prompt, &job), expected, "{prompt}");
+        }
+        for prompt in [
+            "Is actor search ready now?",
+            "What happened with this readiness check?",
+            "What happened with this cycle?",
+            "Why did the indexing job fail?",
+            "Which job failed?",
+            "How far along is job other-job?",
+            "How far along is this job, and what is RAM?",
+        ] {
+            assert_eq!(
+                classify_source(prompt, &job),
+                Question::Unsupported,
+                "{prompt}"
+            );
+        }
+        for prompt in [
+            "Is actor search ready now?",
+            "Is this readiness check ready now?",
+            "Why is this readiness check in its current state?",
+            "What happened with this readiness check?",
+            "What about now?",
+        ] {
+            assert_eq!(
+                classify_source(prompt, &readiness),
+                Question::ExplainSelected,
+                "{prompt}"
+            );
+        }
+        for prompt in [
+            "Is the gateway ready?",
+            "What happened with this job?",
+            "What are our status checks?",
+            "What is the current memory usage?",
+            "Who is Obama?",
+        ] {
+            assert_eq!(
+                classify_source(prompt, &readiness),
+                Question::Unsupported,
+                "{prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn general_questions_require_independent_current_workstation_intent() {
+        use super::classify_general;
+
+        for (prompt, expected) in [
+            (
+                "What is our workstation status right now?",
+                Question::Summary,
+            ),
+            (
+                "Which resource is under the most pressure?",
+                Question::HostResources,
+            ),
+            (
+                "How much memory is the workstation using?",
+                Question::Metric(Metric::Memory),
+            ),
+            ("What jobs are running?", Question::RunningJobList),
+            ("What is the current workstation status?", Question::Summary),
+            ("What is the current job activity?", Question::JobsSummary),
+            ("What is our resource usage?", Question::HostResources),
+            (
+                "Does the catalog need seeding?",
+                Question::Readiness(ReadinessCheckId::ActorCatalog),
+            ),
+            (
+                "Show me the workstation status checks.",
+                Question::StatusChecks(StatusChecks::All),
+            ),
+            (
+                "Which status checks are unresolved?",
+                Question::StatusChecks(StatusChecks::Unresolved),
+            ),
+        ] {
+            assert_eq!(classify_general(prompt), expected, "{prompt}");
+        }
+        assert!(matches!(
+            classify_general("How far along is the running job?"),
+            Question::ActiveJob(_)
+        ));
+        for prompt in [
+            "Who is Obama?",
+            "Can you repeat your last answer?",
+            "What was the memory usage yesterday?",
+            "What is the current memory usage, and what is RAM?",
+            "Show the latest logs for the running job.",
+        ] {
+            assert_eq!(classify_general(prompt), Question::Unsupported, "{prompt}");
+        }
     }
 
     #[test]
@@ -1586,12 +1790,6 @@ mod tests {
                 Some(ActiveJobOperation::IndexActors),
                 None,
             ),
-            (
-                "Could you show the latest log for our running job?",
-                ActiveJobRead::Logs,
-                None,
-                Some("running"),
-            ),
         ] {
             assert_eq!(
                 active_job_query(prompt),
@@ -1605,6 +1803,8 @@ mod tests {
         }
         for prompt in [
             "What are job logs?",
+            "Could you show the latest log for our running job?",
+            "Show the current job status and logs.",
             "How far along is it?",
             "Show the latest logs for the failed job.",
             "How far along was the actor seed yesterday?",

@@ -436,7 +436,10 @@ class LocalIpcSession:
         self.socket.sendall(encode_frame({"frame": "shutdown", "body": {"reason": reason}}))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            frame = read_frame(self.reader)
+            try:
+                frame = read_frame(self.reader)
+            except TimeoutError as error:
+                raise TimeoutError("Timed out waiting for shutdown_ack") from error
             if frame is None:
                 raise ValueError("EOF before receiving shutdown_ack")
             if frame.get("frame") == "event":

@@ -1563,7 +1563,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let main_width = cx.layout_size("main-area").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let connected_routes = state.connected() && !gateway_page;
-    // Leave room beside the centered tabs for the three metric icons and Inbox badge.
+    // Leave room for the tabs, three metric icons and Inbox badge.
     let route_status_density = main_width
         .filter(|width| {
             *width >= 600.0 && shell_width.is_some_and(|width| width >= 860.0) && connected_routes
@@ -1730,32 +1730,23 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             // The navigation band spans the workspace and docks. Keep route-specific scope
             // inside the page so either rail can resize without moving the destination buttons.
             route_tabs_band = Some(
-                rune::el()
+                rune::row()
                     .key("route-tabs-bar")
                     .w_full()
                     .h(48.0)
-                    .child(
-                        rune::row()
-                            .w_full()
-                            .h_full()
-                            .justify_center()
-                            .center_y()
-                            .child(floating_route_tabs(state, &kit, preferences)),
-                    )
-                    .child(
-                        rune::row()
-                            .pin(Some(20.0), Some(0.0), None, Some(0.0))
-                            .center_y()
-                            .child(activity_slot()),
-                    )
-                    .child(
-                        workstation_status_controls(state, &kit, preferences, density).pin(
-                            None,
-                            Some(0.0),
-                            Some(12.0),
-                            Some(0.0),
-                        ),
-                    ),
+                    .pl(20.0)
+                    .pr(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(floating_route_tabs(state, &kit, preferences))
+                    .child(activity_slot())
+                    .child(rune::spacer())
+                    .child(workstation_status_controls(
+                        state,
+                        &kit,
+                        preferences,
+                        density,
+                    )),
             );
             if shows_resource_scope {
                 content = content.child(
@@ -2046,7 +2037,7 @@ enum TelemetryDensity {
 
 impl TelemetryDensity {
     fn for_route_width(width: f32) -> Self {
-        // Leave space around the centered tabs, including the widest Inbox badge.
+        // Account for the tab group and the widest Inbox badge.
         if width >= 980.0 {
             Self::Labeled
         } else if width >= 812.0 {

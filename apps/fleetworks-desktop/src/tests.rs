@@ -307,8 +307,8 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
             let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
             let band = status_check_element(&runtime, "route-tabs-bar").rect;
             assert!(
-                (center(tabs, 0) - center(band, 0)).abs() < 0.5,
-                "tabs centered at {width}"
+                (tabs[0] - band[0] - 20.0).abs() < 0.5,
+                "tabs left-aligned at {width}"
             );
             assert!(
                 (center(tabs, 1) - center(bell.rect, 1)).abs() < 0.5,
@@ -318,6 +318,9 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
                 tabs[0] + tabs[2] + 6.0 <= metrics.rect[0],
                 "tabs and metrics fit at {width}"
             );
+            let activity = status_check_element(&runtime, "activity-slot").rect;
+            assert!(tabs[0] + tabs[2] <= activity[0]);
+            assert!(activity[0] + activity[2] <= metrics.rect[0]);
             assert!(!runtime
                 .elements()
                 .iter()

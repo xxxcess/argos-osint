@@ -5,7 +5,7 @@
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
 <path d="M 32 98 H 1168 M 262 98 V 662 M 942 98 V 662" stroke="#bbb"/>
-<text x="470" y="72" class="small">Data · Vault · Roles · Tools · Jobs</text>
+<text x="282" y="72" class="small">Data · Vault · Roles · Tools · Jobs</text>
 <text x="970" y="72" class="small">Telemetry · Inbox bell</text>
 <text x="52" y="129" class="zone">SIDEBAR</text>
 <rect x="48" y="144" width="196" height="36" rx="6" class="focus"/>

@@ -156,7 +156,7 @@ fn phase_marker(phase: Phase, marker: Marker, kit: &Kit) -> El {
             (marker == Marker::Complete)
                 .then(|| rune::icon(kit.glyph.check, 9.0).color(theme::hex(theme::SURFACE))),
         );
-    let connector = rune::el().w(1.0).grow(1.0).fill(kit.c.border);
+    let connector = rune::el().w(1.0).grow(1.0).fill(kit.c.border_weak);
     rune::row()
         .key(phase.key())
         .role("group")

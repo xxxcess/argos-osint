@@ -32,7 +32,7 @@ on:
       components:
         description: Standard dispatch component or exact-PR supplement
         type: choice
-        options: [auto, native, backend, all, macos, amd64-buildx]
+        options: [auto, native, backend, all, macos, amd64-buildx, linux-visuals]
         default: auto
       macos_target:
         description: Architecture for early Mac packages
@@ -69,7 +69,7 @@ concurrency:
     inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' ||
     (inputs.stage == 'standard' && inputs.components == 'macos' &&
     format('macos-preview-{0}{1}', inputs.pr || inputs.head, inputs.macos_target && inputs.macos_target != 'both' && format('-{0}', inputs.macos_target) || '')) ||
-    (inputs.stage == 'standard' && inputs.components == 'amd64-buildx' && format('amd64-buildx-{0}', inputs.pr)) ||
+    (inputs.stage == 'standard' && contains(fromJson('["amd64-buildx","linux-visuals"]'), inputs.components) && format('{0}-{1}', inputs.components, inputs.pr)) ||
     inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
@@ -156,7 +156,8 @@ jobs:
     name: Verify the supplemental PR source
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
-      inputs.components == 'amd64-buildx' && !inputs.depot_linux_native_pilot &&
+      contains(fromJson('["amd64-buildx","linux-visuals"]'), inputs.components) &&
+      !inputs.depot_linux_native_pilot &&
       (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -169,7 +170,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.components == 'amd64-buildx' && '0' || '1' }}
           persist-credentials: false
           lfs: false
       - name: Pin the open nightly PR
@@ -185,11 +186,12 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "$STANDARD_BASE" || "$IMAGE_BUILDER" != auto || "$EMBEDDED_IMAGE" == true ]]; then
-            echo '::error::Supplemental verification uses the PR base and its selected first-pass image checks'
+            echo '::error::Supplemental verification uses the pinned PR source and fixed provider'
             exit 1
           fi
           python3 .github/scripts/fleetworks_ci.py supplemental-source --output "$GITHUB_OUTPUT"
       - name: Select affected first-pass AMD64 images
+        if: inputs.components == 'amd64-buildx'
         id: images
         env:
           BASE_SHA: ${{ steps.source.outputs.base }}
@@ -205,9 +207,75 @@ jobs:
           PYTHONPATH="$planner/scripts" python3 .github/scripts/fleetworks_ci.py amd64-review-images \
             --base "$BASE_SHA" --head "$HEAD_SHA" --output "$GITHUB_OUTPUT"
 
+  supplemental_linux_visuals:
+    name: Supplemental Workstation Status and Assistant fixtures / Linux x86_64
+    needs: supplemental_scope
+    if: inputs.components == 'linux-visuals'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EXPECTED_HEAD: ${{ needs.supplemental_scope.outputs.head }}
+      LINUX_TARGET: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.supplemental_scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+      - name: Install native fixture dependencies and pinned Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config binutils libclang-dev \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxkbcommon-x11-0 \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev vulkan-tools mesa-vulkan-drivers
+          toolchain="$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' rust-toolchain.toml | head -n 1)"
+          test -n "$toolchain"
+          rustup toolchain install "$toolchain" --profile minimal --target "$LINUX_TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-native-${{ env.LINUX_TARGET }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml', 'rust-toolchain.toml') }}
+          workspaces: . -> target/agents
+          save-if: false
+      - name: Render the affected Rune scenes with Lavapipe
+        shell: bash
+        run: |
+          set -euo pipefail
+          icd="$(find /usr/share/vulkan/icd.d /etc/vulkan/icd.d -maxdepth 1 \
+            \( -type f -o -type l \) \( -name 'lvp_icd*.json' -o -name 'pipe_icd*.json' \) \
+            2>/dev/null | head -n 1 || true)"
+          test -n "$icd"
+          export VK_ICD_FILENAMES="$icd"
+          export VK_DRIVER_FILES="$icd"
+          vulkaninfo --summary
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/supplemental-native-ui" \
+            --scene workstation-status-checks-progress \
+            --scene workstation-status-checks-mixed-matte \
+            --scene workstation-status-checks-mixed-reduced-motion \
+            --scene inbox-qa-writing \
+            --scene inbox-qa-writing-matte \
+            --scene inbox-qa-writing-reduced-motion \
+            --scene inbox-qa-stopped-restored \
+            --size 640x480 --size 1280x800 --size 1600x900 --scale 1 --scale 2
+      - name: Retain exact-revision PNGs, trees, and fixture manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Linux-Status-Assistant-Fixtures-${{ needs.supplemental_scope.outputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/supplemental-native-ui/
+          if-no-files-found: error
+          retention-days: 7
+
   scope:
     name: Select verification scopes
-    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx","linux-visuals"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -854,7 +922,7 @@ jobs:
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx","linux-visuals"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1067,7 +1135,7 @@ jobs:
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
     needs: [scope, source_checks, release_images, release_images_nightly]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx","linux-visuals"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
@@ -1171,7 +1239,7 @@ jobs:
   required:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJson('["macos","amd64-buildx","linux-visuals"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     steps:
       - name: Require every selected check and publication

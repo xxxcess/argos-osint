@@ -70,6 +70,8 @@ gh workflow run fleetworks.yml --ref ci/macos-preview-assistant-heads \
   -f stage=standard -f components=amd64-buildx -f pr="$pr_number" -f head="$pr_head"
 ```
 
+The same launcher accepts `components=linux-visuals` for Workstation Status and Assistant scenes on Linux x86_64. This runs the Rune fixture harness at 640 × 480, 1280 × 800 and 1600 × 900 at 1× and 2×. The artifact contains the PNGs, accessibility trees and manifest for the candidate SHA.
+
 ## GitHub Actions and Depot build routing
 
 GitHub-hosted runners are the default. They build Docker images with Buildx and run the selected smoke and publication checks on the matching architecture. This covers review images, nightly release images and the optional Embedded desktop image. Linux desktop packaging also uses a GitHub-hosted runner by default.

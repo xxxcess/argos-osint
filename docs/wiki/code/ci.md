@@ -72,7 +72,7 @@ The [image helper](../../../.github/scripts/release_images.py) builds and loads 
 
 ### Switch the default provider
 
-Use independent Actions repository variables for the Nightly review passes.
+Use independent Actions repository variables for the Nightly review passes. Choose GitHub-hosted runners for short scopes and Depot for longer supported work. Base the estimate on the affected targets and dependency graph, build profile, cache state and timings from comparable runs.
 
 | Variable | Default | Choices |
 | --- | --- | --- |
@@ -211,7 +211,7 @@ Only trusted integration pushes get publication writes, with packages permission
 
 ## Nightly gsd order
 
-Run affected checks, tests, builds, smoke runs and captures in GitHub Actions whenever supported. Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture, and keep local execution for authorized host-specific evidence GitHub cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
+Orchestrate affected checks, tests, builds, smoke runs and captures through GitHub Actions using the [per-pass provider settings](#switch-the-default-provider). Reuse exact-head artifacts for review. Use a scoped dispatch when the normal jobs lack a required capture. Keep local execution for authorized host-specific evidence that hosted runners cannot supply. [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first)
 
 [GSD Nightly: Core](../../../.github/workflows/gsd-nightly-core.yml) covers functional application logic across the Cargo workspace. [GSD Nightly: UI](../../../.github/workflows/gsd-nightly-ui.yml) focuses on review, polish, and refinement of Rune, Rune Kit, and React Native Web production views. The shared planner dispatches the selected work to each reusable workflow and keeps one required result per pass.
 

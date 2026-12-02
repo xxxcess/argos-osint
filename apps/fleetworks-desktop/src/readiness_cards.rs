@@ -209,7 +209,13 @@ pub(crate) fn workstation_section(state: &State, preferences: ViewPreferences, k
             disclosure_trigger("trigger", format!("Health · {health}"), open, kit)
                 .fill(kit.c.layer_01)
                 .child(ui_components::status_dot(tone, preferences).key("workstation-health-dot"))
-                .child(disclosure_text("Health", kit))
+                .child(
+                    rune::icon(&icons::SHIELD_CHECK, 16.0)
+                        .key("workstation-health-icon")
+                        .color(kit.c.std_text)
+                        .a11y_hidden(),
+                )
+                .child(rune::spacer())
                 .child(chevron(open, kit))
                 .on_press(|state: &mut State| {
                     state.workstation_status_checks_open = !state.workstation_status_checks_open;

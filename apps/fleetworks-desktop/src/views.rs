@@ -2439,9 +2439,13 @@ mod tests {
             assert!(elements.iter().any(|element| {
                 !element.exiting
                     && element.path.starts_with(&trigger_path)
-                    && element.text.as_deref() == Some("Health")
+                    && element.key.as_deref() == Some("workstation-health-icon")
+                    && !element.focusable
                     && element.visible[2] > 0.0
                     && element.visible[3] > 0.0
+            }));
+            assert!(!elements.iter().any(|element| {
+                element.path.starts_with(&trigger_path) && element.text.as_deref() == Some("Health")
             }));
         };
         for size in [(1180.0, 780.0), (640.0, 480.0)] {

@@ -1480,10 +1480,9 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
         .children(
             crate::readiness_cards::actor_catalog_needs_data(state).then(|| {
                 workstation_button(
-                    ActionButton::new("Seed actors")
+                    ActionButton::icon_only("Seed actors", &icons::SEED)
                         .key(CONNECT_SEED_ACTORS)
-                        .icon(&icons::SEED)
-                        .finish(MetalFinish::FracturedConfirm)
+                        .finish(MetalFinish::FracturedAvatar(StatusTone::Ok))
                         .disabled(!crate::readiness_cards::can_seed_actor_catalog(state)),
                     preferences,
                     kit,
@@ -1493,6 +1492,7 @@ fn workstation_connection_actions(state: &State, preferences: ViewPreferences, k
                         }
                     },
                 )
+                .help("Seed actors")
                 .focus_return(WORKSTATION_CONNECTION_TOGGLE)
             }),
         )
@@ -3167,6 +3167,11 @@ mod tests {
                 let power = element(super::CONNECT_EMBEDDED);
                 let connect = element(connect_key);
                 let center_x = |rect: [f32; 4]| rect[0] + rect[2] * 0.5;
+                assert_eq!(
+                    (seed.rect[2], seed.rect[3], seed.radius),
+                    (44.0, 44.0, 22.0)
+                );
+                assert!((center_x(seed.rect) - center_x(connect.rect)).abs() < 0.5);
                 assert_eq!(connect.rect, collapsed_connect);
                 assert_eq!(chevron.visible, chevron.rect);
                 assert!((center_x(chevron.rect) - center_x(connect.rect)).abs() < 0.5);

@@ -1823,6 +1823,7 @@ mod tests {
                         source_complete: true,
                         writer_epoch: 1,
                     }),
+                    visible_documents: None,
                     rebuilding: None,
                     retained_generations: 1,
                     retained_generation_ids: vec![index_generation],

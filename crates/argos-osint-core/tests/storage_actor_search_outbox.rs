@@ -73,6 +73,7 @@ async fn status(repo: &Repository) -> ActorIndexStatus {
             source_complete: false,
             writer_epoch: 0,
         }),
+        visible_documents: None,
         rebuilding: None,
         retained_generations: 0,
         retained_generation_ids: Vec::new(),

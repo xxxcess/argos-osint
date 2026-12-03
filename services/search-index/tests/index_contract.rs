@@ -96,11 +96,20 @@ fn ids(engine: &Engine, query: &str) -> Vec<String> {
 #[test]
 fn disk_commit_reload_reopen_and_ambiguous_ack_replay_preserve_one_actor() {
     let (_temporary, config) = fixture();
+    let mut hidden_projection = actor("actor:hidden", 1, "Hidden Harbor", &[])
+        .projection
+        .expect("fixture projection");
+    hidden_projection.eligible = false;
+    let hidden = ActorIndexMutation::new("actor:hidden".into(), 1, Some(hidden_projection))
+        .expect("valid ineligible projection");
     let request = batch(
         "seed-batch-1",
         "g1",
         0,
-        vec![actor("actor:harbor", 1, "Harbor Union", &["Harbor"])],
+        vec![
+            actor("actor:harbor", 1, "Harbor Union", &["Harbor"]),
+            hidden,
+        ],
     );
     {
         let engine = Engine::open(config.clone()).expect("new owned disk index");
@@ -126,15 +135,9 @@ fn disk_commit_reload_reopen_and_ambiguous_ack_replay_preserve_one_actor() {
         .expect("same batch after uncertain acknowledgement");
     assert!(replay.replayed);
     assert_eq!(ids(&engine, "Harbor"), ["actor:harbor"]);
-    assert_eq!(
-        engine
-            .status()
-            .expect("read status")
-            .active
-            .expect("active")
-            .visible_checkpoint,
-        1
-    );
+    let status = engine.status().expect("read status");
+    assert_eq!(status.active.expect("active").visible_checkpoint, 1);
+    assert_eq!(status.visible_documents, Some(1));
 }
 
 #[test]
@@ -155,6 +158,10 @@ fn tombstone_fences_stale_resurrection_after_restart() {
             .apply(&batch("delete", "g1", 1, vec![tombstone]))
             .expect("durable tombstone");
         assert!(ids(&engine, "Harbor").is_empty());
+        assert_eq!(
+            engine.status().expect("current status").visible_documents,
+            Some(0)
+        );
     }
     let engine = Engine::open(config).expect("reopen tombstone");
     let failure = engine
@@ -167,15 +174,9 @@ fn tombstone_fences_stale_resurrection_after_restart() {
         .expect_err("old actor cannot resurrect");
     assert_eq!(failure.code, "obsolete_projection_revision");
     assert!(ids(&engine, "Harbor").is_empty());
-    assert_eq!(
-        engine
-            .status()
-            .expect("status")
-            .active
-            .expect("active")
-            .visible_checkpoint,
-        2
-    );
+    let status = engine.status().expect("read status");
+    assert_eq!(status.active.expect("active").visible_checkpoint, 2);
+    assert_eq!(status.visible_documents, Some(0));
 }
 
 #[test]

@@ -102,6 +102,36 @@ pub fn install(state: &mut State, rows: Vec<ActivityJob>) {
     state.complete_scoped_jobs(ticket, Ok(page));
 }
 
+pub fn workstation_updates(state: &mut State) {
+    let at = |seconds| now() + chrono::Duration::seconds(seconds);
+    let mut indexing = row(
+        "synthetic-status-index",
+        "Workstation",
+        "index_actor_catalog",
+        "running",
+    );
+    indexing.active_since = at(-42).to_rfc3339();
+    indexing.phase = "Background indexing".into();
+    indexing.progress_done = Some(1_248);
+    indexing.progress_total = Some(2_000);
+    let mut seed = row(
+        "synthetic-status-seed",
+        "Workstation",
+        "actor_seed",
+        "queued",
+    );
+    seed.phase = "Waiting for worker".into();
+    let mut tool = row("synthetic-status-tool", "tools", "manual_tool", "running");
+    tool.active_since = at(-45).to_rfc3339();
+    state.fixture_workstation_active_jobs(vec![indexing.clone(), tool.clone()]);
+    state.fixture_observe_workstation_activity(at(-30));
+    tool.state = "completed".into();
+    tool.finished_at = at(-28).to_rfc3339();
+    install(state, vec![tool]);
+    state.fixture_workstation_active_jobs(vec![indexing, seed]);
+    state.fixture_observe_workstation_activity(at(-25));
+}
+
 pub fn inbox_activity(state: &mut State) {
     install(
         state,

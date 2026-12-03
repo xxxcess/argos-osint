@@ -110,9 +110,15 @@ fn click(runtime: &mut Runtime<State>, key: &str, clock: &mut f64) {
     *clock += 1.0 / 60.0;
     runtime.frame(*clock);
     let (x, y) = runtime.find(key).expect("actual maintenance control");
+    let control = runtime
+        .elements()
+        .into_iter()
+        .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .expect("presented maintenance control");
+    let [left, top, width, height] = control.visible;
     assert!(
-        (0.0..1180.0).contains(&x) && (140.0..1200.0).contains(&y),
-        "control must be inside the scroll viewport"
+        !control.inert && (left..left + width).contains(&x) && (top..top + height).contains(&y),
+        "{key} must be reachable inside its actual viewport: {control:?}"
     );
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
@@ -1460,7 +1466,13 @@ fn workstation_index_confirmation_has_one_title_and_keeps_both_actions() {
         .to_string()
         .contains("Shared backend catalog"));
     for key in ["maintenance-confirm", "maintenance-cancel"] {
-        let (rect, _) = runtime.presented(key).expect("confirmation action");
+        let control = runtime
+            .elements()
+            .into_iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .expect("confirmation action");
+        let rect = control.rect;
+        assert_eq!(control.visible, rect, "{key} is clipped");
         assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 640.0);
         assert!(rect[1] >= 0.0 && rect[1] + rect[3] <= 480.0);
     }

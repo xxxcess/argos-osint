@@ -444,6 +444,73 @@ impl NativeContainer {
         Ok(path.to_path_buf())
     }
 
+    /// Measure the regular files in an existing private Embedded datastore folder.
+    ///
+    /// Reads metadata only. The caller selects the folder and runs this blocking
+    /// operation off the interface thread. Symlinks are not followed.
+    pub fn measure_local_backend_folder(path: &Path, canceled: impl Fn() -> bool) -> Result<u64> {
+        validate_local_state_dir_path(path)?;
+        let root = fs::open_absolute_directory(path)?;
+        let root_identity = fs::directory_identity(&root, true)?;
+        let mut directories = vec![(root_identity, rustix::fs::Dir::new(root)?)];
+        let mut total = 0_u64;
+        while let Some((_, directory)) = directories.last_mut() {
+            anyhow::ensure!(!canceled(), "datastore measurement canceled");
+            let Some(entry) = directory.read().transpose()? else {
+                directories.pop();
+                continue;
+            };
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let parent = directory.fd()?;
+            let stat = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(error) => return Err(error).context("inspect datastore entry"),
+            };
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {
+                    let bytes =
+                        u64::try_from(stat.st_size).context("invalid datastore file size")?;
+                    total = total
+                        .checked_add(bytes)
+                        .context("datastore size exceeds range")?;
+                }
+                FileType::Directory => {
+                    let child = match rustix::fs::openat(
+                        parent,
+                        name,
+                        fs::DIRECTORY_FLAGS,
+                        Mode::empty(),
+                    ) {
+                        Ok(child) => child,
+                        Err(rustix::io::Errno::NOENT) => continue,
+                        Err(error) => return Err(error).context("open datastore child directory"),
+                    };
+                    let identity = ObjectIdentity::from_stat(&rustix::fs::fstat(&child)?)?;
+                    anyhow::ensure!(
+                        identity == ObjectIdentity::from_stat(&stat)?
+                            && identity.device == root_identity.device
+                            && directories
+                                .iter()
+                                .all(|(ancestor, _)| *ancestor != identity),
+                        "datastore directory changed or includes a mounted directory"
+                    );
+                    directories.push((identity, rustix::fs::Dir::new(child)?));
+                }
+                _ => {}
+            }
+        }
+        let current = fs::open_absolute_directory(path)?;
+        anyhow::ensure!(
+            fs::directory_identity(&current, true)? == root_identity,
+            "selected datastore folder changed during measurement"
+        );
+        Ok(total)
+    }
+
     /// Add/edit using an explicit catalog revision; no last-writer-wins overwrite.
     /// Run on a blocking worker. This does not connect, copy token bytes or alter
     /// workspace identities, bindings or backend-global settings.

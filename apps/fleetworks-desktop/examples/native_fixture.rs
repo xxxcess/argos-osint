@@ -711,7 +711,7 @@ mod native {
         turn.stage = work;
         turn.cursor = 1;
         turn.accepted_at = Some(1_767_225_600);
-        if stage == QaTurnState::Running && work.is_none() {
+        if stage == QaTurnState::Running && work.is_none_or(|stage| stage == QaTurnStage::Writing) {
             turn.provisional_reply = Some("Let me check actor search readiness.".into());
         }
         turn.limitation = limitation;
@@ -808,6 +808,21 @@ mod native {
             Some(QaTurnStage::Writing),
             None,
         );
+    }
+
+    fn inbox_qa_stopped(state: &mut State) {
+        inbox_qa_writing(state);
+        let mut turn = QaTurn::queued(
+            "fixture-turn-1".into(),
+            "fixture-request-1".into(),
+            "Why isn’t actor search ready?".into(),
+        );
+        turn.state = QaTurnState::Canceled;
+        turn.accepted_at = Some(1_767_225_600);
+        turn.completed_at = Some(1_767_225_602);
+        turn.response_time_ms = Some(2_410);
+        turn.cursor = 3;
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), Some(turn));
     }
 
     fn inbox_qa_answered(state: &mut State) {
@@ -1122,15 +1137,15 @@ mod native {
     }
 
     fn workstation_status(state: &mut State) {
-        readiness_scenes::embedded_status_checks(state);
+        readiness_scenes::workstation_health_pages(state);
         state.host_metrics = Load::Ready(fleetworks_desktop::workstation_dashboard::HostMetrics {
             cpu_percent: Some(18.0),
             memory_percent: Some(0.0),
             disk_percent: None,
             ..Default::default()
         });
-        jobs_scenes::install(state, Vec::new());
         state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
+        readiness_scenes::status_activity(state);
         state.workstation_status_checks_open = true;
     }
 
@@ -1354,7 +1369,18 @@ mod native {
                         None,
                     );
                 }),
-                ("inbox-qa-writing", inbox_qa_writing),
+                ("inbox-qa-writing", |state| {
+                    inbox_qa_writing(state);
+                    state.fixture_open_inbox_chat_popout();
+                }),
+                ("inbox-qa-writing-matte", |state| {
+                    review_appearance(state, inbox_qa_writing, ReviewAppearance::Matte);
+                    state.fixture_open_inbox_chat_popout();
+                }),
+                ("inbox-qa-writing-reduced-motion", |state| {
+                    review_appearance(state, inbox_qa_writing, ReviewAppearance::ReducedMotion);
+                    state.fixture_open_inbox_chat_popout();
+                }),
                 ("inbox-qa-trace-writing", |state| {
                     inbox_qa_writing(state);
                     state.fixture_show_inbox_qa_trace();
@@ -1382,7 +1408,8 @@ mod native {
                 ("inbox-qa-answered", inbox_qa_answered),
                 ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-job-follow-up", inbox_qa_job_follow_up),
-                ("inbox-qa-stopped", |state| {
+                ("inbox-qa-stopped", inbox_qa_stopped),
+                ("inbox-qa-stopped-restored", |state| {
                     inbox_qa_turn(state, QaTurnState::Canceled, None, None);
                 }),
                 ("inbox-qa-evidence-expired", |state| {

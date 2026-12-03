@@ -95,8 +95,8 @@ pub(crate) fn search(
     ];
     let mut hits: Vec<ActorIndexHit> = Vec::new();
     for (label, candidate) in tiers {
-        let mut clauses = vec![
-            (Occur::Must, term(fields.eligible, "yes")),
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
+            (Occur::Must, Box::new(fields.eligible_actor_query())),
             (Occur::Must, candidate),
         ];
         for hit in &hits {

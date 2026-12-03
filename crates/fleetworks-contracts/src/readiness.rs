@@ -238,6 +238,9 @@ pub struct ReadinessCheck {
     pub explanation: String,
     pub observed_at: String,
     pub fresh_for_ms: u64,
+    /// Canonical catalog records for ActorCatalog or reader-visible documents for ActorSearch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_count: Option<u64>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -270,6 +273,7 @@ impl ReadinessCheck {
             explanation,
             observed_at,
             fresh_for_ms: 0,
+            record_count: None,
             capabilities: Vec::new(),
             job_ids: Vec::new(),
             artifact_ids: Vec::new(),

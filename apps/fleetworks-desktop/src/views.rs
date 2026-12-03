@@ -1213,7 +1213,6 @@ fn registration_status(state: &State, preferences: ViewPreferences, kit: &Kit) -
 
 pub(crate) const WORKSTATION_FOLDER_TOGGLE: &str = "workstation-folder-toggle";
 pub(crate) const WORKSTATION_CONNECTION_TOGGLE: &str = "workstation-connection-toggle";
-const WORKSTATION_SCROLL: &str = "workstation-body";
 const CHOOSE_WORKSTATION_FOLDER: &str = "workstation-folder-choose";
 const WORKSTATION_CHEVRON: &str = "workstation-folder-chevron";
 const CONNECT_CHEVRON: &str = "workstation-connection-chevron";
@@ -1281,7 +1280,7 @@ impl State {
     }
 
     pub(crate) fn restore_workstation_scroll(&self, tx: &mut rune::Tx) {
-        tx.scroll_to_y(WORKSTATION_SCROLL, self.workstation_scroll.get());
+        self.workstation_status.restore_scroll(tx);
     }
 
     /// Show the expanded Connect actions in an effects-disabled fixture.
@@ -1332,31 +1331,17 @@ fn workstation(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut Vec<El>) -
                 .build(kit, layers);
         }
     }
-    // The final checklist row can scroll clear of the fixed control groups.
-    let body = rune::col()
-        .key("workstation-status-content")
-        .role("region")
-        .label("Workstation Status")
-        .w_full()
-        .gap(8.0)
-        .pb(78.0)
-        .child(material::glass_panel(
-            crate::readiness_cards::workstation_section(state, preferences, kit)
-                .padding(8.0)
-                .radius(12.0),
-            preferences,
-        ))
-        .children(assistant_settings_warning(state, preferences, kit));
-    let offset = Rc::clone(&state.workstation_scroll);
     rune::el()
         .key("workstation-status")
         .w_full()
         .h_full()
-        .child(
-            scroll(rune::col().child(body), WORKSTATION_SCROLL)
-                .h_full()
-                .on_scroll_offset(move |position| offset.set(position.offset[1])),
-        )
+        .child(crate::workstation_status::view(
+            state,
+            cx,
+            preferences,
+            kit,
+            assistant_settings_warning(state, preferences, kit),
+        ))
         .child(workstation_actions(state, preferences, kit))
         .children(
             state
@@ -2515,8 +2500,12 @@ mod tests {
                     && element.visible[2] > 0.0
                     && element.visible[3] > 0.0
             }));
-            assert!(!elements.iter().any(|element| {
-                element.path.starts_with(&trigger_path) && element.text.as_deref() == Some("Health")
+            assert!(elements.iter().any(|element| {
+                !element.exiting
+                    && element.path.starts_with(&trigger_path)
+                    && element.text.as_deref() == Some("Health")
+                    && element.visible[2] > 0.0
+                    && element.visible[3] > 0.0
             }));
         };
         for size in [(1180.0, 780.0), (640.0, 480.0)] {
@@ -2524,10 +2513,32 @@ mod tests {
             let tree = runtime.accessibility_json().to_string();
             assert!(tree.contains("Workstation Status"));
             assert_health(&runtime, "Health · Backend offline");
-            assert!(!runtime
-                .elements()
+            let elements = runtime.elements();
+            let status = elements
                 .iter()
-                .any(|element| element.text.as_deref() == Some("Workstation Status")));
+                .find(|element| element.key.as_deref() == Some("workstation-status-content"))
+                .expect("Workstation Status region");
+            let status_path = format!("{}/", status.path);
+            for key in [
+                "workstation-health-card",
+                "workstation-active-work",
+                "workstation-activity",
+            ] {
+                assert!(
+                    elements.iter().any(|element| {
+                        element.key.as_deref() == Some(key)
+                            && element.path.starts_with(&status_path)
+                    }),
+                    "{key} must be in the main Status display"
+                );
+            }
+            assert!(!elements
+                .iter()
+                .filter_map(|element| element.text.as_deref())
+                .any(|text| {
+                    text.eq_ignore_ascii_case("Workstation Status")
+                        || text == "Embedded · Connected"
+                }));
             assert!(runtime.find(super::WORKSTATION_FOLDER_TOGGLE).is_some());
             assert!(runtime.find(super::WORKSTATION_CONNECTION_TOGGLE).is_none());
             assert!(runtime.find("backend-readiness-checks").is_none());

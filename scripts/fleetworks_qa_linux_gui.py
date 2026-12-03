@@ -845,11 +845,22 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button(SOURCES_BACK, "Back to reply", timeout=4)
 
     def stopped_reply():
-        answer = find("chat-message-inbox-qa-answer")
-        if answer is None or sources_ready(canceled["turn_id"], expanded=False) is None:
+        issue_key = "inbox-qa-execution-issue"
+        description_key = "inbox-qa-execution-issue-description"
+        citation_key = f"chat-citation-{canceled['turn_id']}-0"
+        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop"}
+        visible = {issue_key, description_key, COMPOSER}
+        keys = visible | hidden | {SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key}
+        nodes = find_many(keys, {SOURCES_BACK, SOURCES_TOGGLE}, within=drawer)
+        if hidden.intersection(nodes) or any(screen_bounds(nodes.get(key), atspi) is None for key in visible):
             return None
-        return next((node for node in descendants(answer)
-                     if node.name == "Stopped" and screen_bounds(node, atspi) is not None), None)
+        if sources_ready(canceled["turn_id"], expanded=False, nodes=nodes) is None:
+            return None
+        # Generator availability can add another line while the canceled worker retires.
+        if not (nodes[description_key].name or "").startswith("The backend stopped generating this reply."):
+            return None
+        return next((node for node in descendants(nodes[issue_key])
+                     if node.name == "Reply stopped" and screen_bounds(node, atspi) is not None), None)
 
     wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)

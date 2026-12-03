@@ -24,6 +24,7 @@ use crate::backend::ActivityJob;
 use crate::connection::RequestTask;
 
 pub const PAGE_SIZE: u16 = 50;
+pub(crate) const ACTIVE_PREVIEW_LIMIT: u16 = 6;
 /// Most pages one scope will load: the head plus appended tail pages.
 pub const HISTORY_LIMIT: usize = 64;
 /// Most rows kept for one applied query, so memory and the list stay bounded.
@@ -249,6 +250,7 @@ pub struct JobsQueryState {
     tail_error: Option<String>,
     generation: u64,
     sequence: u64,
+    observation_revision: u64,
     active: Option<JobsTicket>,
     pub(crate) request: Option<RequestTask>,
 }
@@ -257,6 +259,32 @@ impl JobsQueryState {
     pub fn connected(&self) -> bool {
         self.binding.is_some()
     }
+    pub(crate) fn bound_to(
+        &self,
+        context: &RegisteredContext,
+        connection_epoch: u64,
+        origin_revision: u64,
+    ) -> bool {
+        self.binding.as_ref().is_some_and(|binding| {
+            &binding.context == context
+                && binding.connection_epoch == connection_epoch
+                && binding.origin_revision == origin_revision
+        })
+    }
+    /// A confirmed 401/403 for the current workstation invalidates its cached activity.
+    pub(crate) fn access_rejected(
+        &self,
+        context: &RegisteredContext,
+        connection_epoch: u64,
+        origin_revision: u64,
+    ) -> bool {
+        self.blocked_binding.as_ref().is_some_and(|binding| {
+            binding.context.same_request_context(context)
+                && binding.connection_epoch == connection_epoch
+                && binding.origin_revision == origin_revision
+        })
+    }
+
     pub fn busy(&self) -> bool {
         self.active.is_some()
     }
@@ -267,6 +295,10 @@ impl JobsQueryState {
     }
     pub fn revision(&self) -> u64 {
         self.generation
+    }
+    /// Changes when a new row observation or projection invalidation is accepted.
+    pub(crate) fn observation_revision(&self) -> u64 {
+        self.observation_revision
     }
     /// Iterates head rows followed by appended tail rows, without duplicates, at most [`MAX_ROWS`].
     pub(crate) fn iter_rows(&self) -> impl Iterator<Item = &ActivityJob> {
@@ -288,17 +320,20 @@ impl JobsQueryState {
     }
     /// Replaces any loaded row matching `job.id` across both the head page and appended tail pages.
     pub(crate) fn update_row(&mut self, job: &ActivityJob) {
-        if let Some(page) = &mut self.page {
-            for row in &mut page.rows {
-                if row.id == job.id {
-                    *row = job.clone();
-                }
-            }
-        }
-        for row in &mut self.more {
+        let mut updated = false;
+        for row in self
+            .page
+            .iter_mut()
+            .flat_map(|page| page.rows.iter_mut())
+            .chain(self.more.iter_mut())
+        {
             if row.id == job.id {
                 *row = job.clone();
+                updated = true;
             }
+        }
+        if updated {
+            self.advance_observation();
         }
     }
     /// Head rows followed by appended rows, without duplicates, at most [`MAX_ROWS`].
@@ -394,10 +429,12 @@ impl JobsQueryState {
 
     pub(crate) fn remove_deleted_job(&mut self, id: &str) {
         self.cancel_reads();
+        let removed = |row: &ActivityJob| row.id != id;
         if let Some(page) = &mut self.page {
-            page.rows.retain(|row| row.id != id);
+            page.rows.retain(removed);
         }
-        self.more.retain(|row| row.id != id);
+        self.more.retain(removed);
+        self.advance_observation();
     }
 
     pub fn draft_edited(&mut self) {
@@ -474,6 +511,20 @@ impl JobsQueryState {
             }
             _ => JobsEffect::default(),
         }
+    }
+
+    /// Request the newest scoped Active preview through this controller's own read fence.
+    pub(crate) fn begin_active_preview(&mut self) -> Option<JobsTicket> {
+        if self.busy() {
+            return None;
+        }
+        let query = JobsQuery {
+            limit: Some(ACTIVE_PREVIEW_LIMIT),
+            status: Some(JobsStatusFilter::Active),
+            ..Default::default()
+        };
+        let retained = self.page.is_some();
+        self.begin_ticket(query, !retained, retained)
     }
 
     fn first_query(&self, now: DateTime<Utc>) -> Result<JobsQuery, String> {
@@ -570,6 +621,7 @@ impl JobsQueryState {
                 self.tail_cursor = page.next_cursor;
                 self.tail_pages += 1;
                 self.tail_error = None;
+                self.advance_observation();
             }
             Ok(page) if self.valid_page(&page, ticket) => {
                 // Ignore an older poll observation so newer head state is never regressed.
@@ -592,6 +644,7 @@ impl JobsQueryState {
                 self.page = Some(page);
                 self.status = JobsLoad::Ready;
                 self.message = None;
+                self.advance_observation();
             }
             Ok(_) => {
                 self.reset();
@@ -634,10 +687,11 @@ impl JobsQueryState {
 
     fn valid_page(&self, page: &JobsPage, ticket: &JobsTicket) -> bool {
         let context = &ticket.binding.context;
+        let limit = ticket.query.limit.unwrap_or(PAGE_SIZE);
         page.activity_scope.deployment_id == context.deployment_id
             && page.activity_scope.workstation_id == context.workstation_id
             && page.activity_scope.scope_revision == context.scope_revision
-            && page.rows.len() <= usize::from(PAGE_SIZE)
+            && page.rows.len() <= usize::from(limit)
             && page.apps.len() <= 32
             && page.dashboard_counts_scope == "unfiltered_top_level_workstation_activity"
             && cursor_valid(&page.page_cursor)
@@ -645,7 +699,9 @@ impl JobsQueryState {
             && page.has_more == page.next_cursor.is_some()
             && DateTime::parse_from_rfc3339(&page.observed_at).is_ok()
             && page.rows.iter().all(|row| {
-                row.private_details_available != row.status_only
+                (!matches!(ticket.query.status, Some(JobsStatusFilter::Active))
+                    || crate::backend::job_is_active(&row.state))
+                    && row.private_details_available != row.status_only
                     && (!(row.can_cancel
                         || row.can_retry
                         || row.can_stop
@@ -664,6 +720,7 @@ impl JobsQueryState {
 
     fn reset(&mut self) {
         self.cancel_reads();
+        self.advance_observation();
         self.page = None;
         self.more.clear();
         self.tail_cursor = None;
@@ -672,6 +729,10 @@ impl JobsQueryState {
         self.applied = None;
         self.status = JobsLoad::Idle;
         self.message = None;
+    }
+
+    fn advance_observation(&mut self) {
+        self.observation_revision = self.observation_revision.wrapping_add(1);
     }
 }
 

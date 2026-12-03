@@ -377,8 +377,8 @@ fn compact_ask_assistant_reopens_a_collapsed_transcript_and_focuses_its_composer
         Some(heading.as_str())
     );
     assert!(runtime.find(ANSWER_ROW).is_some());
-    assert!(runtime.find(QUESTION_ROW).is_none());
-    assert!(!runtime.accessibility_json().to_string().contains(QUESTION));
+    assert!(runtime.find(QUESTION_ROW).is_some());
+    assert!(runtime.accessibility_json().to_string().contains(QUESTION));
     assert!(runtime.find(COMPOSER).is_some());
     assert!(runtime
         .elements()

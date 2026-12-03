@@ -1,7 +1,10 @@
 //! Finite registered Jobs reads and UI completion fences.
 
+use std::time::Duration;
+
 use chrono::DateTime;
 use chrono::Utc;
+use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
@@ -21,24 +24,34 @@ use crate::jobs_query::JobsEvent;
 use crate::jobs_query::JobsLoad;
 use crate::jobs_query::JobsPage;
 use crate::jobs_query::JobsTicket;
+use crate::jobs_query::ACTIVE_PREVIEW_LIMIT;
 
 impl State {
     /// Refresh proof/permission before requests and before accepting a reply.
     /// Logs keeps its own filters, loaded rows, cursor and finite-read owner.
     pub fn sync_jobs_binding(&mut self) -> bool {
         let permitted = self.permission(Permission::ReadWorkstationActivity);
-        let binding = if self.connected() && permitted {
-            self.registration
-                .context
-                .clone()
-                .map(|context| JobsBinding {
+        let context = self.registration.context.as_ref().filter(|_| permitted);
+        let connection_epoch = self.connection.epoch;
+        let origin_revision = self.origin_revision();
+        if context.is_some_and(|context| {
+            self.scoped_jobs
+                .bound_to(context, connection_epoch, origin_revision)
+                && self.workstation_status.active_jobs.bound_to(
                     context,
-                    connection_epoch: self.connection.epoch,
-                    origin_revision: self.origin_revision(),
-                })
-        } else {
-            None
-        };
+                    connection_epoch,
+                    origin_revision,
+                )
+        }) {
+            self.scoped_jobs.draft.selected_workspace_only = self.backend.selected_workspace_only;
+            return false;
+        }
+        let binding = context.cloned().map(|context| JobsBinding {
+            context,
+            connection_epoch,
+            origin_revision,
+        });
+        let preview_changed = self.workstation_status.bind(binding.clone(), permitted);
         let revision = self.scoped_jobs.revision();
         self.scoped_jobs.bind(binding, permitted);
         self.scoped_jobs.draft.selected_workspace_only = self.backend.selected_workspace_only;
@@ -46,7 +59,7 @@ impl State {
         if changed {
             self.clear_jobs_selection();
         }
-        changed
+        changed || preview_changed
     }
 
     fn clear_jobs_selection(&mut self) {
@@ -107,7 +120,121 @@ impl State {
             self.complete_scoped_jobs(ticket, Err(ClientError::Transport));
             return;
         };
-        self.scoped_jobs.request = services.scoped_jobs(client.clone(), ticket);
+        self.scoped_jobs.request =
+            services.scoped_jobs(client.clone(), ticket, State::complete_scoped_jobs);
+    }
+
+    fn workstation_active_jobs_visible(&self) -> bool {
+        !self.startup.active()
+            && !self.settings_open
+            && self.scoped_logs.window_focused
+            && crate::views::shows_workstation_status(self)
+            && self.workstation_status.active_jobs.connected()
+    }
+
+    pub(crate) fn poll_workstation_active_jobs(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.fixture {
+            return false;
+        }
+        if !self.workstation_active_jobs_visible() {
+            return self.workstation_status.suspend();
+        }
+        if self.workstation_status.active_jobs.busy() {
+            return false;
+        }
+        let wait = self.workstation_status.next_read_at - now;
+        if wait > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(wait));
+            return false;
+        }
+        self.request_workstation_active_jobs();
+        // A missing transport can complete synchronously and still needs a retry wakeup.
+        let wait = self.workstation_status.next_read_at - now;
+        if wait > 0.0 {
+            tx.wake_after(Duration::from_secs_f64(wait));
+        }
+        true
+    }
+
+    pub(crate) fn retry_workstation_active_jobs(&mut self) {
+        self.sync_jobs_binding();
+        if self.workstation_active_jobs_visible() || self.fixture {
+            self.request_workstation_active_jobs();
+        }
+    }
+
+    fn request_workstation_active_jobs(&mut self) {
+        let Some(ticket) = self.workstation_status.active_jobs.begin_active_preview() else {
+            return;
+        };
+        if self.fixture {
+            return;
+        }
+        let task =
+            self.services
+                .as_ref()
+                .zip(self.client.as_ref())
+                .and_then(|(services, client)| {
+                    services.scoped_jobs(
+                        client.clone(),
+                        ticket.clone(),
+                        State::complete_workstation_active_jobs,
+                    )
+                });
+        if let Some(task) = task {
+            self.workstation_status.active_jobs.request = Some(task);
+        } else {
+            self.complete_workstation_active_jobs(ticket, Err(ClientError::Transport));
+        }
+    }
+
+    pub(crate) fn complete_workstation_active_jobs(
+        &mut self,
+        ticket: JobsTicket,
+        result: Result<JobsPage, ClientError>,
+    ) {
+        self.sync_jobs_binding();
+        if !self.fixture && !self.workstation_active_jobs_visible() {
+            self.workstation_status.suspend();
+            return;
+        }
+        let preview = &mut self.workstation_status;
+        let was_busy = preview.active_jobs.busy();
+        preview.active_jobs.complete(&ticket, result);
+        if was_busy && !preview.active_jobs.busy() {
+            preview.schedule_next_read(self.clock);
+        }
+    }
+
+    /// Populate Active work by delivering a synthetic scoped read through the real fence.
+    #[doc(hidden)]
+    pub fn fixture_workstation_active_jobs(&mut self, mut rows: Vec<crate::backend::ActivityJob>) {
+        if !self.fixture {
+            return;
+        }
+        self.sync_jobs_binding();
+        let Some(ticket) = self.workstation_status.active_jobs.begin_active_preview() else {
+            return;
+        };
+        let matched_total = rows.len() as u64;
+        let has_more = rows.len() > usize::from(ACTIVE_PREVIEW_LIMIT);
+        rows.truncate(usize::from(ACTIVE_PREVIEW_LIMIT));
+        let page = JobsPage {
+            rows,
+            activity_scope: ActivityScope::for_workstation(&ticket.binding.context),
+            relation_counts_available: false,
+            activity_actions_available: false,
+            counts: None,
+            dashboard_counts_scope: "unfiltered_top_level_workstation_activity".into(),
+            matched_total: Some(matched_total),
+            observed_at: "2026-11-12T12:00:00Z".into(),
+            apps: Vec::new(),
+            apps_complete: false,
+            has_more,
+            page_cursor: format!("{:064x}", 1),
+            next_cursor: has_more.then(|| format!("{:064x}", 2)),
+        };
+        self.complete_workstation_active_jobs(ticket, Ok(page));
     }
 
     pub fn complete_scoped_jobs(
@@ -243,11 +370,16 @@ fn should_reconcile_detail_from_row(
 }
 
 impl GatewayEffects {
-    fn scoped_jobs(&self, client: Client, ticket: JobsTicket) -> Option<RequestTask> {
+    fn scoped_jobs(
+        &self,
+        client: Client,
+        ticket: JobsTicket,
+        complete: fn(&mut State, JobsTicket, Result<JobsPage, ClientError>),
+    ) -> Option<RequestTask> {
         let ui = self.ui.get()?.clone();
         let task = self.runtime.spawn(async move {
             let result = jobs_query::read(&client, &ticket).await;
-            ui.update(move |state, _| state.complete_scoped_jobs(ticket, result));
+            ui.update(move |state, _| complete(state, ticket, result));
         });
         Some(RequestTask(task.abort_handle()))
     }

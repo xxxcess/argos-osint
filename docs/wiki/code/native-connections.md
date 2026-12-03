@@ -65,7 +65,7 @@ Open **Settings → Computer** with Embedded selected. Choose 40%, 60%, or 80% i
 | Memory | A share of memory available at startup, added to the companion's resident footprint at that point. It sets a resident-memory watermark for seed, indexing, and validation. Available headroom also sizes the index writer and the seed parser. |
 | Disk | A share of free bytes on the Embedded state volume at startup. Upload and setup work check available space against the remaining reserve. Embedded keeps at least a 256 MiB reserve. |
 
-These are cooperative budgets for bulk work. The companion checks them at bounded work boundaries, so a transaction may finish before pressure stops more work. A restart measures the current machine and state volume again. Model inference uses its own runtime admission. [Seed and index limits](actor-search.md#shared-bounds-and-pressure)
+These are cooperative budgets for bulk work. The companion checks them at bounded work boundaries, so a transaction may finish before pressure stops more work. While an actor seed is incomplete and the memory or disk line is tight, the search index yields first: it takes no new page and keeps answering queries. A restart measures the current machine and state volume again. Model inference uses its own runtime admission. [Seed and index limits](actor-search.md#shared-bounds-and-pressure)
 
 ## Inbox and Assistant dock
 

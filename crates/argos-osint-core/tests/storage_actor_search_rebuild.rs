@@ -983,3 +983,252 @@ async fn oversized_aliases_and_expansion_keep_canonical_actor_in_rebuild() {
         "港 Harbor 0"
     );
 }
+
+/// One coordinator turn in the order the worker runs it: elect, publish the
+/// measured sample, then prepare a source page.
+async fn coordinator_turn(
+    repo: &Repository,
+    owner: &str,
+    status: &ActorIndexStatus,
+    at: chrono::DateTime<Utc>,
+) -> index::Preparation {
+    let lease = index::claim(repo, owner, at)
+        .await
+        .expect("elect the coordinator")
+        .expect("coordinator lease");
+    index::observe_resources(repo, &lease, status, at)
+        .await
+        .expect("publish the measured sample");
+    index::prepare_with_embedded_policy(repo, owner, status, at, true)
+        .await
+        .expect("prepare under the sample")
+}
+
+fn measure(status: &mut ActorIndexStatus, resident_bytes: u64, disk_free_bytes: u64) {
+    let pressure = status.pressure.as_mut().expect("measured pressure");
+    pressure.resident_bytes = Some(resident_bytes);
+    pressure.disk_free_bytes = Some(disk_free_bytes);
+    pressure.paused = false;
+    pressure.reason_code = None;
+}
+
+/// A seed that has committed work and has more to commit holds an open cause.
+async fn open_seed_cause(repo: &Repository) {
+    repo.db()
+        .query("CREATE type::record('actor_search_cause','fixture-open-seed') SET parent_job='fixture-seed-job',operation_id='fixture-seed-operation' RETURN NONE")
+        .await
+        .expect("open seed cause")
+        .check()
+        .expect("open seed cause statement");
+}
+
+#[tokio::test]
+async fn upstream_seed_throttles_index_pages_and_never_pauses_the_seed() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("search_live", "upstream_priority").await;
+    let mut status = configured_index(&repo).await;
+    status.limits.batch_documents = 2;
+    let healthy = (64 * 1024 * 1024, 1024 * 1024 * 1024);
+    let tight = (
+        status.limits.memory_resume_bytes + 1,
+        status.limits.disk_resume_free_bytes + 1,
+    );
+    let owner = "upstream-priority-index";
+    let mut at = Utc::now();
+    measure(&mut status, healthy.0, healthy.1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, at).await,
+        index::Preparation::Waiting
+    ));
+
+    // The seed is incomplete (an open cause, the index has not seen its end)
+    // and RSS sits above the resume line: the index yields.
+    open_seed_cause(&repo).await;
+    measure(&mut status, tight.0, tight.1);
+    at += Duration::seconds(1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, at).await,
+        index::Preparation::Waiting
+    ));
+    let source = index::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert!(source.pressure_paused);
+    assert_eq!(source.pressure_reason, index::UPSTREAM_PRIORITY);
+
+    // The seed's admission is not held by the index floor.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        actor_catalog::seed_actors_pinned(
+            &repo,
+            actors(3),
+            "synthetic-upstream-first",
+            &AtomicBool::new(false),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("the seed proceeds under the index floor")
+    .expect("seed commits");
+    assert_eq!(support::count(repo.db(), "actor_search_event").await, 3);
+    let mut pause = repo
+        .db()
+        .query("SELECT VALUE index_pause_reason FROM ONLY brain_actor_seed:catalog")
+        .await
+        .expect("seed pause reason")
+        .check()
+        .expect("seed pause statement");
+    assert_eq!(
+        pause
+            .take::<Option<String>>(0)
+            .expect("pause reason")
+            .as_deref(),
+        Some("")
+    );
+
+    // Delivery takes no new page while the index is throttled.
+    at += Duration::seconds(1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, at).await,
+        index::Preparation::Waiting
+    ));
+    let source = index::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert_eq!((source.acknowledged_sequence, source.next_sequence), (0, 3));
+
+    // Below the resume line the same events are delivered.
+    measure(&mut status, healthy.0, healthy.1);
+    at += Duration::seconds(1);
+    let index::Preparation::Batch { prepared, .. } =
+        coordinator_turn(&repo, owner, &status, at).await
+    else {
+        panic!("the index resumes once the process is below its resume line");
+    };
+    assert_eq!(prepared.batch.mutations.len(), 2);
+
+    // A prepared batch is an in-flight commit: it finishes even at the floor.
+    measure(&mut status, tight.0, tight.1);
+    at += Duration::seconds(1);
+    let index::Preparation::Batch {
+        prepared: again, ..
+    } = coordinator_turn(&repo, owner, &status, at).await
+    else {
+        panic!("a prepared batch finishes at the floor");
+    };
+    assert_eq!(again.batch.batch_id, prepared.batch.batch_id);
+}
+
+#[tokio::test]
+async fn index_floor_cannot_deadlock_the_seed_and_fails_it_after_one_cooldown() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("search_live", "upstream_cooldown").await;
+    let mut status = configured_index(&repo).await;
+    let cooldown = Duration::milliseconds(i64::from(status.limits.cooldown_ms));
+    let healthy = (64 * 1024 * 1024, 1024 * 1024 * 1024);
+    let owner = "upstream-cooldown-index";
+    let mut at = Utc::now();
+    measure(&mut status, healthy.0, healthy.1);
+    let _ = coordinator_turn(&repo, owner, &status, at).await;
+    open_seed_cause(&repo).await;
+
+    // The index yields at once and waits on nothing. The seed keeps going
+    // through the cooldown, so neither side holds the other.
+    let throttled_at = at + Duration::seconds(1);
+    let over_memory = status.limits.memory_resume_bytes + 1;
+    let under_disk = status.limits.disk_resume_free_bytes - 1;
+    measure(&mut status, over_memory, healthy.1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, throttled_at).await,
+        index::Preparation::Waiting
+    ));
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, throttled_at)
+            .await
+            .expect("verdict at the start"),
+        None
+    );
+    at = throttled_at + cooldown - Duration::seconds(1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, at).await,
+        index::Preparation::Waiting
+    ));
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, at)
+            .await
+            .expect("verdict inside the cooldown"),
+        None
+    );
+
+    // Pressure outlives the cooldown with the index already at its floor.
+    at = throttled_at + cooldown + Duration::seconds(1);
+    assert!(matches!(
+        coordinator_turn(&repo, owner, &status, at).await,
+        index::Preparation::Waiting
+    ));
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, at)
+            .await
+            .expect("verdict after the cooldown"),
+        Some(index::TightResource::Memory)
+    );
+
+    // Free disk below its resume line is tight too, and the cooldown clock continues.
+    measure(&mut status, healthy.0, under_disk);
+    at += Duration::seconds(11);
+    let _ = coordinator_turn(&repo, owner, &status, at).await;
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, at)
+            .await
+            .expect("disk verdict"),
+        Some(index::TightResource::Disk)
+    );
+
+    // A stale sample is not evidence: the seed is never failed by it.
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, at + Duration::seconds(31))
+            .await
+            .expect("stale verdict"),
+        None
+    );
+
+    // Below the resume lines the throttle and its clock end.
+    measure(&mut status, healthy.0, healthy.1);
+    at += Duration::seconds(11);
+    let _ = coordinator_turn(&repo, owner, &status, at).await;
+    let source = index::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert!(!source.pressure_paused);
+    assert_eq!(
+        index::persisted_upstream_pressure(&repo, at)
+            .await
+            .expect("verdict after recovery"),
+        None
+    );
+
+    // A seed blocked on a full backlog needs the index to drain, so the
+    // index never yields to it then and the bound stays in force.
+    repo.db()
+        .query("UPDATE actor_search_control:catalog SET backlog_paused=true RETURN NONE")
+        .await
+        .expect("full backlog")
+        .check()
+        .expect("full backlog statement");
+    measure(&mut status, over_memory, healthy.1);
+    at += Duration::seconds(11);
+    let _ = coordinator_turn(&repo, owner, &status, at).await;
+    let source = index::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert_ne!(source.pressure_reason, index::UPSTREAM_PRIORITY);
+    assert!(source.backlog_paused);
+}

@@ -3,20 +3,25 @@
 use std::collections::BTreeSet;
 
 use fleetworks_contracts::actor_index::ActorIndexMutation;
+use tantivy::query::TermQuery;
 use tantivy::schema::Field;
+use tantivy::schema::IndexRecordOption;
 use tantivy::schema::Schema;
 use tantivy::schema::FAST;
 use tantivy::schema::STORED;
 use tantivy::schema::STRING;
 use tantivy::TantivyDocument;
+use tantivy::Term;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::IndexError;
 
+const ELIGIBLE_ACTOR_TOKEN: &str = "yes";
+
 #[derive(Clone)]
 pub(crate) struct Fields {
     pub actor_id: Field,
-    pub eligible: Field,
+    eligible: Field,
     pub name_exact: Field,
     pub alias_exact: Field,
     pub names: Field,
@@ -41,6 +46,13 @@ impl Fields {
         (schema.build(), fields)
     }
 
+    pub fn eligible_actor_query(&self) -> TermQuery {
+        TermQuery::new(
+            Term::from_field_text(self.eligible, ELIGIBLE_ACTOR_TOKEN),
+            IndexRecordOption::Basic,
+        )
+    }
+
     pub fn document(&self, mutation: &ActorIndexMutation) -> Result<TantivyDocument, IndexError> {
         let mut document = TantivyDocument::default();
         document.add_text(self.actor_id, &mutation.actor_id);
@@ -52,7 +64,7 @@ impl Fields {
         if !projection.eligible {
             return Ok(document);
         }
-        document.add_text(self.eligible, "yes");
+        document.add_text(self.eligible, ELIGIBLE_ACTOR_TOKEN);
         document.add_text(self.name_exact, normalized(&projection.display_name));
         let mut words = BTreeSet::new();
         words.extend(tokens(&projection.display_name)?);

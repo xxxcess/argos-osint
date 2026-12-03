@@ -24,6 +24,7 @@ use fleetworks_contracts::actor_index::ACTOR_INDEX_SCHEMA;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
+use tantivy::collector::Count;
 use tantivy::directory::Directory;
 use tantivy::directory::DirectoryLock;
 use tantivy::directory::Lock;
@@ -348,7 +349,25 @@ impl Generation {
 struct Snapshot {
     searcher: Searcher,
     metadata: CommitMeta,
+    visible_documents: Option<u64>,
 }
+
+impl Snapshot {
+    fn new(generation: &Generation, fields: &Fields) -> Self {
+        let searcher = generation.reader.searcher();
+        // The reader retains revision records for tombstones and ineligible actors.
+        let visible_documents = searcher
+            .search(&fields.eligible_actor_query(), &Count)
+            .ok()
+            .and_then(|count| u64::try_from(count).ok());
+        Self {
+            searcher,
+            metadata: generation.visible.clone(),
+            visible_documents,
+        }
+    }
+}
+
 struct Control {
     manifest: RootManifest,
     active: Generation,
@@ -473,11 +492,8 @@ impl Engine {
         if create {
             persist_manifest(&root, &manifest)?;
         }
-        let snapshot = Snapshot {
-            searcher: active.reader.searcher(),
-            metadata: active.visible.clone(),
-        };
         let (_, fields) = Fields::schema();
+        let snapshot = Snapshot::new(&active, &fields);
         Ok(Self {
             config,
             root,
@@ -520,7 +536,7 @@ impl Engine {
                     && snapshot.metadata.checkpoint == active.visible_checkpoint
                     && snapshot.metadata.writer_epoch == active.writer_epoch
             })
-            .map(|snapshot| snapshot.searcher.num_docs());
+            .and_then(|snapshot| snapshot.visible_documents);
         Ok(ActorIndexStatus {
             protocol: ACTOR_INDEX_PROTOCOL,
             deployment_id: self.config.deployment_id.clone(),
@@ -590,10 +606,7 @@ impl Engine {
     }
 
     fn publish(&self, generation: &Generation) -> Result<(), IndexError> {
-        let next = Snapshot {
-            searcher: generation.reader.searcher(),
-            metadata: generation.visible.clone(),
-        };
+        let next = Snapshot::new(generation, &self.fields);
         *self
             .serving
             .write()

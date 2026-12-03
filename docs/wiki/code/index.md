@@ -34,7 +34,11 @@ Start with the [workspace manifest](../../../Cargo.toml). The native macOS app c
 | React UI and fixture review | [Design rules](react-ui.md) · [Browser checks](react-ui-testing.md) |
 | Build tools, outputs and cache paths | [Visual artifact map](build-artifacts.md) |
 | Native Runtime captures and inspection | [Selected native UI verification](native-verification.md) |
+| Fleetworks guide and interfaces | [Fleetworks](fleetworks.md) · [Interfaces](interfaces.md) |
+| Seeded actor catalog | [Actor catalog](actor-catalog.md) |
+| Decision roles and output contracts | [Decision gates](jev-decision-gates.md) |
 | Historical terminal evidence | [Retirement disposition](../../archive/cli-retirement.md) |
+| Historical terminal pages | [TUI components](tui-components.md) · [TUI design](tui-design-spec.md) · [TUI verification](tui-verification.md) · [TUI database responsiveness](tui-database-responsiveness.md) · [Profile analytics](profile-analytics-dashboard.md) · [Profile dashboard and search](profile-dashboard-and-search.md) |
 | Agent coordination | [Execution policy](agent-workflow.md) · [OpenCode](opencode-v2.md) |
 | Docs and figures | [Wiki maintenance](../maintenance.md) · [Diagram catalog](../../diagrams.md) |
 | Release and CI | [Versioning](versioning.md) · [CI](ci.md) |

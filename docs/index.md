@@ -26,6 +26,7 @@ Understand the product, then follow its implementation. This is the maintained e
 | [Distributed Docker backend](../deploy/README.md) | Independent Linux services, purpose credentials and persistent backend data; [retired terminal disposition](archive/cli-retirement.md) |
 | [Actor search](wiki/code/actor-search.md) | Private Tantivy projection, canonical discovery, visible acknowledgements and verification boundaries |
 | [Jobs persistence](wiki/code/jobs-persistence.md) | Planned SQLite state, embedded RocksDB delivery, migration scopes and acceptance |
+| [Implementation specs](specs/linux-native-app-build-and-actor-indexing.md) | Dated plans: [Linux native app build and actor indexing](specs/linux-native-app-build-and-actor-indexing.md) · [native and Intel Web overhaul](specs/fleetworks-native-web-ui-overhaul.md) · [workstation UI follow-up](specs/fleetworks-workstation-ui-follow-up.md) |
 | [Deployment](../deploy/README.md) | Local Compose, database profiles and the [Atlas overlay](../deploy/atlas-dispatch.md) |
 | [API adapter](../crates/argos-osint-api) / [host](../services/api-host) | Versioned HTTP contracts and authenticated service roles. [API contract](wiki/code/intel-web.md) |
 | [Web app](../apps/web-desktop) / [shared packages](../packages) | Next server/stateless API relay, React Native primitives and typed Query client |

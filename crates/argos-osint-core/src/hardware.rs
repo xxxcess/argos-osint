@@ -209,6 +209,12 @@ pub struct MemoryReading {
 }
 
 /// Fresh physical memory headroom for local workers.
+#[must_use]
+pub fn available_memory_bytes() -> u64 {
+    memory_reading().available_bytes
+}
+
+/// Fresh physical memory headroom, total memory and whether the reading is degraded.
 ///
 /// Count reclaimable cache on macOS at normal memory pressure, and constrain
 /// Linux headroom by the cgroup limit when available.

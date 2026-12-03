@@ -8,7 +8,7 @@ On-demand analytical refresh requires complete retained acquisition coverage, ma
 
 **Intel brief cleanup (Stage 1).** The order is local baseline → NLP annotation (cached by prose hash) → conditional Classifier → local verbatim removals → revalidation, span maps and content hash (`intel_recon::clean_body`). NLP mentions in the body that the title or description also names become **keep-anchors** (`nlp_anchors`), along with title/description proper-noun tokens. A short block naming such an entity (for example "the harbour master said…") is kept without a model decision. Anchors only add keep-confidence; they never make a block removable. Without NLP, title/description tokens remain the anchors and Stage 1 completes with a diagnostic.
 
-Fleetworks embeds pinned Compromise 14.18.0 and dates 3.9.0 through rquickjs 0.14.0. No Node, browser, loader, network or subprocess is used at runtime. Candidate tags rank source passages; existing identifier, ownership, claim and publication gates remain authoritative.
+Fleetworks embeds pinned Compromise 14.18.0 and dates 3.9.0 through rquickjs 0.14.0. No Node, browser, loader, network or subprocess is used at runtime. Candidate tags rank source passages; existing identifier, ownership, claim and publication gates remain authoritative. The Embedded companion, built with NLP support, runs this engine on macOS and Linux and warms it at startup; a Distributed Mac app receives gateway results.
 
 Standalone calendar months tagged Person are excluded in temporal contexts (for example “in August” or a matching retained date span). Full names such as August Wilson and May Chen remain eligible. The guard applies to article Actors, ingest Related overlap and investigation entity preparation. Failed article metadata retains bounded parser flags as well as status, so unavailable inventory can be diagnosed without triggering a model fallback. Explicit NLP cache connections use initialized lightweight Stores and never repeat migrations or attach vectors.
 
@@ -87,7 +87,7 @@ Historical measurements below concern the earlier three-mode implementation. The
 
 These are single observations from a concurrent offline test suite on the local host. They establish byte/count and evidence acceptance, not throughput or latency targets. No live provider token usage was available. The small gold set exercises clean/noisy English, missing entities, numerical disputes, multilingual prose, code and structured extracts; it does not establish broad entity accuracy or production workload savings.
 
-The earlier implementation validation passed `cargo fmt --all --check`, both locked no-default-features Clippy lanes with `-D warnings`, and both workspace test lanes with `ARGOS_EMBED` unset. NLP enabled: 187 binary, 724 core and 3 fixture checks passed. NLP disabled: 187 binary, 719 core and 3 fixture checks passed. Each lane retained eight ignored tests. CI includes both lanes on the existing macOS Intel/ARM and Linux x86/ARM matrix; those remote runs are separate from this local validation.
+The earlier implementation validation passed `cargo fmt --all --check`, both locked no-default-features Clippy lanes with `-D warnings`, and both workspace test lanes with `ARGOS_EMBED` unset. Both the NLP-enabled and NLP-disabled lanes passed. CI includes both lanes on the existing macOS Intel/ARM and Linux x86/ARM matrix; those remote runs are separate from this local validation.
 
 ## Investigative coverage and publication
 

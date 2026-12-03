@@ -30,6 +30,11 @@ and the command overlay in their glass and opaque forms, and `catalog` and
 Linux lane captures the glass ones. They send nothing and use no
 backend.
 
+The `inbox-qa-ready` scene renders the empty production Inbox transcript
+and enough synthetic notifications to overflow the compact drawer. Capture
+it at compact and wide sizes to check that the composer remains visible
+and the transcript stays empty until the generator returns reply text.
+
 A selected baseline capture:
 
 ```sh
@@ -54,6 +59,8 @@ cases for their selected scene at every chosen size/scale. Baseline virtual time
 defaults to zero; `--script-at` defaults to one second and must cover the script's
 event times. Optional expected keys verify the scripted final state structurally,
 not its visual appearance. Script files must be bounded JSON inside the repository.
+For reads that depend on window focus, send a focus event before selecting the
+row. The Jobs replay requires the scoped log table after opening the selected job.
 
 The capture limit is 128 cases, with 64–4096-point viewports, integer scales 1–3
 and a 16-megapixel per-image limit. The default profile is 1280×800 points at 2×.
@@ -107,6 +114,31 @@ free of backend Docker engines.
 
 The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. [Dispatch the second pass](ci.md#nightly-gsd-order) when first-pass CI is green. For a shared backend change, exercise the same affected native operation with Embedded IPC and Distributed HTTP under equivalent capabilities and authority.
 
+## Workstation workflow coverage
+
+Use the supported startup and shell entry points to select the relevant Runtime
+tests and capture cases. CI includes compact and wide `workstation-flows` and
+Inbox QA batches alongside its startup, accessibility and settings captures.
+
+| Entry point | Interactions covered by the native suites |
+| --- | --- |
+| Startup and workstation folders | Backend choice, Default and saved folders, first launch, registration checks, recovery and reduced motion. [Startup tests](../../../apps/fleetworks-desktop/src/startup.rs) · [Folder tests](../../../apps/fleetworks-desktop/src/connection_profiles/tests.rs) |
+| Workstation Status, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, modal focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
+| Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
+| Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
+| Tools, Vault, and Roles | Tool and key filtering, full tool names and description previews, masked key drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
+| Jobs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |
+| Inbox and Assistant | Notification and job thread entry, attachment preview, independent General turns grounded in current workstation facts, saved thread restore and deletion, scoped history recovery, collapsed thread shortcuts, draft retention, Thinking context, Sources, and return to the reply. [Activity actions](../../../apps/fleetworks-desktop/src/activity_triage.rs) · [Assistant Runtime tests](../../../apps/fleetworks-desktop/src/inbox_qa.rs) · [Saved thread tests](../../../apps/fleetworks-desktop/src/inbox_qa/threads.rs) |
+
+Record the run and commit with each result. Use the real packaged Assistant
+benchmark for intent, evidence freshness and inference performance. Verify native
+folder dialogs, system keyring access and installed app lifecycle on matching
+hardware when those OS integrations are in scope. [Assistant verification](../../../deploy/inbox-qa.md)
+
+For affected Inbox Assistant changes, the user can choose scoped local checks and the packaged workstation benchmark followed by installed-app testing on their machine. Hand off the matching app, benchmark report and exact steps, then wait for user feedback. Record installed-app testing and broader gates as pending at this handoff. [Verification choices](contributing.md#choose-a-verification-scope)
+
+## macOS second pass
+
 The second-pass [dual-Mac workflow](../../../.github/workflows/fleetworks-native.yml) (`package`
 and `verify` jobs on `macos-15-intel` and `macos-15`) runs `cargo fmt --check`,
 scoped `fleetworks-desktop`, `fleetworks-workstation` and `fleetworks-contracts`
@@ -121,6 +153,8 @@ updates with Code Architect.
 
 For the Linux first pass, use the matching artifact on the review Linux host and record exact revision, backend type, interaction results and remaining gaps. The second pass can add matching-hardware Mac review using its own artifact. Fixture review, live behavior and installed-app evidence remain separate.
 
+For a Mac handoff on the review machine, install the verified app and its receipt in the main checkout's `target/native/<target>/<profile>/` before reporting it ready. Verify that a new Embedded package contains the worker and default Assistant model declared by its `inbox_qa_pack` receipt. Stage and verify a replacement first, then publish it after the current bundle has stopped. The standard Quick Start command opens the latest compatible package from that shared cache, including when invoked from a linked worktree. [Mac Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+
 The [offline Python fixtures](../../../scripts/test_fleetworks_native_verify.py)
 cover selection/artifact-path fences, implicit debug cache reuse, bounded profiles,
 runtime inventory, missing/corrupt PNG/tree, dimensions, failed renderer exits,
@@ -132,14 +166,15 @@ capture before handoff. Actual helper tests/rendering must be executed by the in
 the active acceptance tracker (for the cutover baseline, see
 [cutover acceptance](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-11-rune-macos-cutover/acceptance.md)).
 
-## Matte Canvas target review
+## Glass Canvas target review
 
-The approved [Matte Canvas theme](../../design/matte-canvas/theme.md),
+The approved [Glass Canvas theme](../../design/matte-canvas/theme.md),
 [interaction/state contract](../../design/matte-canvas/interaction-state.md) and
 [motion guide](../../design/matte-canvas/motion.md) define a **target**, not a
-recorded native implementation or verification result. The
+recorded native implementation or verification result (the `docs/design/matte-canvas/`
+directory path is retained for link stability). The historical
 [implementation handoff](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-16-matte-canvas/handoff.md)
-maps the affected production symbols. Existing verification commands and
+maps baseline production symbols. Existing verification commands and
 historical evidence above remain applicable and unchanged. Run product checks
 only within the task's authorized verification scope.
 
@@ -150,16 +185,18 @@ behavior, then inspect captures and real temporal sequences separately.
 
 | Target | Focused review |
 | --- | --- |
-| [Workstation](../../design/matte-canvas/mockups/01-workstation-status.png) and [compact Workstation](../../design/matte-canvas/mockups/04-compact-workstation.png) | Match approved hierarchy and spacing; smooth matte cards/rows, softly blended canvas, cool text, semantic status and stable compact grids. Loading and settled telemetry must share the measured row/column decision. |
-| [Gateway setup](../../design/matte-canvas/mockups/02-setup-gateway.png) | Preserve real setup, focus and credential/pairing behavior while matching the composition. Utility controls remain smooth matte. Only Submit/Confirm/Create/Delete actions receive coarse moon-rock material. |
+| [Workstation](../../design/matte-canvas/mockups/01-workstation-status.png) and [compact Workstation](../../design/matte-canvas/mockups/04-compact-workstation.png) | Match approved hierarchy and spacing; layered smoked/frosted glass cards/rows with crisp static liquid-metal rim highlights over the `#060709` deep-space canvas (plus deterministic opaque fallback under `ViewPreferences::matte()`), cool text, molten-gold and cyan accents, semantic status and stable compact grids. Loading and settled telemetry must share the measured row/column decision. |
+| [Gateway setup](../../design/matte-canvas/mockups/02-setup-gateway.png) | Preserve real setup, focus and credential/pairing behavior while matching the composition. Utility controls use raised frosted glass (or deterministic opaque fallback under `ViewPreferences::matte()`). Only committing Submit/Confirm/Create/Delete/Connect actions receive fractured crescent-moon rock material. |
 | [Jobs and Logs](../../design/matte-canvas/mockups/03-jobs-logs.png) | Continuous scrolling replaces Previous/Next/page numbers without changing opaque cursor/authorization contracts. Verify stable row identity, anchor/focus/selection, boundary loading/retry, finite cache behavior and no extra log toolbar. |
-| Backend chooser → setup → service loading/live state | Complete logo materials and two keyboard-usable choices from the first frame. Check the three-second orbit for clearance, settled and reduced-motion poses, Back focus without replay, explicit Start and Connect, and the shared canvas throughout. |
+| Backend chooser → setup → service loading/live state | Complete fractured crescent + molten-core logo materials (no orbit triangles) and two keyboard-usable choices from the first frame. Check the three-second orbit for clearance, settled and reduced-motion poses, Back focus without replay, explicit Start and Connect, and the shared deep-space Glass Canvas throughout. |
 
-Exercise native **640×480 and 1600×900 at 1×/2×**, plus the affected measured
+Exercise native **640×480 and 1600×900 at 1×/2×**, both default Glass Canvas and
+opaque `ViewPreferences::matte()` fallback states, plus the affected measured
 breakpoints and actual production Linux preferences. Reduced motion must retain
-the same static geometry. Inspect functional focus and error affordances after
-decorative panel strokes are removed. Compare the whole flow at the same exposure
-and size; approved mockups are design references, never substitute Runtime PNGs.
+the same static geometry. Inspect functional focus and error affordances
+independently of glass blur and liquid-metal rim highlights. Compare the whole
+flow at the same exposure and size; approved mockups are design references,
+never substitute Runtime PNGs.
 
 Required temporal cases are initial load → data/verified empty; repeated unchanged
 refresh; empty log success → several empty follows; readiness refresh failure →

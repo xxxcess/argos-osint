@@ -5,18 +5,21 @@ mod atlas_worker;
 mod classifier_service;
 mod execution_service;
 mod fleetworks;
+#[cfg(all(unix, feature = "embedded"))]
 mod inbox_qa_service;
 mod jobs_service;
 mod local_ipc;
 mod native_worker;
 mod nlp_service;
-#[cfg(feature = "embedded")]
-mod qa_decision;
+#[cfg(all(unix, feature = "embedded"))]
 mod qa_model_assets;
+#[cfg(all(unix, feature = "embedded"))]
 mod qa_worker;
 mod queue_client;
 mod reset_services;
 mod setup_jobs;
+#[cfg(all(unix, feature = "embedded"))]
+mod workstation_context;
 
 use anyhow::{ensure, Result};
 use argos_osint_core::storage::{self, home::Layout};

@@ -75,7 +75,7 @@ Use the canonical [React component testing contract](react-ui.md#react-component
 
 ### Tester role
 
-The `tester` role executes empirical host-native checks first (`--storage embedded`), then offline `pnpm test:e2e` cases. Tester reports `PASS / FAIL / BLOCKED / PENDING` with tested revision, dirty-diff identity, command exit codes, skipped checks, screenshot inspection and outstanding acceptance.
+The `tester` role executes affected checks within the approved [verification scope](contributing.md#choose-a-verification-scope). The local Assistant benchmark option ends with a handoff to the user's installed-app review. Tester reports `PASS / FAIL / BLOCKED / PENDING` with tested revision, dirty-diff identity, command exit codes, skipped checks, screenshot inspection and outstanding acceptance.
 
 ## Phase handoff and completion
 
@@ -106,6 +106,6 @@ Map each phase to [CI contracts](ci.md) and the affected `.github/workflows/` be
 
 Follow the [canonical workflow](agent-workflow.md) and [contributor commands](contributing.md#targeted-local-rust-builds-and-tests-fast-iteration) for the stable build graph, resource limits, focused fixtures and evidence reuse. One build owner records the execution recipe; missing or skipped checks are not passes.
 
-Rust verification targets the native host and embedded storage with `ARGOS_EMBED` unset. The required final `scripts/local_matrix.sh --storage embedded` gate runs in `INTEGRATION_ROOT` after relevant inputs stabilize. Fix demonstrated failures with focused reruns before another broad run; an arbitrary attempt cap never waives required acceptance. Local mutation tests/baselines, server storage and all-platform matrices remain excluded; hosted evidence is reported separately.
+Rust verification targets the native host and embedded storage with `ARGOS_EMBED` unset. Run the applicable `scripts/local_matrix.sh --storage embedded` gate in `INTEGRATION_ROOT` once relevant inputs stabilize and the authorized scope reaches that phase. Fix demonstrated failures with focused reruns before another broad run. Hosted CI supplies the mutation, server storage and all-platform matrix evidence.
 
 Config-only changes use the relevant `node --test .opencode/tests/*.test.mjs` and runtime checks without a Rust rebuild. Guidance-only changes use scoped link/policy checks. Keep improvements within the agreed scope and role ownership.

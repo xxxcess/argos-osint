@@ -39,9 +39,11 @@ use sha2::Sha256;
 use crate::app::Intent;
 use crate::app::Load;
 use crate::app::Page;
+use crate::app::SeedStage;
 use crate::app::State;
 use crate::backend;
 use crate::backend::JobDetail;
+use crate::backend::ReadRequest;
 use crate::bundled_datasets;
 use crate::bundled_datasets::DatasetPin;
 use crate::connection::GatewayEffects;
@@ -78,6 +80,14 @@ pub struct CsvPathPrompt {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum CsvSource {
+    #[default]
+    Local,
+    Bundled,
+    Github,
+}
+
 /// Typed preflight verdict for a maintenance operation, derived from readiness and authority state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MaintenancePreflight {
@@ -93,6 +103,9 @@ pub enum MaintenancePreflight {
     ConfigurationRevisionMissing,
     UnresolvedReindexAttempt,
     ActorCatalogNotSeeded,
+    ActorSeedInProgress,
+    ActorSeedPaused,
+    ActorIndexInProgress,
     ConsumerUnavailable,
     UnsupportedOperation,
 }
@@ -128,6 +141,9 @@ impl MaintenancePreflight {
             Self::ActorCatalogNotSeeded => {
                 Some("Complete actor seeding with actors in the database before building the index".into())
             }
+            Self::ActorSeedInProgress => Some("An actor seed is already queued or running.".into()),
+            Self::ActorSeedPaused => Some("Resume or cancel the paused actor seed in Jobs.".into()),
+            Self::ActorIndexInProgress => Some("Actor indexing is already in progress.".into()),
             Self::Uploading => Some("Validating and uploading the selected CSV…".into()),
             Self::RequestPending => {
                 Some("A maintenance request is awaiting its acceptance receipt".into())
@@ -153,6 +169,9 @@ impl MaintenancePreflight {
             Self::ConfigurationRevisionMissing => ("Sync config", StatusTone::Warn),
             Self::UnresolvedReindexAttempt => ("Resolve attempt", StatusTone::Warn),
             Self::ActorCatalogNotSeeded => ("Seed actors first", StatusTone::Warn),
+            Self::ActorSeedInProgress => ("Seed in progress", StatusTone::Info),
+            Self::ActorSeedPaused => ("Seed paused", StatusTone::Warn),
+            Self::ActorIndexInProgress => ("Indexing", StatusTone::Info),
             Self::ActionDisabled(_) => ("Unavailable", StatusTone::Warn),
             Self::ConsumerUnavailable | Self::UnsupportedOperation => {
                 ("Unavailable", StatusTone::Err)
@@ -173,9 +192,20 @@ pub struct OperationJobRecord {
 
 const OPERATION_SLOTS: usize = 2;
 pub(crate) const SEED_ACTION_KEY: &str = "maintenance-seed";
+pub(crate) const BUNDLED_CSV_KEY: &str = "maintenance-bundled-csv";
+pub(crate) const GITHUB_CSV_KEY: &str = "maintenance-github-csv";
+pub(crate) const GITHUB_CSV_URL_KEY: &str = "maintenance-github-csv-url";
 pub(crate) const REINDEX_ACTION_KEY: &str = "maintenance-reindex";
 pub(crate) const WORKSTATION_REINDEX_ACTION_KEY: &str = "workstation-build-actor-index";
 pub(crate) const CSV_PATH_KEY: &str = "maintenance-csv-path";
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ActorSeedWizard {
+    #[default]
+    Closed,
+    Draft,
+    Submitted,
+}
 
 fn operation_slot(operation: MaintenanceOperation) -> Option<usize> {
     match operation {
@@ -186,7 +216,10 @@ fn operation_slot(operation: MaintenanceOperation) -> Option<usize> {
 }
 
 pub struct Maintenance {
+    actor_seed_wizard: ActorSeedWizard,
     pub csv_path_prompt: Option<CsvPathPrompt>,
+    pub(crate) github_csv_url: Option<TextEdit>,
+    csv_source: CsvSource,
     pub local_dataset: Option<LocalDataset>,
     pub datasets: Load<DatasetList>,
     pub upload: Load<DatasetUpload>,
@@ -203,7 +236,6 @@ pub struct Maintenance {
     pub(crate) last_request: Option<MaintenanceRequest>,
     pub(crate) pending_reindex: Option<PendingActorReindex>,
     pub(crate) reindex_association: Option<JobRequestAssociation>,
-    pub(crate) reindex_details_open: bool,
     pub(crate) upload_revision: u64,
     pub(crate) datasets_revision: u64,
     pub(crate) operation_revision: u64,
@@ -219,7 +251,10 @@ pub struct Maintenance {
 impl Default for Maintenance {
     fn default() -> Self {
         Self {
+            actor_seed_wizard: ActorSeedWizard::Closed,
             csv_path_prompt: None,
+            github_csv_url: None,
+            csv_source: CsvSource::default(),
             local_dataset: None,
             datasets: Load::Idle,
             upload: Load::Idle,
@@ -236,7 +271,6 @@ impl Default for Maintenance {
             last_request: None,
             pending_reindex: None,
             reindex_association: None,
-            reindex_details_open: false,
             upload_revision: 0,
             datasets_revision: 0,
             operation_revision: 0,
@@ -252,6 +286,41 @@ impl Default for Maintenance {
 }
 
 impl Maintenance {
+    pub(crate) fn actor_seed_wizard_open(&self) -> bool {
+        self.actor_seed_wizard != ActorSeedWizard::Closed
+    }
+
+    pub(crate) fn actor_seed_wizard_submitted(&self) -> bool {
+        self.actor_seed_wizard == ActorSeedWizard::Submitted
+    }
+
+    pub(crate) fn dataset_validation_label(&self, upload: &DatasetUpload) -> String {
+        let file_name = match self.csv_source {
+            CsvSource::Bundled => "Bundled CSV".into(),
+            CsvSource::Github => "GitHub CSV".into(),
+            CsvSource::Local => self
+                .local_dataset
+                .as_ref()
+                .and_then(|selection| selection.path.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Selected CSV".into()),
+        };
+        if let Some(rows) = upload.row_count {
+            let mut count = rows.to_string();
+            let mut separator = count.len();
+            while separator > 3 {
+                separator -= 3;
+                count.insert(separator, ',');
+            }
+            format!("{file_name} · {count} rows validated")
+        } else {
+            format!(
+                "{file_name} · {} validated bytes",
+                upload.dataset.size_bytes
+            )
+        }
+    }
+
     #[must_use]
     pub fn operation_job(&self, operation: MaintenanceOperation) -> Option<&OperationJobRecord> {
         let slot = operation_slot(operation)?;
@@ -282,6 +351,28 @@ impl Maintenance {
         self.receipt_poll_revisions[slot] = self.receipt_poll_revisions[slot].wrapping_add(1);
     }
 
+    pub(crate) fn forget_operation_job(&mut self, job_id: &str) {
+        let Some(slot) = self.operation_jobs.iter().position(|record| {
+            record
+                .as_ref()
+                .is_some_and(|record| record.job_id == job_id)
+        }) else {
+            return;
+        };
+        self.operation_jobs[slot] = None;
+        self.receipt_poll_requests[slot] = None;
+        self.receipt_poll_revisions[slot] = self.receipt_poll_revisions[slot].wrapping_add(1);
+    }
+
+    fn observed_after_seed_acceptance(&self, observed_at: &str) -> bool {
+        self.seed_accepted_at.as_ref().is_none_or(|accepted| {
+            chrono::DateTime::parse_from_rfc3339(observed_at)
+                .ok()
+                .zip(chrono::DateTime::parse_from_rfc3339(accepted).ok())
+                .is_some_and(|(observed, accepted)| observed > accepted)
+        })
+    }
+
     pub(crate) fn update_operation_job_detail(
         &mut self,
         operation: MaintenanceOperation,
@@ -307,17 +398,18 @@ impl Maintenance {
         was_active && !now_active
     }
 
-    /// Bounded list of tracked maintenance job IDs that have not yet reached a terminal state.
+    /// Track accepted maintenance jobs until they settle. A paused seed can resume or cancel.
     #[must_use]
     pub fn active_receipt_jobs(&self) -> Vec<(MaintenanceOperation, String)> {
         self.operation_jobs
             .iter()
             .flatten()
             .filter(|record| {
-                record
-                    .detail
-                    .as_ref()
-                    .is_none_or(|detail| crate::backend::job_is_active(&detail.job.state))
+                record.detail.as_ref().is_none_or(|detail| {
+                    crate::backend::job_is_active(&detail.job.state)
+                        || (record.operation == MaintenanceOperation::SeedActors
+                            && detail.job.state == "paused")
+                })
             })
             .map(|record| (record.operation, record.job_id.clone()))
             .collect()
@@ -338,8 +430,27 @@ impl Maintenance {
         self.github_downloading = false;
     }
 
+    fn clear_actor_seed_wizard_draft(&mut self) {
+        self.discard_csv_draft();
+        self.github_csv_url = None;
+        self.csv_source = CsvSource::default();
+        self.local_dataset = None;
+        self.selected_dataset = None;
+        if self
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.operation == MaintenanceOperation::SeedActors)
+        {
+            self.confirmation = None;
+        }
+        self.message = None;
+    }
+
     pub(crate) fn invalidate_origin(&mut self) {
+        self.actor_seed_wizard = ActorSeedWizard::Closed;
         self.csv_path_prompt = None;
+        self.github_csv_url = None;
+        self.csv_source = CsvSource::default();
         self.local_dataset = None;
         self.selected_dataset = None;
         self.datasets = Load::Idle;
@@ -356,7 +467,6 @@ impl Maintenance {
         self.last_request = None;
         self.pending_reindex = None;
         self.reindex_association = None;
-        self.reindex_details_open = false;
         self.operation_request = None;
         self.receipt_poll_requests = [None, None];
         for revision in &mut self.receipt_poll_revisions {
@@ -380,6 +490,80 @@ impl Maintenance {
 }
 
 impl State {
+    pub(crate) fn open_actor_seed_wizard(&mut self, tx: &mut Tx) {
+        if self.maintenance.actor_seed_wizard_open()
+            || self
+                .maintenance_disabled_reason(MaintenanceOperation::SeedActors)
+                .is_some()
+        {
+            return;
+        }
+        self.navigate_destination(Page::Brain, tx);
+        if self.page != Page::Brain {
+            return;
+        }
+        self.maintenance.clear_actor_seed_wizard_draft();
+        self.maintenance.actor_seed_wizard = ActorSeedWizard::Draft;
+        tx.focus(SEED_ACTION_KEY, tx.by_keys() || tx.focus_visible());
+    }
+
+    /// Close during navigation without sending or aborting an admitted maintenance operation.
+    pub(crate) fn discard_actor_seed_wizard(&mut self) {
+        if !self.maintenance.actor_seed_wizard_open() {
+            return;
+        }
+        self.maintenance.actor_seed_wizard = ActorSeedWizard::Closed;
+        self.maintenance.clear_actor_seed_wizard_draft();
+    }
+
+    pub(crate) fn dismiss_actor_seed_wizard(&mut self, tx: &mut Tx) {
+        if self.maintenance.actor_seed_wizard_open() {
+            self.discard_actor_seed_wizard();
+            tx.focus(
+                crate::seed_wizard::DATA_FOCUS,
+                tx.by_keys() || tx.focus_visible(),
+            );
+        }
+    }
+
+    pub(crate) fn back_to_actor_seed_source(&mut self, tx: &mut Tx) {
+        if !self.maintenance.actor_seed_wizard_open()
+            || matches!(self.maintenance.receipt, Load::Loading)
+        {
+            return;
+        }
+        self.maintenance.clear_actor_seed_wizard_draft();
+        self.maintenance.actor_seed_wizard = ActorSeedWizard::Draft;
+        tx.focus(SEED_ACTION_KEY, tx.by_keys() || tx.focus_visible());
+    }
+
+    pub(crate) fn enter_actor_seed_csv_path(&mut self, tx: &mut Tx) {
+        if !self.actor_seed_wizard_choosing_source() {
+            return;
+        }
+        self.maintenance.clear_actor_seed_wizard_draft();
+        self.enter_csv_path(DatasetKind::ActorCatalog, tx);
+    }
+
+    pub(crate) fn refresh_actor_seed_checks(&mut self) {
+        if matches!(self.maintenance.upload, Load::Ready(_)) {
+            self.maintenance.pending_preview = Some(MaintenanceOperation::SeedActors);
+        }
+        self.refresh_readiness();
+        self.backend_read(ReadRequest::Profile);
+        self.finish_dataset_preview();
+    }
+
+    /// Render the guided dialog around synthetic source or validation state.
+    #[doc(hidden)]
+    pub fn fixture_show_actor_seed_wizard(&mut self) {
+        if self.fixture {
+            self.page = Page::Brain;
+            self.setup_gateway = false;
+            self.maintenance.actor_seed_wizard = ActorSeedWizard::Draft;
+        }
+    }
+
     pub(crate) fn enter_csv_path(&mut self, kind: DatasetKind, tx: &mut Tx) {
         self.prepare_csv_path_prompt(kind);
         tx.focus(CSV_PATH_KEY, true);
@@ -405,12 +589,19 @@ impl State {
     }
 
     pub fn choose_dataset(&mut self, kind: DatasetKind, tx: &mut Tx) {
+        if self.maintenance.actor_seed_wizard_open() && !self.actor_seed_wizard_choosing_source() {
+            return;
+        }
         let Some(operation) = dataset_operation(kind) else {
             return;
         };
         if let Some(reason) = self.maintenance_disabled_reason(operation) {
             self.maintenance.message = Some(reason);
             return;
+        }
+        if self.maintenance.actor_seed_wizard_open() {
+            self.maintenance.github_csv_url = None;
+            self.maintenance.upload_revision = self.maintenance.upload_revision.wrapping_add(1);
         }
         self.record(Intent::ChooseDataset { kind });
         if self.fixture {
@@ -464,11 +655,9 @@ impl State {
             DatasetKind::ActorCatalog => SEED_ACTION_KEY,
             _ => return,
         };
-        let opener = if self.startup.data_step.is_some() {
-            crate::startup_data::PRIMARY
-        } else {
-            opener
-        };
+        if self.maintenance.actor_seed_wizard_open() {
+            self.maintenance.upload_revision = self.maintenance.upload_revision.wrapping_add(1);
+        }
         tx.focus(opener, tx.focus_visible());
         tx.scroll_into_view(opener);
     }
@@ -502,6 +691,8 @@ impl State {
     }
 
     pub fn select_local_dataset(&mut self, path: PathBuf, kind: DatasetKind) {
+        self.maintenance.csv_source = CsvSource::Local;
+        self.maintenance.github_csv_url = None;
         self.maintenance.local_dataset = Some(LocalDataset { path, kind });
         self.maintenance.upload = Load::Idle;
         self.maintenance.selected_dataset = None;
@@ -510,7 +701,7 @@ impl State {
         self.maintenance.message = None;
     }
 
-    pub(crate) fn bundled_dataset_path(&self, kind: DatasetKind) -> Option<PathBuf> {
+    fn bundled_dataset_path(&self, kind: DatasetKind) -> Option<PathBuf> {
         if self.fixture {
             let pin = bundled_datasets::pin(kind)?;
             return self
@@ -520,38 +711,75 @@ impl State {
         bundled_datasets::installed_path(kind)
     }
 
-    pub(crate) fn stage_bundled_dataset(&mut self, kind: DatasetKind, path: PathBuf) -> bool {
-        if self
-            .startup
-            .data_step
-            .and_then(crate::startup_data::Step::dataset_kind)
-            != Some(kind)
-        {
-            return false;
+    fn actor_seed_screen_active(&self) -> bool {
+        !self.setup_gateway
+            && (self.page == Page::Seed && self.seed_stage == SeedStage::Seed
+                || self.actor_seed_wizard_choosing_source())
+    }
+
+    fn actor_seed_wizard_choosing_source(&self) -> bool {
+        self.page == Page::Brain
+            && self.maintenance.actor_seed_wizard == ActorSeedWizard::Draft
+            && !matches!(self.maintenance.upload, Load::Loading | Load::Ready(_))
+    }
+
+    pub(crate) fn stage_bundled_actor_csv(&mut self) {
+        if !self.actor_seed_screen_active() {
+            return;
         }
-        let Some(pin) = bundled_datasets::pin(kind) else {
-            return false;
+        if let Some(reason) = self.maintenance_disabled_reason(MaintenanceOperation::SeedActors) {
+            self.maintenance.message = Some(reason);
+            return;
+        }
+        let kind = DatasetKind::ActorCatalog;
+        let Some((path, pin)) = self
+            .bundled_dataset_path(kind)
+            .zip(bundled_datasets::pin(kind))
+        else {
+            self.maintenance.message =
+                Some("The bundled actor CSV is unavailable. Choose a local CSV.".into());
+            return;
         };
-        let Some(operation) = dataset_operation(kind) else {
-            return false;
-        };
-        if self.maintenance_disabled_reason(operation).is_some() {
-            return false;
+        if self.maintenance.actor_seed_wizard_open() {
+            self.maintenance.discard_csv_draft();
+        } else {
+            self.maintenance.csv_path_prompt = None;
         }
         self.select_local_dataset(path, kind);
-        self.request_dataset_upload(Some(pin))
+        self.maintenance.csv_source = CsvSource::Bundled;
+        self.request_dataset_upload(Some(pin));
+    }
+
+    pub(crate) fn open_github_actor_csv(&mut self, tx: &mut Tx) {
+        if !cfg!(any(test, feature = "native-github-dataset")) || !self.actor_seed_screen_active() {
+            return;
+        }
+        if self.maintenance.actor_seed_wizard_open() && self.maintenance.github_csv_url.is_none() {
+            self.maintenance.clear_actor_seed_wizard_draft();
+        }
+        self.maintenance.csv_path_prompt = None;
+        self.maintenance.github_csv_url.get_or_insert_with(|| {
+            TextEdit::new(
+                crate::github_dataset::default_url(DatasetKind::ActorCatalog).unwrap_or_default(),
+            )
+        });
+        tx.scroll_into_view(GITHUB_CSV_URL_KEY);
+        tx.focus(GITHUB_CSV_URL_KEY, tx.focus_visible());
+    }
+
+    pub(crate) fn github_actor_csv_edited(&mut self) {
+        if self.maintenance.csv_source == CsvSource::Github {
+            self.maintenance.discard_csv_draft();
+            self.maintenance.selected_dataset = None;
+            self.cancel_maintenance_confirmation();
+        }
     }
 
     pub(crate) fn download_github_dataset(&mut self, kind: DatasetKind, url: String) {
         let Some(operation) = dataset_operation(kind) else {
             return;
         };
-        if self
-            .startup
-            .data_step
-            .and_then(crate::startup_data::Step::dataset_kind)
-            != Some(kind)
-        {
+        if !cfg!(any(test, feature = "native-github-dataset")) || !self.actor_seed_screen_active() {
             return;
         }
         if let Some(reason) = self.maintenance_disabled_reason(operation) {
@@ -559,12 +787,19 @@ impl State {
             return;
         }
         self.maintenance.discard_csv_draft();
+        self.maintenance.csv_source = CsvSource::Github;
         self.maintenance.local_dataset = None;
         self.maintenance.selected_dataset = None;
         self.maintenance.confirmation = None;
         self.maintenance.message = None;
         self.record(Intent::DownloadGithubDataset { kind });
         if self.fixture {
+            if self.maintenance.actor_seed_wizard_open()
+                && matches!(self.maintenance.upload, Load::Idle)
+            {
+                self.maintenance.upload = Load::Loading;
+            }
+            self.finish_fixture_actor_seed_upload();
             return;
         }
         let Some(client) = self.registered_dataset_client() else {
@@ -601,6 +836,15 @@ impl State {
         self.request_dataset_upload(None);
     }
 
+    fn finish_fixture_actor_seed_upload(&mut self) {
+        if self.maintenance.actor_seed_wizard_open()
+            && matches!(self.maintenance.upload, Load::Ready(_))
+        {
+            self.maintenance.pending_preview = Some(MaintenanceOperation::SeedActors);
+            self.finish_dataset_preview();
+        }
+    }
+
     fn request_dataset_upload(&mut self, pin: Option<&'static DatasetPin>) -> bool {
         if !self.permission(Permission::MaintainBackend)
             || matches!(self.maintenance.upload, Load::Loading)
@@ -620,11 +864,12 @@ impl State {
             kind: selection.kind,
         };
         if self.fixture {
-            if pin.is_some() {
+            if pin.is_some() || self.maintenance.actor_seed_wizard_open() {
                 self.maintenance.upload = Load::Loading;
                 self.maintenance.upload_revision = self.maintenance.upload_revision.wrapping_add(1);
             }
             self.record(intent);
+            self.finish_fixture_actor_seed_upload();
             return true;
         }
         let Some(client) = self.registered_dataset_client() else {
@@ -710,7 +955,35 @@ impl State {
                     return MaintenancePreflight::ChecksStale;
                 }
                 if !action.allowed {
-                    return MaintenancePreflight::ActionDisabled(action.disabled_reason.clone());
+                    return match (operation, action.disabled_reason.as_deref()) {
+                        (MaintenanceOperation::SeedActors, Some("actor_seed_in_progress")) => {
+                            MaintenancePreflight::ActorSeedInProgress
+                        }
+                        (MaintenanceOperation::SeedActors, Some("actor_seed_paused")) => {
+                            MaintenancePreflight::ActorSeedPaused
+                        }
+                        (MaintenanceOperation::ReindexActors, Some("actor_seed_required")) => {
+                            MaintenancePreflight::ActorCatalogNotSeeded
+                        }
+                        _ => MaintenancePreflight::ActionDisabled(action.disabled_reason.clone()),
+                    };
+                }
+                if operation == MaintenanceOperation::SeedActors
+                    && !self
+                        .maintenance
+                        .observed_after_seed_acceptance(&check.observed_at)
+                {
+                    if let Some(record) = self.maintenance.operation_job(operation) {
+                        match record
+                            .detail
+                            .as_ref()
+                            .map(|detail| detail.job.state.as_str())
+                        {
+                            Some("paused") => return MaintenancePreflight::ActorSeedPaused,
+                            Some(state) if !crate::backend::job_is_active(state) => {}
+                            _ => return MaintenancePreflight::ActorSeedInProgress,
+                        }
+                    }
                 }
                 if self.configuration_revision().is_none() {
                     return MaintenancePreflight::ConfigurationRevisionMissing;
@@ -725,17 +998,16 @@ impl State {
                             && self.readiness_check_fresh(check)
                             && self
                                 .maintenance
-                                .seed_accepted_at
-                                .as_ref()
-                                .is_none_or(|accepted| {
-                                    chrono::DateTime::parse_from_rfc3339(&check.observed_at)
-                                        .ok()
-                                        .zip(chrono::DateTime::parse_from_rfc3339(accepted).ok())
-                                        .is_some_and(|(observed, accepted)| observed > accepted)
-                                })
+                                .observed_after_seed_acceptance(&check.observed_at)
                     });
                     if !catalog_ready {
                         return MaintenancePreflight::ActorCatalogNotSeeded;
+                    }
+                    if check.state == ReadinessState::Running
+                        || crate::views::active_actor_reindex(self).is_some()
+                        || crate::views::queued_actor_reindex_id(self).is_some()
+                    {
+                        return MaintenancePreflight::ActorIndexInProgress;
                     }
                 }
                 if matches!(self.maintenance.upload, Load::Loading) {
@@ -789,14 +1061,7 @@ impl State {
                 self.maintenance.selected_dataset = Some(upload.dataset.clone());
                 self.maintenance.upload = Load::Ready(upload);
                 self.maintenance.last_request = None;
-                if self
-                    .startup
-                    .data_step
-                    .and_then(crate::startup_data::Step::dataset_kind)
-                    != Some(kind)
-                {
-                    self.maintenance.pending_preview = Some(operation);
-                }
+                self.maintenance.pending_preview = Some(operation);
                 self.refresh_readiness();
                 self.finish_dataset_preview();
             }
@@ -842,8 +1107,8 @@ impl State {
             configuration_revision,
             dataset,
         });
-        if self.page == crate::app::Page::Workstation
-            && self.startup.data_step.is_none()
+        if self.page == Page::Workstation
+            && !self.setup_gateway
             && operation == MaintenanceOperation::ReindexActors
         {
             self.confirm_maintenance_dialog = true;
@@ -862,7 +1127,11 @@ impl State {
             .confirmation
             .as_ref()
             .and_then(|confirmation| match confirmation.operation {
-                MaintenanceOperation::SeedActors => Some(SEED_ACTION_KEY),
+                MaintenanceOperation::SeedActors => Some(match self.maintenance.csv_source {
+                    CsvSource::Bundled => BUNDLED_CSV_KEY,
+                    CsvSource::Github => GITHUB_CSV_KEY,
+                    CsvSource::Local => SEED_ACTION_KEY,
+                }),
                 MaintenanceOperation::ReindexActors if self.confirm_maintenance_dialog => {
                     Some(WORKSTATION_REINDEX_ACTION_KEY)
                 }
@@ -871,11 +1140,6 @@ impl State {
             });
         self.cancel_maintenance_confirmation();
         if let Some(opener) = opener {
-            let opener = if self.startup.data_step.is_some() {
-                crate::startup_data::PRIMARY
-            } else {
-                opener
-            };
             tx.focus(opener, true);
             tx.scroll_into_view(opener);
         }
@@ -933,43 +1197,68 @@ impl State {
     }
 
     pub fn confirm_maintenance(&mut self) {
-        if self.maintenance.operation_request.is_some()
-            || matches!(self.maintenance.receipt, Load::Loading)
+        self.submit_confirmed_maintenance();
+    }
+
+    pub(crate) fn confirm_actor_seed_wizard(&mut self, tx: &mut Tx) {
+        if self.maintenance.actor_seed_wizard != ActorSeedWizard::Draft
+            || !self
+                .maintenance
+                .confirmation
+                .as_ref()
+                .is_some_and(|confirmation| {
+                    confirmation.operation == MaintenanceOperation::SeedActors
+                })
         {
             return;
         }
+        if self.submit_confirmed_maintenance() {
+            self.maintenance.actor_seed_wizard = ActorSeedWizard::Submitted;
+            tx.focus(
+                crate::seed_wizard::CANCEL,
+                tx.by_keys() || tx.focus_visible(),
+            );
+        }
+    }
+
+    fn submit_confirmed_maintenance(&mut self) -> bool {
+        if self.maintenance.operation_request.is_some()
+            || matches!(self.maintenance.receipt, Load::Loading)
+        {
+            return false;
+        }
         let Some(confirmation) = self.maintenance.confirmation.as_ref() else {
-            return;
+            return false;
         };
         if !self.maintenance_confirmation_matches(confirmation) {
             self.cancel_maintenance_confirmation();
             self.maintenance.message =
                 Some("Origin or backend configuration changed; review the operation again".into());
-            return;
+            return false;
         }
         if let Some(reason) = self.maintenance_confirmation_preflight(confirmation.operation) {
             self.maintenance.message = Some(reason);
-            return;
+            return false;
         }
         let confirmation = confirmation.clone();
         self.cancel_maintenance_confirmation();
         self.maintenance.message = None;
-        self.submit_maintenance(confirmation, None);
+        self.submit_maintenance(confirmation, None)
     }
 
     fn submit_maintenance(
         &mut self,
         confirmation: MaintenanceConfirmation,
         replay: Option<MaintenanceRequest>,
-    ) {
+    ) -> bool {
         self.record(Intent::Maintenance {
             operation: confirmation.operation,
         });
         if self.fixture {
-            return;
+            return true;
         }
         let (Some(services), Some(client)) = (&self.services, &self.client) else {
-            return;
+            return false;
         };
         if confirmation.operation == MaintenanceOperation::ReindexActors
             && self.workspaces.container.is_none()
@@ -978,13 +1267,13 @@ impl State {
                 "Protected workstation storage is unavailable; cannot persist actor index attempt"
                     .into(),
             );
-            return;
+            return false;
         }
         let client = match client.with_registered_context(&confirmation.context) {
             Ok(client) => client,
             Err(error) => {
                 self.maintenance.message = Some(error.to_string());
-                return;
+                return false;
             }
         };
         self.maintenance.message = None;
@@ -1004,6 +1293,14 @@ impl State {
             self.connection.epoch,
             self.maintenance.operation_revision,
         );
+        if self.maintenance.operation_request.is_some() {
+            true
+        } else {
+            self.maintenance.active_operation = None;
+            self.maintenance.receipt =
+                Load::Failed("Could not submit maintenance. Try again.".into());
+            false
+        }
     }
 
     pub(crate) fn restore_actor_reindex(&mut self) {
@@ -1555,7 +1852,7 @@ impl State {
                         operation,
                         revision,
                         &job_id,
-                        result.map_err(|error| error.to_string()),
+                        result,
                     );
                 });
             });
@@ -1572,7 +1869,7 @@ impl State {
         operation: MaintenanceOperation,
         revision: u64,
         job_id: &str,
-        result: Result<JobDetail, String>,
+        result: Result<JobDetail, ClientError>,
     ) {
         let Some(slot) = operation_slot(operation) else {
             return;
@@ -1594,10 +1891,16 @@ impl State {
                     self.refresh_jobs_after_admission();
                 }
             }
+            Err(ClientError::Status(404)) if operation == MaintenanceOperation::SeedActors => {
+                self.maintenance.forget_operation_job(job_id);
+                if !self.fixture {
+                    self.refresh_readiness();
+                }
+            }
             Err(error) => {
                 if let Some(record) = self.maintenance.operation_jobs[slot].as_mut() {
                     if record.job_id == job_id {
-                        record.poll_error = Some(error);
+                        record.poll_error = Some(error.to_string());
                     }
                 }
             }
@@ -1617,7 +1920,6 @@ impl State {
         }
         match admitted.outcome {
             MaintenanceOutcome::Receipt(receipt) if receipt.already_completed => {
-                self.complete_startup_input(receipt.operation);
                 self.maintenance.message = Some(
                     match receipt.operation {
                         MaintenanceOperation::SeedActors => "This actor dataset is already seeded.",
@@ -1632,7 +1934,6 @@ impl State {
                 self.refresh_readiness();
             }
             MaintenanceOutcome::Receipt(receipt) => {
-                self.complete_startup_input(receipt.operation);
                 if receipt.operation == MaintenanceOperation::SeedActors {
                     self.maintenance.seed_accepted_at = Some(receipt.origin.submitted_at.clone());
                 }

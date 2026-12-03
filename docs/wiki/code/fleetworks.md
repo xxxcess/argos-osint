@@ -2,7 +2,7 @@
 
 [Code route](index.md) · [Architecture](architecture.md) · [Deployment guide](../../../deploy/README.md)
 
-Fleetworks Desktop is the API-only macOS and Linux x86_64 control hub. Its sidebar lists Actor Maintenance, News Cycles, Brain Search, Tool Box, Model Assignments and Jobs & Logs. The startup wizard guides actor seeding, indexing and workstation health review. The health checklist shows Atlas BERT inference from the selected backend. The sidebar opens Workstation Status and Workstation Settings. The **Actor search** card reserves space for a labeled status tag and shows progress and next steps under **Details**. **Settings → General** shows the app name and version. **Settings → Connection** walks through Embedded and Distributed setup. The Inbox shows notifications and a grounded QA transcript when backend inference is enabled. Backend resources remain shared within permissions, while activity is attributed to the registered workstation. Start with [native connections](native-connections.md), [protected identity](native-workspaces.md), the [design system](native-design-system.md) and [native build/fixture guide](../../../apps/fleetworks-desktop/README.md). App launch never launches the backend or Intel Web.
+Fleetworks Desktop is the API-only macOS and Linux x86_64 control hub. Its navigation lists Data, Vault, Roles, Tools, and Jobs. The startup wizard guides workstation health review. The health checklist follows the selected backend and includes Atlas BERT inference for Distributed. On Workstation Status, **Health** shows a cumulative status dot and collapses when every applicable check is ready. Each expanded row offers a matching icon action, including actor search or index progress when available. **Seed actors** opens the actor CSV wizard in Data. In Embedded mode, the fixed bottom-left **Workstation** avatar opens **Choose folder** upward. The Distributed cloud appears above **Choose folder** while Embedded is connected. **Seed actors** appears below **Choose folder** when the catalog needs data. After selecting a folder, the bottom-right **Connect** avatar shows cumulative status and opens the Embedded start or stop control above it. With Distributed selected, open **Connect** to reach the cloud action. **Settings → General → Backend** shows connection and runtime details. **Settings → Computer** holds Embedded Assistant and resource settings. The Inbox shows notifications and a grounded QA transcript when backend inference is enabled. Backend resources remain shared within permissions, while activity is attributed to the registered workstation. Embedded startup requires an explicit action. Operators manage Distributed and Intel Web separately. [Native connections](native-connections.md) · [Protected identity](native-workspaces.md) · [Design system](native-design-system.md) · [Native build and fixture guide](../../../apps/fleetworks-desktop/README.md)
 
 Distributed Linux domain services share the network datastore. Jobs exclusively owns its SQLite operational logs and embedded RocksDB queue; [actor discovery](actor-search.md) has a separate private Tantivy service. The [isolated native-review deployment](../../../deploy/README.md) builds backend-only images and leaves web/client launch independent. Backend network readers accept explicit current-format configuration and saved credentials; they do not migrate historical files or revive environment provider keys during ordinary reads.
 
@@ -14,13 +14,22 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 The [native connection guide](native-connections.md#backend-types-and-parity) describes both backend types and their shared contracts. [Verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md) distinguishes implemented behavior from pending runtime/platform evidence.
 
+On macOS, Quick Start builds the app and companion from `nightly`, an open PR targeting `nightly`, or a commit. Choose a workstation folder to start the companion. Automation can explicitly select the default folder with `--start-embedded`. [macOS Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+
+For manual Embedded packaging on macOS or Linux x86_64, supply the verified Assistant pack and digest receipt that match the checkout revision and target. [Pack verification](../../../deploy/inbox-qa.md)
+
 ```sh
-python3 scripts/fleetworks_candidate.py build-native --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --target host --profile debug \
+  --inbox-pack-archive "$FLEETWORKS_QA_PACK" --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
 ```
 
-The helper prints the complete `.app` (macOS) or bundle directory (Linux) and manifest paths. Add `--open` only for an intended GUI launch. In **Setup Gateway**, select **Embedded** and choose **Start Embedded Backend** for the bundled companion. For a managed gateway, select **Distributed**, enter its URL and choose **Connect**. The operator approves the displayed request and code. The app authenticates, saves access in Keychain or Secret Service (or process memory in session-only mode) and registers the installation. Saved access reconnects to that exact origin/deployment. Explicit `--api-origin` + `--api-token-file` retains operator/headless file mode. [Connection flow](native-connections.md)
+The helper prints the complete `.app` (macOS) or bundle directory (Linux) and manifest paths. Add `--open` to launch the app. Select **Default folder** or a saved workstation folder to start the bundled Embedded companion and make **Connect** available. On first launch, **Continue offline** reaches Status without starting Embedded. Use **Workstation → Choose folder** when you are ready to select a folder. For a managed gateway, open **Workstation** on Status and select the cloud avatar above **Choose folder** while Embedded is connected. With Distributed selected, open the bottom-right **Connect** avatar to find the cloud. Enter the gateway URL and choose **Connect**. The operator approves the displayed request and code. The app authenticates, saves access in Keychain or Secret Service (or process memory in session-only mode) and registers the installation. Saved access reconnects to that exact origin and deployment.
+
+To start or stop Embedded, open the bottom-right **Connect** avatar on Status. Its power avatar opens the folder chooser to start Embedded or asks you to confirm **Stop Embedded**. **Workstation → Choose folder** also opens the full chooser, including **Add folder**. Closing the chooser without a backend selection returns to the current session. Explicit `--api-origin` and `--api-token-file` still select operator/headless file mode. [Connection flow](native-connections.md)
 
 Protected settings initialize without creating a default child. The opaque backend workstation ID is the Connect ID; optional mutable IP metadata does not define identity. New contexts and activity queries contain no workspace narrowing. Existing folders and immutable historical origins remain preserved. [Identity ownership](native-workspaces.md)
+
+**Settings → Computer** has the Embedded **Assistant** switch and independent CPU, memory, and disk limits. Each resource share starts at 40% and can be changed to 60% or 80%. The saved shares take effect the next time Embedded starts. [How Embedded applies the shares](native-connections.md#embedded-resource-settings)
 
 <a id="launch-the-compose-stack"></a>
 
@@ -32,9 +41,9 @@ Use the [standalone backend recipe](../../../deploy/README.md#isolated-native-ba
 python3 deploy/native_review.py up
 ```
 
-`native_review.py up` preserves existing credentials/data (and never overwrites an existing root `compose.env`), checks the Docker context and daemon architecture against `PLATFORM`, builds the `backend` Bake group (`runtime`, `surrealdb`, `search-index`), stops and recreates the Compose containers with `--force-recreate --detach --wait`, and runs `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug --open` on supported macOS and Linux x86_64 hosts (pass `--backend-only` to skip the native step; unsupported hosts such as Linux ARM64 skip it cleanly). Edit the private, Git-ignored root `compose.env` for local settings and keep the same Compose project for `ps`, `logs` and `down`. Stop preserves data; no startup resets configuration or rotates credentials.
+`native_review.py up` preserves existing credentials/data (and never overwrites an existing root `compose.env`), checks the Docker context and daemon architecture against `PLATFORM`, builds the `backend` Bake group (`runtime`, `surrealdb`, `search-index`), stops and recreates the Compose containers with `--force-recreate --detach --wait`, and runs `python3 scripts/fleetworks_candidate.py build-native --target host --profile debug --without-companion --open` on supported macOS and Linux x86_64 hosts (pass `--backend-only` to skip the native step; unsupported hosts such as Linux ARM64 skip it cleanly). Edit the private, Git-ignored root `compose.env` for local settings and keep the same Compose project for `ps`, `logs` and `down`. Stop preserves data; no startup resets configuration or rotates credentials.
 
-Optional Intel Web and Atlas services require explicit deployment configuration. The browser authenticates its Connect form with an already registered Connect ID; the ID alone grants no authority. Use native News Cycles to submit collection work when a real worker is advertised. [Deployment](../../../deploy/README.md) · [Atlas](../../../deploy/atlas-dispatch.md)
+Optional Intel Web and Atlas services require explicit deployment configuration. The browser authenticates its Connect form with an already registered Connect ID; the ID alone grants no authority. The registered Distributed API accepts Atlas collection requests when a worker is advertised. [Deployment](../../../deploy/README.md) · [Atlas](../../../deploy/atlas-dispatch.md)
 
 ## Run the network API and workers
 
@@ -61,7 +70,7 @@ Standalone private services use the same workspace and network storage settings.
 | `brain` | Actor dossiers, retained briefs and actions, Related articles, topology | `FLEETWORKS_INTERNAL_TOKEN_FILE` |
 | `tools` | Tool catalog, submission and results | `FLEETWORKS_TOOLS_TOKEN_FILE` |
 | `control` | Model defaults, Profile and configuration exports | `FLEETWORKS_CONTROL_TOKEN_FILE` |
-| `jobs` | Job reads, retry/cancellation, and SQLite operational logs | `FLEETWORKS_JOBS_TOKEN_FILE` |
+| `jobs` | Job reads, retry, cancel, stop, delete, and SQLite operational logs | `FLEETWORKS_JOBS_TOKEN_FILE` |
 | `execution` | Retained API-key model attempts | `FLEETWORKS_EXECUTION_TOKEN_FILE` |
 
 Set `FLEETWORKS_BRAIN_ORIGIN`, `FLEETWORKS_TOOLS_ORIGIN`, `FLEETWORKS_CONTROL_ORIGIN`, and `FLEETWORKS_JOBS_ORIGIN` on the gateway. Set `FLEETWORKS_EXECUTION_ORIGIN` on Brain, the worker and brief worker. The gateway owns live event streams; the brief worker owns stage validation and publication. Profile identifies Control's process, while gateway readiness identifies the gateway.
@@ -78,8 +87,8 @@ With the Atlas overlay, `atlas-worker` consumes Jobs-owned embedded queue delive
 | Direct Docker backend | Independently provisioned purpose credentials, private services, workers and persistent stores |
 | Atlas | Durable dispatch and replay, separate NLP/Rust-BERT services, shared daily NewsAPI quota in SurrealDB |
 | Brain and Intel | Canonical actor discovery, dossiers, retained briefs and publication recovery; explicit seed maintenance |
-| Tools and Model Assignments | Provider/service cards, protected inline keys, shared routing defaults and confirmed revisions |
-| Jobs & Logs | Workstation membership before rows/counts/pagination, private-safe logs and explicitly authorized actions |
+| Tools, Vault, and Roles | Searchable tool and key grids, masked tool-provider key editing, and shared model routing defaults with confirmed revisions |
+| Jobs | Workstation membership before rows/counts/pagination, private-safe logs and explicitly authorized actions |
 
 Installed-app, matching-hardware accessibility, both Mac architectures and real backend integration require their own recorded evidence. Retirement was explicitly authorized; it does not close those verification gaps or the separate production scheduler migration. [Native verification](native-verification.md) · [CI](ci.md#fleetworksyml--scoped-branch-checks)
 

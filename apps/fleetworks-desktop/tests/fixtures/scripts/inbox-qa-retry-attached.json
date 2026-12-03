@@ -1,0 +1,5 @@
+{
+  "events": [
+    { "t": 0.6, "type": "click", "key": "inbox-qa-retry-question" }
+  ]
+}

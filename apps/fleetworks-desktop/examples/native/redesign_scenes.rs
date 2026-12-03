@@ -3,8 +3,6 @@
 
 use fleetworks_contracts::connect::RegistrationReceipt;
 use fleetworks_contracts::context::RegisteredContext;
-use fleetworks_contracts::cycle_history::CycleHistory;
-use fleetworks_contracts::cycle_history::CycleSummary;
 use fleetworks_contracts::operational_logs::LogPage;
 use fleetworks_contracts::pairing::PairingChallenge;
 use fleetworks_contracts::readiness::DatasetKind;
@@ -95,6 +93,21 @@ pub fn status(state: &mut State) {
     state.page = Page::Workstation;
 }
 
+pub fn status_in_progress(state: &mut State) {
+    status(state);
+    if let Load::Ready(readiness) = &mut state.readiness {
+        let mut search = ReadinessCheck::new(
+            ReadinessCheckId::ActorSearch,
+            ReadinessState::Running,
+            "index_building".into(),
+            "The actor search index is building.".into(),
+            OBSERVED.into(),
+        );
+        search.fresh_for_ms = 30_000;
+        readiness.checks.push(search);
+    }
+}
+
 pub fn seed(state: &mut State) {
     base(state);
     super::profile_ready(state);
@@ -182,29 +195,6 @@ pub fn seed_uploading(state: &mut State) {
     state.maintenance.upload = Load::Loading;
 }
 
-pub fn cycles(state: &mut State) {
-    base(state);
-    super::models_ready(state);
-    let mut finished = CycleSummary::new(
-        "synthetic-cycle-complete".into(),
-        "synthetic-run-complete".into(),
-        "completed".into(),
-        OBSERVED.into(),
-        Some("2026-11-12T12:03:00Z".into()),
-    );
-    finished.article_count = Some(128);
-    let running = CycleSummary::new(
-        "synthetic-cycle-running".into(),
-        "synthetic-run-running".into(),
-        "running".into(),
-        "2026-11-12T12:10:00Z".into(),
-        None,
-    );
-    state.cycles.history = Load::Ready(CycleHistory::new(vec![running, finished]));
-    state.cycles.selected = Some("synthetic-cycle-complete".into());
-    state.page = Page::Atlas;
-}
-
 pub fn brain(state: &mut State) {
     base(state);
     super::brain_dossier(state);
@@ -226,9 +216,15 @@ pub fn tools(state: &mut State) {
     state.page = Page::Tools;
 }
 
+pub fn tool_provider_keys(state: &mut State) {
+    tools(state);
+    state.page = Page::Vault;
+    state.configuration.tool_provider = rune::TextEdit::new("newsapi");
+    state.tool_key_dialog = true;
+}
+
 pub fn models(state: &mut State) {
     base(state);
-    super::profile_ready(state);
     super::models_ready(state);
     state.page = Page::Models;
 }

@@ -14,8 +14,10 @@ members = [
 
 # Default to the desktop app only. IDE "Run Tests" (F9) builds the entire workspace,
 # but `cargo build` / `cargo check` without `-p` or `--workspace` flags only touches
-# the default member. The heavy backend crates (argos-osint-core, argos-api-host)
-# have empty default features so they compile quickly when pulled in transitively.
+# the default member. `argos-osint-core` has `default = []` (storage tests require
+# `--features embedded` or `--features server`), while `argos-api-host` enables
+# `embedded,nlp,classifier` by default and `fleetworks-jobs` unconditionally links
+# `surrealdb-rocksdb` — leaving only the desktop crates RocksDB-free.
 default-members = ["apps/fleetworks-desktop"]
 
 [workspace.package]
@@ -41,10 +43,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 strsim = "0.11"
-# Remote-only SurrealDB client pinned to server 3.3.4. Loopback WebSocket only:
-# no embedded kv engines, no TLS (the server binds 127.0.0.1).
-# Engines/protocols come from the crates' `embedded` (RocksDB, default) and
-# `server` (WebSocket client) features.
+# SurrealDB client pinned to server 3.3.4 with default features disabled.
+# Engines/protocols come from crate features: `embedded` (in-process RocksDB,
+# opt-in on `argos-osint-core` where `default = []`, enabled by default on
+# `argos-api-host`) and `server` (WebSocket client).
 surrealdb = { version = "=3.3.4", default-features = false }
 sysinfo = "0.33"
 tempfile = "3"

@@ -9,6 +9,7 @@ use rune::FileDialogOptions;
 use rune::Tx;
 
 use crate::app::Intent;
+use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::connection::GatewayEffects;
@@ -22,10 +23,14 @@ use crate::logs::LogTicket;
 
 impl State {
     pub fn reveal_operational_logs(&mut self) {
+        if self.page != Page::Jobs {
+            self.backend.animate_jobs_pane = false;
+        }
         self.page = Page::Jobs;
         self.select_activity_tab(ActivityTab::Logs);
-        self.sync_log_binding();
-        self.reveal_control("scoped-operational-logs");
+        if matches!(&self.backend.detail, Load::Ready(_)) {
+            self.reveal_control(logs::SECTION_KEY);
+        }
     }
 
     pub fn select_activity_tab(&mut self, tab: ActivityTab) {
@@ -48,30 +53,15 @@ impl State {
     pub(crate) fn sync_operational_logs_with_selected_job(&mut self, transition_detected: bool) {
         self.sync_log_binding();
         self.sync_log_visibility();
-        if !self.scoped_logs.visible
-            || self.backend.selected_job.is_none()
-            || self.scoped_logs.busy()
+        if self.backend.selected_job.is_none() {
+            return;
+        }
+        let active = self.selected_job_is_active();
+        if self
+            .scoped_logs
+            .sync_for_selected_job(active, transition_detected)
         {
-            return;
-        }
-        if self.scoped_logs.status == logs::LogStatus::Unavailable {
-            if !self.scoped_logs.resume_follow() {
-                self.refresh_operational_logs();
-            }
-            return;
-        }
-        if transition_detected {
-            if !self.scoped_logs.following {
-                self.scoped_logs.set_following(true);
-            }
-            if !self.scoped_logs.following || !self.scoped_logs.has_follow_cursor() {
-                self.refresh_operational_logs();
-            }
-        } else if self.selected_job_is_active() && self.scoped_logs.available() {
-            self.scoped_logs.set_following(true);
-            if !self.scoped_logs.has_follow_cursor() {
-                self.refresh_operational_logs();
-            }
+            self.refresh_operational_logs();
         }
     }
 
@@ -151,7 +141,8 @@ impl State {
             LogEvent::Refresh => self.scoped_logs.refresh(),
             LogEvent::Older => self.scoped_logs.older(),
             LogEvent::ToggleFollow => {
-                self.scoped_logs.set_following(!self.scoped_logs.following);
+                let following = self.selected_job_is_active() && !self.scoped_logs.following;
+                self.scoped_logs.set_following(following);
                 self.scoped_logs.follow()
             }
             LogEvent::PrepareExport => self.scoped_logs.prepare_export(),
@@ -212,8 +203,10 @@ impl State {
     ) {
         self.sync_log_binding();
         self.sync_log_visibility();
-        self.scoped_logs.complete(&ticket, result);
-        self.scoped_logs.set_following(self.scoped_logs.visible);
+        if self.scoped_logs.complete(&ticket, result) {
+            let following = self.selected_job_is_active();
+            self.scoped_logs.set_following(following);
+        }
         // Poll owns resubscription. A fixture completion remains finite and
         // never recursively invents a stream of backend events.
     }

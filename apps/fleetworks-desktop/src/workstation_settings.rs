@@ -1,19 +1,27 @@
 //! Workstation settings presented over the current native destination.
 
+use fleetworks_contracts::embedded_resources::ResourcePreset;
+use fleetworks_workstation::native::BackendKind;
 use rune::Cx;
 use rune::El;
+use rune::Icon;
 use rune::ScrollSpec;
 use rune_kit::Kit;
+use rune_kit::SegmentedControl;
 
 use crate::accessibility::ViewPreferences;
+use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
+use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
+use crate::resource_settings::Resource;
 use crate::theme;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views;
 
 pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
 
@@ -22,47 +30,65 @@ pub(crate) const PRODUCT_NAME: &str = "Fleetworks";
 pub(crate) enum SettingsSection {
     #[default]
     General,
-    Appearance,
-    Connection,
-    Assistant,
-    Models,
+    Resources,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
-        Self::General,
-        Self::Connection,
-        Self::Assistant,
-        Self::Appearance,
-        Self::Models,
-    ];
+    const ALL: [Self; 2] = [Self::General, Self::Resources];
 
     fn title(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Connection => "Connection",
-            Self::Assistant => "Assistant",
-            Self::Models => "Models",
+            Self::Resources => "Computer",
         }
     }
 
-    fn summary(self) -> &'static str {
+    fn key(self) -> &'static str {
         match self {
-            Self::General => "About and workstation readiness",
-            Self::Appearance => "Display and motion preferences",
-            Self::Connection => "Backend setup and pairing",
-            Self::Assistant => "Local model and readiness",
-            Self::Models => "Model routes and provider accounts",
+            Self::General => "settings-category-general",
+            Self::Resources => "settings-category-resources",
+        }
+    }
+
+    fn icon(self) -> &'static Icon {
+        match self {
+            Self::General => &icons::SETTINGS,
+            Self::Resources => &icons::WORKSTATION,
+        }
+    }
+
+    fn summary(self) -> Option<&'static str> {
+        match self {
+            Self::General => Some("About and workstation readiness"),
+            Self::Resources => None,
         }
     }
 }
 
 impl State {
-    pub(crate) fn open_connection_settings(&mut self) {
-        self.setup_gateway = false;
-        self.settings_section = SettingsSection::Connection;
+    pub(crate) fn connection_setup_active(&self) -> bool {
+        self.setup_gateway
+    }
+
+    pub(crate) fn open_workstation_settings(&mut self) {
         self.settings_open = true;
+        self.select_settings_section(self.settings_section);
+    }
+
+    pub(crate) fn close_workstation_settings(&mut self) {
+        self.settings_open = false;
+    }
+
+    pub(crate) fn select_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        if section == SettingsSection::Resources && !self.resource_settings.saving {
+            self.read_resource_settings();
+        }
+    }
+
+    pub(crate) fn open_computer_settings(&mut self) {
+        self.settings_open = true;
+        self.select_settings_section(SettingsSection::Resources);
     }
 
     /// Open Settings in the synthetic review session.
@@ -73,11 +99,12 @@ impl State {
         }
     }
 
-    /// Open the Assistant section in the synthetic review session.
+    /// Open the Computer section in the synthetic review session.
     #[doc(hidden)]
-    pub fn fixture_show_assistant_settings(&mut self) {
+    pub fn fixture_show_resource_settings(&mut self) {
         if self.fixture {
-            self.settings_section = SettingsSection::Assistant;
+            self.backend_kind = BackendKind::Local;
+            self.settings_section = SettingsSection::Resources;
             self.settings_open = true;
         }
     }
@@ -136,25 +163,146 @@ fn setting_group(title: &str, body: El, preferences: ViewPreferences, kit: &Kit)
         ))
 }
 
-fn destination_action(
-    label: &'static str,
-    key: &'static str,
-    destination: Page,
-    disabled: bool,
-    state: &State,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
+fn readiness_action(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
-    ActionButton::new(label)
-        .key(key)
+    ActionButton::new("Open")
+        .key("settings-readiness-open")
         .finish(MetalFinish::ObsidianPill)
-        .disabled(disabled)
-        .on_press(move |state: &mut State| {
-            state.settings_open = false;
-            state.navigate(destination);
+        .on_press(|state: &mut State| {
+            state.close_workstation_settings();
+            state.navigate(Page::Workstation);
         })
         .build(kit, preferences, pointer)
+}
+
+fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let text = |value: &str| {
+        rune::text(value)
+            .font(kit.ty.small)
+            .color(theme::hex(theme::TEXT_MUTED))
+            .wrap()
+    };
+    if !state.is_local_backend() {
+        return text("Your operator manages Distributed limits.");
+    }
+    let settings = &state.resource_settings;
+    let saved = settings.displayed(state.fixture);
+    let mut controls = rune::col().w_full();
+    let labels = ResourcePreset::ALL.map(|preset| format!("{}%", preset.percent()));
+    for (index, resource) in Resource::ALL.into_iter().enumerate() {
+        if index != 0 {
+            controls = controls.child(setting_divider());
+        }
+        let selected = saved.and_then(|saved| {
+            ResourcePreset::ALL
+                .iter()
+                .position(|&preset| preset == resource.selected(saved))
+        });
+        let mut options = SegmentedControl::new(&labels, selected)
+            .label(resource.label())
+            .fit()
+            .on_pick(move |state: &mut State, index, _| {
+                if let Some(&preset) = ResourcePreset::ALL.get(index) {
+                    state.save_resource_setting(resource, preset);
+                }
+            });
+        if saved.is_none() || settings.saving {
+            for index in 0..ResourcePreset::ALL.len() {
+                options = options.segment_state(index, rune_kit::State::Disabled);
+            }
+        }
+        controls = controls.child(
+            rune::row()
+                .w_full()
+                .min_h(54.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    rune::text(resource.label())
+                        .font(kit.ty.ui_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY))
+                        .grow(1.0)
+                        .a11y_hidden(),
+                )
+                .child(options.build(kit).key(resource.key())),
+        );
+    }
+    let mut body = rune::col()
+        .w_full()
+        .gap(12.0)
+        .child(text("Changes apply when Embedded next starts."))
+        .child(material::glass_panel(
+            controls.radius(8.0).clip_rounded(8.0),
+            preferences,
+        ));
+    let pending = if settings.saving {
+        Some("Saving limits…")
+    } else if saved.is_none() && !matches!(settings.preferences, Load::Failed(_)) {
+        Some("Loading limits…")
+    } else {
+        None
+    };
+    if let Some(label) = pending {
+        body = body.child(
+            ui_components::skeleton_text_value(label, 180.0, StatusTone::Info, preferences)
+                .key("settings-resources-progress"),
+        );
+    } else if settings.save_failed {
+        body = body.child(text("Could not save. Select a limit to retry.").role("alert"));
+    } else if let Load::Failed(error) = &settings.preferences {
+        body = body.child(text(error).role("alert")).child(
+            ActionButton::new("Retry")
+                .key("settings-resources-retry")
+                .finish(MetalFinish::Gunmetal)
+                .on_press(State::read_resource_settings)
+                .build(kit, preferences, None),
+        );
+    }
+    body
+}
+
+fn computer_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    rune::col()
+        .w_full()
+        .gap(16.0)
+        .children(
+            (state.is_local_backend() && state.connected())
+                .then(|| crate::inbox_qa::settings_assistant_card(state, kit, preferences)),
+        )
+        .child(resource_settings(state, preferences, kit).key("settings-computer-resources"))
+}
+
+fn backend_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut body =
+        rune::col()
+            .key("settings-backend")
+            .child(views::workstation_connection_diagnostics(
+                state,
+                preferences,
+                kit,
+            ));
+    if let Some(assistant) = crate::inbox_qa::assistant_health_row(
+        state,
+        "settings-backend-assistant-health",
+        kit,
+        preferences,
+    ) {
+        body = body
+            .child(setting_divider())
+            .child(assistant.px(16.0).py(8.0));
+    }
+    if state.is_local_backend() {
+        body = body
+            .child(setting_divider())
+            .child(views::workstation_runtime_diagnostics(
+                state,
+                preferences,
+                kit,
+            ));
+    }
+    setting_group("Backend", body, preferences, kit)
 }
 
 fn section_content(
@@ -162,7 +310,6 @@ fn section_content(
     section: SettingsSection,
     preferences: ViewPreferences,
     kit: &Kit,
-    connection_size: Option<[f32; 2]>,
 ) -> El {
     match section {
         SettingsSection::General => rune::col()
@@ -210,123 +357,14 @@ fn section_content(
                     .child(setting_row(
                         "Readiness checks",
                         "Inspect data, index, classifier, and backend readiness.",
-                        Some(destination_action(
-                            "Open",
-                            "settings-readiness-open",
-                            Page::Workstation,
-                            false,
-                            state,
-                            preferences,
-                            kit,
-                        )),
+                        Some(readiness_action(state, preferences, kit)),
                         kit,
                     )),
                 preferences,
                 kit,
             ))
-            .child(setting_group(
-                "Backend",
-                rune::col().child(setting_row(
-                    "Deployment",
-                    state.connection.deployment_label(),
-                    Some(ui_components::status_pill(
-                        if state.connected() {
-                            "Online"
-                        } else {
-                            "Offline"
-                        },
-                        None,
-                        if state.connected() {
-                            StatusTone::Ok
-                        } else {
-                            StatusTone::Neutral
-                        },
-                        kit,
-                    )),
-                    kit,
-                )),
-                preferences,
-                kit,
-            )),
-        SettingsSection::Appearance => rune::col().w_full().gap(22.0).child(setting_group(
-            "Display",
-            rune::col()
-                .child(setting_row(
-                    "Surfaces",
-                    surface_preference_description(cfg!(target_os = "macos")),
-                    Some(ui_components::status_pill(
-                        if preferences.matte() {
-                            "Opaque"
-                        } else {
-                            "Transparent"
-                        },
-                        None,
-                        StatusTone::Accent,
-                        kit,
-                    )),
-                    kit,
-                ))
-                .child(setting_divider())
-                .child(setting_row(
-                    "Reduced motion",
-                    motion_preference_description(cfg!(target_os = "macos")),
-                    Some(ui_components::status_pill(
-                        if preferences.reduced_motion {
-                            "Reduced"
-                        } else {
-                            "Standard"
-                        },
-                        None,
-                        StatusTone::Neutral,
-                        kit,
-                    )),
-                    kit,
-                )),
-            preferences,
-            kit,
-        )),
-        SettingsSection::Connection => rune::col()
-            .w_full()
-            .gap(22.0)
-            .child(crate::views::setup_gateway_content(
-                state,
-                kit,
-                preferences,
-                connection_size,
-            ))
-            .children(state.is_local_backend().then(|| {
-                setting_group(
-                    "Backend inference",
-                    crate::inbox_qa::settings_content(state, kit, preferences).padding(12.0),
-                    preferences,
-                    kit,
-                )
-            })),
-        SettingsSection::Assistant => material::glass_panel(
-            crate::inbox_qa::assistant_settings_content(state, kit)
-                .radius(8.0)
-                .clip_rounded(8.0),
-            preferences,
-        ),
-        SettingsSection::Models => rune::col().w_full().gap(22.0).child(setting_group(
-            "Routing",
-            rune::col().child(setting_row(
-                "Model assignments and accounts",
-                "Inspect role routes, ordered fallbacks, and saved provider keys.",
-                Some(destination_action(
-                    "Open",
-                    "settings-models-open",
-                    Page::Models,
-                    !state.connected(),
-                    state,
-                    preferences,
-                    kit,
-                )),
-                kit,
-            )),
-            preferences,
-            kit,
-        )),
+            .child(backend_settings(state, preferences, kit)),
+        SettingsSection::Resources => computer_settings(state, preferences, kit),
     }
 }
 
@@ -335,25 +373,13 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    let pointer = (!preferences.matte()).then_some(&state.pointer_offset);
-    let assistant_visible = state.assistant_settings_visible();
-    let current_section =
-        if state.settings_section == SettingsSection::Assistant && !assistant_visible {
-            SettingsSection::Connection
-        } else {
-            state.settings_section
-        };
+    let current_section = state.settings_section;
     let page_size = cx.layout_size("page-content");
     let compact = page_size.is_none_or(|size| size[0] < 580.0);
     let height = page_size
         .map(|size| (size[1] - 62.0).clamp(290.0, 580.0))
         .unwrap_or(370.0);
     let content_padding = if compact { 12.0 } else { 20.0 };
-    let connection_size = Some(
-        cx.layout_size("settings-scroll")
-            .map(|size| [(size[0] - 2.0 * content_padding).max(0.0), size[1]])
-            .unwrap_or([400.0, height]),
-    );
 
     let mut rail = rune::col()
         .key("settings-category-rail")
@@ -364,16 +390,15 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .fill(kit.c.surface_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE));
     for section in SettingsSection::ALL {
-        if section == SettingsSection::Assistant && !assistant_visible {
-            continue;
-        }
         let selected = current_section == section;
+        let ink = theme::hex(if selected {
+            theme::MOLTEN_ACCENT
+        } else {
+            theme::TEXT_SECONDARY
+        });
         rail = rail.child(
             rune::row()
-                .key(format!(
-                    "settings-category-{}",
-                    section.title().to_lowercase()
-                ))
+                .key(section.key())
                 .role("button")
                 .label(section.title())
                 .description(if selected { "Current section" } else { "" })
@@ -381,7 +406,8 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                 .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
                 .w_full()
                 .h(34.0)
-                .px(12.0)
+                .px(if compact { 8.0 } else { 12.0 })
+                .gap(7.0)
                 .center_y()
                 .radius(17.0)
                 .fill(if selected {
@@ -395,29 +421,26 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                     kit.c.layer_03
                 })
                 .child(
+                    rune::icon(section.icon(), 14.0)
+                        .key("icon")
+                        .color(ink)
+                        .a11y_hidden(),
+                )
+                .child(
                     rune::text(section.title())
+                        .key("label")
+                        .min_w(0.0)
                         .font(if selected {
                             kit.ty.ui_medium
                         } else {
                             kit.ty.small_medium
                         })
-                        .color(theme::hex(if selected {
-                            theme::MOLTEN_ACCENT
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }))
+                        .color(ink)
                         .a11y_hidden(),
                 )
-                .on_press(move |state: &mut State| state.settings_section = section),
+                .on_press(move |state: &mut State| state.select_settings_section(section)),
         );
     }
-    rail = rail.child(rune::spacer()).child(
-        ActionButton::new("Close Settings")
-            .key("settings-close")
-            .finish(MetalFinish::ObsidianPill)
-            .on_press(|state: &mut State| state.settings_open = false)
-            .build(kit, preferences, pointer),
-    );
 
     let content = rune::col()
         .key("settings-content")
@@ -441,12 +464,12 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                         .font(kit.ty.body_medium)
                         .color(theme::hex(theme::TEXT_PRIMARY)),
                 )
-                .child(
-                    rune::text(current_section.summary())
+                .children(current_section.summary().map(|summary| {
+                    rune::text(summary)
                         .font(kit.ty.small)
                         .color(theme::hex(theme::TEXT_MUTED))
-                        .wrap(),
-                ),
+                        .wrap()
+                })),
         )
         .child(
             rune::col()
@@ -458,7 +481,7 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    section_content(state, current_section, preferences, kit, connection_size)
+                    section_content(state, current_section, preferences, kit)
                         .padding(content_padding),
                 ),
         );
@@ -473,95 +496,30 @@ pub(crate) fn page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
         .child(content)
 }
 
-fn surface_preference_description(is_macos: bool) -> &'static str {
-    if is_macos {
-        "Follows macOS Reduce Transparency and FLEETWORKS_OPAQUE_MATERIALS."
-    } else {
-        "Uses transparent surfaces by default, or opaque surfaces when FLEETWORKS_OPAQUE_MATERIALS is set."
-    }
-}
-
-fn motion_preference_description(is_macos: bool) -> &'static str {
-    if is_macos {
-        "Follows macOS Reduce Motion."
-    } else {
-        "Follows your desktop reduced-motion accessibility preference."
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use fleetworks_contracts::chat::QaPhase;
+    use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
+    use fleetworks_contracts::embedded_resources::ResourcePreset;
+    use fleetworks_workstation::native::BackendKind;
     use rune::Env;
+    use rune::Key;
+    use rune::KeyEvent;
+    use rune::Mods;
     use rune::Runtime;
 
     use crate::app;
     use crate::app::Page;
     use crate::app::State;
+    use crate::local_backend::BinaryDiscoveryStatus;
 
-    use super::motion_preference_description;
-    use super::surface_preference_description;
     use super::SettingsSection;
 
     #[test]
-    fn appearance_copy_omits_macos_wording_on_linux() {
-        let linux_surfaces = surface_preference_description(false);
-        let linux_motion = motion_preference_description(false);
-        assert!(!linux_surfaces.contains("macOS"));
-        assert!(!linux_motion.contains("macOS"));
-        assert!(linux_surfaces.contains("FLEETWORKS_OPAQUE_MATERIALS"));
-        assert!(linux_motion.to_ascii_lowercase().contains("reduced-motion"));
-
-        let mac_surfaces = surface_preference_description(true);
-        let mac_motion = motion_preference_description(true);
-        assert!(mac_surfaces.contains("macOS Reduce Transparency"));
-        assert!(mac_motion.contains("macOS Reduce Motion"));
-    }
-
-    #[test]
-    fn settings_categories_open_the_existing_configuration_destination() {
-        let mut state = crate::tests::registered_fixture();
-        state.settings_open = true;
-        let mut runtime = Runtime::new(
-            state,
-            app::view,
-            (1180.0, 780.0),
-            Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        runtime.frame(0.0);
-        assert!(runtime.find("settings-category-rail").is_some());
-        assert!(runtime.find("settings-readiness-open").is_some());
-        assert!(runtime.find("settings-about-app").is_some());
-        let about = runtime.accessibility_json().to_string();
-        assert!(about.contains(concat!("Version ", env!("CARGO_PKG_VERSION"))));
-
-        let (x, y) = runtime
-            .find("settings-category-models")
-            .expect("Models category in actual Settings dialog");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
-        assert_eq!(runtime.state.settings_section, SettingsSection::Models);
-        assert!(runtime.find("settings-models-open").is_some());
-
-        let (x, y) = runtime
-            .find("settings-models-open")
-            .expect("Models destination in actual Settings dialog");
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(2.0 / 60.0);
-        assert_eq!(runtime.state.page, Page::Models);
-        assert!(!runtime.state.settings_open);
-    }
-
-    #[test]
-    fn connection_settings_exposes_the_existing_backend_stepper_on_a_compact_window() {
-        use fleetworks_workstation::native::BackendKind;
-
+    fn resources_are_independent_and_only_editable_for_embedded() {
         let mut state = State::fixture();
-        state.fixture_show_workstation_settings();
+        state.fixture_show_resource_settings();
         let mut runtime = Runtime::new(
             state,
             app::view,
@@ -573,36 +531,180 @@ mod tests {
         );
         runtime.frame(0.0);
         runtime.frame(1.0 / 60.0);
-        let (x, y) = runtime
-            .find("settings-category-connection")
-            .expect("Connection in Settings");
+        let elements = runtime.elements();
+        for (key, label) in [
+            ("settings-category-general", "General"),
+            ("settings-category-resources", "Computer"),
+        ] {
+            let tab = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .expect("Settings tab");
+            assert_eq!(tab.label.as_deref(), Some(label));
+            assert!(tab.focusable);
+            let child_rect = |child| {
+                let path = format!("{}/{child}", tab.path);
+                elements
+                    .iter()
+                    .find(|element| element.path == path)
+                    .unwrap_or_else(|| panic!("missing {child} for {label}"))
+                    .rect
+            };
+            let icon = child_rect("icon");
+            let text = child_rect("label");
+            assert!(icon[2] > 0.0 && text[2] > 0.0);
+            assert!(icon[0] >= tab.rect[0] && icon[0] + icon[2] <= text[0]);
+            assert!(text[0] + text[2] <= tab.rect[0] + tab.rect[2] + 0.5);
+        }
+        assert!(runtime.find("settings-category-appearance").is_none());
+        assert!(runtime.find("settings-category-connection").is_none());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Changes apply when Embedded next starts."));
+        let scroll = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("settings-scroll"))
+            .expect("Settings scroll area")
+            .rect;
+        for (index, key) in [
+            "settings-resource-cpu/segment1",
+            "settings-resource-memory/segment2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (x, y) = runtime.find(key).expect("editable preset in Computer");
+            assert!((scroll[0]..scroll[0] + scroll[2]).contains(&x));
+            assert!((scroll[1]..scroll[1] + scroll[3]).contains(&y));
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame((2 + index) as f64 / 60.0);
+        }
+        assert_eq!(
+            runtime.state.resource_settings.displayed(true),
+            Some(EmbeddedResourcePreferences {
+                cpu: ResourcePreset::Sixty,
+                memory: ResourcePreset::Eighty,
+                ..EmbeddedResourcePreferences::default()
+            })
+        );
+        runtime.update(|state, _| state.backend_kind = BackendKind::Remote);
+        runtime.frame(4.0 / 60.0);
+        assert!(runtime.find("settings-resource-cpu").is_none());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Your operator manages Distributed limits."));
+    }
+
+    #[test]
+    fn settings_keeps_standard_dismissal_and_roles_navigation() {
+        let mut state = crate::tests::registered_fixture();
+        state.settings_open = true;
+        let current_page = state.page;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (1180.0, 780.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        assert!(runtime.find("settings-category-rail").is_some());
+        assert!(runtime.find("settings-category-general").is_some());
+        assert!(runtime.find("settings-category-connection").is_none());
+        assert!(runtime.find("settings-category-resources").is_some());
+        assert!(runtime.find("settings-category-models").is_none());
+        assert!(runtime.find("settings-close").is_none());
+        assert!(runtime.find("settings-readiness-open").is_some());
+        assert!(runtime.find("settings-about-app").is_some());
+        let about = runtime.accessibility_json().to_string();
+        assert!(about.contains(concat!("Version ", env!("CARGO_PKG_VERSION"))));
+
+        let (x, y) = runtime.find("close").expect("title-bar Close control");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.settings_open);
+        assert_eq!(runtime.state.page, current_page);
+
+        runtime.update(|state, _| state.open_workstation_settings());
+        runtime.frame(1.0 / 60.0);
+        runtime.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(!runtime.state.settings_open);
+
+        let (x, y) = runtime.find("nav-models").expect("Roles in navigation");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(2.0 / 60.0);
-        assert_eq!(runtime.state.settings_section, SettingsSection::Connection);
-        assert!(runtime.find("gateway-setup-stepper").is_some());
-        assert!(runtime.find("gateway-origin").is_some());
-        assert!(runtime.find("connect").is_some());
+        assert_eq!(runtime.state.page, Page::Models);
+        assert!(!runtime.state.settings_open);
+    }
 
-        runtime.update(|_, tx| tx.scroll_into_view("backend-mode-local"));
-        runtime.frame(3.0 / 60.0);
+    #[test]
+    fn compact_settings_keeps_inference_in_computer() {
+        let mut state = crate::tests::registered_fixture();
+        state.page = Page::Brain;
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = rune::TextEdit::new("local://embedded");
+        state.local_backend.state_dir = Some("/fixture/embedded".into());
+        state.local_backend.binary_status =
+            BinaryDiscoveryStatus::Ready("/fixture/api-host".into());
+        state.seed_inbox_qa_fixture(QaSettings::new(false, QaPhase::Off, 1, 1, true), None);
+        state.open_workstation_settings();
+        let connection_epoch = state.connection.epoch;
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.settings_section, SettingsSection::General);
+        assert!(runtime.find("settings-about-app").is_some());
+        assert!(runtime.find("inbox-qa-toggle").is_none());
         let (x, y) = runtime
-            .find("backend-mode-local")
-            .expect("Embedded backend choice");
-        let settings = runtime
-            .elements()
-            .into_iter()
-            .find(|el| el.key.as_deref() == Some("settings-scroll"))
-            .expect("Settings scroll area");
-        assert!((settings.rect[0]..settings.rect[0] + settings.rect[2]).contains(&x));
-        assert!((settings.rect[1]..settings.rect[1] + settings.rect[3]).contains(&y));
+            .find("settings-category-resources")
+            .expect("Computer in Settings");
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
-        runtime.frame(4.0 / 60.0);
-        assert_eq!(runtime.state.backend_kind, BackendKind::Local);
-        assert!(runtime.find("connect-local").is_some());
-        assert!(runtime.find("gateway-origin").is_none());
-        assert!(runtime.state.settings_open);
-        assert!(!runtime.state.setup_gateway);
+        runtime.frame(1.0 / 60.0);
+
+        assert_eq!(runtime.state.settings_section, SettingsSection::Resources);
+        assert!(runtime.find("inbox-qa-toggle").is_some());
+        assert!(runtime.find("settings-computer-resources").is_some());
+        for key in [
+            "settings-category-connection",
+            "embedded-connection-settings",
+            "connect-local",
+            "stop-local-backend",
+            "gateway-origin",
+            "local-state-dir",
+            "local-binary-status",
+            "setup-advanced-toggle",
+        ] {
+            assert!(runtime.find(key).is_none(), "{key} leaked into Settings");
+        }
+        let tree = runtime.accessibility_json().to_string();
+        for detail in ["local://embedded", "/fixture/", "Advertised Capabilities"] {
+            assert!(!tree.contains(detail), "{detail} leaked into Settings");
+        }
+        assert!(runtime.state.connected());
+        assert_eq!(runtime.state.connection.epoch, connection_epoch);
+        assert!(!runtime.state.connection_setup_active());
     }
 }

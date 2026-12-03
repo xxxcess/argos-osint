@@ -15,7 +15,6 @@ use rune::Shadow;
 use rune::TextStyle;
 use rune::Transition;
 use rune::Tx;
-use rune_kit::Dialog;
 use rune_kit::IconButton;
 use rune_kit::IconButtonVariant;
 use rune_kit::Kit;
@@ -36,6 +35,7 @@ pub(crate) struct ActionButton {
     key: Option<String>,
     label: String,
     icon_glyph: Option<&'static Icon>,
+    show_label: bool,
     finish: MetalFinish,
     busy: bool,
     shimmer: bool,
@@ -50,12 +50,21 @@ impl ActionButton {
             key: None,
             label: label.into(),
             icon_glyph: None,
+            show_label: true,
             finish: MetalFinish::Gunmetal,
             busy: false,
             shimmer: false,
             disabled: false,
             status: None,
             handler: None,
+        }
+    }
+
+    pub(crate) fn icon_only(label: impl Into<String>, glyph: &'static Icon) -> Self {
+        Self {
+            icon_glyph: Some(glyph),
+            show_label: false,
+            ..Self::new(label)
         }
     }
 
@@ -132,12 +141,15 @@ impl ActionButton {
             .role("button")
             .label(a11y_label)
             .h(height)
-            .px(px)
+            .px(if self.show_label { px } else { 0.0 })
             .gap(7.0)
             .center()
             .focusable(!disabled)
             .disabled(disabled)
             .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT));
+        if !self.show_label {
+            content = content.w(height);
+        }
 
         if self.busy {
             content = content.child(
@@ -148,15 +160,18 @@ impl ActionButton {
                     .a11y_hidden(),
             );
         } else if let Some(glyph) = self.icon_glyph {
-            content = content.child(icon(glyph, 14.0).color(ink).a11y_hidden());
+            let size = if self.show_label { 14.0 } else { 18.0 };
+            content = content.child(icon(glyph, size).color(ink).a11y_hidden());
         }
 
-        content = content.child(
-            text(self.label)
-                .font(kit.ty.ui_medium)
-                .color(ink)
-                .a11y_hidden(),
-        );
+        if self.show_label {
+            content = content.child(
+                text(self.label)
+                    .font(kit.ty.ui_medium)
+                    .color(ink)
+                    .a11y_hidden(),
+            );
+        }
 
         if let Some((status_label, tone)) = self.status {
             content = content.child(
@@ -322,7 +337,7 @@ pub(crate) fn glass_dialog<S: 'static>(
     width: f32,
     body: El,
     dismiss_outside: bool,
-    close: impl Fn(&mut S) + Clone + 'static,
+    close: impl Fn(&mut S, &mut Tx) + Clone + 'static,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> [El; 2] {
@@ -336,7 +351,7 @@ pub(crate) fn glass_dialog<S: 'static>(
     let dismiss = IconButton::new(kit.glyph.close)
         .variant(IconButtonVariant::Ghost)
         .label("Close")
-        .on_press(close.clone())
+        .on_press_tx(close.clone())
         .build(kit)
         .key("close");
     let panel = col()
@@ -366,8 +381,7 @@ pub(crate) fn glass_dialog<S: 'static>(
                 .child(dismiss),
         )
         .child(col().key("body").w_full().child(body))
-        .modal(true, close)
-        .modal_click_outside(dismiss_outside);
+        .modal_tx(dismiss_outside, close);
     let panel = material::glass(panel, material::GlassSurface::Overlay, preferences);
     let (scrim, panel) = if preferences.reduced_motion {
         (scrim, panel)
@@ -564,51 +578,6 @@ pub(crate) fn section_header(
         .children(right)
 }
 
-/// Compact modal prompt helper using `rune_kit::Dialog`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn modal_prompt<S: 'static>(
-    key: impl Into<String>,
-    title: impl Into<String>,
-    description: impl Into<String>,
-    open: bool,
-    width: f32,
-    on_close: impl Fn(&mut S) + Clone + 'static,
-    body: El,
-    footer: Option<El>,
-    kit: &Kit,
-    layer: &mut Vec<El>,
-) {
-    let description = description.into();
-    let mut content = col().w_full().px(16.0).pb(16.0).gap(12.0);
-    if !description.is_empty() {
-        content = content.child(
-            text(description)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted)
-                .wrap(),
-        );
-    }
-    content = content.child(body);
-    if let Some(footer) = footer {
-        content = content.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(spacer())
-                .child(footer),
-        );
-    }
-    Dialog::new(key, title)
-        .open(open)
-        .width(width)
-        .fit()
-        .click_outside(true)
-        .on_close(on_close)
-        .child(content)
-        .build(kit, layer);
-}
-
 fn skeleton_card_shell(body: El, tone: StatusTone, preferences: ViewPreferences, kit: &Kit) -> El {
     let fill = if preferences.matte() {
         kit.c.surface_raised
@@ -621,6 +590,30 @@ fn skeleton_card_shell(body: El, tone: StatusTone, preferences: ViewPreferences,
         tone.border().alpha(0.50)
     };
     body.w_full().fill(fill).border(1.0, border).radius(10.0)
+}
+
+/// Pending text value with the same accessible status in either motion mode.
+pub(crate) fn skeleton_text_value(
+    label: &str,
+    width: f32,
+    tone: StatusTone,
+    preferences: ViewPreferences,
+) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .min_h(18.0)
+        .center_y()
+        .role("status")
+        .label(label)
+        .child(material::skeleton_block(
+            None,
+            Some(width),
+            11.0,
+            4.0,
+            tone,
+            preferences,
+        ))
 }
 
 /// Readiness check list skeleton mirroring gateway readiness rows.
@@ -698,55 +691,6 @@ pub(crate) fn skeleton_readiness_list(preferences: ViewPreferences, kit: &Kit) -
             ));
         list = list.child(skeleton_card_shell(
             card,
-            StatusTone::Neutral,
-            preferences,
-            kit,
-        ));
-    }
-    list
-}
-
-/// Cycle history skeleton mirroring Atlas cycle tiles.
-pub(crate) fn skeleton_cycle_history(preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut list = col()
-        .key("cycles-loading")
-        .role("status")
-        .label("Loading cycle history")
-        .w_full()
-        .gap(8.0);
-    for pill_w in [168.0, 156.0, 176.0, 162.0] {
-        let row_tile = row()
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(material::skeleton_block(
-                None,
-                Some(7.0),
-                7.0,
-                999.0,
-                StatusTone::Info,
-                preferences,
-            ))
-            .child(material::skeleton_block(
-                None,
-                Some(pill_w),
-                28.0,
-                14.0,
-                StatusTone::Neutral,
-                preferences,
-            ))
-            .child(spacer())
-            .child(material::skeleton_block(
-                None,
-                Some(66.0),
-                22.0,
-                999.0,
-                StatusTone::Info,
-                preferences,
-            ));
-        list = list.child(skeleton_card_shell(
-            row_tile,
             StatusTone::Neutral,
             preferences,
             kit,
@@ -920,300 +864,71 @@ pub(crate) fn skeleton_dossier(preferences: ViewPreferences, kit: &Kit) -> El {
         .label("Loading actor dossier")
 }
 
-/// OSINT tool catalog skeleton mirroring tool cards.
-pub(crate) fn skeleton_tool_catalog(preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut list = col()
-        .key("tools-loading")
-        .role("status")
-        .label("Loading OSINT tools")
+pub(crate) const CATALOG_AVATAR_SIZE: f32 = 46.0;
+
+pub(crate) fn catalog_avatar_grid() -> El {
+    row()
         .w_full()
-        .gap(10.0);
-    for (name_w, desc_f, rest_f) in [
-        (136.0, 0.88, 0.62),
-        (162.0, 0.80, 0.56),
-        (124.0, 0.92, 0.66),
-    ] {
-        let card_body = col()
-            .padding(14.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(material::skeleton_block(
-                        None,
-                        Some(15.0),
-                        15.0,
-                        4.0,
-                        StatusTone::Cyan,
-                        preferences,
-                    ))
-                    .child(material::skeleton_block(
-                        None,
-                        Some(name_w),
-                        15.0,
-                        5.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    ))
-                    .child(spacer())
-                    .child(material::skeleton_block(
-                        None,
-                        Some(72.0),
-                        22.0,
-                        999.0,
-                        StatusTone::Cyan,
-                        preferences,
-                    )),
-            )
+        .flex_wrap()
+        .justify_center()
+        .items_start()
+        .gap(16.0)
+}
+
+pub(crate) fn catalog_avatar_tile(width: f32) -> El {
+    col()
+        .w(width)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(8.0)
+        .items_center()
+}
+
+pub(crate) fn skeleton_catalog_avatars(
+    key: &'static str,
+    label: &'static str,
+    tile_width: f32,
+    preferences: ViewPreferences,
+) -> El {
+    let size = CATALOG_AVATAR_SIZE;
+    let mut grid = catalog_avatar_grid().key(key).role("status").label(label);
+    for name_width in [84.0, 102.0, 72.0] {
+        let tile = catalog_avatar_tile(tile_width)
             .child(material::skeleton_block(
-                Some(desc_f),
                 None,
-                12.0,
+                Some(size),
+                size,
+                size / 2.0,
+                StatusTone::Accent,
+                preferences,
+            ))
+            .child(material::skeleton_block(
+                None,
+                Some(name_width),
+                14.0,
                 4.0,
                 StatusTone::Neutral,
                 preferences,
             ))
             .child(material::skeleton_block(
-                Some(rest_f),
                 None,
-                10.0,
+                Some(tile_width - 28.0),
+                11.0,
+                4.0,
+                StatusTone::Neutral,
+                preferences,
+            ))
+            .child(material::skeleton_block(
+                None,
+                Some(tile_width - 46.0),
+                11.0,
                 4.0,
                 StatusTone::Neutral,
                 preferences,
             ));
-        list = list.child(skeleton_card_shell(
-            card_body,
-            StatusTone::Cyan,
-            preferences,
-            kit,
-        ));
+        grid = grid.child(tile);
     }
-    list
-}
-
-/// Tool provider credential skeleton mirroring primary/fallback slot rows.
-pub(crate) fn skeleton_tool_credentials(preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut list = col()
-        .key("tool-credentials-loading")
-        .role("status")
-        .label("Loading provider credentials")
-        .w_full()
-        .gap(8.0);
-    for name_w in [118.0, 140.0, 108.0] {
-        let tile = row()
-            .w_full()
-            .padding(14.0)
-            .gap(10.0)
-            .center_y()
-            .child(material::skeleton_block(
-                None,
-                Some(7.0),
-                7.0,
-                999.0,
-                StatusTone::Info,
-                preferences,
-            ))
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(6.0)
-                    .child(material::skeleton_block(
-                        None,
-                        Some(name_w),
-                        15.0,
-                        4.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    ))
-                    .child(
-                        row()
-                            .gap(6.0)
-                            .child(material::skeleton_block(
-                                None,
-                                Some(106.0),
-                                22.0,
-                                999.0,
-                                StatusTone::Ok,
-                                preferences,
-                            ))
-                            .child(material::skeleton_block(
-                                None,
-                                Some(102.0),
-                                22.0,
-                                999.0,
-                                StatusTone::Neutral,
-                                preferences,
-                            )),
-                    ),
-            )
-            .child(material::skeleton_block(
-                None,
-                Some(132.0),
-                32.0,
-                7.0,
-                StatusTone::Neutral,
-                preferences,
-            ));
-        list = list.child(skeleton_card_shell(
-            tile,
-            StatusTone::Neutral,
-            preferences,
-            kit,
-        ));
-    }
-    list
-}
-
-/// Model role assignment list skeleton mirroring role cards.
-pub(crate) fn skeleton_model_roles(preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut list = col()
-        .key("models-loading")
-        .role("status")
-        .label("Loading role assignments")
-        .w_full()
-        .gap(8.0)
-        .child(material::skeleton_block(
-            None,
-            Some(164.0),
-            22.0,
-            999.0,
-            StatusTone::Info,
-            preferences,
-        ));
-    for (role_w, route_w) in [
-        (132.0, 190.0),
-        (148.0, 174.0),
-        (120.0, 206.0),
-        (142.0, 168.0),
-    ] {
-        let card_body = col()
-            .padding(14.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(material::skeleton_block(
-                        None,
-                        Some(7.0),
-                        7.0,
-                        999.0,
-                        StatusTone::Info,
-                        preferences,
-                    ))
-                    .child(material::skeleton_block(
-                        None,
-                        Some(role_w),
-                        15.0,
-                        5.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    ))
-                    .child(spacer())
-                    .child(material::skeleton_block(
-                        None,
-                        Some(64.0),
-                        22.0,
-                        999.0,
-                        StatusTone::Accent,
-                        preferences,
-                    )),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(material::skeleton_block(
-                        None,
-                        Some(route_w),
-                        12.0,
-                        4.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    ))
-                    .child(spacer())
-                    .child(material::skeleton_block(
-                        None,
-                        Some(88.0),
-                        30.0,
-                        7.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    )),
-            );
-        list = list.child(skeleton_card_shell(
-            card_body,
-            StatusTone::Info,
-            preferences,
-            kit,
-        ));
-    }
-    list
-}
-
-/// Provider accounts list skeleton mirroring account credential cards.
-pub(crate) fn skeleton_provider_accounts(preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut list = col()
-        .key("providers-loading")
-        .role("status")
-        .label("Loading provider accounts")
-        .w_full()
-        .gap(8.0);
-    for width_px in [156.0, 140.0, 172.0] {
-        let card_body = col()
-            .padding(14.0)
-            .gap(10.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(material::skeleton_block(
-                        None,
-                        Some(7.0),
-                        7.0,
-                        999.0,
-                        StatusTone::Ok,
-                        preferences,
-                    ))
-                    .child(material::skeleton_block(
-                        None,
-                        Some(width_px),
-                        15.0,
-                        5.0,
-                        StatusTone::Neutral,
-                        preferences,
-                    ))
-                    .child(spacer())
-                    .child(material::skeleton_block(
-                        None,
-                        Some(118.0),
-                        22.0,
-                        999.0,
-                        StatusTone::Ok,
-                        preferences,
-                    )),
-            )
-            .child(material::skeleton_block(
-                None,
-                Some(116.0),
-                32.0,
-                7.0,
-                StatusTone::Neutral,
-                preferences,
-            ));
-        list = list.child(skeleton_card_shell(
-            card_body,
-            StatusTone::Ok,
-            preferences,
-            kit,
-        ));
-    }
-    list
+    grid
 }
 
 /// Workstation activity job list skeleton mirroring job tiles.

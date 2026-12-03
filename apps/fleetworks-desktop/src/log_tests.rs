@@ -186,10 +186,10 @@ fn follow_only_runs_when_visible_and_late_hidden_reply_cannot_repopulate_rows() 
 }
 
 #[test]
-fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_export() {
-    let mut logs = LogState::default();
-    logs.bind(Some(binding("a")), true);
-    logs.set_visible(true);
+fn display_limit_keeps_loaded_summaries_and_pauses_live_log_updates() {
+    let mut state = shell();
+    state.reveal_operational_logs();
+    let logs = &mut state.scoped_logs;
     let first = logs.refresh().expect("first page");
     logs.complete(
         &first,
@@ -215,11 +215,12 @@ fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_e
         );
     }
     assert_eq!(logs.rows.len(), 450);
-    let old_cursor = logs.follow_cursor.clone();
+    let old_follow_cursor = logs.follow_cursor.clone();
+    let old_older_cursor = logs.next_cursor.clone();
     logs.set_following(true);
     let ticket = logs.follow().expect("last permitted follow");
-    logs.complete(
-        &ticket,
+    state.complete_scoped_logs(
+        ticket,
         Ok(LogReply::Page(page(
             500,
             100,
@@ -228,18 +229,44 @@ fn display_limit_keeps_received_overflow_cursor_unadvanced_and_offers_separate_e
             None,
         ))),
     );
+    state.sync_operational_logs_with_selected_job(true);
+    let logs = &state.scoped_logs;
     assert_eq!(logs.status, LogStatus::DisplayLimit);
     assert_eq!(
         logs.rows.len(),
         450,
         "the client never silently drops a suffix and advances past it"
     );
-    assert_eq!(logs.follow_cursor, old_cursor);
+    assert_eq!(logs.follow_cursor, old_follow_cursor);
+    assert_eq!(logs.next_cursor, old_older_cursor);
     assert!(!logs.following && !logs.can_load_older() && !logs.can_follow());
+    assert!(
+        logs.active_ticket().is_none(),
+        "job progress must not restart a capped log"
+    );
     assert!(logs.can_export());
     let copied = logs.copy_loaded().expect("explicit loaded-subset copy");
     assert!(!copied.complete_eligible_scope);
     assert_eq!(copied.rows, 450);
+
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains("Live log updates are paused."));
+    assert!(tree.contains("Scroll to review the loaded summaries."));
+    assert!(runtime.find("jobs-back-to-list").is_some());
+    assert!(!runtime
+        .elements()
+        .iter()
+        .any(|element| element.text.as_deref() == Some("Live")));
 }
 
 #[test]
@@ -494,24 +521,57 @@ fn large_loaded_log_set_mounts_only_table_window_and_preserves_full_safe_selecti
 }
 
 fn fake_reply(state: &mut crate::app::State, intent: &crate::app::Intent) {
-    let crate::app::Intent::OperationalLogs { action } = intent else {
-        return;
-    };
-    let ticket = state
-        .scoped_logs
-        .active_ticket()
-        .expect("same-handler ticket")
-        .clone();
-    let result = if *action == LogAction::Export {
-        export_reply(1, Some(cursor(2)))
-    } else {
-        LogReply::Page(page(0, 1, 10, Some(cursor(1)), Some(cursor(2))))
-    };
-    state.complete_scoped_logs(ticket, Ok(result));
+    use crate::app::Intent;
+    use crate::backend::JobDetail;
+    use crate::backend::ReadKind;
+    use crate::backend::ReadResult;
+
+    match intent {
+        Intent::BackendRead {
+            kind: ReadKind::JobDetail,
+        } => {
+            let Load::Ready(jobs) = &state.backend.jobs else {
+                panic!("fixture detail requires the job list");
+            };
+            let job = jobs
+                .rows
+                .iter()
+                .find(|job| Some(job.id.as_str()) == state.backend.selected_job.as_deref())
+                .expect("selected fixture job")
+                .clone();
+            state.backend.revisions.insert(ReadKind::JobDetail, 1);
+            state.complete_backend_read(
+                ReadKind::JobDetail,
+                1,
+                Ok(ReadResult::JobDetail(Box::new(JobDetail {
+                    job,
+                    stages: Vec::new(),
+                    private_details_available: true,
+                    activity_actions_available: false,
+                    maintenance_result: None,
+                }))),
+            );
+        }
+        Intent::OperationalLogs { action } => {
+            let ticket = state
+                .scoped_logs
+                .active_ticket()
+                .expect("same-handler ticket")
+                .clone();
+            let result = if *action == LogAction::Export {
+                export_reply(1, Some(cursor(2)))
+            } else {
+                LogReply::Page(page(0, 1, 10, None, Some(cursor(2))))
+            };
+            state.complete_scoped_logs(ticket, Ok(result));
+        }
+        _ => {}
+    }
 }
 #[test]
 fn actual_shell_job_selection_automatically_reads_safe_logs_and_fences_hidden_replies() {
     let mut state = shell();
+    state.back_to_jobs();
     state.fixture_effect = Some(fake_reply);
     let mut runtime = Runtime::new(
         state,
@@ -609,7 +669,7 @@ fn production_navigation_origin_and_disconnect_hooks_fence_log_reads_without_can
     );
     state.scoped_logs.set_following(true);
     let old = state.scoped_logs.follow().expect("visible follow");
-    state.navigate(crate::app::Page::Atlas);
+    state.navigate(crate::app::Page::Brain);
     assert!(!state.scoped_logs.following && !state.scoped_logs.busy());
     state.complete_scoped_logs(
         old,
@@ -713,6 +773,119 @@ fn transient_follow_error_preserves_validated_rows_and_resumes_on_job_sync() {
     state.sync_operational_logs_with_selected_job(true);
     assert!(state.scoped_logs.following);
     assert_eq!(state.scoped_logs.rows.len(), 1);
+}
+
+#[test]
+fn completed_job_stops_live_and_keeps_a_late_summary_while_focused() {
+    use crate::backend::ReadKind;
+    use crate::backend::ReadResult;
+
+    let mut state = shell();
+    state.selected_log_job_changed("fixture-job");
+    let initial = state
+        .scoped_logs
+        .active_ticket()
+        .expect("job-scoped initial read")
+        .clone();
+    state.complete_scoped_logs(
+        initial,
+        Ok(LogReply::Page(page(0, 1, 1, None, Some(cursor(1))))),
+    );
+    assert!(state.poll_scoped_logs());
+    let live_read = state
+        .scoped_logs
+        .active_ticket()
+        .expect("in-flight live follow")
+        .clone();
+    assert_eq!(live_read.action, LogAction::Follow);
+    assert_eq!(live_read.query.cursor, Some(cursor(1)));
+
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (1180.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    let shows_live = |runtime: &Runtime<crate::app::State>| {
+        runtime.elements().iter().any(|element| {
+            !element.exiting
+                && element.path.contains("logs-status/")
+                && element.text.as_deref() == Some("Live")
+        })
+    };
+    runtime.frame(0.0);
+    assert!(shows_live(&runtime));
+    let sent = runtime.state.intents.len();
+
+    runtime.update(|state, _| {
+        let Load::Ready(detail) = &state.backend.detail else {
+            panic!("expected the selected running job");
+        };
+        let mut completed = detail.clone();
+        completed.job.state = "completed".into();
+        completed.job.phase = "Completed".into();
+        state.backend.revisions.insert(ReadKind::JobDetail, 1);
+        state.complete_backend_read(
+            ReadKind::JobDetail,
+            1,
+            Ok(ReadResult::JobDetail(Box::new(completed))),
+        );
+    });
+    runtime.frame(1.0 / 60.0);
+    assert!(runtime.state.scoped_logs.window_focused && runtime.state.scoped_logs.visible);
+    assert!(!runtime.state.scoped_logs.following && !shows_live(&runtime));
+    assert_eq!(runtime.state.scoped_logs.rows[0].id, "event-0");
+    assert!(runtime.find("logs-status").is_none());
+
+    runtime.update(move |state, _| {
+        assert!(!state.poll_scoped_logs());
+        // A previously started long poll may deliver a final summary.
+        let mut last = page(1, 1, 2, Some(cursor(2)), None);
+        last.has_more = false;
+        state.complete_scoped_logs(live_read, Ok(LogReply::Page(last)));
+    });
+    runtime.update(|_, tx| tx.scroll_into_view("scoped-logs-table"));
+    runtime.frame(2.0 / 60.0);
+    assert!(runtime.state.scoped_logs.window_focused && runtime.state.scoped_logs.visible);
+    assert_eq!(runtime.state.scoped_logs.status, LogStatus::Ready);
+    assert!(!runtime.state.scoped_logs.following && !runtime.state.scoped_logs.busy());
+    assert_eq!(runtime.state.scoped_logs.rows[0].id, "event-1");
+    assert_eq!(runtime.state.scoped_logs.rows[1].id, "event-0");
+    assert!(
+        runtime.find("event-1").is_some(),
+        "the final summary is shown"
+    );
+    assert!(runtime.find("logs-status").is_none());
+    runtime.update(|state, _| {
+        assert!(!state.poll_scoped_logs());
+    });
+    assert_eq!(runtime.state.intents.len(), sent);
+}
+
+#[test]
+fn opening_a_terminal_job_reads_a_snapshot_without_starting_live_follow() {
+    let mut state = shell();
+    let Load::Ready(jobs) = &mut state.backend.jobs else {
+        panic!("expected a loaded job list");
+    };
+    jobs.rows[0].state = "completed".into();
+    state.back_to_jobs();
+    state.select_job("fixture-job");
+    let initial = state
+        .scoped_logs
+        .active_ticket()
+        .expect("initial snapshot read")
+        .clone();
+    state.complete_scoped_logs(
+        initial,
+        Ok(LogReply::Page(page(0, 1, 1, None, Some(cursor(1))))),
+    );
+    assert_eq!(state.scoped_logs.rows[0].id, "event-0");
+    assert!(state.scoped_logs.visible && !state.scoped_logs.following);
+    assert!(!state.poll_scoped_logs());
 }
 
 #[test]
@@ -885,9 +1058,15 @@ fn loading_list_areas_render_shape_accurate_shimmering_skeletons_with_reduced_mo
         },
     );
     runtime.frame(0.0);
-    assert!(runtime.find("jobs-loading").is_some());
+    assert!(runtime.find("jobs-loading").is_none());
     assert!(runtime.find("job-detail-loading").is_some());
     assert!(runtime.find("skeleton-shimmer").is_some());
+    runtime.update(|state, _| {
+        state.back_to_jobs();
+    });
+    runtime.frame(1.0 / 60.0);
+    assert!(runtime.find("jobs-loading").is_some());
+    assert!(runtime.find("job-detail-loading").is_none());
 
     runtime.update(|state, _| {
         state.navigate(crate::app::Page::Workstation);
@@ -1429,27 +1608,112 @@ async fn simulated_actor_reindex_post_reconcile_job_projection_and_readiness_tra
 }
 
 #[test]
-fn jobs_list_sits_beside_the_detail_only_when_the_page_is_wide_enough() {
-    for (width, side_by_side) in [(1700.0, true), (1100.0, false)] {
+fn jobs_list_groups_newest_first_and_slides_to_scoped_logs_with_focus_return() {
+    for (size, reduced_motion) in [((640.0, 480.0), true), ((1700.0, 1100.0), false)] {
         let mut state = shell();
+        state.back_to_jobs();
         state.fixture_effect = Some(fake_reply);
+        state.accessibility.fixture_override = Some(crate::accessibility::FixtureAccessibility {
+            reduced_motion,
+            ..Default::default()
+        });
+        let Load::Ready(jobs) = &mut state.backend.jobs else {
+            panic!("expected ready job fixtures");
+        };
+        let job = jobs.rows[0].clone();
+        jobs.rows.extend(
+            [
+                ("job-done", "completed"),
+                ("job-failed", "failed"),
+                ("job-queued", "queued"),
+                ("job-retry", "retry_scheduled"),
+                ("job-paused", "paused"),
+                ("job-running", "running"),
+                ("job-cancelled", "cancelled"),
+            ]
+            .map(|(id, status)| crate::backend::ActivityJob {
+                id: id.into(),
+                state: status.into(),
+                ..job.clone()
+            }),
+        );
         let mut runtime = Runtime::new(
             state,
             crate::app::view,
-            (width, 900.0),
+            size,
             Env {
                 system_dark: true,
                 scale: 1.0,
             },
         );
-        runtime.frame(0.0);
-        runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("activity-job-fixture-job").is_some());
-        assert_eq!(runtime.find("jobs-workbench").is_some(), side_by_side);
-        if side_by_side {
-            let (list_x, _) = runtime.find("activity-job-fixture-job").expect("list row");
-            assert!(list_x < 700.0, "the list stays in the left column");
+        runtime.frame(0.5);
+        assert!(runtime.find("jobs-group-latest").is_none());
+        if !reduced_motion {
+            let elements = runtime.elements();
+            let sequence = [
+                "jobs-group-running",
+                "activity-job-fixture-job",
+                "activity-job-job-running",
+                "jobs-group-queued",
+                "activity-job-job-queued",
+                "activity-job-job-retry",
+                "jobs-group-paused",
+                "activity-job-job-paused",
+                "jobs-group-failed",
+                "activity-job-job-failed",
+                "jobs-group-completed",
+                "activity-job-job-done",
+                "jobs-group-other",
+                "activity-job-job-cancelled",
+            ];
+            let positions = sequence.map(|key| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("expected {key}"))
+                    .rect[1]
+            });
+            assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         }
+        let (x, y) = runtime
+            .find("activity-job-fixture-job")
+            .expect("newest running job");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.find("activity-job-fixture-job").is_none());
+        assert!(runtime.find("jobs-back-to-list").is_some());
+        let entering = runtime.presented("jobs-detail-view").expect("logs view").0;
+        runtime.frame(0.5);
+        let settled = runtime.presented("jobs-detail-view").expect("logs view").0;
+        if reduced_motion {
+            assert_eq!(entering, settled);
+        } else {
+            assert!(entering[0] > settled[0] + 1.0);
+        }
+        assert_eq!(runtime.state.scoped_logs.rows[0].id, "event-0");
+        assert!(runtime.find("scoped-logs-table").is_some());
+        let pending = runtime
+            .state
+            .scoped_logs
+            .follow()
+            .expect("in-flight log read");
+
+        let (x, y) = runtime.find("jobs-back-to-list").expect("Back to jobs");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.5);
+        assert!(runtime.find("jobs-detail-view").is_none());
+        assert!(runtime.state.backend.selected_job.is_none());
+        assert!(!runtime.state.scoped_logs.visible);
+        runtime.update(|state, _| {
+            state.complete_scoped_logs(pending, Ok(LogReply::Page(page(2, 1, 10, None, None))));
+        });
+        runtime.frame(0.0);
+        assert!(runtime.state.scoped_logs.rows.is_empty());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("activity-job-fixture-job") && element.focused
+        }));
     }
 }
 
@@ -1571,6 +1835,80 @@ fn unread_clears_on_reaching_the_newest_rows_and_on_the_jump_control() {
     assert!(
         logs.set_away(true),
         "the jump left the away state, so a later scroll counts again"
+    );
+}
+
+#[test]
+fn jump_to_newest_clears_unread_and_scrolls_the_production_log_table() {
+    let mut state = shell();
+    state.reveal_operational_logs();
+    let ticket = state.scoped_logs.refresh().expect("registered log read");
+    state.complete_scoped_logs(
+        ticket,
+        Ok(LogReply::Page(page(0, 40, 40, None, Some(cursor(1))))),
+    );
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (1180.0, 800.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view(TABLE_KEY));
+    runtime.frame(0.02);
+    let (x, y) = runtime.find(TABLE_KEY).expect("operational log table");
+    let newest_offset = runtime.presented("event-0").expect("initial newest row").0[1]
+        - runtime.presented(TABLE_KEY).expect("table position").0[1];
+
+    runtime.wheel(x, y, -64.0);
+    runtime.frame(0.04);
+    runtime.frame(0.06);
+    assert!(
+        runtime.state.scoped_logs.away,
+        "scroll leaves the newest row"
+    );
+    let follow = runtime
+        .state
+        .scoped_logs
+        .follow()
+        .expect("scoped follow read");
+    runtime.update(move |state, _| {
+        state.complete_scoped_logs(
+            follow,
+            Ok(LogReply::Page(page(40, 1, 41, Some(cursor(2)), None))),
+        );
+    });
+    runtime.frame(0.08);
+    assert_eq!(runtime.state.scoped_logs.unread(), 1);
+
+    runtime.update(|_, tx| tx.scroll_into_view("logs-jump-newest"));
+    runtime.frame(0.10);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("1 new log line"));
+    let (x, y) = runtime
+        .find("logs-jump-newest")
+        .expect("unread log control");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.12);
+    runtime.frame(0.14);
+    assert!(runtime.find("logs-jump-newest").is_none());
+    assert_eq!(runtime.state.scoped_logs.unread(), 0);
+    assert!(!runtime.state.scoped_logs.away);
+    let landed_offset = runtime
+        .presented("event-40")
+        .expect("followed newest row")
+        .0[1]
+        - runtime.presented(TABLE_KEY).expect("table position").0[1];
+    assert!(
+        (landed_offset - newest_offset).abs() < 1.0,
+        "jump returns the newest row to the top of the table"
     );
 }
 
@@ -1725,4 +2063,61 @@ fn unread_resets_on_a_scope_or_backend_switch() {
     );
     logs.bind(None, false);
     assert_eq!(logs.unread(), 0, "a backend switch keeps nothing");
+}
+
+#[test]
+fn sync_for_selected_job_at_display_limit_keeps_following_paused() {
+    let mut logs = LogState::default();
+    logs.bind(Some(binding("a")), true);
+    logs.set_visible(true);
+    let first = logs.refresh().expect("first page");
+    assert!(logs.complete(
+        &first,
+        Ok(LogReply::Page(page(
+            0,
+            100,
+            1000,
+            Some(cursor(1)),
+            Some(cursor(100)),
+        ))),
+    ));
+    for n in 1..=4 {
+        let ticket = logs.older().expect("bounded older page");
+        assert!(logs.complete(
+            &ticket,
+            Ok(LogReply::Page(page(
+                n * 100,
+                if n == 4 { 50 } else { 100 },
+                1000,
+                Some(cursor(n + 1)),
+                None,
+            ))),
+        ));
+    }
+    logs.set_following(true);
+    let follow = logs.follow().expect("follow before display limit");
+    assert!(logs.complete(
+        &follow,
+        Ok(LogReply::Page(page(
+            500,
+            100,
+            1100,
+            Some(cursor(101)),
+            None,
+        ))),
+    ));
+    assert_eq!(logs.status, LogStatus::DisplayLimit);
+    assert!(!logs.following);
+
+    assert!(
+        !logs.sync_for_selected_job(true, true),
+        "sync at DisplayLimit must not request a refresh or re-arm follow"
+    );
+    assert!(!logs.following);
+    assert_eq!(logs.status, LogStatus::DisplayLimit);
+    assert!(logs.follow().is_none());
+
+    assert!(!logs.sync_for_selected_job(true, false));
+    assert!(!logs.following);
+    assert!(logs.follow().is_none());
 }

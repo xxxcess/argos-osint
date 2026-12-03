@@ -248,7 +248,8 @@ class LocalIpcSession:
     """Managed child `argos-api-host --role local-ipc` process speaking binary IPC frames."""
 
     def __init__(self, binary, state_dir, *, client_name="fleetworks-local-smoke", client_version="0.2.1",
-                 log_filter=None, qa_memory_mib=None):
+                 log_filter=None, qa_memory_mib=None, isolated_root=None, qa_inference_profile=None,
+                 qa_pack_override=None):
         self.binary = Path(binary)
         self.state_dir = Path(state_dir)
         self.client_name = client_name
@@ -258,14 +259,26 @@ class LocalIpcSession:
         self.last_shutdown_ack = None
         self._stderr_tail = collections.deque(maxlen=256)
         environment = clean_child_environment()
+        if isolated_root is not None:
+            home = Path(isolated_root) / "home"
+            temporary = Path(isolated_root) / "tmp"
+            home.mkdir(mode=0o700)
+            temporary.mkdir(mode=0o700)
+            environment.update(HOME=str(home), TMPDIR=str(temporary), RUST_LOG="info")
         if log_filter is not None:
             environment["RUST_LOG"] = log_filter
         if qa_memory_mib is not None:
             environment["FLEETWORKS_QA_MEMORY_MIB"] = str(qa_memory_mib)
+        if qa_inference_profile is not None:
+            environment["FLEETWORKS_QA_INFERENCE_PROFILE"] = json.dumps(qa_inference_profile)
+        if qa_pack_override is not None:
+            environment["FLEETWORKS_QA_PACK_ROOT"] = qa_pack_override["root"]
+            environment["FLEETWORKS_QA_MANIFEST_SHA256"] = qa_pack_override["manifest_sha256"]
         self.proc, self.socket = spawn_ipc_child(
             [str(self.binary), "--role", "local-ipc", "--state-dir", str(self.state_dir)],
             stderr=subprocess.PIPE,
             env=environment,
+            cwd=isolated_root,
         )
         self.socket.settimeout(IPC_SOCKET_TIMEOUT_SECONDS)
         self.reader = self.socket.makefile("rb")
@@ -423,7 +436,10 @@ class LocalIpcSession:
         self.socket.sendall(encode_frame({"frame": "shutdown", "body": {"reason": reason}}))
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            frame = read_frame(self.reader)
+            try:
+                frame = read_frame(self.reader)
+            except TimeoutError as error:
+                raise TimeoutError("Timed out waiting for shutdown_ack") from error
             if frame is None:
                 raise ValueError("EOF before receiving shutdown_ack")
             if frame.get("frame") == "event":

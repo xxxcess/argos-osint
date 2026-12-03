@@ -20,6 +20,7 @@ use argos_osint_api::datasets::DatasetStore;
 use argos_osint_core::actor_catalog::Actor;
 use argos_osint_core::events::NewEvent;
 use argos_osint_core::events::Severity;
+use argos_osint_core::jobs_view;
 use argos_osint_core::storage::actor_catalog;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::event_log;
@@ -130,9 +131,20 @@ pub(crate) async fn execute(
         .context("setup_dataset_unavailable")?;
     let reclaim_unused_memory = embedded && payload.operation == MaintenanceOperation::SeedActors;
     let started = Instant::now();
-    let budget =
-        bulk_pressure::await_admission(repo, task, &workspace, &cancel, reclaim_unused_memory)
-            .await;
+    let allocation = if reclaim_unused_memory {
+        store.embedded_resources()
+    } else {
+        None
+    };
+    let budget = bulk_pressure::await_admission(
+        repo,
+        task,
+        &workspace,
+        &cancel,
+        reclaim_unused_memory,
+        allocation,
+    )
+    .await;
     if reclaim_unused_memory {
         report_seed_phase("admission", started);
     }
@@ -242,6 +254,67 @@ fn report_seed_phase(phase: &'static str, started: Instant) {
     );
 }
 
+fn percentage_suffix(percentage: Option<u8>) -> String {
+    percentage.map_or_else(String::new, |percentage| format!(" ({percentage}%)"))
+}
+
+async fn report_seed_failure(
+    repo: &Repository,
+    task: &ClaimedTask,
+    dataset: &DatasetRef,
+    published: Option<(u64, u64)>,
+    error: &anyhow::Error,
+) {
+    let Ok(Some(checkpoint)) =
+        setup_jobs::actor_seed_checkpoint(repo, &task.job_id, &dataset.sha256).await
+    else {
+        return;
+    };
+    // A paused source has its own action receipt. The progress and result writers
+    // both require the worker's current lease.
+    if checkpoint.status != "failed" {
+        return;
+    }
+    let (Ok(done), Ok(total)) = (
+        u64::try_from(checkpoint.processed),
+        u64::try_from(checkpoint.total),
+    ) else {
+        return;
+    };
+    let Some(percentage) = jobs_view::progress_percentage(done, total) else {
+        return;
+    };
+    if Some((done, total)) != published {
+        let _ = setup_jobs::record_progress(repo, task, "Seed incomplete", done, total).await;
+    }
+    if setup_jobs::record_result(
+        repo,
+        task,
+        &json!({
+            "operation": "actor_seed",
+            "dataset_sha256": dataset.sha256,
+            "processed": done,
+            "total": total,
+            "database_seeded": false,
+        }),
+    )
+    .await
+    .is_ok()
+    {
+        record_job_event(
+            repo,
+            task,
+            Severity::Error,
+            "worker.error",
+            format!(
+                "Actor seed stopped at {done} / {total} committed rows ({percentage}%): {}",
+                safe_failure_reason(error)
+            ),
+        )
+        .await;
+    }
+}
+
 async fn seed(
     repo: &Repository,
     task: &ClaimedTask,
@@ -302,9 +375,9 @@ async fn seed(
             let _ = report.try_send(progress);
         },
     ));
-    let mut last_logged_bucket: i64 = -1;
+    let mut last_logged_bucket = None;
     let mut last_logged_at: Option<Instant> = None;
-    let mut last_published_at: Option<Instant> = None;
+    let mut last_published: Option<(Instant, (u64, u64))> = None;
     let mut last_batch_at = Instant::now();
     let progress_publish_interval = Duration::from_secs(10);
     let pressure_interval = Duration::from_secs(5);
@@ -333,11 +406,13 @@ async fn seed(
                     let _=operation.as_mut().await;
                     break Err(error);
                 }
+                let done = progress.processed as u64;
+                let total = progress.total as u64;
                 // The source has already persisted its exact checkpoint.
                 // Coalesce the separate Jobs display counter during active work.
-                if last_published_at.is_none_or(|at| at.elapsed() >= progress_publish_interval) {
+                if last_published.is_none_or(|(at, _)| at.elapsed() >= progress_publish_interval) {
                     let started = Instant::now();
-                    let published = setup_jobs::record_progress(repo,task,"Seeding actors",progress.processed as u64,progress.total as u64).await;
+                    let published = setup_jobs::record_progress(repo, task, "Seeding actors", done, total).await;
                     report_seed_phase("job_progress", started);
                     if let Err(error) = published {
                         argos_osint_core::cancellation::cancel_with_notify(&cancel);
@@ -346,24 +421,20 @@ async fn seed(
                         let _=operation.as_mut().await;
                         break Err(error.into());
                     }
-                    last_published_at = Some(Instant::now());
+                    last_published = Some((Instant::now(), (done, total)));
                 }
-                let pct = if progress.total > 0 {
-                    ((progress.processed as u64 * 100) / progress.total as u64).min(100) as i64
-                } else {
-                    0
-                };
-                let bucket = pct / 10;
-                let message = if last_logged_bucket < 0 {
-                    Some(format!("Seeding actors started ({} / {})", progress.processed, progress.total))
-                } else if bucket > last_logged_bucket
-                    || last_logged_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(10))
+                let percentage = jobs_view::progress_percentage(done, total);
+                let bucket = percentage.map(|percentage| percentage / 10);
+                if bucket > last_logged_bucket
+                    || last_logged_at.is_none_or(|at| at.elapsed() >= progress_publish_interval)
                 {
-                    Some(format!("Seeding actors: {} / {} ({}%)", progress.processed, progress.total, pct))
-                } else {
-                    None
-                };
-                if let Some(message) = message {
+                    let label = if last_logged_at.is_none() {
+                        "Seeding actors started"
+                    } else {
+                        "Seeding actors"
+                    };
+                    let suffix = percentage_suffix(percentage);
+                    let message = format!("{label}: {done} / {total}{suffix}");
                     let started = Instant::now();
                     last_logged_bucket = bucket;
                     last_logged_at = Some(started);
@@ -380,33 +451,14 @@ async fn seed(
     // joining, so a blocked producer always wakes on failure/cancellation.
     drop(operation);
     let produced = producer.await;
-    if let Err(error) = &complete {
-        let reason = safe_failure_reason(error);
-        let message =
-            match setup_jobs::actor_seed_checkpoint(repo, &task.job_id, &dataset.sha256).await {
-                Ok(Some(checkpoint)) if checkpoint.status == "failed" => {
-                    let _ = setup_jobs::record_result(
-                        repo,
-                        task,
-                        &json!({
-                            "operation": "actor_seed",
-                            "dataset_sha256": dataset.sha256,
-                            "processed": checkpoint.processed,
-                            "total": checkpoint.total,
-                            "database_seeded": false,
-                        }),
-                    )
-                    .await;
-                    format!(
-                        "Actor seed stopped at {} / {} committed rows: {}",
-                        checkpoint.processed, checkpoint.total, reason
-                    )
-                }
-                _ => format!("Actor seed stopped: {reason}"),
-            };
-        record_job_event(repo, task, Severity::Error, "worker.error", message).await;
-    }
-    let complete = complete?;
+    let complete = match complete {
+        Ok(complete) => complete,
+        Err(error) => {
+            let published = last_published.map(|(_, counts)| counts);
+            report_seed_failure(repo, task, &dataset, published, &error).await;
+            return Err(error);
+        }
+    };
     produced.context("actor batch producer stopped")??;
     let _ = tokio::task::spawn_blocking(move || budget.release_seed_allocations()).await;
     let phase = if complete.complete {
@@ -414,18 +466,14 @@ async fn seed(
     } else {
         "Seed incomplete"
     };
+    let done = complete.processed as u64;
+    let total = complete.total as u64;
     let started = Instant::now();
-    let published = setup_jobs::record_progress(
-        repo,
-        task,
-        phase,
-        complete.processed as u64,
-        complete.total as u64,
-    )
-    .await;
+    let published = setup_jobs::record_progress(repo, task, phase, done, total).await;
     report_seed_phase("final_progress", started);
     published?;
     setup_jobs::record_result(repo,task,&json!({"operation":"actor_seed","dataset_sha256":dataset.sha256,"processed":complete.processed,"total":complete.total,"aliases":complete.aliases,"database_seeded":complete.complete,"actor_search_state":"not_observed"})).await?;
+    let suffix = percentage_suffix(jobs_view::progress_percentage(done, total));
     record_job_event(
         repo,
         task,
@@ -436,8 +484,8 @@ async fn seed(
         },
         "worker.progress",
         format!(
-            "{phase}: {} / {} actors ({} aliases)",
-            complete.processed, complete.total, complete.aliases
+            "{phase}: {done} / {total} actors{suffix} ({} aliases)",
+            complete.aliases
         ),
     )
     .await;

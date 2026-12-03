@@ -1,7 +1,9 @@
 //! Shared production state and shell; all boundary results are revision fenced.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,13 +26,13 @@ use rune::KeyEvent;
 use rune::Live;
 use rune::Spring;
 use rune::SpringPair;
+use rune::TextEdit;
 use rune::Transition;
 use rune::Tx;
 use rune_kit::shell;
 use rune_kit::shell::PaneState;
 use rune_kit::shell::RowStatus;
 use rune_kit::shell::Sidebar;
-use rune_kit::shell::SidebarHeader;
 use rune_kit::shell::SidebarRow;
 use rune_kit::shell::SplitView;
 use rune_kit::shell::Toolbar;
@@ -70,6 +72,7 @@ use crate::material;
 use crate::material::GlassSurface;
 use crate::rebind::Rebind;
 use crate::registration::Registration;
+use crate::search_catalog::ActorCatalog;
 use crate::submission::SubmissionKind;
 use crate::submission::Submissions;
 use crate::theme;
@@ -87,9 +90,9 @@ use fleetworks_contracts::readiness::MaintenanceOperation;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Page {
     Seed,
-    Atlas,
     Brain,
     Tools,
+    Vault,
     Models,
     Profile,
     #[default]
@@ -101,33 +104,33 @@ pub enum Page {
 impl Page {
     pub const ALL: [Self; 6] = [
         Self::Seed,
-        Self::Atlas,
         Self::Brain,
-        Self::Tools,
+        Self::Vault,
         Self::Models,
+        Self::Tools,
         Self::Jobs,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Seed => "Actor Maintenance",
-            Self::Atlas => "News Cycles",
-            Self::Brain => "Brain Search",
-            Self::Tools => "Tool Box",
-            Self::Models => "Model Assignments",
+            Self::Brain => "Data",
+            Self::Tools => "Tools",
+            Self::Vault => "Vault",
+            Self::Models => "Roles",
             Self::Profile => "Profile",
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
-            Self::Jobs => "Jobs & Logs",
+            Self::Jobs => "Jobs",
         }
     }
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Seed => "seed",
-            Self::Atlas => "atlas",
             Self::Brain => "brain",
             Self::Tools => "tools",
+            Self::Vault => "vault",
             Self::Models => "models",
             Self::Profile => "profile",
             Self::Workstation => "workstation",
@@ -140,34 +143,41 @@ impl Page {
     pub fn icon(self) -> &'static rune::Icon {
         match self {
             Self::Seed => &icons::SEED,
-            Self::Atlas => &icons::ATLAS,
-            Self::Brain => &icons::BRAIN,
+            Self::Brain => &icons::DATA,
             Self::Tools => &icons::TOOLS,
-            Self::Models => &icons::MODELS,
+            Self::Vault => &icons::VAULT,
+            Self::Models => &icons::ROLES,
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
         }
     }
 
-    /// Concise description for the selected destination's context rail.
-    pub fn summary_hint(self) -> &'static str {
+    fn shortcut(self) -> Option<char> {
         match self {
-            Self::Seed => "Stage seeds, classifier runs & maintenance",
-            Self::Atlas => "Inspect news collection cycles & trigger runs",
-            Self::Brain => "Search actors and inspect intelligence dossiers",
-            Self::Tools => "Configure API tool providers & credentials",
-            Self::Models => "Assign routing models & verify accounts",
-            Self::Profile | Self::Workstation | Self::Workspaces => {
-                "Inspect backend services and registration"
-            }
-            Self::Jobs => "Monitor live queue execution & workstation logs",
+            Self::Seed => Some('1'),
+            Self::Brain => Some('2'),
+            Self::Tools => Some('3'),
+            Self::Models => Some('4'),
+            Self::Jobs => Some('5'),
+            Self::Vault => Some('6'),
+            Self::Profile | Self::Workstation | Self::Workspaces => None,
         }
+    }
+
+    fn shortcut_hint(self) -> String {
+        let modifier = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl+"
+        };
+        self.shortcut()
+            .map_or_else(String::new, |digit| format!("{modifier}{digit}"))
     }
 
     pub fn is_backend(self) -> bool {
         matches!(
             self,
-            Self::Seed | Self::Atlas | Self::Brain | Self::Tools | Self::Models | Self::Profile
+            Self::Seed | Self::Brain | Self::Tools | Self::Vault | Self::Models | Self::Profile
         )
     }
 }
@@ -180,15 +190,7 @@ pub enum SeedStage {
     Maintenance,
 }
 
-/// Active view mode on `Model Assignments`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ModelsTab {
-    #[default]
-    Roles,
-    Providers,
-}
-
-/// Active dossier tab on `Brain Search`.
+/// Active dossier tab on `Search`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum DossierFacet {
     #[default]
@@ -217,6 +219,7 @@ pub enum Intent {
     PairingSessionOnly,
     Readiness,
     Search { query: String },
+    BrowseActors,
     Dossier { actor_id: String },
     Workspace(WorkspaceCommand),
     Interfaces,
@@ -264,7 +267,6 @@ pub struct State {
     /// Observed job, readiness and connection transitions for this authority.
     pub inbox: crate::inbox::Inbox,
     pub(crate) inbox_qa: crate::inbox_qa::InboxQa,
-    pub(crate) activity_triage: crate::activity_triage::ActivityTriage,
     /// Cmd/Ctrl+K command panel over a fixed list of known actions.
     pub commands: crate::command_panel::CommandPanel,
     pub page: Page,
@@ -273,24 +275,26 @@ pub struct State {
     pub local_backend: LocalBackendState,
     pub(crate) settings_open: bool,
     pub(crate) settings_section: crate::workstation_settings::SettingsSection,
+    pub(crate) resource_settings: crate::resource_settings::ResourceSettings,
     pub tool_key_dialog: bool,
+    pub tool_search: TextEdit,
+    pub vault_search: TextEdit,
     pub setup_advanced_open: bool,
-    pub(crate) workstation_diagnostics_open: bool,
+    pub(crate) workstation_menu: Option<crate::views::WorkstationMenu>,
+    pub(crate) stop_embedded_confirmation: Option<u64>,
+    pub(crate) workstation_scroll: Rc<Cell<f32>>,
     pub workstation_status_checks_open: bool,
+    // Close on a readiness transition so a manual expansion survives healthy refreshes.
+    pub(crate) workstation_status_checks_were_ready: bool,
     pub seed_stage: SeedStage,
-    pub models_tab: ModelsTab,
     pub models_provider_dialog: bool,
     pub models_role_dialog: bool,
     pub brain_facet: DossierFacet,
     pub selected_readiness: Option<String>,
     pub(crate) expanded_readiness: BTreeSet<ReadinessCheckId>,
-    pub selected_cycle_id: Option<String>,
-    pub selected_job_id: Option<String>,
-    pub confirm_cycle_delete: bool,
     pub confirm_maintenance_dialog: bool,
     pub pointer_offset: Live<[f32; 2]>,
     pub shadow_offset: Live<[f32; 2]>,
-    pub cycles: crate::workstation_dashboard::Cycles,
     pub host_metrics: Load<crate::workstation_dashboard::HostMetrics>,
     pub(crate) host_metrics_request: Option<RequestTask>,
     /// UI clock reading when `host_metrics` last succeeded.
@@ -302,6 +306,8 @@ pub struct State {
     pub pairing: crate::pairing::Pairing,
     pub connection_profiles: ConnectionProfiles,
     pub brain: Brain,
+    pub(crate) actor_catalog_open: bool,
+    pub(crate) actor_catalog: ActorCatalog,
     pub backend: Backend,
     pub maintenance: Maintenance,
     pub configuration: Configuration,
@@ -340,7 +346,6 @@ pub struct State {
     pub(crate) jobs_discovery_at: f64,
     pub(crate) host_metrics_revision: u64,
     pub(crate) host_metrics_refresh_at: f64,
-    pub(crate) atlas_refresh_at: f64,
 }
 
 impl Default for State {
@@ -352,7 +357,6 @@ impl Default for State {
             fixture_catalog: false,
             inbox: crate::inbox::Inbox::default(),
             inbox_qa: crate::inbox_qa::InboxQa::default(),
-            activity_triage: crate::activity_triage::ActivityTriage::default(),
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
             setup_gateway: false,
@@ -360,24 +364,25 @@ impl Default for State {
             local_backend: LocalBackendState::default(),
             settings_open: false,
             settings_section: Default::default(),
+            resource_settings: Default::default(),
             tool_key_dialog: false,
+            tool_search: TextEdit::new(""),
+            vault_search: TextEdit::new(""),
             setup_advanced_open: false,
-            workstation_diagnostics_open: false,
-            workstation_status_checks_open: false,
+            workstation_menu: None,
+            stop_embedded_confirmation: None,
+            workstation_scroll: Rc::default(),
+            workstation_status_checks_open: true,
+            workstation_status_checks_were_ready: false,
             seed_stage: SeedStage::Seed,
-            models_tab: ModelsTab::Roles,
             models_provider_dialog: false,
             models_role_dialog: false,
             brain_facet: DossierFacet::Overview,
             selected_readiness: None,
             expanded_readiness: BTreeSet::new(),
-            selected_cycle_id: None,
-            selected_job_id: None,
-            confirm_cycle_delete: false,
             confirm_maintenance_dialog: false,
             pointer_offset: Live::new([0.0, 0.0]),
             shadow_offset: Live::new([0.0, 0.0]),
-            cycles: crate::workstation_dashboard::Cycles::default(),
             host_metrics: Load::Idle,
             host_metrics_request: None,
             host_metrics_observed_at: None,
@@ -387,6 +392,8 @@ impl Default for State {
             pairing: crate::pairing::Pairing::default(),
             connection_profiles: ConnectionProfiles::initial(),
             brain: Brain::default(),
+            actor_catalog_open: false,
+            actor_catalog: ActorCatalog::default(),
             backend: Backend::default(),
             maintenance: Maintenance::default(),
             configuration: Configuration::default(),
@@ -424,7 +431,6 @@ impl Default for State {
             jobs_discovery_at: 0.0,
             host_metrics_revision: 0,
             host_metrics_refresh_at: 0.0,
-            atlas_refresh_at: 0.0,
         }
     }
 }
@@ -442,8 +448,10 @@ impl State {
     pub(crate) fn shell_focus_anchor(&self) -> &'static str {
         if self.sidebar.is_open() {
             "open-workstation-settings"
-        } else {
+        } else if self.inbox_available() {
             "inbox-toggle"
+        } else {
+            views::WORKSTATION_FOLDER_TOGGLE
         }
     }
     /// An effects-disabled state for development/test views, never a real user home.
@@ -455,7 +463,7 @@ impl State {
         }
     }
 
-    /// Use synthetic packaged resource paths for the startup fixture.
+    /// Use a synthetic bundled actor CSV path in maintenance fixtures.
     pub fn seed_startup_bundled_dataset_fixture(&mut self) {
         if self.fixture {
             self.fixture_bundled_csv = true;
@@ -463,39 +471,47 @@ impl State {
     }
 
     pub fn with_services(services: Arc<GatewayEffects>) -> Self {
-        let mut state = Self {
+        Self {
             services: Some(services),
             ..Self::default()
-        };
-        state.backend.article_day =
-            rune::TextEdit::new(chrono::Utc::now().format("%Y-%m-%d").to_string());
-        state
+        }
     }
 
     pub fn navigate(&mut self, page: Page) {
-        self.cancel_activity_triage();
-        if self.setup_gateway && self.pairing.busy() {
+        self.discard_actor_seed_wizard();
+        if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
             self.disconnect();
+        }
+        if self.startup.distributed_dialog_open() {
+            self.startup.finish();
         }
         self.setup_gateway = false;
         self.settings_open = false;
+        self.workstation_menu = None;
+        self.stop_embedded_confirmation = None;
         if self.tool_key_dialog {
             self.tool_key_dialog = false;
+            self.configuration.tool_provider.replace_text("");
             self.clear_tool_credential_draft();
             self.configuration_edited();
         }
         self.models_provider_dialog = false;
         self.models_role_dialog = false;
         self.selected_readiness = None;
-        self.selected_cycle_id = None;
-        self.selected_job_id = None;
-        self.confirm_cycle_delete = false;
         self.confirm_maintenance_dialog = false;
+        self.inbox.clear_focus_return();
         self.page = if self.connected() || page == Page::Workstation {
             page
         } else {
             Page::Workstation
         };
+        if self.page == Page::Jobs {
+            self.back_to_jobs();
+        }
+        self.backend.animate_jobs_pane = false;
+        if self.actor_catalog_open {
+            self.close_actor_catalog();
+        }
         self.sync_jobs_binding();
         self.sync_log_visibility();
         if self.connected() {
@@ -503,18 +519,24 @@ impl State {
         }
     }
 
+    pub(crate) fn navigate_destination(&mut self, page: Page, tx: &mut Tx) {
+        self.navigate(page);
+        // Land the new layout on this frame while the center pane runs its entrance.
+        tx.motion(Spring::NONE);
+    }
+
     /// Drop ephemeral reads only. Accepted backend work has an independent lifetime.
     pub fn cancel_requests(&mut self) {
         self.inbox_qa.detach();
-        self.cancel_activity_triage();
         self.pairing.cancel();
         self.connection_request = None;
         self.host_metrics_request = None;
         self.host_metrics_revision = self.host_metrics_revision.wrapping_add(1);
-        self.cycles.invalidate();
         self.connection_profiles.cancel_tests();
         self.readiness_request = None;
         self.search_request = None;
+        self.actor_catalog.reset();
+        self.actor_catalog_open = false;
         self.dossier_request = None;
         self.registration.request = None;
         self.registration.interface_request = None;
@@ -655,13 +677,15 @@ impl State {
     fn reset_connection_state(&mut self) {
         self.cancel_requests();
         self.activity_tab = ActivityTab::Jobs;
-        self.startup.data_step = None;
-        self.startup.data_checks = false;
-        self.startup.data_reset.fill(false);
-        self.workstation_diagnostics_open = false;
-        self.workstation_status_checks_open = false;
+        self.workstation_menu = None;
+        self.stop_embedded_confirmation = None;
+        self.workstation_scroll.set(0.0);
+        self.workstation_status_checks_open = true;
+        self.workstation_status_checks_were_ready = false;
         self.setup_advanced_open = false;
         self.tool_key_dialog = false;
+        self.tool_search = TextEdit::new("");
+        self.vault_search = TextEdit::new("");
         self.expanded_readiness.clear();
         self.selected_readiness = None;
         self.invalidate_origin();
@@ -684,11 +708,8 @@ impl State {
         self.host_metrics_observed_at = None;
         self.host_metrics_error = None;
         self.host_metrics_refresh_at = 0.0;
-        self.atlas_refresh_at = 0.0;
         self.brain = Brain::default();
         self.backend = Backend::default();
-        self.backend.article_day =
-            rune::TextEdit::new(chrono::Utc::now().format("%Y-%m-%d").to_string());
         self.maintenance = Maintenance::default();
         self.configuration = Configuration::default();
         self.transfer = Transfer::default();
@@ -721,6 +742,9 @@ impl State {
 
     /// Start or attach to the supervised local embedded companion backend over the private Unix socket.
     pub fn connect_local(&mut self) {
+        if self.resource_save_pending() {
+            return;
+        }
         self.backend_kind = BackendKind::Local;
         self.connection_profiles.initial_selection_applied = true;
         self.disconnect();
@@ -969,10 +993,10 @@ impl State {
     }
 
     pub(crate) fn has_active_confirmation(&self) -> bool {
-        self.confirm_maintenance_dialog
-            || self.confirm_cycle_delete
+        self.stop_embedded_confirmation.is_some()
+            || self.maintenance.actor_seed_wizard_open()
+            || self.confirm_maintenance_dialog
             || self.maintenance.confirmation.is_some()
-            || self.cycles.confirmation.is_some()
             || self.configuration.confirmation.is_some()
             || self.job_actions.confirmation.is_some()
             || self.transfer.confirmation.is_some()
@@ -981,19 +1005,20 @@ impl State {
             || self.workspaces.confirmation.is_some()
             || self
                 .submissions
-                .lane(SubmissionKind::Atlas)
-                .confirmation
-                .is_some()
-            || self
-                .submissions
                 .lane(SubmissionKind::Tool)
                 .confirmation
                 .is_some()
     }
 
+    fn workstation_maintenance_visible(&self) -> bool {
+        !self.setup_gateway
+            && (matches!(self.page, Page::Seed | Page::Workstation)
+                || (self.page == Page::Brain && self.maintenance.actor_seed_wizard_open()))
+    }
+
     pub(crate) fn maintenance_checks_due(&self, now: f64) -> bool {
-        if !(matches!(self.page, Page::Seed | Page::Workstation) && !self.setup_gateway
-            || self.startup.data_setup_active())
+        let startup_checks = self.showing_embedded_health_checks();
+        if !(self.workstation_maintenance_visible() || startup_checks)
             || !self.connected()
             || !self.scoped_logs.window_focused
             || self.readiness_request.is_some()
@@ -1001,14 +1026,18 @@ impl State {
         {
             return false;
         }
-        if self.startup_data_needs_observation() {
-            return true;
-        }
         match &self.readiness {
+            Load::Ready(_)
+                if startup_checks && crate::startup_checks::scoped_readiness(self).is_none() =>
+            {
+                true
+            }
             Load::Ready(readiness) => readiness.checks.iter().any(|check| {
-                check.state == ReadinessState::Running || !self.readiness_check_fresh_at(check, now)
+                self.readiness_check_applies(check)
+                    && (check.state == ReadinessState::Running
+                        || !self.readiness_check_fresh_at(check, now))
             }),
-            Load::Idle | Load::Failed(_) => matches!(self.page, Page::Seed | Page::Workstation),
+            Load::Idle | Load::Failed(_) => true,
             Load::Pending | Load::Loading => false,
         }
     }
@@ -1039,15 +1068,23 @@ impl State {
         false
     }
 
+    fn selected_job_needs_status_refresh(&self) -> bool {
+        self.selected_job_is_active()
+            || matches!(
+                &self.backend.detail,
+                Load::Ready(detail)
+                    if self.backend.selected_job.as_deref() == Some(detail.job.id.as_str())
+                        && (detail.job.state == "paused"
+                            || detail.job.action_reason_code == "actor_index_settling")
+            )
+    }
+
     pub(crate) fn jobs_poll_due(&self, now: f64) -> bool {
         self.page == Page::Jobs
             && !self.fixture
             && self.connected()
             && self.scoped_logs.window_focused
-            && (self.job_list_has_active()
-                || self.selected_job_is_active()
-                || (self.backend.selected_job.is_some()
-                    && self.scoped_logs.status == crate::logs::LogStatus::Unavailable))
+            && (self.job_list_has_active() || self.selected_job_needs_status_refresh())
             && now >= self.jobs_refresh_at
     }
 
@@ -1063,7 +1100,7 @@ impl State {
     pub(crate) fn refresh_active_job_status(&mut self, now: f64) {
         self.jobs_refresh_at = now + 2.0;
         if let Some(id) = self.backend.selected_job.clone() {
-            if self.selected_job_is_active()
+            if self.selected_job_needs_status_refresh()
                 && !self.backend.in_flight(crate::backend::ReadKind::JobDetail)
             {
                 self.backend_read(crate::backend::ReadRequest::JobDetail { id });
@@ -1075,23 +1112,6 @@ impl State {
             self.request_jobs(crate::jobs_query::JobsEvent::Poll);
         }
         self.sync_operational_logs_with_selected_job(false);
-    }
-
-    pub(crate) fn atlas_poll_active(&self) -> bool {
-        let lane = self
-            .submissions
-            .lane(crate::submission::SubmissionKind::Atlas);
-        if lane.busy() || lane.receipt.is_some() {
-            return true;
-        }
-        matches!(
-            &self.cycles.history,
-            Load::Ready(history)
-                if history
-                    .rows
-                    .iter()
-                    .any(|row| crate::backend::job_is_active(&row.state))
-        )
     }
 
     pub fn search_available(&self) -> bool {
@@ -1160,34 +1180,42 @@ impl State {
         let Load::Ready(response) = &self.brain.results else {
             return;
         };
-        let Some(hit) = response.rows.get(index) else {
-            return;
-        };
-        if self.brain.showing_detail && self.brain.selected_actor.as_deref() == Some(&hit.actor_id)
-        {
-            self.brain.showing_detail = false;
-            self.brain.selected_actor = None;
-            self.brain.dossier = Load::Idle;
-            self.brain.detail_revision = self.brain.detail_revision.wrapping_add(1);
-            self.dossier_request = None;
-        } else {
-            self.select_actor(index);
+        if let Some(hit) = response.rows.get(index) {
+            self.toggle_actor_record(hit.actor_id.clone(), Some(index));
         }
     }
 
-    pub fn retry_dossier(&mut self) {
-        let Load::Ready(response) = &self.brain.results else {
-            return;
-        };
-        if !self.brain.showing_detail {
-            return;
+    pub(crate) fn toggle_actor_record(&mut self, id: String, index: Option<usize>) {
+        if self.brain.showing_detail && self.brain.selected_actor.as_deref() == Some(id.as_str()) {
+            self.close_actor_record();
+        } else {
+            self.open_actor_record(id, index);
         }
-        if let Some(index) = response
-            .rows
-            .iter()
-            .position(|hit| Some(hit.actor_id.as_str()) == self.brain.selected_actor.as_deref())
+    }
+
+    fn close_actor_record(&mut self) {
+        self.brain.showing_detail = false;
+        self.brain.selected_actor = None;
+        self.brain.dossier = Load::Idle;
+        self.brain.detail_revision = self.brain.detail_revision.wrapping_add(1);
+        self.dossier_request = None;
+    }
+
+    pub(crate) fn close_actor_catalog(&mut self) {
+        self.actor_catalog_open = false;
+        self.actor_catalog.reset();
+        self.brain.highlighted = None;
+        self.close_actor_record();
+    }
+
+    pub fn retry_dossier(&mut self) {
+        if let Some(id) = self
+            .brain
+            .selected_actor
+            .clone()
+            .filter(|_| self.brain.showing_detail)
         {
-            self.select_actor(index);
+            self.open_actor_record(id, self.brain.highlighted);
         }
     }
 
@@ -1195,11 +1223,13 @@ impl State {
         let Load::Ready(response) = &self.brain.results else {
             return;
         };
-        let Some(hit) = response.rows.get(index) else {
-            return;
-        };
-        let id = hit.actor_id.clone();
-        self.brain.highlighted = Some(index);
+        if let Some(hit) = response.rows.get(index) {
+            self.open_actor_record(hit.actor_id.clone(), Some(index));
+        }
+    }
+
+    fn open_actor_record(&mut self, id: String, index: Option<usize>) {
+        self.brain.highlighted = index;
         self.brain.selected_actor = Some(id.clone());
         self.brain.detail_revision = self.brain.detail_revision.wrapping_add(1);
         self.brain.showing_detail = true;
@@ -1256,7 +1286,7 @@ const JOBS_DISCOVERY_SECS: f64 = 5.0;
 const JOBS_BACKGROUND_DISCOVERY_SECS: f64 = 15.0;
 
 /// Jobs scheduling. On the Jobs page, two independent loops share the tick:
-/// - follow known active work, or recover unavailable logs of the selected job;
+/// - follow known active work and recover its unavailable logs;
 /// - discover newly admitted work for the registered workstation.
 ///
 /// Off the Jobs page, refresh the shared registered job aggregate at a bounded low cadence
@@ -1287,11 +1317,7 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let mut changed = false;
-    if state.job_list_has_active()
-        || state.selected_job_is_active()
-        || (state.backend.selected_job.is_some()
-            && state.scoped_logs.status == crate::logs::LogStatus::Unavailable)
-    {
+    if state.job_list_has_active() || state.selected_job_needs_status_refresh() {
         if state.jobs_poll_due(now) {
             state.refresh_active_job_status(now);
             changed = true;
@@ -1312,24 +1338,21 @@ pub(crate) fn poll_jobs(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     state.clock = now;
     let mut changed = false;
-    if state.startup.active() && !state.setup_gateway {
-        state.startup.begin(now);
-        if let Some(wait) = state.startup.next_wake(now) {
-            tx.wake_after(Duration::from_secs_f64(wait));
-        }
-        // Redraw the orbit's final pose even when this poll schedules no subsequent frame.
-        return true;
+    if state.startup.active() && !state.setup_gateway && !state.connected() {
+        return state.poll_startup_default(tx);
     }
-    changed |= state.startup.poll_flight(now, tx);
-    changed |= state.drive_startup_dataset();
+    changed |= state.poll_startup_wiring(now, tx);
     changed |= state.observe_inbox();
     changed |= state.poll_inbox_qa(now, tx);
-    changed |= state.poll_activity_triage();
+    if !state.startup.active() && crate::views::shows_workstation_status(state) {
+        changed |= state.sync_workstation_status_disclosure();
+    }
+    changed |= state.poll_resource_settings();
     changed |= state.sync_assistant();
     changed |= state.poll_scoped_logs();
     changed |= state.sync_jobs_binding();
-    if (matches!(state.page, Page::Seed | Page::Workstation) && !state.setup_gateway
-        || state.startup.data_setup_active())
+    let maintenance_visible = state.workstation_maintenance_visible();
+    if (maintenance_visible || state.showing_embedded_health_checks())
         && !state.fixture
         && state.connected()
         && state.scoped_logs.window_focused
@@ -1338,7 +1361,8 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             state.refresh_readiness();
             changed = true;
         }
-        if !state.maintenance.active_receipt_jobs().is_empty()
+        if maintenance_visible
+            && !state.maintenance.active_receipt_jobs().is_empty()
             && now >= state.maintenance_jobs_refresh_at
         {
             state.maintenance_jobs_refresh_at = now + 2.0;
@@ -1360,31 +1384,9 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             state.refresh_host_metrics();
             changed = true;
         }
-        tx.wake_after(Duration::from_secs(2));
-    }
-    if state.page == Page::Atlas
-        && !state.fixture
-        && state.connected()
-        && state.scoped_logs.window_focused
-        && state.registration.context.is_some()
-    {
-        if !state.setup_gateway && state.atlas_preflight_due() {
-            state.refresh_readiness();
-            changed = true;
-        }
-        // Active work is read quickly. Otherwise a slower, bounded read still discovers cycles
-        // admitted after this page loaded, including from an empty or finished-only page.
-        let interval = if state.atlas_poll_active() { 3.0 } else { 10.0 };
-        if now >= state.atlas_refresh_at && !state.cycles.busy() {
-            state.atlas_refresh_at = now + interval;
-            if matches!(state.cycles.history, Load::Ready(_)) {
-                state.poll_cycles();
-            } else {
-                state.refresh_cycles();
-            }
-            changed = true;
-        }
-        tx.wake_after(Duration::from_secs(1));
+        tx.wake_after(Duration::from_secs_f64(
+            (state.host_metrics_refresh_at - now).max(1.0),
+        ));
     }
     if let Some(key) = state.reveal.take() {
         tx.scroll_into_view(key);
@@ -1404,26 +1406,37 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.startup.distributed_dialog_open() || state.stop_embedded_confirmation.is_some() {
+        return false;
+    }
     if state.startup.active() {
+        if event.key == Key::Escape && state.connection_profiles.embedded_folder.open {
+            state.close_embedded_folder(tx);
+            return true;
+        }
         if event.key == Key::Escape && state.setup_gateway {
-            if state.startup.data_setup_active() {
-                if state.maintenance.confirmation.is_some() {
-                    state.dismiss_maintenance_confirmation(tx);
-                } else if state.maintenance.csv_path_prompt.is_some() {
-                    state.cancel_csv_path_prompt(tx);
-                } else {
-                    return false;
-                }
-            } else {
-                state.return_to_startup_choice(tx);
+            state.return_to_startup_choice(tx);
+            return true;
+        }
+        if event.key == Key::Escape && !tx.key_repeat() {
+            return state.dismiss_workstation_setup(tx);
+        }
+        return false;
+    }
+    if state.maintenance.actor_seed_wizard_open() {
+        if event.key == Key::Escape {
+            if !tx.key_repeat() {
+                state.dismiss_actor_seed_wizard(tx);
             }
             return true;
         }
         return false;
     }
-    if state.inbox.open {
+    if state.inbox_modal_visible() {
         if event.key == Key::Escape {
-            state.close_inbox(tx);
+            if !tx.key_repeat() {
+                state.dismiss_inbox(tx);
+            }
             return true;
         }
         return false;
@@ -1448,13 +1461,22 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if state.settings_open {
-            state.settings_open = false;
+            state.close_workstation_settings();
             tx.focus("open-workstation-settings", false);
             return true;
         }
         if state.setup_gateway {
+            if state.pairing.busy() || state.pairing.paused {
+                state.disconnect();
+            }
             state.setup_gateway = false;
             tx.focus(state.shell_focus_anchor(), false);
+            return true;
+        }
+        if !tx.key_repeat() && state.dismiss_workstation_actions(tx) {
+            return true;
+        }
+        if state.dismiss_docked_inbox_on_escape(event, tx) {
             return true;
         }
     }
@@ -1463,16 +1485,29 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if state.connected() {
-        for (index, page) in Page::ALL.into_iter().enumerate() {
-            if event.is_command(char::from(b'1' + index as u8)) {
-                state.navigate(page);
-                return true;
-            }
+        if let Some(page) = Page::ALL
+            .into_iter()
+            .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
+        {
+            state.navigate_destination(page, tx);
+            return true;
         }
     }
-    if event.is_command('f') && state.page == Page::Brain {
-        tx.focus("actor-search/value/input", true);
-        return true;
+    if event.is_command('f') && !state.settings_open && !state.tool_key_dialog {
+        if let Some(input) = match state.page {
+            Page::Brain => {
+                if state.actor_catalog_open {
+                    state.close_actor_catalog();
+                }
+                Some("actor-search/value/input")
+            }
+            Page::Tools => Some("tool-search/value/input"),
+            Page::Vault => Some("vault-search/value/input"),
+            _ => None,
+        } {
+            tx.focus(input, true);
+            return true;
+        }
     }
     false
 }
@@ -1504,6 +1539,12 @@ pub(crate) fn surface_transition(reduced_motion: bool, mut transition: Transitio
     ))
 }
 
+pub(crate) fn workspace_header_bottom(cx: &Cx<State>) -> f32 {
+    cx.layout_with("route-tabs-bar", |rect| rect[1] + rect[3])
+        .or_else(|| cx.layout_with("toolbar", |rect| rect[1] + rect[3]))
+        .unwrap_or(TOOLBAR_HEIGHT)
+}
+
 /// Shared view used unchanged by the production executable and native fixture example.
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let preferences = state
@@ -1515,12 +1556,23 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let mut kit = theme::kit();
     let mut layers = Vec::new();
     crate::material::configure_kit(&mut kit, preferences);
-    if state.startup.active() {
+    if state.startup.active() && !state.startup.distributed_dialog_open() {
         let startup = crate::startup::view(state, cx, preferences, &kit);
-        return mark_fixture(state, &kit, startup).on_window_focus(State::log_window_focus);
+        return native_canvas(mark_fixture(state, &kit, startup), cx, preferences);
     }
     let shell_width = cx.layout_size("app-shell").map(|size| size[0]);
-    let compact_rail = shell_width.is_some_and(|width| width < 820.0);
+    let compact_shell = shell_width.is_some_and(|width| width < 820.0);
+    let main_width = cx.layout_size("main-area").map(|size| size[0]);
+    let gateway_page = state.showing_gateway_setup_page();
+    let connected_routes = state.connected() && !gateway_page;
+    // Leave room for the tabs, three metric icons and Inbox badge.
+    let route_status_density = main_width
+        .filter(|width| {
+            *width >= 600.0 && shell_width.is_some_and(|width| width >= 860.0) && connected_routes
+        })
+        .map(TelemetryDensity::for_route_width);
+    let show_compact_rail = compact_shell
+        || (connected_routes && !state.sidebar.is_open() && route_status_density.is_none());
     let mut selected_rail_kit = kit.clone();
     selected_rail_kit.c.pressed = theme::hex(theme::MOLTEN_SELECTION);
     selected_rail_kit.c.text_base = theme::hex(theme::MOLTEN_ACCENT);
@@ -1533,7 +1585,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         ConnectionStatus::Failed(_) => StatusTone::Err,
         ConnectionStatus::Disconnected => StatusTone::Neutral,
     };
-    let sidebar_el = (!compact_rail).then(|| {
+    let sidebar_el = (!compact_shell).then(|| {
+        if show_compact_rail {
+            // Keep the pane's Show sidebar toggle while the rail owns the destinations.
+            return rune::el();
+        }
         let row_kit = |selected| if selected { &selected_rail_kit } else { &kit };
         let mut sidebar = Sidebar::new()
             .label("Fleetworks pages")
@@ -1546,23 +1602,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
-                    .child(workstation_home(state, 34.0, preferences, &kit))
+                    .child(workstation_home(state, 34.0, &kit))
                     .child(rune::spacer())
                     .child(ui_components::status_dot(connection_tone, preferences)),
             );
 
         if state.connected() {
-            sidebar = sidebar.child(
-                SidebarHeader::new("Operations")
-                    .build(&kit)
-                    .key("sidebar-operations-heading"),
-            );
             for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
-                let selected = !state.setup_gateway && state.page == page;
+                let selected = !gateway_page && state.page == page;
                 let mut row_builder = SidebarRow::new(page.title())
                     .icon(page.icon())
                     .selected(selected)
-                    .on_select(move |state: &mut State, _| state.navigate(page));
+                    .on_select(move |state: &mut State, tx| state.navigate_destination(page, tx));
                 if let Some(status) = sidebar_row_status(state, page) {
                     row_builder = row_builder.status(status);
                 }
@@ -1572,14 +1623,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 sidebar = sidebar.child(
                     row_builder
                         .build(row_kit(selected))
+                        .shortcut_hint(page.shortcut_hint())
                         .key(format!("nav-{}", page.key())),
                 );
             }
         } else {
             sidebar = sidebar.child(
-                SidebarRow::new("Setup Gateway")
-                    .icon(&icons::KEY)
-                    .on_select(|state: &mut State, _| state.open_connection_settings())
+                SidebarRow::new("Workstation Setup")
+                    .icon(&icons::SERVER)
+                    .on_select(State::open_workstation_setup)
                     .build(&kit)
                     .key("nav-setup"),
             );
@@ -1588,35 +1640,38 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .footer(
                 Button::new("Settings")
                     .variant(ButtonVariant::Ghost)
-                    .icon(&icons::WORKSTATION)
-                    .on_press(|state: &mut State| {
-                        state.settings_open = true;
-                    })
+                    .icon(&icons::SETTINGS)
+                    .on_press(State::open_workstation_settings)
                     .build(&kit)
                     .key("open-workstation-settings"),
             )
             .build(&kit)
     });
 
-    let scope = if state.page.is_backend() {
-        "Backend-wide".to_owned()
-    } else if state.registration.context.is_some() {
-        "Workstation activity".to_owned()
-    } else {
-        "Workstation activity: registration required".to_owned()
-    };
-    // The chat aux panel stays off until the typed chat contract lands. The original context
-    // rail keeps its place meanwhile.
-    let assistant_room = if state.assistant.enabled && state.connected() && !state.setup_gateway {
-        cx.layout_with("main-area", |rect| rect[2])
+    let inbox_docked = state.inbox.is_docked() && !state.has_active_confirmation();
+    let workspace_room = main_width.map(|width| {
+        if inbox_docked {
+            width - crate::inbox::DRAWER_WIDTH
+        } else {
+            width
+        }
+    });
+    let assistant_room = if state.assistant.enabled && state.connected() && !gateway_page {
+        workspace_room
     } else {
         None
     };
-    let assistant_placement = assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
-        state.assistant.preference.placement(room)
-    });
-    let toolbar = workstation_toolbar(state, cx, &kit, preferences, assistant_placement);
-
+    // A floating Assistant would intercept workspace input next to an open Inbox.
+    let inbox_limits_assistant = inbox_docked
+        && assistant_room
+            .is_some_and(|room| room < crate::assistant::MIN_CENTER + crate::assistant::DOCK_WIDTH);
+    let assistant_placement = if inbox_limits_assistant {
+        crate::assistant::Placement::Hidden
+    } else {
+        assistant_room.map_or(crate::assistant::Placement::Hidden, |room| {
+            state.assistant.preference.placement(room)
+        })
+    };
     let any_busy = state.connection.status == ConnectionStatus::Connecting
         || state.pairing.busy()
         || matches!(state.readiness, Load::Pending | Load::Loading)
@@ -1632,51 +1687,105 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0);
-    if !state.setup_gateway && state.connected() && state.page != Page::Workstation {
-        let scope_bar = rune::row()
-            .w_full()
-            .px(20.0)
-            .py(10.0)
-            .gap(10.0)
-            .center_y()
-            .child(
-                rune::text(scope)
-                    .key("resource-scope")
-                    .font(kit.ty.small_medium)
-                    .color(kit.c.text_accent),
-            )
-            .child(rune::spacer());
-        // Connection health never changes with request activity. A reserved slot holds a small
-        // spinner while any read is in flight, so the pill and the bar keep their size.
-        let activity = if any_busy {
-            rune_kit::Spinner::new()
-                .size(13.0)
-                .color(theme::hex(theme::TEXT_MUTED))
-                .build(&kit)
-        } else {
-            rune::el()
-        };
-        let scope_bar = scope_bar
-            .child(
-                rune::row()
-                    .key("activity-slot")
-                    .w(13.0)
-                    .h(13.0)
-                    .a11y_hidden()
-                    .child(activity),
-            )
-            .child(ui_components::status_pill(
-                "Online",
-                None,
-                connection_tone,
-                &kit,
-            ));
-        content = content.child(
-            material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
+    let toolbar = workstation_toolbar(
+        state,
+        &kit,
+        preferences,
+        assistant_placement,
+        inbox_limits_assistant,
+        route_status_density.is_none(),
+    );
+    let mut route_tabs_band: Option<El> = None;
+    if connected_routes {
+        let shows_resource_scope = !matches!(
+            state.page,
+            Page::Workstation | Page::Brain | Page::Vault | Page::Models
         );
+        let activity_slot = || {
+            rune::row()
+                .key("activity-slot")
+                .w(13.0)
+                .h(13.0)
+                .a11y_hidden()
+                .children(any_busy.then(|| {
+                    rune_kit::Spinner::new()
+                        .size(13.0)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                        .build(&kit)
+                }))
+        };
+
+        let scope = || {
+            let label = if state.page.is_backend() {
+                "Backend-wide"
+            } else if state.registration.context.is_some() {
+                "Workstation activity"
+            } else {
+                "Workstation activity: registration required"
+            };
+            rune::text(label)
+                .key("resource-scope")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_accent)
+        };
+        if let Some(density) = route_status_density {
+            // The navigation band spans the workspace and docks. Keep route-specific scope
+            // inside the page so either rail can resize without moving the destination buttons.
+            route_tabs_band = Some(
+                rune::row()
+                    .key("route-tabs-bar")
+                    .w_full()
+                    .h(48.0)
+                    .pl(20.0)
+                    .pr(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(floating_route_tabs(state, &kit, preferences))
+                    .child(activity_slot())
+                    .child(rune::spacer())
+                    .child(workstation_status_controls(
+                        state,
+                        &kit,
+                        preferences,
+                        density,
+                    )),
+            );
+            if shows_resource_scope {
+                content = content.child(
+                    rune::row()
+                        .w_full()
+                        .transition(Transition::none())
+                        .px(20.0)
+                        .pt(2.0)
+                        .pb(6.0)
+                        .center_y()
+                        .child(scope()),
+                );
+            }
+        } else if shows_resource_scope {
+            let scope_bar = rune::row()
+                .w_full()
+                .transition(Transition::none())
+                .px(20.0)
+                .py(10.0)
+                .gap(10.0)
+                .center_y()
+                .child(scope())
+                .child(rune::spacer())
+                .child(activity_slot())
+                .child(ui_components::status_pill(
+                    "Online",
+                    None,
+                    connection_tone,
+                    &kit,
+                ));
+            content = content.child(
+                material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
+            );
+        }
     }
 
-    let screen_key = if state.setup_gateway {
+    let screen_key = if gateway_page {
         "screen-setup".to_owned()
     } else if !state.connected() {
         format!("screen-{}", Page::Workstation.key())
@@ -1684,27 +1793,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         format!("screen-{}", state.page.key())
     };
     let page_body = views::page(state, cx, &kit, &mut layers);
-    let floating_layer_open =
-        !layers.is_empty() || state.settings_open || state.inbox.open || state.commands.open;
-    let chrome = |el| {
-        let glass = material::glass(el, GlassSurface::Chrome, preferences);
-        if floating_layer_open {
-            // Leave Rune's limited backdrop slots available for the open overlay.
-            glass.backdrop_blur(0.0)
-        } else {
-            glass
-        }
-    };
+    // Keep the shell chrome's tint and rim without continuously blurring the backdrop.
+    let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 
     // Only the content changes identity on navigation. Keep the shell, toolbar and canvas in place.
-    let page_transition = if state.setup_gateway {
-        Transition::offset(0.0, 5.0)
+    let page_transition = if gateway_page {
+        let mut transition =
+            surface_transition(preferences.reduced_motion, Transition::offset(0.0, 5.0));
+        transition.springs.exit = Spring::NONE;
+        transition
+    } else if preferences.reduced_motion {
+        Transition::none()
     } else {
-        Transition::identity()
+        let mut transition = Transition::opacity();
+        transition.insertion.opacity = 0.88;
+        transition.springs(SpringPair::new(Spring::new(0.08, 0.0), Spring::NONE))
     };
-    let mut page_transition = surface_transition(preferences.reduced_motion, page_transition);
-    // Discard the old page immediately, including when its connection scope just changed.
-    page_transition.springs.exit = Spring::NONE;
     let screen = rune::col()
         .key(screen_key)
         .w_full()
@@ -1718,8 +1822,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         screen
     };
     let content = content.child(screen);
-    let mut main = rune::row().key("main-area").w_full().h_full().min_h(0.0);
-    if compact_rail {
+    let mut main = rune::row()
+        .key("main-area")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .on_layout_tx(State::track_inbox_dock_room);
+    if show_compact_rail {
         main = main.child(chrome(compact_icon_rail(
             state,
             &kit,
@@ -1728,23 +1837,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             preferences,
         )));
     }
-    main = main.child(content);
-    if !state.assistant.enabled
-        && state.connected()
-        && !state.setup_gateway
-        && !matches!(state.page, Page::Tools | Page::Workstation)
-        && cx
-            .layout_with("main-area", |rect| rect[2] >= 1120.0)
-            .unwrap_or(false)
-    {
-        main = main.child(context_rail(state, &kit, connection_tone));
-    }
+    let mut workspace_body = rune::row()
+        .key("workspace-body")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(content);
     match assistant_placement {
         crate::assistant::Placement::Docked => {
-            main = main.child(crate::assistant::dock(state, &kit, preferences));
+            workspace_body = workspace_body.child(crate::assistant::dock(state, &kit, preferences));
         }
         crate::assistant::Placement::Overlay => {
-            // Too narrow to share the window: float the dock over the right edge.
+            // Float the dock below the shell controls.
+            let header_bottom = workspace_header_bottom(cx);
             layers.push(
                 rune::row()
                     .key("assistant-overlay")
@@ -1753,9 +1859,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     } else {
                         Transition::identity()
                     })
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
+                    .pin(Some(0.0), Some(header_bottom), Some(0.0), Some(0.0))
                     .child(
                         rune::el()
                             .key("assistant-scrim")
@@ -1778,7 +1882,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         crate::assistant::Placement::Hidden => {}
     }
+    if inbox_docked {
+        workspace_body = workspace_body.child(crate::inbox::dock(state, cx, &kit, preferences));
+    }
+    let mut workspace_shell = rune::col()
+        .key("workspace-shell")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0);
+    if let Some(top_band) = route_tabs_band {
+        workspace_shell = workspace_shell.child(top_band);
+    }
+    workspace_shell = workspace_shell.child(workspace_body);
+    main = main.child(workspace_shell);
 
+    if state.connected() && state.page == Page::Brain {
+        crate::seed_wizard::view(state, cx, &kit, preferences, &mut layers);
+    }
     if state.settings_open {
         let width = cx
             .layout_size("main-area")
@@ -1790,19 +1911,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             width,
             crate::workstation_settings::page(state, cx, &kit),
             true,
-            |state: &mut State| state.settings_open = false,
+            |state: &mut State, _| state.close_workstation_settings(),
             preferences,
             &kit,
         ));
     }
 
     if !state.has_active_confirmation() {
-        crate::command_panel::view(state, &kit, preferences, compact_rail, &mut layers);
+        crate::command_panel::view(state, &kit, preferences, compact_shell, &mut layers);
     }
 
     if let Some(drawer) = crate::inbox::drawer(state, cx, &kit, preferences) {
         layers.push(drawer);
     }
+    views::workstation_backend_dialogs(state, cx, &kit, preferences, &mut layers);
 
     let mut split = SplitView::new(main)
         .toolbar(toolbar)
@@ -1827,16 +1949,32 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .a11y_hidden(),
     );
     let mut shell_kit = kit.clone();
-    shell_kit.c.bg_base = theme::hex(theme::BACKGROUND);
+    shell_kit.c.bg_base = rune::Color::TRANSPARENT;
+    shell_kit.c.bg_deep = rune::Color::TRANSPARENT;
     let base = split
         .build(&shell_kit)
         .key("app-shell")
         .child(toolbar_glass);
     let base = mark_fixture(state, &kit, base);
-    if let Some(mark) = crate::startup::rail_handoff(state, cx, preferences) {
-        layers.insert(0, mark);
-    }
-    rune_kit::root(base, layers).on_window_focus(State::log_window_focus)
+    let shell = rune_kit::root(base, layers).on_layout_tx(State::track_inbox_popout_room);
+    native_canvas(shell, cx, preferences)
+}
+
+fn native_canvas(content: El, cx: &Cx<State>, preferences: ViewPreferences) -> El {
+    let [width, height] = cx.layout_size("native-canvas").unwrap_or([1180.0, 780.0]);
+    rune::el()
+        .key("native-canvas")
+        .w_full()
+        .h_full()
+        .fill(theme::hex(theme::BACKGROUND))
+        .transition(Transition::none())
+        .child(crate::orbit::space_backdrop(
+            !preferences.reduced_motion,
+            width,
+            height,
+        ))
+        .child(content)
+        .on_window_focus(State::log_window_focus)
 }
 
 fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
@@ -1858,147 +1996,223 @@ fn mark_fixture(state: &State, kit: &rune_kit::Kit, view: El) -> El {
 
 fn workstation_toolbar(
     state: &State,
-    cx: &Cx<State>,
     kit: &rune_kit::Kit,
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
+    inbox_limits_assistant: bool,
+    show_status_controls: bool,
 ) -> Toolbar {
-    let show_assistant = state.assistant.enabled && state.connected() && !state.setup_gateway;
-    let bell_width = if state.inbox.unread() == 0 {
-        38.0
-    } else {
-        66.0
-    };
+    let show_assistant =
+        state.assistant.enabled && state.connected() && !state.showing_gateway_setup_page();
     let mut trailing = rune::row().gap(6.0).center_y();
     if show_assistant {
-        let toggle = crate::assistant::toggle(
-            assistant_placement != crate::assistant::Placement::Hidden,
-            kit,
-        )
-        .w(24.0);
-        trailing = trailing.child(material::glass_control(toggle, preferences));
+        let toggle = if inbox_limits_assistant {
+            let reason = "Close Inbox to show Assistant";
+            IconButton::new(&icons::ASSISTANT)
+                .variant(IconButtonVariant::Ghost)
+                .label(reason)
+                .help(reason)
+                .disabled(true)
+                .build(kit)
+                .key("assistant-toggle")
+        } else {
+            crate::assistant::toggle(
+                assistant_placement != crate::assistant::Placement::Hidden,
+                kit,
+            )
+        };
+        trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
-    if state.connected() {
-        // Leave room for the other controls and native window chrome in narrow bands.
-        let compact = cx.layout_size("toolbar").is_none_or(|size| size[0] < 420.0);
-        let width = if compact { 76.0 } else { 244.0 };
-        trailing = trailing.child(material::glass(
-            toolbar_telemetry(state, kit, compact).w(width),
-            GlassSurface::Control,
-            preferences,
-        ));
-    }
-    Toolbar::new()
-        .trailing(trailing.child(crate::inbox::toolbar_item(state, kit, preferences).w(bell_width)))
+    Toolbar::new().trailing(trailing.children(
+        show_status_controls.then(|| {
+            workstation_status_controls(state, kit, preferences, TelemetryDensity::Labeled)
+        }),
+    ))
 }
 
-fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, compact: bool) -> El {
-    let metrics = match &state.host_metrics {
-        Load::Ready(metrics) => Some(metrics),
-        _ => None,
-    };
-    let samples = [
-        (
-            "CPU",
-            &icons::CPU,
-            metrics.and_then(|value| value.cpu_percent),
-        ),
-        (
-            "MEM",
-            &icons::MEMORY,
-            metrics.and_then(|value| value.memory_percent),
-        ),
-        (
-            "DSK",
-            &icons::DISK,
-            metrics.and_then(|value| value.disk_percent),
-        ),
-    ]
-    .map(|(name, icon, sample)| {
-        (
-            name,
-            icon,
-            sample.filter(|value| (0.0..=100.0).contains(value)),
+#[derive(Clone, Copy)]
+enum TelemetryDensity {
+    Labeled,
+    Values,
+    Icons,
+}
+
+impl TelemetryDensity {
+    fn for_route_width(width: f32) -> Self {
+        // Account for the tab group and the widest Inbox badge.
+        if width >= 980.0 {
+            Self::Labeled
+        } else if width >= 812.0 {
+            Self::Values
+        } else {
+            Self::Icons
+        }
+    }
+}
+
+fn workstation_status_controls(
+    state: &State,
+    kit: &rune_kit::Kit,
+    preferences: ViewPreferences,
+    density: TelemetryDensity,
+) -> El {
+    let band = rune::row()
+        .key("workstation-status-controls")
+        .gap(6.0)
+        .center_y();
+    let telemetry = state.connected().then(|| {
+        material::glass(
+            toolbar_telemetry(state, kit, density),
+            GlassSurface::Control,
+            preferences,
         )
     });
+    let bell = state.inbox_available().then(|| {
+        let width = if state.inbox.unread() == 0 {
+            38.0
+        } else {
+            66.0
+        };
+        crate::inbox::bell(state, kit, preferences).w(width)
+    });
+    band.children(telemetry).children(bell)
+}
+
+fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, density: TelemetryDensity) -> El {
+    let readings = state.host_resource_readings();
+    let [cpu, memory, disk] = readings;
+    let samples = [
+        ("CPU", &icons::CPU, cpu),
+        ("MEM", &icons::MEMORY, memory),
+        ("DSK", &icons::DISK, disk),
+    ];
     let stale = state.host_metrics_error.is_some();
-    let percent =
-        |sample: Option<f64>| sample.map_or_else(|| "—".into(), |value| format!("{value:.0}%"));
-    let [cpu, memory, disk] = samples.map(|(_, _, sample)| percent(sample));
     let freshness = if stale { ", stale" } else { "" };
-    let description =
-        format!("Gateway telemetry, CPU {cpu}, memory {memory}, disk {disk}{freshness}");
+    let description = format!(
+        "Gateway telemetry, CPU {}, memory {}, disk {}{freshness}",
+        cpu.percentage(),
+        memory.percentage(),
+        disk.percentage()
+    );
     let help = state.host_metrics_stale_notice().map_or_else(
         || description.clone(),
         |notice| format!("{description}. {notice}"),
     );
-    let ink = |sample| {
-        theme::hex(match sample {
-            Some(_) if stale => theme::TEXT_MUTED,
-            Some(value) if value >= 95.0 => theme::STATUS_ERR,
-            Some(value) if value >= 85.0 => theme::STATUS_WARN,
-            Some(_) => theme::TEXT_PRIMARY,
-            None => theme::TEXT_MUTED,
-        })
+    let (width, padding, gap) = match density {
+        TelemetryDensity::Labeled => (244.0, 8.0, 9.0),
+        TelemetryDensity::Values => (164.0, 8.0, 7.0),
+        TelemetryDensity::Icons => (60.0, 7.0, 5.0),
     };
-    let badge = |key, icon, label: String, sample| {
-        rune::row()
-            .key(key)
-            .gap(4.0)
-            .center_y()
-            .a11y_hidden()
-            .child(rune::icon(icon, 12.0).color(ink(sample)))
+    rune::row()
+        .key("toolbar-telemetry")
+        .label(description)
+        .description(crate::workstation_dashboard::host_pressure_description(
+            readings,
+        ))
+        .help(help)
+        .role("group")
+        .w(width)
+        .h(28.0)
+        .px(padding)
+        .gap(gap)
+        .center_y()
+        .motion(Spring::NONE)
+        .radius(999.0)
+        .children(samples.into_iter().map(|(key, icon, reading)| {
+            let label = match density {
+                TelemetryDensity::Labeled => Some(format!("{key} {}", reading.percentage())),
+                TelemetryDensity::Values => Some(reading.percentage()),
+                TelemetryDensity::Icons => None,
+            };
+            let color = reading.color();
+            rune::row()
+                .key(key)
+                .gap(4.0)
+                .center_y()
+                .a11y_hidden()
+                .child(rune::icon(icon, 12.0).color(color))
+                .children(label.map(|label| {
+                    rune::text(label)
+                        .key(format!("{key}-value"))
+                        .font(kit.ty.small_medium)
+                        .color(color)
+                }))
+        }))
+}
+
+fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
+    let mut pill = rune::row()
+        .key("floating-route-tabs")
+        .role("navigation")
+        .label("Primary destinations")
+        .px(4.0)
+        .py(3.0)
+        .gap(2.0)
+        .center_y()
+        .radius(12.0);
+
+    for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
+        let label = page.title();
+        let active = state.page == page;
+        let tab = rune::row()
+            .key(format!("top-tab-{}", page.key()))
+            .focus_return(format!("nav-{}", page.key()))
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .focus_selected(active)
+            .focus_ring(2.0, 2.0, kit.c.border_focus)
+            .px(10.0)
+            .py(5.0)
+            .radius(8.0)
+            .center()
+            .fill(if active {
+                theme::hex(theme::MOLTEN_SELECTION)
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover(if active {
+                theme::hex(theme::MOLTEN_SELECTION)
+            } else {
+                kit.c.layer_02
+            })
+            .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
+            .on_key(move |state: &mut State, event, tx| {
+                let activate =
+                    event.key == Key::Enter || matches!(&event.key, Key::Text(text) if text == " ");
+                if activate && event.mods == rune::Mods::default() {
+                    if !tx.key_repeat() {
+                        state.navigate_destination(page, tx);
+                    }
+                    return true;
+                }
+                false
+            })
             .child(
                 rune::text(label)
                     .font(kit.ty.small_medium)
-                    .color(ink(sample)),
-            )
-    };
-    let mut strip = rune::row()
-        .key("toolbar-telemetry")
-        .label(description)
-        .help(help)
-        .role("group")
-        .h(28.0)
-        .px(8.0)
-        .gap(9.0)
-        .center_y()
-        .radius(999.0);
-    if compact {
-        let busiest = samples
-            .iter()
-            .filter_map(|(_, icon, sample)| sample.map(|value| (*icon, value)))
-            .max_by(|(_, left), (_, right)| left.total_cmp(right));
-        let (icon, sample) = busiest.map_or((&icons::WORKSTATION, None), |(icon, value)| {
-            (icon, Some(value))
-        });
-        strip.child(badge("telemetry-summary", icon, percent(sample), sample))
-    } else {
-        for (name, icon, sample) in samples {
-            strip = strip.child(badge(
-                name,
-                icon,
-                format!("{name} {}", percent(sample)),
-                sample,
-            ));
-        }
-        strip
+                    .color(if active {
+                        theme::hex(theme::MOLTEN_ACCENT)
+                    } else {
+                        kit.c.text_muted
+                    })
+                    .a11y_hidden(),
+            );
+        pill = pill.child(tab);
     }
+
+    material::glass(pill, GlassSurface::Control, preferences)
 }
 
-fn workstation_home(
-    state: &State,
-    mark_height: f32,
-    preferences: ViewPreferences,
-    kit: &rune_kit::Kit,
-) -> El {
-    let selected = !state.setup_gateway
+fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El {
+    let selected = !state.showing_gateway_setup_page()
         && (!state.connected()
             || matches!(
                 state.page,
                 Page::Workstation | Page::Profile | Page::Workspaces
             ));
-    let go_home = |state: &mut State| state.navigate(Page::Workstation);
+    let go_home =
+        |state: &mut State, tx: &mut Tx| state.navigate_destination(Page::Workstation, tx);
     rune::row()
         .key("nav-workstation")
         .role("button")
@@ -2017,14 +2231,14 @@ fn workstation_home(
             rune::Color::TRANSPARENT
         })
         .hover(kit.c.pressed)
-        .child(crate::startup::rail_mark(state, mark_height, preferences).a11y_hidden())
-        .on_press(go_home)
+        .child(crate::startup::rail_mark(mark_height).a11y_hidden())
+        .on_press_tx(go_home)
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != rune::Mods::default() {
                 return false;
             }
             if !tx.key_repeat() {
-                go_home(state);
+                go_home(state, tx);
             }
             true
         })
@@ -2065,7 +2279,7 @@ fn compact_icon_rail(
         .px(6.0)
         .gap(6.0)
         .items_center()
-        .child(workstation_home(state, 28.0, preferences, kit))
+        .child(workstation_home(state, 28.0, kit))
         .child(
             rune::col()
                 .py(4.0)
@@ -2078,133 +2292,40 @@ fn compact_icon_rail(
                 nav_icon(
                     page.icon(),
                     page.title(),
-                    !state.setup_gateway && state.page == page,
+                    !state.showing_gateway_setup_page() && state.page == page,
                 )
-                .on_press(move |state: &mut State| state.navigate(page))
-                .key(format!("nav-{}", page.key())),
+                .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
+                .shortcut_hint(page.shortcut_hint())
+                .key(format!("nav-{}", page.key()))
+                .focus_return(format!("top-tab-{}", page.key())),
             );
         }
     } else {
         rail = rail.child(
-            nav_icon(&icons::KEY, "Setup Gateway", state.setup_gateway)
-                .on_press(State::open_connection_settings)
-                .key("nav-setup"),
+            nav_icon(
+                &icons::SERVER,
+                "Workstation Setup",
+                state.showing_gateway_setup_page(),
+            )
+            .on_press_tx(State::open_workstation_setup)
+            .key("nav-setup"),
         );
     }
     rail.child(rune::spacer()).child(
-        nav_icon(&icons::WORKSTATION, "Settings", state.settings_open)
-            .on_press(|state: &mut State| state.settings_open = true)
+        nav_icon(&icons::SETTINGS, "Settings", state.settings_open)
+            .on_press(State::open_workstation_settings)
             .key("open-workstation-settings"),
     )
-}
-
-fn context_rail(state: &State, kit: &rune_kit::Kit, connection_tone: StatusTone) -> El {
-    let page = state.page;
-    let scope = if page.is_backend() {
-        "Shared backend resources"
-    } else {
-        "Registered workstation activity"
-    };
-    let working = sidebar_row_status(state, page).is_some();
-    let mut activity = rune::col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            rune::text("ACTIVITY")
-                .font(kit.ty.text_xsmall_medium)
-                .color(kit.c.text_faint),
-        )
-        .child(ui_components::status_pill(
-            if working { "Working" } else { "Ready" },
-            None,
-            if working {
-                StatusTone::Accent
-            } else {
-                connection_tone
-            },
-            kit,
-        ));
-    if let Some(count) = sidebar_row_badge(state, page) {
-        let count_num = count.parse::<usize>().unwrap_or(0);
-        let records = if page == Page::Jobs {
-            if count_num == 1 {
-                "1 job in progress".to_owned()
-            } else {
-                format!("{count} jobs in progress")
-            }
-        } else if count_num == 1 {
-            "1 visible record".to_owned()
-        } else {
-            format!("{count} visible records")
-        };
-        activity = activity.child(
-            rune::text(records)
-                .font(kit.ty.small)
-                .color(kit.c.text_muted),
-        );
-    }
-    rune::col()
-        .key("context-rail")
-        .w(236.0)
-        .h_full()
-        .px(14.0)
-        .py(18.0)
-        .gap(18.0)
-        .fill(theme::hex(theme::SURFACE))
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-        .child(
-            rune::col()
-                .w_full()
-                .gap(9.0)
-                .child(
-                    rune::text("OVERVIEW")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(kit.c.text_faint),
-                )
-                .child(
-                    rune::text(page.title())
-                        .font(kit.ty.body_medium)
-                        .color(kit.c.text_base)
-                        .wrap(),
-                )
-                .child(
-                    rune::text(page.summary_hint())
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .child(
-            rune::col()
-                .w_full()
-                .pt(14.0)
-                .gap(8.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
-                .child(
-                    rune::text("SCOPE")
-                        .font(kit.ty.text_xsmall_medium)
-                        .color(kit.c.text_faint),
-                )
-                .child(
-                    rune::text(scope)
-                        .font(kit.ty.small)
-                        .color(kit.c.text_muted)
-                        .wrap(),
-                ),
-        )
-        .child(
-            activity
-                .pt(14.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE)),
-        )
 }
 
 fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
     let busy = match page {
         Page::Seed => state.maintenance.busy(),
-        Page::Atlas => state.cycles.busy(),
         Page::Brain => state.brain.in_flight,
-        Page::Tools => state.backend.busy(),
+        Page::Tools => state.backend.in_flight(ReadKind::Tools),
+        Page::Vault => {
+            state.backend.in_flight(ReadKind::Profile) || state.configuration.request.is_some()
+        }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
         Page::Profile | Page::Workstation | Page::Workspaces => false,
@@ -2223,12 +2344,6 @@ pub(crate) fn sidebar_row_badge(state: &State, page: Page) -> Option<String> {
             .in_progress_count()
             .filter(|&count| count > 0)
             .map(|count| count.to_string()),
-        Page::Atlas => match &state.cycles.history {
-            Load::Ready(history) if !history.rows.is_empty() => {
-                Some(history.rows.len().to_string())
-            }
-            _ => None,
-        },
         _ => None,
     }
 }

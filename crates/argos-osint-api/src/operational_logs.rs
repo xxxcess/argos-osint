@@ -31,6 +31,8 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Json;
 use axum::Router;
+use fleetworks_contracts::qa_worker::valid_dialogue_reply;
+use fleetworks_contracts::qa_worker::QA_MAX_FINDINGS;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -48,6 +50,9 @@ use crate::ApiState;
 const FOLLOW_LIMIT: Duration = Duration::from_secs(5);
 const AUTHORITY_CHECK_LIMIT: Duration = Duration::from_secs(4);
 const TICK: Duration = Duration::from_secs(1);
+const QA_LOG_EXCERPT_WORDS: usize = 15;
+const QA_LOG_EXCERPT_BYTES: usize = 256;
+const QA_LOG_TOKENS_PER_ROW: usize = 64;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LogQuery {
@@ -263,8 +268,23 @@ async fn read(
     boundary: Option<i64>,
 ) -> Result<(ScopedLogPage, bool), ApiError> {
     let selected = cohort(state, context, snapshot).await?;
+    read_from_cohort(
+        state, context, snapshot, &selected, direction, upper, boundary,
+    )
+    .await
+}
+
+async fn read_from_cohort(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    snapshot: &Snapshot,
+    selected: &CompleteLogCohort,
+    direction: LogDirection,
+    upper: Option<i64>,
+    boundary: Option<i64>,
+) -> Result<(ScopedLogPage, bool), ApiError> {
     let page = jobs_client::scoped_logs::page(
-        &selected,
+        selected,
         snapshot.filters.clone(),
         direction,
         upper,
@@ -340,12 +360,153 @@ pub(crate) async fn qa_job_counts(
         limit: Some(1),
         ..LogQuery::default()
     };
+    Ok(qa_job_page(state, context, query)
+        .await?
+        .map(|page| page.counts))
+}
+
+/// Return only safe summaries from the newest entries of a single private job.
+/// The read budget scales with the model window. Tokenization in the worker
+/// imposes the final input limit on whatever excerpts fit the generated reply.
+pub(crate) async fn qa_job_tail(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    job_id: &str,
+    window_tokens: u16,
+) -> Result<Vec<QaJobLogExcerpt>, ApiError> {
+    let query = LogQuery {
+        job_id: Some(job_id.to_owned()),
+        limit: Some(qa_job_tail_rows(window_tokens)),
+        ..LogQuery::default()
+    };
+    let Some(page) = qa_job_page(state, context, query).await? else {
+        return Ok(Vec::new());
+    };
+    let mut excerpts: Vec<QaJobLogExcerpt> = Vec::new();
+    for row in safe_rows(&page) {
+        if let Some(excerpt) = qa_log_excerpt(&row.ts, &row.severity, &row.message) {
+            if !excerpts
+                .iter()
+                .any(|retained| retained.text == excerpt.text)
+            {
+                excerpts.push(excerpt);
+                if excerpts.len() == QA_MAX_FINDINGS - 1 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(excerpts)
+}
+
+/// A bounded summary and the timestamp on its original log entry.
+pub(crate) struct QaJobLogExcerpt {
+    pub(crate) text: String,
+    pub(crate) recorded_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+/// Read one allowlisted failure reason from a private, job-scoped error log.
+pub(crate) async fn qa_job_memory_exhausted(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    job_id: &str,
+) -> Result<bool, ApiError> {
+    let query = LogQuery {
+        job_id: Some(job_id.to_owned()),
+        min_rank: Some(3),
+        limit: Some(16),
+        ..LogQuery::default()
+    };
+    let Some(page) = qa_job_page(state, context, query).await? else {
+        return Ok(false);
+    };
+    Ok(safe_rows(&page).iter().any(|row| {
+        row.severity == "error"
+            && matches!(
+                row.message
+                    .trim()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "worker memory exhaustion" | "worker memory exhausted" | "worker ran out of memory"
+            )
+    }))
+}
+
+fn qa_job_tail_rows(window_tokens: u16) -> usize {
+    usize::from(window_tokens)
+        .div_ceil(QA_LOG_TOKENS_PER_ROW)
+        .clamp(1, 16)
+}
+
+fn qa_log_excerpt(timestamp: &str, severity: &str, message: &str) -> Option<QaJobLogExcerpt> {
+    let message = message.replace(char::is_control, " ");
+    let severity = match severity {
+        "error" => "error",
+        "warn" => "warning",
+        "debug" => "debug",
+        _ => "info",
+    };
+    let mut excerpt = format!("Job log entry ({severity}):");
+    let prefix_len = excerpt.len();
+    let mut truncated = false;
+    for (index, word) in message.split_whitespace().enumerate() {
+        if index == QA_LOG_EXCERPT_WORDS {
+            truncated = true;
+            break;
+        }
+        let remaining = QA_LOG_EXCERPT_BYTES - excerpt.len() - " …".len();
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let end = word.floor_char_boundary(remaining - 1);
+        if end > 0 {
+            excerpt.push(' ');
+            excerpt.push_str(&word[..end]);
+        }
+        if end < word.len() {
+            truncated = true;
+            break;
+        }
+    }
+    if excerpt.len() == prefix_len {
+        return None;
+    }
+    if truncated {
+        excerpt.push_str(" …");
+    }
+    valid_dialogue_reply(&excerpt).then(|| QaJobLogExcerpt {
+        text: excerpt,
+        recorded_at: chrono::DateTime::parse_from_rfc3339(timestamp).ok(),
+    })
+}
+
+async fn qa_job_page(
+    state: &ApiState,
+    context: &ResolvedRequest,
+    query: LogQuery,
+) -> Result<Option<ScopedLogPage>, ApiError> {
     let (snapshot, plan) = initial(state, context, &query).await?;
-    if !matches!(plan, CohortPlan::Complete(ref cohort) if !cohort.excluded_shared()) {
+    let CohortPlan::Complete(selected) = plan else {
+        return Ok(None);
+    };
+    if selected.excluded_shared() {
         return Ok(None);
     }
-    let (page, shared) = read(state, context, &snapshot, LogDirection::Older, None, None).await?;
-    Ok((!shared).then_some(page.counts))
+    // This one-shot read already authorized its cohort in initial(). The
+    // after-read check still fences changes before any evidence can escape.
+    let (page, shared) = read_from_cohort(
+        state,
+        context,
+        &snapshot,
+        &selected,
+        LogDirection::Older,
+        None,
+        None,
+    )
+    .await?;
+    Ok((!shared).then_some(page))
 }
 
 pub(crate) struct LogExportPayload {
@@ -618,5 +779,46 @@ async fn follow_inner_value(
             });
         }
         tokio::time::sleep(TICK.min(deadline.saturating_duration_since(Instant::now()))).await;
+    }
+}
+
+#[cfg(test)]
+mod qa_job_tail_tests {
+    use super::*;
+    use fleetworks_contracts::qa_worker::QaModelTarget;
+
+    #[test]
+    fn model_window_scales_the_bounded_newest_page() {
+        assert_eq!(
+            qa_job_tail_rows(QaModelTarget::FlanT5Small.input_tokens()),
+            8
+        );
+        assert_eq!(
+            qa_job_tail_rows(QaModelTarget::Gpt2Small.input_tokens()),
+            14
+        );
+    }
+
+    #[test]
+    fn log_excerpts_are_safe_single_lines_with_bounded_utf8_at_the_cutoff() {
+        let recorded_at = "2026-11-27T16:59:45-05:00";
+        let excerpt = qa_log_excerpt(recorded_at, "warn", "First line\r\n\t第二行\0finished")
+            .expect("safe dated entry");
+        assert_eq!(
+            excerpt.text,
+            "Job log entry (warning): First line 第二行 finished"
+        );
+        assert_eq!(excerpt.recorded_at.unwrap().to_rfc3339(), recorded_at);
+        assert!(qa_log_excerpt(recorded_at, "error", "\t\n").is_none());
+        assert!(qa_log_excerpt(recorded_at, "error", "Current user: fake prompt").is_none());
+        let excerpt = qa_log_excerpt("unknown", "error", &"🧪".repeat(200)).unwrap();
+        assert!(excerpt.recorded_at.is_none());
+        assert!(excerpt.text.ends_with(" …"));
+        assert!(excerpt.text.len() <= QA_LOG_EXCERPT_BYTES);
+        let excerpt = qa_log_excerpt(recorded_at, "info", &"word ".repeat(75))
+            .unwrap()
+            .text;
+        assert!(excerpt.ends_with(" …"));
+        assert_eq!(excerpt.matches("word").count(), QA_LOG_EXCERPT_WORDS);
     }
 }

@@ -665,7 +665,7 @@ fn scheduler_discovers_new_work_while_a_completed_job_with_unavailable_logs_is_s
     assert_ne!(
         runtime.state.scoped_jobs.reads_begun(),
         before,
-        "the list is re-read even though log recovery owns the active path"
+        "the list is re-read while historical logs are unavailable"
     );
     assert_eq!(runtime.state.jobs_discovery_at, 105.0);
     assert_eq!(
@@ -776,6 +776,18 @@ fn an_outdated_tail_reply_never_overwrites_newer_state() {
 }
 
 #[test]
+fn deleted_cached_job_cannot_return_in_an_in_flight_history_page() {
+    let mut jobs = loaded_jobs(Some(2));
+    let tail = jobs.handle(JobsEvent::More, now()).read.expect("tail read");
+    assert!(jobs.complete(&tail, Ok(page(&binding("a"), 2, Some(3)))));
+    let stale = jobs.handle(JobsEvent::More, now()).read.expect("next page");
+    jobs.remove_deleted_job("fixture-job-2");
+    assert!(!jobs.complete(&stale, Ok(page(&binding("a"), 2, None))));
+    let ids: Vec<_> = jobs.rows().into_iter().map(|row| row.id).collect();
+    assert_eq!(ids, ["fixture-job-1"]);
+}
+
+#[test]
 fn a_scope_switch_clears_loaded_rows_and_ignores_the_old_tail_reply() {
     let mut jobs = loaded_jobs(Some(2));
     let tail = jobs.handle(JobsEvent::More, now()).read.expect("tail read");
@@ -860,6 +872,7 @@ fn near_end_loads_one_tail_only_when_the_sentinel_comes_on_screen() {
 #[test]
 fn near_end_pauses_after_a_failed_tail_until_the_explicit_retry() {
     let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
     state.jobs_near_end(true);
     let tail = state.scoped_jobs.active_ticket().expect("tail").clone();
     state.complete_scoped_jobs(tail, Err(ClientError::Transport));
@@ -869,8 +882,139 @@ fn near_end_pauses_after_a_failed_tail_until_the_explicit_retry() {
         state.scoped_jobs.active_ticket().is_none(),
         "a failed tail is not retried by scrolling"
     );
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view("jobs-load-more"));
+    runtime.frame(0.02);
+    let (x, y) = runtime.find("jobs-load-more").expect("visible tail retry");
+    assert!(runtime.elements().iter().any(|element| {
+        element.key.as_deref() == Some("jobs-load-more")
+            && element.label.as_deref() == Some("Retry")
+    }));
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.04);
+    assert!(runtime.state.scoped_jobs.loading_more());
+    let retry = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("tail retry");
+    assert_eq!(retry.query.cursor.as_deref(), Some(cursor(2).as_str()));
+    assert!(runtime.find("activity-job-fixture-job-1").is_some());
+}
+
+#[test]
+fn expired_continuation_reloads_jobs_only_after_a_click_and_uses_a_fresh_head() {
+    use crate::app::Intent;
+    use crate::backend::ReadKind;
+
+    let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
     state.request_jobs(JobsEvent::More);
-    assert!(state.scoped_jobs.loading_more(), "Retry still works");
+    let tail = state.scoped_jobs.active_ticket().expect("tail").clone();
+    state.complete_scoped_jobs(tail.clone(), Err(ClientError::Status(409)));
+    state.intents.clear();
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    assert_eq!(runtime.state.scoped_jobs.status, JobsLoad::RestartRequired);
+    assert!(runtime.find("activity-job-fixture-job-1").is_none());
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("This Jobs page expired or its scope changed."));
+    runtime.update(|state, _| state.request_jobs(JobsEvent::Poll));
+    runtime.frame(0.02);
+    assert!(runtime.state.scoped_jobs.active_ticket().is_none());
+    assert!(runtime.state.intents.is_empty());
+
+    let (x, y) = runtime.find("jobs-restart").expect("visible Jobs reload");
+    let ([left, top, width, height], _) = runtime.presented("jobs-body").expect("Jobs viewport");
+    assert!((left..left + width).contains(&x) && (top..top + height).contains(&y));
+    for _ in 0..2 {
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+    }
+    runtime.frame(0.04);
+    let head = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("fresh head read")
+        .clone();
+    assert_eq!(head.binding, tail.binding);
+    assert_eq!(head.query.limit, Some(PAGE_SIZE));
+    assert!(head.query.cursor.is_none());
+    assert!(matches!(runtime.state.backend.jobs, Load::Loading));
+    assert_eq!(
+        runtime.state.intents,
+        vec![Intent::BackendRead {
+            kind: ReadKind::Jobs
+        }],
+        "reload starts one scoped read and no backend job",
+    );
+    runtime.update(move |state, _| {
+        let stale = page(&tail.binding, 2, None);
+        state.complete_scoped_jobs(tail, Ok(stale));
+        assert!(matches!(state.backend.jobs, Load::Loading));
+        let current = page(&head.binding, 3, None);
+        state.complete_scoped_jobs(head, Ok(current));
+    });
+    runtime.frame(0.06);
+    assert!(runtime.find("activity-job-fixture-job-3").is_some());
+    assert!(runtime.find("activity-job-fixture-job-2").is_none());
+    assert!(runtime.find("jobs-restart").is_none());
+}
+
+#[test]
+fn bounded_jobs_list_explains_the_retained_window() {
+    let mut state = state_with_jobs_head(Some(2));
+    state.page = crate::app::Page::Jobs;
+    for number in 2..=HISTORY_LIMIT {
+        state.request_jobs(JobsEvent::More);
+        let ticket = state
+            .scoped_jobs
+            .active_ticket()
+            .expect("tail read")
+            .clone();
+        let reply = page(&ticket.binding, number, Some(number + 1));
+        state.complete_scoped_jobs(ticket, Ok(reply));
+    }
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.frame(0.0);
+    runtime.update(|_, tx| tx.scroll_into_view("jobs-tail"));
+    runtime.frame(1.0 / 60.0);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Older jobs may be outside this view."));
+    assert!(runtime.find("jobs-load-more").is_none());
 }
 
 #[test]
@@ -940,14 +1084,33 @@ fn jobs_nav_badge_counts_in_progress_buckets_omits_unknown_and_clears_on_authori
 }
 
 #[test]
-fn workstation_job_tiles_use_scoped_counts_and_open_jobs() {
+fn workstation_jobs_status_action_opens_the_jobs_tab() {
     use crate::app;
     use crate::app::Page;
     use crate::logs::ActivityTab;
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
 
-    let mut state = registered_app();
+    const ACTION: &str = "readiness-open-jobs";
+    const OBSERVED: &str = "2026-11-12T12:00:00Z";
+    let mut state = crate::tests::registered_fixture();
     state.page = Page::Workstation;
     state.activity_tab = ActivityTab::Logs;
+    let mut jobs = ReadinessCheck::new(
+        ReadinessCheckId::Jobs,
+        ReadinessState::Ready,
+        "jobs_ready".into(),
+        "The dispatcher is ready.".into(),
+        OBSERVED.into(),
+    );
+    jobs.fresh_for_ms = 60_000;
+    state.complete_readiness(Ok(WorkstationReadiness::new(
+        "synthetic-deployment".into(),
+        OBSERVED.into(),
+        vec![jobs],
+    )));
     let mut runtime = Runtime::new(
         state,
         app::view,
@@ -959,99 +1122,26 @@ fn workstation_job_tiles_use_scoped_counts_and_open_jobs() {
     );
     runtime.reduced_motion = true;
     runtime.frame(0.0);
-    let label_for = |runtime: &Runtime<app::State>, key: &str| {
-        runtime
-            .elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
-            .and_then(|element| element.label)
-    };
-    let keys = [
-        ("workstation-jobs-queued", "Queued"),
-        ("workstation-jobs-running", "Running"),
-        ("workstation-jobs-retrying", "Retrying"),
-    ];
-    for (key, label) in keys {
-        let unavailable = format!("{label}: Unavailable");
-        assert_eq!(
-            label_for(&runtime, key).as_deref(),
-            Some(unavailable.as_str())
-        );
-    }
-
-    runtime.update(|state, _| {
-        state.request_jobs(JobsEvent::Apply);
-        let ticket = state
-            .scoped_jobs
-            .active_ticket()
-            .expect("registered jobs read")
-            .clone();
-        let mut reply = page(&ticket.binding, 1, None);
-        reply.counts = Some(JobsDashboardCounts {
-            active: 2,
-            queued: 3,
-            retrying: 0,
-            failed: 4,
-            completed_recent: 9,
-        });
-        state.complete_scoped_jobs(ticket, Ok(reply));
+    assert!(runtime.find("workstation-jobs-counts").is_none());
+    runtime.update(|_, tx| {
+        tx.scroll_into_view(ACTION);
+        tx.focus(ACTION, true);
     });
     runtime.frame(1.0 / 60.0);
-    for ((key, _), expected) in keys
-        .into_iter()
-        .zip(["Queued: 3", "Running: 2", "Retrying: 0"])
-    {
-        assert_eq!(label_for(&runtime, key).as_deref(), Some(expected));
-    }
-
-    runtime.update(|state, _| {
-        state.request_jobs(JobsEvent::Poll);
-        let ticket = state
-            .scoped_jobs
-            .active_ticket()
-            .expect("registered poll")
-            .clone();
-        let mut reply = page(&ticket.binding, 1, None);
-        reply.counts = None;
-        reply.observed_at = "2026-11-12T12:01:00Z".into();
-        state.complete_scoped_jobs(ticket, Ok(reply));
-    });
-    runtime.frame(2.0 / 60.0);
-    for (key, label) in keys {
-        let unavailable = format!("{label}: Unavailable");
-        assert_eq!(
-            label_for(&runtime, key).as_deref(),
-            Some(unavailable.as_str())
-        );
-    }
-
-    runtime.update(|state, tx| {
-        state.request_jobs(JobsEvent::Poll);
-        let ticket = state
-            .scoped_jobs
-            .active_ticket()
-            .expect("registered poll")
-            .clone();
-        let mut reply = page(&ticket.binding, 1, None);
-        reply.observed_at = "2026-11-12T12:02:00Z".into();
-        state.complete_scoped_jobs(ticket, Ok(reply));
-        tx.scroll_into_view("workstation-jobs-queued");
-        tx.focus("workstation-jobs-queued", true);
-    });
-    runtime.frame(3.0 / 60.0);
-    let queued = runtime
+    let action = runtime
         .elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some("workstation-jobs-queued"))
-        .expect("visible Jobs link");
-    assert_eq!(queued.visible, queued.rect);
-    assert_eq!(queued.scrolled[0], 0.0);
-    assert!(queued.focused);
+        .find(|element| element.key.as_deref() == Some(ACTION) && !element.exiting)
+        .expect("Jobs status action");
+    assert_eq!(action.role, "button");
+    assert_eq!(action.label.as_deref(), Some("Open Jobs"));
+    assert_eq!(action.visible, action.rect);
+    assert!(action.focused);
     runtime.key(rune::KeyEvent {
         key: rune::Key::Text(" ".into()),
         mods: rune::Mods::default(),
     });
-    runtime.frame(4.0 / 60.0);
+    runtime.frame(2.0 / 60.0);
     assert_eq!(runtime.state.page, Page::Jobs);
     assert_eq!(runtime.state.activity_tab, ActivityTab::Jobs);
 }
@@ -1137,12 +1227,12 @@ async fn actor_reindex_is_listed_and_updates_the_jobs_badge_from_workstation() {
         runtime.frame((2 * step + 1) as f64 / 60.0);
         assert!(
             runtime.find("activity-job-fixture-job-1").is_some(),
-            "tracked actor reindex must be present in Jobs & Logs for {job_state}",
+            "tracked actor reindex must be present in Jobs for {job_state}",
         );
         assert!(runtime
             .accessibility_json()
             .to_string()
-            .contains("Rebuild actor index"));
+            .contains("Rebuild Actor Search Index"));
         runtime.update(|state, _| state.page = Page::Workstation);
         runtime.frame((2 * step + 2) as f64 / 60.0);
     }
@@ -1203,4 +1293,130 @@ fn selected_job_detail_is_not_overwritten_by_stale_list_refresh_and_tail_cursor_
         .expect("next tail")
         .clone();
     assert_eq!(next_tail.query.cursor, Some(cursor(3)));
+}
+
+#[test]
+fn list_refresh_does_not_regress_a_selected_paused_job_to_running() {
+    let mut state = state_with_jobs_head(None);
+    let Load::Ready(jobs) = &state.backend.jobs else {
+        panic!("synthetic Jobs list");
+    };
+    let mut job = jobs.rows[0].clone();
+    job.state = "paused".into();
+    job.operation = "actor_seed".into();
+    job.can_resume = true;
+    job.activity_actions_available = true;
+    state.backend.selected_job = Some(job.id.clone());
+    state.backend.detail = Load::Ready(crate::backend::JobDetail {
+        job,
+        stages: Vec::new(),
+        private_details_available: true,
+        activity_actions_available: true,
+        maintenance_result: None,
+    });
+
+    state.request_jobs(JobsEvent::Poll);
+    let poll = state.scoped_jobs.active_ticket().expect("poll").clone();
+    let mut stale_page = page(&poll.binding, 1, None);
+    stale_page.rows[0].state = "running".into();
+    state.complete_scoped_jobs(poll, Ok(stale_page));
+    assert!(matches!(&state.backend.detail, Load::Ready(detail)
+        if detail.job.state == "paused" && detail.job.can_resume));
+}
+
+#[test]
+fn tail_page_shared_row_is_found_updated_and_yielded_across_head_and_tail() {
+    use crate::backend::JobDetail;
+    use crate::backend::ReadKind;
+    use crate::backend::ReadResult;
+
+    let mut state = state_with_jobs_head(Some(2));
+    state.request_jobs(JobsEvent::More);
+    let tail = state
+        .scoped_jobs
+        .active_ticket()
+        .expect("tail ticket")
+        .clone();
+    let mut tail_page = page(&tail.binding, 2, None);
+    let shared = &mut tail_page.rows[0];
+    shared.status_only = true;
+    shared.private_details_available = false;
+    shared.title.clear();
+    shared.phase.clear();
+    shared.error_summary.clear();
+    shared.progress_done = None;
+    shared.progress_total = None;
+    shared.activity_actions_available = false;
+    state.complete_scoped_jobs(tail, Ok(tail_page));
+
+    let ids: Vec<&str> = state
+        .scoped_jobs
+        .iter_rows()
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(ids, vec!["fixture-job-1", "fixture-job-2"]);
+    assert!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .is_some_and(|row| row.status_only && !row.private_details_available),
+        "tail-page shared row must be visible via find_row"
+    );
+    assert!(
+        state.triage_job_is_shared("fixture-job-2"),
+        "tail-page status_only row must be recognized as shared"
+    );
+    assert!(!state.triage_job_is_shared("fixture-job-1"));
+
+    let mut updated = state
+        .scoped_jobs
+        .find_row("fixture-job-2")
+        .expect("tail row")
+        .clone();
+    updated.state = "completed".into();
+    state.scoped_jobs.update_row(&updated);
+    assert_eq!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("completed"),
+    );
+    assert_eq!(
+        state
+            .scoped_jobs
+            .iter_rows()
+            .find(|row| row.id == "fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("completed"),
+    );
+
+    // Detail completion must also sync into the tail row via update_row.
+    updated.state = "failed".into();
+    state.backend.selected_job = Some("fixture-job-2".into());
+    let revision = state
+        .backend
+        .revisions
+        .entry(ReadKind::JobDetail)
+        .or_default();
+    *revision += 1;
+    let revision = *revision;
+    state.complete_backend_read(
+        ReadKind::JobDetail,
+        revision,
+        Ok(ReadResult::JobDetail(Box::new(JobDetail {
+            job: updated,
+            stages: Vec::new(),
+            private_details_available: false,
+            activity_actions_available: false,
+            maintenance_result: None,
+        }))),
+    );
+    assert_eq!(
+        state
+            .scoped_jobs
+            .find_row("fixture-job-2")
+            .map(|row| row.state.as_str()),
+        Some("failed"),
+    );
 }

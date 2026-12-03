@@ -225,7 +225,7 @@ async fn actual_admission_pins_bytes_survives_expiry_and_replays_original_receip
 }
 
 #[tokio::test]
-async fn different_nodes_share_one_resource_job_with_request_associations_and_busy_conflicts() {
+async fn active_actor_seed_rejects_new_requests_even_for_the_same_dataset() {
     let Some(server) = Server::start() else {
         return;
     };
@@ -247,22 +247,27 @@ async fn different_nodes_share_one_resource_job_with_request_associations_and_bu
     let one = admit(&repo, &first, &origin(&first, "seed-one"), &one)
         .await
         .expect("first admission");
+    assert!(!one.reused);
     let two =
         MaintenanceRequest::for_seed("seed-two".into(), MutationContext::new(&second), dataset)
             .expect("second request");
-    let two = admit(&repo, &second, &origin(&second, "seed-two"), &two)
-        .await
-        .expect("same resource association");
-    assert_eq!(one.job_id, two.job_id);
-    assert!(two.reused);
+    let two = admit(&repo, &second, &origin(&second, "seed-two"), &two).await;
+    assert!(matches!(two, Err(tx::TxError::Abort(code)) if code == "setup:resource_busy"));
+    assert_eq!(
+        setup_jobs::active_actor_seed_state(&repo)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("queued")
+    );
     let mut rows=repo.db().query("SELECT VALUE workstation_id FROM job_origin; SELECT VALUE workstation_id FROM job_request").await.expect("durable origin read").check().expect("origin read statements");
     assert_eq!(
         rows.take::<Vec<String>>(0).expect("creator"),
         std::slice::from_ref(&first.workstation_id)
     );
     let associations = rows.take::<Vec<String>>(1).expect("request associations");
-    assert_eq!(associations.len(), 2);
-    assert!(associations.contains(&second.workstation_id));
+    assert_eq!(associations, std::slice::from_ref(&first.workstation_id));
+    assert_eq!(support::count(repo.db(), "job").await, 1);
     let different = reference("dataset-different");
     setup_jobs::register_dataset(&repo, &authority(), &different, setup_jobs::DATASET_TTL)
         .await

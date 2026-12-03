@@ -630,9 +630,13 @@ export function usePlatformIdentity() {
   });
 }
 
-/** REST remains the brief snapshot. Push updates invalidate only this occurrence. */
-export function useBriefLive(article: Article, watch: string) {
-  const { run_id: run, id } = article;
+/** REST remains the brief snapshot. Push updates invalidate only the selected occurrence. */
+export function useBriefLive(
+  article: Article | null | undefined,
+  watch: string,
+) {
+  const run = article?.run_id;
+  const id = article?.id;
   const b = useBackend();
   const client = useQueryClient();
   const queryKey = [b.base, b.instance, "brief/live", run, id];
@@ -643,7 +647,7 @@ export function useBriefLive(article: Article, watch: string) {
     staleTime: Infinity,
   });
   useEffect(() => {
-    if (!b.connected || !b.live) return;
+    if (!run || !id || !b.connected || !b.live) return;
     const key = [b.base, b.instance, "brief/live", run, id];
     return b.live.subscribe(
       { type: "brief", run: run, id: id, watch },

@@ -34,6 +34,6 @@ it("admits the ready workspace independently of landing animation", async () => 
     </BackendProvider>,
   );
   expect(
-    await screen.findByRole("button", { name: "Open Intel" }),
+    await screen.findByRole("button", { name: "Open Bulletin" }),
   ).toBeVisible();
 });

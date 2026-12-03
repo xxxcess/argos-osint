@@ -1,0 +1,5 @@
+{
+  "events": [
+    { "t": 0.2, "type": "click", "key": "inbox-qa-thread-job-fixture-actor-seed-progress-delete" }
+  ]
+}

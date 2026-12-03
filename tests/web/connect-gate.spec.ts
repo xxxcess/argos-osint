@@ -1,4 +1,7 @@
 import { test, expect } from "@playwright/test";
+import { LONG_FIXTURE_CONNECT_ID } from "../../apps/web-desktop/__tests__/connect-gateway-fixture.mjs";
+
+const captureDir = process.env.ARGOS_WEB_CAPTURE_DIR || ".agent-scratch/web-ui";
 
 test.use({ reducedMotion: "reduce" });
 
@@ -78,6 +81,49 @@ test("unknown registration cannot self-register; valid connection stays HttpOnly
   expect(html).not.toContain(cookie.value);
 });
 
+test("a 128-character Connect ID and both connection actions fit at 320px", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/connect");
+  await page
+    .getByRole("textbox", { name: "Connect ID", exact: true })
+    .fill(LONG_FIXTURE_CONNECT_ID);
+  await page
+    .getByRole("button", { name: "Connect registered workstation" })
+    .click();
+  await expect(page.getByLabel("API connected", { exact: true })).toHaveText(
+    "● API_OK",
+  );
+
+  const workstation = page.getByText(
+    `Workstation: ${LONG_FIXTURE_CONNECT_ID}`,
+    {
+      exact: true,
+    },
+  );
+  const change = page.getByRole("button", {
+    name: "Change registered context",
+  });
+  const disconnect = page.getByRole("button", { name: "Disconnect Intel Web" });
+  await expect(workstation).toBeInViewport({ ratio: 1 });
+  await expect(change).toBeInViewport({ ratio: 1 });
+  await expect(disconnect).toBeInViewport({ ratio: 1 });
+  expect(
+    await workstation.evaluate(
+      (label) => label.scrollWidth <= label.clientWidth,
+    ),
+  ).toBe(true);
+
+  await page.keyboard.press("Tab");
+  await expect(change).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(disconnect).toBeFocused();
+  await page.screenshot({
+    path: `${captureDir}/connect-header-long-id-320.png`,
+  });
+});
+
 test("switching in another tab invalidates the old view and stale mutations receive 409", async ({
   page,
   context,
@@ -95,7 +141,7 @@ test("switching in another tab invalidates the old view and stale mutations rece
     }),
   ).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Open Intel", exact: true }),
+    page.getByRole("button", { name: "Open Bulletin", exact: true }),
   ).toBeVisible();
   const previous = await (await page.request.get("/api/connect")).json();
   const second = await context.newPage();

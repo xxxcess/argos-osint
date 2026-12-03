@@ -1,9 +1,11 @@
 """Offline native selection/build/evidence contracts; no Rust/GPU invocation."""
 
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -255,6 +257,79 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual((output / "bounded.stdout.log").stat().st_size,128)
         self.assertEqual(records[0]["truncated"]["original_bytes"],129)
         self.assertEqual(len(records[0]["logs"][0]["sha256"]),64)
+
+
+class WorkflowAndGuiContractTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parents[1]
+
+    def test_native_workflows_stay_within_capture_batch_cap(self):
+        workflows = sorted((self.REPO_ROOT / ".github/workflows").glob("fleetworks-native*.yml"))
+        self.assertTrue(workflows, "Expected at least one fleetworks-native workflow")
+        checked = 0
+        for workflow in workflows:
+            text = workflow.read_text()
+            arrays = {
+                match.group(1): " ".join(match.group(2).split())
+                for match in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_]*)=\(([^)]*)\)", text, re.M | re.S)
+            }
+            joined = []
+            buffer = ""
+            start_line = 1
+            for lineno, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                if not buffer:
+                    start_line = lineno
+                if stripped.endswith("\\"):
+                    buffer += " " + stripped[:-1]
+                else:
+                    buffer += " " + stripped
+                    joined.append((start_line, buffer.strip()))
+                    buffer = ""
+            if buffer:
+                joined.append((start_line, buffer.strip()))
+
+            for lineno, command in joined:
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=\(", command):
+                    continue
+                expanded = command
+                for name, value in arrays.items():
+                    expanded = expanded.replace(f'"${{{name}[@]}}"', value).replace(f"${{{name}[@]}}", value)
+                if "native-ui" not in expanded:
+                    continue
+                scenes = re.findall(r"(?:^|\s)--scene(?:\s+|=)(\S+)", expanded)
+                sizes = re.findall(r"(?:^|\s)--size(?:\s+|=)(\S+)", expanded)
+                scales = re.findall(r"(?:^|\s)--scale(?:\s+|=)(\S+)", expanded)
+                if not scenes:
+                    continue
+                checked += 1
+                total = len(scenes) * len(sizes) * max(len(scales), 1)
+                with self.subTest(workflow=workflow.name, line=lineno):
+                    self.assertGreater(len(sizes), 0)
+                    self.assertLessEqual(
+                        total, 128,
+                        f"{workflow.name}:{lineno} requests {total} captures "
+                        f"({len(scenes)} scenes x {len(sizes)} sizes x {max(len(scales), 1)} scales > 128)",
+                    )
+        self.assertGreater(checked, 0, "Expected to verify at least one native-ui workflow invocation")
+
+    def test_linux_gui_accessibility_key_constants_exist_in_desktop_source(self):
+        gui_path = self.REPO_ROOT / "scripts/fleetworks_qa_linux_gui.py"
+        tree = ast.parse(gui_path.read_text())
+        src_root = self.REPO_ROOT / "apps/fleetworks-desktop/src"
+        rust_sources = "\n".join(path.read_text(errors="replace") for path in sorted(src_root.rglob("*.rs")))
+
+        constants = []
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if (name.isupper() and not name.endswith("_QUESTION")
+                        and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+                    constants.append((name, node.value.value))
+
+        self.assertGreater(len(constants), 0, "Expected uppercase accessibility-key constants in fleetworks_qa_linux_gui.py")
+        for name, value in constants:
+            with self.subTest(constant=name, value=value):
+                self.assertIn(f'"{value}"', rust_sources)
 
 
 if __name__ == "__main__":

@@ -16,11 +16,22 @@ Service and evidence terms used across Fleetworks. See the [architecture](../cod
 | Venture | Retired operator launcher; [historical disposition](../../archive/cli-retirement.md). Current deployment uses direct Docker Compose |
 | Intel | Web workspace for Bulletin, Focus Brief, Actor Dossier and Topology |
 | Atlas | Collects headlines and hands off durable classification and derivative work |
-| Brain | Serves retained actors, brief details, Related articles and topology through a private service |
+| Brain | Serves retained actors, brief details, Related articles and topology through a private service. |
 | Native Jobs and Logs | Reads server-enforced workstation activity; eligible actions require separate permissions and current proof |
 | Tools, Models and Profile | Backend services/configuration resources; native exposes OSINT Tools cards and Model Assignments, with no separate Profile page |
 
 A native **container** is the protected `~/.fleetworks` settings directory in the operating system account home. Normal startup creates no child workspace. Historical owned child folders and journals remain preserved, while an **operator workspace** independently holds deployment data. A **workstation** is the stable backend identity for authenticated scope and protected installation marker; optional mutable IP metadata does not define it. A **Connect ID** is that opaque workstation ID and selects an existing registration without granting authority. A **deployment** owns shared resources; immutable job origin records the workstation and original registration that requested work. Legacy origins may retain child metadata for read-only history. See [connections](../code/native-connections.md) and [identity ownership](../code/native-workspaces.md).
+
+A **Job** is the operator-visible durable root unit of work tracked in Jobs & Logs; a **Task** is a schedulable unit inside a job, and an **Attempt** is one leased execution epoch of a task. **Stop** is the single operator action for active running work: for checkpoint-capable Actor Seed jobs (`stop_pauses`), Stop closes the active attempt and parks the job in the **Paused** state while keeping its committed cursor and single `actor_catalog` slot; for non-checkpointed jobs, Stop terminally cancels the job tree. **Resume** re-queues a paused job from its pinned dataset and checkpoint under an explicit persisted `resume_queued` marker (independent of display `phase` text) until a worker claims the next attempt or **Cancel** releases the slot.
+
+## Inbox Assistant
+
+The **Assistant** switch in **Settings → Computer** controls Embedded Assistant inference. The card reports the model-pack and worker startup state. [Assistant chat contract](../code/assistant-chat-contract.md#inbox-qa-v2)
+
+- **Saved Thread**: A durable conversation container exposed in the **Chat threads** UI (`General` or an explicitly opened job/readiness source thread) backed by `inbox_qa_thread` and `inbox_qa_thread_turn`, surviving companion restarts for the same authorized registration (up to 16 threads and 16 settled exchanges per thread).
+- **Live Exchange**: A short-lived active or recently settled turn tracked in `inbox_qa_exchange` and `inbox_qa_latest` (up to 16 turns per registration for 15 minutes), owning event-cursor replay, reusable focus, pending choices and verified Next selections.
+- **Thinking Trace** (`QaThinkingTrace`): The companion-verified planning summary emitted during the Thinking pass (with its monotonic inference duration and token usage), committed at the transition to Writing and inspectable via the timed brain control.
+- **Draft** (`provisional_reply`): The bounded accumulated provisional answer streamed during Writing (`Draft · unverified`, without citations) and cleared once the canonical terminal turn and its verified findings publish or seal.
 
 ## Model roles
 

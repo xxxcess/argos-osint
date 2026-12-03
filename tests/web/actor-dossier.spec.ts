@@ -230,12 +230,14 @@ for (const state of ["empty", "error"])
     await fixtures(page, state);
     await page.goto("/actor?id=actor-1");
     await expect(
-      page.getByText(
-        state === "empty"
-          ? "No recorded actor–claim references"
-          : "Read unavailable",
-        { exact: true },
-      ),
+      page
+        .locator("#intel-actor-scroll")
+        .getByText(
+          state === "empty"
+            ? "No recorded actor–claim references"
+            : "Read unavailable",
+          { exact: true },
+        ),
     ).toBeVisible();
     await page.screenshot({
       path: `.agent-scratch/actor-dossier/${state}.png`,

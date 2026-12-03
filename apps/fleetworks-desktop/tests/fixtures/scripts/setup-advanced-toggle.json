@@ -1,9 +1,7 @@
 {
   "events": [
-    {
-      "t": 0.2,
-      "type": "click",
-      "key": "setup-advanced-toggle"
-    }
+    { "t": 0.08, "type": "scroll", "key": "gateway-setup-body", "dy": -760, "dur": 0.18 },
+    { "t": 0.43, "type": "click", "key": "setup-advanced-toggle/switch" },
+    { "t": 0.68, "type": "scroll", "key": "gateway-setup-body", "dy": -456, "dur": 0.15 }
   ]
 }

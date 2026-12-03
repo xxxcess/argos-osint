@@ -36,16 +36,18 @@ pub enum JobsStatusFilter {
     All,
     Active,
     Retrying,
+    Paused,
     Failed,
     Completed,
     Stopped,
 }
 
 impl JobsStatusFilter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
         Self::Active,
         Self::Retrying,
+        Self::Paused,
         Self::Failed,
         Self::Completed,
         Self::Stopped,
@@ -55,6 +57,7 @@ impl JobsStatusFilter {
             Self::All => "All",
             Self::Active => "Active",
             Self::Retrying => "Retrying",
+            Self::Paused => "Paused",
             Self::Failed => "Failed",
             Self::Completed => "Completed",
             Self::Stopped => "Stopped",
@@ -65,6 +68,7 @@ impl JobsStatusFilter {
             Self::All => "all",
             Self::Active => "active",
             Self::Retrying => "retrying",
+            Self::Paused => "paused",
             Self::Failed => "failed",
             Self::Completed => "completed",
             Self::Stopped => "stopped",
@@ -264,7 +268,8 @@ impl JobsQueryState {
     pub fn revision(&self) -> u64 {
         self.generation
     }
-    fn row_iter(&self) -> impl Iterator<Item = &ActivityJob> {
+    /// Iterates head rows followed by appended tail rows, without duplicates, at most [`MAX_ROWS`].
+    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = &ActivityJob> {
         let mut seen = std::collections::HashSet::new();
         self.page
             .iter()
@@ -273,17 +278,44 @@ impl JobsQueryState {
             .filter(move |row| seen.insert(row.id.as_str()))
             .take(MAX_ROWS)
     }
+    /// Finds a loaded row by ID across both the head page and appended tail pages.
+    #[must_use]
+    pub(crate) fn find_row(&self, id: &str) -> Option<&ActivityJob> {
+        self.page
+            .as_ref()
+            .and_then(|page| page.rows.iter().find(|row| row.id == id))
+            .or_else(|| self.more.iter().find(|row| row.id == id))
+    }
+    /// Replaces any loaded row matching `job.id` across both the head page and appended tail pages.
+    pub(crate) fn update_row(&mut self, job: &ActivityJob) {
+        if let Some(page) = &mut self.page {
+            for row in &mut page.rows {
+                if row.id == job.id {
+                    *row = job.clone();
+                }
+            }
+        }
+        for row in &mut self.more {
+            if row.id == job.id {
+                *row = job.clone();
+            }
+        }
+    }
     /// Head rows followed by appended rows, without duplicates, at most [`MAX_ROWS`].
     pub fn rows(&self) -> Vec<ActivityJob> {
-        self.row_iter().cloned().collect()
+        self.iter_rows().cloned().collect()
     }
     /// How many rows [`rows`](Self::rows) holds, without copying them.
     pub fn row_count(&self) -> usize {
-        self.row_iter().count()
+        self.iter_rows().count()
     }
     /// Pages loaded for the applied query: the head plus the tail.
     pub fn loaded_pages(&self) -> usize {
         usize::from(self.page.is_some()) + self.tail_pages
+    }
+    /// A rejected cursor can be replaced with a fresh head read under the same registration.
+    pub(crate) fn can_restart(&self) -> bool {
+        self.status == JobsLoad::RestartRequired && self.connected() && !self.busy()
     }
     /// Whether the user can ask for more rows right now.
     pub fn can_load_more(&self) -> bool {
@@ -360,6 +392,14 @@ impl JobsQueryState {
         }
     }
 
+    pub(crate) fn remove_deleted_job(&mut self, id: &str) {
+        self.cancel_reads();
+        if let Some(page) = &mut self.page {
+            page.rows.retain(|row| row.id != id);
+        }
+        self.more.retain(|row| row.id != id);
+    }
+
     pub fn draft_edited(&mut self) {
         self.dirty = true;
     }
@@ -401,7 +441,7 @@ impl JobsQueryState {
                     clear_selection: false,
                 }
             }
-            JobsEvent::Poll => {
+            JobsEvent::Poll if self.status != JobsLoad::RestartRequired => {
                 if self.loading_more() {
                     // Wait for an active tail continuation rather than cancelling it.
                     JobsEffect::default()
@@ -583,10 +623,7 @@ impl JobsQueryState {
                     self.message =
                         Some("Jobs access changed. Reconnect with current credentials.".into());
                 } else if self.status == JobsLoad::RestartRequired {
-                    self.message = Some(
-                        "This page expired or its scope changed. Apply filters to restart Jobs."
-                            .into(),
-                    );
+                    self.message = Some("This Jobs page expired or its scope changed.".into());
                 } else {
                     self.message = Some(error.to_string());
                 }
@@ -609,7 +646,11 @@ impl JobsQueryState {
             && DateTime::parse_from_rfc3339(&page.observed_at).is_ok()
             && page.rows.iter().all(|row| {
                 row.private_details_available != row.status_only
-                    && (!(row.can_cancel || row.can_retry)
+                    && (!(row.can_cancel
+                        || row.can_retry
+                        || row.can_stop
+                        || row.can_resume
+                        || row.can_delete)
                         || row.private_details_available && row.activity_actions_available)
                     && (!row.status_only
                         || row.title.is_empty()

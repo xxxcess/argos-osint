@@ -15,12 +15,25 @@ use fleetworks_contracts::context::MutationContext;
 use rune::El;
 use rune::Key;
 use rune::KeyEvent;
+use rune::ScrollSpec;
 use rune::TextEdit;
 use rune_kit::Kit;
 
+use crate::accessibility::ViewPreferences;
 use crate::app::Page;
+use crate::chat_ui::citation_rows;
+use crate::chat_ui::message_key;
+use crate::chat_ui::visible;
+use crate::chat_ui::ChatMessage;
+use crate::chat_ui::Role;
+use crate::chat_ui::TurnState;
 use crate::icons;
+use crate::material;
+use crate::material::GlassSurface;
+use crate::material::MetalFinish;
 use crate::theme;
+use crate::theme::StatusTone;
+use crate::ui_components::ActionButton;
 use crate::State;
 
 /// Dock width when it shares the window with the center view.
@@ -33,7 +46,7 @@ pub(crate) const MAX_INPUT_BYTES: usize = 4 * 1024;
 pub(crate) const UNAVAILABLE: &str =
     "The Assistant is unavailable: this backend does not advertise chat. Nothing was sent.";
 pub(crate) const NEEDS_SOURCE: &str =
-    "Select a job, cycle or readiness check to ask about. Nothing was sent.";
+    "Select a job or readiness check to ask about. Nothing was sent.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Context {
@@ -217,36 +230,16 @@ pub(crate) fn source_for(context: &Context) -> Option<ChatSourceReference> {
 
 /// What the Assistant is about right now, from the selection the operator already made.
 pub(crate) fn current_context(state: &State) -> Context {
-    let short = |id: &str| id.chars().take(12).collect::<String>();
-    match state.page {
-        Page::Jobs => {
-            if let Some(id) = &state.selected_job_id {
-                return Context {
-                    kind: "Job",
-                    label: format!("Job {}", short(id)),
-                    key: format!("job:{id}"),
-                };
-            }
-        }
-        Page::Atlas => {
-            if let Some(id) = &state.selected_cycle_id {
-                return Context {
-                    kind: "Cycle",
-                    label: format!("Cycle {}", short(id)),
-                    key: format!("cycle:{id}"),
-                };
-            }
-        }
-        Page::Workstation => {
-            if let Some(id) = &state.selected_readiness {
-                return Context {
-                    kind: "Readiness",
-                    label: format!("Readiness: {id}"),
-                    key: format!("readiness:{id}"),
-                };
-            }
-        }
-        _ => {}
+    if let Some(id) = state
+        .selected_readiness
+        .as_ref()
+        .filter(|_| state.page == Page::Workstation)
+    {
+        return Context {
+            kind: "Readiness",
+            label: format!("Readiness: {id}"),
+            key: format!("readiness:{id}"),
+        };
     }
     Context {
         kind: "Page",
@@ -375,6 +368,7 @@ impl State {
             ChatMessage {
                 id: "fixture-1".into(),
                 role: Role::Operator,
+                timestamp: None,
                 state: TurnState::Final,
                 text: "Why is this job slow?".into(),
                 citations: Vec::new(),
@@ -382,6 +376,7 @@ impl State {
             ChatMessage {
                 id: "fixture-2".into(),
                 role: Role::Assistant,
+                timestamp: None,
                 state: TurnState::Running,
                 text: String::new(),
                 citations: vec![Citation {
@@ -392,6 +387,7 @@ impl State {
             ChatMessage {
                 id: "fixture-3".into(),
                 role: Role::Assistant,
+                timestamp: None,
                 state: TurnState::Failed {
                     reason: "backend restarted".into(),
                 },
@@ -461,32 +457,34 @@ pub(crate) fn toggle(visible: bool, kit: &Kit) -> El {
 }
 
 /// The dock itself, ~380 pt wide.
-pub(crate) fn dock(
-    state: &State,
-    kit: &Kit,
-    preferences: crate::accessibility::ViewPreferences,
-) -> El {
+pub(crate) fn dock(state: &State, kit: &Kit, preferences: ViewPreferences) -> El {
     let assistant = &state.assistant;
     let current = current_context(state);
+    let pinned_label = assistant
+        .pinned()
+        .map_or_else(|| current.label.clone(), |pinned| pinned.label.clone());
     let mut context = rune::col()
         .key("assistant-context")
         .w_full()
-        .gap(4.0)
+        .gap(6.0)
         .child(
-            rune::text("CONTEXT")
-                .font(kit.ty.text_xsmall_medium)
-                .color(kit.c.text_faint),
-        )
-        .child(
-            rune::text(
-                assistant
-                    .pinned()
-                    .map_or_else(|| current.label.clone(), |pinned| pinned.label.clone()),
-            )
-            .key("assistant-pinned")
-            .font(kit.ty.body_medium)
-            .color(theme::hex(theme::TEXT_PRIMARY))
-            .wrap(),
+            rune::row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text("CONTEXT ·")
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(kit.c.text_faint),
+                )
+                .child(
+                    rune::text(pinned_label)
+                        .key("assistant-pinned")
+                        .font(kit.ty.text_xsmall_medium)
+                        .color(theme::hex(theme::TEXT_SECONDARY))
+                        .wrap(),
+                ),
         );
     if assistant
         .pinned()
@@ -501,13 +499,42 @@ pub(crate) fn dock(
                     .wrap(),
             )
             .child(
-                rune_kit::Button::new("Switch context")
-                    .variant(rune_kit::ButtonVariant::Outline)
+                ActionButton::new("Switch context")
+                    .key("assistant-switch-context")
+                    .finish(MetalFinish::Gunmetal)
                     .on_press(move |state: &mut State| state.assistant.switch_to(target.clone()))
-                    .build(kit)
-                    .key("assistant-switch-context"),
+                    .build(kit, preferences, None),
             );
     }
+
+    let header = rune::col()
+        .w_full()
+        .pb(12.0)
+        .gap(6.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .child(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    rune::text("Assistant")
+                        .font(kit.ty.body_medium)
+                        .color(theme::hex(theme::TEXT_PRIMARY)),
+                )
+                .child(rune::spacer())
+                .child(
+                    rune_kit::IconButton::new(&icons::ASSISTANT)
+                        .variant(rune_kit::IconButtonVariant::Ghost)
+                        .label("Collapse Assistant")
+                        .on_press(|state: &mut State| {
+                            state.assistant.preference = Preference::Closed
+                        })
+                        .build(kit)
+                        .key("assistant-collapse"),
+                ),
+        )
+        .child(context);
 
     let status = rune::text(
         assistant
@@ -541,71 +568,234 @@ pub(crate) fn dock(
         .build(kit)
         .key("assistant-composer")
         .w_full();
-    // The composer sits on tinted glass; the history above stays opaque.
-    let composer = crate::material::glass(
+    let composer = material::glass(
         rune::col()
             .key("assistant-composer-glass")
             .w_full()
             .padding(6.0)
-            .radius(8.0)
+            .radius(12.0)
             .child(composer),
-        crate::material::GlassSurface::Composer,
+        GlassSurface::Composer,
         preferences,
-    );
+    )
+    .backdrop_blur(0.0);
 
-    let send = rune_kit::Button::new("Send")
-        .variant(rune_kit::ButtonVariant::Submit)
+    let send = ActionButton::new("Send")
+        .key("assistant-send")
+        .finish(MetalFinish::Fractured)
+        .busy(assistant.sending.is_some())
         .disabled(!chat_available(state) || assistant.draft.text.trim().is_empty())
         .on_press(|state: &mut State| state.assistant_send())
-        .build(kit)
-        .key("assistant-send");
+        .build(kit, preferences, None);
+
+    let footer = rune::row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            rune::text("Enter sends. Shift+Enter adds a line.")
+                .font(kit.ty.small)
+                .color(theme::hex(theme::TEXT_MUTED))
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(send);
+
+    let mut panel = rune::col()
+        .key("assistant-dock-surface")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(12.0)
+        .radius(16.0)
+        .child(header)
+        .child(message_history(
+            &assistant.messages,
+            status,
+            kit,
+            preferences,
+        ))
+        .child(composer)
+        .child(footer);
+    for shadow in kit.shadow_layers(&kit.elevation.overlay) {
+        panel = panel.box_shadow(shadow);
+    }
+    let panel = material::glass(panel, GlassSurface::Overlay, preferences);
 
     rune::col()
         .key("assistant-dock")
         .w(DOCK_WIDTH)
         .h_full()
-        .px(16.0)
-        .py(16.0)
-        .gap(14.0)
-        .fill(theme::hex(theme::SURFACE))
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hex(theme::BORDER_SUBTLE))
+        .min_h(0.0)
+        .py(12.0)
+        .pr(12.0)
+        .child(panel)
+}
+
+const BUBBLE_MAX_WIDTH: f32 = DOCK_WIDTH * 0.84;
+
+fn turn_state_chip(state: &TurnState) -> Option<(String, StatusTone)> {
+    match state {
+        TurnState::Queued => Some(("Queued".to_owned(), StatusTone::Neutral)),
+        TurnState::Running => Some(("Working".to_owned(), StatusTone::Info)),
+        TurnState::Thinking => Some(("Thinking".to_owned(), StatusTone::Info)),
+        TurnState::Writing => Some(("Writing".to_owned(), StatusTone::Info)),
+        TurnState::Streaming => Some(("Draft · unverified".to_owned(), StatusTone::Info)),
+        TurnState::Retrying { attempt } => {
+            Some((format!("Retrying, attempt {attempt}"), StatusTone::Warn))
+        }
+        TurnState::Final => None,
+        TurnState::Stopped => Some(("Stopped".to_owned(), StatusTone::Neutral)),
+        TurnState::Unavailable { reason } => Some(((*reason).to_owned(), StatusTone::Warn)),
+        TurnState::Failed { reason } => Some((format!("Failed: {reason}"), StatusTone::Err)),
+    }
+}
+
+fn message_history(
+    messages: &[ChatMessage],
+    empty: El,
+    kit: &Kit,
+    preferences: ViewPreferences,
+) -> El {
+    let pane = rune::col()
+        .key("assistant-history")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0);
+    if messages.is_empty() {
+        return pane.child(empty);
+    }
+    let (shown, hidden) = visible(messages);
+    let mut list = rune::col().w_full().gap(10.0);
+    if hidden > 0 {
+        list = list.child(
+            rune::text(format!(
+                "{hidden} earlier {} not shown.",
+                if hidden == 1 { "message" } else { "messages" }
+            ))
+            .key("chat-earlier")
+            .font(kit.ty.small)
+            .color(theme::hex(theme::TEXT_MUTED))
+            .wrap(),
+        );
+    }
+    for message in shown {
+        list = list.child(message_card(message, kit, preferences));
+    }
+    pane.child(
+        rune::col()
+            .key("assistant-history-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(list),
+    )
+}
+
+fn message_card(message: &ChatMessage, kit: &Kit, preferences: ViewPreferences) -> El {
+    let operator = message.role == Role::Operator;
+    let role_label = if operator { "You" } else { "Assistant" };
+    let key = message_key(&message.id);
+    let header = rune::row()
+        .key(format!("{key}-header"))
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
         .child(
-            rune::row()
-                .w_full()
-                .center_y()
-                .child(
-                    rune::text("Assistant")
-                        .font(kit.ty.body_medium)
-                        .color(theme::hex(theme::TEXT_PRIMARY)),
-                )
-                .child(rune::spacer())
-                .child(
-                    rune_kit::IconButton::new(&icons::ASSISTANT)
-                        .variant(rune_kit::IconButtonVariant::Ghost)
-                        .label("Collapse Assistant")
-                        .on_press(|state: &mut State| {
-                            state.assistant.preference = Preference::Closed
-                        })
-                        .build(kit)
-                        .key("assistant-collapse"),
-                ),
+            rune::text(role_label)
+                .font(kit.ty.small_medium)
+                .color(theme::hex(if operator {
+                    theme::ACCENT_HOVER
+                } else {
+                    theme::TEXT_MUTED
+                }))
+                .a11y_hidden(),
         )
-        .child(context)
-        .child(crate::chat_ui::history(&assistant.messages, status, kit))
-        .child(composer)
-        .child(
-            rune::row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    rune::text("Enter sends. Shift+Enter adds a line.")
-                        .font(kit.ty.small)
-                        .color(theme::hex(theme::TEXT_MUTED)),
-                )
-                .child(rune::spacer())
-                .child(send),
+        .children(message.timestamp.as_deref().map(|time| {
+            rune::text(time)
+                .key(format!("{key}-time"))
+                .font(kit.ty.text_xsmall)
+                .color(theme::hex(theme::TEXT_MUTED))
+        }));
+    let state_chip = turn_state_chip(&message.state).map(|(label, tone)| {
+        rune::row()
+            .key(format!("chat-state-{}", message.id))
+            .px(6.0)
+            .py(2.0)
+            .radius(999.0)
+            .fill(tone.bg())
+            .border(1.0, tone.border())
+            .child(rune::text(label).font(kit.ty.small).color(tone.fg()).wrap())
+    });
+    let sources = (!message.citations.is_empty()).then(|| {
+        rune::col()
+            .w_full()
+            .gap(3.0)
+            .child(
+                rune::text("Sources")
+                    .font(kit.ty.small_medium)
+                    .color(theme::hex(theme::TEXT_MUTED)),
+            )
+            .child(citation_rows(&message.id, &message.citations, kit))
+    });
+    let mut body = rune::col().w_full().gap(6.0).child(header);
+    if !message.text.is_empty() {
+        body = body.child(
+            rune::text(message.text.as_str())
+                .font(kit.ty.small)
+                .color(theme::hex(theme::TEXT_PRIMARY))
+                .wrap_anywhere(),
+        );
+    }
+    let label = if message.text.is_empty() && !operator {
+        "Assistant status".to_owned()
+    } else {
+        format!("{role_label} message")
+    };
+    let (fill, border) = if operator {
+        (
+            theme::hex(theme::SELECTION_SURFACE).alpha(if preferences.matte() {
+                1.0
+            } else {
+                0.88
+            }),
+            if preferences.matte() {
+                theme::hex(theme::ACCENT_DEEP)
+            } else {
+                theme::hex(theme::ACCENT).alpha(0.32)
+            },
         )
+    } else {
+        (
+            theme::hex(theme::SURFACE_RAISED).alpha(if preferences.matte() { 1.0 } else { 0.80 }),
+            theme::hex(if preferences.matte() {
+                theme::BORDER_CONTROL
+            } else {
+                theme::BORDER_SUBTLE
+            }),
+        )
+    };
+    let surface = rune::col()
+        .key(key)
+        .label(label)
+        .max_w(BUBBLE_MAX_WIDTH)
+        .px(12.0)
+        .py(10.0)
+        .radius(12.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(body.children(state_chip).children(sources));
+    let row = rune::row().w_full();
+    if operator {
+        row.child(rune::spacer()).child(surface)
+    } else {
+        row.child(surface).child(rune::spacer())
+    }
 }
 
 #[cfg(test)]
@@ -682,6 +872,7 @@ mod tests {
         assistant.messages.push(crate::chat_ui::ChatMessage {
             id: "m".into(),
             role: crate::chat_ui::Role::Operator,
+            timestamp: None,
             state: crate::chat_ui::TurnState::Final,
             text: "hi".into(),
             citations: Vec::new(),
@@ -703,6 +894,12 @@ mod tests {
         assert!(assistant.sync_scope(2));
         assert!(assistant.pinned().is_none());
         assert!(assistant.draft.text.is_empty());
+    }
+
+    #[test]
+    fn shared_chat_history_helper_remains_constructible() {
+        let kit = crate::theme::kit();
+        let _ = crate::chat_ui::history(&[], rune::el(), &kit);
     }
 }
 
@@ -748,18 +945,16 @@ mod render_tests {
     }
 
     #[test]
-    fn the_chat_panel_is_off_by_default_and_brain_keeps_the_wide_context_rail() {
+    fn the_chat_panel_is_off_by_default_and_inbox_stays_available() {
         assert!(!Assistant::default().enabled);
         for width in [1440.0, 1180.0] {
             let mut rt = runtime(width, false, Preference::Open);
             assert!(rt.find("assistant-dock").is_none());
             assert!(rt.find("assistant-overlay").is_none());
             assert!(rt.find("assistant-toggle").is_none());
-            assert!(rt.find("context-rail").is_none());
             rt.update(|state, _| state.navigate(Page::Brain));
             rt.frame(2.0 / 60.0);
             rt.frame(3.0 / 60.0);
-            assert_eq!(rt.find("context-rail").is_some(), width >= 1440.0);
             // The Inbox is independent of the Assistant.
             assert!(rt.find("inbox-toggle").is_some());
         }
@@ -769,7 +964,6 @@ mod render_tests {
     fn when_enabled_it_docks_with_room_and_floats_only_when_asked() {
         let wide = runtime(1600.0, true, Preference::Auto);
         assert!(wide.find("assistant-dock").is_some());
-        assert!(wide.find("context-rail").is_none());
         let narrow = runtime(1180.0, true, Preference::Auto);
         assert!(narrow.find("assistant-dock").is_none());
         assert!(narrow.find("assistant-toggle").is_some());
@@ -791,6 +985,7 @@ mod render_tests {
                 ChatMessage {
                     id: "1".into(),
                     role: Role::Operator,
+                    timestamp: None,
                     state: TurnState::Final,
                     text: "Why is this job slow?".into(),
                     citations: Vec::new(),
@@ -798,11 +993,23 @@ mod render_tests {
                 ChatMessage {
                     id: "2".into(),
                     role: Role::Assistant,
+                    timestamp: None,
                     state: TurnState::Running,
                     text: String::new(),
                     citations: vec![Citation {
                         kind: "Job",
                         label: "Job abc".into(),
+                    }],
+                },
+                ChatMessage {
+                    id: "3".into(),
+                    role: Role::Assistant,
+                    timestamp: None,
+                    state: TurnState::Final,
+                    text: "The preceding job finished.".into(),
+                    citations: vec![Citation {
+                        kind: "Job",
+                        label: "Job xyz".into(),
                     }],
                 },
             ];
@@ -813,7 +1020,8 @@ mod render_tests {
         assert!(rt.find("chat-message-2").is_some());
         assert!(rt.find("chat-state-2").is_some());
         assert!(rt.find("chat-state-1").is_none());
-        assert!(rt.find("chat-citation-0").is_some());
+        assert!(rt.find("chat-citation-2-0").is_some());
+        assert!(rt.find("chat-citation-3-0").is_some());
         rt.update(|state, _| {
             state.assistant.sync_scope(1);
             state.assistant.sync_scope(2);

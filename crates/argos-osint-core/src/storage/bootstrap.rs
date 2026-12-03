@@ -37,7 +37,9 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v10 adds durable native pairing, scoped installation credentials and revocation.
 /// v11 adds authenticated dataset upload tickets shared across gateway replicas.
 /// v12 adds isolated Inbox QA turn, replica and settings state.
-pub const SCHEMA_VERSION: i64 = 12;
+/// v13 adds persisted `job.resume_queued` for checkpointed resume cancellation
+/// independent of display phase text.
+pub const SCHEMA_VERSION: i64 = 13;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its
@@ -228,6 +230,20 @@ pub async fn ensure_schema(db: &Surreal<Any>) -> Result<Bootstrap, TxError> {
                 )));
             }
             super::connect_registry::migrate_workstation_contract_in(&tx).await?;
+            if previous > 0 && previous < 13 {
+                run(
+                    &tx,
+                    tx.query(
+                        "UPDATE job SET resume_queued = true \
+                         WHERE state = 'queued' \
+                           AND phase = 'Queued to resume' \
+                           AND checkpoint_activity_at != NONE \
+                           AND (resume_queued ?? false) = false \
+                         RETURN NONE",
+                    ),
+                )
+                .await?;
+            }
             run(
                 &tx,
                 tx.query(

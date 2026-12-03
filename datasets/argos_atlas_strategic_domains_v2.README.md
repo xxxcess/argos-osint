@@ -1,6 +1,6 @@
 # Fleetworks classifier v2 distinct-scenario dataset
 
-`argos_atlas_strategic_domains_v2.csv` is the labeled synthetic dataset for the optional Natural classifier. Select it through native Workstation readiness and explicitly confirm durable candidate-only Natural training; activation is a separate consented operation. The original CSV remains a frozen v1 baseline. The dataset version is `strategic-domains-v2-distinct-1`. [Training setup](../deploy/README.md#optional-maintenance-and-inference)
+`argos_atlas_strategic_domains_v2.csv` is the labeled synthetic dataset for the optional Natural classifier. Select it through native Workstation readiness and explicitly confirm durable candidate-only Natural training. Activation requires separate consent. A separately retained copy of the original CSV can still serve as a v1 baseline. The dataset version is `strategic-domains-v2-distinct-1`. [Training setup](../deploy/README.md#optional-maintenance-and-inference)
 
 ## What changed
 

@@ -137,7 +137,7 @@ def raw_path_scopes(path):
         return {"server", "storage", "queue"}
     if path == "scripts/fixtures/atlas_bert":
         return {"bert", "server", "queue", "web", "web_dev"}
-    if path == "scripts/fleetworks_network_smoke.py":
+    if path in {"scripts/fleetworks_network_smoke.py", "scripts/test_fleetworks_network_smoke.py"}:
         return {"server"}
     if path in {"scripts/fleetworks_local_backend_smoke.py", "scripts/test_fleetworks_local_backend_smoke.py"}:
         return {"local_backend"}
@@ -208,6 +208,8 @@ def raw_path_scopes(path):
         ".release-please-manifest.json",
         "scripts/fleetworks_config_reset.py",
         "scripts/test_fleetworks_config_reset.py",
+        "scripts/fleetworks_reset_local_data.py",
+        "scripts/test_fleetworks_reset_local_data.py",
         "scripts/release_check.mjs",
     }:
         return set()
@@ -304,16 +306,15 @@ def run_local(scopes, comparison=None):
     if "desktop" in scopes:
         host_system = platform.system()
         host_machine = platform.machine().lower()
+        desktop_checks = [
+            ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
+            [sys.executable, "scripts/agent_cargo.py", "clippy", "--locked", *DESKTOP_PACKAGES, "--all-targets", "--", "-D", "warnings"],
+            [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
+        ]
         if host_system == "Darwin":
-            checks.extend([
-                ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
-                [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
-            ])
+            checks.extend(desktop_checks)
         elif host_system == "Linux" and host_machine in ("x86_64", "amd64"):
-            checks.extend([
-                ["cargo", "fmt", *DESKTOP_PACKAGES, "--", "--check"],
-                [sys.executable, "scripts/agent_cargo.py", "test", "--locked", *DESKTOP_PACKAGES, "--", "--test-threads=1"],
-            ])
+            checks.extend(desktop_checks)
             print("Desktop checks are running for Linux x86_64; macOS desktop lanes remain pending on this host.", flush=True)
         else:
             print("Desktop checks are pending on the selected macOS and Linux x86_64 lanes; this host cannot provide desktop evidence.", flush=True)

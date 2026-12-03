@@ -9,6 +9,7 @@ use rune::Key;
 use rune::KeyEvent;
 use rune::TextEdit;
 use rune::Transition;
+use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
@@ -38,7 +39,7 @@ pub(crate) struct Entry {
 }
 
 /// Every known action for the current connection. Nothing here takes free-form input.
-pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
+fn entries(connected: bool, assistant_enabled: bool, inbox_available: bool) -> Vec<Entry> {
     let mut out = vec![Entry {
         command: Command::Go(Page::Workstation),
         group: "Go to",
@@ -56,18 +57,20 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
     out.push(Entry {
         command: Command::SetupGateway,
         group: "Connection",
-        label: "Setup Gateway".to_owned(),
+        label: "Workstation Setup".to_owned(),
     });
     out.push(Entry {
         command: Command::OpenSettings,
         group: "App",
         label: "Settings".to_owned(),
     });
-    out.push(Entry {
-        command: Command::OpenInbox,
-        group: "App",
-        label: "Open Inbox".to_owned(),
-    });
+    if inbox_available {
+        out.push(Entry {
+            command: Command::OpenInbox,
+            group: "App",
+            label: "Open Inbox".to_owned(),
+        });
+    }
     if assistant_enabled && connected {
         out.push(Entry {
             command: Command::ToggleAssistant,
@@ -78,7 +81,7 @@ pub(crate) fn entries(connected: bool, assistant_enabled: bool) -> Vec<Entry> {
     out
 }
 
-/// Entries whose label or group contains every typed word, in list order.
+/// Entries whose label, group, or search keyword contains every typed word, in list order.
 pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
     let words: Vec<String> = query
         .split_whitespace()
@@ -87,7 +90,14 @@ pub(crate) fn filter(all: Vec<Entry>, query: &str) -> Vec<Entry> {
         .collect();
     all.into_iter()
         .filter(|entry| {
-            let haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
+            let mut haystack = format!("{} {}", entry.label, entry.group).to_lowercase();
+            match entry.command {
+                Command::Go(Page::Brain) => haystack.push_str(" search"),
+                Command::Go(Page::Tools) => haystack.push_str(" box"),
+                Command::Go(Page::Jobs) => haystack.push_str(" logs"),
+                Command::SetupGateway => haystack.push_str(" gateway backend folder"),
+                _ => {}
+            }
             words.iter().all(|word| haystack.contains(word))
         })
         .take(MAX_ROWS)
@@ -122,7 +132,11 @@ impl CommandPanel {
 impl State {
     fn command_entries(&self) -> Vec<Entry> {
         filter(
-            entries(self.connected(), self.assistant.enabled),
+            entries(
+                self.connected(),
+                self.assistant.enabled,
+                self.inbox_available(),
+            ),
             &self.commands.query.text,
         )
     }
@@ -130,13 +144,11 @@ impl State {
     /// Whether any active page confirmation dialog is currently pending.
     /// Commands defers instead of layering over or dismissing pending confirmations.
     pub(crate) fn has_active_confirmation_dialog(&self) -> bool {
-        self.confirm_cycle_delete
+        self.maintenance.actor_seed_wizard_open()
             || self.confirm_maintenance_dialog
-            || self.cycles.confirmation.is_some()
             || self.maintenance.confirmation.is_some()
             || self.configuration.confirmation.is_some()
             || self.transfer.confirmation.is_some()
-            || self.submissions.atlas.confirmation.is_some()
             || self.submissions.tools.confirmation.is_some()
             || self.job_actions.confirmation.is_some()
             || self.workspaces.confirmation.is_some()
@@ -158,11 +170,11 @@ impl State {
         self.commands.open = true;
     }
 
-    pub(crate) fn run_command(&mut self, command: Command) {
+    fn run_command(&mut self, command: Command, tx: &mut Tx) {
         self.commands.close();
         match command {
             Command::Go(page) => self.navigate(page),
-            Command::SetupGateway => self.open_connection_settings(),
+            Command::SetupGateway => self.open_workstation_setup(tx),
             Command::OpenSettings => self.settings_open = true,
             Command::OpenInbox => self.open_inbox(),
             Command::ToggleAssistant => {
@@ -176,21 +188,21 @@ impl State {
         }
     }
 
-    fn run_active_command(&mut self) {
+    fn run_active_command(&mut self, tx: &mut Tx) {
         let entries = self.command_entries();
         if let Some(entry) = entries.get(self.commands.active) {
-            self.run_command(entry.command);
+            self.run_command(entry.command, tx);
         }
     }
 }
 
 /// Keys inside the search field: arrows move, Enter runs the highlighted row.
-fn on_field_key(state: &mut State, event: &KeyEvent) -> bool {
+fn on_field_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     let len = state.command_entries().len();
     match event.key {
         Key::Down => state.commands.step(1, len),
         Key::Up => state.commands.step(-1, len),
-        Key::Enter => state.run_active_command(),
+        Key::Enter => state.run_active_command(tx),
         _ => return false,
     }
     true
@@ -215,7 +227,7 @@ pub(crate) fn view(
         .placeholder("Type to filter")
         .on_edit(|state: &mut State| &mut state.commands.query)
         .on_change(|state: &mut State, _| state.commands.active = 0)
-        .on_key(|state: &mut State, event: &KeyEvent, _| on_field_key(state, event))
+        .on_key(on_field_key)
         .build(kit)
         .key("command-search")
         .w_full();
@@ -248,7 +260,7 @@ pub(crate) fn view(
                 })
                 .hover(theme::hex(theme::SURFACE_ELEVATED))
                 .press(theme::hex(theme::SELECTION_SURFACE))
-                .on_press(move |state: &mut State| state.run_command(command))
+                .on_press_tx(move |state: &mut State, tx| state.run_command(command, tx))
                 .child(
                     rune::text(entry.label.clone())
                         .font(kit.ty.small_medium)
@@ -363,28 +375,31 @@ mod tests {
 
     #[test]
     fn disconnected_lists_only_what_can_open() {
-        let all = entries(false, false);
+        let all = entries(false, false, false);
         assert!(all
             .iter()
             .all(|entry| !matches!(entry.command, Command::Go(page) if page != Page::Workstation)));
-        assert!(labels(&all).contains(&"Setup Gateway"));
+        assert!(labels(&all).contains(&"Workstation Setup"));
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
+        assert!(!labels(&all).contains(&"Open Inbox"));
+        assert!(labels(&entries(false, false, true)).contains(&"Open Inbox"));
     }
 
     #[test]
-    fn connected_lists_every_destination_and_assistant_only_when_enabled() {
-        let all = entries(true, false);
+    fn connected_lists_current_destinations_and_assistant_only_when_enabled() {
+        let all = entries(true, false, true);
         for page in Page::ALL {
             assert!(all.iter().any(|entry| entry.command == Command::Go(page)));
         }
+        assert!(filter(all.clone(), "news cycles").is_empty());
         assert!(!labels(&all).contains(&"Show or hide Assistant"));
-        assert!(labels(&entries(true, true)).contains(&"Show or hide Assistant"));
-        assert!(!labels(&entries(false, true)).contains(&"Show or hide Assistant"));
+        assert!(labels(&entries(true, true, true)).contains(&"Show or hide Assistant"));
+        assert!(!labels(&entries(false, true, true)).contains(&"Show or hide Assistant"));
     }
 
     #[test]
-    fn filtering_matches_every_word_over_label_and_group_and_never_runs_text() {
-        let all = entries(true, true);
+    fn filtering_matches_labels_groups_and_keywords() {
+        let all = entries(true, true, true);
         let jobs = filter(all.clone(), "job");
         assert!(!jobs.is_empty());
         assert!(jobs
@@ -394,6 +409,9 @@ mod tests {
         assert!(filter(all.clone(), "run any shell command").is_empty());
         assert_eq!(filter(all.clone(), "").len(), all.len());
         assert!(!filter(all.clone(), "go to jobs").is_empty());
+        let data = filter(all.clone(), "Go to Search");
+        assert_eq!(labels(&data), ["Data"]);
+        assert_eq!(data[0].command, Command::Go(Page::Brain));
         assert!(filter(all, "go to nonsense").is_empty());
     }
 
@@ -412,17 +430,73 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_command_search_navigates_and_escape_returns_to_the_shell() {
+        use rune::Env;
+        use rune::Mods;
+        use rune::Runtime;
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = Runtime::new(
+                crate::tests::registered_fixture(),
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.on_key = crate::app::spec().on_key;
+            runtime.frame(0.0);
+            let open = || KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            };
+            runtime.key(open());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("command-panel-dialog").is_some());
+            runtime.paste("jobs logs");
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.commands.query.text, "jobs logs");
+            assert_eq!(runtime.state.command_entries().len(), 1);
+            runtime.key(KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            assert_eq!(runtime.state.page, Page::Jobs);
+            assert!(!runtime.state.commands.open);
+            assert!(runtime.state.commands.query.text.is_empty());
+
+            runtime.key(open());
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.commands.open);
+            runtime.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(!runtime.state.commands.open);
+            assert_eq!(runtime.state.page, Page::Jobs);
+        }
+    }
+
+    #[test]
     fn running_a_command_closes_the_panel_and_navigates_without_starting_work() {
         let mut state = crate::tests::registered_fixture();
         state.open_command_panel();
         assert!(state.commands.open);
-        state.run_command(Command::Go(Page::Seed));
+        state.run_command(Command::Go(Page::Seed), &mut Tx::default());
         assert!(!state.commands.open);
         assert_eq!(state.page, Page::Seed);
         assert!(state.maintenance.confirmation.is_none());
         state.open_command_panel();
-        state.run_command(Command::SetupGateway);
-        assert!(state.settings_open);
+        state.run_command(Command::SetupGateway, &mut Tx::default());
+        assert!(state.startup.active());
+        assert!(state.connected());
+        assert!(!state.settings_open);
     }
 
     #[test]
@@ -445,18 +519,6 @@ mod tests {
         assert!(state.confirm_maintenance_dialog);
 
         state.confirm_maintenance_dialog = false;
-        state.confirm_cycle_delete = true;
-        state.open_command_panel();
-        assert!(!state.commands.open);
-        assert!(state.confirm_cycle_delete);
-
-        state.confirm_cycle_delete = false;
-        state.cycles.confirmation = Some("cycle-1".into());
-        state.open_command_panel();
-        assert!(!state.commands.open);
-        assert_eq!(state.cycles.confirmation.as_deref(), Some("cycle-1"));
-
-        state.cycles.confirmation = None;
         state.open_command_panel();
         assert!(state.commands.open);
     }
@@ -567,13 +629,18 @@ mod tests {
                 }
             };
             let stable_shell = runtime.presented("app-shell").expect("connected shell");
-            runtime.update(|state, _| {
-                state.navigate(Page::Brain);
+            runtime.update(|state, tx| {
+                state.navigate_destination(Page::Brain, tx);
                 state.brain.results =
                     crate::app::Load::Ready(crate::tests::brain_search_response_fixture());
             });
             runtime.frame(0.0);
             assert_entrance(&runtime, "screen-brain");
+            let (x, y) = runtime.find("actor-hit-first").expect("incoming result");
+            assert!(
+                runtime.element_at_in("actor-hit-first", x, y).is_some(),
+                "the incoming page accepts pointer input during its entrance"
+            );
             assert!(
                 runtime
                     .presented("screen-workstation")
@@ -627,7 +694,7 @@ mod tests {
     }
 
     #[test]
-    fn right_toolbar_controls_keep_the_leading_band_empty_at_supported_widths() {
+    fn shell_controls_fit_with_the_workstation_folder_at_supported_widths() {
         use crate::app::Load;
         use crate::workstation_dashboard::HostMetrics;
 
@@ -652,12 +719,6 @@ mod tests {
             },
         );
         runtime.on_key = crate::app::spec().on_key;
-        let bounds = |runtime: &rune::Runtime<State>, key: &str| {
-            runtime
-                .presented(key)
-                .unwrap_or_else(|| panic!("missing {key}"))
-                .0
-        };
         let click = |runtime: &mut rune::Runtime<State>, key, now| {
             let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
             runtime.pointer_down(x, y);
@@ -683,31 +744,61 @@ mod tests {
             runtime.set_viewport((width, 812.0), 1.0);
             runtime.frame(now);
             runtime.frame(now + 0.5);
-            let telemetry = bounds(&runtime, "toolbar-telemetry");
-            let assistant = bounds(&runtime, "assistant-toggle");
-            let bell = bounds(&runtime, "inbox-toggle");
             let elements = runtime.elements();
-            let toolbar = elements
-                .iter()
-                .find(|element| element.key.as_deref() == Some("toolbar"))
-                .expect("toolbar");
-            let leading = format!("{}/leading/", toolbar.path);
-            assert!(elements
-                .iter()
-                .all(|element| !element.path.starts_with(&leading)));
-            assert!(
-                assistant[0] + assistant[2] <= telemetry[0],
-                "{width} / {sidebar}"
-            );
+            let element = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {width} / {sidebar}"))
+            };
+            let folder = element(crate::views::WORKSTATION_FOLDER_TOGGLE);
+            let connect = element(crate::views::WORKSTATION_CONNECTION_TOGGLE);
+            let telemetry = element("toolbar-telemetry");
+            let assistant = element("assistant-toggle");
+            let bell = element("inbox-toggle");
+            for control in [folder, connect, telemetry, assistant, bell] {
+                assert!(
+                    control
+                        .rect
+                        .into_iter()
+                        .zip(control.visible)
+                        .all(|(rect, visible)| (rect - visible).abs() < 0.5),
+                    "clipped control at {width} / {sidebar}: {control:?}"
+                );
+            }
+            let strip = element("workstation-control-strip");
+            let surface = element("workstation-status-actions");
+            let folder_controls = element("workstation-folder-controls");
+            assert!(surface.path.starts_with(&format!("{}/", strip.path)));
+            assert!(folder_controls
+                .path
+                .starts_with(&format!("{}/", surface.path)));
+            assert!(folder
+                .path
+                .starts_with(&format!("{}/", folder_controls.path)));
+            assert_eq!((folder.rect[2], folder.rect[3]), (44.0, 44.0));
+            assert_eq!((connect.rect[2], connect.rect[3]), (44.0, 44.0));
+            assert_eq!(connect.rect[1], folder.rect[1]);
+            assert!(runtime.find("workstation-connection-options").is_none());
+            assert!(runtime.find("workstation-folder-options").is_none());
+            let telemetry = telemetry.rect;
+            let assistant = assistant.rect;
+            let bell = bell.rect;
+            if runtime.find("route-tabs-bar").is_some() {
+                assert!(
+                    assistant[1] + assistant[3] <= telemetry[1],
+                    "{width} / {sidebar}"
+                );
+            } else {
+                assert!(
+                    assistant[0] + assistant[2] <= telemetry[0],
+                    "{width} / {sidebar}"
+                );
+            }
             assert!(telemetry[0] + telemetry[2] <= bell[0]);
             assert!(bell[0] + bell[2] <= width + 0.5);
             assert!(runtime.find("command-open").is_none());
-            let telemetry_key = if runtime.find("toolbar-telemetry/CPU").is_some() {
-                "toolbar-telemetry/CPU"
-            } else {
-                "telemetry-summary"
-            };
-            click(&mut runtime, telemetry_key, now + 0.6);
+            click(&mut runtime, "toolbar-telemetry/CPU", now + 0.6);
             assert!(
                 !runtime.state.commands.open,
                 "telemetry opened Commands at {width}"
@@ -759,17 +850,17 @@ mod tests {
         // Rune must route the first character to the newly opened editor,
         // even when the shortcut and that character arrive in one frame.
         runtime.key(KeyEvent {
-            key: Key::Text("b".into()),
+            key: Key::Text("d".into()),
             mods: rune::Mods::default(),
         });
         runtime.frame(4.0 / 60.0);
-        assert_eq!(runtime.state.commands.query.text, "b");
+        assert_eq!(runtime.state.commands.query.text, "d");
         runtime.key(KeyEvent {
-            key: Key::Text("rain".into()),
+            key: Key::Text("ata".into()),
             mods: rune::Mods::default(),
         });
         runtime.frame(5.0 / 60.0);
-        assert_eq!(runtime.state.commands.query.text, "brain");
+        assert_eq!(runtime.state.commands.query.text, "data");
         assert!(runtime.find("command-0").is_some());
         assert!(runtime.find("command-1").is_none());
         runtime.key(KeyEvent {

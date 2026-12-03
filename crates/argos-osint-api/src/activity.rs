@@ -79,6 +79,7 @@ fn filter(query: &ActivityQuery) -> Result<(JobFilter, usize), ContextFailure> {
         "retrying" => JobStatusFilter::Retrying,
         "failed" => JobStatusFilter::Failed,
         "completed" => JobStatusFilter::Completed,
+        "paused" => JobStatusFilter::Paused,
         "stopped" => JobStatusFilter::Stopped,
         _ => return Err(ContextFailure::invalid()),
     };
@@ -159,7 +160,10 @@ pub(crate) async fn action_availability(
 ) -> Result<(), ContextFailure> {
     let cancel = request.permits(Permission::CancelJob);
     let retry = request.permits(Permission::RetryJob);
-    if !cancel && !retry {
+    let stop = request.permits(Permission::StopJob);
+    let resume = request.permits(Permission::ResumeJob);
+    let delete = request.permits(Permission::DeleteJob);
+    if !cancel && !retry && !stop && !resume && !delete {
         for row in rows {
             row.action_reason_code = "action_permission_required".into();
         }
@@ -182,7 +186,12 @@ pub(crate) async fn action_availability(
         if let Some(value) = availability.get(&row.job.id) {
             row.can_cancel = cancel && value.can_cancel;
             row.can_retry = retry && value.can_retry;
-            row.activity_actions_available = row.can_cancel || row.can_retry;
+            row.can_stop = stop && value.can_stop;
+            row.can_resume = resume && value.can_resume;
+            row.stop_pauses = row.can_stop && value.stop_pauses;
+            row.can_delete = delete && value.can_delete;
+            row.activity_actions_available =
+                row.can_cancel || row.can_retry || row.can_stop || row.can_resume || row.can_delete;
             row.job.cancellable = row.can_cancel;
             row.action_reason_code = value.reason_code.clone();
         }

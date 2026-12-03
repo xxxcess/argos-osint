@@ -2,55 +2,84 @@
 
 **Approved visual target:** [Glass Canvas design reference](../../docs/design/matte-canvas/README.md) (deep-space `#060709` backdrop, layered smoked/frosted glass across shell chrome, cards, controls and overlays, static liquid-metal rim highlights, warm molten-gold & cyan accents, and crescent-moon action textures, with opaque reduced-transparency fallbacks). The [native verification guide](../../docs/wiki/code/native-verification.md) describes how to review the production views and exact-head packages.
 
-The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **Distributed** backends. Embedded uses a bundled companion started explicitly by the user over a private Unix socket. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process. Its six sidebar destinations are Actor Maintenance, News Cycles, Brain Search, Tool Box, Model Assignments and Jobs & Logs. The brand avatar opens Workstation Status. It groups actor search and workstation activity under **Services**, followed by **Status checks** and **Diagnostics**. **Settings → Connection** walks through setup and selects the backend type after launch. **Settings → General** shows the app name and version. Distributed setup uses a gateway URL, operator approval and macOS Keychain or Linux D-Bus Secret Service, with explicit Linux session-only mode also available.
+The Rune/rune-kit macOS and Linux x86_64 API client supports **Embedded** and **Distributed** backends. Embedded uses a bundled companion started explicitly by the user over a private Unix socket. Distributed connects to an operator-managed gateway. Backend engines run outside the desktop process. Its navigation offers Data, Vault, Roles, Tools, and Jobs. The brand avatar opens Workstation Status and its **Health** checklist. **Seed DB** on the Actor catalog check opens the CSV wizard in Data. In Embedded mode, the fixed bottom-left **Workstation** avatar opens **Choose folder** above it, including while offline. When Embedded connects, the Distributed cloud appears above **Choose folder** and **Seed actors** appears below it if the catalog needs data. After a folder is selected, the bottom-right **Connect** avatar shows overall health and opens **Start Embedded** or **Stop Embedded** above it. **Settings → General → Backend** shows connection details and Embedded runtime diagnostics. **Settings → Computer** holds the Embedded Assistant switch and resource settings. Distributed setup uses a gateway URL, operator approval and macOS Keychain or Linux D-Bus Secret Service, with explicit Linux session-only mode also available.
 
 [Design and control allowlist](../../docs/wiki/code/native-design-system.md) · [Connection contracts](../../docs/wiki/code/native-connections.md) · [Protected identity](../../docs/wiki/code/native-workspaces.md) · [Implementation/verification status](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-11-12-native-pairing-implementation/acceptance.md)
 
-[![Six destinations and selected content](../../docs/diagrams/native-workstation-layout.svg)](../../docs/diagrams/native-workstation-layout.html)
+[![Five destinations and selected content](../../docs/diagrams/native-workstation-layout.svg)](../../docs/diagrams/native-workstation-layout.html)
 
 ## Build and provision
 
 ### macOS quick start
 
-You’ll need the pinned Rust **1.95.0** toolchain, Python 3, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS. Quit Fleetworks before rebuilding an open app.
+Quick Start uses Python 3. A source build also needs the pinned Rust **1.95.0** toolchain on your `PATH`, Xcode Command Line Tools, and the bundled actor catalog checked out through Git LFS. Sign in with `gh auth login` using an account with repository access. Before packaging from source, Quick Start obtains the Assistant pack with a matching Embedded smoke receipt for the selected revision and Mac architecture.
 
-**RustRover.** Open the repository root, choose **Build and open Fleetworks (Embedded)** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
+**RustRover.** Open the repository root, choose **Build and open Fleetworks** from the run configuration menu, and click **Run**. [Shared run configuration](../../.idea/runConfigurations/Build_and_open_Fleetworks_Embedded.xml)
 
 **Terminal.** Run the same command from the repository root.
 
 ```sh
-PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
-  python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded
+python3 -B scripts/fleetworks_quick_start.py --profile debug
 ```
 
-The launcher builds and opens the app, then starts its bundled Embedded companion. Automatic startup uses macOS Accessibility. If macOS asks for permission, allow RustRover or Terminal under **System Settings → Privacy & Security → Accessibility**. To start the companion by hand, omit `--start-embedded`, then click **Start Embedded Backend** in Fleetworks.
+Quick Start checks the shared `target/` bundle against the invoking checkout's committed app inputs, Mac architecture, build profile, and Rune revision. It opens a matching bundle immediately. If the cached bundle's source is stale, it builds the invoking checkout's committed revision with the same shared Cargo cache, then installs and opens the new bundle. Quick Start prompts for a source on first use or when the cached package is incompatible with the requested platform or profile.
 
-The launcher reuses the repository's Cargo cache and prints the app path before building. The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel. Use `--profile release` for the optimized bundle in the sibling `release` directory. Embedded data stays in `.agent-scratch/native-quick-start-profile/` across rebuilds. Use `--help` for custom paths and verified offline artifacts.
+On launch, choose **Default folder** or a saved workstation folder. Embedded checks access and starts after you choose. For automation, pass `--start-embedded` to select **Default folder** explicitly.
+
+At the source prompt, press Enter for the latest `origin/nightly`. Type `pr` to list open PRs targeting `nightly`, then enter a PR number. You can also enter a PR number or commit SHA directly.
+
+| Flag | Build source |
+| --- | --- |
+| `--nightly` | Fetch and build the latest `origin/nightly`. |
+| `--pr 78` | Build the exact head of open PR #78. The PR can target `nightly` directly or the branch of one open PR in this repository that targets `nightly`. |
+| `--commit <sha>` | Build a Git commit. Supply the full SHA if the commit is unavailable locally. |
+| `--source-dir .` | Build the current checkout, including uncommitted edits. You can also point to another worktree of the same repository. |
+
+Each flag skips the source prompt. Nightly, PR, and commit selections switch the dedicated `.agent-scratch/worktrees/quick-start-source/` worktree to the selected revision. For every source selection, Quick Start builds the desktop and Embedded companion using the main repository checkout’s `target/` as the shared Cargo target directory.
+
+To replace an ongoing build, run Quick Start again for the same workstation profile and choose your source. Quick Start stops the old build and waits for its processes to exit before using the worktree and cache. If installation or launch has begun, the new run waits for that handoff to finish. A request for a different `--profile-dir` reports that Quick Start is busy. If an older launcher holds the lock, stop it from its original RustRover run or terminal and retry.
+
+Once a source build succeeds, Quick Start asks the running app for the selected bundle and profile to quit, waits for its Embedded companion to exit, then installs and opens the replacement. A build failure leaves the running app available. Each checkout keeps its private profile under `~/Library/Application Support/Fleetworks/Quick Start/`. To open a profile from an earlier Quick Start, pass `--profile-dir .agent-scratch/native-quick-start-profile`.
+
+The debug bundle is `target/native/aarch64-apple-darwin/debug/Fleetworks.app` on Apple Silicon and `target/native/x86_64-apple-darwin/debug/Fleetworks.app` on Intel, relative to the main checkout. Use `--profile release` for the optimized bundle in the sibling `release` directory. Use `--reuse-bundle` to require that the cached bundle also matches the checkout’s app build inputs, or `--app-artifact <id>` to open a compatible verified Actions app. Use `--help` for custom paths.
+
+For a desktop-only change, `--app-artifact <id> --rebuild-desktop` builds the desktop in the shared Cargo cache and retains the verified companion and its bundled Assistant pack from the compatible hosted app.
+
+#### Enable Assistant
+
+New Embedded bundles include the verified worker and GPT-2 Small model. Turn on **Assistant** in **Settings → Computer** and open the Inbox Assistant. The Embedded companion verifies and loads the included files on the device.
 
 #### Add the Assistant pack
 
-Sign in with `gh auth login` using an account with access to the repository. In a Fleetworks Actions run for your checkout, find the **Fleetworks-Inbox-QA-Pack** artifact with the target printed by Quick Start. Intel uses `x86_64-apple-darwin` and Apple Silicon uses `aarch64-apple-darwin`. Use the numeric artifact ID from that artifact's link as `QA_ARTIFACT_ID`. The launcher checks the pack against the matching platform's Embedded inference smoke receipt, including the archive and manifest digests.
-
-```sh
-PATH="$HOME/.cargo/bin:$PATH" CARGO_BUILD_JOBS=1 \
-  python3 -B scripts/fleetworks_quick_start.py --profile debug --start-embedded \
-  --inbox-artifact "$QA_ARTIFACT_ID"
-```
-
-The script registers the pack in the Quick Start profile. In the app it opens, enable **Backend inference** under **Settings → Connection**, then check **Settings → Assistant**. The pack includes FLAN-T5 Small and the native worker. The companion provisions Base separately when selected and resources allow. On a new computer, run the same script with that computer's matching artifact ID. The installed pack and downloaded model assets persist across app rebuilds. If the artifact expires, use a newer compatible run with a verified pack. [Offline setup and resource requirements](../../deploy/inbox-qa.md)
+An older app without bundled support can use a compatible, smoke-verified Assistant pack installed in the selected Embedded profile. Verified profile installations and model upgrades persist across app rebuilds. [Offline installation and resource requirements](../../deploy/inbox-qa.md#verified-offline-packs)
 
 If an older copy of the launcher reports `Select the root of a Fleetworks checkout` from the repository root, run `git --version`. Older Git versions such as 2.30 can trigger this error on either Mac architecture. The current launcher resolves Git's checkout paths on both older and newer versions. To run an older copy, use Apple Git by prepending `/usr/bin` to `PATH` for that command.
 
+#### Clear Default workstation data
+
+Quit Fleetworks and run this command from the repository root to clear the Default folder's Embedded database, jobs, logs, search index, and Assistant conversations.
+
+```sh
+python3 -B scripts/fleetworks_reset_local_data.py --apply
+```
+
+Omit `--apply` to preview the directories. The script defaults to the Quick Start profile. Pass `--profile-dir "$HOME"` for the standard desktop profile or specify the home used by a custom Quick Start profile.
+
+The reset preserves API keys, model assignments, saved connections, resource preferences, and installed model files. Embedded registers again automatically when it starts with the fresh database. Turn on **Assistant** again in **Settings → Computer**.
+
 ### Build and backend options
 
-Distributed setup uses [operator pairing and the system keyring](../../docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target). Embedded setup uses **Start Embedded Backend** and a private companion state directory. See the [backend type and parity contract](../../docs/wiki/code/native-connections.md#backend-types-and-parity).
+Select **Default folder** or a saved folder to make **Connect** available. On Status, select the cloud avatar to open a gateway dialog with operator pairing and the system keyring. With Embedded connected, the cloud is above **Choose folder**. With Distributed selected, open the bottom-right **Connect** avatar to find it. Each Embedded folder holds private companion state. [Pairing and Keychain](../../docs/wiki/code/native-connections.md#pairing-and-keychain-agreed-target) · [Backend types and parity](../../docs/wiki/code/native-connections.md#backend-types-and-parity)
 
 Use the complete-app helper; agent builds add `--agent` and reuse the shared debug graph. Opening the app is an explicit action.
 
 Build flow: live Cargo progress/diagnostics and stage markers on stderr → package/validate → artifact paths and result metadata. `--open` opens only after validation and preserves an already running app; add `--diagnostic` (`fleetworks-desktop --diagnostic`) for foreground stderr startup diagnostics and early-crash capture instead of silent GUI exit. [Build loop](../../docs/diagrams/dev-loop-native.html)
 
+Supply the verified worker archive and digest receipt for the checkout revision and host target when building an Embedded bundle. Use `--without-companion` for a client-only Distributed build.
+
 ```sh
-python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --inbox-pack-archive "$QA_ARCHIVE" --inbox-pack-digests "$QA_DIGESTS"
 ```
 
 For a fresh or existing Distributed review using a loopback gateway, run:
@@ -59,9 +88,9 @@ For a fresh or existing Distributed review using a loopback gateway, run:
 python3 deploy/native_review.py up
 ```
 
-This command auto-detects host platform and initializes `native-local` on port `18091` if needed (without overwriting an existing root `compose.env`), preserves existing credentials/data, adds missing Operator provisioning, validates local Docker/configuration, builds the configured images with live output, then restarts only that review after a successful build and waits for readiness. On supported macOS and Linux x86_64 hosts it then builds/opens the app using `build-native --target host --profile debug --open`; native build failure leaves the healthy backend running. Add `--backend-only` to skip the app step; unsupported hosts (such as Linux ARM64) skip it automatically. It prints the actual gateway URL and approval command. Use `prepare --name native-local` for an offline provisioning/command preview or [`init`](../../deploy/README.md#initialize-a-fresh-review) for offline setup. [Backend review workflow](../../deploy/README.md#prepare-an-existing-review)
+This command auto-detects host platform and initializes `native-local` on port `18091` if needed (without overwriting an existing root `compose.env`), preserves existing credentials/data, adds missing Operator provisioning, validates local Docker/configuration, builds the configured images with live output, then restarts only that review after a successful build and waits for readiness. On supported macOS and Linux x86_64 hosts it then builds and opens the client with `build-native --target host --profile debug --without-companion --open`. A native build failure leaves the healthy backend running. Add `--backend-only` to skip the app step. Unsupported hosts such as Linux ARM64 skip it automatically. It prints the actual gateway URL and approval command. Use `prepare --name native-local` for an offline provisioning/command preview or [`init`](../../deploy/README.md#initialize-a-fresh-review) for offline setup. [Backend review workflow](../../deploy/README.md#prepare-an-existing-review)
 
-Open **Settings → Connection**, select **Distributed**, enter the helper's gateway URL and choose **Connect**. Share the displayed pairing request ID/code with the [gateway operator](../../docs/wiki/code/native-connections.md#operator-approval-and-revocation). The app authenticates approved access, saves it in macOS Keychain or Linux D-Bus Secret Service (or keeps it in process memory when explicit Linux session-only mode is selected) and registers the installation. Later connections use that exact origin/deployment; missing/denied access has no silent file fallback. Retry preserves an uncertain request; Pair again explicitly replaces it.
+On Workstation Status, use **Workstation → Choose folder** if you have yet to select a folder. Open **Workstation** and select the cloud avatar above **Choose folder** when Embedded is connected. With Distributed selected, open the bottom-right **Connect** avatar to find the cloud. In the dialog, enter the helper's gateway URL and choose **Connect**. Share the displayed pairing request ID and code with the gateway operator. The app authenticates approved access, saves it in macOS Keychain or Linux D-Bus Secret Service (or keeps it in process memory when explicit Linux session-only mode is selected) and registers the installation. Select **Open Workstation** after registration. Later connections reuse access for that exact origin and deployment. **Retry** preserves an uncertain request. **Pair again** explicitly replaces it. [Operator approval and revocation](../../docs/wiki/code/native-connections.md#operator-approval-and-revocation)
 
 Protected settings create no default child and contain no polling/access secrets. The opaque workstation ID is the browser Connect ID, not a credential. Optional IP metadata never defines identity; WebRelay remains independent.
 
@@ -77,7 +106,7 @@ Add `--provision-gateway-credential` to save a protected exact-origin file refer
 
 ## Embedded desktop in Docker
 
-Use the Linux x86_64 development image when you want the Rune app and its Embedded companion in one container. The desktop opens its usual backend chooser. Select **Embedded**, then choose **Start Embedded Backend**. The app starts its packaged companion over a private Unix socket, so the container needs no published backend port.
+Use the Linux x86_64 development image when you want the Rune app and its Embedded companion in one container. Select **Default folder** to start the packaged companion over a private Unix socket. The container needs no published backend port.
 
 Download the `Fleetworks-Embedded-Desktop-Docker-Archive-*` artifact from an [opt-in image run](../../docs/wiki/code/ci.md#embedded-desktop-docker-image), verify its checksum, then load the image.
 
@@ -123,7 +152,7 @@ On Linux, use **Enter actor CSV path** to type an absolute path to a local `.csv
 
 After updating maintenance code, close an already running Fleetworks app, then run `python3 deploy/native_review.py up --name native-local` to coordinate schema 11 bootstrap/services and rebuild backend and native app. The helper's `--open` preserves an existing running instance, so leaving it open would retain the older app.
 
-News Cycles uses authoritative history/counts and workstation history tombstones; shared evidence and audit remain. Brain is one search field, bounded results and a dossier. Tools are service/provider cards with a key modal; manual tool runs/results are outside the native surface. Models provides inline keys and supported role-routing controls while preserving hidden fields/secrets and revision conflicts. Jobs & Logs shows server-enforced workstation activity and safe selected-job summaries without filters, action toolbars or raw provider output.
+**Data** searches the actor index and opens dossiers. Select the **Actors** avatar to browse the catalog. Vault filters tool-provider key slots and opens a masked key editor from each authorized provider avatar. Roles opens model assignments and ordered fallbacks from a role avatar grid. Tools filters the advertised tool grid. Jobs shows server-enforced workstation activity and the selected job's authorized actions above its operational logs.
 
 Durable acceptance is queued, not completed. Uncertain requests retain the exact request/body/context and original registration for read-only reconciliation. Changing a gateway fences old responses, caches and confirmations. Missing optional services disable only affected actions. Unknown values remain unavailable; app navigation never submits backend work.
 
@@ -148,6 +177,8 @@ Pairing tests use injected Keychain stores. Installed-app launch, real Keychain 
 
 ## Startup, utilities and materials
 
-A cold launch opens **Choose a backend** with the animated Quiet Orbit mark and two interactive tiles. Select **Embedded** or **Distributed** to show setup, then explicitly start or connect. **Back** returns to the chooser with the settled mark. Launches with `--api-origin` or `--api-token-file` skip the chooser. The `backend-choice` fixture shows the production chooser with synthetic effects. The toolbar has a command button (Cmd/Ctrl+K), an inbox bell and an Assistant toggle. The Assistant is off by default and sends a turn to the backend's chat endpoint, which only answers ok; there are no replies yet.
+A cold launch shows the full-screen workstation chooser beneath the Fleetworks mark. Choose **Default folder** or a saved folder to start Embedded and proceed through registration and health checks. Each completed setup slide advances within one second. **Enter Workstation** is available as soon as the final checklist opens. **Add folder** opens the path field and directory picker. **Continue offline** opens Workstation Status without selecting a folder. **Back** from an Embedded setup step returns focus to the selected folder tile. Launches with `--api-origin` or `--api-token-file` bypass the chooser. The `backend-choice` fixture uses synthetic data.
+
+The bottom-left **Workstation** avatar stays fixed over the scrolling Status content. In Embedded mode, **Workstation** opens upward with **Choose folder** and an up chevron, including after **Continue offline**. When Embedded connects, the Distributed cloud appears above **Choose folder** and **Seed actors** appears directly below it when the catalog needs data. After selecting a folder, the fixed bottom-right **Connect** avatar stays visible with **Workstation** collapsed. Open **Connect** to show **Stop Embedded** when connected or **Start Embedded** when offline. An up chevron sits between **Connect** and the power action above it. With Distributed selected, **Workstation** opens **Choose folder** to the right and the cloud action is in **Connect**. Opening either group closes the other. Escape closes the open group and returns focus to its avatar. **Add folder** is inside the full chooser. The cloud avatar opens Distributed setup in a dialog over Status. Starting Embedded opens the folder chooser. From Status, confirm **Stop Embedded** to shut down the running companion gracefully. **Cancel** or Escape keeps it running. Closing the folder chooser without making a backend selection returns to the current session. [Startup and connection guide](../../docs/wiki/code/native-connections.md#cold-launch-startup)
 
 Glass surfaces (the Assistant composer and the command panel) use a same-window blur. They draw opaque, with the same bounds, when macOS Reduce Transparency is on or when `FLEETWORKS_OPAQUE_MATERIALS` is `1`, `true`, `yes` or `on`. Linux no longer forces the opaque mode.

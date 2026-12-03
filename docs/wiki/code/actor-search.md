@@ -12,6 +12,10 @@ no index origin, write token, filesystem path or engine document address.
 
 [![Source intent, private projection and canonical discovery](../../diagrams/actor-search.svg)](../../diagrams/actor-search.html)
 
+The **Search actors** field in native **Data** queries actor names, aliases, and descriptions in the actor index. The **Actors** avatar opens a catalog that reads shared, active canonical actors in ID order through `GET /api/v1/actors/browse`. Both HTTP and Embedded IPC use the backend read permission. Browse results are available before the search index is built. The API accepts up to 25 projections per page. The forward scan starts after the supplied cursor and applies eligibility before the page limit. One additional eligible row establishes whether to return a continuation.
+
+Native requests ten records on opening the list and uses the returned cursor to load ten more when the reader scrolls to the end. **Load more** offers the same continuation when the whole page fits on screen. The list retains up to 480 actors. Return to the search field to narrow a larger catalog.
+
 ## Ownership and entry points
 
 | Source | Responsibility |
@@ -93,6 +97,8 @@ completion recheck current owner/epoch/live lease/cancellation under the parent
 job guard alongside the existing source seed lease. Client origin fields do not
 construct this execution identity.
 
+Reader acknowledgement settles the durable index cause and advances the catalog cursor even after automatic Jobs retention expires its history. A retained Jobs row receives progress and completion under the parent guard. An expired row stays absent. Manual Delete still waits for the active indexing child to settle.
+
 ## Rebuild and recovery
 
 An authorized registered maintenance request to
@@ -100,12 +106,12 @@ An authorized registered maintenance request to
 Reindex Job. Its consumer is enabled only with the configured real index pump.
 Status, query and readiness reads do not start work. Workstation Status, Inbox,
 and the shared **Status checks** table label automatic catch-up as background
-indexing. The Jobs & Logs rail badge follows the registered workstation’s active
+indexing. The Jobs rail badge follows the registered workstation’s active
 tracked jobs, including a
 queued, running or retrying actor reindex, while another destination is open.
-From Workstation Status's **Actor search** hero card, **Build actor index** /
-**Rebuild actor index** opens an inline confirmation modal (`Escape` cancels and
-restores button focus). Before issuing the HTTP POST, the native client
+In Workstation Status, the **Actor search** row’s **Build actor index** icon
+opens a confirmation dialog when the backend admits the action. `Escape` cancels
+and restores focus to the icon. Before issuing the HTTP POST, the native client
 persists the pending `reindex_actors` request ID and `original_registration_id`
 so uncertain delivery or network drops reconcile read-only via
 `GET /api/v1/workstation/requests/detail`, clearing the durable journal on
@@ -122,6 +128,15 @@ visible delta checkpoint. It scans canonical keys in bounded pages and gives
 delta catch-up a turn after three scan pages. Ongoing source writes remain in the
 outbox. The active writer closes before the shadow writer opens, sharing the
 same writer/merge budget; queries continue against the last verified reader.
+
+At the start of a shadow scan, the coordinator counts the canonical `brain_actor`
+keys in its scan range and saves the expected total with the rebuild. The count
+includes actors retained from earlier seeds. Existing scans without that field
+measure the remaining keys once and add the acknowledged rows. Logs and Assistant
+threads report the percentage of rows scanned while that total supports it. If
+the catalog grows past the expected count, the next verified scan end supplies
+the actual total. The job continues through catch-up and promotion after the
+scan reaches 100%.
 
 After scan and delta catch-up, an explicit complete barrier must be committed and
 visible in the replacement. Promotion atomically publishes a synced manifest
@@ -151,7 +166,8 @@ retirement paths preserve this shared corpus and index.
 ## Shared bounds and pressure
 
 The validated [ActorIndexLimits](../../../crates/fleetworks-contracts/src/actor_index.rs)
-policy applies to one backend resource, not once per native workstation.
+policy applies to one backend resource. The following defaults apply to Distributed.
+Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup.
 
 | Control | Current starting policy |
 | --- | --- |
@@ -171,6 +187,13 @@ fail closed; stale service observations pause bulk source work. Retry-After is
 persisted without shortening a valid server delay to the local backoff cap.
 Transient failures back off and cool down; authentication, identity, schema or
 oversize conflicts preserve intent for correction.
+
+Embedded sizes the writer from memory headroom and CPU worker capacity, within
+the existing two-writer-thread and 256 MiB bounds. The source seed keeps one
+ordered transaction stream so canonical rows, index events, and checkpoint
+progress commit together. Raising the presets can reduce pressure pauses and
+let independent validation and index workers do more work. Transaction ordering,
+index start pacing, merge bounds, and foreground query latency still govern throughput.
 
 [NativeWorker local pressure](../../../services/api-host/src/native_bulk_pressure.rs)
 also gates bulk admission using its own RSS and workspace free disk. Its

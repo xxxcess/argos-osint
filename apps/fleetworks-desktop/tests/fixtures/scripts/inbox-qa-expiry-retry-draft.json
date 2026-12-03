@@ -1,0 +1,6 @@
+{
+  "events": [
+    { "t": 0.25, "type": "click", "key": "inbox-qa-composer" },
+    { "t": 0.36, "type": "type", "text": "Why isn’t actor search ready?", "every": 0.014 }
+  ]
+}

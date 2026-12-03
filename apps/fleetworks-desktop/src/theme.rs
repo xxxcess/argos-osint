@@ -139,6 +139,13 @@ impl StatusTone {
 
 /// Construct the native palette without a theme download or web build.
 pub fn kit() -> Kit {
+    thread_local! {
+        static BASE_KIT: Kit = build_kit();
+    }
+    BASE_KIT.with(Kit::clone)
+}
+
+fn build_kit() -> Kit {
     let mut kit = Kit::from_palette_focus(
         PaletteSeed {
             bg: hex(BACKGROUND),

@@ -3,7 +3,9 @@
 use argos_osint_core::storage::inbox_qa::Observation;
 use argos_osint_core::storage::inbox_qa::ObservationValue;
 use argos_osint_core::storage::inbox_qa::Source;
+use argos_osint_core::storage::inbox_qa::PREVIOUS_OBSERVATION_LABEL;
 use chrono::DateTime;
+use fleetworks_contracts::chat::QaEvidenceProvenance;
 use fleetworks_contracts::chat::QaMeasurement;
 use fleetworks_contracts::chat::QaMeasurementUnit;
 use fleetworks_contracts::chat::QA_MAX_WORDS;
@@ -35,6 +37,41 @@ pub(super) fn append(
     let Some((text, measurement)) = describe(previous, current) else {
         return false;
     };
+    append_passage(previous, text, measurement, passages, sources)
+}
+
+/// Keep the earlier job's identity and timestamp explicit alongside readiness.
+pub(super) fn append_index_job(
+    previous: &Observation,
+    current: &Observation,
+    passages: &mut Vec<QaPassage>,
+    sources: &mut Vec<Source>,
+) -> bool {
+    if previous.source.kind != fleetworks_contracts::chat::ChatSourceKind::Job
+        || describe(previous, current).is_none()
+    {
+        return false;
+    }
+    let (ObservationValue::State(before), ObservationValue::State(now)) =
+        (&previous.value, &current.value)
+    else {
+        return false;
+    };
+    let also = if before == now { " also" } else { "" };
+    let text = format!(
+        "The same indexing job was{also} {before} at {}.",
+        previous.observed_at,
+    );
+    append_passage(previous, text, None, passages, sources)
+}
+
+fn append_passage(
+    previous: &Observation,
+    text: String,
+    measurement: Option<QaMeasurement>,
+    passages: &mut Vec<QaPassage>,
+    sources: &mut Vec<Source>,
+) -> bool {
     let current_words: usize = passages
         .iter()
         .map(|passage| passage.text.split_whitespace().count())
@@ -47,8 +84,9 @@ pub(super) fn append(
     sources.push(Source {
         opaque_id,
         reference: previous.source.clone(),
-        label: "Previous observation".into(),
+        label: PREVIOUS_OBSERVATION_LABEL.into(),
         observed_at: previous.observed_at.clone(),
+        provenance: Some(QaEvidenceProvenance::PreviousObservation),
         measurement,
         whole_passage: false,
     });
@@ -175,5 +213,27 @@ mod tests {
             )
         )
         .is_none());
+    }
+
+    #[test]
+    fn index_comparison_keeps_the_original_time_and_requires_the_same_job() {
+        let before = job("index", "2026-11-28T15:00:00Z", "running");
+        let now = job("index", "2026-11-28T15:00:08Z", "failed");
+        let different = job("new-index", &now.observed_at, "failed");
+        let mut passages = Vec::new();
+        let mut sources = Vec::new();
+        assert!(!append_index_job(
+            &before,
+            &different,
+            &mut passages,
+            &mut sources
+        ));
+        assert!(append_index_job(&before, &now, &mut passages, &mut sources));
+        assert_eq!(
+            passages[0].text,
+            "The same indexing job was running at 2026-11-28T15:00:00Z."
+        );
+        assert_eq!(sources[0].observed_at, before.observed_at);
+        assert_eq!(sources[0].reference, before.source);
     }
 }

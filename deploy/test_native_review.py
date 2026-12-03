@@ -419,7 +419,7 @@ class PrepareReviewTests(unittest.TestCase):
             self.assertEqual(commands[4][-1], "ps")
             self.assertEqual(commands[5], [native_review.sys.executable,
                 str(root.resolve() / "scripts/fleetworks_candidate.py"),
-                "build-native", "--target", "host", "--profile", "debug", "--open"])
+                "build-native", "--target", "host", "--profile", "debug", "--without-companion", "--open"])
             for command in (commands[0], *commands[2:5]):
                 self.assertIn(str(workspace / "compose.env"), command)
                 self.assertIn("fleetworks-native-review-local", command)
@@ -548,7 +548,7 @@ class PrepareReviewTests(unittest.TestCase):
             self.assertEqual(processes.call_args.args[0], [
                 native_review.sys.executable,
                 str(root.resolve() / "scripts/fleetworks_candidate.py"),
-                "build-native", "--target", "host", "--profile", "debug", "--open",
+                "build-native", "--target", "host", "--profile", "debug", "--without-companion", "--open",
             ])
             self.assertIn("Linux native review uses unlocked Secret Service or session-only credentials", output.getvalue())
             with mock.patch.object(native_review.sys, "platform", "linux"), \
@@ -636,7 +636,7 @@ class PrepareReviewTests(unittest.TestCase):
             self.assertEqual(commands[5], [
                 native_review.sys.executable,
                 str(root.resolve() / "scripts/fleetworks_candidate.py"),
-                "build-native", "--target", "host", "--profile", "debug", "--open",
+                "build-native", "--target", "host", "--profile", "debug", "--without-companion", "--open",
             ])
             self.assertIn("Prepared isolated backend review:", output.getvalue())
             self.assertIn("[6/6]", output.getvalue())

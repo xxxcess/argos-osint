@@ -256,6 +256,23 @@ async fn canonical_shadow_restarts_exact_pending_then_promotes_only_verified_vis
     )
     .await
     .expect("canonical seed");
+    actor_catalog::seed_actors(
+        &repo,
+        actors(1),
+        "smaller-synthetic-catalog",
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .await
+    .expect("a later seed retains the earlier actors");
+    assert_eq!(
+        setup_jobs::actor_seed_observation(&repo)
+            .await
+            .expect("latest seed observation")
+            .expect("seed receipt")
+            .total,
+        1
+    );
     let (delivery, mut status) = fixture(&repo).await;
     let claimed = &delivery.task;
     index::request_rebuild(&repo, claimed)
@@ -326,6 +343,12 @@ async fn canonical_shadow_restarts_exact_pending_then_promotes_only_verified_vis
     index::rebuild_acknowledge(&repo, &lease, &receipt(&replay), at)
         .await
         .expect("visible scan receipt");
+    let progress = index::observe_rebuild(&repo, &claimed.job_id)
+        .await
+        .expect("job progress after restart")
+        .expect("durable rebuild");
+    assert_eq!(progress.scanned, 128);
+    assert_eq!(progress.scan_total(), Some(129));
     status.rebuilding.as_mut().expect("shadow").writer_epoch = lease.epoch;
     // A concurrent lifecycle producer must become a revisioned catch-up
     // tombstone rather than resurrecting the earlier scan's active actor.
@@ -381,7 +404,7 @@ async fn canonical_shadow_restarts_exact_pending_then_promotes_only_verified_vis
                 assert!(index::rebuild_promoted(&repo, &lease, &wrong, at)
                     .await
                     .is_err());
-                assert_eq!(request.catchup_checkpoint, 130);
+                assert_eq!(request.catchup_checkpoint, 131);
                 index::rebuild_promoted(&repo, &lease, &accepted, at)
                     .await
                     .expect("reader switch receipt");
@@ -401,7 +424,7 @@ async fn canonical_shadow_restarts_exact_pending_then_promotes_only_verified_vis
         .expect("source receipt")
         .expect("source");
     assert_eq!(source.index_generation, "g2");
-    assert_eq!(source.acknowledged_sequence, 130);
+    assert_eq!(source.acknowledged_sequence, 131);
     assert_eq!(
         index::observe_rebuild(&repo, &claimed.job_id)
             .await

@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use fleetworks_workstation::native::BackendKind;
+use fleetworks_workstation::native::DEFAULT_LOCAL_ORIGIN;
 use rune::App;
 use rune::Chrome;
 use rune::TextEdit;
@@ -31,6 +33,9 @@ struct Options {
     provision_gateway_credential: bool,
     #[arg(long)]
     local_backend_bin: Option<PathBuf>,
+    /// Start the internal Default Embedded folder through native startup.
+    #[arg(long, conflicts_with_all = ["api_origin", "api_token_file"])]
+    start_embedded: bool,
     #[arg(long)]
     diagnostic: bool,
 }
@@ -64,6 +69,7 @@ fn parse_options(
             || argument.starts_with("--workspace=")
             || argument.starts_with("--local-backend-bin=")
             || argument == "--provision-gateway-credential"
+            || argument == "--start-embedded"
             || argument == "--diagnostic"
             || matches!(argument.as_str(), "--help" | "-h" | "--version" | "-V")
         {
@@ -118,7 +124,7 @@ fn diagnostic_preflight(options: &Options) -> anyhow::Result<DiagnosticReport> {
     })
 }
 
-/// Start the protected native shell without starting or configuring a backend.
+/// Open the protected native shell and honor explicit startup arguments.
 pub fn run() -> anyhow::Result<()> {
     let (options, tooling) = match arguments() {
         Ok(parsed) => parsed,
@@ -160,7 +166,7 @@ pub fn run() -> anyhow::Result<()> {
         .build()?;
     let services = Arc::new(GatewayEffects::new(runtime.handle().clone()));
     let init_services = services.clone();
-    // A scripted launch with an explicit gateway skips the interactive splash and choice.
+    // Explicit gateway launches bypass the interactive Embedded folder picker.
     let interactive_startup = options.api_origin.is_none() && options.api_token_file.is_none();
     let app = App::new(app::spec())
         .init(move || {
@@ -175,12 +181,17 @@ pub fn run() -> anyhow::Result<()> {
                 state.connection.token_file = TextEdit::new(path.to_string_lossy());
             }
             if interactive_startup {
+                state.backend_kind = BackendKind::Local;
+                state.connection.origin = TextEdit::new(DEFAULT_LOCAL_ORIGIN);
+                state.connection_profiles.initial_selection_applied = true;
                 state.startup = crate::startup::Startup::cold_launch();
+                if options.start_embedded {
+                    state.startup.request_default_embedded();
+                }
             }
             state.local_backend.cli_binary_override = options.local_backend_bin.clone();
-            state.local_backend.refresh_binary_status();
-            // Load local workstation metadata and preload any saved origin only;
-            // neither Embedded nor Distributed starts or connects until explicit user action.
+            // Load settings for the chooser. Embedded validates its companion and state directory
+            // when a folder is selected.
             state.initialize_workspaces(options.workspace.clone());
             state
         })
@@ -233,6 +244,33 @@ mod tests {
             Some("https://gateway.example.test")
         );
         assert_eq!(tooling, vec!["--custom-rune-flag"]);
+    }
+
+    #[test]
+    fn parses_start_embedded_as_an_explicit_native_choice() {
+        let (default, _) = parse_options([]).expect("ordinary launch");
+        assert!(!default.start_embedded);
+        let (embedded, tooling) = parse_options([
+            "--start-embedded".to_owned(),
+            "--local-backend-bin=/fixture/argos-api-host".to_owned(),
+            "--custom-rune-flag".to_owned(),
+        ])
+        .expect("parse Embedded launch");
+        assert!(embedded.start_embedded);
+        assert_eq!(
+            embedded.local_backend_bin.as_deref(),
+            Some(std::path::Path::new("/fixture/argos-api-host"))
+        );
+        assert_eq!(tooling, vec!["--custom-rune-flag"]);
+
+        for override_arg in [
+            "--api-origin=https://gateway.example.test",
+            "--api-token-file=/fixture/gateway-token",
+        ] {
+            let error = parse_options(["--start-embedded".to_owned(), override_arg.to_owned()])
+                .expect_err("Embedded and gateway launch choices conflict");
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

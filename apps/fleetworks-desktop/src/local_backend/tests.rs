@@ -25,6 +25,8 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use fleetworks_contracts::Ready;
 use fleetworks_workstation::native::BackendKind;
+use rune::Env;
+use rune::Runtime;
 
 use super::*;
 use crate::app::Load;
@@ -64,6 +66,7 @@ fn local_ready() -> Ready {
 }
 
 fn register_local_state(state: &mut State, process: Arc<LocalBackendProcess>) {
+    state.connection_profiles.embedded_target_selected = true;
     state.backend_kind = BackendKind::Local;
     state.connection.origin = rune::TextEdit::new("local://embedded");
     state.connection.status = ConnectionStatus::Connected;
@@ -311,10 +314,9 @@ async fn local_ipc_handshake_capabilities_missing_optional_nlp_and_classifier() 
     );
 }
 
-#[tokio::test]
-async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdown_ack() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+async fn local_shutdown_fixture(
+    state_dir: PathBuf,
+) -> (Arc<LocalBackendProcess>, tokio::task::JoinHandle<String>) {
     let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
 
     let caps = local_capabilities(&["nlp", "classifier"]);
@@ -360,7 +362,14 @@ async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdo
             .await
             .expect("attach process"),
     );
+    (process, server)
+}
 
+#[tokio::test]
+async fn window_close_preserves_local_backend_while_quit_requests_graceful_shutdown() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+    let (process, server) = local_shutdown_fixture(state_dir).await;
     let mut state = State::fixture();
     state.services = Some(Arc::new(GatewayEffects::new(
         tokio::runtime::Handle::current(),
@@ -381,6 +390,101 @@ async fn window_close_preserves_local_backend_while_quit_and_stop_trigger_shutdo
         .expect("server shutdown timeout")
         .expect("server join");
     assert_eq!(reason, "application_quit");
+}
+
+#[tokio::test]
+async fn workstation_stop_embedded_sends_shutdown_and_fences_the_old_session() {
+    const CONFIRM: &str = "stop-embedded-confirm";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let state_dir = temp.path().canonicalize().expect("canonical tempdir");
+    let (process, server) = local_shutdown_fixture(state_dir).await;
+    let mut state = State::fixture();
+    state.services = Some(Arc::new(GatewayEffects::new(
+        tokio::runtime::Handle::current(),
+    )));
+    register_local_state(&mut state, Arc::clone(&process));
+    let epoch = state.connection.epoch;
+    let size = (1280.0, 800.0);
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        size,
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    assert!(runtime.find(CONFIRM).is_none());
+    let click = |runtime: &mut Runtime<State>, key: &str, clock: f64| {
+        let (x, y) = runtime
+            .find(key)
+            .expect("visible Workstation Status control");
+        assert!(
+            (0.0..size.0).contains(&x) && (0.0..size.1).contains(&y),
+            "{key} center ({x}, {y}) is outside the window"
+        );
+        let within = runtime
+            .element_at_in(key, x, y)
+            .unwrap_or_else(|| panic!("{key} is clipped at its center"));
+        assert_eq!(
+            runtime.element_at(x, y),
+            Some(within),
+            "another element covers {key} at ({x}, {y})"
+        );
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(clock);
+    };
+
+    click(
+        &mut runtime,
+        crate::views::WORKSTATION_CONNECTION_TOGGLE,
+        0.1,
+    );
+    click(&mut runtime, crate::views::CONNECT_EMBEDDED, 0.2);
+    assert!(runtime.find("stop-embedded-dialog").is_some());
+    assert!(runtime.state.connected());
+    assert_eq!(runtime.state.connection.epoch, epoch);
+    assert!(runtime
+        .state
+        .local_backend
+        .session
+        .as_ref()
+        .is_some_and(|active| Arc::ptr_eq(active, &process)));
+    assert!(!runtime.state.local_backend.stopping);
+    tokio::task::yield_now().await;
+    assert!(!process.is_closed());
+    assert!(
+        !server.is_finished(),
+        "shutdown arrived before confirmation"
+    );
+
+    click(&mut runtime, CONFIRM, 0.3);
+    assert!(!runtime.state.connected());
+    assert!(runtime.state.client.is_none());
+    assert!(runtime.state.local_backend.session.is_none());
+    assert!(runtime.state.registration.context.is_none());
+    assert!(runtime.find("stop-embedded-dialog").is_none());
+    assert_ne!(runtime.state.connection.epoch, epoch);
+    runtime.update(|state, _| {
+        state.apply_local_backend_event(
+            epoch,
+            &process,
+            IpcEvent::JobProgress {
+                job_id: "old-session-job".into(),
+                phase: "running".into(),
+                summary: "Stale job event".into(),
+            },
+        );
+    });
+    assert!(runtime.state.local_backend.last_job_progress.is_none());
+    let reason = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server shutdown timeout")
+        .expect("server join");
+    assert_eq!(reason, "disconnect");
 }
 
 #[tokio::test]
@@ -557,4 +661,51 @@ fn stderr_excerpts_show_no_escape_fragments_and_stay_bounded() {
 
     // Invalid UTF-8 is replaced, not shown as raw bytes.
     assert!(sanitize_stderr_excerpt(b"bad \xff\xfe bytes").contains("bad"));
+}
+
+#[test]
+fn assistant_settings_diagnostic_shows_only_the_latest_pair_of_codes() {
+    let stderr = concat!(
+        "2026-12-01T18:34:56.123456Z  WARN argos_osint_api::inbox_qa: Inbox settings storage error ",
+        "qa_settings_stage=\"observe_stopping\" qa_settings_error=\"Query\"\n",
+        "\x1b[2m2026-12-01T18:35:01.000000Z\x1b[0m \x1b[33m WARN\x1b[0m ",
+        "\x1b[2margos_osint_api::inbox_qa\x1b[0m: Inbox settings storage error ",
+        "qa_settings_stage=\"write_setting\" qa_settings_error=\"contention\" extra=/private/data\n",
+        " WARN another_service: unrelated diagnostic /private/extra\n",
+    );
+    let mut local = LocalBackendState {
+        stderr_excerpt: Some(sanitize_stderr_excerpt(stderr.as_bytes())),
+        ..Default::default()
+    };
+    local.refresh_assistant_settings_diagnostic();
+
+    assert_eq!(
+        local.assistant_settings_diagnostic(),
+        Some("qa_settings_stage=write_setting · qa_settings_error=contention")
+    );
+    local.clear_runtime_notices();
+    assert_eq!(local.assistant_settings_diagnostic(), None);
+}
+
+#[test]
+fn assistant_settings_diagnostic_ignores_unknown_codes_and_unrelated_logs() {
+    const MESSAGE: &str = "argos_osint_api::inbox_qa: Inbox settings storage error";
+    let stderr = format!(
+        r#"
+WARN {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="/private/path"
+WARN {MESSAGE} qa_settings_stage="/private/path" qa_settings_error="Query"
+WARN {MESSAGE} qa_settings_stage="write_setting" detail="qa_settings_error=Query"
+INFO {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="contention"
+2026-12-01T18:35:02Z ERROR other::logs: quoted WARN {MESSAGE} qa_settings_stage="write_setting" qa_settings_error="Query"
+WARN argos_osint_api::other: Inbox settings storage error qa_settings_stage="write_setting" qa_settings_error="Query"
+WARN argos_osint_api::inbox_qa: Other storage warning qa_settings_stage="write_setting" qa_settings_error="Query"
+"#
+    );
+    let mut local = LocalBackendState {
+        stderr_excerpt: Some(sanitize_stderr_excerpt(stderr.as_bytes())),
+        ..Default::default()
+    };
+    local.refresh_assistant_settings_diagnostic();
+
+    assert_eq!(local.assistant_settings_diagnostic(), None);
 }

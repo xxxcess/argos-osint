@@ -6,8 +6,12 @@ use surrealdb::engine::any::Any;
 use surrealdb::types::{Datetime, RecordId, SurrealValue};
 use surrealdb::Surreal;
 
+use super::actor_catalog;
+use super::actor_catalog::SeedCheckpoint;
 use super::jobs::{self, ClaimedTask, NewJob, NewTask};
+use super::setup_jobs;
 use super::tx::{run_tx, RetryPolicy, Tx, TxError};
+use crate::jobs_view::progress_percentage;
 
 /// Apply after the job schema and storage metadata.
 pub const SCHEMA: &str = r#"
@@ -390,7 +394,7 @@ pub async fn claim_ready(
                      AND task.state='queued' AND task.lease_epoch=revision
                      AND task.next_eligible_at <= <datetime>$now
                      AND job.state IN ['queued','running','reconciling'] AND !job.stopped
-                     AND job.created_at >= <datetime>$fresh_after
+                     AND (job.checkpoint_activity_at ?? job.created_at) >= <datetime>$fresh_after
                      AND !job.cancel_requested AND !array::any(job.ancestors.cancel_requested)
                      AND !record::exists(type::record('job_retirement', record::id(job.root)))
                      AND array::len(task.deps)=array::len(task.deps.state)
@@ -542,7 +546,7 @@ pub async fn claim_delivery(
                    AND array::all(deps.state,'completed')) AS dependencies_complete,
                  (job.cancel_requested OR job.stopped OR array::any(job.ancestors.cancel_requested)
                    OR job.state NOTINSIDE ['queued','running','reconciling']
-                   OR job.created_at < <datetime>$fresh_after
+                   OR (job.checkpoint_activity_at ?? job.created_at) < <datetime>$fresh_after
                    OR record::exists(type::record('job_retirement', record::id(root)))) AS cancelled
                  FROM ONLY $task",
             )
@@ -591,7 +595,7 @@ pub async fn claim_delivery(
                 jobs::run(
                     &tx,
                     tx.query(
-                        "UPDATE $job SET state='running', phase='Running', updated_at=<datetime>$now
+                        "UPDATE $job SET state='running', phase='Running', resume_queued=false, updated_at=<datetime>$now
                          WHERE state='queued' RETURN NONE",
                     )
                     .bind(("job", jobs::rid("job", &task.job_id)))
@@ -865,6 +869,326 @@ async fn finish_error(
     Ok(disposition)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SeedTaskState {
+    Running,
+    Paused,
+    ResumedQueued,
+}
+
+impl SeedTaskState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::ResumedQueued => "queued",
+        }
+    }
+}
+
+#[derive(SurrealValue)]
+struct SeedActionHead {
+    lease_epoch: i64,
+    progress_done: Option<usize>,
+    progress_total: Option<usize>,
+    payload_json: String,
+    dispatch_enabled: bool,
+}
+
+async fn seed_action_head_in(
+    tx: &Tx,
+    job_id: &str,
+    task_id: &str,
+    state: SeedTaskState,
+) -> Result<Option<SeedActionHead>, TxError> {
+    let mut response = jobs::run(
+        tx,
+        tx.query(
+            "LET $setup=(SELECT operation,payload_hash,payload_json,scope_id FROM ONLY $operation);
+             LET $slot=(SELECT job_id,payload_hash,scope_id FROM ONLY setup_resource:actor_catalog);
+             SELECT lease_epoch,job.progress_done AS progress_done,job.progress_total AS progress_total,
+                 $setup.payload_json AS payload_json,
+                 (((SELECT VALUE enabled FROM ONLY job_dispatch_pool:actor_seed) ?? false)
+                 AND ((SELECT VALUE enabled FROM ONLY setup_dispatch:actor_seed) ?? false))
+                    AS dispatch_enabled
+             FROM ONLY $task
+             WHERE job=$job AND root=$job AND pool=$seed AND operation=$seed AND state=$state
+               AND lease_epoch>0 AND job.root=$job AND job.parent=NONE AND job.kind='maintenance'
+               AND job.state=$state AND job.operation=$seed AND !job.stopped AND !job.cancel_requested
+               AND ($state='running' OR (lease_owner='' AND process_owner='' AND lease_until=NONE
+                    AND job.checkpoint_activity_at!=NONE))
+               AND ($state!='queued' OR ((job.resume_queued ?? false)=true AND attempts>0))
+               AND $setup.operation=$seed AND $setup.payload_hash=input_hash
+               AND $slot.job_id=$job_id AND $slot.payload_hash=input_hash AND $slot.scope_id=$setup.scope_id
+               AND !record::exists($retired)",
+        )
+        .bind(("job", jobs::rid("job", job_id)))
+        .bind(("job_id", job_id.to_owned()))
+        .bind(("task", jobs::rid("task", task_id)))
+        .bind(("state", state.as_str()))
+        .bind(("seed", setup_jobs::SEED_POOL))
+        .bind(("operation", jobs::rid("setup_operation", job_id)))
+        .bind(("retired", jobs::rid("job_retirement", job_id))),
+    )
+    .await?;
+    jobs::take(&mut response, 2)
+}
+
+enum SeedCursor {
+    Start,
+    Saved(SeedCheckpoint),
+}
+
+impl SeedCursor {
+    fn counts(&self) -> (Option<usize>, Option<usize>) {
+        match self {
+            Self::Start => (None, None),
+            Self::Saved(checkpoint) => {
+                let (done, total) = checkpoint.counts();
+                (Some(done), Some(total))
+            }
+        }
+    }
+}
+
+async fn seed_cursor_in(
+    tx: &Tx,
+    job_id: &str,
+    head: &SeedActionHead,
+    state: SeedTaskState,
+) -> Result<Option<SeedCursor>, TxError> {
+    if state == SeedTaskState::Paused && !head.dispatch_enabled {
+        return Ok(None);
+    }
+    let Some(dataset) = setup_jobs::seed_resume_dataset_in(tx, job_id, &head.payload_json).await?
+    else {
+        return Ok(None);
+    };
+    let cursor = match actor_catalog::job_seed_checkpoint_in(tx, job_id).await? {
+        None => SeedCursor::Start,
+        Some(checkpoint)
+            if checkpoint.matches_job(job_id, &dataset.sha256, head.lease_epoch)
+                && (state == SeedTaskState::Running || checkpoint.retained_for_resume()) =>
+        {
+            SeedCursor::Saved(checkpoint)
+        }
+        Some(_) => return Ok(None),
+    };
+    if state == SeedTaskState::Paused
+        && cursor.counts() != (head.progress_done, head.progress_total)
+    {
+        return Ok(None);
+    }
+    Ok(Some(cursor))
+}
+
+/// Readiness check target for checkpointable Actor Seed jobs in one availability batch.
+#[derive(Clone, Copy)]
+pub(super) struct SeedAvailabilityCheck<'a> {
+    pub(super) job_id: &'a str,
+    pub(super) task_id: &'a str,
+    pub(super) check_pause: bool,
+    pub(super) check_resume: bool,
+}
+
+/// Batched readiness result for checkpointable Actor Seed pause/resume eligibility.
+#[derive(Default)]
+pub(super) struct SeedAvailabilityReady {
+    pub(super) pause_ready: std::collections::HashSet<String>,
+    pub(super) resume_ready: std::collections::HashSet<String>,
+}
+
+/// Evaluate pause/resume checkpoint readiness for all candidate Actor Seed rows in one transaction.
+pub(super) async fn refine_seed_availability_db(
+    db: &Surreal<Any>,
+    candidates: &[SeedAvailabilityCheck<'_>],
+) -> Result<SeedAvailabilityReady, TxError> {
+    if candidates.is_empty() {
+        return Ok(SeedAvailabilityReady::default());
+    }
+    Ok(run_tx(db, RetryPolicy::default(), |tx| async move {
+        let mut ready = SeedAvailabilityReady::default();
+        for candidate in candidates {
+            if candidate.check_pause {
+                if let Some(head) = seed_action_head_in(
+                    &tx,
+                    candidate.job_id,
+                    candidate.task_id,
+                    SeedTaskState::Running,
+                )
+                .await?
+                {
+                    if seed_cursor_in(&tx, candidate.job_id, &head, SeedTaskState::Running)
+                        .await?
+                        .is_some()
+                    {
+                        ready.pause_ready.insert(candidate.job_id.to_owned());
+                    }
+                }
+            }
+            if candidate.check_resume {
+                if let Some(head) = seed_action_head_in(
+                    &tx,
+                    candidate.job_id,
+                    candidate.task_id,
+                    SeedTaskState::Paused,
+                )
+                .await?
+                {
+                    if seed_cursor_in(&tx, candidate.job_id, &head, SeedTaskState::Paused)
+                        .await?
+                        .is_some()
+                    {
+                        ready.resume_ready.insert(candidate.job_id.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(ready)
+    })
+    .await?
+    .value)
+}
+
+/// Join Stop to the caller's authorized job-guard transaction. The guard also
+/// protects each source batch, so the cursor includes the last committed batch.
+/// Returns the pause log message if the transition was applied.
+pub(super) async fn pause_actor_seed_in(
+    tx: &Tx,
+    job_id: &str,
+    task_id: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<String>, TxError> {
+    let Some(head) = seed_action_head_in(tx, job_id, task_id, SeedTaskState::Running).await? else {
+        return Ok(None);
+    };
+    let Some(cursor) = seed_cursor_in(tx, job_id, &head, SeedTaskState::Running).await? else {
+        return Ok(None);
+    };
+    if let SeedCursor::Saved(checkpoint) = &cursor {
+        checkpoint.pause_in(tx, job_id, now).await?;
+    }
+    let (done, total) = cursor.counts();
+    jobs::run(
+        tx,
+        tx.query(
+            "UPDATE setup_resource:actor_catalog SET revision=(revision ?? 0)+1 RETURN NONE;
+             LET $open=SELECT VALUE id FROM attempt
+               WHERE task=$task AND epoch=$epoch AND finished_at=NONE;
+             UPDATE $open SET finished_at=<datetime>$now,
+               duration_ms=duration::millis(<datetime>$now-started_at),outcome='paused' RETURN NONE;
+             UPDATE $task SET state='paused',lease_epoch+=1,lease_owner='',process_owner='',
+               lease_until=NONE,heartbeat_at=NONE,finished_at=NONE,updated_at=<datetime>$now,
+               active_ms=math::sum((SELECT VALUE duration_ms ?? 0 FROM attempt WHERE task=$task))
+               RETURN NONE;
+             UPDATE $job SET state='paused',phase='Paused by user',resume_queued=false,worker_owner='',
+               active_since=NONE,heartbeat_at=NONE,finished_at=NONE,updated_at=<datetime>$now,
+               checkpoint_activity_at=<datetime>$now,progress_done=$done,progress_total=$total RETURN NONE;",
+        )
+        .bind(("job", jobs::rid("job", job_id)))
+        .bind(("task", jobs::rid("task", task_id)))
+        .bind(("epoch", head.lease_epoch))
+        .bind(("now", jobs::ts(now)))
+        .bind(("done", done))
+        .bind(("total", total)),
+    )
+    .await?;
+    jobs::rollup_in(tx, job_id).await?;
+    let message = done
+        .zip(total)
+        .and_then(|(done, total)| {
+            let percent = progress_percentage(done as u64, total as u64)?;
+            Some(format!(
+                "Paused by user after processing {done} of {total} actor rows ({percent}%)."
+            ))
+        })
+        .unwrap_or_else(|| "Paused by user".to_owned());
+    Ok(Some(message))
+}
+
+/// Resume the same pinned source and task by emitting a new outbox revision.
+pub(super) async fn resume_paused_actor_seed_in(
+    tx: &Tx,
+    job_id: &str,
+    task_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, TxError> {
+    let Some(head) = seed_action_head_in(tx, job_id, task_id, SeedTaskState::Paused).await? else {
+        return Ok(false);
+    };
+    if seed_cursor_in(tx, job_id, &head, SeedTaskState::Paused)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    jobs::run(
+        tx,
+        tx.query(
+            "UPDATE setup_resource:actor_catalog SET revision=(revision ?? 0)+1 RETURN NONE;
+             UPDATE $task SET state='queued',lease_epoch+=1,max_attempts+=1,finished_at=NONE,
+               next_eligible_at=<datetime>$now,updated_at=<datetime>$now,
+               error_category='',error_message='' RETURN NONE;
+             UPDATE $job SET state='queued',phase='Queued to resume',resume_queued=true,finished_at=NONE,
+               checkpoint_activity_at=<datetime>$now,updated_at=<datetime>$now,
+               error_category='',error_summary='' RETURN NONE;",
+        )
+        .bind(("job", jobs::rid("job", job_id)))
+        .bind(("task", jobs::rid("task", task_id)))
+        .bind(("now", jobs::ts(now))),
+    )
+    .await?;
+    Ok(true)
+}
+
+/// The exact state from which a checkpointable Actor Seed can be cancelled.
+pub(super) enum SeedCancelSource {
+    Paused,
+    ResumedQueued,
+}
+
+/// Terminally cancel checkpointed work and release its Actor Seed slot.
+/// Committed actors and their index work are preserved.
+pub(super) async fn cancel_checkpointed_actor_seed_in(
+    tx: &Tx,
+    job_id: &str,
+    task_id: &str,
+    source: SeedCancelSource,
+    now: DateTime<Utc>,
+) -> Result<bool, TxError> {
+    let (state, phase) = match source {
+        SeedCancelSource::Paused => (SeedTaskState::Paused, "Cancelled while paused"),
+        SeedCancelSource::ResumedQueued => {
+            (SeedTaskState::ResumedQueued, "Cancelled before resuming")
+        }
+    };
+    if seed_action_head_in(tx, job_id, task_id, state)
+        .await?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    actor_catalog::cancel_job_seed_checkpoint_in(tx, job_id, now).await?;
+    jobs::run(
+        tx,
+        tx.query(
+            "UPDATE setup_resource:actor_catalog SET revision=(revision ?? 0)+1,
+               job_id='',payload_hash='',scope_id='' RETURN NONE;
+             UPDATE $task SET state='cancelled',lease_epoch+=1,
+               finished_at=<datetime>$now,updated_at=<datetime>$now RETURN NONE;
+             UPDATE $job SET state='cancelled',phase=$phase,resume_queued=false,cancel_requested=true,
+               stopped=true,finished_at=<datetime>$now,checkpoint_activity_at=<datetime>$now,
+               updated_at=<datetime>$now RETURN NONE;",
+        )
+        .bind(("job", jobs::rid("job", job_id)))
+        .bind(("task", jobs::rid("task", task_id)))
+        .bind(("phase", phase))
+        .bind(("now", jobs::ts(now))),
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Requeue one failed Atlas collection task without reusing an attempt number.
 ///
 /// An explicit retry extends the cap only if all prior attempts used it.
@@ -909,7 +1233,8 @@ pub(crate) async fn retry_failed_task_in(
         tx.query(
             "LET $eligible=(SELECT VALUE id FROM ONLY $job
                     WHERE state='failed' AND operation=$operation_name AND parent=NONE
-                    AND !cancel_requested AND !stopped AND created_at>=<datetime>$fresh_after
+                    AND !cancel_requested AND !stopped
+                    AND (checkpoint_activity_at ?? created_at)>=<datetime>$fresh_after
                     AND !record::exists($retired));
                  LET $enabled=(SELECT VALUE enabled FROM ONLY $pool);
                  UPDATE $task SET state='queued', lease_epoch+=1, recoveries=0,

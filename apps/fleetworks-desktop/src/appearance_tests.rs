@@ -1,5 +1,6 @@
 //! Same-shell geometry and state assertions for explicit fixture preferences.
 
+use fleetworks_contracts::connect::RegistrationReceipt;
 use fleetworks_contracts::readiness::ReadinessCheck;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
@@ -32,9 +33,9 @@ fn runtime(page: Page, preferences: FixtureAccessibility) -> Runtime<State> {
 }
 
 #[test]
-fn wide_shell_shows_context_rail_and_compact_shell_keeps_settings_access() {
-    for (width, rail_visible) in [(1440.0, true), (1180.0, false)] {
-        for (page, show_rail) in [(Page::Workstation, false), (Page::Brain, rail_visible)] {
+fn shell_uses_the_workspace_without_an_overview_rail_and_keeps_settings_access() {
+    for width in [1440.0, 640.0] {
+        for page in [Page::Workstation, Page::Brain, Page::Jobs] {
             let mut state = crate::tests::registered_fixture();
             state.page = page;
             let mut runtime = Runtime::new(
@@ -48,10 +49,11 @@ fn wide_shell_shows_context_rail_and_compact_shell_keeps_settings_access() {
             );
             runtime.frame(0.0);
             runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("context-rail").is_none(), "{page:?}");
             assert_eq!(
-                runtime.find("context-rail").is_some(),
-                show_rail,
-                "{page:?}"
+                runtime.presented("page-content").unwrap().0[2],
+                runtime.presented("workspace-body").unwrap().0[2],
+                "{page:?} uses the full workspace at {width}"
             );
             assert!(runtime.find("open-workstation-settings").is_some());
             assert!(runtime.find("nav-workstation").is_some());
@@ -74,7 +76,10 @@ fn material_and_matte_keep_actual_toolbar_and_navigation_hit_bounds_on_all_pages
         rt.frame(0.0);
         assert!(rt.find("nav-workstation").is_some());
         assert!(rt.find("nav-setup").is_some());
-        assert!(rt.find("workstation-setup-gateway").is_some());
+        assert!(rt.find(crate::views::WORKSTATION_FOLDER_TOGGLE).is_some());
+        assert!(rt
+            .find(crate::views::WORKSTATION_CONNECTION_TOGGLE)
+            .is_none());
     }
 
     let connected_runtime = |page: Page, preferences: FixtureAccessibility| {
@@ -152,11 +157,31 @@ fn real_rune_reduced_motion_survives_fixture_false_and_fixture_true_reaches_runt
     );
 }
 
+fn set_scoped_readiness(state: &mut State, observed: &str, checks: Vec<ReadinessCheck>) {
+    let context = state
+        .registration
+        .context
+        .as_ref()
+        .expect("fixture context");
+    let mut readiness =
+        WorkstationReadiness::new(context.deployment_id.clone(), observed.to_owned(), checks);
+    readiness.registration = Some(RegistrationReceipt::new(
+        context.deployment_id.clone(),
+        context.workstation_id.clone(),
+        context.registration_id.clone(),
+        context.workstation_ip,
+        context.registration_revision,
+    ));
+    state.readiness = Load::Ready(readiness);
+    state.readiness_received_at = Some(state.clock);
+}
+
 #[test]
 fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     let mut state = crate::tests::registered_fixture();
     state.page = Page::Workstation;
     state.accessibility.fixture_override = Some(FixtureAccessibility::default());
+    state.workstation_status_checks_open = true;
     let mut runtime = Runtime::new(
         state,
         app::view,
@@ -181,31 +206,34 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
         "2026-01-01T00:00:00Z".into(),
     );
     inference.fresh_for_ms = 30_000;
-    runtime.state.readiness = Load::Ready(WorkstationReadiness::new(
-        "synthetic-deployment".into(),
-        "2026-01-01T00:00:00Z".into(),
+    set_scoped_readiness(
+        &mut runtime.state,
+        "2026-01-01T00:00:00Z",
         vec![ready, inference],
-    ));
-    runtime.state.readiness_received_at = Some(0.0);
+    );
+    runtime.reduced_motion = true;
     runtime.frame(0.0);
-    let collapsed = runtime.accessibility_json().to_string();
-    assert!(collapsed.contains("Status checks · 2 unresolved"));
-    assert!(!collapsed.contains("passed"));
-    assert!(runtime.find("readiness-trigger-gateway").is_none());
+    assert!(runtime.find("readiness-trigger-gateway").is_some());
     assert!(runtime
         .find("readiness-trigger-classifier_inference")
-        .is_none());
+        .is_some());
 
     runtime.update(|_, tx| tx.focus("status-checks-toggle", true));
     runtime.frame(1.0 / 60.0);
     assert!(runtime.elements().iter().any(|element| {
         element.focused && element.path.ends_with("/status-checks-toggle/trigger")
     }));
-    runtime.key(KeyEvent {
+    let space = || KeyEvent {
         key: Key::Text(" ".into()),
         mods: Mods::default(),
-    });
+    };
+    runtime.key(space());
     runtime.frame(2.0 / 60.0);
+    let collapsed = runtime.accessibility_json().to_string();
+    assert!(collapsed.contains("Health · Checks unresolved"));
+    assert!(runtime.find("readiness-trigger-gateway").is_none());
+    runtime.key(space());
+    runtime.frame(3.0 / 60.0);
 
     let tree = runtime.accessibility_json().to_string();
     let unsynced_glyph = runtime
@@ -229,13 +257,142 @@ fn actual_readiness_view_distinguishes_stale_ready_and_unverified_inference() {
     runtime.update(|state, _| {
         state.connection.status = crate::connection::ConnectionStatus::Disconnected;
     });
-    runtime.frame(3.0 / 60.0);
+    runtime.frame(4.0 / 60.0);
     let offline = runtime.accessibility_json().to_string();
-    assert!(offline.contains("Status checks · offline"));
+    assert!(offline.contains("Health · Backend offline"));
     assert!(offline.contains("Connect a backend to see status checks."));
     assert!(!offline.contains("Gateway: Last ready"));
     assert!(!offline.contains("Atlas BERT inference"));
     assert!(runtime.find("readiness-status-table").is_none());
+}
+
+#[test]
+fn health_shows_only_applicable_observations_and_keeps_real_failures() {
+    use fleetworks_workstation::native::BackendKind;
+
+    let observed = "2026-01-01T00:00:00Z";
+    let check = move |id, state, reason: &str| {
+        let mut check =
+            ReadinessCheck::new(id, state, reason.into(), String::new(), observed.into());
+        check.fresh_for_ms = 30_000;
+        check
+    };
+    for (backend, size, show_unknown) in [
+        (BackendKind::Local, (640.0, 480.0), false),
+        (BackendKind::Remote, (1280.0, 800.0), true),
+    ] {
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = backend;
+        state.workstation_status_checks_open = true;
+        set_scoped_readiness(
+            &mut state,
+            observed,
+            vec![
+                check(
+                    ReadinessCheckId::Gateway,
+                    ReadinessState::Ready,
+                    "gateway_reachable",
+                ),
+                check(
+                    ReadinessCheckId::Jobs,
+                    ReadinessState::Unknown,
+                    "owner_not_configured",
+                ),
+                check(
+                    ReadinessCheckId::Control,
+                    ReadinessState::NotApplicable,
+                    "distributed_service_only",
+                ),
+            ],
+        );
+        let mut runtime = Runtime::new(
+            state,
+            app::view,
+            size,
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        let tree = runtime.accessibility_json().to_string();
+        let health = if show_unknown {
+            "Checks unresolved"
+        } else {
+            "Workstation ready"
+        };
+        assert!(tree.contains(&format!("Health · {health}")));
+        assert!(tree.contains("Gateway: Ready"));
+        assert_eq!(tree.contains("Jobs: Unknown"), show_unknown);
+        assert_eq!(
+            runtime.find("readiness-trigger-jobs").is_some(),
+            show_unknown
+        );
+        assert!(runtime.find("readiness-trigger-control").is_none());
+        let assert_diagnostic_health = |runtime: &mut Runtime<State>, label: &str| {
+            runtime.update(|state, _| state.fixture_show_workstation_settings());
+            runtime.frame(0.02);
+            assert!(runtime.elements().iter().any(|element| {
+                !element.exiting
+                    && element.path.contains("/workstation-connection-details/")
+                    && element.text.as_deref() == Some(label)
+            }));
+            runtime.update(|state, _| state.close_workstation_settings());
+            runtime.frame(0.02);
+        };
+        assert_diagnostic_health(&mut runtime, health);
+
+        runtime.update(move |state, _| {
+            let Load::Ready(readiness) = &mut state.readiness else {
+                panic!("expected scoped fixture readiness");
+            };
+            readiness.checks.extend([
+                check(
+                    ReadinessCheckId::Brain,
+                    ReadinessState::NotReady,
+                    "process_not_ready",
+                ),
+                check(
+                    ReadinessCheckId::ClassifierInference,
+                    ReadinessState::Unknown,
+                    "model_unverified",
+                ),
+            ]);
+        });
+        runtime.frame(0.1);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Brain: Failed"));
+        assert!(tree.contains("Atlas BERT inference: Unknown"));
+        assert!(tree.contains("Health · Service failure"));
+        assert!(runtime.find("readiness-critical").is_none());
+        assert_diagnostic_health(&mut runtime, "Service failure");
+
+        runtime.update(|state, _| {
+            let Load::Ready(readiness) = &mut state.readiness else {
+                panic!("expected scoped fixture readiness");
+            };
+            readiness
+                .checks
+                .retain(|check| check.state == ReadinessState::NotApplicable);
+        });
+        runtime.frame(0.2);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Health · Health unchecked"));
+        assert!(tree.contains("No applicable status checks"));
+        assert!(runtime.find("readiness-status-table").is_none());
+        assert_diagnostic_health(&mut runtime, "Health unchecked");
+
+        runtime.update(|state, _| {
+            state.set_backend_kind(if show_unknown {
+                BackendKind::Local
+            } else {
+                BackendKind::Remote
+            });
+        });
+        runtime.frame(0.3);
+        assert!(matches!(runtime.state.readiness, Load::Idle));
+        assert!(runtime.find("readiness-status-table").is_none());
+    }
 }
 
 #[test]
@@ -257,7 +414,9 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
             vec![
                 "nav-workstation",
                 "status-checks-toggle/trigger",
-                "workstation-diagnostics/trigger",
+                "workstation-folder-toggle",
+                "workstation-connection-toggle",
+                "workstation-folder-choose",
             ],
         ),
         (
@@ -305,6 +464,43 @@ fn material_and_matte_preserve_interactive_hit_bounds_and_a11y_on_status_and_see
         });
         satin.frame(0.0);
         matte.frame(0.0);
+        if page == Page::Workstation {
+            let alpha = |runtime: &Runtime<State>, key: &str| {
+                runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("expected {key}"))
+                    .fill
+                    .a
+            };
+            assert_eq!(alpha(&satin, "workstation-status-actions"), 0.0);
+            assert_eq!(alpha(&matte, "workstation-status-actions"), 0.0);
+            let avatar = crate::views::WORKSTATION_FOLDER_TOGGLE;
+            let satin_alpha = alpha(&satin, avatar);
+            assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
+            assert_eq!(alpha(&matte, avatar), 1.0);
+            let connect = crate::views::WORKSTATION_CONNECTION_TOGGLE;
+            let satin_alpha = alpha(&satin, connect);
+            assert!(satin_alpha > 0.0 && satin_alpha < 1.0);
+            assert_eq!(alpha(&matte, connect), 1.0);
+            for runtime in [&mut satin, &mut matte] {
+                assert!(runtime.find("workstation-connection-options").is_none());
+                runtime.set_system_reduced_motion(true);
+                let (x, y) = runtime
+                    .find(crate::views::WORKSTATION_FOLDER_TOGGLE)
+                    .expect("Workstation avatar");
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(0.25);
+                assert!(runtime.find("workstation-folder-options").is_some());
+                assert!(runtime.find("workstation-connection-options").is_none());
+                assert!(!runtime
+                    .accessibility_json()
+                    .to_string()
+                    .contains("workstation-folder-chevron"));
+            }
+        }
 
         for key in keys {
             let interactive_bounds = |runtime: &Runtime<State>| {

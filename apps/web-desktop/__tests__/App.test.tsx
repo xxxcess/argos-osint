@@ -62,7 +62,7 @@ describe("Web Desktop App (real IntelApp)", () => {
     expect(screen.getByTestId("landing-core")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Backend" })).toBeDisabled();
     expect(
-      screen.queryByRole("button", { name: "Open Intel" }),
+      screen.queryByRole("button", { name: "Open Bulletin" }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /^Bulletin$/ }),
@@ -127,12 +127,14 @@ describe("Web Desktop App (real IntelApp)", () => {
       screen.queryByRole("button", { name: /^Bulletin$/ }),
     ).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Open Intel" })).toBeVisible(),
+      expect(
+        screen.getByRole("button", { name: "Open Bulletin" }),
+      ).toBeVisible(),
     );
     expect(
       screen.queryByRole("heading", { name: "Intelligence bulletin" }),
     ).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Open Intel" }));
+    await user.click(screen.getByRole("button", { name: "Open Bulletin" }));
     expect(screen.getByRole("button", { name: /^Bulletin$/ })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -169,7 +171,7 @@ describe("Web Desktop App (real IntelApp)", () => {
     );
     await user.click(retry);
     await screen.findByLabelText("API connected");
-    await user.click(screen.getByRole("button", { name: "Open Intel" }));
+    await user.click(screen.getByRole("button", { name: "Open Bulletin" }));
     await user.type(
       screen.getByRole("textbox", {
         name: "Search articles and actors",
@@ -181,12 +183,14 @@ describe("Web Desktop App (real IntelApp)", () => {
     );
     await user.click(screen.getByRole("button", { name: /^Backend$/ }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Open Intel" })).toBeVisible(),
+      expect(
+        screen.getByRole("button", { name: "Open Bulletin" }),
+      ).toBeVisible(),
     );
     expect(
       screen.queryByRole("button", { name: /^Bulletin$/ }),
     ).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Open Intel" }));
+    await user.click(screen.getByRole("button", { name: "Open Bulletin" }));
     expect(
       screen.getByRole("heading", { name: "Intelligence bulletin" }),
     ).toBeVisible();

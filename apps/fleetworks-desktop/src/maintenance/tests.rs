@@ -156,6 +156,172 @@ fn actor_seed_button_chooses_csv_without_submitting_a_job() {
     );
 }
 
+#[test]
+fn workstation_seed_action_validates_a_bundled_csv_before_explicit_confirmation() {
+    const SEED_ROW: &str = "readiness-action-actor_catalog-SeedActors";
+    let mut state = state(false);
+    state.page = Page::Workstation;
+    state.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+    state.seed_startup_bundled_dataset_fixture();
+    let mut runtime = runtime(state);
+    let mut clock = 0.0;
+    runtime.update(|_, tx| tx.focus(SEED_ROW, true));
+    clock += 1.0 / 60.0;
+    runtime.frame(clock);
+    runtime.key(rune::KeyEvent {
+        key: rune::Key::Text(" ".into()),
+        mods: rune::Mods::default(),
+    });
+    clock += 1.0 / 60.0;
+    runtime.frame(clock);
+    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime.find("screen-brain").is_some());
+    assert!(runtime.find("actor-seed-wizard-dialog").is_some());
+    assert!(runtime.find(SEED_ACTION_KEY).is_some());
+    let kind = DatasetKind::ActorCatalog;
+    let submission = Intent::Maintenance {
+        operation: MaintenanceOperation::SeedActors,
+    };
+    assert!(!runtime
+        .state
+        .intents
+        .contains(&Intent::UploadDataset { kind }));
+    click(&mut runtime, BUNDLED_CSV_KEY, &mut clock);
+    assert!(runtime
+        .state
+        .intents
+        .contains(&Intent::UploadDataset { kind }));
+    assert!(runtime.find("maintenance-confirm").is_none());
+    assert!(runtime.find("maintenance-upload-loading").is_some());
+
+    let mut upload = uploaded(kind);
+    upload.row_count = Some(94_987);
+    runtime.update(|state, _| {
+        state.complete_dataset_upload(
+            state.connection.epoch,
+            state.maintenance.upload_revision,
+            state.origin_revision,
+            kind,
+            Ok(upload),
+        );
+    });
+    clock += 1.0 / 60.0;
+    runtime.frame(clock);
+    assert!(runtime.find("maintenance-dataset-validated").is_some());
+    assert!(runtime.find(SEED_ACTION_KEY).is_none());
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Bundled CSV · 94,987 rows validated"));
+    assert!(!runtime.state.intents.contains(&submission));
+    click(&mut runtime, "maintenance-confirm", &mut clock);
+    assert_eq!(
+        runtime
+            .state
+            .intents
+            .iter()
+            .filter(|intent| **intent == submission)
+            .count(),
+        1
+    );
+    assert!(runtime.find("maintenance-confirm").is_none());
+    click(&mut runtime, "maintenance-cancel", &mut clock);
+    assert!(!runtime.state.maintenance.actor_seed_wizard_open());
+    assert_eq!(runtime.state.page, Page::Brain);
+    assert!(runtime
+        .elements()
+        .iter()
+        .any(|element| { element.path.ends_with("/actor-search/value/input") && element.focused }));
+}
+
+#[test]
+fn actor_seed_wizard_discards_a_validation_reply_after_back_or_cancel() {
+    let kind = DatasetKind::ActorCatalog;
+    for exit in ["actor-seed-wizard-back", "maintenance-cancel"] {
+        let mut state = state(false);
+        state.seed_startup_bundled_dataset_fixture();
+        state.fixture_show_actor_seed_wizard();
+        let mut runtime = runtime(state);
+        let mut clock = 0.0;
+        click(&mut runtime, BUNDLED_CSV_KEY, &mut clock);
+        let canceled_revision = runtime.state.maintenance.upload_revision;
+        click(&mut runtime, exit, &mut clock);
+        assert_eq!(runtime.state.page, Page::Brain);
+        assert!(matches!(runtime.state.maintenance.upload, Load::Idle));
+        if exit == "maintenance-cancel" {
+            assert!(!runtime.state.maintenance.actor_seed_wizard_open());
+            runtime.update(State::open_actor_seed_wizard);
+            clock += 1.0 / 60.0;
+            runtime.frame(clock);
+        }
+        click(&mut runtime, "actor-seed-wizard-path", &mut clock);
+        runtime.update(|state, _| {
+            state
+                .maintenance
+                .csv_path_prompt
+                .as_mut()
+                .unwrap()
+                .input
+                .replace_text("/fixture/new-actors.csv");
+        });
+        click(&mut runtime, "maintenance-csv-path-submit", &mut clock);
+        let current_revision = runtime.state.maintenance.upload_revision;
+        assert_ne!(current_revision, canceled_revision);
+        runtime.update(|state, _| {
+            state.complete_dataset_upload(
+                state.connection.epoch,
+                canceled_revision,
+                state.origin_revision,
+                kind,
+                Ok(uploaded(kind)),
+            );
+        });
+        assert!(matches!(runtime.state.maintenance.upload, Load::Loading));
+        assert!(runtime.state.maintenance.selected_dataset.is_none());
+        assert!(runtime.state.maintenance.confirmation.is_none());
+
+        runtime.update(|state, _| {
+            let mut upload = uploaded(kind);
+            upload.row_count = Some(8);
+            state.complete_dataset_upload(
+                state.connection.epoch,
+                current_revision,
+                state.origin_revision,
+                kind,
+                Ok(upload),
+            );
+        });
+        clock += 1.0 / 60.0;
+        runtime.frame(clock);
+        assert!(runtime.find("maintenance-confirm").is_some());
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("new-actors.csv · 8 rows validated"));
+        assert!(!runtime
+            .state
+            .intents
+            .iter()
+            .any(|intent| matches!(intent, Intent::Maintenance { .. })));
+    }
+}
+
+#[test]
+fn manual_github_actor_csv_download_still_requires_an_explicit_action() {
+    let mut runtime = runtime(state(false));
+    let mut clock = 0.0;
+    assert!(runtime.find(GITHUB_CSV_URL_KEY).is_none());
+    click(&mut runtime, GITHUB_CSV_KEY, &mut clock);
+    assert!(runtime.find(GITHUB_CSV_URL_KEY).is_some());
+    let intent = Intent::DownloadGithubDataset {
+        kind: DatasetKind::ActorCatalog,
+    };
+    assert!(!runtime.state.intents.contains(&intent));
+    click(&mut runtime, "maintenance-github-csv-validate", &mut clock);
+    assert!(runtime.state.intents.contains(&intent));
+    assert!(runtime.state.maintenance.confirmation.is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn opening_csv_entry_accepts_immediate_typing_and_cancel_restores_focus() {
@@ -261,6 +427,19 @@ fn keyboard_dismissal_restores_each_maintenance_opener_without_admitting_work() 
         for dismiss in [rune::Key::Escape, rune::Key::Text(" ".into())] {
             let mut state = state(true);
             state.page = page;
+            if page == Page::Workstation {
+                let Load::Ready(readiness) = &mut state.readiness else {
+                    panic!("expected readiness fixture");
+                };
+                let search = readiness
+                    .checks
+                    .iter_mut()
+                    .find(|check| check.id == ReadinessCheckId::ActorSearch)
+                    .expect("actor search observation");
+                search.state = ReadinessState::NotReady;
+                search.reason_code = "not_built".into();
+                search.explanation = "Actor search index has not been built yet.".into();
+            }
             let mut runtime = Runtime::new(
                 state,
                 app::view,
@@ -296,8 +475,15 @@ fn keyboard_dismissal_restores_each_maintenance_opener_without_admitting_work() 
                 });
                 runtime.frame(1.0 / 60.0);
             } else {
-                runtime.update(|_, tx| tx.focus(opener, true));
+                runtime.update(|_, tx| {
+                    tx.scroll_into_view(opener);
+                    tx.focus(opener, true);
+                });
                 runtime.frame(1.0 / 60.0);
+                assert!(runtime
+                    .elements()
+                    .iter()
+                    .any(|element| { element.key.as_deref() == Some(opener) && element.focused }));
                 press(&mut runtime, rune::Key::Text(" ".into()));
             }
             assert!(runtime.state.maintenance.confirmation.is_some(), "{opener}");
@@ -677,6 +863,120 @@ fn accepted_reseed_cannot_use_a_cached_ready_catalog_to_enable_index() {
     assert!(state
         .maintenance_disabled_reason(MaintenanceOperation::ReindexActors)
         .is_none());
+}
+
+#[test]
+fn actor_seed_controls_hold_when_the_backend_reports_a_running_or_paused_seed() {
+    for (reason, expected) in [
+        (
+            "actor_seed_in_progress",
+            MaintenancePreflight::ActorSeedInProgress,
+        ),
+        ("actor_seed_paused", MaintenancePreflight::ActorSeedPaused),
+    ] {
+        let mut state = state(false);
+        let Load::Ready(readiness) = &mut state.readiness else {
+            panic!("registered readiness")
+        };
+        let action = &mut readiness.checks[0].actions[0];
+        action.allowed = false;
+        action.disabled_reason = Some(reason.into());
+        assert_eq!(
+            state.maintenance_preflight(MaintenanceOperation::SeedActors),
+            expected
+        );
+        let mut runtime = runtime(state);
+        let mut clock = 0.0;
+        click(&mut runtime, SEED_ACTION_KEY, &mut clock);
+        click(&mut runtime, BUNDLED_CSV_KEY, &mut clock);
+        assert!(runtime.state.maintenance.csv_path_prompt.is_none());
+        assert!(runtime.state.maintenance.confirmation.is_none());
+        assert!(!runtime.state.intents.iter().any(|intent| {
+            matches!(
+                intent,
+                Intent::ChooseDataset { .. }
+                    | Intent::UploadDataset { .. }
+                    | Intent::Maintenance { .. }
+            )
+        }));
+    }
+}
+
+#[test]
+fn a_newly_accepted_seed_closes_the_gap_before_the_next_readiness_snapshot() {
+    let mut state = state(false);
+    let operation = MaintenanceOperation::SeedActors;
+    let id = "accepted-seed";
+    state.maintenance.seed_accepted_at = Some("2026-11-13T00:00:01Z".into());
+    state
+        .maintenance
+        .set_operation_job(operation, id.into(), false);
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorSeedInProgress
+    );
+    state.maintenance.update_operation_job_detail(
+        operation,
+        id,
+        synthetic_job_detail(id, "actor_seed", "paused", "Paused by user", None),
+    );
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorSeedPaused
+    );
+    assert_eq!(
+        state.maintenance.active_receipt_jobs(),
+        [(operation, id.to_owned())]
+    );
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("registered readiness")
+    };
+    readiness.checks[0].observed_at = "2026-11-13T00:00:02Z".into();
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::Ready
+    );
+}
+
+#[test]
+fn manual_index_build_waits_for_seed_and_existing_index_work() {
+    let operation = MaintenanceOperation::ReindexActors;
+    let mut state = state(false);
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("expected scoped readiness fixture");
+    };
+    readiness.checks[1].actions[0].allowed = false;
+    readiness.checks[1].actions[0].disabled_reason = Some("actor_seed_required".into());
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorCatalogNotSeeded
+    );
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("expected scoped readiness fixture");
+    };
+    readiness.checks[0].state = ReadinessState::Ready;
+    readiness.checks[1].actions[0].allowed = true;
+    readiness.checks[1].actions[0].disabled_reason = None;
+    readiness.checks[1].state = ReadinessState::Running;
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorIndexInProgress
+    );
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("expected scoped readiness fixture");
+    };
+    readiness.checks[1].state = ReadinessState::NotReady;
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::Ready
+    );
+    state
+        .maintenance
+        .set_operation_job(operation, "queued-index".into(), false);
+    assert_eq!(
+        state.maintenance_preflight(operation),
+        MaintenancePreflight::ActorIndexInProgress
+    );
 }
 
 #[tokio::test]
@@ -1118,6 +1418,304 @@ fn workstation_reindex_confirmation_guards_duplicates_supports_escape_and_refres
         "terminal job completion must trigger one readiness refresh"
     );
     assert_eq!(s.backend.selected_job.as_deref(), Some("job-reindex-99"));
+}
+
+#[test]
+fn workstation_index_confirmation_has_one_title_and_keeps_both_actions() {
+    let mut state = state(true);
+    state.page = Page::Workstation;
+    let Load::Ready(readiness) = &mut state.readiness else {
+        panic!("fixture readiness");
+    };
+    readiness
+        .checks
+        .iter_mut()
+        .find(|check| check.id == ReadinessCheckId::ActorSearch)
+        .expect("index readiness")
+        .state = ReadinessState::NotReady;
+    let mut runtime = Runtime::new(
+        state,
+        app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    let mut clock = 0.0;
+    click(&mut runtime, WORKSTATION_REINDEX_ACTION_KEY, &mut clock);
+    assert_eq!(
+        runtime
+            .elements()
+            .iter()
+            .filter(|element| element.text.as_deref() == Some("Build actor search index"))
+            .count(),
+        1,
+        "the Workstation dialog title already identifies the action",
+    );
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Shared backend catalog"));
+    for key in ["maintenance-confirm", "maintenance-cancel"] {
+        let (rect, _) = runtime.presented(key).expect("confirmation action");
+        assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= 640.0);
+        assert!(rect[1] >= 0.0 && rect[1] + rect[3] <= 480.0);
+    }
+    click(&mut runtime, "maintenance-cancel", &mut clock);
+    assert!(runtime.find("maintenance-confirmation").is_none());
+    assert!(!runtime
+        .state
+        .intents
+        .iter()
+        .any(|intent| matches!(intent, Intent::Maintenance { .. })));
+}
+
+#[test]
+fn workstation_actor_catalog_action_opens_the_exact_job_and_its_logs() {
+    const VIEW_JOB: &str = "readiness-job-actor_catalog";
+    const SEED_JOB: &str = "synthetic-seed-job";
+    let mut state = state(true);
+    state.page = Page::Workstation;
+    state.scoped_logs.window_focused = true;
+    state
+        .maintenance
+        .set_operation_job(MaintenanceOperation::SeedActors, SEED_JOB.into(), false);
+    let mut runtime = runtime(state);
+    assert!(
+        runtime.find(VIEW_JOB).is_none(),
+        "activity permission required"
+    );
+    runtime.update(|state, _| {
+        state
+            .connection
+            .capabilities
+            .as_mut()
+            .expect("registered fixture capabilities")
+            .permissions
+            .push(Permission::ReadWorkstationActivity);
+    });
+    let mut clock = 0.0;
+    click(&mut runtime, VIEW_JOB, &mut clock);
+    assert_eq!(runtime.state.page, Page::Jobs);
+    assert_eq!(
+        runtime.state.backend.selected_job.as_deref(),
+        Some(SEED_JOB)
+    );
+    assert_eq!(
+        runtime
+            .state
+            .scoped_logs
+            .active_ticket()
+            .expect("scoped log read")
+            .query
+            .job_id
+            .as_deref(),
+        Some(SEED_JOB),
+    );
+    assert!(runtime.state.intents.iter().any(|intent| matches!(
+        intent,
+        Intent::BackendRead {
+            kind: crate::backend::ReadKind::JobDetail
+        }
+    )));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn visible_reindex_recovery_controls_use_the_persisted_request() {
+    use std::time::Duration;
+
+    use fleetworks_contracts::context::JobOrigin;
+    use fleetworks_contracts::context::OriginSource;
+    use fleetworks_contracts::ipc::read_frame;
+    use fleetworks_contracts::ipc::write_frame;
+    use fleetworks_contracts::ipc::IpcEnvelope;
+    use fleetworks_contracts::ipc::IpcHelloAck;
+    use fleetworks_contracts::ipc::IpcOperation;
+    use fleetworks_contracts::ipc::IpcOutcome;
+    use fleetworks_contracts::ipc::IpcPayload;
+    use fleetworks_contracts::ipc::LocalIpcClient;
+
+    const CHECK: &str = "reindex-check-request";
+    const RETRY: &str = "reindex-retry-exact";
+    const CLEAR: &str = "reindex-clear-stale";
+    const ORIGIN: &str = "local://embedded";
+    const JOB: &str = "synthetic-recovered-index-job";
+    for control in [CHECK, RETRY, CLEAR] {
+        let home = tempfile::tempdir().expect("isolated workstation home");
+        let home_path = home
+            .path()
+            .canonicalize()
+            .expect("canonical workstation home");
+        let container =
+            Arc::new(NativeContainer::open_settings(&home_path).expect("settings container"));
+        let mut state = state(true);
+        let context = state
+            .registration
+            .context
+            .clone()
+            .expect("registered fixture");
+        let config_revision = state
+            .configuration_revision()
+            .expect("fixture configuration");
+        let confirmation = MaintenanceConfirmation {
+            operation: MaintenanceOperation::ReindexActors,
+            context: context.clone(),
+            origin_revision: state.origin_revision,
+            configuration_revision: config_revision,
+            dataset: None,
+        };
+        let (request, pending) =
+            prepare_maintenance_request(&confirmation, Some(&container), ORIGIN, None, None)
+                .expect("persist exact unresolved attempt");
+        state.maintenance.pending_reindex = pending;
+        state.connection.origin = rune::TextEdit::new(ORIGIN);
+        state.workspaces.container = Some(Arc::clone(&container));
+        state.fixture = false;
+
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let handshake = tokio::spawn(async move {
+            assert!(matches!(
+                read_frame(&mut server_stream).await.expect("read hello"),
+                Some(IpcEnvelope::Hello(_))
+            ));
+            write_frame(
+                &mut server_stream,
+                &IpcEnvelope::HelloAck(IpcHelloAck::compatible(None, None)),
+            )
+            .await
+            .expect("write hello ack");
+            server_stream
+        });
+        let ipc = LocalIpcClient::connect_stream(client_stream, "fleetworks-desktop", "0.2.1")
+            .await
+            .expect("synthetic Embedded transport");
+        let mut server = handshake.await.expect("companion handshake");
+        state.client = Some(Client::from_local_ipc(Arc::new(ipc)));
+        let app = rune::App::new(app::spec());
+        let effects = Arc::new(GatewayEffects::new(tokio::runtime::Handle::current()));
+        effects
+            .install_ui(app.handle())
+            .expect("effect callback queue");
+        state.services = Some(effects);
+
+        if control == CLEAR {
+            let Load::Ready(profile) = &mut state.backend.profile else {
+                panic!("fixture profile");
+            };
+            profile.configuration_revision += 1;
+        }
+        let mut runtime = runtime(state);
+        runtime.reduced_motion = true;
+        let mut clock = 0.0;
+        if control == CLEAR {
+            assert!(!runtime.state.pending_actor_reindex_matches_current());
+            click(&mut runtime, RETRY, &mut clock);
+            assert!(runtime.state.maintenance.operation_request.is_none());
+            assert!(runtime.state.maintenance.pending_reindex.is_some());
+        }
+        click(&mut runtime, control, &mut clock);
+
+        if control == CLEAR {
+            assert!(runtime.find("reindex-unresolved-attempt").is_none());
+            assert!(runtime.state.maintenance.pending_reindex.is_none());
+        } else {
+            let frame = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut server))
+                .await
+                .expect("visible recovery control must contact the companion")
+                .expect("recover request frame");
+            let Some(IpcEnvelope::Request {
+                request_id,
+                registration,
+                op,
+            }) = frame
+            else {
+                panic!("expected registered recovery request");
+            };
+            assert_eq!(registration.as_ref(), Some(&context));
+            let origin = JobOrigin::new(
+                &context,
+                OriginSource::Native,
+                request.request_id.clone(),
+                "2026-11-14T22:00:00Z".into(),
+                config_revision,
+                Vec::new(),
+            );
+            let reply = match op {
+                IpcOperation::WorkstationRequestDetail(query) if control == CHECK => {
+                    assert_eq!(query.request_id, request.request_id);
+                    assert_eq!(query.operation, ACTOR_REINDEX_OPERATION);
+                    assert_eq!(
+                        query.original_registration_id.as_deref(),
+                        Some(context.registration_id.as_str())
+                    );
+                    assert!(runtime
+                        .state
+                        .maintenance
+                        .reindex_reconcile_request
+                        .is_some());
+                    serde_json::to_value(JobRequestAssociation::new(
+                        JOB.into(),
+                        origin,
+                        "2026-11-14T22:00:01Z".into(),
+                    ))
+                }
+                IpcOperation::ReindexActors(replay) if control == RETRY => {
+                    assert_eq!(replay, request);
+                    assert!(matches!(runtime.state.maintenance.receipt, Load::Loading));
+                    serde_json::to_value(MaintenanceReceipt::new(
+                        JOB.into(),
+                        MaintenanceOperation::ReindexActors,
+                        origin,
+                        None,
+                        false,
+                    ))
+                }
+                other => panic!("unexpected recovery operation {other:?} for {control}"),
+            }
+            .expect("encoded recovery reply");
+            write_frame(
+                &mut server,
+                &IpcEnvelope::Response {
+                    request_id,
+                    outcome: IpcOutcome::Ok(IpcPayload::Json(reply)),
+                },
+            )
+            .await
+            .expect("write companion reply");
+        }
+
+        // The headless Runtime drives the production button handlers. The effect
+        // persists the result before queuing a callback for the native window.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let settled = match control {
+                    CHECK => container.accepted_actor_reindex(ORIGIN).is_ok_and(|entry| {
+                        entry.is_some_and(|entry| {
+                            entry.request == request && entry.association.job_id == JOB
+                        })
+                    }),
+                    RETRY => container.pending_actor_reindex(ORIGIN).is_ok_and(|entry| {
+                        entry.is_some_and(|entry| {
+                            entry.request == request
+                                && entry.accepted_job_id.as_deref() == Some(JOB)
+                        })
+                    }),
+                    _ => container
+                        .pending_actor_reindex(ORIGIN)
+                        .is_ok_and(|entry| entry.is_none()),
+                };
+                if settled {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{control} did not settle in the protected journal"));
+    }
 }
 
 #[tokio::test]

@@ -2,9 +2,8 @@
 //!
 //! The mark is a 144 × 176 envelope with a fractured obsidian crescent and a smoky
 //! glass sphere. The core uses the approved texture, cropped by the asset tooling
-//! and uploaded as raw pixels. Two texture layers drift at the reference pace. The
-//! crescent, rim and envelope stay fixed while the core moves and the mark docks.
-//! See `docs/design/matte-canvas/motion.md` for the startup and handoff timings.
+//! and uploaded as raw pixels. The mark uses one still pose across the startup
+//! and workspace surfaces. Only the distant background particles can animate.
 
 use std::f32::consts::TAU;
 
@@ -12,8 +11,10 @@ use std::sync::OnceLock;
 
 use rune::canvas;
 use rune::el;
+use rune::Easing;
 use rune::El;
 use rune::LineCap;
+use rune::LoopSpec;
 use rune::Shape;
 
 use crate::rock;
@@ -205,60 +206,65 @@ pub(crate) fn display_size(window: Option<[f32; 2]>) -> [f32; 2] {
 
 /// The stationary vector layers below and above the moving core texture.
 fn layers() -> (Shape, Shape) {
-    let mut back = Shape::new();
-    // Obsidian crescent: coarse fractured facets under a polished glass edge, faint flecks.
-    back = back.fill(crescent(), theme::hex("#0A0C10"));
-    for facet in facets() {
-        let color = theme::hex("#07090C").mix(theme::hex("#323A46"), facet.tone.powf(2.0));
-        back = back.fill(facet.points.to_vec(), color).stroke_with(
-            facet.points.to_vec(),
-            true,
-            0.35,
-            LineCap::Butt,
-            theme::hex("#04060A").alpha(0.7),
-        );
-        if facet.lit {
-            back = back.line(
-                facet.points[0],
-                facet.points[1],
-                0.5,
+    static CACHE: OnceLock<(Shape, Shape)> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut back = Shape::new();
+            // Obsidian crescent: coarse fractured facets under a polished glass edge, faint flecks.
+            back = back.fill(crescent(), theme::hex("#0A0C10"));
+            for facet in facets() {
+                let color = theme::hex("#07090C").mix(theme::hex("#323A46"), facet.tone.powf(2.0));
+                back = back.fill(facet.points.to_vec(), color).stroke_with(
+                    facet.points.to_vec(),
+                    true,
+                    0.35,
+                    LineCap::Butt,
+                    theme::hex("#04060A").alpha(0.7),
+                );
+                if facet.lit {
+                    back = back.line(
+                        facet.points[0],
+                        facet.points[1],
+                        0.5,
+                        LineCap::Butt,
+                        theme::hex("#AEB8C8").alpha(0.38),
+                    );
+                }
+            }
+            back = back.stroke_with(
+                crescent(),
+                true,
+                1.0,
                 LineCap::Butt,
-                theme::hex("#AEB8C8").alpha(0.38),
+                theme::hex("#A8B2C0").alpha(0.62),
             );
-        }
-    }
-    back = back.stroke_with(
-        crescent(),
-        true,
-        1.0,
-        LineCap::Butt,
-        theme::hex("#A8B2C0").alpha(0.62),
-    );
-    for (n, fleck) in FLECKS.iter().enumerate() {
-        let (color, alpha) = if n < 3 {
-            ("#F0DDA8", 0.60)
-        } else {
-            ("#C9D2E0", 0.35)
-        };
-        back = back.fill(
-            circle(*fleck, FLECK_RADIUS, 6),
-            theme::hex(color).alpha(alpha),
-        );
-    }
+            for (n, fleck) in FLECKS.iter().enumerate() {
+                let (color, alpha) = if n < 3 {
+                    ("#F0DDA8", 0.60)
+                } else {
+                    ("#C9D2E0", 0.35)
+                };
+                back = back.fill(
+                    circle(*fleck, FLECK_RADIUS, 6),
+                    theme::hex(color).alpha(alpha),
+                );
+            }
 
-    // Over the sphere's photographic body: only a faint rim line, since the texture already
-    // carries the glass edge, its reflections and the molten flow.
-    let front = Shape::new().stroke_with(
-        circle(CORE, CORE_RADIUS - 0.5, 72),
-        true,
-        0.8,
-        LineCap::Butt,
-        theme::hex("#CFC5AA").alpha(0.30),
-    );
-    (
-        back.view_box(ENVELOPE[0], ENVELOPE[1]),
-        front.view_box(ENVELOPE[0], ENVELOPE[1]),
-    )
+            // Over the sphere's photographic body: only a faint rim line, since the texture already
+            // carries the glass edge, its reflections and the molten flow.
+            let front = Shape::new().stroke_with(
+                circle(CORE, CORE_RADIUS - 0.5, 72),
+                true,
+                0.8,
+                LineCap::Butt,
+                theme::hex("#CFC5AA").alpha(0.30),
+            );
+            (
+                back.view_box(ENVELOPE[0], ENVELOPE[1]),
+                front.view_box(ENVELOPE[0], ENVELOPE[1]),
+            )
+        })
+        .clone()
 }
 
 /// Draw the crescent, core and thin glass rim in a uniformly scaled envelope.
@@ -309,28 +315,253 @@ fn stack(seconds: f32, width: f32, height: f32) -> El {
         )
 }
 
-/// The crescent and core at rest, `height` points tall, for chrome such as the sidebar.
-pub(crate) fn mark(height: f32) -> El {
-    stack(STILL_SECONDS, height * ENVELOPE[0] / ENVELOPE[1], height)
-        .key("brand-mark")
-        .label("Fleetworks")
+/// Keep the fixed artwork and its geometry across redraws at the same size.
+pub(crate) fn static_mark(key: &'static str, height: f32) -> El {
+    rune::memo(key, height.to_bits(), move || {
+        stack(STILL_SECONDS, height * ENVELOPE[0] / ENVELOPE[1], height)
+            .label("Fleetworks")
+            .transition(rune::Transition::none())
+            .instant_changes()
+            .inert()
+    })
 }
 
-fn handoff_pose(seconds: f32, settle: f32) -> f32 {
-    seconds * (1.0 - settle) + STILL_SECONDS * settle
+const NEBULA_WIDTH: u32 = 160;
+const NEBULA_HEIGHT: u32 = 100;
+
+fn build_nebula_rgba() -> Vec<u8> {
+    let mut rgba = Vec::with_capacity((NEBULA_WIDTH * NEBULA_HEIGHT * 4) as usize);
+    let aspect = NEBULA_WIDTH as f32 / NEBULA_HEIGHT as f32;
+    for y in 0..NEBULA_HEIGHT {
+        let v = (y as f32 + 0.5) / NEBULA_HEIGHT as f32;
+        for x in 0..NEBULA_WIDTH {
+            let u = (x as f32 + 0.5) / NEBULA_WIDTH as f32;
+            let d_m = ((u - 0.64) * aspect).hypot(v - 0.36);
+            let t_m = (1.0 - d_m / 0.66).clamp(0.0, 1.0);
+            let a_m = 0.085 * t_m * t_m * (3.0 - 2.0 * t_m);
+
+            let d_c = ((u - 0.28) * aspect).hypot(v - 0.24);
+            let t_c = (1.0 - d_c / 0.60).clamp(0.0, 1.0);
+            let a_c = 0.050 * t_c * t_c * (3.0 - 2.0 * t_c);
+
+            let a_out = a_m + a_c * (1.0 - a_m);
+            if a_out <= 0.0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+                continue;
+            }
+            let inv_a = 1.0 / a_out;
+            let w_m = a_m * inv_a;
+            let w_c = a_c * (1.0 - a_m) * inv_a;
+            // Molten gold #E5B869 (229, 184, 105) + cyan #24DCE3 (36, 220, 227) in straight RGBA.
+            let r = 229.0 * w_m + 36.0 * w_c;
+            let g = 184.0 * w_m + 220.0 * w_c;
+            let b = 105.0 * w_m + 227.0 * w_c;
+            // Deterministic ±0.5/255 dither prevents 8-bit alpha banding across the soft falloff.
+            let hash = rock::noise(x + y * NEBULA_WIDTH, 0, 71);
+            let dither = ((hash & 0xFFFF) as f32 / 65535.0) - 0.5;
+            let alpha_byte = (a_out * 255.0 + dither).round().clamp(0.0, 255.0) as u8;
+            if alpha_byte == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                rgba.push((r + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push((g + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push((b + dither).round().clamp(0.0, 255.0) as u8);
+                rgba.push(alpha_byte);
+            }
+        }
+    }
+    rgba
 }
 
-/// Draw the selected pose in flight and settle the core texture into its rail pose.
-pub(crate) fn handoff(seconds: f32, settle: f32, width: f32, height: f32) -> El {
-    stack(handoff_pose(seconds, settle), width, height)
+thread_local! {
+    static NEBULA_PIXELS: rune::Pixels = {
+        let pixels = rune::Pixels::new();
+        pixels.set(NEBULA_WIDTH, NEBULA_HEIGHT, build_nebula_rgba());
+        pixels
+    };
 }
 
-/// The mark in the chooser or setup. Reduced Motion uses the same still as the rail.
-pub(crate) fn view(seconds: f32, animated: bool, width: f32, height: f32) -> El {
-    let seconds = if animated { seconds } else { STILL_SECONDS };
-    stack(seconds, width, height)
-        .key("startup-orbit")
-        .label("Fleetworks")
+const COMET_HALF_SIZE: f32 = 16.0;
+const COMET_SIZE: f32 = 2.0 * COMET_HALF_SIZE;
+const COOL_COMET: &str = "#BCC6D5";
+
+struct Comet {
+    from: [f32; 2],
+    to: [f32; 2],
+    period: f64,
+    delay: f64,
+    tint: &'static str,
+    fades: bool,
+}
+
+/// Positions are normalized to the viewport. Slow comets fade inside it and fast ones
+/// cross it in either direction. Independent periods and delays stagger their passes.
+const COMETS: [Comet; 7] = [
+    Comet {
+        from: [0.12, 0.22],
+        to: [0.28, 0.16],
+        period: 18.0,
+        delay: 0.0,
+        tint: theme::MOLTEN_ACCENT,
+        fades: true,
+    },
+    Comet {
+        from: [0.77, 0.61],
+        to: [0.64, 0.72],
+        period: 23.0,
+        delay: 2.5,
+        tint: COOL_COMET,
+        fades: true,
+    },
+    Comet {
+        from: [0.42, 0.74],
+        to: [0.51, 0.68],
+        period: 20.0,
+        delay: 5.0,
+        tint: theme::ACCENT,
+        fades: true,
+    },
+    Comet {
+        from: [0.61, 0.11],
+        to: [0.75, 0.23],
+        period: 27.0,
+        delay: 8.5,
+        tint: COOL_COMET,
+        fades: true,
+    },
+    Comet {
+        from: [0.0, 0.08],
+        to: [1.0, 0.34],
+        period: 12.0,
+        delay: 0.0,
+        tint: COOL_COMET,
+        fades: false,
+    },
+    Comet {
+        from: [1.0, 0.72],
+        to: [0.0, 0.57],
+        period: 15.5,
+        delay: 3.0,
+        tint: theme::MOLTEN_ACCENT,
+        fades: false,
+    },
+    Comet {
+        from: [0.0, 0.91],
+        to: [1.0, 0.58],
+        period: 11.5,
+        delay: 7.0,
+        tint: theme::ACCENT,
+        fades: false,
+    },
+];
+
+fn comet(index: usize, path: &Comet, width: f32, height: f32, animated: bool) -> El {
+    // Keep the entire fast comet outside the clip at each end, including the trailing wake.
+    let pad = if path.fades {
+        0.0
+    } else {
+        (path.to[0] - path.from[0]).signum() * (COMET_HALF_SIZE + 2.0)
+    };
+    let from = [path.from[0] * width - pad, path.from[1] * height];
+    let to = [path.to[0] * width + pad, path.to[1] * height];
+    let delta = [to[0] - from[0], to[1] - from[1]];
+    let distance = delta[0].hypot(delta[1]);
+    let forward = delta.map(|axis| axis / distance);
+    let (head_radius, tail_length, head_alpha) = if path.fades {
+        (0.95, 7.0, 0.20)
+    } else {
+        (1.15, 13.0, 0.24)
+    };
+    let tint = theme::hex(path.tint);
+    let tail = Shape::new()
+        .fill(
+            [
+                [
+                    COMET_HALF_SIZE - forward[0] * tail_length,
+                    COMET_HALF_SIZE - forward[1] * tail_length,
+                ],
+                [
+                    COMET_HALF_SIZE - forward[1] * 0.55,
+                    COMET_HALF_SIZE + forward[0] * 0.55,
+                ],
+                [
+                    COMET_HALF_SIZE + forward[1] * 0.55,
+                    COMET_HALF_SIZE - forward[0] * 0.55,
+                ],
+            ],
+            tint,
+        )
+        .view_box(COMET_SIZE, COMET_SIZE);
+    let mut trail = canvas(tail)
+        .key(format!("space-comet-tail-{index}"))
+        .absolute(0.0, 0.0)
+        .size(COMET_SIZE, COMET_SIZE)
+        .opacity(0.07);
+    let mut head = el()
+        .key(format!("space-comet-head-{index}"))
+        .absolute(COMET_HALF_SIZE - head_radius, COMET_HALF_SIZE - head_radius)
+        .size(2.0 * head_radius, 2.0 * head_radius)
+        .radius(head_radius)
+        .fill(tint)
+        .opacity(head_alpha);
+    if animated && path.fades {
+        // Matching paint clocks hide the slow path's wrap while it is still moving.
+        // Fading these two primitives separately avoids an extra compositing layer.
+        let burn = LoopSpec::opacity(path.period, path.delay, 0.0, 1.0);
+        trail = trail.looping(burn);
+        head = head.looping(burn);
+    }
+
+    // Rune checks the resting rectangle for slide visibility, so keep it inside the clip
+    // even when the presented rectangle begins its pass outside the viewport.
+    let mut flight = el()
+        .key(format!("space-comet-{index}"))
+        .absolute(
+            (from[0] + to[0]) * 0.5 - COMET_HALF_SIZE,
+            (from[1] + to[1]) * 0.5 - COMET_HALF_SIZE,
+        )
+        .size(COMET_SIZE, COMET_SIZE)
+        .pixel_snap(false);
+    if animated {
+        let extent = delta.map(|axis| axis / (2.0 * COMET_SIZE));
+        let mut slide =
+            LoopSpec::slide(path.period, extent.map(|axis| -axis), extent).easing(Easing::LINEAR);
+        slide.delay = path.delay;
+        flight = flight.looping(slide);
+    }
+    flight.child(trail).child(head)
+}
+
+/// The fixed nebula and sparse comets share one retained, paint-only backdrop.
+pub(crate) fn space_backdrop(animated: bool, width: f32, height: f32) -> El {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    rune::memo(
+        "space-backdrop",
+        (w.to_bits(), h.to_bits(), animated),
+        move || {
+            let nebula = NEBULA_PIXELS.with(rune::Pixels::clone);
+            let comets = COMETS
+                .iter()
+                .enumerate()
+                .map(|(index, path)| comet(index, path, w, h, animated));
+            el().absolute(0.0, 0.0)
+                .size(w, h)
+                .clip_soft(0.0)
+                .paint_order(-1)
+                .transition(rune::Transition::none())
+                .instant_changes()
+                .inert()
+                .a11y_hidden()
+                .child(
+                    el().key("space-backdrop-nebula")
+                        .absolute(0.0, 0.0)
+                        .size(w, h)
+                        .pixels(&nebula),
+                )
+                .children(comets)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -368,15 +599,6 @@ mod tests {
             )
             .view_box(ENVELOPE[0], ENVELOPE[1]);
         assert_eq!(foreground, rim);
-    }
-
-    #[test]
-    fn the_handoff_preserves_the_selected_core_pose_until_settling_into_the_rail() {
-        for seconds in [0.0, STILL_SECONDS, 3.0] {
-            assert_eq!(handoff_pose(seconds, 0.0), seconds);
-            assert_eq!(handoff_pose(seconds, 1.0), STILL_SECONDS);
-        }
-        assert_ne!(handoff_pose(3.0, 0.5), STILL_SECONDS);
     }
 
     #[test]
@@ -479,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn timing_matches_the_playback_manifest() {
+    fn the_reference_period_and_canvas_match_the_playback_manifest() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../assets/brand/reference/quiet-orbit/playback.json"
         ))
@@ -488,14 +710,76 @@ mod tests {
             manifest["reference"]["seconds"].as_f64(),
             Some(f64::from(LOOP_SECONDS))
         );
-        let startup = &manifest["startup"];
-        let ms = |key: &str| startup[key].as_f64().unwrap();
-        assert!((ms("duration_ms") - crate::startup::INTRO_SECONDS * 1000.0).abs() < 1e-6);
-        assert_eq!(
-            startup["backend_choices_from_first_frame"].as_bool(),
-            Some(true)
-        );
         assert_eq!(manifest["canvas"]["color"].as_str(), Some("#060709"));
         assert_eq!(crate::theme::BACKGROUND, "#060709");
+    }
+
+    fn backdrop_runtime(reduced: bool) -> rune::Runtime<bool> {
+        fn view(reduced: &bool, cx: &mut rune::Cx<bool>) -> El {
+            cx.reduced_motion(*reduced);
+            rune::col()
+                .child(space_backdrop(!reduced, 640.0, 480.0))
+                .child(static_mark("brand-mark", 72.0))
+        }
+        let mut runtime =
+            rune::Runtime::new(reduced, view, (640.0, 480.0), rune::Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime
+    }
+
+    #[test]
+    fn only_distant_comets_animate_without_committing_the_view() {
+        for reduced in [false, true] {
+            let mut runtime = backdrop_runtime(reduced);
+            let still = ["brand-mark", "orbit-core-front", "space-backdrop-nebula"];
+            let artwork = still.map(|key| runtime.presented(key).expect("static artwork"));
+            let head = "space-comet-head-0";
+            let before = runtime.presented(head).expect("distant comet");
+            let commits = runtime.stats.commits;
+            runtime.frame(7.0);
+            assert_eq!(still.map(|key| runtime.presented(key).unwrap()), artwork);
+            assert_eq!(
+                runtime.stats.commits, commits,
+                "ambient frames must not rerender the view"
+            );
+            let later = runtime.presented(head).unwrap();
+            assert_eq!(before.0 == later.0, reduced);
+            assert_eq!(before.1 == later.1, reduced);
+        }
+    }
+
+    #[test]
+    fn slow_comets_fade_in_motion_and_fast_comets_wrap_offscreen() {
+        let mut runtime = backdrop_runtime(false);
+        let crossing =
+            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-4").unwrap().0;
+        let burning =
+            |runtime: &rune::Runtime<bool>| runtime.presented("space-comet-head-0").unwrap();
+        let start = crossing(&runtime);
+        assert!(start[0] + start[2] < 0.0);
+
+        runtime.frame(4.0);
+        let first = crossing(&runtime)[0];
+        runtime.frame(1.0);
+        let second = crossing(&runtime)[0];
+        runtime.frame(1.0);
+        let third = crossing(&runtime)[0];
+        assert!(0.0 < first && first < second && second < third && third < 640.0);
+        assert!(((third - second) - (second - first)).abs() < 0.1);
+
+        runtime.frame(3.0);
+        let (lit, peak) = burning(&runtime);
+        let (_, trail_alpha) = runtime.presented("space-comet-tail-0").unwrap();
+        assert!(peak > 0.15 && trail_alpha < peak * 0.4);
+        runtime.frame(2.99);
+        assert!(crossing(&runtime)[0] > 640.0);
+        runtime.frame(0.02);
+        let wrapped = crossing(&runtime);
+        assert!(wrapped[0] + wrapped[2] < 0.0);
+
+        runtime.frame(5.49);
+        let (dimmed, faded) = burning(&runtime);
+        assert!(dimmed[0] > lit[0] && dimmed[0] < 640.0);
+        assert!(faded < peak * 0.1);
     }
 }

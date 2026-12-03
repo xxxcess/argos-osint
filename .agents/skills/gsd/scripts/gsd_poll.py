@@ -17,6 +17,20 @@ LOGIN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
 STALE_MARKER = "<summary>Stale comment</summary>"
 NIGHTLY = "nightly"
 CURSOR_LOGINS = {"cursor[bot]", "cursor-bot", "cursor"}
+CORE_SIBLING_EXACT = {"Conventional commits and shared version"}
+CORE_SIBLING_PREFIXES = (
+    "Inbox QA worker pack / ",
+    "Inbox QA Embedded / ",
+    "Image checks (Buildx) / ",
+    "Image checks (Depot) / ",
+)
+DISCUSSION_MARKERS = (
+    ("gsd-ui-review", "<!-- gsd-ui-review -->"),
+    ("gsd-perf-security-review", "<!-- gsd-perf-security-review -->"),
+    ("gsd-core-review-reply", "<!-- gsd-core-review-reply -->"),
+    ("gsd-status", "<!-- gsd-status -->"),
+    ("retro-arch-flow", "<!-- retro-arch-flow:"),
+)
 
 
 REVIEW_THREADS = """
@@ -38,6 +52,9 @@ query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
           originalLine
           comments(first: 1) {
             nodes { databaseId url author { __typename login ... on User { databaseId } } }
+          }
+          lastComments: comments(last: 1) {
+            nodes { databaseId createdAt author { __typename login ... on User { databaseId } } }
           }
         }
       }
@@ -122,6 +139,13 @@ def review_author(repo: str, actor: dict | None, permission_cache: dict) -> dict
     }
 
 
+def detect_marker(body: str) -> str | None:
+    for name, token in DISCUSSION_MARKERS:
+        if token in body:
+            return name
+    return None
+
+
 def fetch_review_discussion(
     repo: str, pr_number: int, addressed_ids: set[str], permission_cache: dict,
 ) -> tuple[list[dict], list[dict]]:
@@ -145,6 +169,7 @@ def fetch_review_discussion(
                 "uid": cid,
                 "id": item.get("id"),
                 "source": source,
+                "marker": detect_marker(body),
                 "path": item.get("path"),
                 "line": item.get("line") or item.get("original_line"),
                 "commit_id": item.get("commit_id"),
@@ -186,6 +211,9 @@ def fetch_unresolved_review_threads(
             if thread["isResolved"]:
                 continue
             root, *_ = thread["comments"]["nodes"] or [{}]
+            last_nodes = (thread.get("lastComments") or {}).get("nodes") or []
+            last = last_nodes[-1] if last_nodes else root
+            last_author = last.get("author") if isinstance(last.get("author"), dict) else {}
             threads.append({
                 "id": thread["id"],
                 "path": thread["path"],
@@ -193,6 +221,8 @@ def fetch_unresolved_review_threads(
                 "outdated": thread["isOutdated"],
                 "comment_id": root.get("databaseId"),
                 "url": root.get("url"),
+                "last_comment_id": last.get("databaseId"),
+                "last_comment_author": last_author.get("login"),
                 **review_author(repo, root.get("author"), permission_cache),
             })
     return threads, author
@@ -266,7 +296,10 @@ def verification_tracks(rollup: list[dict] | None) -> dict:
         selected = []
         for check in rollup or []:
             label = check.get("name") or check.get("context") or ""
-            if label == name or label.startswith(f"{name} / "):
+            is_core_sibling = track == "core" and (
+                label in CORE_SIBLING_EXACT or label.startswith(CORE_SIBLING_PREFIXES)
+            )
+            if label == name or label.startswith(f"{name} / ") or is_core_sibling:
                 selected.append(check)
         summary = summarize_checks(selected)
         counts = summary["counts"]
@@ -282,6 +315,17 @@ def verification_tracks(rollup: list[dict] | None) -> dict:
             status = "unavailable"
         tracks[track] = {"status": status, **summary}
     return tracks
+
+
+def second_pass_dispatch_needed(passes: dict) -> bool:
+    first = passes["first"]["counts"]
+    second = passes["second"]["counts"]
+    return (
+        first["pass"] >= 1
+        and first["fail"] == 0
+        and first["pending"] == 0
+        and sum(second.values()) == 0
+    )
 
 
 def load_state(path: Path, hours: float, reset: bool) -> dict:
@@ -380,9 +424,11 @@ def main() -> int:
             unresolved, author = review
             if spec_match and not cross_repository:
                 author_can_direct = can_direct_work(args.repo, author, permission_cache)
-            discussion, cursor_findings = fetch_review_discussion(
-                args.repo, pr["number"], addressed_ids, permission_cache,
-            )
+        discussion, cursor_findings = fetch_review_discussion(
+            args.repo, pr["number"], addressed_ids, permission_cache,
+        )
+        if args.track != "core":
+            cursor_findings = []
         unaddressed_cursor_count = (
             sum(f["unaddressed"] for f in cursor_findings) if args.track == "core" else None
         )
@@ -401,6 +447,7 @@ def main() -> int:
             "checks": checks["counts"],
             "verification_passes": passes,
             "verification_tracks": tracks,
+            "needs_second_pass_dispatch": second_pass_dispatch_needed(passes),
             "nightly_kpis": kpis,
             "failed_checks": checks["failed"],
             "pending_checks": len(checks["pending"]),

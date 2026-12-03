@@ -385,7 +385,9 @@ test("only matching-generation stages control claims, inferences and links", asy
   await page
     .getByRole("button", { name: "Background jobs", exact: true })
     .click();
-  await expect(page.getByRole("menu")).toContainText("Model unavailable");
+  await expect(
+    page.getByRole("complementary", { name: "Background jobs" }),
+  ).toContainText("Model unavailable");
   await page
     .getByRole("button", { name: "Background jobs", exact: true })
     .click();

@@ -35,19 +35,27 @@ TIMED_PHASES = (
 FAILED = {"failed", "cancelled"}
 
 
-def render_workflow(source, sha, pair, phase, release_version=""):
+def render_workflow(source, sha, pair, phase, *, pack_run_id, pack_run_attempt, release_version=""):
     # Keep the canonical job, workspace, and environment. GitHub-only triggers,
     # inputs, and concurrency groups are resolved by the caller.
     env = re.search(r"(?ms)^env:\n((?:^[ \t]+[^\n]*\n)+)", source)
     _, separator, jobs = source.partition("\njobs:\n")
+    native_job, pack_job, _ = jobs.partition("\n  inbox_qa_pack:\n")
     runner_line = "    runs-on: ubuntu-24.04\n"
-    if not env or not separator or jobs.count(runner_line) != 1:
+    if not env or not separator or not pack_job or native_job.count(runner_line) != 1:
         raise ValueError("Linux native workflow structure changed")
+    # The enclosing GitHub workflow already prepared the pack. Run only the
+    # canonical packaging job and fetch that artifact from its source run.
+    native_job, removed = re.subn(r"(?m)^    needs: inbox_qa_pack\n    if: [^\n]+\n", "", native_job)
+    if removed != 1:
+        raise ValueError("Linux native pack dependency changed")
     inputs = {
         "expected-head": sha,
         "mode": "nightly",
         "profile": "release" if release_version else "debug",
         "release-version": release_version,
+        "pack-run-id": pack_run_id,
+        "pack-run-attempt": str(pack_run_attempt),
         "capture-ui": True,
         "pilot-cache-key": pair,
         "pilot-cache-phase": phase,
@@ -60,13 +68,13 @@ def render_workflow(source, sha, pair, phase, release_version=""):
         # Valid in both implicit if expressions and ${{ }} expressions.
         return f"fromJSON('{json.dumps(inputs[key])}')"
 
-    body = re.sub(r"\binputs\.([a-z0-9-]+)\b", resolve, "env:\n" + env[1] + "\njobs:\n" + jobs)
+    body = re.sub(r"\binputs\.([a-z0-9-]+)\b", resolve, "env:\n" + env[1] + "\njobs:\n" + native_job)
     body = body.replace(runner_line, f"    runs-on: {RUNNER}\n")
     purpose = f"pilot ({phase})" if phase else f"release ({release_version})"
     return (
         f"name: Fleetworks Linux native {purpose}\n"
         "on: workflow_dispatch\n"
-        "permissions:\n  contents: read\n\n" + body
+        "permissions:\n  contents: read\n  actions: read\n\n" + body
     )
 
 
@@ -200,7 +208,8 @@ def run_native_job(args, token, workflow):
 
 
 def benchmark(args, token, source, phase):
-    workflow = render_workflow(source, args.sha, args.pair, phase)
+    workflow = render_workflow(source, args.sha, args.pair, phase,
+                               pack_run_id=args.pack_run_id, pack_run_attempt=args.pack_run_attempt)
     run, job, url = run_native_job(args, token, workflow)
     run_id = run["runId"]
     directory = args.output / phase
@@ -239,7 +248,8 @@ def markdown(comparison):
 def nightly_release(args, token, source):
     if args.ref != "refs/heads/nightly":
         raise ValueError("Depot release dispatch requires the nightly branch")
-    workflow = render_workflow(source, args.sha, "", "", args.release_version)
+    workflow = render_workflow(source, args.sha, "", "", release_version=args.release_version,
+                               pack_run_id=args.pack_run_id, pack_run_attempt=args.pack_run_attempt)
     run, job, url = run_native_job(args, token, workflow)
     args.output.mkdir(parents=True, exist_ok=False)
     with TemporaryDirectory(dir=args.output) as temporary:
@@ -270,6 +280,8 @@ def main():
     parser.add_argument("--repo", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--ref", required=True)
+    parser.add_argument("--pack-run-id", required=True)
+    parser.add_argument("--pack-run-attempt", type=int, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--pair")
     mode.add_argument("--release-version")
@@ -277,6 +289,8 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         parser.error("--sha must be a full lower-case Git SHA")
+    if not re.fullmatch(r"[1-9][0-9]*", args.pack_run_id) or args.pack_run_attempt < 1:
+        parser.error("The Assistant pack requires an exact GitHub Actions source run and attempt")
     expected_pair = r"linux-native-pilot-v1-[0-9]+-[0-9]+-" + args.sha
     if args.pair is not None and not re.fullmatch(expected_pair, args.pair):
         parser.error("--pair must identify the GitHub run, attempt and exact SHA")

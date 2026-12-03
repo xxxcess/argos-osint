@@ -16,6 +16,10 @@ DEFINE FIELD IF NOT EXISTS stopped ON job TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS phase ON job TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS created_at ON job TYPE datetime READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at ON job TYPE datetime;
+-- A retained checkpoint can be resumed after the original execution window.
+DEFINE FIELD IF NOT EXISTS checkpoint_activity_at ON job TYPE option<datetime>;
+-- Explicit persisted marker for a checkpointed job queued to resume (independent of display phase text).
+DEFINE FIELD IF NOT EXISTS resume_queued ON job TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS finished_at ON job TYPE option<datetime>;
 -- Dashboard metadata (jobs_view parity with argos_jobs); '' when unknown.
 DEFINE FIELD IF NOT EXISTS app ON job TYPE string DEFAULT '';
@@ -67,7 +71,7 @@ DEFINE FIELD IF NOT EXISTS job ON task TYPE record<job>;
 DEFINE FIELD IF NOT EXISTS root ON task TYPE record<job>;
 DEFINE FIELD IF NOT EXISTS pool ON task TYPE string;
 DEFINE FIELD IF NOT EXISTS operation ON task TYPE string;
--- queued | running | completed | failed | cancelled. A scheduled retry is
+-- queued | running | paused | completed | failed | cancelled. A scheduled retry is
 -- `queued` with a later next_eligible_at, so claimable rows share one
 -- equality prefix of task_claim_order.
 DEFINE FIELD IF NOT EXISTS state ON task TYPE string;

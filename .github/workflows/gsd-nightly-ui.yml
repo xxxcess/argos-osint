@@ -74,6 +74,7 @@ jobs:
       mode: ${{ inputs.full && 'full' || 'pr' }}
       profile: ${{ inputs.publish && 'release' || 'debug' }}
       release-version: ${{ inputs.release-version }}
+      inbox-qa: ${{ inputs.inbox-qa }}
     secrets:
       depot-ci-token: ${{ secrets.depot-ci-token }}
 

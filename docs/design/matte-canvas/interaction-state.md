@@ -14,18 +14,26 @@ Reproduce the approved [Workstation](mockups/01-workstation-status.png), [Gatewa
 - Use cool text and the semantic palette in the theme; do not reintroduce ivory typography. Health is not conveyed by color alone. Preserve visible focus, accessible names, error explanations and input affordances even when removing decorative borders.
 - Keep the same surface quality through backend chooser → gateway setup → service first load → settled/live service. Loading, unavailable and stale content occupy the same component family and exposure as normal content.
 
+### Inbox placement
+
+Open the Inbox from its bell or an activity action. Dock it beside the destination when both fit so the operator can keep using Data and Jobs. Preserve the current destination, selection, and scroll position as the content resizes. With limited space, show the Inbox in place as a modal with a visible close control and backdrop dismissal. Closing either presentation returns focus to the opening control when it is still available. The Assistant transcript can collapse and reopen independently of the notifications.
+
+Use **Services**, **Assistant**, and **Notifications** to switch content within the Inbox. Close Inbox sits beside the tabs, and the Notifications and Services search fields sit directly below them while their results scroll. Only the incoming tab's results move briefly within the panel. Reduce Motion switches them immediately. Host CPU, memory, and disk usage sit beside the bell in the wide navigation row or compact toolbar. When space permits, a chat can open beside the list and close independently. Closing the chat returns focus to its opening action when visible, or to the selected Inbox tab. Compact layouts show the conversation inline and keep the current thread and draft.
+
+The Services badge counts the active jobs in the drawer, including queued work and scheduled retries. When a search hides jobs, the **Active Jobs** header shows the matching count out of that total.
+
 ## Current mechanisms and selected changes
 
 Native paths below are under `apps/fleetworks-desktop/src/`.
 
 | Observed source | Required target |
 | --- | --- |
-| `app.rs::view` replaces its connection pill with **Syncing** when the aggregate `any_busy` is true; `context_rail` uses **Working/Ready** from `sidebar_row_status`. | Keep connection health separate from request activity and domain state. A periodic detail read must not rename **Online** or change the section title. |
+| The shell has a fixed slot for request activity and a connection indicator in the left rail. | Keep request activity independent of connection health and section titles. |
 | `State::refresh_readiness` retains Ready during the request, but `complete_readiness` replaces the last-good value with Failed after an error. `readiness_cards::checks` then substitutes an error strip or skeleton. | Retain usable same-scope checks on a transient refresh failure, mark them stale and preserve freshness-dependent action restrictions. |
 | `logs.rs::LogState::ticket` sets Loading for Follow; `backend_views::jobs` chooses a skeleton from `rows.is_empty() && busy()`. | Remember accepted empty snapshots. A successful empty log view remains settled while the next long poll runs. |
 | The Jobs view alternates keyed `logs-loading`/`logs-synced` strips; `async_status_strip` conditionally adds a progress row. | Use one stable section status slot. Do not replace keys, headings or height at each request boundary. |
 | `Brain::edited` assigns Pending, then `State::search_now` assigns Loading; `views::brain` changes debounce narration into a skeleton. | One unresolved results-shaped presentation through debounce and first fetch. New query identity still fences old results. |
-| Native `backend_views` renders Previous/Next/Page for Jobs and cycle history. `JobsQueryState` and `load_cycles_page` keep one visible page. | Continuous scrolling is the default long-list presentation; bounded cursor-backed loading appends or reconciles without replacing the reader's current window. |
+| Native `backend_views` loads Jobs through the bounded `JobsQueryState`. | Continuous scrolling is the default long-list presentation; bounded cursor-backed loading appends or reconciles without replacing the reader's current window. |
 | Web `packages/ui/src/Skeleton.tsx::Skeleton` loops opacity; `LoadingState` text owns no timer. | Replace the full-opacity pulse and correct consumer mount/state transitions. A CSS-only change cannot remove the JavaScript loop. |
 
 Preserve existing useful retention in host metrics, cycle reads, Jobs polls, matching selected-job detail and nonempty log follows. Surface the ordinary Jobs poll error retained in `scoped_jobs.message` while `JobsLoad::Ready`: the current Ready projection does not carry that stale explanation into the list. Preserve web cached refresh and generation-specific pending behavior.
@@ -65,9 +73,9 @@ Authoritative terminal completion survives an unrelated live disconnect. Active 
 
 ## Skeleton and copy rules
 
-Use a steady, constant-opacity skeleton base with one broad, dim, translated **cool** sheen per visible section, with the theme's **1.6-second total cycle** (1.2-second sweep plus 0.4-second pause; 1.2–1.8 seconds is the permitted tuning range). Clip it to placeholder shapes. Share phase within the section, preserve its base fill, and never pulse real content or sweep across readable text. Pause decoration when hidden. Reduced motion uses the same static placeholder geometry. Native matte rendering may still use an opaque loading sheen when motion is permitted; it must not force transparency or glass effects.
+Use a steady skeleton base and a dim translated shimmer for unresolved values on native and web. Tint the base and sheen with the surface’s context color, such as the accent for indexed search or violet for an actor dossier. Use a neutral shade for generic content. Reserve success, warning, and error colors for observations that have resolved. Clip the sweep to the placeholder and keep readable text stable. Reduced Motion shows the same static placeholder geometry. Keep the accessible loading label and leave actual milestones, counts, and recovery actions readable.
 
-Skeletons use the final layout primitives: same card padding, column count, row height, value/unit alignment and media ratio. Preserve known chart labels and chart bounds without inventing data. The native `views::workstation` telemetry stacks below 540 logical pixels while `skeleton_metric_tiles` currently always uses a row; both must share the measured decision. Native Brain uses the owner's requested full-width results list with inline, lazy-loaded record disclosures at all widths; keep search/results mounted while expanding or collapsing. Preserve web Brief's 900-pixel reading/context order unless a separately reviewed requirement changes it.
+Skeletons use the final layout primitives: same card padding, column count, row height, value/unit alignment and media ratio. Preserve known chart labels and chart bounds without inventing data. The native `views::workstation` telemetry stacks below 540 logical pixels while `skeleton_metric_tiles` currently always uses a row; both must share the measured decision. Native Search uses a centered field with category avatars and full-width lists below it or in the selected category. Keep the actor list mounted when a reader opens its inline dossier. Preserve web Brief's 900-pixel reading/context order unless a separately reviewed requirement changes it.
 
 Use stable headings such as **Jobs**, **Logs**, **Connection**, **Output**, **Confidence**, **Actors**, **Claims**, **Inferences** and **Related leads**. A heading must not alternate between Latest, Loading and Updating. Use one local state, icon or count when informative. Remove implementation narration such as **Debouncing catalog lookup…**. Put long diagnostic reasons, timestamps and protocol detail in existing disclosure/inspector surfaces while keeping the error and recovery action discoverable. Reserve space for localized status labels; align numerals so neighboring controls do not move.
 
@@ -77,9 +85,9 @@ Skeleton shapes are decorative and excluded from accessibility navigation. Expos
 
 ### Default and API boundary
 
-Long lists load continuously as the reader approaches their boundary. Remove **Previous**, **Next** and page-number UI from native Jobs/cycles; do not introduce those controls elsewhere. This changes client presentation, not the opaque API cursor protocol. Reuse server ordering and exact returned cursors; never decode them into offsets, invent page arithmetic on the wire or widen authorization to complete a view.
+Long lists load continuously as the reader approaches their boundary. Native Jobs uses continuous scrolling over the existing opaque API cursors. Reuse server ordering and exact returned cursors; never decode them into offsets, invent page arithmetic on the wire or widen authorization to complete a view.
 
-Current native contracts include `jobs_query::PAGE_SIZE = 50`, `HISTORY_LIMIT = 64`, a 40-row cycle read in `State::load_cycles_page`, and `logs::DISPLAY_LIMIT = 500` with 100-row pages. Preserve response validation and existing hard guards unless a separate bounded-contract change is explicitly implemented and verified. Continuous scrolling does not authorize unbounded retention or a claim to show every record.
+Current native contracts include `jobs_query::PAGE_SIZE = 50`, `HISTORY_LIMIT = 64`, and `logs::DISPLAY_LIMIT = 500` with 100-row pages. Preserve response validation and existing hard guards unless a separate bounded-contract change is explicitly implemented and verified. Continuous scrolling does not authorize unbounded retention or a claim to show every record.
 
 ### Admission, accumulation and recovery
 

@@ -2,9 +2,10 @@
 """Exercise the real Inbox QA pack through a packaged Embedded companion."""
 
 import argparse
-from contextlib import contextmanager
-from datetime import datetime
+from contextlib import contextmanager, suppress
+from datetime import datetime, timezone
 import hashlib
+import io
 from itertools import islice
 import json
 import os
@@ -27,12 +28,34 @@ import fleetworks_qa_pack as pack
 ROOT = Path(__file__).resolve().parents[1]
 TERMINAL = {"answered", "insufficient_context", "canceled", "failed"}
 SUMMARY_QUESTION = "What is the current workstation readiness?"
-CONTEXT_WINDOW_TOKENS = 512
-FIXTURE_MODEL_MEMORY_MIB = 1536
+FINDING_QUESTION = "Does the catalog need seeding?"
+GENERAL_THREAD = {"kind": "general"}
+JOB_DETAILS_QUESTION = "How far along is it?"
+JOB_NOTIFICATION_QUESTION = "What happened with this job?"
+READINESS_NOTIFICATION_QUESTION = "What happened with this readiness check?"
+SHORTCUT_REQUEST_ID_PREFIX = "goto-thread-"
+NOTIFICATION_QUESTION = "What are my most important notifications?"
+NOTIFICATION_GROUPS = [
+    {"topic": {"readiness": "registration"}, "severity": "warning", "unread": 1, "total": 1},
+    {"topic": "connection", "severity": "informational", "unread": 1, "total": 1},
+]
+NOTIFICATION_REPLY = "registration, warning (1 unread of 1). connection, informational (1 unread of 1)."
+GPT2_POSITIONS = 1024
+WRITING_OUTPUT_TOKENS = 128
+THINKING_OUTPUT_TOKENS = 96
+DEFAULT_INFERENCE_PROFILE = {
+    "thinking_input_target": 512, "thinking_input_max": GPT2_POSITIONS - THINKING_OUTPUT_TOKENS,
+    "writing_input_target": 512, "writing_input_max": GPT2_POSITIONS - WRITING_OUTPUT_TOKENS,
+    "trace_target": 64, "trace_max": THINKING_OUTPUT_TOKENS,
+}
+FIXTURE_MODEL_MEMORY_MIB = 2048
+RUNNING_SEED_ROWS = 16_384
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DIAGNOSTIC = re.compile(r'\b(qa_(?:warm|replica|queue|turn|settings)_stage)="?([a-z0-9_]{1,40})\b')
+CONTEXT_DIAGNOSTIC = re.compile(r'\bcode="?(embedded_workstation_context_(?:path_)?unavailable)\b')
 DIAGNOSTIC_DETAIL = re.compile(
-    r'\b(qa_warm_reason|qa_warm_elapsed_ms|landlock_abi|sanitized_os_error|worker_exit_code|worker_signal)'
+    r'\b(qa_warm_reason|qa_warm_elapsed_ms|landlock_abi|sanitized_os_error|worker_exit_code|worker_signal'
+    r'|writing_elapsed_ms|writing_budget_ms|evidence_age_at_writing_ms)'
     r'="?(Some\(-?\d{1,9}\)|-?\d{1,9}|abandoned|landlock_abi)(?=["\s,|]|$)'
 )
 FIXED_DIAGNOSTIC_DETAIL = re.compile(
@@ -101,6 +124,7 @@ SEED_PHASE_ELAPSED = re.compile(r'\belapsed_us=([0-9]{1,20})(?=$|[\s,])')
 CATALOG_PHASE = re.compile(r'\bphase="?([a-z_]{1,40})"?(?=$|[\s,])')
 SEED_PHASES = {"admission", "csv_spool_validation", "job_progress", "job_log", "final_progress"}
 SHUTDOWN_PHASES = {
+    "ipc_input_stopped", "ipc_uploads_stopped", "maintenance_stopped", "shutdown_ack_queued",
     "ipc_drained", "health_stopped", "qa_stopped", "context_released",
     "runtime_shutdown_started", "runtime_shutdown_finished",
 }
@@ -130,6 +154,69 @@ def authorize(registration):
     }
 
 
+def actor_seed_fixture_csv(count):
+    header = embedded.DEFAULT_CSV.splitlines(keepends=True)[0]
+    rows = "".join(f"qa-running-{row},Fixture Actor {row},organization,[],fixture actor {row}\n"
+                   for row in range(count))
+    return header + rows.encode()
+
+
+def start_actor_seed(session, registration, csv, rows, request_id):
+    def call(operation, args):
+        value, _ = session.request_json({"op": operation, "args": args}, registration=registration)
+        return value
+
+    ticket = call("dataset_upload_start", {"kind": "actor_catalog", "size_bytes": len(csv),
+                                           "sha256": hashlib.sha256(csv).hexdigest()})
+    upload_id = ticket["upload_path"].rstrip("/").rsplit("/", 1)[-1]
+    uploaded, _ = session.upload_dataset_bytes(io.BytesIO(csv), upload_id, registration)
+    require(uploaded == len(csv), "The synthetic Actor Seed upload was incomplete")
+    staged = call("dataset_upload_finish", {"upload_id": upload_id})
+    require(staged["row_count"] == rows, "The synthetic Actor Seed upload changed row count")
+    receipt = call("seed_actors", {
+        "request_id": request_id,
+        "context": {**authorize(registration), "expected_configuration_revision": 0},
+        "dataset": staged["dataset"],
+    })
+    job_id = receipt["job_id"]
+    require(job_id and not receipt["already_completed"], "The synthetic Actor Seed was not accepted as a new job")
+    return job_id
+
+
+def observe_job(session, registration, job_id):
+    jobs, _ = session.request_json({"op": "jobs_list", "args": {"sort": "newest"}},
+                                   registration=registration)
+    return next((row for row in jobs["rows"] if row["id"] == job_id), None)
+
+
+def record_failed_seed_checkpoint(session, registration, job_id, evidence):
+    with suppress(KeyError, OSError, ValueError):
+        detail, _ = session.request_json({"op": "job_detail", "args": {"id": job_id}},
+                                         registration=registration)
+        result = detail.get("maintenance_result")
+        if result and result.get("operation") == "actor_seed":
+            evidence["failed_seed_checkpoint"] = {
+                key: result[key] for key in ("processed", "total") if type(result.get(key)) is int
+            }
+    with suppress(KeyError, OSError, ValueError):
+        page, _ = session.request_json({"op": "logs_page", "args": {"job_id": job_id, "limit": 12}},
+                                       registration=registration)
+        for entry in page["rows"]:
+            message = entry["message"]
+            if re.fullmatch(r"Validated actor catalog dataset \([0-9]+ records\)", message):
+                evidence["seed_dataset_validated"] = True
+            failure = re.fullmatch(
+                r"Actor seed stopped at ([0-9]+) / ([0-9]+) committed rows(?: \(([0-9]+)%\))?: ([a-z_]+)",
+                message,
+            )
+            if failure and failure[4] in SAFE_CATALOG_FAILURES:
+                checkpoint = {"processed": int(failure[1]), "total": int(failure[2])}
+                if failure[3] is not None:
+                    checkpoint["percent"] = int(failure[3])
+                evidence["failed_seed_checkpoint"] = checkpoint
+                evidence["seed_failure"] = failure[4]
+
+
 def until(probe, ready, description, *, timeout=90, interval=0.25):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -142,8 +229,15 @@ def until(probe, ready, description, *, timeout=90, interval=0.25):
 
 def report_diagnostics(logs):
     stages = set()
+    shutdown_phases = []
     lines = ANSI.sub("", logs).splitlines()
     for line in lines:
+        if "embedded_backend_shutdown_phase" in line:
+            phases = CATALOG_PHASE.findall(line)
+            if len(phases) == 1 and phases[0] in SHUTDOWN_PHASES and phases[0] not in shutdown_phases:
+                shutdown_phases.append(phases[0])
+        for code in CONTEXT_DIAGNOSTIC.findall(line):
+            stages.add(("workstation_context", code, ()))
         for stage, code in DIAGNOSTIC.findall(line):
             details = DIAGNOSTIC_DETAIL.findall(line) + FIXED_DIAGNOSTIC_DETAIL.findall(line)
             stages.add((stage, code, tuple(sorted(details))))
@@ -151,6 +245,7 @@ def report_diagnostics(logs):
         "qa_failure_stages": [
             {"stage": stage, "code": code, **dict(details)} for stage, code, details in sorted(stages)
         ],
+        "backend_shutdown_phases": shutdown_phases,
         "diagnostic_log_lines": len(lines),
     }), file=sys.stderr)
 
@@ -168,41 +263,133 @@ def cited_finding(turn, kind, source_id, *, count=1):
     return finding
 
 
-def require_context(turn, *, inferred, window=CONTEXT_WINDOW_TOKENS):
+def has_scoped_next_routes(turn, thread):
+    routes = turn.get("next_routes")
+    return (turn.get("thread") == thread and isinstance(routes, list) and len(routes) == 2
+            and all(isinstance(route, dict) and route.get("id") and route.get("prompt")
+                    and route.get("source") == thread.get("source") for route in routes)
+            and routes[0]["id"] != routes[1]["id"] and routes[0]["prompt"] != routes[1]["prompt"])
+
+
+def archived_turn(turn):
+    return {key: value for key, value in turn.items() if key not in ("next_routes", "provisional_reply")}
+
+
+def is_subject_clarification(turn):
+    return (not turn["findings"] and not turn.get("next_routes") and not turn.get("used_previous_exchange")
+            and turn.get("reply") in {
+                "Which workstation subject should I check?",
+                "What workstation subject should I check?",
+            })
+
+
+def host_pressure_texts(label, value):
+    pressure = {"critical"} if value >= 950 else {"elevated"} if value >= 850 else {"normal"}
+    # The pressure band uses the raw reading, which can round up to a displayed boundary.
+    if value == 850:
+        pressure.add("normal")
+    elif value == 950:
+        pressure.add("elevated")
+    whole, tenths = divmod(value, 10)
+    return {f"The {label} is {whole}.{tenths}% ({band} pressure)." for band in pressure}
+
+
+def matches_host_pressure(finding):
+    measurement = finding.get("measurement") or {}
+    value = measurement.get("value")
+    if measurement.get("unit") != "percent_tenths" or type(value) is not int or not 0 <= value <= 1000:
+        return False
+    label = finding["label"]
+    return measurement.get("subject") == label and finding["text"] in host_pressure_texts(label, value)
+
+
+def checked_inference_profile(overrides):
+    require(isinstance(overrides, dict) and overrides.keys() <= DEFAULT_INFERENCE_PROFILE.keys(),
+            "Unknown GPT-2 inference profile setting")
+    require(all(type(value) is int for value in overrides.values()),
+            "GPT-2 inference profile settings must be integers")
+    profile = {**DEFAULT_INFERENCE_PROFILE, **overrides}
+    if "thinking_input_max" not in overrides:
+        profile["thinking_input_max"] = GPT2_POSITIONS - profile["trace_max"]
+    for stage, reserve in (("thinking", profile["trace_max"]), ("writing", WRITING_OUTPUT_TOKENS)):
+        require(0 < profile[f"{stage}_input_target"] <= profile[f"{stage}_input_max"] <= GPT2_POSITIONS - reserve,
+                f"Invalid GPT-2 {stage} input budget")
+    require(0 < profile["trace_target"] <= profile["trace_max"] <= THINKING_OUTPUT_TOKENS
+            and profile["trace_max"] < profile["writing_input_max"],
+            "Invalid GPT-2 trace or position budget")
+    return profile
+
+
+def require_context(turn, *, profile=DEFAULT_INFERENCE_PROFILE):
     usage = turn.get("context")
-    require(isinstance(usage, dict) and usage.get("window_tokens") == window,
+    windows_allowed = {profile["writing_input_target"], profile["writing_input_max"]}
+    require(isinstance(usage, dict) and usage.get("window_tokens") in windows_allowed,
             "terminal turn lacks its model context window")
     peak = usage.get("peak_input_tokens")
     windows = usage.get("model_windows")
     require(type(peak) is int and type(windows) is int
-            and (0 < peak <= window and 0 < windows <= 48 if inferred else peak == windows == 0),
+            and 0 < peak <= usage["window_tokens"] and 0 < windows <= 48,
             "terminal turn has incorrect model context usage")
     return usage
 
 
-def settled_turn(request, context, case, question, *, source=None, mode="direct"):
-    payload = {"request_id": f"inbox-qa-smoke-{case}", "context": context, "question": question}
+def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
+    usage = require_context(turn, profile=profile)
+    trace = turn.get("thinking_trace")
+    require(turn.get("model_target") == "gpt2-small" and isinstance(trace, dict)
+            and isinstance(trace.get("text"), str) and trace["text"].strip(),
+            "verified GPT-2 Small turn omitted its accepted trace")
+    thinking_input = trace.get("input_tokens")
+    thinking_window = trace.get("input_window_tokens")
+    trace_tokens = trace.get("output_tokens")
+    writing_tokens = turn.get("writing_output_tokens")
+    require(type(thinking_window) is int
+            and thinking_window in {profile["thinking_input_target"], profile["thinking_input_max"]}
+            and type(thinking_input) is int and 0 < thinking_input <= thinking_window
+            and type(trace_tokens) is int and 0 < trace_tokens <= profile["trace_max"]
+            and thinking_input + trace_tokens <= GPT2_POSITIONS
+            and type(writing_tokens) is int and 0 < writing_tokens <= WRITING_OUTPUT_TOKENS
+            and usage["peak_input_tokens"] + writing_tokens <= GPT2_POSITIONS,
+            "GPT-2 pass token counts exceed the runtime profile")
+    require(type(trace.get("thinking_duration_ms")) is int and trace["thinking_duration_ms"] >= 0
+            and type(turn.get("writing_duration_ms")) is int and turn["writing_duration_ms"] >= 0
+            and trace["thinking_duration_ms"] <= turn["response_time_ms"],
+            "GPT-2 timing did not identify the accepted planning attempt")
+    trace_events = [event for event in events if event.get("thinking_trace")]
+    require(len(trace_events) == 1 and trace_events[0]["state"] == "running"
+            and trace_events[0]["stage"] == "writing" and trace_events[0]["thinking_trace"] == trace,
+            "the accepted trace and timing did not commit with Writing")
+    return trace
+
+
+def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational",
+                 next_route=None, thread=None, shortcut=False, profile=DEFAULT_INFERENCE_PROFILE):
+    prefix = SHORTCUT_REQUEST_ID_PREFIX if shortcut else ""
+    payload = {"request_id": f"{prefix}inbox-qa-smoke-{case}", "context": context, "question": question}
     if source is not None:
         payload["source"] = source
+    if inbox_notifications is not None:
+        payload["inbox_notifications"] = inbox_notifications
+    if next_route is not None:
+        payload["next_route"] = next_route
+    if thread is not None:
+        payload["thread"] = thread
     accepted = request("turns", payload, expected=(200, 201, 202))
     query = {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
-    inferred = mode != "direct"
-    if inferred:
-        accepted = until(lambda: request("events", query=query)["turn"],
-                         lambda turn: turn["state"] in TERMINAL,
-                         f"{case} did not complete the local inference turn", timeout=45)
-        if mode == "dialogue":
-            require(accepted["state"] == "answered" and accepted.get("reply") and not accepted["findings"],
-                    f"{case} did not produce bounded conversational text")
-        else:
-            require(accepted["state"] == "answered" and accepted["findings"],
-                    f"{case} did not produce a grounded explanation")
-    else:
-        require(accepted["state"] in TERMINAL, f"{case} did not finish within admission")
-    usage = require_context(accepted, inferred=inferred)
-    if inferred:
-        require(usage["model_windows"] == 1, f"{case} did not use a single model input window")
+    accepted = until(lambda: request("events", query=query)["turn"],
+                     lambda turn: turn["state"] in TERMINAL,
+                     f"{case} did not complete the local inference turn", timeout=45)
+    require(accepted["state"] == "answered" and accepted.get("reply"),
+            f"{case} did not return a generated reply")
+    require(bool(accepted["findings"]) == (mode != "dialogue"),
+            f"{case} did not match the expected grounding scope")
+    require(type(accepted.get("response_time_ms")) is int and accepted["response_time_ms"] >= 0,
+            f"{case} terminal turn omitted its response duration")
+    usage = require_context(accepted, profile=profile)
+    require(usage["model_windows"] == 1 and accepted.get("model_target") and accepted.get("model_generation"),
+            f"{case} did not use one input window on its selected generator")
     page = request("events", query=query)
+    require_two_pass(accepted, page["events"], profile=profile)
     require(page["turn"] == accepted and not page["gap"], f"{case} admission differed from its event snapshot")
     require(not accepted.get("provisional_reply") and not any(event.get("provisional_delta") for event in page["events"]),
             f"{case} retained provisional text after the terminal event")
@@ -210,6 +397,9 @@ def settled_turn(request, context, case, question, *, source=None, mode="direct"
             f"{case} event cursor skipped a sequence")
     require([event["sequence"] for event in page["events"] if event["state"] in TERMINAL] == [accepted["cursor"]],
             f"{case} did not emit exactly one terminal event")
+    work_stages = list(dict.fromkeys(event["stage"] for event in page["events"] if "stage" in event))
+    require(work_stages == ["working", "thinking", "writing"] and "stage" not in accepted,
+            f"{case} did not retain the ordered execution stages")
     require([event["finding"] for event in page["events"] if event["finding"]] == accepted["findings"],
             f"{case} event evidence differs from the frozen answer")
     require(request("latest") == accepted, f"{case} latest changed the frozen answer")
@@ -232,9 +422,12 @@ def cited_metric(turn, source_id, label, *, previous=None):
             and measurement == {"subject": subject, "unit": "percent_tenths", "value": value},
             f"{source_id} evidence does not contain a valid utilization measurement")
     whole, tenths = divmod(value, 10)
-    require(finding["label"] == subject
-            and finding["text"] == f"The {subject} is {whole}.{tenths}%.",
-            f"{source_id} answer differs from its frozen measurement")
+    if turn.get("thread") == GENERAL_THREAD:
+        require(finding["label"] == subject and matches_host_pressure(finding),
+                f"{source_id} answer differs from its frozen pressure measurement")
+    else:
+        require(finding["label"] == subject and finding["text"] == f"The {subject} is {whole}.{tenths}%.",
+                f"{source_id} answer differs from its frozen measurement")
     if previous:
         prior = turn["findings"][1]
         prior_whole, prior_tenths = divmod(previous["value"], 10)
@@ -267,9 +460,12 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
     active = model()
     require(len(active) == 1, "Expected one isolated gated worker")
     worker, = active
+    with release_isolated_gate(model, worker) as release:
+        release()
     case = "draft" if draft else "finding"
+    # A mixed overview holds all of its findings until the terminal reply.
     turn = request("turns", {"request_id": f"inbox-qa-smoke-cancel-{case}", "context": context,
-                             "question": "hi" if draft else SUMMARY_QUESTION}, expected=(200, 201, 202))
+                             "question": "hi" if draft else FINDING_QUESTION}, expected=(200, 201, 202))
     turn_id = turn["turn_id"]
     query = {"turn_id": turn_id, "after": 0, "wait_seconds": 0}
     page = until(lambda: request("events", query=query),
@@ -277,14 +473,17 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
                  or value["turn"]["state"] in TERMINAL,
                  f"Gated worker did not deliver a {case} before Stop", timeout=90)
     held = page["turn"]
-    require(not page["gap"] and held["state"] == "running" and held["turn_id"] == turn_id
-            and model() == [worker], f"Expected one worker while the Running {case} was paused")
+    require(not page["gap"] and held["state"] == "running" and held["turn_id"] == turn_id,
+            f"The {case} gate did not retain the Running turn before Stop ({held['state']})")
+    require(model() == [worker], f"The isolated worker changed while the Running {case} was paused")
     if draft:
         deltas = [event["provisional_delta"] for event in page["events"] if event.get("provisional_delta")]
         require(len(deltas) == 1 and held.get("provisional_reply") == deltas[0] and not held["findings"],
                 "The first conversational delta was not visible in the Running turn")
     else:
-        require(len(held["findings"]) == 1 and any(event.get("finding") for event in page["events"]),
+        require(len(held["findings"]) == 1
+                and held["findings"][0]["source"] == {"kind": "readiness", "id": "actor_catalog"}
+                and any(event.get("finding") for event in page["events"]),
                 "The first frozen finding was not visible in the Running turn")
     canceled = request("cancel", {"context": context, "turn_id": turn_id})
     require(canceled["turn_id"] == turn_id and canceled["state"] == "canceled"
@@ -312,6 +511,286 @@ def cancel_running_embedded_turn(request, registration, model, *, draft=False):
         return {"first_draft_while_running": True, "cancelled_draft_terminal_events": len(terminal),
                 "cancelled_draft_terminal_state": canceled["state"], "cancelled_draft_scrubbed": True}
     return {"cancelled_terminal_events": len(terminal), "cancelled_terminal_state": canceled["state"]}
+
+
+@contextmanager
+def isolated_worker_signals(model, worker):
+    # Linux pins the original process across both turns. The fixture callback also
+    # checks executable path and companion ancestry before signaling on either OS.
+    pidfd = os.pidfd_open(worker) if sys.platform == "linux" else None
+
+    def send(value):
+        require(model() == [worker], "The original isolated fixture worker is no longer resident")
+        if pidfd is not None:
+            signal.pidfd_send_signal(pidfd, value)
+        else:
+            os.kill(worker, value)
+
+    try:
+        yield send
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+
+
+@contextmanager
+def release_isolated_gate(model, worker):
+    with isolated_worker_signals(model, worker) as send:
+        def release():
+            send(signal.SIGUSR1)
+
+        try:
+            yield release
+        except Exception:
+            # Unblock the verified fixture before companion teardown, preserving the test failure.
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                release()
+            raise
+
+
+def expired_operational_turn_keeps_generator(request, registration, model):
+    context = authorize(registration)
+    before = request("settings")
+    require(not before["enabled"] and before["phase"] == "off", "Expiry fixture must start with QA off")
+    updated = request("settings", {"context": context, "expected_revision": before["revision"], "enabled": True})
+    ready = ready_model(request, "gpt2-small", updated=updated)
+    workers = model()
+    require(len(workers) == 1, "Expected one isolated gated worker for evidence expiry")
+    worker, = workers
+
+    def submit(case, question):
+        turn = request("turns", {"request_id": f"inbox-qa-smoke-{case}", "context": context,
+                                 "question": question}, expected=(200, 201, 202))
+        return {"turn_id": turn["turn_id"], "after": 0, "wait_seconds": 0}
+
+    with release_isolated_gate(model, worker) as release:
+        release()
+        started = time.monotonic()
+        query = submit("expired-operational-turn", FINDING_QUESTION)
+        held = until(lambda: request("events", query=query),
+                     lambda page: page["turn"]["findings"] or page["turn"]["state"] in TERMINAL,
+                     "Expiry gate did not produce a Running finding", timeout=8, interval=0.1)
+        require(not held["gap"] and held["turn"]["state"] == "running"
+                and len(held["turn"]["findings"]) == 1
+                and held["turn"]["findings"][0]["source"] == {"kind": "readiness", "id": "actor_catalog"},
+                "The operational turn did not reach the fixture gate before expiring")
+        expired = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
+                        "Held operational evidence did not expire", timeout=7, interval=0.1)
+        expired_at = time.monotonic()
+        turn = expired["turn"]
+        terminal = [event for event in expired["events"] if event["state"] in TERMINAL]
+        require(not expired["gap"] and turn["state"] == "insufficient_context" and not turn.get("reply")
+                and turn.get("limitation") == "observation_expired" and not turn.get("thinking_trace")
+                and not turn.get("provisional_reply") and len(terminal) == 1
+                and not any(event.get("provisional_delta") or event.get("thinking_trace")
+                            for event in expired["events"])
+                and all(finding in held["turn"]["findings"] for finding in turn["findings"]),
+                "Expired evidence retained a stale reply or published a new finding")
+
+        # Hold through a full 12-second permit and beyond the former two-second drain,
+        # leaving headroom before the worker's existing 25-second Ask bound.
+        hold_seconds = 13
+        require(expired_at - started + hold_seconds < 21, "The expiry fixture exhausted its Ask deadline headroom")
+        time.sleep(hold_seconds)
+        require(request("events", query=query) == expired, "The expired current turn changed while the worker was held")
+        release()
+        held_ms = round((time.monotonic() - expired_at) * 1000)
+
+        next_query = submit("greeting-after-expiry", "hi")
+        draft = until(lambda: request("events", query=next_query),
+                      lambda page: page["turn"].get("provisional_reply") or page["turn"]["state"] in TERMINAL,
+                      "The original worker did not produce a greeting draft after expiry", timeout=20, interval=0.1)
+        require(not draft["gap"] and draft["turn"]["state"] == "running" and draft["turn"].get("provisional_reply"),
+                "The follow-up greeting did not reach the same worker's draft gate")
+        release()
+        follow_up = until(lambda: request("events", query=next_query)["turn"],
+                          lambda value: value["state"] in TERMINAL,
+                          "The greeting worker did not complete after release", timeout=15, interval=0.1)
+        require(follow_up["state"] == "answered" and follow_up.get("reply") and not follow_up["findings"]
+                and follow_up.get("model_generation") == ready["generation"] and model() == [worker],
+                "The greeting did not finish on the original warm generator after evidence expired")
+        require_context(follow_up)
+        retained = next((saved for saved in request("history") if saved["turn_id"] == turn["turn_id"]), None)
+        require(retained == turn, "Late worker frames changed the expired turn in history")
+
+    return {"expired_operational_terminal_state": turn["state"], "expired_operational_replay_stable": True,
+            "expired_operational_worker_reused": True, "expired_operational_held_after_terminal_ms": held_ms,
+            "post_expiry_greeting_state": follow_up["state"]}
+
+
+def attached_job_expiry_keeps_generator(session, registration, request, model, evidence):
+    context = authorize(registration)
+    before = request("settings")
+    require(before["phase"] == "off", "The attached-job fixture must start with inference off")
+    updated = request("settings", {"context": context, "expected_revision": before["revision"], "enabled": True})
+    ready = ready_model(request, "gpt2-small", updated=updated)
+    workers = model()
+    require(len(workers) == 1, "Expected one verified worker for the attached-job fixture")
+    worker, = workers
+
+    job_id = start_actor_seed(session, registration, actor_seed_fixture_csv(RUNNING_SEED_ROWS),
+                              RUNNING_SEED_ROWS, "qa-live-seed-with-notification")
+    source = {"kind": "job", "id": job_id}
+
+    def job():
+        row = observe_job(session, registration, job_id)
+        if row:
+            evidence["observed_seed_state"] = row["state"]
+            evidence["observed_seed_rows"] = row.get("progress_done")
+            if row.get("error_summary") in SAFE_CATALOG_FAILURES:
+                evidence["seed_failure"] = row["error_summary"]
+            if row["state"] == "failed":
+                record_failed_seed_checkpoint(session, registration, job_id, evidence)
+        return row
+
+    running = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                    or row["state"] == "running" and (row.get("progress_done") or 0) > 0),
+                    "The synthetic seed did not commit progress while running", timeout=60)
+    require(running["state"] == "running" and running["progress_total"] == RUNNING_SEED_ROWS
+            and 0 < running["progress_done"] < RUNNING_SEED_ROWS,
+            "The synthetic seed did not establish a running job with committed rows")
+    evidence["started_with_running_seed"] = True
+
+    scope = {"kind": "source", "source": source}
+    general = GENERAL_THREAD
+    opened = request("open_thread", {"source": source})
+    require(opened["scope"] == scope and opened["title"] == "Seed Actor Catalog",
+            "The notification failed to open its short-named job thread")
+    payload = {"request_id": f"{SHORTCUT_REQUEST_ID_PREFIX}qa-attached-job-expired-thinking",
+               "context": context, "thread": scope, "source": source, "question": JOB_DETAILS_QUESTION}
+    def submit(payload):
+        accepted = request("turns", payload, expected=(200, 201, 202))
+        return {"turn_id": accepted["turn_id"], "after": 0, "wait_seconds": 0}
+
+    def finish_scoped_turn(payload, release):
+        query = submit(payload)
+        page = until(lambda: request("events", query=query), lambda page: page["turn"].get("stage") == "writing"
+                     or page["turn"]["state"] in TERMINAL, "The attached question did not reach Writing", timeout=10,
+                     interval=0.1)
+        require(page["turn"].get("stage") == "writing", "The attached question terminated before Writing")
+        release()
+        page = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
+                     "The attached question did not settle after Writing was released", timeout=12, interval=0.1)
+        turn = page["turn"]
+        require(turn["state"] == "answered" and turn.get("reply") and not page["gap"]
+                and turn["thread"] == payload["thread"], "The question did not answer in its requested thread")
+        require_two_pass(turn, page["events"])
+        require([event["finding"] for event in page["events"] if event["finding"]] == turn["findings"],
+                "The scoped answer and its event evidence disagree")
+        return turn
+
+    def check_progress(turn, before, after):
+        finding = cited_finding(turn, "job", job_id)
+        progress = re.search(
+            r"\bis (running|completed)\. Recorded progress is ([0-9]+) of ([0-9]+) actor rows processed \(([0-9]+)%\)\.",
+            finding["text"],
+        )
+        require(progress is not None and int(progress[3]) == RUNNING_SEED_ROWS and after is not None
+                and before["progress_done"] <= int(progress[2]) <= after["progress_done"]
+                and int(progress[4]) == int(progress[2]) * 100 // RUNNING_SEED_ROWS
+                and progress[1] in {before["state"], after["state"]}
+                and finding.get("provenance") == {"kind": "current"} and finding["text"] in turn["reply"],
+                "The current reply did not use the exact job status, counters, and percentage from its source")
+        return finding, int(progress[2])
+
+    with release_isolated_gate(model, worker) as release:
+        started = time.monotonic()
+        query = submit(payload)
+        expired = until(lambda: request("events", query=query), lambda page: page["turn"]["state"] in TERMINAL,
+                        "The held Thinking turn never expired", timeout=12, interval=0.1)
+        turn = expired["turn"]
+        availability = request("settings")
+        same_worker = model() == [worker]
+        evidence.update(expired_state=turn["state"], limitation=turn.get("limitation"),
+                        expired_ms=round((time.monotonic() - started) * 1000),
+                        phase_after_expiry=availability["phase"],
+                        availability_reason=availability.get("availability_reason"),
+                        same_worker_after_expiry=same_worker)
+        terminal = [event["sequence"] for event in expired["events"] if event["state"] in TERMINAL]
+        require(not expired["gap"] and any(event.get("stage") == "thinking" for event in expired["events"])
+                and turn["state"] == "insufficient_context" and turn.get("limitation") == "observation_expired"
+                and terminal == [turn["cursor"]] and not turn.get("reply") and not turn.get("thinking_trace")
+                and not any(event.get("thinking_trace") or event.get("provisional_delta") for event in expired["events"]),
+                "The attached-job turn did not expire during Thinking with its result withheld")
+        require(same_worker and availability["phase"] == "ready",
+                "A Thinking evidence expiry interrupted the verified worker")
+        release()
+
+        before_retry = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                             or row["state"] == "running" and row.get("progress_done") is not None),
+                             "The running seed did not expose progress for the attached reply", timeout=40)
+        require(before_retry["state"] in {"running", "completed"}
+                and before_retry["progress_total"] == RUNNING_SEED_ROWS,
+                "The seed did not report progress and its expected total for the attached retry")
+        retried = finish_scoped_turn({**payload, "request_id": "qa-attached-job-fresh-after-expiry",
+                                     "question": "Can you show the current progress of this task?"}, release)
+        retry_finding, retry_rows = check_progress(retried, before_retry, job())
+
+        before_followup = until(job, lambda row: row and (row["state"] in TERMINAL_JOB_STATES
+                                or (row.get("progress_done") or 0) > retry_rows),
+                                "The seed did not advance before the same-thread follow-up", timeout=20)
+        followup = finish_scoped_turn({**payload, "request_id": "qa-attached-job-progress-followup",
+                                      "question": "How many rows has this job processed now?"}, release)
+        finding, followup_rows = check_progress(followup, before_followup, job())
+
+        before_general = job()
+        require(before_general is not None and before_general["state"] == "running",
+                "The synthetic job finished before the General progress check")
+        general_progress = finish_scoped_turn({
+            "request_id": "qa-general-implicit-job-progress", "context": context,
+            "thread": general, "question": "How far along is the running job?",
+        }, release)
+        _, general_rows = check_progress(general_progress, before_general, job())
+
+        overview = finish_scoped_turn({
+            "request_id": "qa-general-workstation-overview", "context": context,
+            "thread": general, "question": "What is our workstation status right now?",
+        }, release)
+        health = next((entry for entry in overview["findings"] if entry["source"] == {
+            "kind": "readiness", "id": "workstation_status_checks",
+        }), None)
+        pressure = next((entry for entry in overview["findings"] if entry["source"] == {
+            "kind": "host_metric", "id": "resource_pressure",
+        }), None)
+        active = [entry for entry in overview["findings"] if entry["source"] == source]
+        require(health is not None and pressure is not None
+                and pressure["text"].startswith("On the API host, CPU is ")
+                and ", memory is " in pressure["text"] and ", and disk is " in pressure["text"]
+                and len(active) == 1 and "running" in active[0]["text"]
+                and all(entry["source"]["kind"] in {"readiness", "job", "job_count", "host_metric"}
+                        and entry.get("provenance") == {"kind": "current"}
+                        and not entry["label"].startswith("Job log recorded ")
+                        for entry in overview["findings"]),
+                "General overview did not use current health, active job states and host pressure without logs")
+        general_context = require_context(overview)
+        require(general_context["window_tokens"] == DEFAULT_INFERENCE_PROFILE["writing_input_target"],
+                "A short General overview needed the expanded Writing context")
+        logs = finish_scoped_turn({
+            "request_id": "qa-general-forbidden-job-logs", "context": context,
+            "thread": general, "question": "Could you show the latest log for our running job?",
+        }, release)
+        require(is_subject_clarification(logs),
+                "General used operational logs to answer a direct request for them")
+        general_turns = [logs, overview, general_progress]
+        require(not any(turn.get("used_previous_exchange") for turn in general_turns)
+                and request("thread_history", general) == list(map(archived_turn, general_turns)),
+                "General reused a previous exchange or failed to retain each reply's own evidence")
+
+    require(datetime.fromisoformat(finding["observed_at"]) > datetime.fromisoformat(retry_finding["observed_at"]),
+            "The same job thread reused the preceding turn's observation")
+    require(retried["model_generation"] == followup["model_generation"] == ready["generation"] and model() == [worker]
+            and request("settings")["phase"] == "ready", "The fresh scoped questions required a different worker")
+    retained = request("thread_history", scope)
+    require(retained == list(map(archived_turn, [followup, retried, turn])),
+            "The saved thread changed the evidence paired with either reply")
+    evidence.update(retry_state=retried["state"], retry_rows=retry_rows, total_rows=RUNNING_SEED_ROWS,
+                    worker_reused_for_retry=True, late_result_discarded=True,
+                    followup_rows=followup_rows, same_thread_sources_refreshed=True,
+                    general_progress_rows=general_rows, general_health_and_active_job_states=True,
+                    general_overview_resource_pressure=True,
+                    general_operational_logs_excluded=True,
+                    general_overview_writing_context=general_context)
+    stop_model(request, registration, model, ready)
 
 
 def ready_model(request, target, *, updated=None, stages=None):
@@ -342,6 +821,7 @@ def exercise(request, registration, model, readiness, running_jobs):
     """Run the QA lifecycle over the packaged companion's private socket."""
     before = request("settings")
     require(not before["enabled"] and before["phase"] == "off", "QA did not default to Off")
+    require(before["generator"]["preference"] == "gpt2_small", "QA did not default to GPT-2 Small")
     require(not model(), "Off retained a live model process")
     require(request("latest") is None, "Off exposes an exchange")
     turn = {"request_id": "inbox-qa-smoke-1", "context": authorize(registration), "question": SUMMARY_QUESTION}
@@ -352,7 +832,7 @@ def exercise(request, registration, model, readiness, running_jobs):
     updated = request("settings", {"context": authorize(registration), "expected_revision": revision, "enabled": True})
     stages = set()
     try:
-        current = ready_model(request, "flan-t5-small", updated=updated, stages=stages)
+        current = ready_model(request, "gpt2-small", updated=updated, stages=stages)
     except TimeoutError:
         current = request("settings")
         phase = current.get("phase")
@@ -402,7 +882,11 @@ def exercise(request, registration, model, readiness, running_jobs):
     require(terminal_events == 1 and snapshot["cursor"] == cursor, "terminal delivery was not exactly once")
     require(snapshot["state"] == "answered" and first_finding_ms is not None and not snapshot.get("provisional_reply"),
             "real local checkpoint did not seal a cited answer")
-    model_context = require_context(snapshot, inferred=True)
+    first_events = request("events", query={"turn_id": turn_id, "after": 0, "wait_seconds": 0})["events"]
+    first_trace = require_two_pass(snapshot, first_events)
+    require(list(dict.fromkeys(event["stage"] for event in first_events if "stage" in event))
+            == ["working", "thinking", "writing"], "the packaged default turn skipped an execution stage")
+    model_context = require_context(snapshot)
     require(model_context["model_windows"] == 1, "operational reply did not use a single model input window")
     require(1 <= len(snapshot["findings"]) <= 3, "QA finding count exceeds its contract")
     for finding in snapshot["findings"]:
@@ -418,7 +902,13 @@ def exercise(request, registration, model, readiness, running_jobs):
     require(readiness(), "ordinary readiness failed after QA inference")
     print(json.dumps({"qa_smoke_stage": "first_turn_answered", "model_warm_ms": ready_ms,
                       "admission_ms": admission_ms, "first_cited_finding_ms": first_finding_ms,
-                      "completion_ms": completed_ms, "warm_model_rss_bytes": worker_rss_bytes}),
+                      "completion_ms": completed_ms, "warm_model_rss_bytes": worker_rss_bytes,
+                      "thinking_ms": first_trace["thinking_duration_ms"],
+                      "thinking_window_tokens": first_trace["input_window_tokens"],
+                      "thinking_input_tokens": first_trace["input_tokens"],
+                      "thinking_output_tokens": first_trace["output_tokens"],
+                      "writing_input_tokens": model_context["peak_input_tokens"],
+                      "writing_output_tokens": snapshot["writing_output_tokens"]}),
           file=sys.stderr)
 
     follow_up = request("turns", {**turn, "request_id": "inbox-qa-smoke-2"}, expected=(200, 201, 202))
@@ -428,7 +918,8 @@ def exercise(request, registration, model, readiness, running_jobs):
         lambda: request("events", query={"turn_id": follow_up_id, "after": 0, "wait_seconds": 0})["turn"],
         lambda value: value["state"] in TERMINAL, "fresh-evidence turn did not finish")
     require(next_turn["state"] == "answered" and next_turn["findings"], "fresh evidence did not support the follow-up")
-    require_context(next_turn, inferred=True)
+    next_events = request("events", query={"turn_id": follow_up_id, "after": 0, "wait_seconds": 0})["events"]
+    require_two_pass(next_turn, next_events)
 
     def observed(finding):
         return datetime.fromisoformat(finding["observed_at"].replace("Z", "+00:00"))
@@ -438,7 +929,7 @@ def exercise(request, registration, model, readiness, running_jobs):
 
     context = authorize(registration)
 
-    def ask(case, question, *, mode="direct"):
+    def ask(case, question, *, mode="operational"):
         return settled_turn(request, context, case, question, mode=mode)
 
     def check_status_group(question, group, prior_observation):
@@ -461,17 +952,17 @@ def exercise(request, registration, model, readiness, running_jobs):
                     f"{group} status checks lacked fresh, valid readiness evidence")
         return findings
 
-    gateway = settled_turn(
-        request, context, "gateway", "What does this mean?",
-        source={"kind": "readiness", "id": "gateway"}, mode="grounded",
+    registration_turn = settled_turn(
+        request, context, "registration-notice", "What happened with this readiness check?",
+        source={"kind": "readiness", "id": "registration"},
     )
-    gateway_finding = cited_finding(gateway, "readiness", "gateway")
-    require(gateway_finding["text"]
-            == "Gateway is ready. An authenticated gateway request succeeded.",
-            "gateway answer did not report the observed ready state")
+    registration_finding = cited_finding(registration_turn, "readiness", "registration")
+    require(registration_finding["text"]
+            == "Registration is ready. The workstation registration was verified for this request.",
+            "selected registration answer did not cite the verified caller")
 
     unresolved = check_status_group(
-        "what are the current unresolved status checks about?", "unresolved", observed(gateway_finding),
+        "what are the current unresolved status checks about?", "unresolved", observed(registration_finding),
     )
     catalog_finding = next((finding for finding in unresolved[1:]
                             if finding["source"]["id"] == "actor_catalog"), None)
@@ -489,7 +980,7 @@ def exercise(request, registration, model, readiness, running_jobs):
             "passed status checks included the unseeded Actor catalog")
 
     active_jobs = running_jobs()
-    jobs = ask("jobs", "How many jobs are running?")
+    jobs = ask("jobs", "any jobs running?")
     cited_running_jobs(jobs, active_jobs)
     questions = (
         ("cpu", "What is the current CPU utilization?", "CPU usage"),
@@ -511,13 +1002,27 @@ def exercise(request, registration, model, readiness, running_jobs):
     worker, = model()
     dialogue_rss_bytes = embedded.read_process_rss_bytes(worker)
     preceding = readings["memory_follow_up"]
-    for index, question in enumerate(("And now?", "Has that changed?"), start=1):
-        turn = ask(f"conversational-follow-up-{index}", question)
-        measured = cited_metric(turn, "memory", "memory usage", previous=preceding)
-        require(turn["question"] == question and observed(measured) > observed(preceding),
-                "a conversational follow-up changed the displayed prompt or reused a metric sample")
-        preceding = measured
-    resources = ask("resources", "What is our resource usage?")
+    follow_up = ask("conversational-follow-up-1", "And now?")
+    measured = cited_metric(follow_up, "memory", "memory usage")
+    require(follow_up["question"] == "And now?" and follow_up["used_previous_exchange"]
+            and follow_up["findings"][0]["provenance"] == {"kind": "current"}
+            and observed(measured) > observed(preceding),
+            "the follow-up did not use only a fresh observation of its retained subject")
+    comparison = ask("conversational-comparison", "Compare with the previous reading.")
+    compared = cited_metric(comparison, "memory", "memory usage", previous=measured)
+    require(comparison["used_previous_exchange"] and observed(compared) > observed(measured),
+            "the explicit comparison did not obtain a new observation")
+    history_started = datetime.now(timezone.utc)
+    recorded = ask("recorded-index", "Is actor search ready since yesterday?")
+    historical = [finding for finding in recorded["findings"]
+                  if finding.get("provenance", {}).get("kind") == "historical"]
+    require(historical and all(finding["source"] == {"kind": "readiness", "id": "actor_search"}
+                               and finding["provenance"]["has_gaps"]
+                               and finding["provenance"]["sequence"] > 0
+                               and observed(finding) < history_started
+                               for finding in historical),
+            "local history lost its original observation times or coverage")
+    resources = ask("resources", "what is the current resource consumption in workstation?")
     require(resources["state"] == "answered"
             and {part["source"]["id"] for part in resources["findings"]} == {"cpu", "memory", "disk"}
             and len(resources["findings"]) == 3
@@ -527,28 +1032,69 @@ def exercise(request, registration, model, readiness, running_jobs):
     help_turn = ask("help", "What can you help with?", mode="dialogue")
     require(help_turn.get("conversation") == "help" and not help_turn["findings"],
             "the assistant did not explain how to start a task")
-    unsupported = ask("general-context", "What is the capital of Japan?")
-    require(unsupported["state"] == "insufficient_context" and not unsupported["findings"]
-            and unsupported.get("notice") == "out_of_scope"
-            and unsupported.get("conversation") == "context_needed",
-            "the assistant did not ask for grounding context")
+    general = settled_turn(
+        request, context, "general-knowledge", "Who is Obama?", mode="dialogue",
+        source={"kind": "job", "id": "missing-stale-job-attachment"},
+    )
+    require(not general["findings"] and "obama" in general["reply"].casefold(),
+            "the stale job attachment overrode the general question")
+
+    history = request("history")
+    require(1 < len(history) <= 16 and history[0] == general and jobs in history
+            and all(turn["state"] in TERMINAL and not turn.get("provisional_reply") for turn in history),
+            "Embedded history did not retain the current and earlier settled exchanges")
 
     require(model() == active, "Ordinary turns replaced or unloaded the resident model")
     started = time.monotonic()
     stop_model(request, registration, model, current)
+    unload_ms = round((time.monotonic() - started) * 1000, 1)
     require(request("latest") is None, "Off retained latest question and answer")
-    query = {"turn_id": unsupported["turn_id"], "after": 0, "wait_seconds": 0}
+    require(request("history") == [], "Off retained earlier questions or answers")
+    query = {"turn_id": general["turn_id"], "after": 0, "wait_seconds": 0}
     request("events", query=query, expected=404)
+
+    # Check a typed clarification after Off clears history and opens a fresh generation.
+    reset = request("settings", {"context": context, "expected_revision": request("settings")["revision"],
+                                 "enabled": True})
+    ready = ready_model(request, "gpt2-small", updated=reset)
+    when = ask("time-clarification", "Is actor search ready since last week?", mode="dialogue")
+    require(when["reply"].endswith("?") and "time" in when["reply"].casefold(),
+            "the generator did not ask for the ambiguous time range")
+    general_with_readiness = settled_turn(
+        request, context, "general-with-readiness", "Who is Obama?", mode="dialogue",
+        source={"kind": "readiness", "id": "registration"},
+    )
+    require("obama" in general_with_readiness["reply"].casefold(),
+            "the stale readiness attachment overrode the general question")
+    mixed = ask("general-with-memory", "What is the current memory usage, and what is RAM?")
+    require(mixed["findings"][0]["source"] == {"kind": "host_metric", "id": "memory"},
+            "the general explanation lost its current memory observation")
+    inbox = settled_turn(
+        request, context, "general-with-inbox", NOTIFICATION_QUESTION, mode="dialogue",
+        inbox_notifications=NOTIFICATION_GROUPS,
+    )
+    require(inbox["reply"] == NOTIFICATION_REPLY,
+            "the generator changed the reported Inbox priority, severity, or counts")
+    arithmetic = ask("arithmetic", "what is 5 * 5?", mode="dialogue")
+    require("5 * 5 = 25." in arithmetic["thinking_trace"]["text"],
+            "arithmetic Thinking did not preserve the verified calculation")
+    require(arithmetic["reply"] == "The answer is 25.",
+            "arithmetic Writing did not return the exact answer")
+    stop_model(request, registration, model, ready)
+
     return {"model_warm_ms": ready_ms, "admission_ms": admission_ms, "first_cited_finding_ms": first_finding_ms,
-            "completion_ms": completed_ms, "unload_ms": round((time.monotonic() - started) * 1000, 1),
+            "completion_ms": completed_ms, "unload_ms": unload_ms,
             "model_pid_count": len(active), "warm_model_rss_bytes": worker_rss_bytes,
             "model_context": model_context,
             "fresh_observation": True, "terminal_events": terminal_events, "terminal_state": snapshot["state"],
             "grounded_readiness": True, "unresolved_status_checks": True, "passed_status_checks": True,
-            "live_metrics": True, "unsupported_context": True,
+            "live_metrics": True, "general_knowledge": True,
             "resource_snapshot": True, "greeting": True, "conversational_follow_ups": True,
-            "generated_dialogue": True, "startup_stages": sorted(stages),
-            "automatic_model_target": current["model_target"], "worker_reused": True,
+            "local_observation_history": True, "ordered_turn_stages": True,
+            "generated_time_clarification": True,
+            "general_with_workstation_context": True, "notification_context": True,
+            "generated_dialogue": True, "arithmetic_two_pass": True, "startup_stages": sorted(stages),
+            "default_model_target": current["model_target"], "worker_reused": True,
             "local_dialogue_rss_bytes": dialogue_rss_bytes,
             "frozen_samples": readings}
 
@@ -1289,14 +1835,18 @@ def run_catalog(args):
 
 
 @contextmanager
-def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB):
+def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
+                        isolated_root=None, inference_profile=None, pack_override=None, installation_marker=None,
+                        log_filter=None):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
-                                       qa_memory_mib=qa_memory_mib)
+                                       qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
+                                       qa_inference_profile=inference_profile, qa_pack_override=pack_override,
+                                       log_filter=log_filter)
     try:
         session.hello()
         ensured, _ = session.request_json({"op": "registration_ensure", "args": {
             "request_id": "qa-smoke-registration", "workstation_ip": None,
-            "installation_marker": secrets.token_hex(32),
+            "installation_marker": installation_marker or secrets.token_hex(32),
         }})
         response, _ = session.request_json({"op": "registration_context", "args": {
             "registration_id": ensured["registration_id"], "expected_revision": ensured["revision"],
@@ -1305,6 +1855,8 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
 
         def request(path, payload=None, *, query=None, expected=200):
             operation = {"settings": "qa_settings", "turns": "qa_turn_submit", "latest": "qa_latest",
+                         "history": "qa_history", "threads": "qa_threads", "open_thread": "qa_open_thread",
+                         "thread_history": "qa_thread_history", "delete_thread": "qa_delete_thread",
                          "events": "qa_events", "cancel": "qa_cancel"}[path]
             if path == "settings" and payload is not None:
                 operation = "qa_settings_update"
@@ -1316,6 +1868,9 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
             statuses = (expected,) if isinstance(expected, int) else expected
             if result["outcome"] == "ok":
                 require(200 in statuses, f"IPC {operation} unexpectedly succeeded")
+                if path == "delete_thread":
+                    require(data["payload"] == "empty", "Deleting a thread returned an unexpected payload")
+                    return None
                 return data["value"]
             reason = SAFE_REJECTION.get(data.get("message"), "unclassified")
             require(data["status"] in statuses,
@@ -1353,92 +1908,322 @@ def select_generator(request, context, preference, *, enable=False):
     return request("settings", update)
 
 
-def verify_explicit_base_unavailable(request, registration, model, reason, *, enable=False):
-    context = authorize(registration)
-    updated = select_generator(request, context, "flan_t5_base", enable=enable)
-    unavailable = until(lambda: request("settings"),
-                        lambda settings: settings["generation"] == updated["generation"]
-                        and settings["generator"]["phase"] == "unavailable",
-                        "Explicit Base did not settle with its own startup failure", timeout=110)
-    generator = unavailable["generator"]
-    require(generator["preference"] == "flan_t5_base" and generator.get("effective") is None
-            and generator["reason"] == reason and not model(),
-            "Explicit Base was replaced by Small or reported the wrong availability reason")
-    facts = settled_turn(request, context, f"explicit-base-{reason}", "What is the current memory usage?")
-    cited_metric(facts, "memory", "memory usage")
-    require(facts.get("model_target") is None and facts.get("model_generation") is None,
-            "Direct facts acquired generator provenance while Explicit Base was unavailable")
-    stop_model(request, registration, model, unavailable)
+def exercise_contextual_status(request, context):
+    jobs = settled_turn(request, context, "running-jobs-list", "what jobs are running?")
+    require(jobs["state"] == "answered"
+            and any(finding["source"]["kind"] == "job_count" for finding in jobs["findings"]),
+            "The running-jobs list did not cite the active workstation's job count")
+
+    status = settled_turn(request, context, "status-check-shorthand", "status check?")
+    require(status["state"] == "answered" and status["findings"],
+            "The status shorthand did not return a readiness finding")
+    finding = status["findings"][0]
+    match = re.search(r"\b(\d+) failed, and ([1-9]\d*) unresolved\b", finding["text"])
+    require(match is not None
+            and finding["source"] == {"kind": "readiness", "id": "workstation_status_checks"},
+            "The status fixture did not report any unresolved checks")
+    followed_group = "failed" if match[1] != match[2] else "unresolved"
+    follow_up = settled_turn(request, context, "status-check-referent",
+                             f"what are the {match[2]} {followed_group} one?")
+    require(follow_up["state"] == "answered" and follow_up.get("used_previous_exchange") is True,
+            "The shorthand follow-up did not use the preceding status exchange")
+    summary = follow_up["findings"][0]
+    require(summary["source"] == finding["source"]
+            and "unresolved" in summary["text"].casefold()
+            and "actor catalog" in summary["text"].casefold(),
+            "The follow-up did not identify the unresolved checks from current evidence")
+    if followed_group == "failed":
+        require(f"The earlier count of {match[2]} was for unresolved checks." in summary["text"],
+                "The follow-up omitted the difference between failed and unresolved checks")
+    recap = settled_turn(request, context, "recap-last-answer", "What was your last answer?", mode="dialogue")
+    used_history = recap.get("used_previous_exchange") is True
+    recalled_status = any(word in recap["reply"].casefold()
+                          for word in ("unresolved", "status", "checks"))
+    if not used_history or not recalled_status:
+        print(json.dumps({"qa_smoke_stage": "retained_recall", "used_history": used_history,
+                          "recalled_status": recalled_status,
+                          "reply_words": len(recap["reply"].split())}), file=sys.stderr)
+    require(used_history and recalled_status,
+            "The generator could not report the previous answer from retained context")
 
 
-def named_small_startup(args, binary, digests):
+def exercise_readiness_routes(request, context):
+    def open_routes(case):
+        turn = settled_turn(request, context, case, "Why isn't actor search ready?")
+        require(all(finding["source"] == {"kind": "readiness", "id": "actor_search"}
+                    for finding in turn["findings"])
+                and "the cause of search unavailability remains unconfirmed" in turn["reply"].casefold(),
+                "an empty workstation invented an indexing job or its cause")
+        routes = turn.get("next_routes")
+        require(isinstance(routes, list) and [route["id"] for route in routes]
+                == ["refresh-actor-search", "index-history"],
+                "actor search reply omitted its distinct readiness and journal routes")
+        return turn, routes
+
+    original, routes = open_routes("actor-search-diagnostic")
+    refresh = routes[0]
+    route = {"turn_id": original["turn_id"], "route_id": refresh["id"]}
+    request("turns", {"request_id": "forged-index-route", "context": context,
+                      "question": "Different question", "source": refresh["source"], "next_route": route},
+            expected=404)
+    refreshed = settled_turn(request, context, "actor-search-fresh", refresh["prompt"],
+                             source=refresh["source"], next_route=route)
+    require(datetime.fromisoformat(refreshed["findings"][0]["observed_at"])
+            > datetime.fromisoformat(original["findings"][0]["observed_at"]),
+            "Next readiness reused the previous observation")
+    original, routes = open_routes("actor-search-diagnostic-history")
+    history = routes[1]
+    recorded = settled_turn(request, context, "actor-search-scoped-history", history["prompt"],
+                            source=history["source"],
+                            next_route={"turn_id": original["turn_id"], "route_id": history["id"]})
+    require(any(finding.get("provenance", {}).get("kind") == "historical"
+                for finding in recorded["findings"]),
+            "Next index-history did not use scoped journal evidence")
+    quiet = settled_turn(request, context, "actor-search-no-suggestions",
+                         "Why isn't actor search ready? No suggestions.")
+    require(not quiet.get("next_routes"), "No suggestions retained Next links")
+
+
+def exercise_threads(request, context):
+    settings = request("settings")
+    require(settings.get("supports_threads") and settings.get("supports_thread_deletion"),
+            "Embedded did not advertise saved conversations and deletion")
+    gateway = {"kind": "readiness", "id": "gateway"}
+    search = {"kind": "readiness", "id": "actor_search"}
+    gateway_scope = {"kind": "source", "source": gateway}
+    empty_scope = {"kind": "source", "source": search}
+    general = GENERAL_THREAD
+    for scope in (gateway_scope, empty_scope, gateway_scope):
+        opened = request("open_thread", {"source": scope["source"]})
+        require(opened["scope"] == scope and opened["title"], "Ask Assistant did not open the selected source")
+    require(len(request("threads")) == 2, "Reopening one source created a duplicate thread")
+    require(request("thread_history", empty_scope) == [], "The empty source acquired unrelated messages")
+
+    authored = settled_turn(
+        request, context, "gateway-in-thread", READINESS_NOTIFICATION_QUESTION,
+        source=gateway, thread=gateway_scope, shortcut=True,
+    )
+    initial = cited_finding(authored, "readiness", "gateway")
+    require(has_scoped_next_routes(authored, gateway_scope),
+            "The readiness shortcut did not offer two distinct reads bound to its source thread")
+    request("turns", {
+        "request_id": authored["request_id"], "context": context, "question": authored["question"],
+        "source": search, "thread": empty_scope,
+    }, expected=409)
+    route = authored["next_routes"][0]
+    selection = {"turn_id": authored["turn_id"], "route_id": route["id"]}
+    request("turns", {
+        "request_id": "inbox-qa-smoke-next-wrong-source", "context": context, "question": route["prompt"],
+        "source": search, "thread": empty_scope, "next_route": selection,
+    }, expected=404)
+    refreshed = settled_turn(
+        request, context, "source-next", route["prompt"], source=route["source"],
+        thread=gateway_scope, next_route=selection,
+    )
+    current = cited_finding(refreshed, "readiness", "gateway")
+    require(refreshed["thread"] == gateway_scope
+            and datetime.fromisoformat(current["observed_at"]) > datetime.fromisoformat(initial["observed_at"]),
+            "The readiness Next route did not obtain a fresh observation of its approved source")
+    cross_scope = settled_turn(
+        request, context, "source-cross-scope", "What is the current memory usage?",
+        mode="dialogue", source=gateway, thread=gateway_scope,
+    )
+    require(cross_scope["thread"] == gateway_scope and is_subject_clarification(cross_scope),
+            "A readiness thread answered with evidence from outside its attached source")
+
+    question = settled_turn(
+        request, context, "general-memory", "How much memory is the workstation using?", thread=general,
+    )
+    cited_metric(question, "memory", "memory usage")
+    require(has_scoped_next_routes(question, general),
+            "General's pressure answer did not offer two distinct unattached prompts")
+    notifications = settled_turn(
+        request, context, "general-inbox-notifications", NOTIFICATION_QUESTION,
+        mode="dialogue", thread=general, inbox_notifications=NOTIFICATION_GROUPS,
+    )
+    require(notifications["thread"] == general and notifications["reply"] == NOTIFICATION_REPLY,
+            "General changed the attached Inbox notification priorities or counts")
+    follow_up = settled_turn(
+        request, context, "general-recall", "Can you repeat your last answer?", mode="dialogue", thread=general,
+    )
+    require(follow_up["thread"] == general and is_subject_clarification(follow_up),
+            "General reused the previous turn")
+    off_topic = settled_turn(
+        request, context, "general-off-topic", "what is 5 * 5?", mode="dialogue", thread=general,
+    )
+    require(off_topic["thread"] == general and is_subject_clarification(off_topic),
+            "Explicit General answered outside Inbox activity and workstation pressure")
+
+    removed = settled_turn(
+        request, context, "delete-saved-search-thread", "Is actor search ready?",
+        source=search, thread=empty_scope,
+    )
+    require(request("thread_history", empty_scope) == [archived_turn(removed)],
+            "The saved reply or its citations differ from the completed exchange")
+    entry = next(thread for thread in request("threads") if thread["scope"] == empty_scope)
+    deletion = {"context": context, "scope": empty_scope, "expected_updated_at": entry["updated_at"]}
+    request("delete_thread", deletion)
+    request("delete_thread", deletion)
+    request("events", query={"turn_id": removed["turn_id"], "after": 0, "wait_seconds": 0}, expected=404)
+    latest = request("latest")
+    require(latest is None or latest["turn_id"] != removed["turn_id"],
+            "The latest exchange still exposes a deleted thread")
+
+    expected = {
+        "source": [turn["turn_id"] for turn in (cross_scope, refreshed, authored)],
+        "general": [turn["turn_id"] for turn in (off_topic, follow_up, notifications, question)],
+        "deletion": deletion,
+    }
+    verify_thread_history(request, gateway_scope, empty_scope, expected)
+    return gateway_scope, empty_scope, expected
+
+
+def verify_thread_history(request, gateway_scope, empty_scope, expected):
+    general = GENERAL_THREAD
+    threads = request("threads")
+    require(len(threads) == 2 and all(scope in [thread["scope"] for thread in threads]
+                                     for scope in (general, gateway_scope)),
+            "Deleting a source thread changed the remaining saved conversations")
+    for scope, ids in ((gateway_scope, expected["source"]), (general, expected["general"]), (empty_scope, [])):
+        turns = request("thread_history", scope)
+        require([turn["turn_id"] for turn in turns] == ids
+                and all(turn["thread"] == scope and turn.get("reply") and not turn.get("next_routes")
+                        and not turn.get("provisional_reply") for turn in turns),
+                "A saved transcript contained missing, unscoped, or active data")
+
+
+def verify_profile_override(binary, state, *, worker_path=None):
+    profile = checked_inference_profile({
+        "thinking_input_target": 416, "thinking_input_max": 416,
+        "writing_input_target": 432, "writing_input_max": 432,
+        "trace_target": 48, "trace_max": 48,
+    })
+    with embedded_qa_session(binary, state, inference_profile=profile) as (session, registration, request):
+        context = authorize(registration)
+        before = request("settings")
+        updated = request("settings", {"context": context, "expected_revision": before["revision"],
+                                       "enabled": True})
+        ready = ready_model(request, "gpt2-small", updated=updated)
+
+        def model():
+            return embedded_tree(session.proc.pid, worker_path=worker_path)
+
+        require(len(model()) == 1, "The expected worker was not selected with the profile override")
+        reply = settled_turn(request, context, "profile-override", "hi", mode="dialogue", profile=profile)
+        require(reply["thinking_trace"]["input_window_tokens"] == profile["thinking_input_target"]
+                and reply["context"]["window_tokens"] == profile["writing_input_target"],
+                "an actual inference pass skipped the profile override")
+        stop_model(request, registration, model, ready)
+        return {"profile": profile, "thinking": reply["thinking_trace"]["input_tokens"],
+                "thinking_window": reply["thinking_trace"]["input_window_tokens"],
+                "trace_tokens": reply["thinking_trace"]["output_tokens"],
+                "writing": reply["context"]["peak_input_tokens"],
+                "writing_output_tokens": reply["writing_output_tokens"]}
+
+
+def named_default_startup(args, binary, digests):
     with tempfile.TemporaryDirectory(prefix="fleetworks-embedded-qa-named-") as temporary:
         root = Path(temporary)
         state = root / "state"
         state.mkdir(mode=0o700)
         pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
                                         target=digests["target"], archive_sha256=digests["archive_sha256"],
-                                        manifest_sha256=digests["manifest_sha256"], chat_model="flan-t5-small"))
-        require((state / "qa-model-packs/flan-t5-small.json").is_file()
+                                        manifest_sha256=digests["manifest_sha256"], chat_model="gpt2-small"))
+        require((state / "qa-model-packs/gpt2-small.json").is_file()
                 and not (state / "qa-pack.json").exists()
                 and not (state / "qa-model-assets").exists(),
-                "Named Small fallback requires only the named pack and an empty model cache")
-        with embedded_qa_session(binary, state, qa_memory_mib=None) as (session, registration, request):
+                "Named GPT startup requires only the named pack and an empty model cache")
+        marker = secrets.token_hex(32)
+        with embedded_qa_session(binary, state, qa_memory_mib=None, installation_marker=marker) as (
+                session, registration, request):
             context = authorize(registration)
-            before = request("settings")
-            enabled = request("settings", {"context": context, "expected_revision": before["revision"],
-                                           "enabled": True})
-            ready = ready_model(request, "flan-t5-small", updated=enabled)
-            require("base_model_provision" in session.stderr_excerpt(),
-                    "The offline fixture did not attempt Base with the available memory headroom")
-            answer = settled_turn(request, context, "named-small-fallback", SUMMARY_QUESTION, mode="operational")
+            enabled = select_generator(request, context, "automatic", enable=True)
+            ready = ready_model(request, "gpt2-small", updated=enabled)
+            answer = settled_turn(request, context, "named-default-automatic", SUMMARY_QUESTION)
             require(all(finding["source"]["kind"] == "readiness" for finding in answer["findings"]),
-                    "Named Small fallback did not preserve grounded readiness citations")
+                    "The named GPT worker did not preserve grounded readiness citations")
             require(ready["generator"]["preference"] == "automatic"
-                    and ready["generator"]["effective"] == "flan-t5-small",
-                    "Automatic did not describe its verified Small fallback")
+                    and ready["generator"]["effective"] == "gpt2-small",
+                    "The legacy Automatic preference did not select GPT-2 Small")
 
             def model():
                 return embedded_tree(session.proc.pid)
 
             auto_worker, = model()
-            explicit = select_generator(request, context, "flan_t5_small")
-            ready = ready_model(request, "flan-t5-small", updated=explicit)
-            small_worker, = model()
+            explicit = select_generator(request, context, "gpt2_small")
+            ready = ready_model(request, "gpt2-small", updated=explicit)
+            gpt_worker, = model()
             require(ready["generation"] == explicit["generation"]
-                    and ready["generator"]["preference"] == "flan_t5_small"
-                    and ready["generator"]["effective"] == "flan-t5-small"
-                    and small_worker != auto_worker,
-                    "Explicit Small did not warm its own generation on a Base-capable workstation")
+                    and ready["generator"]["preference"] == "gpt2_small"
+                    and ready["generator"]["effective"] == "gpt2-small"
+                    and gpt_worker != auto_worker,
+                    "Changing from Automatic to GPT did not warm the new generation")
             retained = request("events", query={"turn_id": answer["turn_id"], "after": answer["cursor"],
                                                 "wait_seconds": 0})
             require(retained["turn"] == answer and not retained["events"],
                     "Changing generator cleared a completed exchange or duplicated its terminal event")
-            explicit_answer = settled_turn(request, context, "explicit-small", SUMMARY_QUESTION, mode="operational")
-            require(explicit_answer["model_target"] == "flan-t5-small"
+            explicit_answer = settled_turn(request, context, "explicit-gpt", SUMMARY_QUESTION)
+            require(explicit_answer["model_target"] == "gpt2-small"
                     and explicit_answer["model_generation"] == ready["generation"],
-                    "Turn provenance did not identify the actual explicit Small worker and generation")
+                    "Turn provenance did not identify the explicit GPT worker and generation")
 
             for preference in ("julia1_q8", "vllm_d3_edge_q8", "rules_only"):
                 updated = request("settings", {"context": context, "expected_revision": ready["revision"],
                                                "decision_preference": preference})
                 ready = request("settings")
-                decision = ready["decision"]
-                require(decision["preference"] == preference and decision["effective"] == "rules_only"
-                        and decision.get("reason") == (None if preference == "rules_only" else "awaiting_qualification")
+                require("decision" not in ready and ready.get("supports_next_routes") is True
                         and updated["generation"] == explicit_answer["model_generation"]
-                        and ready["generator"]["effective"] == "flan-t5-small" and model() == [small_worker],
-                        "Changing Decision displaced the generator or activated an unqualified scorer")
+                        and ready["generator"]["effective"] == "gpt2-small" and model() == [gpt_worker],
+                        "A legacy Decision preference changed the active worker or its settings")
 
-            still_warm = settled_turn(request, context, "decision-changes-kept-generator", "hi", mode="dialogue")
+            still_warm = settled_turn(request, context, "legacy-settings-kept-generator", "hi", mode="dialogue")
             require(still_warm["model_generation"] == explicit_answer["model_generation"]
-                    and model() == [small_worker],
-                    "The generator failed to complete a turn on its existing worker after Decision edits")
+                    and model() == [gpt_worker]
+                    and still_warm["thinking_trace"]["input_tokens"] <= 512
+                    and still_warm["thinking_trace"]["output_tokens"] <= 64
+                    and still_warm["context"]["window_tokens"] == 512,
+                    "The ordinary strict turn missed the built-in Thinking and Writing budgets")
 
-            verify_explicit_base_unavailable(request, registration, model, "model_provision_failed")
-        return {"base_provision_attempted": True, "selected_model": "flan-t5-small",
-                "grounded_answer": True, "explicit_small_worker": True,
-                "decision_changes_kept_generator": True, "base_provision_error_preserved": True}
+            exercise_contextual_status(request, context)
+            exercise_readiness_routes(request, context)
+            thread_evidence = exercise_threads(request, context)
+        with embedded_qa_session(binary, state, qa_memory_mib=None, installation_marker=marker) as (
+                session, reopened, request):
+            require(authorize(reopened) == context, "Companion restart did not recover the same registration")
+            verify_thread_history(request, *thread_evidence)
+            _, removed_scope, expected = thread_evidence
+            reopened_thread = request("open_thread", {"source": removed_scope["source"]})
+            require(reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
+                    "Reopening a deleted thread reused its prior version")
+            request("delete_thread", expected["deletion"], expected=409)
+            require(reopened_thread in request("threads") and request("thread_history", removed_scope) == [],
+                    "A stale delete affected the newly opened empty thread")
+            settings = request("settings")
+            request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})
+            require(request("threads") == [] and request("thread_history", thread_evidence[0]) == [],
+                    "Turning Brain off retained saved conversations")
+        return {"selected_model": "gpt2-small", "grounded_answer": True, "explicit_gpt_worker": True,
+                "legacy_settings_kept_generator": True, "typed_next_routes": True,
+                "contextual_status_used_generator": True, "threads_survived_restart": True,
+                "bound_source_shortcut_and_next": True, "explicit_general_scope": True,
+                "general_fresh_turns": True, "thread_deletion_survived_restart": True}
+
+
+def bundled_inbox_worker(app, digests):
+    linux = digests["target"] == "x86_64-unknown-linux-gnu"
+    manifest_root, resource_root = (("share/fleetworks", "share/fleetworks/resources") if linux
+                                    else ("Contents/Resources", "Contents/Resources"))
+    manifest = json.loads((app / manifest_root / "fleetworks-manifest.json").read_text())
+    bundled = manifest.get("inbox_qa_pack")
+    if bundled is None:
+        return None
+    relative_path = f"{resource_root}/inbox-qa-pack"
+    require(manifest["revision"] == digests["source_sha"] and manifest["target"] == digests["target"]
+            and bundled["relative_path"] == relative_path and bundled["model_target"] == "gpt2-small"
+            and bundled["archive_sha256"] == digests["archive_sha256"]
+            and bundled["manifest_sha256"] == digests["manifest_sha256"],
+            "The bundled worker and standalone smoke pack are from different builds")
+    return (app / relative_path / pack.WORKER).resolve(strict=True)
 
 
 def run_embedded(args):
@@ -1447,6 +2232,7 @@ def run_embedded(args):
         ".cache/torch", ".cache/huggingface", ".cache/.rustbert")), "use a fresh HOME for the offline smoke")
     binary = embedded.resolve_companion_binary(app=args.app)
     digests = json.loads(args.digests.read_text())
+    bundled_worker = bundled_inbox_worker(args.app, digests)
     linux = digests["target"] == "x86_64-unknown-linux-gnu"
     if linux:
         require({name for _, name in socket.if_nameindex()} == {"lo"},
@@ -1455,13 +2241,14 @@ def run_embedded(args):
         root = Path(temporary)
         state = root / "state"
         state.mkdir(mode=0o700)
-        pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
-                                        target=digests["target"], archive_sha256=digests["archive_sha256"],
-                                        manifest_sha256=digests["manifest_sha256"]))
+        if bundled_worker is None:
+            pack.install(argparse.Namespace(archive=args.archive, output=root / "pack", state_dir=state,
+                                            target=digests["target"], archive_sha256=digests["archive_sha256"],
+                                            manifest_sha256=digests["manifest_sha256"]))
         with embedded_qa_session(binary, state, reject_model_target=True) as (session, registration, request):
 
             def model():
-                return embedded_tree(session.proc.pid)
+                return embedded_tree(session.proc.pid, worker_path=bundled_worker)
 
             def readiness():
                 value, _ = session.request_json({"op": "workstation_readiness"}, registration=registration)
@@ -1480,24 +2267,41 @@ def run_embedded(args):
                             f"Embedded did not expose the advisory {stage} installer stage")
             require(not request("settings").get("startup_stage"), "Installer progress lingered after its producer exited")
             result = exercise(request, registration, model, readiness, running_jobs)
-            if linux:
-                verify_explicit_base_unavailable(request, registration, model, "insufficient_resources", enable=True)
-                result["explicit_base_memory_admission"] = "insufficient_resources"
             result["installer_stages"] = ["downloading_pack", "verifying_pack"]
+            if bundled_worker is not None:
+                require(not any((state / name).exists()
+                                for name in ("qa-pack.json", "qa-model-packs", "qa-model-assets")),
+                        "Bundled GPT-2 required a pack pointer or model download")
+                result["bundled_worker"] = True
             attestation = session.transport_attestation
+        # The override uses the same verified worker with a fresh Embedded registration.
+        override_state = root / "profile-override-state"
+        override_state.mkdir(mode=0o700)
+        if bundled_worker is None:
+            shutil.copy2(state / "qa-pack.json", override_state / "qa-pack.json")
+        else:
+            pack.install(argparse.Namespace(archive=args.archive, output=root / "previous-pack",
+                                            state_dir=override_state, target=digests["target"],
+                                            archive_sha256=digests["archive_sha256"],
+                                            manifest_sha256=digests["manifest_sha256"]))
+        result["profile_override"] = verify_profile_override(binary, override_state, worker_path=bundled_worker)
+        if bundled_worker is not None:
+            result["bundled_worker_preferred_over_installed_pack"] = True
 
     if linux:
-        result["named_small_fallback"] = named_small_startup(args, binary, digests)
+        result["named_default_startup"] = named_default_startup(args, binary, digests)
 
     with tempfile.TemporaryDirectory(prefix="fleetworks-embedded-qa-stop-") as temporary:
         root = Path(temporary)
         state = root / "state"
         state.mkdir(mode=0o700)
         worker, pointer = pack.install_gated_fixture(args.archive, root / "pack", args.gated_worker, digests)
-        descriptor = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(descriptor, "w") as file:
-            json.dump(pointer, file)
-        with embedded_qa_session(binary, state) as (session, registration, request):
+        if bundled_worker is None:
+            descriptor = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                json.dump(pointer, file)
+        override = pointer if bundled_worker is not None else None
+        with embedded_qa_session(binary, state, pack_override=override) as (session, registration, request):
             require(session.transport_attestation == attestation, "Stop fixture did not negotiate the same socket")
             def gated_model():
                 return embedded_tree(session.proc.pid, worker_path=worker)
@@ -1506,9 +2310,18 @@ def run_embedded(args):
             stop_model(request, registration, gated_model, request("settings"))
             cancellation.update(cancel_running_embedded_turn(request, registration, gated_model, draft=True))
             stop_model(request, registration, gated_model, request("settings"))
+            expiry = expired_operational_turn_keeps_generator(request, registration, gated_model)
+            stop_model(request, registration, gated_model, request("settings"))
+            result["attached_job_thinking_expiry"] = attached_expiry = {}
+            try:
+                attached_job_expiry_keeps_generator(session, registration, request, gated_model, attached_expiry)
+            except (KeyError, OSError, ValueError):
+                print(json.dumps({"attached_job_thinking_expiry": attached_expiry}), file=sys.stderr)
+                raise
 
     return {"runtime": attestation["transport"], "transport_attestation": attestation, "target": digests["target"],
-            "source_sha": digests["source_sha"], "manual_model_target_rejected": True, **result, **cancellation}
+            "source_sha": digests["source_sha"], "manual_model_target_rejected": True,
+            **result, **cancellation, **expiry}
 
 
 def main():

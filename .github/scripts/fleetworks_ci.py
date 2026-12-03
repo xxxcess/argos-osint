@@ -48,12 +48,17 @@ INBOX_QA_PATHS = {
     "Cargo.lock",
     "Cargo.toml",
     "crates/argos-osint-api/src/inbox_qa.rs",
+    "crates/argos-osint-core/src/nlp/conversation.rs",
     "crates/argos-osint-core/src/storage/inbox_qa.rs",
     "crates/fleetworks-contracts/src/chat.rs",
     "crates/fleetworks-contracts/src/ipc.rs",
+    "crates/fleetworks-contracts/src/qa_calculation.rs",
     "crates/fleetworks-contracts/src/qa_worker.rs",
+    "crates/fleetworks-jobs/src/workstation_context.rs",
     "rust-toolchain.toml",
     "scripts/agent_cargo.py",
+    "scripts/fleetworks_workstation_bench.py",
+    "scripts/test_fleetworks_workstation_bench.py",
     "services/api-host/src/local_ipc.rs",
     "services/api-host/tests/http_ipc_parity.rs",
 }
@@ -107,6 +112,8 @@ def path_selection(planner, path):
         ".github/workflows/fleetworks-inbox-qa-smoke.yml",
         ".github/scripts/inbox_qa_artifact.py",
         ".github/scripts/inbox_qa_smoke_receipt.py",
+        "scripts/fleetworks_workstation_bench.py",
+        "scripts/test_fleetworks_workstation_bench.py",
     }:
         return set(), set()
     # Older trusted nightly planners do not yet classify the broker crate.
@@ -224,14 +231,15 @@ def verification(stage, plan, *, inbox_qa=False):
     if not images:
         scopes.discard("images")
     inbox_qa_release = stage == "standard" and plan.get("inbox_qa", False)
-    need_qa_packs = inbox_qa or inbox_qa_release
-    desktop = "desktop" in scopes or need_qa_packs
-    companion = "local_backend" in scopes or need_qa_packs
+    inbox_qa_smoke = inbox_qa or inbox_qa_release
+    desktop = "desktop" in scopes or inbox_qa_smoke
+    companion = "local_backend" in scopes or inbox_qa_smoke
     desktop_linux = (desktop or companion) and stage != "second"
+    desktop_macos = desktop and stage != "first"
     qa_packs = []
-    if need_qa_packs and stage != "second":
+    if desktop_linux:
         qa_packs.append({"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"})
-    if need_qa_packs and stage != "first":
+    if desktop_macos:
         qa_packs.extend((
             {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
             {"runner": "macos-15", "target": "aarch64-apple-darwin"},
@@ -242,8 +250,8 @@ def verification(stage, plan, *, inbox_qa=False):
         # The Linux package exercises HTTP/IPC parity. The Mac app gate covers
         # client changes, so a companion-only change needs the Linux package.
         "core_native_linux": desktop_linux and companion and not desktop,
-        "desktop_macos": desktop and stage != "first",
-        "inbox_qa": need_qa_packs,
+        "desktop_macos": desktop_macos,
+        "inbox_qa": inbox_qa_smoke,
         "inbox_qa_packs": qa_packs,
         "backend_matrix": backend_matrix(arches),
         "backend_arch": arches[0] if len(arches) == 1 else "both",

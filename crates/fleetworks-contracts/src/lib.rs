@@ -10,7 +10,10 @@ pub mod connect;
 pub mod context;
 pub mod cycle_history;
 pub mod dataset_upload;
+pub mod embedded_resources;
 pub mod ipc;
+pub mod job_actions;
+mod job_display;
 pub mod operational_logs;
 pub mod pairing;
 pub mod qa_worker;
@@ -34,6 +37,8 @@ pub use ipc::IpcPayload;
 pub use ipc::LocalIpcClient;
 pub use ipc::LocalIpcTransport;
 pub use ipc::ShutdownAck;
+pub use job_display::job_display_name;
+pub use qa_worker::qa_calculation;
 
 use serde::{Deserialize, Serialize};
 
@@ -58,8 +63,14 @@ pub const JOBS_PATH: &str = "/api/v1/jobs";
 pub const JOB_DETAIL_PATH: &str = "/api/v1/jobs/detail";
 /// Retry failed job tasks.
 pub const JOB_RETRY_PATH: &str = "/api/v1/jobs/retry";
-/// Cancel a durable job.
+/// Cancel a queued or paused job.
 pub const JOB_CANCEL_PATH: &str = "/api/v1/jobs/cancel";
+/// Request a cooperative stop for a running job.
+pub const JOB_STOP_PATH: &str = "/api/v1/jobs/stop";
+/// Resume a paused job from its retained checkpoint.
+pub const JOB_RESUME_PATH: &str = "/api/v1/jobs/resume";
+/// Permanently delete a completed, failed or cancelled job and its stored logs.
+pub const JOB_DELETE_PATH: &str = "/api/v1/jobs/delete";
 /// Start a manual tool call on the authenticated API.
 pub const TOOL_RUN_PATH: &str = "/api/v1/tools/run";
 /// Read a previously accepted manual tool call by ID.

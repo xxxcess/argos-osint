@@ -32,7 +32,7 @@ The deep-space backdrop is `#060709`. Build primary surfaces, chrome, cards, con
 
 ![Baseline workstation overview layout](mockups/01-workstation-status.png)
 
-The production Workstation takes its material cues from this reference. Use one compact registration band and three sections for Services, Status checks and Diagnostics. Keep actor search and scoped job activity easy to scan, with health and observation freshness displayed distinctly.
+The production Workstation takes its material cues from this reference. Show Status checks on the Workstation canvas. Put backend diagnostics in Settings → General. Keep actor search and scoped job activity easy to scan, with health and observation freshness displayed distinctly.
 
 ### Setup Gateway
 

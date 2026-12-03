@@ -487,13 +487,10 @@ jobs:
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
-    needs: [scope, gsd_ui]
+    needs: scope
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
-        needs.scope.outputs.desktop_macos == 'true' &&
-        (needs.gsd_ui.result == 'skipped' ||
-         needs.gsd_ui.outputs.desktop_linux_result == 'success' ||
-         needs.gsd_ui.outputs.desktop_linux_result == 'skipped') }}
+        needs.scope.outputs.desktop_macos == 'true' }}
     strategy:
       fail-fast: false
       matrix:

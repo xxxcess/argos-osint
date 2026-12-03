@@ -38,9 +38,14 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 const FEED_SCROLL: &str = "workstation-activity-scroll";
+const SHOW_OLDER: &str = "workstation-activity-show-older";
 const LIVE_TOLERANCE: f32 = 1.0;
 const SEARCH_LIMIT: usize = 256;
 const EVENT_TIME_FORMAT: &str = "%-I:%M %p";
+const PAGE_SIZE: usize = 5;
+const ROW_HEIGHT: f32 = 40.0;
+const ROW_GAP: f32 = 1.0;
+const FEED_MAX_HEIGHT: f32 = PAGE_SIZE as f32 * ROW_HEIGHT + (PAGE_SIZE - 1) as f32 * ROW_GAP;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Source {
@@ -184,6 +189,13 @@ fn can_read_assistant(state: &State) -> bool {
     can_read_jobs(state) && state.supports_inbox_qa()
 }
 
+#[derive(Clone, Copy)]
+struct FeedScroll {
+    offset: f32,
+    max_offset: f32,
+    visible_limit: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct ActivityState {
     scope: Option<Scope>,
@@ -199,10 +211,23 @@ pub(crate) struct ActivityState {
     filter: Filter,
     query: TextEdit,
     expanded: Option<u64>,
-    scroll_offset: Rc<Cell<f32>>,
+    older_pages: usize,
+    scroll: Rc<Cell<Option<FeedScroll>>>,
 }
 
 impl ActivityState {
+    fn visible_limit(&self) -> usize {
+        (self.older_pages + 1) * PAGE_SIZE
+    }
+
+    fn show_older(&mut self, visible_limit: usize) -> bool {
+        if self.visible_limit() != visible_limit || visible_limit >= inbox::MAX_ITEMS {
+            return false;
+        }
+        self.older_pages += 1;
+        true
+    }
+
     fn push(
         &mut self,
         source: Source,
@@ -222,7 +247,12 @@ impl ActivityState {
         };
         // Keep the entire reading window in place until the user returns to live.
         // The visible and waiting windows each share the Inbox's retention cap.
-        if self.scroll_offset.get() > LIVE_TOLERANCE || !self.pending.is_empty() {
+        if self
+            .scroll
+            .get()
+            .is_some_and(|at| at.offset > LIVE_TOLERANCE)
+            || !self.pending.is_empty()
+        {
             if self.pending.len() == inbox::MAX_ITEMS {
                 self.pending.pop_front();
                 self.pending_truncated = true;
@@ -248,7 +278,8 @@ impl ActivityState {
             self.append_visible(event);
         }
         self.pending_truncated = false;
-        self.scroll_offset.set(0.0);
+        self.older_pages = 0;
+        self.scroll.set(None);
         tx.scroll_to_y(FEED_SCROLL, 0.0);
     }
 
@@ -598,6 +629,8 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
         .filter(|event| current && event.matches(activity.filter, &query))
         .collect();
     visible.sort_unstable_by_key(|event| std::cmp::Reverse((event.at, event.sequence)));
+    let visible_limit = activity.visible_limit();
+    let next_sequence = visible.get(visible_limit).map(|event| event.sequence);
     let new_count = activity
         .pending
         .iter()
@@ -662,27 +695,61 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
                 .wrap(),
         )
     } else {
-        let mut rows = rune::col().w_full().gap(1.0);
-        for event in &visible {
+        let mut rows = rune::col().w_full().gap(ROW_GAP);
+        for event in visible.iter().take(visible_limit) {
             let expanded = activity.expanded == Some(event.sequence);
             rows = rows.child(event_row(event, expanded, activity, preferences, kit));
         }
         rows
     };
-    let offset = Rc::clone(&activity.scroll_offset);
+    let scroll_position = Rc::clone(&activity.scroll);
     let scroll = rune::col()
         .key(FEED_SCROLL)
         .role("region")
         .label("Activity events")
         .grow(1.0)
         .min_h(0.0)
+        .max_h(FEED_MAX_HEIGHT)
         .w_full()
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
         .scroll_anchor()
-        .on_scroll_offset(move |position| offset.set(position.offset[1]))
+        .on_scroll_offset(move |position| {
+            scroll_position.set(Some(FeedScroll {
+                offset: position.offset[1],
+                max_offset: position.max[1],
+                visible_limit,
+            }));
+        })
         .child(list);
+    let scroll = if next_sequence.is_some() {
+        scroll
+            .on_at_bottom(move |state: &mut State, at_bottom| {
+                let activity = &mut state.workstation_activity;
+                // A fitting first page reports its bottom on mount without a scroll.
+                if at_bottom
+                    && activity.scroll.get().is_some_and(|at| {
+                        at.visible_limit == visible_limit && at.offset > LIVE_TOLERANCE
+                    })
+                {
+                    activity.show_older(visible_limit);
+                }
+            })
+            .on_wheel(move |state: &mut State, event, _| {
+                let activity = &mut state.workstation_activity;
+                event.dy < 0.0
+                    && event.dy.abs() >= event.dx.abs()
+                    && event.mods == Mods::default()
+                    && !event.momentum
+                    && activity.scroll.get().is_some_and(|at| {
+                        at.visible_limit == visible_limit && at.max_offset <= LIVE_TOLERANCE
+                    })
+                    && activity.show_older(visible_limit)
+            })
+    } else {
+        scroll
+    };
     let (health_failed, jobs_failed) = (
         state.connected()
             && state.permission(Permission::ReadBackend)
@@ -743,8 +810,43 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
                             }),
                     )
             }))
-            .child(scroll),
+            .child(scroll)
+            .children(
+                next_sequence
+                    .map(|sequence| older_button(sequence, visible_limit, preferences, kit)),
+            ),
         preferences,
+    )
+}
+
+fn older_button(
+    sequence: u64,
+    visible_limit: usize,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let show = move |state: &mut State, tx: &mut Tx| {
+        if state.workstation_activity.show_older(visible_limit) {
+            let row = format!("workstation-activity-event-{sequence}-toggle");
+            tx.scroll_into_view_in(FEED_SCROLL, row.clone());
+            tx.focus(row, tx.focus_visible());
+        }
+    };
+    rune::row().w_full().justify_end().child(
+        ActionButton::new("Show older events")
+            .key(SHOW_OLDER)
+            .finish(material::MetalFinish::ObsidianPill)
+            .on_press_tx(show)
+            .build(kit, preferences, None)
+            .on_key(move |state: &mut State, event, tx| {
+                if !is_activation(event) {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    show(state, tx);
+                }
+                true
+            }),
     )
 }
 
@@ -865,7 +967,7 @@ fn event_row(
         .focusable(true)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
         .w_full()
-        .min_h(40.0)
+        .min_h(ROW_HEIGHT)
         .center_y()
         .gap(9.0)
         .px(6.0)

@@ -5,6 +5,7 @@ use fleetworks_contracts::readiness::WorkstationReadiness;
 use rune::Env;
 use rune::KeyEvent;
 use rune::Runtime;
+use rune::WheelEvent;
 
 fn at(seconds: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_786_800_000 + seconds, 0).expect("synthetic observation time")
@@ -116,6 +117,134 @@ fn activate(runtime: &mut Runtime<State>, key: &str) {
         mods: Mods::default(),
     });
     runtime.frame(0.1);
+}
+
+fn activity_fixture(count: u64, source: Source) -> State {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_observe_workstation_activity(at(0));
+    for index in 1..=count {
+        state.workstation_activity.push(
+            source.clone(),
+            format!("Synthetic transition {index}"),
+            "A synthetic transition was observed.",
+            at(index as i64),
+            StatusTone::Cyan,
+        );
+    }
+    state
+}
+
+fn rendered_rows(runtime: &Runtime<State>) -> Vec<u64> {
+    runtime
+        .elements()
+        .into_iter()
+        .filter(|element| !element.exiting)
+        .filter_map(|element| {
+            element
+                .key
+                .as_deref()?
+                .strip_prefix("workstation-activity-event-")?
+                .strip_suffix("-toggle")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+#[test]
+fn activity_fitting_page_waits_for_wheel_or_keyboard_and_caps_the_viewport() {
+    let state = activity_fixture(12, Source::Connection);
+    let mut runtime = status_runtime(state, (1600.0, 1200.0));
+    let (viewport, _) = runtime.presented(FEED_SCROLL).expect("Activity viewport");
+    assert!(
+        (viewport[3] - FEED_MAX_HEIGHT).abs() < 0.1,
+        "tall Activity feed must fit at most five collapsed rows: {viewport:?}"
+    );
+    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(true));
+    assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
+
+    activate(&mut runtime, SHOW_OLDER);
+    assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
+    assert!(runtime.elements().into_iter().any(|element| {
+        element.key.as_deref() == Some("workstation-activity-event-7-toggle") && element.focused
+    }));
+
+    activate(&mut runtime, Filter::All.key());
+    assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
+    let (x, y) = runtime.find(FEED_SCROLL).expect("fitting Activity feed");
+    for _ in 0..3 {
+        runtime.wheel_event(WheelEvent::new(0.0, -24.0).at(x, y));
+    }
+    runtime.frame(0.1);
+    runtime.frame(0.1);
+    assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
+    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+}
+
+#[test]
+fn activity_scroll_appends_five_then_the_remaining_older_rows() {
+    let state = activity_fixture(12, Source::Connection);
+    let mut runtime = status_runtime(state, (1280.0, 480.0));
+    assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
+    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+
+    let (x, y) = runtime.find(FEED_SCROLL).expect("scrollable Activity feed");
+    runtime.wheel(x, y, -1000.0);
+    runtime.frame(0.1);
+    let anchor = "workstation-activity-event-8-toggle";
+    let (at_boundary, _) = runtime
+        .presented(anchor)
+        .expect("last event of the first page");
+    runtime.frame(0.1);
+    assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
+    assert_eq!(
+        runtime.presented(anchor).expect("retained event").0,
+        at_boundary
+    );
+    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+
+    runtime.wheel(x, y, -1000.0);
+    runtime.frame(0.1);
+    runtime.frame(0.1);
+    assert_eq!(rendered_rows(&runtime), (1..=12).rev().collect::<Vec<_>>());
+    assert!(runtime.find(SHOW_OLDER).is_none());
+}
+
+#[test]
+fn activity_filter_and_search_restart_paging_across_the_retained_events() {
+    let mut state = activity_fixture(6, Source::Health(ReadinessCheckId::Gateway));
+    for index in 7..=12 {
+        state.workstation_activity.push(
+            Source::Connection,
+            format!("Synthetic transition {index}"),
+            "A synthetic transition was observed.",
+            at(index),
+            StatusTone::Cyan,
+        );
+    }
+    let mut runtime = status_runtime(state, (1280.0, 800.0));
+    assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
+    activate(&mut runtime, SHOW_OLDER);
+    assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
+    activate(&mut runtime, Filter::Health.key());
+    assert_eq!(rendered_rows(&runtime), [6, 5, 4, 3, 2]);
+    activate(&mut runtime, SHOW_OLDER);
+    assert_eq!(rendered_rows(&runtime), [6, 5, 4, 3, 2, 1]);
+
+    let (x, y) = runtime
+        .find("workstation-activity-search/value/input")
+        .expect("visible Activity search editor");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.1);
+    runtime.key(KeyEvent {
+        key: Key::Text("synthetic transition".into()),
+        mods: Mods::default(),
+    });
+    runtime.frame(0.1);
+    assert_eq!(rendered_rows(&runtime), [6, 5, 4, 3, 2]);
+    activate(&mut runtime, SHOW_OLDER);
+    assert_eq!(rendered_rows(&runtime), [6, 5, 4, 3, 2, 1]);
 }
 
 #[test]
@@ -252,18 +381,9 @@ fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
 
 #[test]
 fn activity_preserves_the_scrolled_anchor_when_events_arrive() {
-    let mut state = crate::tests::registered_fixture();
-    state.fixture_observe_workstation_activity(at(0));
-    for i in 1..=24 {
-        state.workstation_activity.push(
-            Source::Connection,
-            format!("Synthetic transition {i}"),
-            "A synthetic transition was observed.",
-            at(i),
-            StatusTone::Cyan,
-        );
-    }
+    let state = activity_fixture(24, Source::Connection);
     let mut runtime = status_runtime(state, (1280.0, 800.0));
+    activate(&mut runtime, SHOW_OLDER);
     runtime.update(|_, tx| tx.scroll_to_y(FEED_SCROLL, 160.0));
     runtime.frame(0.1);
     runtime.frame(0.1);
@@ -316,7 +436,13 @@ fn activity_preserves_the_scrolled_anchor_when_events_arrive() {
         runtime.state.workstation_activity.events.len(),
         inbox::MAX_ITEMS
     );
-    assert!(runtime.state.workstation_activity.scroll_offset.get() <= LIVE_TOLERANCE);
+    assert!(runtime
+        .state
+        .workstation_activity
+        .scroll
+        .get()
+        .is_some_and(|at| at.offset <= LIVE_TOLERANCE));
+    assert_eq!(rendered_rows(&runtime).len(), PAGE_SIZE);
     assert!(runtime.find("workstation-activity-return-live").is_none());
 }
 

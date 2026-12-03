@@ -517,6 +517,13 @@ fn catalog_observation(
                     "The completed seed receipt has no canonical actor records; seed the database again", at)
             }
         }
+        Some(receipt) if receipt.status == "failed" => check(
+            ReadinessCheckId::ActorCatalog,
+            ReadinessState::NotReady,
+            "database_seed_failed",
+            "The actor seed failed. Retry it in Jobs & Logs; committed actors are retained.",
+            at,
+        ),
         Some(receipt) if receipt.status == "running" => check(
             ReadinessCheckId::ActorCatalog,
             ReadinessState::Running,
@@ -1032,6 +1039,7 @@ fn qa_readiness_reason(check: &ReadinessCheck) -> &'static str {
             "The accepted seed has not yet completed."
         }
         (ReadinessState::NotReady, "database_seed_paused") => "The actor seed is paused.",
+        (ReadinessState::NotReady, "database_seed_failed") => "The actor seed failed.",
         (ReadinessState::Unavailable, "seed_receipt_unavailable") => {
             "The seed receipt and canonical records could not be checked."
         }
@@ -1417,6 +1425,14 @@ mod tests {
         let paused = observe(Some(&receipt), true, Some("paused"));
         assert_eq!(paused.state, ReadinessState::NotReady);
         assert_eq!(paused.reason_code, "database_seed_paused");
+        let failed = setup_jobs::SeedObservation {
+            status: "failed".into(),
+            processed: 1,
+            total: 2,
+        };
+        let failed = observe(Some(&failed), true, None);
+        assert_eq!(failed.state, ReadinessState::NotReady);
+        assert_eq!(failed.reason_code, "database_seed_failed");
         assert_eq!(observe(None, true, None).state, ReadinessState::NotReady);
         receipt.processed = 1;
         assert_eq!(

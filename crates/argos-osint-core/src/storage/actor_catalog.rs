@@ -1323,6 +1323,30 @@ pub(super) async fn cancel_job_seed_checkpoint_in(
     Ok(())
 }
 
+/// Mark this job's paused cursor failed when its resumed attempt fails terminally.
+///
+/// A resumed attempt validates the whole dataset before it takes the source
+/// lease, so a failure there leaves the cursor `paused`. Keep its committed
+/// counts so Retry resumes from them, and stop health from reporting a pause.
+pub(super) async fn fail_paused_job_seed_checkpoint_in(
+    tx: &Tx,
+    job_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "UPDATE brain_actor_seed:catalog SET status='failed',lease_until='',
+                index_pause_reason='',updated_at=$now
+             WHERE status='paused' AND string::starts_with(owner,$prefix) RETURN NONE",
+        )
+        .bind(("prefix", job_owner_prefix(job_id)))
+        .bind(("now", now.to_rfc3339())),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn acquire_seed_in(
     tx: &Tx,
     fingerprint: &str,

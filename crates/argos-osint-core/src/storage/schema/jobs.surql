@@ -46,6 +46,11 @@ DEFINE FIELD IF NOT EXISTS retry_wait_ms ON job TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS attempts_used ON job TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS attempt_cap ON job TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS cancellable ON job TYPE bool DEFAULT false;
+-- Job whose output this job consumes ('' when none). A data dependency set
+-- by the server (the actor-index job from its actor_search_cause), separate
+-- from `parent` placement and task `deps`. The priority class is derived from
+-- `operation` at read time (fleetworks_contracts::PriorityClass), not stored.
+DEFINE FIELD IF NOT EXISTS upstream_job ON job TYPE string DEFAULT '';
 DEFINE INDEX IF NOT EXISTS job_app ON job FIELDS app;
 DEFINE INDEX IF NOT EXISTS job_root ON job FIELDS root, stopped;
 DEFINE INDEX IF NOT EXISTS job_parent ON job FIELDS parent;

@@ -12,6 +12,7 @@ use argos_osint_core::storage::actor_catalog;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::actor_search_outbox::Preparation;
 use argos_osint_core::storage::jobs;
+use argos_osint_core::storage::jobs_view;
 use argos_osint_core::storage::memory;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::run_tx;
@@ -23,6 +24,7 @@ use chrono::Utc;
 use fleetworks_contracts::actor_index::ActorIndexGeneration;
 use fleetworks_contracts::actor_index::ActorIndexReceipt;
 use fleetworks_contracts::actor_index::ActorIndexStatus;
+use fleetworks_contracts::PriorityClass;
 
 fn now() -> DateTime<Utc> {
     "2026-11-12T12:00:00Z".parse().expect("fixture time")
@@ -475,4 +477,64 @@ async fn pending_body_survives_disk_reopen_and_long_retry_after_pauses_without_s
             .expect("after delay")
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn index_job_records_seed_as_upstream_and_jobs_view_shows_classes() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("actor_search", "upstream_link").await;
+    jobs::create_job(
+        repo.db(),
+        &jobs::NewJob {
+            id: "setup-upstream",
+            kind: "maintenance",
+            operation: "actor_seed",
+            parent: None,
+            created_at: now(),
+        },
+        &[],
+    )
+    .await
+    .expect("seed job");
+    actor_catalog::seed_actors_pinned_attributed(
+        &repo,
+        actors(2),
+        "fixture-sha",
+        "setup-upstream",
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .await
+    .expect("attributed seed opens an index cause");
+
+    let detail = jobs_view::job_detail(repo.db(), "setup-upstream", 10)
+        .await
+        .expect("job detail")
+        .expect("seed job row");
+    assert_eq!(detail.job.priority_class, Some(PriorityClass::Upstream));
+    assert_eq!(detail.job.upstream_job, "", "a seed consumes no job output");
+    let index: Vec<_> = detail
+        .children
+        .iter()
+        .filter(|child| child.operation == "index_actor_catalog")
+        .collect();
+    assert_eq!(
+        index.len(),
+        1,
+        "one index job per cause: {:?}",
+        detail.children
+    );
+    assert_eq!(index[0].upstream_job, "setup-upstream");
+    assert_eq!(index[0].priority_class, Some(PriorityClass::Downstream));
+
+    // The Jobs & Logs wire row carries both fields as plain JSON.
+    let wire = serde_json::to_value(index[0]).expect("serialize index row");
+    assert_eq!(wire["upstream_job"], "setup-upstream");
+    assert_eq!(wire["priority_class"], "downstream");
+    let summary: fleetworks_contracts::JobSummary =
+        serde_json::from_value(wire).expect("contract summary");
+    assert_eq!(summary.upstream_job, "setup-upstream");
+    assert_eq!(summary.priority_class, Some(PriorityClass::Downstream));
 }

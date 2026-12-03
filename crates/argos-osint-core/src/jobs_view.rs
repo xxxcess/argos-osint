@@ -187,6 +187,13 @@ pub struct JobRow {
     pub active_since: String,
     pub cancel_requested: bool,
     pub cancellable: bool,
+    /// Server-derived from `operation`, never from a request field.
+    #[serde(default)]
+    pub priority_class: Option<fleetworks_contracts::PriorityClass>,
+    /// Job whose output this job consumes (`""` when none). Unlike
+    /// `parent_id`, this is a data dependency, not job-tree placement.
+    #[serde(default)]
+    pub upstream_job: String,
 }
 
 impl JobRow {

@@ -38,6 +38,19 @@ The current Actor Seed slot is owned by the backend. It stays occupied while the
 
 For a completed, failed, or cancelled private job, SurrealDB records the authorized, bounded deletion plan before the Jobs owner erases SQLite log rows. SQLite commits exact job IDs and its late-append fence together. The durable job receipt settles after the log purge is acknowledged. The authorized workstation can resume the same deletion after an interrupted request. Domain outputs such as seeded catalog entries keep their own lifecycle.
 
+## Upstream jobs and priority class
+
+Every Jobs row carries two server-owned fields, the same in Embedded and Distributed (`fleetworks_contracts::JobSummary`, `argos_osint_core::jobs_view::JobRow`):
+
+| Field | Value | Set by |
+| --- | --- | --- |
+| `priority_class` | `upstream`, `downstream`, `interactive`, or `null` | Derived at read time from `operation` by [`PriorityClass::for_operation`](../../../crates/fleetworks-contracts/src/job_priority.rs). No request field sets it. |
+| `upstream_job` | Job ID, or `""` | Stored on `job` (schema v14). The actor-index job copies it from its open `actor_search_cause` when [`ensure_child_in`](../../../crates/argos-osint-core/src/storage/actor_search_outbox.rs) creates it. |
+
+Actor Seed is `upstream`. The actor index (`index_actor_catalog`, `actor_reindex`) is `downstream`. Tools and briefs are `interactive`. Other operations have no class yet.
+
+An [upstream job](../concepts/glossary.md) is a data dependency. It differs from `parent` (job-tree placement and Stop/Cancel scope) and from task `deps` (order inside one job). Today the link is metadata only: the scheduler and pressure checks do not read it. Index rows created before schema v14 show `""`.
+
 ## Rollout scopes
 
 | Scope | Required result | Current boundary |

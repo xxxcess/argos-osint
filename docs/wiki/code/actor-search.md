@@ -99,6 +99,8 @@ construct this execution identity.
 
 Reader acknowledgement settles the durable index cause and advances the catalog cursor even after automatic Jobs retention expires its history. A retained Jobs row receives progress and completion under the parent guard. An expired row stays absent. Manual Delete still waits for the active indexing child to settle.
 
+When the cause opens, the indexing child records its producer as `upstream_job`, and its Jobs row reads `priority_class: downstream` while the seed reads `upstream`. Both fields are server-owned metadata in Embedded and Distributed; no pressure or scheduling rule reads them yet. See [upstream jobs and priority class](jobs-persistence.md#upstream-jobs-and-priority-class).
+
 ## Rebuild and recovery
 
 An authorized registered maintenance request to

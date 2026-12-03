@@ -178,8 +178,11 @@ async fn ensure_child_in(
         )
         .await?;
         super::job_context::record_child_in(tx, &cause.parent_job, &child).await?;
-        jobs::run(tx, tx.query("UPDATE $job SET state='queued',cancellable=false,resource_ref='backend actor catalog',progress_done=0,progress_total=0 RETURN NONE;")
-            .bind(("job",jobs::rid("job",&child)))).await?;
+        // The cause's producer is this index job's upstream: a data
+        // dependency recorded apart from the job tree.
+        jobs::run(tx, tx.query("UPDATE $job SET state='queued',cancellable=false,resource_ref='backend actor catalog',progress_done=0,progress_total=0,upstream_job=$upstream RETURN NONE;")
+            .bind(("job",jobs::rid("job",&child)))
+            .bind(("upstream",cause.parent_job.clone()))).await?;
         jobs::run(
             tx,
             tx.query("CREATE $row SET parent_job=$parent,operation_id=$operation RETURN NONE;")

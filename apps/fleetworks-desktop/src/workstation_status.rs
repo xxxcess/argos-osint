@@ -36,11 +36,11 @@ use crate::ui_components;
 use crate::views::quiet;
 
 const SCROLL: &str = "workstation-body";
-const TOP: &str = "workstation-status-top";
 const HEALTH: &str = "workstation-health-card";
 const ACTIVE: &str = "workstation-active-work";
 const GAP: f32 = 8.0;
 const CONTENT_PADDING: f32 = 20.0;
+const CONTENT_TOP_PADDING: f32 = 12.0;
 const PANEL_PADDING: f32 = 8.0;
 const SIDE_BY_SIDE_WIDTH: f32 = 840.0;
 const COMPACT_HEALTH_WIDTH: f32 = 600.0;
@@ -122,18 +122,12 @@ pub(crate) fn view(
     kit: &Kit,
     health_notice: Option<El>,
 ) -> El {
-    let top_size = cx.layout_size(TOP);
-    let content_width = top_size.map(|size| size[0]).unwrap_or_else(|| {
+    let health_size = cx.layout_size(HEALTH);
+    let content_width = health_size.map(|size| size[0]).unwrap_or_else(|| {
         cx.layout_size("page-content")
             .map_or(0.0, |size| (size[0] - 2.0 * CONTENT_PADDING).max(0.0))
     });
     let side_by_side = content_width >= SIDE_BY_SIDE_WIDTH;
-    let active_width = (0.38 * content_width).clamp(320.0, 440.0);
-    let health_width = if side_by_side {
-        content_width - active_width - GAP
-    } else {
-        content_width
-    };
     let health = material::glass_panel(
         rune::col()
             .key(HEALTH)
@@ -144,7 +138,7 @@ pub(crate) fn view(
             .radius(12.0)
             .child(crate::readiness_cards::workstation_section(
                 state,
-                (health_width - 2.0 * PANEL_PADDING).max(0.0),
+                (content_width - 2.0 * PANEL_PADDING).max(0.0),
                 content_width <= COMPACT_HEALTH_WIDTH,
                 preferences,
                 kit,
@@ -152,24 +146,37 @@ pub(crate) fn view(
             .children(health_notice),
         preferences,
     );
+    let viewport_height = cx.layout_size(SCROLL).map_or(0.0, |size| size[1]);
+    let health_height = health_size.map_or(0.0, |size| size[1]);
+    let stacked_active_height = if side_by_side {
+        0.0
+    } else {
+        cx.layout_size(ACTIVE).map_or(0.0, |size| size[1]) + GAP
+    };
+    // Give the nested feed a bounded viewport below Health and any stacked Active work.
+    let occupied_height =
+        CONTENT_TOP_PADDING + health_height + GAP + stacked_active_height + CONTROLS_SPACE;
+    let activity_height = (viewport_height - occupied_height).max(ACTIVITY_MIN_HEIGHT);
+    let activity = rune::col().w_full().h(activity_height).child(
+        crate::workstation_activity::section(state, preferences, kit)
+            .grow(1.0)
+            .min_h(0.0),
+    );
     let active = active_work(state, preferences, kit);
-    let top = if side_by_side {
+    let work = if side_by_side {
+        let active_width = (0.36 * content_width).clamp(320.0, 440.0);
+        let activity_width = content_width - active_width - GAP;
         rune::row()
             .items_start()
-            .child(health.w(health_width).shrink())
             .child(active.w(active_width).min_w(0.0).shrink())
+            .child(activity.w(activity_width).min_w(0.0).shrink())
     } else {
-        rune::col().child(health).child(active)
+        rune::col().child(active).child(activity)
     }
-    .key(TOP)
+    .key("workstation-work-row")
     .w_full()
     .min_w(0.0)
     .gap(GAP);
-    // Leave the remainder of the viewport for Activity in either orientation.
-    let viewport_height = cx.layout_size(SCROLL).map_or(0.0, |size| size[1]);
-    let top_height = top_size.map_or(0.0, |size| size[1]);
-    let activity_height =
-        (viewport_height - top_height - GAP - CONTROLS_SPACE).max(ACTIVITY_MIN_HEIGHT);
     let offset = Rc::clone(&state.workstation_status.scroll);
 
     rune::col()
@@ -189,16 +196,11 @@ pub(crate) fn view(
                 .label("Workstation Status")
                 .w_full()
                 .px(CONTENT_PADDING)
+                .pt(CONTENT_TOP_PADDING)
                 .pb(CONTROLS_SPACE)
                 .gap(GAP)
-                .child(top)
-                .child(
-                    rune::col().w_full().h(activity_height).child(
-                        crate::workstation_activity::section(state, preferences, kit)
-                            .grow(1.0)
-                            .min_h(0.0),
-                    ),
-                ),
+                .child(health)
+                .child(work),
         )
 }
 

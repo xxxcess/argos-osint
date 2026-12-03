@@ -83,11 +83,12 @@ worker-start-failed, evidence-expired, busy-retry, and stopped Assistant fixture
 Use the writing scene at a wide size to exercise the 400-point chat popout.
 `inbox-qa-writing-matte`, `inbox-qa-writing-reduced-motion`, and
 `inbox-qa-stopped-restored` cover appearance preferences and an unknown restored
-phase. Check that Health and Active work stack at compact widths and share a row
-when both panels fit, with Activity below. Exercise the Health chevrons and
-page dots and check the fixed bottom controls. Compare the question, execution
-block, recovery actions, and pinned composer within the measured transcript
-viewport.
+phase. Check that Health spans the content with a small gap above it. Active
+work and Activity share the row below it when both panels fit and stack at
+compact widths. Activity shows local AM/PM time above a short elapsed label.
+Exercise the Health chevrons and page dots and check the fixed bottom controls.
+Compare the question, execution block, recovery actions, and pinned composer
+within the measured transcript viewport.
 
 ## Read the evidence correctly
 

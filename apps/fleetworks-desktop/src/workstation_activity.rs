@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::DateTime;
 use chrono::Local;
@@ -39,6 +40,7 @@ use crate::State;
 const FEED_SCROLL: &str = "workstation-activity-scroll";
 const LIVE_TOLERANCE: f32 = 1.0;
 const SEARCH_LIMIT: usize = 256;
+const EVENT_TIME_FORMAT: &str = "%-I:%M %p";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Source {
@@ -130,6 +132,10 @@ struct Event {
 }
 
 impl Event {
+    fn age_label(&self, observed_second: i64) -> String {
+        inbox::age_label(observed_second as f64, self.at.timestamp() as f64)
+    }
+
     fn matches(&self, filter: Filter, query: &str) -> bool {
         filter.includes(&self.source)
             && (query.is_empty()
@@ -185,6 +191,7 @@ pub(crate) struct ActivityState {
     pending: VecDeque<Event>,
     pending_truncated: bool,
     sequence: u64,
+    observed_second: Option<i64>,
     inbox_watermark: u64,
     assistant_cursors: HashMap<String, u64>,
     assistant_order: VecDeque<String>,
@@ -477,7 +484,8 @@ pub(crate) fn observe(state: &mut State, tx: &mut Tx) -> bool {
     !state.fixture && observe_at(state, Utc::now(), Some(tx))
 }
 
-fn observe_at(state: &mut State, at: DateTime<Utc>, tx: Option<&mut Tx>) -> bool {
+fn observe_at(state: &mut State, at: DateTime<Utc>, mut tx: Option<&mut Tx>) -> bool {
+    let activity_visible = !state.startup.active() && crate::views::shows_workstation_status(state);
     let scope_changed = state
         .workstation_activity
         .scope
@@ -497,7 +505,7 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, tx: Option<&mut Tx>) -> bool
             inbox_watermark,
             ..ActivityState::default()
         };
-        if let Some(tx) = tx {
+        if let Some(tx) = tx.as_deref_mut() {
             state.workstation_activity.return_to_live(tx);
         }
     }
@@ -545,7 +553,24 @@ fn observe_at(state: &mut State, at: DateTime<Utc>, tx: Option<&mut Tx>) -> bool
             event.observed_at,
         );
     }
-    scope_changed || previous_sequence != activity.sequence
+    let observed_second = at.timestamp();
+    let age_changed = activity
+        .observed_second
+        .replace(observed_second)
+        .is_some_and(|previous| {
+            activity_visible
+                && previous != observed_second
+                && activity
+                    .events
+                    .iter()
+                    .any(|event| event.age_label(previous) != event.age_label(observed_second))
+        });
+    if let Some(tx) = tx.filter(|_| {
+        activity_visible && state.scoped_logs.window_focused && !activity.events.is_empty()
+    }) {
+        tx.wake_after(Duration::from_secs(1));
+    }
+    scope_changed || previous_sequence != activity.sequence || age_changed
 }
 
 impl State {
@@ -825,14 +850,16 @@ fn event_row(
         tx.keep_on_screen(format!("workstation-activity-event-{sequence}-toggle"));
     };
     let local = event.at.with_timezone(&Local);
+    let time = local.format(EVENT_TIME_FORMAT).to_string();
+    let age = event.age_label(activity.observed_second.unwrap_or(event.at.timestamp()));
     let row = rune::row()
         .key(format!("{key}-toggle"))
         .role("button")
         .label(format!(
-            "{}, {}, {}",
+            "{}, {}, {} {time}, {age}",
             event.title,
             event.source.label(),
-            local.format("%b %e, %H:%M:%S")
+            local.format("%b %-d")
         ))
         .expanded(expanded)
         .focusable(true)
@@ -856,11 +883,22 @@ fn event_row(
             true
         })
         .child(
-            rune::text(local.format("%H:%M:%S").to_string())
-                .font(kit.ty.mono)
+            rune::col()
                 .w(64.0)
-                .color(theme::hex(theme::TEXT_SECONDARY))
-                .a11y_hidden(),
+                .child(
+                    rune::text(time)
+                        .key(format!("{key}-time"))
+                        .font(kit.ty.mono)
+                        .color(theme::hex(theme::TEXT_SECONDARY))
+                        .a11y_hidden(),
+                )
+                .child(
+                    rune::text(age)
+                        .key(format!("{key}-age"))
+                        .font(kit.ty.small)
+                        .color(theme::hex(theme::TEXT_MUTED))
+                        .a11y_hidden(),
+                ),
         )
         .child(
             rune::icon(event.source.icon(), 14.0)
@@ -917,7 +955,7 @@ fn event_row(
         detail = detail.child(
             rune::text(format!(
                 "{} · {}",
-                related.at.with_timezone(&Local).format("%H:%M:%S"),
+                related.at.with_timezone(&Local).format(EVENT_TIME_FORMAT),
                 related.title
             ))
             .font(kit.ty.small)

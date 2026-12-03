@@ -90,13 +90,13 @@ fn readiness(state: &mut State, condition: ReadinessState) {
     ));
 }
 
-fn status_runtime(mut state: State) -> Runtime<State> {
+fn status_runtime(mut state: State, size: (f32, f32)) -> Runtime<State> {
     state.page = crate::Page::Workstation;
     state.workstation_status_checks_open = false;
     let mut runtime = Runtime::new(
         state,
         crate::app::view,
-        (1280.0, 800.0),
+        size,
         Env {
             system_dark: true,
             scale: 1.0,
@@ -119,6 +119,77 @@ fn activate(runtime: &mut Runtime<State>, key: &str) {
 }
 
 #[test]
+fn activity_shows_local_time_above_age_and_updates_without_new_events() {
+    let mut state = crate::tests::registered_fixture();
+    state.fixture_observe_workstation_activity(at(179));
+    state.workstation_activity.push(
+        Source::Connection,
+        "Previous transition",
+        "An earlier observation.",
+        at(-120),
+        StatusTone::Cyan,
+    );
+    state.workstation_activity.push(
+        Source::Connection,
+        "Current transition",
+        "The current observation.",
+        at(0),
+        StatusTone::Cyan,
+    );
+    let sequence = state.workstation_activity.sequence;
+    let key = format!("workstation-activity-event-{sequence}");
+    let clock = at(0).with_timezone(&Local).format("%-I:%M %p").to_string();
+    let mut runtime = status_runtime(state, (640.0, 800.0));
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains(&format!("{clock}, 2m ago")));
+
+    let toggle = format!("{key}-toggle");
+    let (row, _) = runtime.presented(&toggle).expect("Activity row");
+    let (time, _) = runtime
+        .presented(&format!("{key}-time"))
+        .expect("local time");
+    let (age, _) = runtime
+        .presented(&format!("{key}-age"))
+        .expect("elapsed time");
+    assert!(
+        time[1] + time[3] <= age[1] + 0.01,
+        "local time {time:?} should sit above elapsed time {age:?}"
+    );
+    for bounds in [time, age] {
+        assert!(
+            bounds[0] >= row[0]
+                && bounds[1] >= row[1]
+                && bounds[0] + bounds[2] <= row[0] + row[2]
+                && bounds[1] + bounds[3] <= row[1] + row[3],
+            "timestamp line {bounds:?} should fit in {row:?}"
+        );
+    }
+
+    runtime.update(|state, tx| {
+        assert!(
+            observe_at(state, at(180), Some(tx)),
+            "the elapsed-minute boundary should request a redraw"
+        );
+    });
+    runtime.frame(0.1);
+    assert_eq!(runtime.state.workstation_activity.sequence, sequence);
+    assert_eq!(
+        runtime.presented(&toggle).expect("existing Activity row").0,
+        row
+    );
+    let tree = runtime.accessibility_json().to_string();
+    assert!(tree.contains(&format!("{clock}, 3m ago")));
+
+    activate(&mut runtime, &toggle);
+    let previous_time = at(-120)
+        .with_timezone(&Local)
+        .format("%-I:%M %p")
+        .to_string();
+    let expanded = runtime.accessibility_json().to_string();
+    assert!(expanded.contains(&format!("{previous_time} · Previous transition")));
+}
+
+#[test]
 fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
     fn filter_state(node: &serde_json::Value, key: &str, expected: &str) -> bool {
         if node["key"].as_str() == Some(key) {
@@ -138,7 +209,7 @@ fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
     state.fixture_observe_workstation_activity(at(0));
     readiness(&mut state, ReadinessState::Degraded);
     state.fixture_observe_workstation_activity(at(1));
-    let mut runtime = status_runtime(state);
+    let mut runtime = status_runtime(state, (1280.0, 800.0));
     assert_eq!(runtime.state.inbox.unread(), 1);
     activate(&mut runtime, Filter::Tools.key());
     assert!(runtime.find("workstation-activity-event-1").is_none());
@@ -192,7 +263,7 @@ fn activity_preserves_the_scrolled_anchor_when_events_arrive() {
             StatusTone::Cyan,
         );
     }
-    let mut runtime = status_runtime(state);
+    let mut runtime = status_runtime(state, (1280.0, 800.0));
     runtime.update(|_, tx| tx.scroll_to_y(FEED_SCROLL, 160.0));
     runtime.frame(0.1);
     runtime.frame(0.1);

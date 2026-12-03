@@ -1,7 +1,8 @@
 name: Fleetworks
 
-# Pull request updates run the Linux first pass. Dispatch the second pass
-# after its CI succeeds. Branch publication keeps the complete release gates.
+# Nightly PRs start selected Mac packages alongside the Linux first pass.
+# Dispatch the second pass after first-pass CI succeeds.
+# Branch publication keeps the complete release gates.
 on:
   push:
     branches: [dev, nightly, main]
@@ -450,6 +451,11 @@ jobs:
       - name: Select jobs for the current pass
         id: verification
         env:
+          EARLY_MACOS: >-
+            ${{ github.event_name == 'pull_request' &&
+                github.event.pull_request.base.ref == 'nightly' &&
+                github.event.pull_request.head.repo.full_name == github.repository }}
+          FIRST_PASS_MACOS_VERIFIED: ${{ steps.promotion.outputs.macos_verified }}
           INBOX_QA_ELIGIBLE: >-
             ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
                 (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||

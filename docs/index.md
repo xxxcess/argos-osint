@@ -32,8 +32,8 @@ Understand the product, then follow its implementation. This is the maintained e
 | [Build artifact map](wiki/code/build-artifacts.md) | Tools, compiler caches, QA evidence, app/web/image outputs and data ownership |
 | [scripts/](../scripts) | Builds, storage tests, releases and verification; [workflow](wiki/code/contributing.md) |
 | [.opencode/](../.opencode) | Role/command/skill configuration; [guide](wiki/code/opencode-v2.md) |
-| [.agents/skills/](../.agents/skills) | [GSD Nightly](../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical) runs scoped Linux native and backend checks before other targets. [Fleetworks retro](../.opencode/skills/fleetworks-retro/SKILL.md) reviews friction at workflow handoff. |
-| [.github/workflows/](../.github/workflows) | First-pass Linux review, second-pass platform checks and release automation. [CI guide](wiki/code/ci.md) |
+| [.agents/skills/](../.agents/skills) | [GSD Nightly](../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical) runs selected Linux and Mac native checks together for same-repository Nightly PRs. [Fleetworks retro](../.opencode/skills/fleetworks-retro/SKILL.md) reviews friction at workflow handoff. |
+| [.github/workflows/](../.github/workflows) | First-pass native and AMD64 backend checks, remaining platform checks in pass two and release automation. [CI guide](wiki/code/ci.md) |
 | `.planning/` | Named task work; [format and retention](wiki/code/planning-artifacts.md) |
 
 Search by [tag](wiki/tags.md) when a concern crosses directories. Follow source links, search symbols/callers in the relevant directories, and verify against tests. Navigation requires no generated code graph.

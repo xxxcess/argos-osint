@@ -33,6 +33,10 @@ ARCHITECTURES = {
     "amd64": ("ubuntu-24.04", "x86_64", "ELF 64-bit.*x86-64"),
     "arm64": ("ubuntu-24.04-arm", "aarch64", "ELF 64-bit.*(aarch64|ARM aarch64)"),
 }
+MACOS_RUNNERS = {
+    "x86_64-apple-darwin": "macos-15-intel",
+    "aarch64-apple-darwin": "macos-15",
+}
 SCOPES = {
     "bert", "compose", "desktop", "images", "local_backend",
     "queue", "server", "storage", "web", "web_dev",
@@ -212,7 +216,7 @@ def review_image_matrix(stage, images, scopes, *, publish, full):
     return entries
 
 
-def verification(stage, plan, *, inbox_qa=False):
+def verification(stage, plan, *, inbox_qa=False, early_macos=False, macos_verified=False):
     """Apply the pass to checks while leaving release publication inputs intact."""
     scope = plan["scope"]
     scopes = set(scope["scopes"])
@@ -238,15 +242,16 @@ def verification(stage, plan, *, inbox_qa=False):
     desktop = "desktop" in scopes or inbox_qa_smoke
     companion = "local_backend" in scopes or inbox_qa_smoke
     desktop_linux = (desktop or companion) and stage != "second"
-    desktop_macos = desktop and stage != "first"
+    desktop_macos = desktop and (
+        stage == "standard"
+        or (stage == "first" and early_macos)
+        or (stage == "second" and not macos_verified)
+    )
     qa_packs = []
     if desktop_linux:
         qa_packs.append({"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"})
     if desktop_macos:
-        qa_packs.extend((
-            {"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
-            {"runner": "macos-15", "target": "aarch64-apple-darwin"},
-        ))
+        qa_packs.extend({"runner": runner, "target": target} for target, runner in MACOS_RUNNERS.items())
     return {
         **{name: name in scopes for name in sorted(SCOPES)},
         "desktop_linux": desktop_linux,
@@ -254,7 +259,7 @@ def verification(stage, plan, *, inbox_qa=False):
         # client changes, so a companion-only change needs the Linux package.
         "core_native_linux": desktop_linux and companion and not desktop,
         "desktop_macos": desktop_macos,
-        "inbox_qa": inbox_qa_smoke,
+        "inbox_qa": inbox_qa_smoke and bool(qa_packs),
         "inbox_qa_packs": qa_packs,
         "backend_matrix": backend_matrix(arches),
         "backend_arch": arches[0] if len(arches) == 1 else "both",
@@ -306,6 +311,29 @@ def github_json(*arguments):
     return json.loads(subprocess.check_output(["gh", "api", *arguments], text=True))
 
 
+def first_pass_macos_verified(repository, run_id):
+    """Recognize both verified Mac packages in the promoted first-pass run."""
+    pages = github_json(
+        "--paginate", "--slurp",
+        f"repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100",
+    )
+    completed_packages = {
+        job["name"]
+        for page in pages
+        for job in page["jobs"]
+        if job["status"] == "completed" and job["conclusion"] == "success"
+        and any(
+            step["name"] == "Retain the verified debug app for pull-request review"
+            and step["conclusion"] == "success"
+            for step in job.get("steps", ())
+        )
+    }
+    return all(
+        f"GSD Nightly: UI / Mac app / {target} / Native app and real-view fixtures" in completed_packages
+        for target in MACOS_RUNNERS
+    )
+
+
 def promote(repository, branch, number, head, revision, standard_base, components):
     """Accept only an exact open PR with a green first pass for its current base."""
     if (
@@ -334,7 +362,7 @@ def promote(repository, branch, number, head, revision, standard_base, component
     )["workflow_runs"]
     latest = next((
         run for run in runs
-        if any(
+        if run["head_sha"] == head and any(
             record["number"] == int(number) and record["base"]["sha"] == base
             for record in run["pull_requests"]
         )
@@ -398,13 +426,19 @@ def main():
                 os.environ["EXPECTED_HEAD"], os.environ["FLEETWORKS_HEAD"], os.environ["STANDARD_BASE"],
                 os.environ["COMPONENTS"],
             )
+            macos_verified = base_ref == "nightly" and first_pass_macos_verified(
+                os.environ["GITHUB_REPOSITORY"], first_run,
+            )
         except (ValueError, subprocess.CalledProcessError) as error:
             raise SystemExit(str(error)) from error
         with args.output.open("a", encoding="utf-8") as output:
             print(f"base={base}", file=output)
             print(f"base_ref={base_ref}", file=output)
+            print(f"macos_verified={json.dumps(macos_verified)}", file=output)
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
             print(f"Second pass follows successful first-pass run {first_run}.", file=summary)
+            if macos_verified:
+                print("Using the verified Intel and Apple Silicon checks from that run.", file=summary)
     elif args.command == "macos-preview":
         try:
             head = macos_preview(
@@ -433,7 +467,11 @@ def main():
     else:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
         inbox_qa = os.environ.get("INBOX_QA_ELIGIBLE") == "true" and inbox_qa_affected(plan["scope"])
-        selected = verification(args.stage, plan, inbox_qa=inbox_qa)
+        selected = verification(
+            args.stage, plan, inbox_qa=inbox_qa,
+            early_macos=os.environ.get("EARLY_MACOS") == "true",
+            macos_verified=os.environ.get("FIRST_PASS_MACOS_VERIFIED") == "true",
+        )
         with args.output.open("a", encoding="utf-8") as output:
             for key, value in selected.items():
                 encoded = value if isinstance(value, str) else json.dumps(value, separators=(",", ":"))

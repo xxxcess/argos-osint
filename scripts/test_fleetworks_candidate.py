@@ -1099,7 +1099,10 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         def clean_runner(command, **_kw):
             if "--invert" in command:
                 return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n", "")
-            return subprocess.CompletedProcess(command, 0, "fleetworks-contracts v0.2.1\ntokio v1.53.3\n", "")
+            output = "fleetworks-contracts v0.2.1\ntokio v1.53.3\n"
+            if COMPANION_PACKAGE in command:
+                output += "fleetworks-search-index v0.2.1\ntantivy v0.27.0\n"
+            return subprocess.CompletedProcess(command, 0, output, "")
 
         summary = verify_engine_free(self.root, runner=clean_runner)
         self.assertTrue(summary["client_engine_free"])
@@ -1111,10 +1114,18 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Engine-free native crates"):
             verify_engine_free(self.root, runner=leaky_client_runner)
 
+        def missing_embedded_search_runner(command, **kw):
+            if COMPANION_PACKAGE in command and "--no-default-features" in command:
+                return subprocess.CompletedProcess(command, 0, "argos-api-host v0.2.1\n", "")
+            return clean_runner(command, **kw)
+
+        with self.assertRaisesRegex(ValueError, "Embedded companion .* lacks local actor search"):
+            verify_engine_free(self.root, runner=missing_embedded_search_runner)
+
         def leaky_sqlite_runner(command, **_kw):
             if "--invert" in command:
                 return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1argos-osint-api v0.2.1\n", "")
-            return subprocess.CompletedProcess(command, 0, "argos-api-host v0.2.1\n", "")
+            return clean_runner(command, **_kw)
 
         with self.assertRaisesRegex(ValueError, "fleetworks-jobs"):
             verify_engine_free(self.root, runner=leaky_sqlite_runner)

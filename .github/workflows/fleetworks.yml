@@ -33,7 +33,7 @@ on:
       components:
         description: Standard dispatch component selection (macos starts early Mac package verification)
         type: choice
-        options: [auto, native, backend, all, macos]
+        options: [auto, native, backend, intel-web, all, macos]
         default: auto
       image_builder:
         description: Use the repository CI provider, or override image builds for this exact-head dispatch
@@ -59,7 +59,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || inputs.stage || 'standard' }}
+  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -233,7 +233,9 @@ jobs:
           [[ "$base" =~ ^[0-9a-f]{40}$ && ! "$base" =~ ^0+$ ]]
           printf 'sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
       - name: Validate explicitly requested image build
-        if: github.event_name == 'workflow_dispatch' && (inputs.image_builder != 'auto' || inputs.native_embedded_image)
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          (inputs.components == 'intel-web' || inputs.image_builder != 'auto' || inputs.native_embedded_image)
         env:
           DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
           EXPECTED_HEAD: ${{ inputs.head }}
@@ -501,7 +503,8 @@ jobs:
           REVIEW_ELIGIBLE: >-
             ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly')
               || (github.event_name == 'workflow_dispatch'
-                && ((github.ref == 'refs/heads/nightly' && inputs.stage == 'standard')
+                && ((inputs.stage == 'standard' &&
+                    (github.ref == 'refs/heads/nightly' || inputs.components == 'intel-web'))
                   || (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly')
                   || inputs.image_builder == 'depot' || inputs.image_builder == 'buildx'))
               || (github.event_name == 'push' && github.ref == 'refs/heads/nightly') }}

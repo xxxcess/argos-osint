@@ -143,6 +143,12 @@ jobs:
           rustc --version | grep -q '^rustc 1\.95\.0 '
           cargo fmt --all -- --check
           features=(--no-default-features --features server,nlp,classifier)
+          graph="$(cargo tree --locked --color never --prefix none --edges normal,build \
+            -p argos-api-host "${features[@]}")"
+          if grep -Eq '^(fleetworks-search-index|tantivy) v' <<< "$graph"; then
+            echo "::error::The Distributed runtime must use the private search service over HTTP"
+            exit 1
+          fi
           python3 scripts/fleetworks_verify.py timed --phase server-check -- \
             python3 scripts/agent_cargo.py check --timings --locked -p argos-api-host "${features[@]}"
           python3 scripts/fleetworks_verify.py timed --phase server-build -- \

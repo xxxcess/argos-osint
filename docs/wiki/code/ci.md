@@ -119,12 +119,23 @@ gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body github
 
 With `depot` selected, the Linux native job builds the verified Assistant pack on Depot before building the native package. The release package uses the release profile. Actions validates and publishes the resulting archives and evidence for the exact revision and attempt. GitHub-hosted macOS jobs verify the Intel and Apple Silicon packages. A selected Depot route fails its gate if its credentials, build or load fail. Standard manual dispatches can override the image builder with `image_builder=depot` or `image_builder=buildx`.
 
-- **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, validated second passes, standard nightly dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
+- **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, validated second passes, standard Nightly dispatches, exact-head Intel Web dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
 - **Release.** Set `DEPOT_RELEASE_PROJECT_ID` to a different project. Trusted release image staging uses the GitHub `fleetworks-release-images` environment with either provider. Restrict its deployments to `dev`, `nightly` and `main` and store the project-scoped `DEPOT_RELEASE_TOKEN` there for Depot. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens) · [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+
+### Build one component
+
+Use `components=intel-web` in an exact-head standard dispatch to run Intel Web checks and standalone Web image smoke on AMD64 and ARM64. It selects only the `web` image. Use `components=backend` for the Distributed runtime, search service and datastore images. Use the engine-free desktop or bundled Embedded commands for local workstation packaging. [Build artifacts by component](build-artifacts.md)
+
+```sh
+gh workflow run fleetworks.yml --ref "$review_branch" \
+  -f stage=standard -f components=intel-web -f head="$review_head"
+```
+
+The hosted server check resolves the normal and build dependency graph for `argos-api-host` with `server,nlp,classifier` and default features off. It fails if the runtime can build the local search crate or Tantivy. The private search image builds the engine separately. Native package verification requires the local engine in the Embedded companion and excludes it from the desktop client. [Architecture](architecture.md#fleetworks-service-boundaries)
 
 ### Compare build times
 
-Dispatch `image_builder=depot` and `image_builder=buildx` at the same exact head and scope. Use `components=backend` for the backend closure. Use a scoped Web-only revision for the separate Web image comparison. Repeat with warm builders and compare the per-architecture artifact's `timings_seconds.bake_and_load` and `timings_seconds.smoke` alongside total job duration. Record the project and cache conditions for each measurement.
+Dispatch `image_builder=depot` and `image_builder=buildx` at the same exact head and scope. Use `components=backend` for the backend closure and `components=intel-web` for the standalone Web image. Repeat with warm builders and compare the per-architecture artifact's `timings_seconds.bake_and_load` and `timings_seconds.smoke` alongside total job duration. Record the project and cache conditions for each measurement.
 
 ```sh
 gh workflow run fleetworks.yml --ref "$review_branch" \

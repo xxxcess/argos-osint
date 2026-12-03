@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::decode;
+#[cfg(feature = "embedded")]
 use super::map_service_error;
 use super::ActorIndexWorker;
 use super::DeliveryFailure;
@@ -27,14 +28,17 @@ impl ActorIndexWorker {
         path: &str,
         request: &T,
     ) -> Result<R, DeliveryFailure> {
-        let IndexTransport::Http {
-            origin,
-            writer,
-            http,
-            ..
-        } = &self.transport
-        else {
-            unreachable!("post_http called for local actor index transport");
+        let (origin, writer, http) = match &self.transport {
+            IndexTransport::Http {
+                origin,
+                writer,
+                http,
+                ..
+            } => (origin, writer, http),
+            #[cfg(feature = "embedded")]
+            IndexTransport::Local(_) => {
+                unreachable!("post_http called for local actor index transport")
+            }
         };
         let mut endpoint = origin.clone();
         endpoint.set_path(path);
@@ -57,6 +61,7 @@ impl ActorIndexWorker {
                 self.post_http("/internal/v1/actors/rebuild/start", request)
                     .await
             }
+            #[cfg(feature = "embedded")]
             IndexTransport::Local(service) => service
                 .start_rebuild(request)
                 .await
@@ -73,6 +78,7 @@ impl ActorIndexWorker {
                 self.post_http("/internal/v1/actors/rebuild/repair", request)
                     .await
             }
+            #[cfg(feature = "embedded")]
             IndexTransport::Local(service) => {
                 service.repair(request).await.map_err(map_service_error)
             }
@@ -88,6 +94,7 @@ impl ActorIndexWorker {
                 self.post_http("/internal/v1/actors/rebuild/promote", request)
                     .await
             }
+            #[cfg(feature = "embedded")]
             IndexTransport::Local(service) => {
                 service.promote(request).await.map_err(map_service_error)
             }

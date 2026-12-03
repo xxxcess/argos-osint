@@ -68,13 +68,24 @@ RUN apt-get update \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY patches/surrealdb-kvs-any ./patches/surrealdb-kvs-any
-COPY crates ./crates
-COPY services ./services
-# Resolve the Mac workspace member without copying view sources into this
-# Linux compile graph or invalidating it for native-only source edits.
+COPY crates/argos-osint-core ./crates/argos-osint-core
+COPY crates/argos-osint-api ./crates/argos-osint-api
+COPY crates/fleetworks-contracts ./crates/fleetworks-contracts
+COPY crates/fleetworks-jobs ./crates/fleetworks-jobs
+COPY services/api-host ./services/api-host
+# Preserve locked workspace resolution. Reject any build that selects one
+# of these members in the Distributed runtime graph.
 COPY apps/fleetworks-desktop/Cargo.toml ./apps/fleetworks-desktop/Cargo.toml
-RUN mkdir -p apps/fleetworks-desktop/src \
-    && printf 'fn main() {}\n' > apps/fleetworks-desktop/src/main.rs
+COPY crates/fleetworks-broker/Cargo.toml ./crates/fleetworks-broker/Cargo.toml
+COPY crates/fleetworks-workstation/Cargo.toml ./crates/fleetworks-workstation/Cargo.toml
+COPY services/search-index/Cargo.toml ./services/search-index/Cargo.toml
+RUN set -eu; \
+    for member in crates/fleetworks-broker crates/fleetworks-workstation services/search-index; do \
+      mkdir -p "${member}/src"; \
+      printf 'compile_error!("Crate is outside the Distributed runtime graph");\n' > "${member}/src/lib.rs"; \
+    done; \
+    mkdir -p apps/fleetworks-desktop/src; \
+    printf 'compile_error!("Desktop is outside the Distributed runtime graph");\n' > apps/fleetworks-desktop/src/main.rs
 RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=fleetworks-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=fleetworks-target-${TARGETARCH},target=/src/target,sharing=locked \

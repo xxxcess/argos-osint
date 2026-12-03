@@ -454,6 +454,23 @@ class VerificationPassTests(unittest.TestCase):
         self.assertTrue(plan["publish"])
         self.assertEqual(plan["scope"]["image_arches"], ["amd64", "arm64"])
 
+    def test_intel_web_dispatch_checks_only_the_app_and_its_image(self):
+        scopes, images = planner.component_plan("intel-web", planner.ALL_SCOPES, planner.ALL_IMAGES)
+        standard = ci.verification("standard", {
+            "scope": {"scopes": scopes, "image_targets": images, "full": False},
+            "publish": False,
+        })
+        self.assertEqual({name for name in planner.ALL_SCOPES if standard[name]}, {"web", "images"})
+        self.assertFalse(standard["desktop_linux"])
+        self.assertFalse(standard["desktop_macos"])
+        self.assertEqual(standard["inbox_qa_packs"], [])
+        self.assertEqual(standard["image_targets"], "web")
+        self.assertEqual(
+            {(entry["arch"], entry["targets"], entry["compose"], entry["dev"])
+             for entry in standard["review_image_matrix"]},
+            {("amd64", "web", False, False), ("arm64", "web", False, False)},
+        )
+
     def test_compose_only_checks_use_the_review_builder_on_each_pass(self):
         plan = self.scopes("deploy/compose.yml")
         first = ci.verification("first", plan)

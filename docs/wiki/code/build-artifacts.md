@@ -67,6 +67,21 @@ Capacity recovery follows [proof-based cache hygiene](contributing.md#build-cach
 | Embedded desktop development image | A verified Linux x86_64 bundle is the only application content in the `fleetworks-native-embedded` Docker image. The desktop and companion run as separate processes under the same container user. The optional CI job retains a compressed Docker image and checksum in `Fleetworks-Embedded-Desktop-Docker-Archive-*`. [Build and use](../../../apps/fleetworks-desktop/README.md#embedded-desktop-in-docker) |
 | `scripts/fleetworks_verify.py native-ui --agent` | Default `.agent-scratch/native-ui/selected-*/`, or new/empty `--output`; selected `.png`, `.tree.json`, optional `.trace.jsonl`, bounded command logs and `manifest.json` |
 
+From the repository root, build a client-only package for a separately provisioned Distributed gateway or build the Embedded package with its exact-revision, matching-platform Assistant pack. [Native packaging options](../../../apps/fleetworks-desktop/README.md#build-and-backend-options) · [Verified offline packs](../../../deploy/inbox-qa.md#verified-offline-packs)
+
+```sh
+# Client-only package
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --without-companion
+```
+
+```sh
+# Embedded package
+python3 scripts/fleetworks_candidate.py build-native --agent --target host --profile debug \
+  --with-companion --inbox-pack-archive "$FLEETWORKS_QA_PACK" \
+  --inbox-pack-digests "$FLEETWORKS_QA_DIGESTS"
+```
+
 The bundled actor CSV retains its per-record provenance and license notices, including OpenSanctions’ noncommercial bulk-data terms. [OpenSanctions data terms](https://www.opensanctions.org/docs/commercial/exemption/)
 
 The candidate helper streams build diagnostics on **stderr** and prints the validated app path and result metadata on **stdout**. Its `--open` mode preserves an already running app. A Quick Start source build stages the replacement before asking a matching app to quit and waiting for its companion to exit. Building, packaging, fixture generation, inspected captures and installed GUI approval are separate results.
@@ -87,6 +102,8 @@ Hosted packaging uses the checked pack for its exact source revision and target.
 | Selected Linux image verification | Native AMD64 + ARM64 build → exact-image-ID smoke → push verified digests and export `fleetworks-images-linux-{amd64,arm64}.tar.gz` + `.sha256`; `release-images-{amd64,arm64}.json` records source/version/image/archive identity. |
 | Required checks pass | GitHub Release assets for selected native ZIPs, Linux image tarballs and Atlas BERT worker bundles (`atlas-bert-linux-{amd64,arm64}.tar.gz`); selected multiarchitecture GHCR image indexes with immutable version/full-SHA tags and `nightly` or `stable` aliases |
 
+The publisher also attaches verified Assistant packs and digest receipts for Linux x86_64, Intel Mac and Apple Silicon when the Nightly release plan selects Inbox QA. [Release pack verification](../../../.github/scripts/publish_release.py)
+
 Use the first-pass Mac ZIP for exact-revision Quick Start and matching-hardware review. Pass two uses the successful package and archive upload records from the matching first-pass run, so deleting a preview after verification leaves that evidence available in GitHub Actions. [Mac package checks](ci.md#start-mac-packages-early)
 
 Source checks gate trusted image staging; artifact checks gate publication, and final **Fleetworks required** includes its result. `nightly` publishes prereleases/nightly images; `dev` and `main` share the stable channel. Publication and its verification scopes widen from the last published ancestor, so pending changes are covered; first publication selects all components, while docs-only changes skip products after a baseline. Pure RN Web UI changes select web checks and images for the second pass. [CI](ci.md) · [Version rules](versioning.md)
@@ -100,7 +117,7 @@ Node 24/pnpm use the locked workspace dependencies. Next runs the React Compiler
 | Tool / path | Role |
 | --- | --- |
 | `node_modules/` | Installed dependencies and tool caches; not a deployable site |
-| `pnpm build` → `apps/web-desktop/.next/` | Normal Next server/static chunks, generated types and cache; not a static-export `out/` site |
+| `pnpm --dir apps/web-desktop build` → `apps/web-desktop/.next/` | Intel Web's Next server output, static chunks, generated types and cache |
 | `ARGOS_WEB_TEST_DEV=1` → `.agent-scratch/next-web-tests/` | Isolated Next dev or authorized production-build output; matching build/check/browser commands use this same mapping |
 | `apps/web-desktop/.next/dev/lock`, `.agent-scratch/next-web-tests/dev/lock` | Active dev locks; build locking uses `<selected-output>/lock`. A different port does not isolate output. Never remove a user's lock |
 | `pnpm typecheck`, `pnpm lint` | TypeScript `--noEmit` / ESLint diagnostics; no runnable JS product. Next's incremental TypeScript work may retain `.tsbuildinfo` |
@@ -113,10 +130,13 @@ Use `ARGOS_WEB_PROFILE=dev ARGOS_WEB_TEST_DEV=1` for the isolated repository dev
 
 ## Linux images, archives and generated classifier code
 
+Run the Bake commands from the repository root with `VERSION` set from `version.txt`. [Deployment build commands](../../../deploy/README.md)
+
 | Tool / target | Output and location |
 | --- | --- |
 | Docker Buildx/BuildKit | Builder-managed layers/caches; Rust builder `/src/target` is **inside the builder**, separate from host `target/agents`. Native dependencies use per-architecture cache mounts |
-| Bake `backend` | `runtime`, `surrealdb`, `search-index`; `server` adds `web`. Individual Bake targets use those same four names |
+| `docker buildx bake -f deploy/docker-bake.hcl --load backend` | Loads the Distributed `runtime`, `surrealdb` and `search-index` images into Docker |
+| `docker buildx bake -f deploy/docker-bake.hcl --load web` | Loads the independent Intel Web server image into Docker. The `server` Bake group builds all four images |
 | Image names | `fleetworks-runtime`, `fleetworks-surrealdb`, `fleetworks-search-index`, `fleetworks-web`; explicit review tags or `local`/version aliases. Build output lives in the selected exporter/image store, not a host Cargo directory |
 | `runtime` / `search-index` | **Inside image:** `/usr/local/bin/argos-api-host` / `/usr/local/bin/fleetworks-search-index`; the service host selects roles. `surrealdb` packages the pinned database, `web` packages Next output/server dependencies |
 | `scripts/fleetworks_candidate_images.py pack --directory <dir>` | Optional **manual export**: `<dir>/images.tar.gz`, `images.tar.gz.sha256`, `images.json`. The helper also supplies shared image inspection/smoke and `save_images` functions used by `release_images.py` to export `fleetworks-images-linux-{amd64,arm64}.tar.gz` during trusted release staging. |
@@ -125,7 +145,9 @@ Use `ARGOS_WEB_PROFILE=dev ARGOS_WEB_TEST_DEV=1` for the isolated repository dev
 | Linux worker bundle helper | `tools/atlas-bert/scripts/verify_linux.py` writes selected `<output>/bundle/{bin,model,python,licenses}`, `manifest.json`/`SHA256SUMS` inside the bundle, `atlas-bert-linux-{amd64,arm64}.tar.gz`, `evidence.json` and bounded logs. It checks native Linux architecture, libraries and checkpoint inference. An explicit AMD64 proof adds the frozen candidate and held-out report under `proof/candidate/` |
 | Historical classifier tools | Node/esbuild adapt the archived Natural/Apparatus inputs under `.agent-scratch/classifier-build-input/`. `pnpm check:classifier` verifies their provenance. Shipping builds exclude the archived engine. |
 
-Atlas NLP/classifier service roles reuse the runtime image; their architecture-matching worker/libraries/model assets are separately staged deployment inputs, not new Bake targets.
+The Distributed runtime builds `argos-api-host` with `--no-default-features --features server,nlp,classifier`. Its Docker build copies the server source inputs and the manifests Cargo needs for workspace resolution. The runtime reaches the separate `search-index` image over HTTP. That image links Tantivy. The Embedded companion enables the in-process adapter through its `embedded` feature. Hosted build graph checks enforce the engine-free desktop, separate Distributed search service and retained Embedded adapter. [Docker build stages](../../../deploy/Dockerfile) · [API host features](../../../services/api-host/Cargo.toml) · [CI checks](ci.md)
+
+Atlas NLP and classifier roles reuse the runtime image. Their architecture-matched worker, libraries and model remain separately staged deployment inputs.
 
 [Bake definitions](../../../deploy/docker-bake.hcl) · [Dockerfile](../../../deploy/Dockerfile) · [Classifier builder](../../../scripts/build_classifier_bundle.mjs) · [Candidate/release policy](versioning.md#release-candidates)
 

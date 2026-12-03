@@ -58,7 +58,8 @@ LEGACY_DATASET_LIMITS = {
 NATIVE_CPU_TYPES = {"x86_64-apple-darwin": 0x01000007, "aarch64-apple-darwin": 0x0100000C}
 LINUX_ELF_MACHINES = {"x86_64-unknown-linux-gnu": 62}
 DISALLOWED_LINUX_LIBRARIES = ("libssl", "libcrypto", "librocksdb", "libsurreal", "libtorch", "libonnxruntime")
-FORBIDDEN_CLIENT_ENGINE_CRATES = ("surrealdb", "rocksdb", "rusqlite", "tantivy", "lancedb", "argos-osint-core")
+LOCAL_ACTOR_SEARCH_CRATES = {"fleetworks-search-index", "tantivy"}
+FORBIDDEN_CLIENT_ENGINE_CRATES = {"surrealdb", "rocksdb", "rusqlite", "lancedb", "argos-osint-core"} | LOCAL_ACTOR_SEARCH_CRATES
 CLIENT_ENGINE_FREE_PACKAGES = ("fleetworks-desktop", "fleetworks-contracts", "fleetworks-workstation")
 ALLOWED_RUSQLITE_PARENTS = ("fleetworks-jobs",)
 MAX_NATIVE_UNPACKED_BYTES = 1024 * 1024 * 1024
@@ -284,7 +285,7 @@ def _parse_cargo_tree_crates(listing):
 
 
 def verify_engine_free(root=ROOT, *, runner=None):
-    """Verify engine-free native client invariants and companion backend DB bounds."""
+    """Verify the native client and Embedded companion dependency boundaries."""
     client_command = ["cargo", "tree", "--locked", "--prefix", "none"]
     for package in CLIENT_ENGINE_FREE_PACKAGES:
         client_command += ["-p", package]
@@ -304,6 +305,9 @@ def verify_engine_free(root=ROOT, *, runner=None):
         crates = _parse_cargo_tree_crates(_run(command, runner=runner, root=root, timeout=120))
         if "lancedb" in crates:
             raise ValueError(f"Companion backend ({variant}) must never depend on lancedb")
+        missing_search = sorted(LOCAL_ACTOR_SEARCH_CRATES - crates)
+        if missing_search:
+            raise ValueError(f"Embedded companion ({variant}) lacks local actor search: {', '.join(missing_search)}")
 
     rusqlite_tree = _run(
         ["cargo", "tree", "--locked", "--prefix", "depth", "--invert", "rusqlite",

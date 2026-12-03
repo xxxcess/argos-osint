@@ -149,6 +149,11 @@ class DepotNativeWorkflowTests(unittest.TestCase):
                 self.assertNotIn("\n  inbox_qa_pack:\n", workflow)
                 self.assertNotIn("needs.inbox_qa_pack", workflow)
                 self.assertNotIn("inputs.", workflow)
+                profile = "release" if version else "debug"
+                self.assertIn(
+                    f"""    timeout-minutes: ${{{{ fromJSON('"{profile}"') == 'release' && 90 || 60 }}}}""",
+                    workflow,
+                )
                 self.assertIn("PACK_RUN_ID: ${{ fromJSON('\"123\"') || github.run_id }}", workflow)
                 self.assertIn("PACK_RUN_ATTEMPT: ${{ fromJSON('\"2\"') || github.run_attempt }}", workflow)
                 self.assertIn("github-token: ${{ secrets.GITHUB_TOKEN }}", workflow)

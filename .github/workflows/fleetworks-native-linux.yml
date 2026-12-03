@@ -74,7 +74,7 @@ jobs:
     needs: inbox_qa_pack
     if: ${{ !cancelled() && (needs.inbox_qa_pack.result == 'success' || needs.inbox_qa_pack.result == 'skipped') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.profile == 'release' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:

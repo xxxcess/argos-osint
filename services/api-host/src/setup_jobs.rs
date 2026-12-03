@@ -319,6 +319,13 @@ async fn report_seed_failure(
     }
 }
 
+/// The Logs line for a seed that stopped before its source lease, if any.
+fn validation_stop_line(error: &anyhow::Error, cancelled: bool) -> Option<String> {
+    let code = safe_failure_reason(error);
+    (code != "setup_interrupted" && !cancelled)
+        .then(|| format!("Actor seed stopped during validation: {code}"))
+}
+
 async fn seed(
     repo: &Repository,
     task: &ClaimedTask,
@@ -347,16 +354,8 @@ async fn seed(
         Err(error) => {
             // Validation runs before the source lease, so no checkpoint moved
             // and report_seed_failure has nothing to report.
-            let code = safe_failure_reason(&error);
-            if code != "setup_interrupted" && !cancel.load(Ordering::Acquire) {
-                record_job_event(
-                    repo,
-                    task,
-                    Severity::Error,
-                    "worker.error",
-                    format!("Actor seed stopped during validation: {code}"),
-                )
-                .await;
+            if let Some(line) = validation_stop_line(&error, cancel.load(Ordering::Acquire)) {
+                record_job_event(repo, task, Severity::Error, "worker.error", line).await;
             }
             return Err(error);
         }
@@ -543,6 +542,32 @@ mod tests {
                 "synthetic private path /not-for-job-output"
             )),
             "native_domain_operation_failed"
+        );
+    }
+
+    #[test]
+    fn validation_stop_line_names_the_bounded_code_and_skips_interruptions() {
+        assert_eq!(
+            validation_stop_line(
+                &anyhow::anyhow!("actor_parse_memory_budget")
+                    .context("worker_parser_headroom_budget"),
+                false
+            )
+            .as_deref(),
+            Some("Actor seed stopped during validation: setup_worker_parser_headroom")
+        );
+        assert_eq!(
+            validation_stop_line(&anyhow::anyhow!("/private/path row 7"), false).as_deref(),
+            Some("Actor seed stopped during validation: native_domain_operation_failed"),
+            "raw parser text never reaches Logs"
+        );
+        assert_eq!(
+            validation_stop_line(&anyhow::anyhow!("worker_bulk_cancelled"), false),
+            None
+        );
+        assert_eq!(
+            validation_stop_line(&anyhow::anyhow!("actor_parse_cancelled"), true),
+            None
         );
     }
 

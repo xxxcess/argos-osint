@@ -56,6 +56,8 @@ class PathScopesTests(unittest.TestCase):
             "deploy/start-search-index.sh": {"server", "compose", "images"},
             "deploy/compose.atlas.yml": {"server", "compose", "bert"},
             "crates/argos-osint-core/src/storage/bootstrap.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "crates/argos-osint-core/src/actor_catalog_bounded.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "crates/argos-osint-core/src/actor_catalog.rs": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/main.rs": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/actor_seed.rs": {"server", "storage", "queue", "local_backend", "images"},
             "services/api-host/src/atlas_worker.rs": {"server", "storage", "queue", "local_backend", "images"},

@@ -170,6 +170,11 @@ The [BERT workflow](../../../.github/workflows/atlas-bert.yml) runs only for aff
 | [commit-policy.yml](../../../.github/workflows/commit-policy.yml) | **Conventional commits and shared version** checks for PR title/body and integration landing policy; publication also runs policy inside its own dependency chain |
 | [datasets.yml](../../../.github/workflows/datasets.yml) | Path-scoped (`datasets/**`, `.gitattributes`) LFS pointer and full object integrity checks, never database seeding |
 | [mutation.yml](../../../.github/workflows/mutation.yml) | Explicit hosted Linux diagnostic (`ubuntu-24.04`); local agents do not run mutation tests |
+| [fleetworks-native-linux-route.yml](../../../.github/workflows/fleetworks-native-linux-route.yml) | Reusable Linux native build and verification for an exact head; builds the verified Assistant pack and can capture UI evidence and release assets |
+| [fleetworks-native-linux-depot-pilot.yml](../../../.github/workflows/fleetworks-native-linux-depot-pilot.yml) | Reusable Linux native Depot pilot for an exact head; checks the pilot revision and builds the verified Assistant pack for the build-time comparison |
+| [fleetworks-inbox-qa-pack.yml](../../../.github/workflows/fleetworks-inbox-qa-pack.yml) | Reusable exact-head Inbox QA pack build for one target and runner (Debian bookworm CPU worker on Linux) |
+| [fleetworks-inbox-qa-smoke.yml](../../../.github/workflows/fleetworks-inbox-qa-smoke.yml) | Reusable offline Inbox QA check of the packaged Embedded app for one target and runner |
+| [fleetworks-inbox-qa-evaluation.yml](../../../.github/workflows/fleetworks-inbox-qa-evaluation.yml) | Reusable comparison of the pinned Inbox reply candidates (`flan-t5-small`, `flan-t5-base`) on Linux x86_64 |
 
 Policy/helper tests run in the lightweight scope job. The backend resolves `ARGOS_SURREAL_BIN` and required server mode **before API unit tests**; passing checks without a configured datastore cannot replace storage evidence. Container Rust builds use the installed Git CLI for pinned Git dependencies; a source fetch is distinct from compiling the Rune UI or C++ storage engine.
 

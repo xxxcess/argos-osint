@@ -24,12 +24,14 @@ def expression(value):
     return f"fromJSON('{json.dumps(value, separators=(',', ':'))}')"
 
 
-def render(lane, arch, sha, run_id, attempt, *, full=False, capture_ui=False, scoped=False,
+def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False, scoped=False,
            storage=False, queue=False, development=False):
     if not re.fullmatch(r"(?!0{40}$)[a-f0-9]{40}", sha):
         raise ValueError("Review requires the exact nonzero source SHA")
-    if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (run_id, attempt)):
-        raise ValueError("Review requires the caller's Actions run and attempt")
+    if not re.fullmatch(r"[1-9][0-9]*", run_id):
+        raise ValueError("Review requires the caller's Actions run ID")
+    if not re.fullmatch(r"refs/heads/[^\x00-\x20\x7f]+", source_ref):
+        raise ValueError("Review requires the caller's source branch ref")
     if lane in {"web", "native"} and arch != "amd64":
         raise ValueError(f"The {lane} lane uses the AMD64 sandbox")
     runner, machine, target, executable = ARCHITECTURES[arch]
@@ -74,7 +76,7 @@ def render(lane, arch, sha, run_id, attempt, *, full=False, capture_ui=False, sc
         "release-version": "", "profile": "debug", "mode": "full" if full else "pr",
         "pilot-cache-key": "", "pilot-cache-phase": "", "storage": storage,
         "queue": queue,
-        "pack-run-id": run_id, "pack-run-attempt": attempt,
+        "pack-run-id": run_id,
         "backend-matrix": json.dumps([{
             "arch": arch, "runner": runner, "machine": machine, "target": target,
             "executable": executable,
@@ -83,6 +85,8 @@ def render(lane, arch, sha, run_id, attempt, *, full=False, capture_ui=False, sc
 
     def resolve(match):
         key = match[1]
+        if key == "pack-run-attempt":
+            return "github.run_attempt"
         if key not in inputs:
             raise ValueError(f"The canonical {job} job requires a new Depot input: {key}")
         return expression(inputs[key])
@@ -95,12 +99,12 @@ def render(lane, arch, sha, run_id, attempt, *, full=False, capture_ui=False, sc
     references = content.replace("secrets.GITHUB_TOKEN", "") if external_pack else content
     if re.search(r"\b(?:secrets|needs)\.", references):
         raise ValueError("Depot review cannot use caller secrets or job outputs")
-    # Match Actions-native packages, manifests and artifact names to the calling
-    # attempt. The bridge retains the real Depot run/job IDs in its receipt.
-    content = re.sub(r"\bgithub\.(run_id|run_attempt)\b",
-                     lambda match: expression(run_id if match[1] == "run_id" else attempt), content)
+    # The broker binds the attempt when it launches this definition. Failed-job
+    # reruns can reuse the definition from a successful earlier attempt.
+    content = re.sub(r"\bgithub\.run_id\b", lambda _: expression(run_id), content)
     return (
         f"name: Fleetworks Depot review {lane} {arch}\n"
+        f"# GitHub Actions {run_id} {sha} {source_ref}\n"
         "on: workflow_dispatch\npermissions:\n  contents: read\n"
         + ("  actions: read\n" if external_pack else "") + "\n" + content
     )
@@ -112,7 +116,7 @@ def main():
     parser.add_argument("--arch", choices=ARCHITECTURES, required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--run-id", required=True)
-    parser.add_argument("--attempt", required=True)
+    parser.add_argument("--source-ref", required=True)
     parser.add_argument("--output", type=Path, required=True)
     for flag in ("full", "capture-ui", "scoped", "storage", "queue", "development"):
         parser.add_argument(f"--{flag}", action="store_true")

@@ -13,7 +13,6 @@ Tags connect a documented concern to its implementation across directory boundar
 | `@tag:osint-providers` | [Providers](code/core.md#providers-and-tool-adapters) | [providers.rs](../../crates/argos-osint-core/src/osint/providers.rs) |
 | `@tag:jobs-persistence` | [Jobs persistence](code/jobs-persistence.md) · [Scoped operational logs](code/native-connections.md#bounded-operational-logs) | [jobs_client.rs](../../crates/argos-osint-core/src/storage/jobs_client.rs), [scoped owner](../../crates/fleetworks-jobs/src/scoped_logs.rs), [Jobs store](../../crates/fleetworks-jobs) |
 | `@tag:surreal-storage` | [Storage](code/storage.md) | [storage/mod.rs](../../crates/argos-osint-core/src/storage/mod.rs) |
-| `@tag:tui-components` | [Historical terminal fixtures](code/tui-verification.md) | Retired source; [disposition](../archive/cli-retirement.md) |
 | `@tag:async-runtime` | [Architecture](code/architecture.md#async-runtime-safety) | [hardware.rs](../../crates/argos-osint-core/src/hardware.rs) |
 | `@tag:process-lifecycle` | [Service lifecycle](code/architecture.md#process-lifecycle-and-signal-handling) | [Service host](../../services/api-host/src/main.rs) · [Standalone Compose](../../deploy/compose.native-review.yml) |
 | `@tag:api-timeouts` | [Intel web](code/intel-web.md#api-contract) | [lib.rs](../../crates/argos-osint-api/src/lib.rs) |
@@ -27,6 +26,9 @@ Tags connect a documented concern to its implementation across directory boundar
 | `@tag:react-ui` | [React UI](code/react-ui.md) | [UI primitives](../../packages/ui/src/index.tsx) / [Intel screens](../../packages/intel/src/index.tsx) |
 | `@tag:classifier` | [Classifier](code/classifier.md) | [classifier/mod.rs](../../crates/argos-osint-core/src/classifier/mod.rs) |
 | `@tag:atlas-taxonomy` | [Atlas taxonomy](code/core.md#atlas) | [atlas_taxonomy.rs](../../crates/argos-osint-core/src/atlas_taxonomy.rs) |
+| `@tag:recon-flow` | [Retained provider and tool execution](code/core.md#retained-provider-and-tool-execution) | [recon.rs](../../crates/argos-osint-core/src/recon.rs) |
+| `@tag:recon-bindings` | [Retained provider and tool execution](code/core.md#retained-provider-and-tool-execution) | [tool_io.rs](../../crates/argos-osint-core/src/recon/investigation/tool_io.rs) |
+| `@tag:intel-categories` | [Intel web](code/intel-web.md#async-presentation) | [article_discovery.rs](../../crates/argos-osint-core/src/storage/article_discovery.rs) |
 
 From the repo root:
 

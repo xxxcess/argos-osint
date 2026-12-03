@@ -610,18 +610,15 @@ def _verify_bundled_datasets(manifest, resources, sizes):
             raise ValueError(f"Native archive is missing a matching default dataset resource: {name}")
 
 
-def _resource_files(resources):
+def _validate_resource_tree(resources):
     if resources.is_symlink() or not resources.is_dir():
         raise ValueError("Native resource directory is missing or a symlink")
-    files = []
     for path in sorted(resources.rglob("*")):
         if path.is_symlink():
             raise ValueError("Native resources cannot include symlinks")
         if path.is_file() and path.name != "Info.plist":
             if path.suffix.lower() not in (".icns", ".png", ".jpg", ".jpeg", ".svg", ".metallib"):
                 raise ValueError(f"Unexpected native resource type: {path.name}")
-            files.append(path)
-    return files
 
 
 def _zip_app(app, archive):
@@ -881,7 +878,7 @@ def package_native(destination, binary, resources, *, version, target, revision,
     if resources.is_symlink():
         raise ValueError("Native resource directory cannot be a symlink")
     resources = resources.resolve()
-    resource_files = _resource_files(resources)
+    _validate_resource_tree(resources)
     if (resources / INBOX_PACK_DIRECTORY).exists():
         raise ValueError("Native resources must supply the Inbox pack through the verified pack inputs")
     binary = Path(binary)
@@ -954,10 +951,12 @@ def package_native(destination, binary, resources, *, version, target, revision,
             required = tuple(map(int, resource_minimum.split("."))) + (0,) * (3 - len(resource_minimum.split(".")))
             if selected < required:
                 raise ValueError("--minimum-macos cannot be lower than the app resource minimum")
+        icon_path = None
         icon = plist.get("CFBundleIconFile")
         if icon:
             icon_name = icon if str(icon).endswith(".icns") else str(icon) + ".icns"
-            if Path(icon_name).name != icon_name or not (resources / icon_name).is_file():
+            icon_path = resources / icon_name
+            if Path(icon_name).name != icon_name or not icon_path.is_file():
                 raise ValueError("Declared native app icon is missing")
         manifest = {
             "format": NATIVE_FORMAT, "platform": "macos", "version": version, "revision": revision,
@@ -1014,15 +1013,10 @@ def package_native(destination, binary, resources, *, version, target, revision,
             icon_dir = app / "share/icons/hicolor/scalable/apps"
             icon_dir.mkdir(parents=True)
             staged_icon = icon_dir / "fleetworks.svg"
-            shutil.copyfile(resources / "fleetworks.svg", staged_icon)
+            shutil.copyfile(icon_path, staged_icon)
             staged_icon.chmod(0o644)
             share_res = app / "share/fleetworks/resources"
             share_res.mkdir(parents=True)
-            for path in resource_files:
-                target_path = share_res / path.relative_to(resources)
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target_path)
-                target_path.chmod(0o644)
             bundle_resources = share_res
             embedded_manifest = app / "share/fleetworks/fleetworks-manifest.json"
         else:
@@ -1038,11 +1032,10 @@ def package_native(destination, binary, resources, *, version, target, revision,
                 companion_bytes = _stage_executable(companion_binary, staged_companion, target, runner=runner,
                                                      strip=retained_pack is None)
                 companion_meta["sha256"] = sha256(staged_companion)
-            for path in resource_files:
-                target_path = bundled_resources / path.relative_to(resources)
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, target_path)
-                target_path.chmod(0o644)
+            if icon_path is not None:
+                staged_icon = bundled_resources / icon_path.name
+                shutil.copyfile(icon_path, staged_icon)
+                staged_icon.chmod(0o644)
             plist.update(CFBundleExecutable=NATIVE_BINARY, CFBundleName="Fleetworks",
                          CFBundleDisplayName="Fleetworks", CFBundlePackageType="APPL",
                          CFBundleShortVersionString=short_version, CFBundleVersion=build_version,

@@ -128,7 +128,12 @@ class NativeAppTests(unittest.TestCase):
         self.resources = self.root / "resources"
         self.resources.mkdir()
         with (self.resources / "Info.plist").open("wb") as output:
-            plistlib.dump({"CFBundleIdentifier": "dev.fleetworks.desktop", "LSMinimumSystemVersion": "13.0"}, output)
+            plistlib.dump({
+                "CFBundleIdentifier": "dev.fleetworks.desktop",
+                "CFBundleIconFile": "Fixture.icns",
+                "LSMinimumSystemVersion": "13.0",
+            }, output)
+        (self.resources / "Fixture.icns").write_bytes(b"declared Mac app icon")
         (self.resources / "fixture.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
         self.destination = self.root / "review app output"
         self.commands = []
@@ -159,7 +164,9 @@ class NativeAppTests(unittest.TestCase):
         app = Path(result["app"])
         self.assertTrue((app / "Contents/MacOS" / NATIVE_BINARY).is_file())
         self.assertTrue(os.access(app / "Contents/MacOS" / NATIVE_BINARY, os.X_OK))
-        self.assertEqual((app / "Contents/Resources/fixture.svg").read_bytes(), (self.resources / "fixture.svg").read_bytes())
+        icon = "Contents/Resources/Fixture.icns"
+        self.assertEqual((app / icon).read_bytes(), (self.resources / "Fixture.icns").read_bytes())
+        self.assertFalse((app / "Contents/Resources/fixture.svg").exists())
         with (app / "Contents/Info.plist").open("rb") as source:
             plist = plistlib.load(source)
         self.assertEqual(plist["CFBundleVersion"], "1.2.1")
@@ -168,6 +175,8 @@ class NativeAppTests(unittest.TestCase):
         self.assertEqual(plist["CFBundleExecutable"], NATIVE_BINARY)
         manifest = json.loads(Path(result["manifest"]).read_text())
         self.assertEqual(manifest["format"], NATIVE_FORMAT)
+        self.assertIn(icon, manifest["files"])
+        self.assertNotIn("Contents/Resources/fixture.svg", manifest["files"])
         self.assertEqual(manifest["default_datasets"], self.dataset_pins)
         for pin in self.dataset_pins["datasets"].values():
             relative = "Contents/Resources/datasets/" + pin["filename"]
@@ -747,6 +756,7 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         self.assertFalse(list(app.rglob("qa-pack.json")))
 
     def test_packages_relocatable_linux_tarball_without_xcode_and_verifies_roundtrip(self):
+        (self.resources / "Fleetworks.icns").write_bytes(b"unneeded Mac app icon")
         result = self.pack(archive=True)
         archive = Path(result["archive"])
         self.assertTrue(archive.name.endswith("-x86_64-unknown-linux-gnu.tar.gz"))
@@ -771,6 +781,10 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         )
         self.assertEqual(verified["revision"], "1" * 40)
         self.assertEqual((app / "bin" / NATIVE_BINARY).read_bytes(), self.binary.read_bytes())
+        icon = "share/icons/hicolor/scalable/apps/fleetworks.svg"
+        self.assertEqual((app / icon).read_bytes(), (self.resources / "fleetworks.svg").read_bytes())
+        self.assertEqual([name for name in verified["files"] if name.endswith(".svg")], [icon])
+        self.assertFalse(any(name.endswith(".icns") for name in verified["files"]))
         installed = app / "share/fleetworks/resources/datasets"
         self.assertEqual(json.loads((installed / DATASET_PINS).read_bytes()), self.dataset_pins)
         for pin in self.dataset_pins["datasets"].values():

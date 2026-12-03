@@ -36,6 +36,10 @@ A failed seed attempt records one bounded code from [`safe_failure_reason`](../.
 | `setup_interrupted` | The worker was cancelled or shut down | Relinquished |
 | `native_domain_operation_failed` | Any other failure | No |
 
+### Seed admission sizing
+
+Before the scan reads the file, the seed estimates the retained memory it needs: the checkpoint's row count (or the file size divided by 64 when there is no checkpoint) times a worst-case charge of 101 bytes per source ID for the parser's compact ID set, plus 1 MiB, capped at the 32 MiB default budget. The estimate assumes IDs of at most 36 bytes. Admission waits with `worker_parser_headroom` until the live headroom budget, a quarter of the room under the pause line, is at least that estimate and at least 8 MiB. The wait is logged like any other admission wait and counts toward the 30-minute limit, so a host that never frees enough memory ends in `setup_worker_pressure_timeout` instead of failing partway through a scan.
+
 ### Seed lines in Logs
 
 While a seed waits for admission, Logs gets one `worker.progress` line when the wait reason changes and one every 5 minutes, for example "Waiting for memory headroom (worker_parser_headroom)". A cooldown continues the reason before it. The Jobs phase still shows the current reason. When validation fails before the source lease, so no checkpoint moved, Logs gets `worker.error` `Actor seed stopped during validation: <code>`. A failure after rows were committed logs `Actor seed stopped at <done> / <total> committed rows` instead.

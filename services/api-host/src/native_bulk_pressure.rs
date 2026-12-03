@@ -42,6 +42,44 @@ struct Admission {
     cooldown_until: Option<Instant>,
     reclaim_unused_memory: bool,
     spool_budget_bytes: Option<u64>,
+    /// Retained bytes the scan needs; see `seed_required_retained_bytes`.
+    required_retained_bytes: u64,
+}
+
+/// Smallest parser budget any bulk operation is admitted with.
+const MIN_PARSER_RETAINED_BYTES: u64 = 8 * 1024 * 1024;
+/// CSV bytes per row when no checkpoint has counted the rows yet.
+const SEED_ROW_BYTES_GUESS: u64 = 64;
+/// Longest source ID the estimate assumes (a canonical UUID); longer IDs make
+/// the real need exceed the estimate.
+const SEED_ID_BYTES_BOUND: u64 = 36;
+/// Worst-case retained bytes per row of the parser's source-ID set (#91's
+/// `SourceIds::retained_bytes`): the arena (ID bytes) and the `u32` end offset
+/// each sit in a `Vec` that can hold up to twice its length, and the
+/// fingerprint table costs 9 bytes per bucket at up to 16/7 buckets per row.
+const SEED_ID_SET_ROW_BYTES: u64 = 2 * (SEED_ID_BYTES_BOUND + 4) + 21;
+/// Room for the current actor and normalization buffers beside the ID set.
+const SEED_RETAINED_MARGIN_BYTES: u64 = 1024 * 1024;
+
+/// Retained bytes the seed scan needs before it starts, so admission can wait
+/// for headroom instead of letting the scan fail partway.
+///
+/// Rows come from the checkpoint `total` when one exists, else from
+/// `dataset_size_bytes / 64`. The result is capped at the parser's default
+/// budget, because admission can never offer more.
+// shortcut: assumes source IDs of at most 36 bytes and copies #91's charge
+// as a constant. Store the measured `peak_retained_bytes` on the checkpoint
+// and use it here once a catalog with longer IDs appears.
+pub(super) fn seed_required_retained_bytes(
+    checkpoint_total: Option<u64>,
+    dataset_size_bytes: u64,
+) -> u64 {
+    let rows = checkpoint_total
+        .filter(|total| *total > 0)
+        .unwrap_or(dataset_size_bytes / SEED_ROW_BYTES_GUESS);
+    rows.saturating_mul(SEED_ID_SET_ROW_BYTES)
+        .saturating_add(SEED_RETAINED_MARGIN_BYTES)
+        .min(ActorReadLimits::default().max_retained_bytes)
 }
 
 #[derive(Clone, Debug)]
@@ -123,7 +161,7 @@ impl Admission {
         // Keep a fourfold margin for temporary decode/allocator overhead and
         // other bounded worker work. Retained input has its own hard 32 MiB cap.
         let retained_bytes = ((limits.memory_pause_bytes - memory) / 4).min(32 * 1024 * 1024);
-        if retained_bytes < 8 * 1024 * 1024 {
+        if retained_bytes < self.required_retained_bytes.max(MIN_PARSER_RETAINED_BYTES) {
             self.memory_paused = true;
             self.cooldown_until = Some(now + Duration::from_millis(u64::from(limits.cooldown_ms)));
             return Ok(Decision::Wait {
@@ -293,9 +331,11 @@ pub(super) async fn await_admission(
     cancel: &AtomicBool,
     reclaim_unused_memory: bool,
     resources: impl Fn() -> Option<ResourceAllocation>,
+    required_retained_bytes: u64,
 ) -> Result<ParserBudget> {
     let mut policy = Admission {
         reclaim_unused_memory,
+        required_retained_bytes,
         spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
         ..Admission::default()
     };
@@ -925,6 +965,121 @@ mod tests {
         assert!(!super::super::is_worker_pressure_failure(
             "setup_worker_pressure_timeout"
         ));
+    }
+
+    /// Limits of the incident host: pause 118.5 MiB, resume one byte below it.
+    fn incident_limits() -> ActorIndexLimits {
+        let pause = 237 * 512 * 1024;
+        ActorIndexLimits {
+            memory_pause_bytes: pause,
+            memory_resume_bytes: pause - 1,
+            ..ActorIndexLimits::default()
+        }
+    }
+
+    fn rss(mebibytes: u64) -> Measurement {
+        Measurement {
+            resident_bytes: Some(mebibytes * 1024 * 1024),
+            ..healthy()
+        }
+    }
+
+    #[test]
+    fn seed_required_retained_bytes_follows_the_checkpoint_then_the_file_size() {
+        let mib = 1024 * 1024;
+        assert_eq!(
+            seed_required_retained_bytes(Some(94_987), 1),
+            94_987 * SEED_ID_SET_ROW_BYTES + mib
+        );
+        assert_eq!(
+            seed_required_retained_bytes(None, 94_987 * SEED_ROW_BYTES_GUESS),
+            seed_required_retained_bytes(Some(94_987), 1),
+            "no checkpoint estimates rows from the file size"
+        );
+        assert_eq!(
+            seed_required_retained_bytes(Some(0), 640),
+            10 * SEED_ID_SET_ROW_BYTES + mib,
+            "an empty checkpoint total is no count"
+        );
+        assert_eq!(
+            seed_required_retained_bytes(Some(10_000_000), 1),
+            32 * mib,
+            "the estimate never asks for more than the default budget"
+        );
+    }
+
+    #[test]
+    fn seed_admission_waits_for_the_headroom_the_scan_needs() {
+        let limits = incident_limits();
+        let now = Instant::now();
+        let required = seed_required_retained_bytes(Some(94_987), 1);
+        let mut admission = Admission {
+            required_retained_bytes: required,
+            ..Admission::default()
+        };
+        // 118.5 MiB pause and 80 MiB RSS leave a 9.6 MiB budget: above the
+        // 8 MiB floor, below the 10.2 MiB this scan needs.
+        assert!(matches!(
+            admission.observe(&limits, rss(80), now).expect("tight"),
+            Decision::Wait {
+                reason: "worker_parser_headroom",
+                ..
+            }
+        ));
+        assert!(
+            matches!(
+                Admission::default()
+                    .observe(&limits, rss(80), now)
+                    .expect("floor only"),
+                Decision::Ready(_)
+            ),
+            "without the estimate the same sample is admitted"
+        );
+        let after_cooldown = now + Duration::from_millis(u64::from(limits.cooldown_ms));
+        let Decision::Ready(budget) = admission
+            .observe(&limits, rss(70), after_cooldown)
+            .expect("fits")
+        else {
+            panic!("expected the budget to fit at 70 MiB RSS")
+        };
+        assert!(budget.retained_bytes >= required);
+    }
+
+    #[test]
+    fn parser_headroom_wait_counts_toward_the_thirty_minute_cap() {
+        let limits = incident_limits();
+        let start = Instant::now();
+        let mut admission = Admission {
+            required_retained_bytes: seed_required_retained_bytes(Some(94_987), 1),
+            ..Admission::default()
+        };
+        let mut wait = AdmissionWait::new(start);
+        let mut lines = Vec::new();
+        let error = (0..)
+            .map(|step| start + Duration::from_secs(step * 5))
+            .find_map(|at| {
+                let Decision::Wait { reason, .. } =
+                    admission.observe(&limits, rss(80), at).expect("decision")
+                else {
+                    panic!("RSS never drops, so admission keeps waiting")
+                };
+                match wait.observe(reason, at) {
+                    Ok(line) => {
+                        lines.extend(line);
+                        None
+                    }
+                    Err(error) => Some(error),
+                }
+            })
+            .expect("the wait ends");
+        assert_eq!(
+            super::super::safe_failure_reason(&error),
+            "setup_worker_pressure_timeout"
+        );
+        assert_eq!(
+            lines.first().map(String::as_str),
+            Some("Waiting for memory headroom (worker_parser_headroom)")
+        );
     }
 
     #[test]

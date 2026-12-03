@@ -106,6 +106,7 @@ pub fn status_in_progress(state: &mut State) {
         search.fresh_for_ms = 30_000;
         readiness.checks.push(search);
     }
+    super::readiness_scenes::status_activity(state);
 }
 
 pub fn seed(state: &mut State) {

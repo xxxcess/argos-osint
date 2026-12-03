@@ -1075,6 +1075,7 @@ mod embedded {
             }
         }
 
+        report_shutdown_phase("ipc_input_stopped");
         drop(inbound_rx);
         reader_task.abort();
         let _ = reader_task.await;
@@ -1082,6 +1083,7 @@ mod embedded {
         drop(upload_tx);
         upload_task.abort();
         let _ = upload_task.await;
+        report_shutdown_phase("ipc_uploads_stopped");
         if stream_broken {
             writer_task.abort();
         }
@@ -1101,6 +1103,7 @@ mod embedded {
                 }
             },
         };
+        report_shutdown_phase("maintenance_stopped");
 
         if tokio::time::timeout(SHUTDOWN_IO_GRACE, async {
             while request_tasks.join_next().await.is_some() {}
@@ -1124,11 +1127,10 @@ mod embedded {
                     checkpointed: true,
                     relinquished_leases,
                 };
-                if tokio::time::timeout(SHUTDOWN_IO_GRACE, outbound_tx.send(ack))
-                    .await
-                    .is_err()
-                {
-                    writer_task.abort();
+                match tokio::time::timeout(SHUTDOWN_IO_GRACE, outbound_tx.send(ack)).await {
+                    Ok(Ok(())) => report_shutdown_phase("shutdown_ack_queued"),
+                    Ok(Err(_)) => {}
+                    Err(_) => writer_task.abort(),
                 }
             }
         }

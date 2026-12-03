@@ -235,7 +235,7 @@ def retain_stage_diagnostics(stderr_paths, output, *, max_bytes=MAX_STAGE_DIAGNO
 
 
 def release_gate(companion, worker, *, initial_thinking=None):
-    """Release Writing, or pre-arm Thinking once per newly ready worker."""
+    """Release Writing or pre-arm a gate while the worker's signal is blocked."""
     # Look up the exact pack binary and direct companion parent before signaling
     # its Linux pidfd. The start time distinguishes two workers that reused a PID.
     matches = []
@@ -711,13 +711,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(completed_reply, app, "the completed reply, timestamps, duration and context", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "completed-turn.png")], check=True, timeout=5)
 
-    metric_started = submit(MEMORY_QUESTION)
-    _, metric_companion, _, _ = wait_for(
-        lambda: first_frame(2, metric_started, expanded=False), app,
-        "first generated memory finding at the worker barrier", timeout=16, interval=0.03,
-    )
-    require(metric_companion == companion, "the companion changed while producing the metric reply")
-    release_gate(metric_companion, worker)
+    submit(MEMORY_QUESTION)
+    # The metric checks use the settled reply. Pre-arm the Writing release
+    # before polling the accessibility tree.
+    release_gate(companion, worker)
 
     def grounded_memory(*, expanded):
         records = read_journal(journal)
@@ -848,11 +845,22 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button(SOURCES_BACK, "Back to reply", timeout=4)
 
     def stopped_reply():
-        answer = find("chat-message-inbox-qa-answer")
-        if answer is None or sources_ready(canceled["turn_id"], expanded=False) is None:
+        issue_key = "inbox-qa-execution-issue"
+        description_key = "inbox-qa-execution-issue-description"
+        citation_key = f"chat-citation-{canceled['turn_id']}-0"
+        hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop"}
+        visible = {issue_key, description_key, COMPOSER}
+        keys = visible | hidden | {SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key}
+        nodes = find_many(keys, {SOURCES_BACK, SOURCES_TOGGLE}, within=drawer)
+        if hidden.intersection(nodes) or any(screen_bounds(nodes.get(key), atspi) is None for key in visible):
             return None
-        return next((node for node in descendants(answer)
-                     if node.name == "Stopped" and screen_bounds(node, atspi) is not None), None)
+        if sources_ready(canceled["turn_id"], expanded=False, nodes=nodes) is None:
+            return None
+        # Generator availability can add another line while the canceled worker retires.
+        if not (nodes[description_key].name or "").startswith("The backend stopped generating this reply."):
+            return None
+        return next((node for node in descendants(nodes[issue_key])
+                     if node.name == "Reply stopped" and screen_bounds(node, atspi) is not None), None)
 
     wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
@@ -982,7 +990,11 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             "collapsing and reopening submitted the draft")
 
     def settle_followup(question, expected_admissions):
-        def turn_page(*, terminal=False):
+        # These checks exercise settled Sources and draft behavior. The worker's
+        # blocked signal releases the Writing gate even if it has not reached it yet.
+        release_gate(companion, worker)
+
+        def terminal_page():
             records = read_journal(journal)
             admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
             if len(admitted) < expected_admissions:
@@ -994,17 +1006,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             page = pages[-1]
             if page["state"] in TERMINAL:
                 return page if find("inbox-qa-stop") is None else None
-            if not terminal and thinking_control() is not None:
-                return page
             return None
 
         wait_for(lambda: transcript_shows(question), app, f"submitted question {question}", timeout=20)
-        page = wait_for(turn_page, app, f"accepted Writing or terminal state for {question}", timeout=22)
-        if page["state"] not in TERMINAL:
-            # Writing can hold grouped evidence until the turn seals.
-            release_gate(companion, worker)
-            page = wait_for(lambda: turn_page(terminal=True), app, f"terminal turn for {question}", timeout=22)
-        return page
+        return wait_for(terminal_page, app, f"terminal turn for {question}", timeout=22)
 
     def visible_next_link(index, *, enabled=True):
         node = find(f"inbox-qa-next-{index}")

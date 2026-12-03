@@ -212,12 +212,11 @@ async fn partial_seed_retries_without_duplicates_and_only_complete_receipts_hide
             .expect("retry seed");
     assert!(progress.complete);
     assert_eq!(progress.processed, 129);
-    assert!(
-        !actor_catalog::status(repo.db())
-            .await
-            .expect("complete status")
-            .needs_seed
-    );
+    let status = actor_catalog::status(repo.db())
+        .await
+        .expect("complete status");
+    assert!(!status.needs_seed);
+    assert_eq!(status.actors, 129);
     assert!(
         actor_catalog::seed_actors_pinned(&repo, actors(1), "fixture-v2", &cancel, |_| {})
             .await
@@ -237,12 +236,11 @@ async fn partial_seed_retries_without_duplicates_and_only_complete_receipts_hide
         .expect("empty actors")
         .check()
         .expect("delete");
-    assert!(
-        actor_catalog::status(repo.db())
-            .await
-            .expect("empty status")
-            .needs_seed
-    );
+    let status = actor_catalog::status(repo.db())
+        .await
+        .expect("empty status");
+    assert!(status.needs_seed);
+    assert_eq!(status.actors, 0);
 }
 
 #[tokio::test]

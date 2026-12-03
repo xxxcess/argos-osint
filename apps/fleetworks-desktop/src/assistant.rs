@@ -641,15 +641,11 @@ fn turn_state_chip(state: &TurnState) -> Option<(String, StatusTone)> {
     match state {
         TurnState::Queued => Some(("Queued".to_owned(), StatusTone::Neutral)),
         TurnState::Running => Some(("Working".to_owned(), StatusTone::Info)),
-        TurnState::Thinking => Some(("Thinking".to_owned(), StatusTone::Info)),
-        TurnState::Writing => Some(("Writing".to_owned(), StatusTone::Info)),
         TurnState::Streaming => Some(("Draft · unverified".to_owned(), StatusTone::Info)),
         TurnState::Retrying { attempt } => {
             Some((format!("Retrying, attempt {attempt}"), StatusTone::Warn))
         }
         TurnState::Final => None,
-        TurnState::Stopped => Some(("Stopped".to_owned(), StatusTone::Neutral)),
-        TurnState::Unavailable { reason } => Some(((*reason).to_owned(), StatusTone::Warn)),
         TurnState::Failed { reason } => Some((format!("Failed: {reason}"), StatusTone::Err)),
     }
 }

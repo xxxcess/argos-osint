@@ -79,7 +79,7 @@ pub struct Status {
 
 /// Missing/incomplete receipt or an empty canonical actor table requires seed.
 pub async fn status(db: &Surreal<Any>) -> Result<Status> {
-    let mut r = db.query("RETURN (SELECT VALUE status FROM ONLY brain_actor_seed:catalog) ?? ''; RETURN count(SELECT id FROM brain_actor WHERE scope_key = $scope);")
+    let mut r = db.query("RETURN (SELECT VALUE status FROM ONLY brain_actor_seed:catalog) ?? ''; SELECT VALUE count() FROM brain_actor WHERE scope_key = $scope GROUP ALL;")
         .bind(("scope", actor_catalog::SCOPE)).await?.check()?;
     let state: Option<String> = r.take(0)?;
     let count: Option<usize> = r.take(1)?;

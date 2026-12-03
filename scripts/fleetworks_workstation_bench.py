@@ -2,6 +2,7 @@
 """Measure workstation question accuracy and model use through packaged Embedded IPC."""
 
 import argparse
+from contextlib import ExitStack
 from datetime import datetime
 import json
 import math
@@ -454,11 +455,14 @@ def run_iteration(args, binary, target, profile_overrides):
         prepare_pack(args, state, target)
         memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
         installation_marker = secrets.token_hex(32)
-        with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
-                                    isolated_root=root,
-                                    installation_marker=installation_marker,
-                                    inference_profile=profile_overrides or None
-                                    ) as (session, registration, request):
+        with ExitStack() as initial_session:
+            session, registration, request = initial_session.enter_context(
+                qa.embedded_qa_session(
+                    binary, state, qa_memory_mib=memory_limit, isolated_root=root,
+                    installation_marker=installation_marker, inference_profile=profile_overrides or None,
+                    log_filter="info,argos_api_host::local_ipc::embedded=debug",
+                )
+            )
             context = qa.authorize(registration)
             defaults = request("settings")
             qa.require(defaults["generator"]["preference"] == "gpt2_small" and "decision" not in defaults,
@@ -560,6 +564,20 @@ def run_iteration(args, binary, target, profile_overrides):
             transport = session.transport_attestation
             workers = qa.embedded_tree(session.proc.pid)
             rss = qa.embedded.read_process_rss_bytes(workers[0]) if len(workers) == 1 else None
+            initial_shutdown = "checkpointed"
+            try:
+                initial_session.close()
+            except (TimeoutError, subprocess.TimeoutExpired):
+                initial_shutdown = "timed_out"
+
+        report = {
+            "transport": transport, "generator": generator, "related_activity": related_activity,
+            "operator_memory_limit_mib": memory_limit, "warmup_ms": warm_ms, "worker_rss_bytes": rss,
+            "worker_peak_rss_bytes": peak_rss, "oracle": oracle, "retained_turns": len(retained),
+            "cases": rows, "initial_shutdown": initial_shutdown,
+        }
+        if initial_shutdown == "timed_out":
+            return {**report, "paused_job_thread_survived_restart": False, "restart_shutdown": "not_attempted"}
 
         restart_root = root / "restart"
         restart_root.mkdir(mode=0o700)
@@ -582,11 +600,7 @@ def run_iteration(args, binary, target, profile_overrides):
                 raise
             restart_shutdown = "timed_out"
 
-    return {"transport": transport, "generator": generator, "related_activity": related_activity,
-            "operator_memory_limit_mib": memory_limit,
-            "warmup_ms": warm_ms, "worker_rss_bytes": rss, "worker_peak_rss_bytes": peak_rss,
-            "oracle": oracle, "retained_turns": len(retained), "cases": rows,
-            "paused_job_thread_survived_restart": restart_verified, "restart_shutdown": restart_shutdown}
+    return {**report, "paused_job_thread_survived_restart": restart_verified, "restart_shutdown": restart_shutdown}
 
 
 def summarize(rows):
@@ -660,7 +674,10 @@ def main():
         print(json.dumps(result, indent=2))
     except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"fleetworks-workstation-bench: {error}\n")
-    if any(run["restart_shutdown"] == "timed_out" for run in result.get("iterations", [result])):
+    runs = result.get("iterations", [result])
+    if any(run.get("initial_shutdown") == "timed_out" for run in runs):
+        parser.exit(1, "fleetworks-workstation-bench: first companion shutdown timed out before restart\n")
+    if any(run["restart_shutdown"] == "timed_out" for run in runs):
         parser.exit(1, "fleetworks-workstation-bench: restarted companion shutdown timed out\n")
     if args.fail_on_error and any(
         not row["checks_passed"] or not row["route_passed"] or row["style_issues"] for row in result["cases"]

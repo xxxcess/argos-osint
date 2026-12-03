@@ -469,6 +469,9 @@ pub struct ActorIndexStatus {
     pub tantivy_version: String,
     pub index_format_version: u32,
     pub active: Option<ActorIndexGeneration>,
+    /// Live documents in the published reader at the active generation's visible checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_documents: Option<u64>,
     pub rebuilding: Option<ActorIndexGeneration>,
     pub retained_generations: usize,
     #[serde(default)]

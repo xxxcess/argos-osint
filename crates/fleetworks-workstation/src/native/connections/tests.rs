@@ -386,6 +386,38 @@ fn legacy_remote_profiles_deserialize_without_kind_and_roundtrip_local_profile()
 }
 
 #[test]
+fn datastore_folder_size_counts_nested_files_without_following_symlinks() {
+    let temporary = tempfile::tempdir().expect("isolated fixture home");
+    let home = temporary
+        .path()
+        .canonicalize()
+        .expect("real fixture directory");
+    let container = NativeContainer::open_settings(&home).expect("settings container");
+    let datastore = container
+        .ensure_local_backend_state_dir("embedded")
+        .expect("private datastore folder");
+    let nested = datastore.join("nested");
+    std::fs::create_dir(&nested).expect("nested datastore folder");
+    std::fs::write(datastore.join("root.data"), [0; 19]).expect("root file");
+    std::fs::write(nested.join("nested.data"), [0; 23]).expect("nested file");
+    let outside = home.join("outside");
+    std::fs::create_dir(&outside).expect("directory outside datastore");
+    std::fs::write(outside.join("unrelated.data"), [0; 128]).expect("unrelated file");
+    std::os::unix::fs::symlink(&outside, datastore.join("linked"))
+        .expect("symlink outside datastore");
+
+    assert_eq!(
+        NativeContainer::measure_local_backend_folder(&datastore, || false)
+            .expect("measure selected folder"),
+        42,
+    );
+    assert!(NativeContainer::measure_local_backend_folder(&datastore, || true).is_err());
+    assert!(
+        NativeContainer::measure_local_backend_folder(&datastore.join("linked"), || false).is_err()
+    );
+}
+
+#[test]
 fn local_backend_state_dir_isolation_rejects_symlinks_and_remote_token_reuse() {
     let temporary = tempfile::tempdir().expect("isolated fixture home");
     let home = temporary

@@ -184,16 +184,22 @@ class WorkstationBenchTests(unittest.TestCase):
     def test_shutdown_timeout_keeps_the_report_and_fails_the_run(self):
         args = ["bench", "--app", str(self.app), "--pack-dir", str(self.root),
                 "--manifest-sha256", self.digest]
-        evidence = {"paused_job_thread_survived_restart": True, "restart_shutdown": "timed_out"}
-        with (mock.patch.object(bench, "benchmark", return_value=evidence),
-              mock.patch.object(bench.sys, "argv", args),
-              mock.patch.object(bench.sys, "stdout", io.StringIO()) as stdout,
-              mock.patch.object(bench.sys, "stderr", io.StringIO()) as stderr):
-            with self.assertRaises(SystemExit) as result:
-                bench.main()
-            self.assertEqual(result.exception.code, 1)
-            self.assertEqual(json.loads(stdout.getvalue()), evidence)
-            self.assertIn("restarted companion shutdown timed out", stderr.getvalue())
+        for evidence, diagnostic in (
+            ({"paused_job_thread_survived_restart": False, "initial_shutdown": "timed_out",
+              "restart_shutdown": "not_attempted"}, "first companion shutdown timed out before restart"),
+            ({"paused_job_thread_survived_restart": True, "initial_shutdown": "checkpointed",
+              "restart_shutdown": "timed_out"}, "restarted companion shutdown timed out"),
+        ):
+            with (self.subTest(diagnostic=diagnostic),
+                  mock.patch.object(bench, "benchmark", return_value=evidence),
+                  mock.patch.object(bench.sys, "argv", args),
+                  mock.patch.object(bench.sys, "stdout", io.StringIO()) as stdout,
+                  mock.patch.object(bench.sys, "stderr", io.StringIO()) as stderr):
+                with self.assertRaises(SystemExit) as result:
+                    bench.main()
+                self.assertEqual(result.exception.code, 1)
+                self.assertEqual(json.loads(stdout.getvalue()), evidence)
+                self.assertIn(diagnostic, stderr.getvalue())
 
 
 if __name__ == "__main__":

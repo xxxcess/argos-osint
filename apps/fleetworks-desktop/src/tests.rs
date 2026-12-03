@@ -630,6 +630,13 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
             "Checked the current jobs read. ".repeat(300),
             OBSERVED.into(),
         )];
+        checks.push(ReadinessCheck::new(
+            ReadinessCheckId::Gateway,
+            ReadinessState::Ready,
+            "synthetic_check".into(),
+            "The registered gateway is ready.".into(),
+            OBSERVED.into(),
+        ));
         if needs_seed {
             state.backend.profile = Load::Ready(crate::backend::ProfileSnapshot {
                 configuration_revision: 1,
@@ -670,6 +677,38 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
+        let health = status_check_element(&runtime, "workstation-health-card");
+        let active = status_check_element(&runtime, "workstation-active-work");
+        let activity = status_check_element(&runtime, "workstation-activity");
+        let viewport = status_check_element(&runtime, "workstation-body");
+        let top_gap = health.rect[1] - viewport.rect[1];
+        assert!(
+            (top_gap - 12.0).abs() <= 0.5,
+            "Health top gap at {size:?}: {top_gap}"
+        );
+        assert_eq!(health.rect[0], active.rect[0]);
+        assert!(active.rect[1] >= health.rect[1] + health.rect[3]);
+        let gateway = status_check_element(&runtime, "readiness-gateway");
+        let jobs = status_check_element(&runtime, "readiness-jobs");
+        if size.0 > 1_000.0 {
+            assert_eq!(active.rect[1], activity.rect[1]);
+            assert!(active.rect[0] + active.rect[2] <= activity.rect[0]);
+            assert!((319.5..=440.5).contains(&active.rect[2]));
+            assert!(activity.rect[2] > active.rect[2]);
+            assert!(
+                (health.rect[0] + health.rect[2] - activity.rect[0] - activity.rect[2]).abs()
+                    <= 0.5
+            );
+            assert_ne!(gateway.target[0], jobs.target[0]);
+            assert_eq!(gateway.target[1], jobs.target[1]);
+        } else {
+            assert_eq!(active.rect[0], activity.rect[0]);
+            assert_eq!(health.rect[2], active.rect[2]);
+            assert_eq!(active.rect[2], activity.rect[2]);
+            assert!(activity.rect[1] >= active.rect[1] + active.rect[3]);
+            assert_eq!(gateway.target[0], jobs.target[0]);
+            assert_ne!(gateway.target[1], jobs.target[1]);
+        }
         let strip = assert_status_check_fully_visible(&runtime, STRIP);
         let controls = assert_status_check_fully_visible(&runtime, ACTIONS);
         let folder_group = assert_status_check_fully_visible(&runtime, FOLDER_GROUP);
@@ -699,8 +738,10 @@ fn workstation_controls_stay_fixed_as_status_checks_scroll_under_them() {
         runtime.update(|_, tx| tx.scroll_to_bottom_instant("workstation-body"));
         runtime.frame(0.2);
         let table = status_check_element(&runtime, "readiness-status-table");
+        let activity = status_check_element(&runtime, "workstation-activity");
         assert!(table.scrolled[1] > 1.0);
         assert!(table.rect[1] + table.rect[3] <= controls.rect[1] + 0.5);
+        assert!(activity.rect[1] + activity.rect[3] <= controls.rect[1] + 0.5);
         assert_eq!(status_check_element(&runtime, ACTIONS).rect, controls.rect);
         assert_eq!(status_check_element(&runtime, FOLDER).rect, folder.rect);
         assert_eq!(status_check_element(&runtime, CONNECTION).rect, avatar.rect);
@@ -1885,6 +1926,15 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
             assert!(summary.contains("1 failed"), "{summary}");
         } else {
             assert_eq!(summary, "Health · Service failure");
+            let region = status_check_element(&runtime, "workstation-status-content");
+            assert_eq!(region.role, "region");
+            assert_eq!(region.label.as_deref(), Some("Workstation Status"));
+            assert!(!runtime.elements().iter().any(|element| {
+                matches!(
+                    element.text.as_deref(),
+                    Some("Workstation status" | "Embedded · Connected")
+                )
+            }));
         }
         assert_eq!(runtime.find(FAILED_ROW).is_some(), !setup);
         assert!(runtime.find(FAILED_DETAIL).is_none());
@@ -1917,25 +1967,28 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
 
         let failed = status_check_element(&runtime, FAILED_ROW);
         let actor = status_check_element(&runtime, ACTOR_ROW);
-        let passed = status_check_element(&runtime, PASSED_ROW);
         assert_eq!(failed.label.as_deref(), Some("Jobs: Failed"));
         assert_eq!(
             actor.label.as_deref(),
             Some("Actor search: Background indexing")
         );
-        assert_eq!(passed.label.as_deref(), Some("Gateway: Ready"));
         let action = status_check_element(&runtime, FAILED_ACTION);
         assert_eq!(action.role, "button");
         assert_eq!(action.label.as_deref(), Some("View Jobs details"));
         assert!(action.target[0] > failed.target[0]);
-        assert_eq!(
-            action.target[0],
-            status_check_element(&runtime, "readiness-action-gateway").target[0]
-        );
         assert!(failed.target[1] < actor.target[1], "{kind:?}");
-        assert!(actor.target[1] < passed.target[1], "{kind:?}");
-        for key in ["readiness-icon-jobs", "readiness-icon-gateway"] {
-            assert!(status_check_element(&runtime, key).rect[2] > 0.0);
+        assert!(status_check_element(&runtime, "readiness-icon-jobs").rect[2] > 0.0);
+        if setup {
+            let passed = status_check_element(&runtime, PASSED_ROW);
+            assert_eq!(passed.label.as_deref(), Some("Gateway: Ready"));
+            assert!(actor.target[1] < passed.target[1], "{kind:?}");
+            assert_eq!(
+                action.target[0],
+                status_check_element(&runtime, "readiness-action-gateway").target[0]
+            );
+        } else {
+            assert!(runtime.find(PASSED_ROW).is_none());
+            assert!(runtime.find("workstation-health-next").is_some());
         }
         let unverified = status_check_element(&runtime, "readiness-unsynced-datastore");
         assert!(unverified
@@ -2024,7 +2077,117 @@ fn status_checks_share_the_compact_keyboard_disclosures_and_keep_the_blocker_vis
 }
 
 #[test]
-fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
+fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
+    use fleetworks_contracts::readiness::ReadinessCheck;
+    use fleetworks_contracts::readiness::ReadinessCheckId;
+    use fleetworks_contracts::readiness::ReadinessState;
+    use fleetworks_contracts::readiness::WorkstationReadiness;
+
+    const OBSERVED: &str = "2026-01-01T00:00:00Z";
+    const PREV: &str = "workstation-health-previous";
+    const NEXT: &str = "workstation-health-next";
+    const FIRST: &str = "workstation-health-page-1";
+    const SECOND: &str = "workstation-health-page-2";
+    const JOBS: &str = "readiness-trigger-jobs";
+    const CATALOG: &str = "readiness-trigger-actor_catalog";
+
+    let mut state = registered_fixture();
+    let checks = [
+        (ReadinessCheckId::Jobs, ReadinessState::NotReady),
+        (ReadinessCheckId::ActorSearch, ReadinessState::Running),
+        (ReadinessCheckId::Gateway, ReadinessState::Ready),
+        (ReadinessCheckId::Datastore, ReadinessState::Ready),
+        (ReadinessCheckId::Registration, ReadinessState::Ready),
+        (ReadinessCheckId::ActorCatalog, ReadinessState::Ready),
+    ]
+    .into_iter()
+    .map(|(id, status)| {
+        let mut check = ReadinessCheck::new(
+            id,
+            status,
+            "synthetic_check".into(),
+            "Current workstation observation.".into(),
+            OBSERVED.into(),
+        );
+        check.fresh_for_ms = 60_000;
+        check
+    })
+    .collect();
+    let context = state.registration.context.as_ref().unwrap();
+    let mut readiness =
+        WorkstationReadiness::new(context.deployment_id.clone(), OBSERVED.into(), checks);
+    readiness.registration = Some(RegistrationReceipt::new(
+        context.deployment_id.clone(),
+        context.workstation_id.clone(),
+        context.registration_id.clone(),
+        None,
+        context.registration_revision,
+    ));
+    state.complete_readiness(Ok(readiness));
+
+    let mut runtime = Runtime::new(state, app::view, (640.0, 480.0), Env::new(true, 1.0));
+    runtime.set_system_reduced_motion(true);
+    let mut frame = 0;
+    tick_status_checks(&mut runtime, &mut frame);
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find(JOBS).is_some());
+    assert!(runtime.find(CATALOG).is_none());
+    assert!(runtime.find("workstation-health-pagination").is_some());
+    let footer_x = |runtime: &Runtime<State>, key| status_check_element(runtime, key).rect[0];
+    assert!(footer_x(&runtime, PREV) < footer_x(&runtime, FIRST));
+    assert!(footer_x(&runtime, FIRST) < footer_x(&runtime, SECOND));
+    assert!(footer_x(&runtime, SECOND) < footer_x(&runtime, NEXT));
+
+    focus_status_check(&mut runtime, NEXT, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find(JOBS).is_none());
+    assert!(runtime.find(CATALOG).is_some());
+    focus_status_check(&mut runtime, PREV, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+    assert!(runtime.find(JOBS).is_some());
+
+    let dot = assert_status_check_fully_visible(&runtime, SECOND);
+    let [left, top, width, height] = dot.rect;
+    runtime.pointer_down(left + width / 2.0, top + height / 2.0);
+    runtime.pointer_up(left + width / 2.0, top + height / 2.0);
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find(CATALOG).is_some());
+    focus_status_check(&mut runtime, FIRST, &mut frame);
+    press_status_check(&mut runtime, &mut frame);
+
+    runtime.update(|state, tx| {
+        state.reveal_readiness_check(ReadinessCheckId::ActorCatalog, tx);
+    });
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find("readiness-details-actor_catalog").is_some());
+
+    runtime.set_viewport((1600.0, 900.0), 2.0);
+    tick_status_checks(&mut runtime, &mut frame);
+    tick_status_checks(&mut runtime, &mut frame);
+    let health = status_check_element(&runtime, "workstation-health-card");
+    let active = status_check_element(&runtime, "workstation-active-work");
+    let activity = status_check_element(&runtime, "workstation-activity");
+    assert!(health.rect[1] + health.rect[3] <= active.rect[1]);
+    assert_eq!(active.rect[1], activity.rect[1]);
+    assert!(active.rect[0] + active.rect[2] <= activity.rect[0]);
+    assert!(runtime.find(CATALOG).is_some());
+
+    runtime.update(|state, _| {
+        let Load::Ready(previous) = &state.readiness else {
+            panic!("expected the previous observation");
+        };
+        let mut next = previous.clone();
+        next.checks
+            .retain(|check| check.id == ReadinessCheckId::Jobs);
+        state.complete_readiness(Ok(next));
+    });
+    tick_status_checks(&mut runtime, &mut frame);
+    assert!(runtime.find(JOBS).is_some());
+    assert!(runtime.find("workstation-health-pagination").is_none());
+}
+
+#[test]
+fn desktop_status_health_cells_align_and_expose_the_granted_row_action() {
     use fleetworks_contracts::readiness::ReadinessAction;
     use fleetworks_contracts::readiness::ReadinessActionId;
     use fleetworks_contracts::readiness::ReadinessCheck;
@@ -2088,7 +2251,7 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     let mut runtime = Runtime::new(
         state,
         app::view,
-        (1280.0, 800.0),
+        (1600.0, 900.0),
         Env {
             system_dark: true,
             scale: 1.0,
@@ -2104,13 +2267,14 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
     let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
     let gateway_status = status_check_element(&runtime, "readiness-status-gateway");
     let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
-    let catalog_icon =
-        assert_status_check_fully_visible(&runtime, "readiness-service-icon-actor_catalog");
+    let mut previous_cell = None;
     for (check, status) in [
+        ("jobs", &jobs_status),
         ("actor_catalog", &catalog_status),
         ("gateway", &gateway_status),
-        ("jobs", &jobs_status),
     ] {
+        let cell = assert_status_check_fully_visible(&runtime, &format!("readiness-{check}"));
+        let [left, top, width, height] = cell.rect;
         let icon =
             assert_status_check_fully_visible(&runtime, &format!("readiness-service-icon-{check}"));
         let service = status_check_element(&runtime, &format!("readiness-trigger-{check}"));
@@ -2119,14 +2283,19 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
             .into_iter()
             .find(|element| element.text.is_some() && element.path.starts_with(&service.path))
             .expect("service name");
-        assert_eq!(icon.rect[0], catalog_icon.rect[0]);
+        if let Some((previous_left, previous_top, previous_width)) = previous_cell {
+            assert!(previous_left + previous_width <= left);
+            assert_eq!(previous_top, top);
+            assert_eq!(previous_width, width);
+        }
+        previous_cell = Some((left, top, width));
+        assert!(left < icon.rect[0]);
         assert!(icon.rect[0] + icon.rect[2] <= name.rect[0]);
-        assert!(name.rect[0] < status.rect[0]);
+        assert!(status.rect[1] >= service.rect[1] + service.rect[3]);
+        assert!(status.rect[0] >= left && status.rect[0] + status.rect[2] <= left + width);
+        assert!(status.rect[1] + status.rect[3] <= top + height);
         assert!(!icon.focusable);
     }
-    assert!(jobs_status.target[1] < catalog_status.target[1]);
-    assert_eq!(catalog_status.target[0], gateway_status.target[0]);
-    assert!(catalog_status.target[1] < gateway_status.target[1]);
     assert!(runtime.find("readiness-details-actor_catalog").is_none());
     let seed = status_check_element(&runtime, SEED);
     assert!(seed.focusable);
@@ -2160,10 +2329,12 @@ fn desktop_status_table_aligns_columns_and_exposes_the_granted_row_action() {
         state.complete_readiness(Ok(next));
     });
     tick_status_checks(&mut runtime, &mut frame);
+    tick_status_checks(&mut runtime, &mut frame);
     assert!(runtime.find("actor-seed-wizard-dialog").is_none());
-    let jobs_status = status_check_element(&runtime, "readiness-status-jobs");
-    let catalog_status = status_check_element(&runtime, "readiness-status-actor_catalog");
-    assert!(jobs_status.target[1] < catalog_status.target[1]);
+    let jobs_cell = assert_status_check_fully_visible(&runtime, "readiness-jobs");
+    let catalog_cell = assert_status_check_fully_visible(&runtime, "readiness-actor_catalog");
+    assert_eq!(jobs_cell.target[1], catalog_cell.target[1]);
+    assert!(jobs_cell.target[0] + jobs_cell.target[2] <= catalog_cell.target[0]);
     assert!(runtime.find(SEED).is_none());
     const CATALOG_ROW: &str = "readiness-trigger-actor_catalog";
     runtime.update(|_, tx| {

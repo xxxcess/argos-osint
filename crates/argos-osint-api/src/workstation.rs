@@ -47,6 +47,7 @@ use futures_util::future::join_all;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 use crate::ApiState;
 use crate::AuthenticatedPrincipal;
@@ -288,6 +289,7 @@ struct Observations {
     captured: Instant,
     at: String,
     checks: Vec<ReadinessCheck>,
+    catalog_record_count: Arc<OnceCell<Option<u64>>>,
     actor_seed_state: Option<String>,
     atlas_checkpoint: AtlasCheckpoint,
 }
@@ -643,6 +645,14 @@ fn search_observation(
         .iter()
         .map(|generation| generation.generation.clone())
         .collect();
+    if status.active.is_some()
+        && matches!(
+            state,
+            ReadinessState::Ready | ReadinessState::Running | ReadinessState::Degraded
+        )
+    {
+        observation.record_count = status.visible_documents;
+    }
     observation
 }
 
@@ -808,6 +818,7 @@ async fn collect(
         captured: Instant::now(),
         at,
         checks,
+        catalog_record_count: Arc::new(OnceCell::new()),
         actor_seed_state,
         atlas_checkpoint,
     }
@@ -1079,6 +1090,7 @@ pub(crate) async fn read_report(
     let observed_at = observations.at.clone();
     let atlas_checkpoint = observations.atlas_checkpoint.clone();
     let actor_seed_state = observations.actor_seed_state.clone();
+    let catalog_record_count = Arc::clone(&observations.catalog_record_count);
     drop(cache);
     let permitted = principal.permits(Permission::MaintainBackend);
     let context = context.filter(|context| {
@@ -1124,13 +1136,41 @@ pub(crate) async fn read_report(
             (snapshot.revision, keys)
         })
     });
-    let (config, atlas_worker) = tokio::join!(config, async {
-        if include_atlas {
-            atlas_worker_availability(state).await
-        } else {
-            None
+    // Catalog totals are optional diagnostics. Only readiness reports request the count,
+    // independently of the shared health snapshot used for Assistant evidence.
+    let catalog_count = async {
+        let catalog = checks.iter_mut().find(|check| {
+            check.id == ReadinessCheckId::ActorCatalog
+                && matches!(
+                    check.state,
+                    ReadinessState::Ready | ReadinessState::NotReady | ReadinessState::Running
+                )
+        });
+        if let Some(catalog) = catalog {
+            catalog.record_count = *catalog_record_count
+                .get_or_init(|| async {
+                    let repo = state.repo.clone();
+                    let status = crate::run_shielded_timeout(DEADLINE, async move {
+                        argos_osint_core::storage::actor_catalog::status(repo.db()).await
+                    })
+                    .await?
+                    .ok()?;
+                    u64::try_from(status.actors).ok()
+                })
+                .await;
         }
-    });
+    };
+    let (config, atlas_worker, ()) = tokio::join!(
+        config,
+        async {
+            if include_atlas {
+                atlas_worker_availability(state).await
+            } else {
+                None
+            }
+        },
+        catalog_count,
+    );
     let config = config.ok().and_then(Result::ok);
     let revision = config.as_ref().map(|(revision, _)| *revision);
     let authority = argos_osint_core::storage::connect_registry::RegistryAuthority::new(
@@ -1450,7 +1490,7 @@ mod tests {
 
     #[test]
     fn seeded_catalog_requires_matching_reader_visibility_before_search_is_ready() {
-        let status: ActorIndexStatus = serde_json::from_value(json!({
+        let mut status: ActorIndexStatus = serde_json::from_value(json!({
             "protocol":ACTOR_INDEX_PROTOCOL,"deployment_id":"fixture-deployment","source_epoch":"fixture-source",
             "schema_version":ACTOR_INDEX_SCHEMA,"analyzer_version":ACTOR_INDEX_ANALYZER,
             "tantivy_version":"0.27.0","index_format_version":1,
@@ -1474,7 +1514,11 @@ mod tests {
         let observe = |status: &ActorIndexStatus, source: &actor_search_outbox::Observation| {
             search_observation(status, source, "fixture-deployment", "2026-01-01T00:00:00Z")
         };
-        assert_eq!(observe(&status, &source).state, ReadinessState::Ready);
+        let legacy_reader = observe(&status, &source);
+        assert_eq!(legacy_reader.state, ReadinessState::Ready);
+        assert_eq!(legacy_reader.record_count, None);
+        status.visible_documents = Some(7);
+        assert_eq!(observe(&status, &source).record_count, Some(7));
         source.seed_complete = false;
         assert_eq!(observe(&status, &source).state, ReadinessState::Running);
         source.seed_complete = true;
@@ -1519,11 +1563,15 @@ mod tests {
         assert_eq!(stalled.reason_code, "index_rebuild_interrupted");
         source.rebuild_reason_code.clear();
         source.source_epoch = "old-source".into();
-        assert_eq!(observe(&status, &source).state, ReadinessState::Unavailable);
+        let different_source = observe(&status, &source);
+        assert_eq!(different_source.state, ReadinessState::Unavailable);
+        assert_eq!(different_source.record_count, None);
         source.source_epoch = "fixture-source".into();
         let mut absent = status;
         absent.active = None;
-        assert_eq!(observe(&absent, &source).state, ReadinessState::NotReady);
+        let missing_reader = observe(&absent, &source);
+        assert_eq!(missing_reader.state, ReadinessState::NotReady);
+        assert_eq!(missing_reader.record_count, None);
         source.blocked = true;
         source.rebuild_reason_code = "actor_index_correction_required".into();
         let correction_without_reader = observe(&absent, &source);

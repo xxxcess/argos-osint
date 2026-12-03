@@ -88,6 +88,8 @@ def inbox_qa_path(path):
 
 
 def inbox_qa_affected(scope):
+    if scope.get("components", "auto") != "auto" and not {"desktop", "local_backend"}.intersection(scope["scopes"]):
+        return False
     if not Path("tools/assistant-bert/Cargo.toml").is_file():
         return False
     if scope["full"]:

@@ -456,10 +456,13 @@ class VerificationPassTests(unittest.TestCase):
 
     def test_intel_web_dispatch_checks_only_the_app_and_its_image(self):
         scopes, images = planner.component_plan("intel-web", planner.ALL_SCOPES, planner.ALL_IMAGES)
-        standard = ci.verification("standard", {
-            "scope": {"scopes": scopes, "image_targets": images, "full": False},
-            "publish": False,
-        })
+        scope = {
+            "components": "intel-web", "scopes": scopes, "image_targets": images,
+            "full": False, "base": "", "head": "a" * 40,
+        }
+        with patch.object(ci.Path, "is_file", return_value=True):
+            inbox_qa = ci.inbox_qa_affected(scope)
+        standard = ci.verification("standard", {"scope": scope, "publish": False}, inbox_qa=inbox_qa)
         self.assertEqual({name for name in planner.ALL_SCOPES if standard[name]}, {"web", "images"})
         self.assertFalse(standard["desktop_linux"])
         self.assertFalse(standard["desktop_macos"])

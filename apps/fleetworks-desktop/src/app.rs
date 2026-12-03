@@ -1376,6 +1376,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_jobs(state, now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
+    changed |= state.poll_workstation_folder_size(now, tx);
     if state.page == Page::Workstation
         && !state.fixture
         && state.connected()

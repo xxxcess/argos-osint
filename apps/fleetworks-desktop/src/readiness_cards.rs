@@ -932,6 +932,42 @@ fn check_action(state: &State, row: &StatusCheckRow<'_>, expanded: bool, kit: &K
     }
 }
 
+fn check_measurement(
+    state: &State,
+    row: &StatusCheckRow<'_>,
+    layout: CheckLayout,
+) -> Option<String> {
+    if !matches!(layout, CheckLayout::Workstation { .. }) {
+        return None;
+    }
+    match row.check.id {
+        ReadinessCheckId::Datastore => state.workstation_folder_size(),
+        ReadinessCheckId::ActorCatalog | ReadinessCheckId::ActorSearch
+            if row.fresh
+                && matches!(
+                    row.check.state,
+                    ReadinessState::Ready
+                        | ReadinessState::NotReady
+                        | ReadinessState::Running
+                        | ReadinessState::Degraded
+                )
+                && state.permission(Permission::ReadBackend)
+                && startup_checks::scoped_readiness(state).is_some() =>
+        {
+            row.check.record_count.map(|count| {
+                let kind = if row.check.id == ReadinessCheckId::ActorSearch {
+                    "indexed"
+                } else {
+                    "actor"
+                };
+                let unit = if count == 1 { "record" } else { "records" };
+                format!("{count} {kind} {unit}")
+            })
+        }
+        _ => None,
+    }
+}
+
 fn check_row(
     state: &State,
     row: StatusCheckRow<'_>,
@@ -949,10 +985,32 @@ fn check_row(
     let observed = !check.observed_at.is_empty() || !check.reason_code.is_empty();
     let stale_reason = (!row.fresh)
         .then(|| format!("{name} observation unsynced. Open details for the last observation."));
-    let label = format!("{name}: {}", status.label());
+    let mut label = format!("{name}: {}", status.label());
+    let service_text = if let Some(measurement) = check_measurement(state, &row, layout) {
+        let _ = write!(label, " · ");
+        if id == ReadinessCheckId::Datastore {
+            let _ = write!(label, "Selected folder size ");
+        }
+        let _ = write!(label, "{measurement}");
+        rune::col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(disclosure_text(name, kit))
+            .child(
+                rune::text(measurement)
+                    .key(format!("readiness-measurement-{check_id}"))
+                    .font(kit.ty.text_xsmall)
+                    .color(kit.c.text_muted)
+                    .wrap()
+                    .a11y_hidden(),
+            )
+    } else {
+        disclosure_text(name, kit)
+    };
     let mut service = disclosure_trigger(check_trigger_key(id), label, expanded, kit)
         .child(service_icon(check_id, check_icon(id), kit))
-        .child(disclosure_text(name, kit))
+        .child(service_text)
         .child(chevron(expanded, kit))
         .on_press(move |state: &mut State| toggle_details(state, id));
     if let Some(description) = &stale_reason {
@@ -1533,6 +1591,83 @@ mod tests {
             connect_health(&state),
             ("Workstation ready", StatusTone::Ok)
         );
+    }
+
+    #[test]
+    fn health_cards_show_actor_counts_only_for_current_authorized_observations() {
+        const CATALOG: &str = "readiness-measurement-actor_catalog";
+        const SEARCH: &str = "readiness-measurement-actor_search";
+        let mut catalog = ReadinessCheck::new(
+            ReadinessCheckId::ActorCatalog,
+            ReadinessState::Ready,
+            "database_seeded".into(),
+            String::new(),
+            OBSERVED.into(),
+        );
+        catalog.record_count = Some(12);
+        let mut search = ReadinessCheck::new(
+            ReadinessCheckId::ActorSearch,
+            ReadinessState::Running,
+            "index_catching_up".into(),
+            String::new(),
+            OBSERVED.into(),
+        );
+        search.record_count = Some(0);
+        let mut state = state_with_checks(vec![catalog, search]);
+        state.workstation_status_checks_open = true;
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.set_system_reduced_motion(true);
+        runtime.frame(0.0);
+
+        assert!(runtime.find(CATALOG).is_some());
+        assert!(runtime.find(SEARCH).is_some());
+        for (id, measurement) in [
+            (ReadinessCheckId::ActorCatalog, "12 actor records"),
+            (ReadinessCheckId::ActorSearch, "0 indexed records"),
+        ] {
+            let key = check_trigger_key(id);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key.as_str())
+                    && element
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.ends_with(measurement))
+            }));
+        }
+
+        runtime.update(|state, _| {
+            let Load::Ready(readiness) = &mut state.readiness else {
+                panic!("expected workstation readiness");
+            };
+            readiness.checks[1].record_count = None;
+        });
+        runtime.frame(0.05);
+        assert!(runtime.find(CATALOG).is_some());
+        assert!(runtime.find(SEARCH).is_none());
+
+        runtime.update(|state, _| state.readiness_received_at = None);
+        runtime.frame(0.05);
+        assert!(runtime.find(CATALOG).is_none());
+        assert!(runtime.find("readiness-unsynced-actor_catalog").is_some());
+
+        runtime.update(|state, _| {
+            state.readiness_received_at = Some(state.clock);
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .expect("registered capabilities")
+                .permissions
+                .retain(|permission| *permission != Permission::ReadBackend);
+        });
+        runtime.frame(0.05);
+        assert!(runtime.find("readiness-trigger-actor_catalog").is_some());
+        assert!(runtime.find(CATALOG).is_none());
     }
 
     #[test]

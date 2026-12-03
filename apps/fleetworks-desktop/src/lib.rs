@@ -55,6 +55,7 @@ mod workspace_lifecycle;
 pub mod workspaces;
 mod workstation_activity;
 pub mod workstation_dashboard;
+mod workstation_folder_size;
 mod workstation_settings;
 mod workstation_status;
 

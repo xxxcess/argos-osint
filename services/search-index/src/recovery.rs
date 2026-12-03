@@ -198,6 +198,7 @@ impl Engine {
             tantivy_version: "0.27.0".into(),
             index_format_version: tantivy::INDEX_FORMAT_VERSION,
             active: None,
+            visible_documents: None,
             rebuilding: None,
             retained_generations: evidence
                 .as_ref()

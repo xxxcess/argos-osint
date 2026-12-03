@@ -51,6 +51,7 @@ const ACTIVITY_MIN_HEIGHT: f32 = 220.0;
 pub(crate) struct WorkstationStatus {
     scroll: Rc<Cell<f32>>,
     pub(crate) health_anchor: Option<HealthCard>,
+    pub(crate) folder_size: crate::workstation_folder_size::FolderSize,
     pub(crate) active_jobs: JobsQueryState,
     pub(crate) next_read_at: f64,
     failed_reads: u8,

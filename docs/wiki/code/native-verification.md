@@ -86,6 +86,10 @@ Use the writing scene at a wide size to exercise the 400-point chat popout.
 phase. Check that Health spans the content with a small gap above it. Active
 work and Activity share the row below it when both panels fit and stack at
 compact widths. Activity shows local AM/PM time above a short elapsed label.
+Verify the initial five Activity records, paging at the bottom of the feed,
+and search across records that have yet to appear.
+Check the selected Embedded datastore folder size, the actor catalog total,
+and the indexed record count on the Health cards when those samples are available.
 Exercise the Health chevrons and page dots and check the fixed bottom controls.
 Compare the question, execution block, recovery actions, and pinned composer
 within the measured transcript viewport.

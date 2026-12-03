@@ -510,6 +510,17 @@ impl Engine {
         } else {
             "indexing"
         };
+        let active = state.active.view();
+        let visible_documents = self
+            .serving
+            .try_read()
+            .ok()
+            .filter(|snapshot| {
+                snapshot.metadata.generation == active.generation
+                    && snapshot.metadata.checkpoint == active.visible_checkpoint
+                    && snapshot.metadata.writer_epoch == active.writer_epoch
+            })
+            .map(|snapshot| snapshot.searcher.num_docs());
         Ok(ActorIndexStatus {
             protocol: ACTOR_INDEX_PROTOCOL,
             deployment_id: self.config.deployment_id.clone(),
@@ -518,7 +529,8 @@ impl Engine {
             analyzer_version: ACTOR_INDEX_ANALYZER,
             tantivy_version: "0.27.0".into(),
             index_format_version: tantivy::INDEX_FORMAT_VERSION,
-            active: Some(state.active.view()),
+            active: Some(active),
+            visible_documents,
             rebuilding: state.pending.as_ref().map(Generation::view),
             retained_generations: state.manifest.retained.len(),
             retained_generation_ids: state.manifest.retained.clone(),

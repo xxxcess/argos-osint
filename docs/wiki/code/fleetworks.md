@@ -12,11 +12,11 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 ## Follow workstation activity
 
-**Health** groups the current status check cards into pages. Use the chevrons or page dots to reach more checks. On wide Status views, Active work and Activity sit side by side below Health. Narrow views stack all three sections.
+**Health** groups the current status check cards into pages. Use the chevrons or page dots to reach more checks. The Datastore card shows the selected Embedded folder's measured size. Actor catalog shows the total record count, and Actor search shows the records indexed in the serving generation. On wide Status views, Active work and Activity sit side by side below Health. Narrow views stack all three sections.
 
 **Active work** previews up to six authorized active jobs through its own workstation-scoped query. It keeps the Jobs page's filters and selection independent. Use **View jobs** for the full Jobs page or open a preview row for its existing detail and logs.
 
-**Activity** shows local observations of connection, health, job, and Assistant lifecycle changes. Each row shows the local time with AM or PM and a short elapsed label beneath it. Use the filters and search to find events, then expand a row for context. The Tools filter selects tool jobs from the same feed. Scroll away from the latest events to keep your reading position and select **Return to live** to catch up. Opening these rows leaves Inbox unread counts alone. A scope change clears prior observations.
+**Activity** shows local observations of connection, health, job, and Assistant lifecycle changes. Each row shows the local time with AM or PM and a short elapsed label beneath it. Activity starts with five matching records and loads five more as you scroll to the bottom. Use the filters and search to find retained events, then expand a row for context. The Tools filter selects tool jobs from the same feed. Scroll away from the latest events to keep your reading position and select **Return to live** to catch up. Opening these rows leaves Inbox unread counts alone. A scope change clears prior observations.
 
 ## Build and connect the native app
 

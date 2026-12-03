@@ -148,7 +148,23 @@ pub fn embedded_status_checks(state: &mut State) {
 
 pub fn workstation_health_pages(state: &mut State) {
     embedded_status_checks(state);
+    state.fixture_workstation_folder_bytes(3 * 1024 * 1024 * 1024);
     if let Load::Ready(readiness) = &mut state.readiness {
+        for probe in &mut readiness.checks {
+            match probe.id {
+                ReadinessCheckId::ActorCatalog => {
+                    *probe = check(
+                        ReadinessCheckId::ActorCatalog,
+                        ReadinessState::Ready,
+                        "catalog_observed",
+                        "The actor catalog contains seeded records.",
+                    );
+                    probe.record_count = Some(2_000);
+                }
+                ReadinessCheckId::ActorSearch => probe.record_count = Some(1_248),
+                _ => {}
+            }
+        }
         readiness.checks.extend([
             check(
                 ReadinessCheckId::Datastore,

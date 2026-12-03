@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" role="img" aria-labelledby="native-workstation-layout-title native-workstation-layout-desc">
 <title id="native-workstation-layout-title">Native workstation shell and settings composition</title>
-<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. A small gap separates the header from Health. Active work and Activity share the row under Health when the Status content has room and stack when it narrows. Health pages through the current service checks with chevrons and page dots. Active work previews authorized jobs and opens their details. Activity holds searchable transitions and maintains its scroll position as events arrive. The Workstation avatar stays fixed at the bottom left. In Embedded mode, Workstation opens Choose folder upward. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. After selecting a folder, the separate Connect avatar stays fixed at the bottom right. It shows overall health and opens the Embedded power action above an up chevron. Opening either group closes the other. Escape closes the open group and restores focus to its avatar. In the view shown, Connect is open to Stop Embedded and Workstation is collapsed. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
+<desc id="native-workstation-layout-desc">The toolbar holds navigation, telemetry and the Inbox bell. The brand avatar opens Workstation Status from the rail. A small gap separates the header from Health. Active work and Activity share the row under Health when the Status content has room and stack when it narrows. Health pages through its service checks and shows the selected datastore size, the catalog record total, and the indexed record count. Active work previews authorized jobs and opens their details. Activity shows five matching transitions at first, adds five at the bottom, and maintains its scroll position as events arrive. The Workstation avatar stays fixed at the bottom left. In Embedded mode, Workstation opens Choose folder upward. While connected, the Distributed cloud avatar is above Choose folder and Seed actors appears below it when the catalog needs data. After selecting a folder, the separate Connect avatar stays fixed at the bottom right. It shows overall health and opens the Embedded power action above an up chevron. Opening either group closes the other. Escape closes the open group and restores focus to its avatar. In the view shown, Connect is open to Stop Embedded and Workstation is collapsed. The Backend section in Settings General shows connection and runtime details. Operations pages can show a read-only context rail on wide windows. The optional Assistant can dock there with a pinned context, history and composer. The Inbox popover opens below the toolbar bell and preserves the selected destination and Assistant. Jobs and Logs opens the selected job in a separate log view. Workstation Settings opens a centered category and content dialog. Narrow windows hide the right panel while keeping the same controls.</desc>
 <style>text{font-family:Geist,Arial,sans-serif;fill:#242424}.zone{font-size:13px;letter-spacing:1.2px;fill:#666}.label{font-size:20px;font-weight:600}.note{font-size:15px;fill:#444}.small{font-size:13px;fill:#666}.node{fill:#fff;stroke:#aaa;stroke-width:1}.focus{fill:#fff4ee;stroke:#eb6c36;stroke-width:2}.lane{fill:#fafafa;stroke:#ddd;stroke-width:1}.pill{fill:#f4f4f4;stroke:#ccc;stroke-width:1}</style>
 <rect width="1200" height="720" fill="#fff"/>
 <rect x="32" y="38" width="1136" height="624" rx="6" fill="#fff" stroke="#777"/>
@@ -26,13 +26,13 @@
 <path d="M 892 175 L 898 181 L 904 175" fill="none" stroke="#555" stroke-width="2"/>
 <rect x="296" y="216" width="196" height="62" rx="5" class="node"/>
 <text x="307" y="242" class="note">Actor search</text>
-<text x="307" y="264" class="small">Checking</text>
+<text x="307" y="264" class="small">Checking · 1,248 indexed</text>
 <rect x="504" y="216" width="196" height="62" rx="5" class="node"/>
 <text x="515" y="242" class="note">Actor catalog</text>
-<text x="515" y="264" class="small">Ready</text>
+<text x="515" y="264" class="small">Ready · 2,000 records</text>
 <rect x="712" y="216" width="196" height="62" rx="5" class="node"/>
-<text x="723" y="242" class="note">Gateway</text>
-<text x="723" y="264" class="small">Ready</text>
+<text x="723" y="242" class="note">Datastore</text>
+<text x="723" y="264" class="small">Ready · 3.0 GiB</text>
 <path d="M 576 293 l-5 5 5 5 M 629 293 l5 5 -5 5" fill="none" stroke="#666" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="595" cy="298" r="3.5" fill="#a14b24"/>
 <circle cx="609" cy="298" r="3.5" fill="#bbb"/>
@@ -47,16 +47,22 @@
 <text x="559" y="362" class="label">Activity</text>
 <text x="902" y="361" class="small" text-anchor="end">Search activity</text>
 <text x="559" y="389" class="small">All · Health · Jobs · Assistant · Tools</text>
-<path d="M559 403H902 M559 438H902 M559 473H902" stroke="#ddd"/>
-<text x="559" y="419" class="small">12:32 PM</text>
-<text x="559" y="434" class="small">2m ago</text>
-<text x="640" y="426" class="small">Actor search checking</text>
-<text x="559" y="454" class="small">12:31 PM</text>
-<text x="559" y="469" class="small">3m ago</text>
-<text x="640" y="461" class="small">Actor seed queued</text>
-<text x="559" y="489" class="small">12:30 PM</text>
-<text x="559" y="504" class="small">4m ago</text>
-<text x="640" y="496" class="small">Gateway ready</text>
+<path d="M559 396H902 M559 421H902 M559 445H902 M559 469H902 M559 493H902" stroke="#ddd"/>
+<text x="559" y="407" class="small">12:32 PM</text>
+<text x="559" y="419" class="small">2m ago</text>
+<text x="640" y="413" class="small">Actor search checking</text>
+<text x="559" y="431" class="small">12:31 PM</text>
+<text x="559" y="443" class="small">3m ago</text>
+<text x="640" y="437" class="small">Actor seed queued</text>
+<text x="559" y="455" class="small">12:30 PM</text>
+<text x="559" y="467" class="small">4m ago</text>
+<text x="640" y="461" class="small">Gateway ready</text>
+<text x="559" y="479" class="small">12:29 PM</text>
+<text x="559" y="491" class="small">5m ago</text>
+<text x="640" y="485" class="small">Tool check completed</text>
+<text x="559" y="503" class="small">12:28 PM</text>
+<text x="559" y="515" class="small">6m ago</text>
+<text x="640" y="509" class="small">Actor catalog ready</text>
 <text x="282" y="542" class="small">Workstation opens Choose folder upward</text>
 <text x="282" y="561" class="small">and shows available cloud and seed actions.</text>
 <circle cx="304" cy="624" r="19" fill="#f3faff" stroke="#6692b4"/>

@@ -83,6 +83,42 @@ class MacOSPreviewTests(unittest.TestCase):
             self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40), head)
             api.assert_called_once_with("repos/owner/repo/pulls/82")
 
+    def test_preview_accepts_the_pr_head_after_merge_and_supplements_still_require_open(self):
+        head = "a" * 40
+        pr = {
+            "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+            "head": {"sha": head, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "nightly", "repo": {"full_name": "owner/repo"}, "sha": "d" * 40},
+        }
+        with patch.object(ci, "github_json", return_value=pr) as api:
+            self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40), head)
+            api.assert_called_once_with("repos/owner/repo/pulls/82")
+            with self.assertRaisesRegex(ValueError, "open same-repository nightly PR"):
+                ci.supplemental_base("owner/repo", "refs/heads/launcher", "82", head)
+
+    def test_merged_preview_requires_confirmed_merge_and_matching_pr_identity(self):
+        head = "a" * 40
+        pr = {
+            "state": "closed", "merged": True, "merge_commit_sha": "c" * 40,
+            "head": {"sha": head, "repo": {"full_name": "owner/repo"}},
+            "base": {"ref": "nightly", "repo": {"full_name": "owner/repo"}},
+        }
+        for change in (
+            {"state": "unknown"},
+            {"merged": False},
+            {"merged": "true"},
+            {"merge_commit_sha": None},
+            {"merge_commit_sha": "0" * 40},
+            {"merge_commit_sha": "truncated"},
+            {"head": {**pr["head"], "sha": "b" * 40}},
+            {"head": {**pr["head"], "repo": {"full_name": "fork/repo"}}},
+            {"base": {**pr["base"], "ref": "main"}},
+            {"base": {**pr["base"], "repo": {"full_name": "other/repo"}}},
+        ):
+            with self.subTest(change=change), patch.object(ci, "github_json", return_value={**pr, **change}):
+                with self.assertRaisesRegex(ValueError, "current head"):
+                    ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
+
     def test_preview_rejects_stale_forked_closed_and_non_nightly_prs(self):
         head = "a" * 40
         for state, current, repo, base in (

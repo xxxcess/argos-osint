@@ -321,28 +321,36 @@ def promote(repository, branch, number, head, revision, standard_base, component
 
 
 def macos_preview(repository, branch, number, head, revision):
-    """Pin a branch or an open same-repository nightly PR without reading CI status."""
+    """Pin a branch or the exact head of an open or merged same-repository nightly PR."""
     if not branch.startswith("refs/heads/") or not exact_revision(head):
         raise ValueError("Early macOS packages require a branch dispatch and an exact head SHA")
     if not number:
         if head != revision:
             raise ValueError("Without a PR number, dispatch the candidate branch at its exact head")
         return head
-    nightly_pull_request(repository, number, head)
+    nightly_pull_request(repository, number, head, allow_merged=True)
     return head
 
 
-def nightly_pull_request(repository, number, head):
+def nightly_pull_request(repository, number, head, *, allow_merged=False):
     if not re.fullmatch(r"[1-9][0-9]{0,8}", number):
         raise ValueError("A valid pull request number is required")
     pr = github_json(f"repos/{repository}/pulls/{number}")
+    merged = (
+        allow_merged
+        and pr["state"] == "closed"
+        and pr.get("merged") is True
+        and exact_revision(pr.get("merge_commit_sha"))
+        and (pr["base"].get("repo") or {}).get("full_name") == repository
+    )
     if (
-        pr["state"] != "open"
+        (pr["state"] != "open" and not merged)
         or (pr["head"].get("repo") or {}).get("full_name") != repository
         or pr["head"]["sha"] != head
         or pr["base"]["ref"] != "nightly"
     ):
-        raise ValueError("Use the current head of an open same-repository nightly PR")
+        state = "open or merged" if allow_merged else "open"
+        raise ValueError(f"Use the current head of an {state} same-repository nightly PR")
     return pr
 
 

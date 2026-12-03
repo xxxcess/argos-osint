@@ -115,7 +115,7 @@ Typed passed support/contradiction receipts identify exact retained passages and
 
 The following measurements describe the earlier 2026-10-11 implementation, rather than validation of the current policy.
 
-The final locked feature lanes passed formatting, strict Clippy and workspace tests with `ARGOS_EMBED` unset: 188 binary tests in each lane, 739 core tests with NLP disabled, 744 with NLP enabled, and three search fixtures in each. Each lane has nine ignored tests. Scoped visual review inspected 44 current Intel confidence/lifecycle captures and nine Brain captures. Existing map/icon font fallback and live terminal/provider behavior remain outside that visual certification.
+The final locked feature lanes passed formatting, strict Clippy and workspace tests with `ARGOS_EMBED` unset, with NLP both disabled and enabled. Scoped visual review covered the Intel confidence/lifecycle and Brain captures. Existing map/icon font fallback and live terminal/provider behavior remain outside that visual certification.
 
 Historical pre-SurrealDB verification: the separate default-feature vector lane passed both cached MiniLM tests: paraphrase ranking and LanceDB/Store retrieval of the expected memory ID. The restored LanceDB-only Atlas publication rollback/retry fixture also passed; its missing test imports/helper alias were repaired without changing production behavior.
 

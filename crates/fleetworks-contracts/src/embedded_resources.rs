@@ -11,6 +11,10 @@ pub const MAX_PREFERENCES_BYTES: u64 = 1024;
 const MIB: u64 = 1024 * 1024;
 const DISK_SAFETY_RESERVE: u64 = 256 * MIB;
 const MIN_INDEX_WRITER_MEMORY: u64 = 32 * MIB;
+/// Headroom kept even when the start-up reading saw no free memory, so the
+/// index writer and a small bulk step still fit. The OS still enforces memory.
+const MIN_MEMORY_HEADROOM: u64 = MIN_INDEX_WRITER_MEMORY + 32 * MIB;
+const MAX_MEMORY_RESUME_GAP_FLOOR: u64 = 16 * MIB;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResourcePreset {
@@ -92,6 +96,9 @@ pub fn read_preferences(
 }
 
 /// One allocation for each start of the companion, measured on the host that runs it.
+///
+/// The companion measures again while running only when the start-up reading
+/// was degraded (no free memory or raised memory pressure).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResourceAllocation {
     pub cpu_threads: usize,
@@ -110,10 +117,16 @@ impl ResourceAllocation {
         logical_cpus: usize,
         resident_bytes: u64,
         available_memory_bytes: u64,
+        total_memory_bytes: u64,
         available_disk_bytes: u64,
     ) -> Self {
         let cpu_threads = (preferences.cpu.share(logical_cpus as u64) as usize).max(1);
-        let memory_headroom_bytes = preferences.memory.share(available_memory_bytes);
+        // A starved reading must not leave the companion without a working
+        // budget until its next start.
+        let memory_headroom_bytes = preferences
+            .memory
+            .share(available_memory_bytes)
+            .max(MIN_MEMORY_HEADROOM.min(total_memory_bytes));
         let disk_budget_bytes = preferences
             .disk
             .share(available_disk_bytes)
@@ -146,8 +159,12 @@ impl ResourceAllocation {
             256 * MIB,
         );
         let memory_pause_bytes = self.memory_budget_bytes.max(writer_memory_bytes + 1);
+        // Keep a real gap between pause and resume so small headroom cannot flap.
+        let resume_gap = (self.memory_headroom_bytes / 8)
+            .max(MAX_MEMORY_RESUME_GAP_FLOOR.min(self.memory_headroom_bytes / 2))
+            .clamp(1, 64 * MIB);
         let memory_resume_bytes = memory_pause_bytes
-            .saturating_sub((self.memory_headroom_bytes / 8).clamp(1, 64 * MIB))
+            .saturating_sub(resume_gap)
             .max(writer_memory_bytes);
         let disk_resume_bytes = self
             .disk_reserve_bytes
@@ -172,8 +189,14 @@ mod tests {
     fn independent_presets_scale_available_resources() {
         let preferences: EmbeddedResourcePreferences =
             serde_json::from_str(r#"{"cpu":"80","memory":"60","disk":"40"}"#).unwrap();
-        let allocation =
-            ResourceAllocation::from_available(preferences, 10, 320 * MIB, 1000 * MIB, 2000 * MIB);
+        let allocation = ResourceAllocation::from_available(
+            preferences,
+            10,
+            320 * MIB,
+            1000 * MIB,
+            8192 * MIB,
+            2000 * MIB,
+        );
         assert_eq!(allocation.cpu_threads, 8);
         assert_eq!(allocation.memory_budget_bytes, 920 * MIB);
         assert_eq!(allocation.disk_budget_bytes, 800 * MIB);
@@ -192,6 +215,7 @@ mod tests {
             1,
             0,
             0,
+            0,
             200 * MIB,
         );
         assert_eq!(allocation.cpu_threads, 1);
@@ -200,5 +224,40 @@ mod tests {
         let limits = allocation.actor_index_limits();
         assert_eq!(limits.writer_threads, 1);
         assert!(limits.validate().is_ok());
+    }
+
+    #[test]
+    fn a_starved_startup_reading_keeps_a_floor_and_a_resume_gap() {
+        // The incident host measured no available memory at companion start.
+        let allocation = ResourceAllocation::from_available(
+            EmbeddedResourcePreferences::default(),
+            8,
+            60 * MIB,
+            0,
+            16 * 1024 * MIB,
+            4096 * MIB,
+        );
+        assert!(allocation.memory_headroom_bytes >= 64 * MIB);
+        assert_eq!(
+            allocation.memory_budget_bytes,
+            60 * MIB + allocation.memory_headroom_bytes
+        );
+        let limits = allocation.actor_index_limits();
+        assert!(limits.memory_resume_bytes <= limits.memory_pause_bytes - 16 * MIB);
+        assert!(limits.validate().is_ok());
+    }
+
+    #[test]
+    fn the_headroom_floor_never_exceeds_host_memory() {
+        let allocation = ResourceAllocation::from_available(
+            EmbeddedResourcePreferences::default(),
+            1,
+            0,
+            0,
+            48 * MIB,
+            1024 * MIB,
+        );
+        assert_eq!(allocation.memory_headroom_bytes, 48 * MIB);
+        assert!(allocation.actor_index_limits().validate().is_ok());
     }
 }

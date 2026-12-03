@@ -155,6 +155,7 @@ mod embedded {
     use fleetworks_contracts::context::Permission;
     use fleetworks_contracts::context::RegisteredContext;
     use fleetworks_contracts::embedded_resources::read_preferences;
+    use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
     use fleetworks_contracts::embedded_resources::ResourceAllocation;
     use fleetworks_contracts::ipc::read_frame;
     use fleetworks_contracts::ipc::write_frame;
@@ -198,6 +199,7 @@ mod embedded {
     const NATIVE_QUEUE_NAME: &str = "fleetworks.native";
     const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
     const SHUTDOWN_IO_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+    const REMEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Advisory exclusive lock held for the lifetime of the local IPC backend.
     struct StateDirLock {
@@ -229,7 +231,14 @@ mod embedded {
         context: Option<PathBuf>,
     }
 
-    fn allocate_resources(root: &Path) -> ResourceAllocation {
+    /// The start-up allocation, and what re-measuring it needs.
+    struct StartupResources {
+        allocation: ResourceAllocation,
+        preferences: EmbeddedResourcePreferences,
+        degraded: bool,
+    }
+
+    fn allocate_resources(root: &Path) -> StartupResources {
         let preferences = read_preferences(root).unwrap_or_else(|error| {
             tracing::warn!(
                 code = "embedded_resource_preferences_unavailable",
@@ -238,21 +247,116 @@ mod embedded {
             );
             Default::default()
         });
-        let resources = ResourceAllocation::from_available(
+        let memory = hardware::memory_reading();
+        let allocation = ResourceAllocation::from_available(
             preferences,
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
             hardware::process_resident_bytes().unwrap_or(0),
-            hardware::available_memory_bytes(),
+            memory.available_bytes,
+            memory.total_bytes,
             hardware::filesystem_available_bytes(root).unwrap_or(0),
         );
         tracing::info!(
             code = "embedded_resource_allocation",
-            cpu_workers = resources.cpu_threads,
-            memory_headroom_bytes = resources.memory_headroom_bytes,
-            disk_budget_bytes = resources.disk_budget_bytes,
+            cpu_workers = allocation.cpu_threads,
+            memory_headroom_bytes = allocation.memory_headroom_bytes,
+            disk_budget_bytes = allocation.disk_budget_bytes,
+            memory_reading_degraded = memory.degraded,
             "Provisioned Embedded bulk work"
         );
-        resources
+        StartupResources {
+            allocation,
+            preferences,
+            degraded: memory.degraded,
+        }
+    }
+
+    /// A larger memory budget from a normal reading after a degraded start.
+    /// CPU and disk keep their start-up values; they apply on the next start.
+    fn raised_memory(
+        startup: ResourceAllocation,
+        preferences: EmbeddedResourcePreferences,
+        resident_bytes: u64,
+        memory: hardware::MemoryReading,
+    ) -> Option<ResourceAllocation> {
+        if memory.degraded {
+            return None;
+        }
+        let fresh = ResourceAllocation::from_available(
+            preferences,
+            1,
+            resident_bytes,
+            memory.available_bytes,
+            memory.total_bytes,
+            0,
+        );
+        (fresh.memory_budget_bytes > startup.memory_budget_bytes).then_some(ResourceAllocation {
+            memory_budget_bytes: fresh.memory_budget_bytes,
+            memory_headroom_bytes: fresh.memory_headroom_bytes,
+            ..startup
+        })
+    }
+
+    /// Owners of the memory lines to raise once a degraded start-up reading recovers.
+    struct DegradedStartup {
+        allocation: ResourceAllocation,
+        preferences: EmbeddedResourcePreferences,
+        meter: Arc<Meter>,
+        store: DatasetStore,
+    }
+
+    impl DegradedStartup {
+        /// Measure again until the host reports normal memory, then raise the
+        /// shared memory budget at most once.
+        async fn run(self) {
+            let mut interval = tokio::time::interval(REMEASURE_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Ok((memory, resident)) = tokio::task::spawn_blocking(|| {
+                    (
+                        hardware::memory_reading(),
+                        hardware::process_resident_bytes(),
+                    )
+                })
+                .await
+                else {
+                    return;
+                };
+                if memory.degraded {
+                    continue;
+                }
+                let Some(raised) = raised_memory(
+                    self.allocation,
+                    self.preferences,
+                    resident.unwrap_or(0),
+                    memory,
+                ) else {
+                    return;
+                };
+                let limits = raised.actor_index_limits();
+                if let Err(error) = self
+                    .meter
+                    .raise_memory_lines(limits.memory_pause_bytes, limits.memory_resume_bytes)
+                {
+                    tracing::warn!(
+                        code = "embedded_resource_reallocation_failed",
+                        error = %error,
+                        "Kept the start-up Embedded memory budget"
+                    );
+                    return;
+                }
+                self.store.raise_embedded_memory(raised);
+                tracing::info!(
+                    code = "embedded_resource_reallocation",
+                    memory_headroom_bytes = raised.memory_headroom_bytes,
+                    memory_budget_bytes = raised.memory_budget_bytes,
+                    "Re-measured Embedded memory after a degraded start-up reading"
+                );
+                return;
+            }
+        }
     }
 
     pub(super) async fn run_embedded(
@@ -280,6 +384,7 @@ mod embedded {
         repo: Repository,
         state_root: PathBuf,
         worker_config: Option<LocalWorkerConfig>,
+        degraded_startup: Option<DegradedStartup>,
         qa_broker: Client,
         model_admission: Arc<tokio::sync::Mutex<()>>,
         context_journal: Option<(Arc<workstation_context::Journal>, Arc<context::Observer>)>,
@@ -339,11 +444,12 @@ mod embedded {
             })
             .await??;
 
-            let resources = tokio::task::spawn_blocking({
+            let startup = tokio::task::spawn_blocking({
                 let root = layout.root.clone();
                 move || allocate_resources(&root)
             })
             .await?;
+            let resources = startup.allocation;
             let limits = resources.actor_index_limits();
             let meter = Arc::new(
                 Meter::new(layout.search.clone(), limits.clone())?.with_unused_memory_reclaim(),
@@ -366,7 +472,7 @@ mod embedded {
                     Arc::clone(&engine_slot),
                     "actor_index_unavailable",
                 )?
-                .with_meter(meter),
+                .with_meter(Arc::clone(&meter)),
             );
 
             let dataset_store = tokio::task::spawn_blocking({
@@ -376,6 +482,12 @@ mod embedded {
                 }
             })
             .await??;
+            let degraded_startup = startup.degraded.then(|| DegradedStartup {
+                allocation: resources,
+                preferences: startup.preferences,
+                meter,
+                store: dataset_store.clone(),
+            });
             let activation = tokio::task::spawn_blocking({
                 let root = layout.root.clone();
                 move || ActivationArtifacts::new(root)
@@ -471,6 +583,7 @@ mod embedded {
                 repo,
                 state_root: layout.root,
                 worker_config: Some(worker_config),
+                degraded_startup,
                 qa_broker,
                 model_admission,
                 context_journal,
@@ -499,6 +612,10 @@ mod embedded {
             let model =
                 crate::qa_worker::QaWorkerSupervisor::embedded_for_state(self.state_root.clone())
                     .with_model_admission(Arc::clone(&self.model_admission));
+            let remeasure = self
+                .degraded_startup
+                .take()
+                .map(|startup| tokio::spawn(startup.run()));
             let health_stop = argos_osint_api::inbox_qa::CancellationToken::new();
             let health_refresh = tokio::spawn({
                 let gateway = self.gateway.clone();
@@ -529,6 +646,9 @@ mod embedded {
             )
             .await;
             report_shutdown_phase("ipc_drained");
+            if let Some(remeasure) = remeasure {
+                remeasure.abort();
+            }
             health_stop.cancel();
             let _ = health_refresh.await;
             report_shutdown_phase("health_stopped");
@@ -1234,6 +1354,48 @@ mod embedded {
             );
             fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(read_preferences(&layout.root).is_err());
+        }
+
+        #[test]
+        fn degraded_startup_memory_rises_once_the_reading_is_normal() {
+            const MIB: u64 = 1024 * 1024;
+            let preferences = EmbeddedResourcePreferences::default();
+            let startup = ResourceAllocation::from_available(
+                preferences,
+                4,
+                60 * MIB,
+                0,
+                16384 * MIB,
+                4096 * MIB,
+            );
+            let still_degraded = hardware::MemoryReading {
+                available_bytes: 4096 * MIB,
+                total_bytes: 16384 * MIB,
+                degraded: true,
+            };
+            assert_eq!(
+                raised_memory(startup, preferences, 90 * MIB, still_degraded),
+                None
+            );
+            let normal = hardware::MemoryReading {
+                degraded: false,
+                ..still_degraded
+            };
+            let raised = raised_memory(startup, preferences, 90 * MIB, normal).expect("raised");
+            assert!(raised.memory_budget_bytes > startup.memory_budget_bytes);
+            assert_eq!(
+                raised.memory_budget_bytes,
+                90 * MIB + raised.memory_headroom_bytes
+            );
+            assert_eq!(raised.cpu_threads, startup.cpu_threads);
+            assert_eq!(raised.disk_budget_bytes, startup.disk_budget_bytes);
+            assert_eq!(raised.disk_reserve_bytes, startup.disk_reserve_bytes);
+            // A normal reading that would shrink the budget keeps the start-up one.
+            let starved = hardware::MemoryReading {
+                available_bytes: 0,
+                ..normal
+            };
+            assert_eq!(raised_memory(startup, preferences, 0, starved), None);
         }
 
         #[test]

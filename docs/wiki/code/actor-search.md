@@ -169,7 +169,7 @@ retirement paths preserve this shared corpus and index.
 
 The validated [ActorIndexLimits](../../../crates/fleetworks-contracts/src/actor_index.rs)
 policy applies to one backend resource. The following defaults apply to Distributed.
-Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup.
+Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup. Embedded headroom has a 64 MiB floor and the RSS resume line sits at least 16 MiB below the pause line. After a degraded start-up memory reading, Embedded measures again while running and raises the RSS pause/resume lines once memory reads normal. The writer budget keeps its start-up size. Distributed limits do not change.
 
 | Control | Current starting policy |
 | --- | --- |

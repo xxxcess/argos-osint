@@ -57,15 +57,17 @@ The [HTTP/IPC parity test](../../../services/api-host/tests/http_ipc_parity.rs) 
 
 ## Embedded resource settings
 
-Open **Settings → Computer** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. Settings belong to the selected Embedded state directory and apply on its next start. The Distributed operator manages capacity on the server. System accessibility preferences continue to control motion and transparency.
+Open **Settings → Computer** with Embedded selected. Choose 40%, 60%, or 80% independently for CPU, memory, and disk. Settings belong to the selected Embedded state directory and apply on its next start. One exception covers memory: when the start-up reading was degraded, the companion measures memory again while running (see below). The Distributed operator manages capacity on the server. System accessibility preferences continue to control motion and transparency.
 
 | Setting | What the companion budgets |
 | --- | --- |
 | CPU | A share of the logical CPU capacity available to the companion, rounded down to whole workers with a minimum of one. The index writer and dataset validation use the allowance up to their own concurrency bounds. |
-| Memory | A share of memory available at startup, added to the companion's resident footprint at that point. It sets a resident-memory watermark for seed, indexing, and validation. Available headroom also sizes the index writer and the seed parser. |
+| Memory | A share of memory available at startup, added to the companion's resident footprint at that point. It sets a resident-memory watermark for seed, indexing, and validation. Available headroom also sizes the index writer and the seed parser. Headroom never drops below 64 MiB (32 MiB index writer plus 32 MiB for bulk steps), capped by host memory, and the watermark keeps a resume gap of at least 16 MiB. |
 | Disk | A share of free bytes on the Embedded state volume at startup. Upload and setup work check available space against the remaining reserve. Embedded keeps at least a 256 MiB reserve. |
 
-These are cooperative budgets for bulk work. The companion checks them at bounded work boundaries, so a transaction may finish before pressure stops more work. A restart measures the current machine and state volume again. Model inference uses its own runtime admission. [Seed and index limits](actor-search.md#shared-bounds-and-pressure)
+These are cooperative budgets for bulk work. The companion checks them at bounded work boundaries, so a transaction may finish before pressure stops more work. A restart measures the current machine and state volume again.
+
+A start-up memory reading is degraded when it shows no available memory, or when macOS reports memory pressure other than normal. Only then does the companion measure memory again every 30 seconds while running. When the reading is normal, it raises the memory watermark once if the new budget is larger, and never lowers it. CPU, disk and the index writer size keep their start-up values until the next start. The 64 MiB floor applies on a starved host even when it is more than the chosen share. The operating system still enforces memory limits then, and may compress, swap or end the companion under pressure. Model inference uses its own runtime admission. [Seed and index limits](actor-search.md#shared-bounds-and-pressure)
 
 ## Inbox and Assistant dock
 

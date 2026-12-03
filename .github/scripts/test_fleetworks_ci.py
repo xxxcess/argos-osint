@@ -1,5 +1,6 @@
 """Offline contracts for first-pass and second-pass verification routing."""
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -95,6 +96,44 @@ class MacOSPreviewTests(unittest.TestCase):
             with self.subTest(pr=pr), patch.object(ci, "github_json", return_value=pr):
                 with self.assertRaisesRegex(ValueError, "current head"):
                     ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
+
+
+class NativeBuildSchedulingTests(unittest.TestCase):
+    def job(self, workflow, job_id):
+        directory = Path(__file__).resolve().parents[1] / "workflows"
+        jobs = (directory / workflow).read_text().partition("\njobs:\n")[2]
+        body = re.search(rf"(?ms)^  {job_id}:\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs)
+        self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
+        return body[1]
+
+    def test_selected_platform_builds_can_start_together_after_scope(self):
+        for job_id in ("gsd_core", "gsd_ui", "gsd_ui_macos"):
+            with self.subTest(job=job_id):
+                job = self.job("fleetworks.yml", job_id)
+                self.assertRegex(job, r"(?m)^    needs: scope$")
+                self.assertEqual(set(re.findall(r"\bneeds\.(\w+)\.", job)), {"scope"})
+        mac = self.job("fleetworks.yml", "gsd_ui_macos")
+        self.assertIn("needs.scope.result == 'success'", mac)
+        self.assertIn("needs.scope.outputs.desktop_macos == 'true'", mac)
+        self.assertIn("expected-head: ${{ needs.scope.outputs.head }}", mac)
+        for job_id in ("desktop", "desktop_linux", "desktop_linux_depot", "web", "web_depot"):
+            with self.subTest(ui_job=job_id):
+                self.assertNotRegex(self.job("gsd-nightly-ui.yml", job_id), r"(?m)^    needs:")
+
+    def test_mac_artifacts_still_gate_packaged_qa_and_required_checks(self):
+        for job_id in ("inbox_qa_embedded", "source_checks"):
+            with self.subTest(job=job_id):
+                job = self.job("fleetworks.yml", job_id)
+                self.assertRegex(job, r"(?m)^    needs: \[[^\n]*\bgsd_ui_macos\b")
+        source = self.job("fleetworks.yml", "source_checks")
+        self.assertIn("DESKTOP_RESULT: ${{ needs.gsd_ui_macos.result }}", source)
+        self.assertIn('verify desktop "$MAC_SELECTED" "$DESKTOP_RESULT"', source)
+        prepublish = self.job("fleetworks.yml", "prepublish")
+        self.assertRegex(prepublish, r"(?m)^    needs: \[[^\n]*\bsource_checks\b")
+        self.assertIn('test "$SOURCE_RESULT" = success', prepublish)
+        publish = self.job("fleetworks.yml", "publish")
+        self.assertRegex(publish, r"(?m)^    needs: \[[^\n]*\bprepublish\b")
+        self.assertIn("needs.prepublish.result == 'success'", publish)
 
 
 class DepotNativeWorkflowTests(unittest.TestCase):

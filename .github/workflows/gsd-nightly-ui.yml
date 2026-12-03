@@ -54,11 +54,7 @@ permissions:
 jobs:
   desktop:
     name: Mac app / ${{ matrix.target }}
-    needs: [desktop_linux, desktop_linux_depot]
-    if: >-
-      always() && inputs.macos &&
-      (needs.desktop_linux.result == 'success' || needs.desktop_linux.result == 'skipped') &&
-      (needs.desktop_linux_depot.result == 'success' || needs.desktop_linux_depot.result == 'skipped')
+    if: inputs.macos
     strategy:
       fail-fast: false
       matrix:

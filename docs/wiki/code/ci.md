@@ -49,6 +49,8 @@ python3 scripts/fleetworks_verify.py dispatch full --ref <branch>
 
 ### Start Mac packages early
 
+Once the exact-head scope plan succeeds, independent platform builds can start together. Standard dispatches and trusted release runs can overlap the selected Linux, Intel Mac, Apple Silicon Mac and Web builds. Each Mac package waits for its own verified Assistant pack. Publication follows the required source and artifact checks.
+
 Use a standard dispatch with `components=macos` to start the Intel and Apple Silicon debug package jobs in parallel while the Linux first pass runs. The exact-head preview includes the normal Mac app checks and production-view fixtures. Nightly still requires its validated second pass.
 
 Dispatch the candidate branch with its exact head, or dispatch a branch that contains the preview workflow and identify the open, same-repository Nightly PR with `pr`. For cross-branch previews, choose a workflow branch that uses the candidate's Mac packaging contract. A source revision that requires a verified Assistant pack needs a workflow branch whose Mac package job prepares and verifies that pack.

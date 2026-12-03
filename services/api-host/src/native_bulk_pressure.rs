@@ -17,6 +17,7 @@ use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_core::actor_catalog::Actor;
 use argos_osint_core::actor_catalog::ActorReadLimits;
+use argos_osint_core::events::Severity;
 use argos_osint_core::hardware::process_resident_bytes;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::jobs::ClaimedTask;
@@ -234,6 +235,54 @@ fn embedded_limits(
     resources().map(ResourceAllocation::actor_index_limits)
 }
 
+const ADMISSION_LOG_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// One continuous admission wait fails the attempt after this long.
+const ADMISSION_WAIT_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Rate-limits admission wait lines in Logs and bounds one continuous wait.
+struct AdmissionWait {
+    started: Instant,
+    logged: Option<(&'static str, Instant)>,
+}
+
+impl AdmissionWait {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            logged: None,
+        }
+    }
+
+    /// One line per reason change and one every five minutes while waiting.
+    /// A cooldown continues the reason before it instead of changing it.
+    fn observe(&mut self, reason: &'static str, now: Instant) -> Result<Option<String>> {
+        ensure!(
+            now.saturating_duration_since(self.started) < ADMISSION_WAIT_LIMIT,
+            "worker_pressure_timeout"
+        );
+        let reason = match self.logged {
+            Some((last, _)) if reason == "worker_pressure_cooldown" => last,
+            _ => reason,
+        };
+        let due = self.logged.is_none_or(|(last, at)| {
+            last != reason || now.saturating_duration_since(at) >= ADMISSION_LOG_INTERVAL
+        });
+        if !due {
+            return Ok(None);
+        }
+        self.logged = Some((reason, now));
+        let waiting_for = match reason {
+            "worker_memory_pressure" => "worker memory to drop",
+            "worker_workspace_disk_pressure" => "workspace disk space",
+            "worker_pressure_unknown" => "a resource measurement",
+            "worker_pressure_cooldown" => "the pressure cooldown",
+            "worker_parser_headroom" => "memory headroom",
+            _ => "worker resources",
+        };
+        Ok(Some(format!("Waiting for {waiting_for} ({reason})")))
+    }
+}
+
 /// Wait before reading/parsing any bulk input, retaining no Actor Vec. The
 /// existing delivery future owns renewals/cancellation and the separate Tools
 /// lane continues while this lane waits. OS reads run on a blocking worker.
@@ -250,6 +299,7 @@ pub(super) async fn await_admission(
         spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
         ..Admission::default()
     };
+    let mut wait = AdmissionWait::new(Instant::now());
     loop {
         ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
         let limits = match embedded_limits(&resources) {
@@ -269,6 +319,10 @@ pub(super) async fn await_admission(
                 reason,
                 retry_after,
             } => {
+                if let Some(line) = wait.observe(reason, Instant::now())? {
+                    super::record_job_event(repo, task, Severity::Info, "worker.progress", line)
+                        .await;
+                }
                 setup_jobs::record_progress_unknown_total(repo, task, reason, 0).await?;
                 wait_pause(cancel, retry_after).await?;
             }
@@ -816,6 +870,61 @@ mod tests {
             startup_limits.disk_resume_free_bytes
         );
         assert_eq!(budget.limits.memory_pause_bytes, 2048 * MIB);
+    }
+
+    #[test]
+    fn admission_wait_logs_once_per_reason_change_and_every_five_minutes() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut wait = AdmissionWait::new(start);
+        let mut lines = Vec::new();
+        for (secs, reason) in [
+            (0, "worker_memory_pressure"),
+            (5, "worker_memory_pressure"),
+            (10, "worker_pressure_cooldown"),
+            (70, "worker_parser_headroom"),
+            (75, "worker_pressure_cooldown"),
+            (135, "worker_parser_headroom"),
+            (140, "worker_memory_pressure"),
+            (439, "worker_memory_pressure"),
+            (440, "worker_memory_pressure"),
+            (445, "worker_memory_pressure"),
+        ] {
+            if let Some(line) = wait.observe(reason, at(secs)).expect("within the limit") {
+                lines.push((secs, line));
+            }
+        }
+        assert_eq!(
+            lines,
+            [
+                (
+                    0,
+                    "Waiting for worker memory to drop (worker_memory_pressure)".to_owned()
+                ),
+                (
+                    70,
+                    "Waiting for memory headroom (worker_parser_headroom)".to_owned()
+                ),
+                (
+                    140,
+                    "Waiting for worker memory to drop (worker_memory_pressure)".to_owned()
+                ),
+                (
+                    440,
+                    "Waiting for worker memory to drop (worker_memory_pressure)".to_owned()
+                ),
+            ]
+        );
+        let error = wait
+            .observe("worker_memory_pressure", at(30 * 60))
+            .expect_err("a 30-minute wait stops the attempt");
+        assert_eq!(
+            super::super::safe_failure_reason(&error),
+            "setup_worker_pressure_timeout"
+        );
+        assert!(!super::super::is_worker_pressure_failure(
+            "setup_worker_pressure_timeout"
+        ));
     }
 
     #[test]

@@ -22,7 +22,7 @@ The complete CSV is parsed and validated before writes. Empty inputs, missing co
 
 ### Seed failure codes
 
-A failed seed attempt records one bounded code from [`safe_failure_reason`](../../../services/api-host/src/setup_jobs.rs); raw parser text, paths and IDs never reach Jobs & Logs. Worker-pressure codes are retried by the Embedded seed lane within the task's finite attempt limit; the other codes end the job.
+A failed seed attempt records one bounded code from [`safe_failure_reason`](../../../services/api-host/src/setup_jobs.rs); raw parser text, paths and IDs never reach Jobs & Logs. Worker-pressure codes are retried by the Embedded seed lane without using up the task's failure attempts. Retries back off 1, 2 and 4 minutes, then every 5 minutes. The job fails with `setup_worker_pressure_timeout` once that run of pressure retries, counted from its first attempt, reaches 30 minutes, or once a single admission wait does. The other codes end the job.
 
 | Code | Meaning | Retried as pressure |
 | --- | --- | --- |
@@ -30,10 +30,15 @@ A failed seed attempt records one bounded code from [`safe_failure_reason`](../.
 | `setup_worker_disk_pressure` | Workspace free disk reached its pause line | Yes |
 | `setup_worker_pressure_unavailable` | RSS or free disk could not be measured | Yes |
 | `setup_worker_parser_headroom` | The parser's retained-memory budget, shrunk below its 32 MiB default by live memory headroom, could not hold the catalog | Yes |
+| `setup_worker_pressure_timeout` | Worker pressure lasted 30 minutes without a break | No |
 | `setup_worker_resource_pressure` | A worker parse, seed or training resource budget | No |
 | `setup_dataset_resource_budget` | The input itself exceeded a parser, spool or batch limit under the full default budget | No |
 | `setup_interrupted` | The worker was cancelled or shut down | Relinquished |
 | `native_domain_operation_failed` | Any other failure | No |
+
+### Seed lines in Logs
+
+While a seed waits for admission, Logs gets one `worker.progress` line when the wait reason changes and one every 5 minutes, for example "Waiting for memory headroom (worker_parser_headroom)". A cooldown continues the reason before it. The Jobs phase still shows the current reason. When validation fails before the source lease, so no checkpoint moved, Logs gets `worker.error` `Actor seed stopped during validation: <code>`. A failure after rows were committed logs `Actor seed stopped at <done> / <total> committed rows` instead.
 
 ## Article and claim association
 

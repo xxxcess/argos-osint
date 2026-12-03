@@ -54,6 +54,7 @@ pub(crate) fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
             "worker_memory_pressure" => return "setup_worker_memory_pressure",
             "worker_workspace_disk_pressure" => return "setup_worker_disk_pressure",
             "worker_pressure_unknown" => return "setup_worker_pressure_unavailable",
+            "worker_pressure_timeout" => return "setup_worker_pressure_timeout",
             "worker_parse_resource_budget"
             | "worker_seed_resource_budget"
             | "worker_training_resource_budget" => return "setup_worker_resource_pressure",
@@ -338,7 +339,28 @@ async fn seed(
     })
     .await;
     report_seed_phase("csv_spool_validation", started);
-    let validated = validated??;
+    let validated = match validated
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+    {
+        Ok(validated) => validated,
+        Err(error) => {
+            // Validation runs before the source lease, so no checkpoint moved
+            // and report_seed_failure has nothing to report.
+            let code = safe_failure_reason(&error);
+            if code != "setup_interrupted" && !cancel.load(Ordering::Acquire) {
+                record_job_event(
+                    repo,
+                    task,
+                    Severity::Error,
+                    "worker.error",
+                    format!("Actor seed stopped during validation: {code}"),
+                )
+                .await;
+            }
+            return Err(error);
+        }
+    };
     if cancel.load(Ordering::Acquire) {
         return Ok(SetupOutcome::Interrupted);
     }

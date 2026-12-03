@@ -191,6 +191,25 @@ class DepotReviewAuthenticationTests(unittest.TestCase):
         exec(compile(ast.Module(body=[opener], type_ignores=[]), str(BROKER), "exec"), namespace)
         return namespace["review_opener"]
 
+    def test_broker_accepts_the_exact_commit_ref_reported_by_depot_api_runs(self):
+        script = broker_python("Dispatch the candidate and collect exact-revision evidence")
+        validator = next(node for node in ast.parse(script).body
+                         if isinstance(node, ast.FunctionDef) and node.name == "matches_review_run")
+        namespace = {}
+        exec(compile(ast.Module(body=[validator], type_ignores=[]), str(BROKER), "exec"), namespace)
+        matches_review_run = namespace["matches_review_run"]
+        repository = "owner/repo"
+        run = {"status": "finished", "runId": "depot-run", "orgId": "review-org",
+               "repo": repository, "sha": HEAD, "ref": HEAD, "trigger": "api"}
+        expected = ("depot-run", repository, HEAD, REF, "review-org")
+        self.assertTrue(matches_review_run(run, *expected))
+        self.assertTrue(matches_review_run(dict(run, ref=REF), *expected))
+        for field, value in (("status", "failed"), ("runId", "other-run"), ("orgId", "other-org"),
+                             ("repo", "owner/other"), ("sha", "b" * 40), ("ref", "refs/heads/other"),
+                             ("trigger", "push")):
+            with self.subTest(field=field):
+                self.assertFalse(matches_review_run(dict(run, **{field: value}), *expected))
+
     def test_org_binding_uses_only_a_validated_repository_setting(self):
         opener = self.review_opener()
         self.assertIn("DEPOT_REVIEW_CI_ORG_ID: ${{ vars.DEPOT_REVIEW_CI_ORG_ID }}", BROKER.read_text())

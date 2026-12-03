@@ -234,7 +234,7 @@ jobs:
 
           def review_opener(api, organization):
               if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", organization):
-                  raise SystemExit("Set DEPOT_REVIEW_CI_ORG_ID to the isolated Depot review organization ID")
+                  raise SystemExit("Set DEPOT_REVIEW_CI_ORG_ID to the Depot review organization ID")
 
               class OrganizationHeader(BaseHandler):
                   def https_request(self, request):
@@ -249,6 +249,15 @@ jobs:
                       return request
 
               return build_opener(OrganizationHeader())
+
+          def matches_review_run(run, run_id, repository, head, ref, organization):
+              # Depot API runs with inline workflows can report the commit as their ref.
+              matches_ref = run["ref"] == ref or (run.get("trigger") == "api" and run["ref"] == head)
+              return (
+                  run["status"] == "finished" and run["runId"] == run_id
+                  and run["orgId"] == organization and run["repo"].lower() == repository.lower()
+                  and run["sha"] == head and matches_ref
+              )
 
           signal.signal(signal.SIGTERM, interrupt)
           organization = os.environ["DEPOT_REVIEW_CI_ORG_ID"]
@@ -286,8 +295,7 @@ jobs:
           finally:
               if not terminal:
                   depot_request("CancelRun", token, runId=run_id)
-          if (status != "finished" or run["sha"] != head or run["repo"].lower() != repo.lower()
-                  or run["ref"] != ref or run["orgId"] != organization):
+          if not matches_review_run(run, run_id, repo, head, ref, organization):
               raise SystemExit(f"Depot run failed verification or source identity: {url}")
           status = depot_request("GetRunStatus", token, runId=run_id)
           jobs = [job for selected in status["workflows"] for job in selected["jobs"]]

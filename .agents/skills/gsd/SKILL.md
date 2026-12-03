@@ -24,6 +24,10 @@ Use GitHub Actions for every applicable check, test, build, image or Compose smo
 
 Follow the repository's [build provider selection](../../../docs/wiki/code/ci.md#switch-the-default-provider) for image and Linux native jobs. GitHub-hosted builds are the default. Select Depot for a manual comparison when the task calls for it.
 
+Before dispatching a requested Mac build, check the exact-head second pass for the selected architecture and its worker-pack prerequisite. The app job may appear after the pack verifies. Match the published package to the requested revision, architecture and profile. [Artifact provenance](../../../docs/wiki/code/build-artifacts.md)
+
+For a native handoff involving Assistant, verify the active Embedded workstation and its compatible bundled or registered pack. Check Assistant readiness on that workstation after launch. [Quick Start pack setup](../../../apps/fleetworks-desktop/README.md#add-the-assistant-pack)
+
 Apply this to Core, UI, integration owners, and subagents. Local work covers source inspection, edits, formatting, Git and commit-policy preflight, and inspecting hosted artifacts. Always build in GitHub CI first instead of slow local full builds; if you need to open the app locally on this computer, pull down the CI package for the exact host platform/architecture and replace only the changed files in the locally synced shared cache under the repository root `target/` folder. Run a local check or build only for necessary evidence GitHub CI cannot supply and within the user's authorized scope. Report missing coverage as pending with the reason.
 
 ### GSD Nightly: Core
@@ -166,6 +170,8 @@ python3 .agents/skills/gsd/scripts/gsd_poll.py --track ui --repo xxxcess/argos-o
 ```
 
 Pass `--reset` when starting a fresh session. The poller selects open PRs targeting `nightly`. Forks remain visible for review. Core checks operator authorization and write access before pushing.
+
+If `gh pr list --json` rejects `headRefOid`, use the GitHub API for explicitly selected PRs. Verify the state, base and `.head.sha` with `gh api repos/xxxcess/argos-osint/pulls/<n>`. Read workflow runs with `gh api --method GET repos/xxxcess/argos-osint/actions/runs -f head_sha=<sha>` and use the GraphQL `reviewThreads` connection for inline resolution state. Recheck the head before acting on the collected evidence.
 
 ### 2. Core spec implementation for `spec implementation: <feature name>` PRs
 

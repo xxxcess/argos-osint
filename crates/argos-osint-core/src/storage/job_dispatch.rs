@@ -1489,7 +1489,8 @@ mod relinquish_tests {
                 db,
                 &claimed.envelope,
                 &format!("worker-{round}"),
-                30,
+                // Outlive the 60 s step so the lease is live when it finishes.
+                120,
                 cursor,
                 &format!("claim-{round}"),
             )

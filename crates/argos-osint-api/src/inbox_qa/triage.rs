@@ -256,6 +256,9 @@ fn public_reason(code: &str) -> Option<Cow<'static, str>> {
         "setup_worker_disk_pressure" => "The recorded reason was low workspace disk space.",
         "setup_worker_pressure_unavailable" => "The worker could not verify available resources.",
         "setup_worker_resource_pressure" => "The worker reached its resource limit.",
+        "setup_worker_parser_headroom" => {
+            "The worker lacked memory headroom to validate the dataset."
+        }
         "setup_dataset_resource_budget" => "The dataset exceeded an input resource limit.",
         "setup_interrupted" | "actor_reindex_interrupted" => "The worker recorded an interruption.",
         _ => return None,

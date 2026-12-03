@@ -285,10 +285,12 @@ def review_providers(stage, nightly_review, fork, repository_provider, requested
                      first_provider="", second_provider="", first_builder="", second_builder=""):
     """Select review compute independently from the standard or release provider."""
     automatic, selected = build_providers(repository_provider, requested_builder)
-    if not nightly_review or fork or stage == "standard":
+    if fork:
         return automatic, selected, "github"
+    if not nightly_review or stage == "standard":
+        return automatic, selected, "depot" if repository_provider == "depot" else "github"
     provider, image_builder = {
-        "first": (first_provider or "github", first_builder),
+        "first": (first_provider or "depot", first_builder),
         "second": (second_provider or "depot", second_builder),
     }[stage]
     prefix = f"FLEETWORKS_{stage.upper()}_PASS"

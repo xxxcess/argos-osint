@@ -44,8 +44,6 @@ on:
         type: boolean
         default: false
     secrets:
-      depot-ci-token:
-        required: false
       depot-review-ci-token:
         required: false
     outputs:
@@ -73,16 +71,19 @@ env:
 jobs:
   desktop_linux:
     name: Linux app / x86_64-unknown-linux-gnu
-    if: inputs.linux-native && inputs.review-runner == 'github'
+    if: inputs.linux-native
     uses: ./.github/workflows/fleetworks-native-linux-route.yml
     with:
       expected-head: ${{ inputs.head }}
+      provider: ${{ inputs.review-runner }}
+      base: ${{ inputs.review-base }}
       mode: ${{ inputs.full && 'full' || 'pr' }}
       profile: ${{ inputs.publish && 'release' || 'debug' }}
       capture-ui: ${{ inputs.publish }}
       release-version: ${{ inputs.release-version }}
+      inbox-qa: ${{ inputs.inbox-qa }}
     secrets:
-      depot-ci-token: ${{ secrets.depot-ci-token }}
+      depot-ci-token: ${{ inputs.review-runner == 'depot' && secrets.depot-review-ci-token || '' }}
 
   embedded:
     name: Affected embedded storage
@@ -259,42 +260,36 @@ jobs:
       head: ${{ inputs.head }}
       arch: ${{ inputs.backend-arch }}
 
-  desktop_linux_depot:
-    name: Depot review / native
-    if: inputs.linux-native && inputs.review-runner == 'depot'
-    uses: ./.github/workflows/fleetworks-depot-review.yml
-    with:
-      base: ${{ inputs.review-base }}
-      head: ${{ inputs.head }}
-      lane: native
-      full: ${{ inputs.full }}
-      capture-ui: ${{ inputs.publish }}
-      inbox-qa: ${{ inputs.inbox-qa }}
-    secrets:
-      token: ${{ secrets.depot-review-ci-token }}
-
   embedded_depot:
-    name: Depot review / embedded
+    name: Depot review / embedded / ${{ matrix.arch }}
     if: inputs.storage && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
     uses: ./.github/workflows/fleetworks-depot-review.yml
     with:
       base: ${{ inputs.review-base }}
       head: ${{ inputs.head }}
       lane: embedded
-      arch: ${{ inputs.backend-arch }}
+      arch: ${{ matrix.arch }}
       scoped: ${{ github.event_name == 'pull_request' }}
     secrets:
       token: ${{ secrets.depot-review-ci-token }}
 
   server_depot:
-    name: Depot review / server
+    name: Depot review / server / ${{ matrix.arch }}
     if: inputs.server && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
     uses: ./.github/workflows/fleetworks-depot-review.yml
     with:
       base: ${{ inputs.review-base }}
       head: ${{ inputs.head }}
       lane: server
-      arch: ${{ inputs.backend-arch }}
+      arch: ${{ matrix.arch }}
       full: ${{ inputs.full }}
       storage: ${{ inputs.storage }}
       queue: ${{ inputs.queue }}
@@ -302,20 +297,24 @@ jobs:
       token: ${{ secrets.depot-review-ci-token }}
 
   bert_depot:
-    name: Depot review / bert
+    name: Depot review / bert / ${{ matrix.arch }}
     if: inputs.bert && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
     uses: ./.github/workflows/fleetworks-depot-review.yml
     with:
       base: ${{ inputs.review-base }}
       head: ${{ inputs.head }}
       lane: bert
-      arch: ${{ inputs.backend-arch }}
+      arch: ${{ matrix.arch }}
     secrets:
       token: ${{ secrets.depot-review-ci-token }}
 
   results:
     name: Collect Core verification results
-    needs: [desktop_linux, embedded, server, bert, desktop_linux_depot, embedded_depot, server_depot, bert_depot]
+    needs: [desktop_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -329,7 +328,7 @@ jobs:
       - name: Record selected lane outcomes
         id: results
         env:
-          DESKTOP_LINUX_RESULT: ${{ inputs.review-runner == 'depot' && needs.desktop_linux_depot.result || needs.desktop_linux.result }}
+          DESKTOP_LINUX_RESULT: ${{ needs.desktop_linux.result }}
           EMBEDDED_RESULT: ${{ inputs.review-runner == 'depot' && needs.embedded_depot.result || needs.embedded.result }}
           SERVER_RESULT: ${{ inputs.review-runner == 'depot' && needs.server_depot.result || needs.server.result }}
           BERT_RESULT: ${{ inputs.review-runner == 'depot' && needs.bert_depot.result || needs.bert.result }}

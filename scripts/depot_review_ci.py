@@ -9,6 +9,7 @@ from pathlib import Path
 WORKFLOWS = Path(".github/workflows")
 LANES = {
     "native": ("fleetworks-native-linux.yml", "native_linux"),
+    "pack": ("fleetworks-inbox-qa-pack.yml", "linux"),
     "embedded": ("embedded.yml", "embedded"),
     "server": ("gsd-nightly-core.yml", "server"),
     "bert": ("atlas-bert.yml", "runtime"),
@@ -25,7 +26,8 @@ def expression(value):
 
 
 def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False, scoped=False,
-           storage=False, queue=False, development=False):
+           storage=False, queue=False, development=False, release_version="", inbox_qa=False,
+           probe_all_models=False):
     if not re.fullmatch(r"(?!0{40}$)[a-f0-9]{40}", sha):
         raise ValueError("Review requires the exact nonzero source SHA")
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
@@ -34,6 +36,12 @@ def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False,
         raise ValueError("Review requires the caller's source branch ref")
     if lane in {"web", "native"} and arch != "amd64":
         raise ValueError(f"The {lane} lane uses the AMD64 sandbox")
+    if release_version and (
+        lane != "native" or len(release_version) > 160
+        or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?",
+                            release_version)
+    ):
+        raise ValueError("A native release requires a valid release version")
     runner, machine, target, executable = ARCHITECTURES[arch]
     filename, job = LANES[lane]
     source = (WORKFLOWS / filename).read_text(encoding="utf-8")
@@ -42,10 +50,13 @@ def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False,
     if not separator or blocks[1::2].count(job) != 1:
         raise ValueError(f"Expected one canonical {job} job in {filename}")
     body = dict(zip(blocks[1::2], blocks[2::2]))[job]
-    if lane == "server":
-        guard = "    if: inputs.server && inputs.review-runner == 'github'\n"
+    guard = {
+        "server": "    if: inputs.server && inputs.review-runner == 'github'\n",
+        "pack": "    if: endsWith(inputs.target, '-linux-gnu')\n",
+    }.get(lane)
+    if guard:
         if body.count(guard) != 1:
-            raise ValueError("The canonical backend job selection changed")
+            raise ValueError(f"The canonical {job} job selection changed")
         body = body.replace(guard, "")
     external_pack = lane == "native" and "    needs: inbox_qa_pack\n" in body
     if external_pack:
@@ -67,13 +78,15 @@ def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False,
         "      - name: Verify the Depot sandbox architecture\n"
         f'        run: test "$(uname -m)" = "{machine}"\n'
     ), 1)
-    # Keep candidate caches outside the release and pilot namespaces.
-    body = re.sub(r"(?m)^          key: ", "          key: depot-review-", body)
+    cache_namespace = "depot-release" if release_version else "depot-review"
+    body = re.sub(r"(?m)^          key: ", f"          key: {cache_namespace}-", body)
     env = re.search(r"(?m)^env:\n(?:^  [^\n]*\n)+", header)
     inputs = {
         "head": sha, "expected-head": sha, "arch": arch, "full": full,
         "capture-ui": capture_ui, "scoped": scoped, "development": development,
-        "release-version": "", "profile": "debug", "mode": "full" if full else "pr",
+        "release-version": release_version, "profile": "release" if release_version else "debug",
+        "mode": "full" if full else "pr", "target": target,
+        "stream-gate": inbox_qa, "probe-all-models": probe_all_models,
         "pilot-cache-key": "", "pilot-cache-phase": "", "storage": storage,
         "queue": queue,
         "pack-run-id": run_id,
@@ -118,7 +131,9 @@ def main():
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--source-ref", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    for flag in ("full", "capture-ui", "scoped", "storage", "queue", "development"):
+    parser.add_argument("--release-version", default="")
+    for flag in ("full", "capture-ui", "scoped", "storage", "queue", "development",
+                 "inbox-qa", "probe-all-models"):
         parser.add_argument(f"--{flag}", action="store_true")
     args = vars(parser.parse_args())
     output = args.pop("output")

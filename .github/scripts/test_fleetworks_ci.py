@@ -34,9 +34,9 @@ class BuildProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Image builder"):
             ci.build_providers("github", "unknown")
 
-    def test_nightly_defaults_split_staged_compute_and_image_builds(self):
+    def test_nightly_defaults_to_depot_for_linux_compute_and_images(self):
         self.assertEqual(ci.review_providers("first", True, False, "depot", "auto"),
-                         ("depot", "buildx", "github"))
+                         ("depot", "depot", "depot"))
         self.assertEqual(ci.review_providers("second", True, False, "", "auto"),
                          ("buildx", "depot", "depot"))
 
@@ -52,12 +52,13 @@ class BuildProviderTests(unittest.TestCase):
         self.assertEqual(ci.review_providers("second", True, False, "", "buildx", **variables),
                          ("buildx", "buildx", "github"))
 
-    def test_standard_release_non_nightly_and_fork_runners_keep_existing_route(self):
-        for stage, nightly, fork in (("standard", True, False), ("second", False, False),
-                                      ("first", True, True)):
+    def test_standard_and_non_nightly_follow_the_repository_provider(self):
+        for stage, nightly, fork in (("standard", True, False), ("second", False, False)):
             with self.subTest(stage=stage, nightly=nightly, fork=fork):
                 self.assertEqual(ci.review_providers(stage, nightly, fork, "depot", "auto"),
-                                 ("depot", "depot", "github"))
+                                 ("depot", "depot", "depot"))
+        self.assertEqual(ci.review_providers("first", True, True, "depot", "auto"),
+                         ("depot", "depot", "github"))
 
     def test_invalid_pass_configuration_names_the_failed_variable(self):
         with self.assertRaisesRegex(ValueError, "FLEETWORKS_FIRST_PASS_PROVIDER"):
@@ -150,13 +151,16 @@ class NativeBuildSchedulingTests(unittest.TestCase):
         self.assertIn("needs.scope.result == 'success'", mac)
         self.assertIn("needs.scope.outputs.desktop_macos == 'true'", mac)
         self.assertIn("expected-head: ${{ needs.scope.outputs.head }}", mac)
-        for job_id in ("desktop", "desktop_linux", "desktop_linux_depot", "web", "web_depot"):
+        for job_id in ("desktop", "desktop_linux", "web", "web_depot"):
             with self.subTest(ui_job=job_id):
                 self.assertNotRegex(self.job("gsd-nightly-ui.yml", job_id), r"(?m)^    needs:")
 
     def test_selected_mac_review_packaging_reuses_host_graph_and_always_retains_bundle(self):
         job = self.job("fleetworks-native.yml", "package")
         self.assertIn('--target host --profile debug', job)
+        self.assertIn("timeout-minutes: 180", job)
+        self.assertIn('MACOS_CARGO_TIMEOUT_SECONDS: "10800"', job)
+        self.assertEqual(job.count('--cargo-timeout-seconds "$MACOS_CARGO_TIMEOUT_SECONDS"'), 2)
         self.assertIn(
             "name: Retain the verified debug app for pull-request review\n"
             "        if: inputs.release-version == ''",
@@ -187,6 +191,22 @@ class NativeBuildSchedulingTests(unittest.TestCase):
 
 
 class DepotNativeWorkflowTests(unittest.TestCase):
+    def test_native_linux_uses_the_pack_from_its_selected_provider(self):
+        test = NativeBuildSchedulingTests()
+        workflow = "fleetworks-native-linux-route.yml"
+        depot_pack = test.job(workflow, "depot_pack")
+        self.assertIn("inputs.provider == 'depot'", depot_pack)
+        self.assertIn("lane: pack", depot_pack)
+        depot = test.job(workflow, "depot")
+        self.assertIn("needs: depot_pack", depot)
+        self.assertIn("lane: native", depot)
+        self.assertIn("release-version: ${{ inputs.release-version }}", depot)
+        github = test.job(workflow, "github")
+        self.assertIn("needs: inbox_qa_pack", github)
+        broker = test.job("fleetworks-depot-review.yml", "verify")
+        self.assertIn("needs: prepare", broker)
+        self.assertNotIn("native_pack", broker)
+
     def test_release_and_pilot_keep_one_job_with_the_github_pack_source(self):
         source = (Path(__file__).resolve().parents[2] / DEPOT_NATIVE_WORKFLOW).read_text()
         head = "a" * 40

@@ -24,6 +24,12 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      probe-all-models:
+        type: boolean
+        default: false
+      release-version:
+        type: string
+        default: ''
       scoped:
         type: boolean
         default: false
@@ -53,7 +59,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      native-pack: ${{ steps.render.outputs.native-pack }}
       definition-id: ${{ steps.definition.outputs.artifact-id }}
     env:
       EXPECTED_HEAD: ${{ inputs.head }}
@@ -66,15 +71,21 @@ jobs:
       STORAGE: ${{ inputs.storage }}
       QUEUE: ${{ inputs.queue }}
       DEVELOPMENT: ${{ inputs.development }}
+      INBOX_QA: ${{ inputs.inbox-qa }}
+      PROBE_ALL_MODELS: ${{ inputs.probe-all-models }}
+      RELEASE_VERSION: ${{ inputs.release-version }}
       ALLOWED: >-
         ${{ (github.event_name == 'pull_request' &&
-            github.event.pull_request.base.ref == 'nightly' &&
+            contains(fromJSON('["dev","nightly","main"]'), github.event.pull_request.base.ref) &&
             github.event.pull_request.base.sha == inputs.base &&
             github.event.pull_request.head.repo.full_name == github.repository &&
             github.event.pull_request.head.sha == inputs.head) ||
             (github.event_name == 'workflow_dispatch' &&
-            github.event.inputs.stage == 'second' && github.ref_type == 'branch' &&
-            github.sha == inputs.head) }}
+            contains(fromJSON('["standard","second"]'), github.event.inputs.stage) &&
+            github.ref_type == 'branch' && github.sha == inputs.head) ||
+            (github.event_name == 'push' &&
+            contains(fromJSON('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref) &&
+            github.sha == inputs.head && github.sha == inputs.base) }}
     steps:
       - name: Require a staged same-repository review
         shell: bash
@@ -90,7 +101,6 @@ jobs:
           persist-credentials: false
           lfs: false
       - name: Render the selected job with public inputs
-        id: render
         shell: bash
         run: |
           set -euo pipefail
@@ -102,12 +112,12 @@ jobs:
           if [[ "$STORAGE" == true ]]; then flags+=(--storage); fi
           if [[ "$QUEUE" == true ]]; then flags+=(--queue); fi
           if [[ "$DEVELOPMENT" == true ]]; then flags+=(--development); fi
+          if [[ "$INBOX_QA" == true ]]; then flags+=(--inbox-qa); fi
+          if [[ "$PROBE_ALL_MODELS" == true ]]; then flags+=(--probe-all-models); fi
+          if [[ -n "$RELEASE_VERSION" ]]; then flags+=(--release-version "$RELEASE_VERSION"); fi
           python3 -I scripts/depot_review_ci.py --lane "$LANE" --arch "$ARCH" \
             --sha "$EXPECTED_HEAD" --run-id "$GITHUB_RUN_ID" --source-ref "$SOURCE_REF" \
             --output "$RUNNER_TEMP/depot-review.yml" "${flags[@]}"
-          if [[ "$LANE" == native ]] && grep -xq '  actions: read' "$RUNNER_TEMP/depot-review.yml"; then
-            printf '%s\n' 'native-pack=true' >> "$GITHUB_OUTPUT"
-          fi
       - name: Retain the exact job definition for the isolated broker
         id: definition
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -117,24 +127,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  native_pack:
-    name: Verify the Assistant pack for the Depot Linux candidate
-    needs: prepare
-    if: needs.prepare.outputs.native-pack == 'true'
-    uses: ./.github/workflows/fleetworks-inbox-qa-pack.yml
-    with:
-      head: ${{ inputs.head }}
-      target: x86_64-unknown-linux-gnu
-      runner: ubuntu-24.04
-      stream-gate: ${{ inputs.inbox-qa }}
-      probe-all-models: ${{ inputs.inbox-qa }}
-
   verify:
     name: Run and verify on Depot CI
-    needs: [prepare, native_pack]
-    if: >-
-      !cancelled() && needs.prepare.result == 'success' &&
-      (needs.native_pack.result == 'success' || needs.native_pack.result == 'skipped')
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     env:
@@ -143,6 +138,9 @@ jobs:
       LANE: ${{ inputs.lane }}
       ARCH: ${{ inputs.arch }}
       CAPTURE_UI: ${{ inputs.capture-ui }}
+      INBOX_QA: ${{ inputs.inbox-qa }}
+      PROBE_ALL_MODELS: ${{ inputs.probe-all-models }}
+      LINUX_PROFILE: ${{ inputs.release-version != '' && 'release' || 'debug' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -312,11 +310,15 @@ jobs:
               "depot_run_id": run_id, "depot_job_id": job_id, "depot_url": url,
               "actions_run": suffix, "artifacts": {},
           }
+          profile = os.environ["LINUX_PROFILE"]
+          qa_target = "x86_64-unknown-linux-gnu"
+          pack_identity = f"{qa_target}-{identity}"
           artifacts = {
               "native": {
-                  "app": f"Fleetworks-Linux-Desktop-App-x86_64-debug-{identity}",
-                  "verification": f"Fleetworks-Linux-Desktop-Verification-x86_64-debug-{identity}",
+                  "app": f"Fleetworks-Linux-Desktop-App-x86_64-{profile}-{identity}",
+                  "verification": f"Fleetworks-Linux-Desktop-Verification-x86_64-{profile}-{identity}",
               },
+              "pack": {"pack": f"Fleetworks-Inbox-QA-Pack-{pack_identity}"},
               "web": {"web": f"Fleetworks-Intel-Web-Playwright-Reports-and-Captures-{identity}"},
               "server": {"results": f"Fleetworks-Backend-Test-Timings-Linux-{arch}"},
               "bert": {
@@ -326,7 +328,12 @@ jobs:
               "embedded": {},
           }[lane]
           if lane == "native" and os.environ["CAPTURE_UI"] == "true":
-              artifacts["ui"] = f"Fleetworks-Linux-Desktop-UI-Captures-x86_64-debug-{identity}"
+              artifacts["ui"] = f"Fleetworks-Linux-Desktop-UI-Captures-x86_64-{profile}-{identity}"
+          if lane == "pack":
+              if os.environ["INBOX_QA"] == "true":
+                  artifacts["stream"] = f"Fleetworks-Inbox-QA-Stream-Gate-{pack_identity}"
+              if os.environ["PROBE_ALL_MODELS"] == "true":
+                  artifacts["model-proof"] = f"Fleetworks-Inbox-QA-Model-Proof-{pack_identity}"
           if artifacts:
               listing = depot_request("ListArtifacts", token, runId=run_id, jobId=job_id)["artifacts"]
               for kind, name in artifacts.items():
@@ -351,6 +358,12 @@ jobs:
                       package.extractall(output / kind)
                   archive.unlink()
                   receipt["artifacts"][kind] = name
+          if lane == "pack":
+              pack = json.loads((output / "pack" / "digests.json").read_text())
+              if (pack["source_sha"] != head or pack["target"] != qa_target
+                      or pack["run_id"] != os.environ["GITHUB_RUN_ID"]
+                      or pack["run_attempt"] != int(os.environ["GITHUB_RUN_ATTEMPT"])):
+                  raise SystemExit("The Depot pack receipt does not match its source and Actions attempt")
           if lane == "bert":
               manifests = list((output / "results").rglob("evidence.json"))
               if len(manifests) != 1:
@@ -374,14 +387,13 @@ jobs:
             ${{ runner.temp }}/depot-review/receipt.json
             ${{ runner.temp }}/depot-review/results/
             ${{ runner.temp }}/depot-review/verification/
-            ${{ runner.temp }}/depot-review/bundle/
           if-no-files-found: error
           retention-days: 7
       - name: Relocate the exact native candidate for Actions package consumers
         if: inputs.lane == 'native'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Fleetworks-Linux-Desktop-App-x86_64-debug-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          name: Fleetworks-Linux-Desktop-App-x86_64-${{ env.LINUX_PROFILE }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
           path: ${{ runner.temp }}/depot-review/app/
           if-no-files-found: error
           compression-level: 0
@@ -390,7 +402,7 @@ jobs:
         if: inputs.lane == 'native' && inputs.capture-ui
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Fleetworks-Linux-Desktop-UI-Captures-x86_64-debug-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          name: Fleetworks-Linux-Desktop-UI-Captures-x86_64-${{ env.LINUX_PROFILE }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
           path: ${{ runner.temp }}/depot-review/ui/
           if-no-files-found: error
           retention-days: 7
@@ -402,3 +414,39 @@ jobs:
           path: ${{ runner.temp }}/depot-review/web/
           if-no-files-found: error
           retention-days: 7
+      - name: Retain the exact Atlas BERT bundle and runtime evidence
+        if: inputs.lane == 'bert'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/depot-review/bundle/atlas-bert-linux-${{ inputs.arch }}.tar.gz
+            ${{ runner.temp }}/depot-review/results/evidence.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain the exact Linux Assistant pack
+        if: inputs.lane == 'pack'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Inbox-QA-Pack-x86_64-unknown-linux-gnu-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/pack/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain the exact Linux Assistant streaming fixture
+        if: inputs.lane == 'pack' && inputs.inbox-qa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Inbox-QA-Stream-Gate-x86_64-unknown-linux-gnu-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/stream/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain the exact Linux Assistant model proof
+        if: inputs.lane == 'pack' && inputs.probe-all-models
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Inbox-QA-Model-Proof-x86_64-unknown-linux-gnu-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-review/model-proof/
+          if-no-files-found: error
+          retention-days: 14

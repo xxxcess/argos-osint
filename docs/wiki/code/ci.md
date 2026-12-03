@@ -53,9 +53,9 @@ For same-repository Nightly PRs, the first pass queues both selected Mac app job
 
 The second pass checks that the successful first-pass run matches the open PR's current head and base. It reuses the Mac results when both architecture jobs succeeded and their verified archive upload steps succeeded. Those job records continue to count after a reviewer deletes the downloaded preview or the hosted artifact is removed. When the first-pass run lacks that evidence, the second pass runs the selected Mac checks.
 
-Mac debug unit tests, Rune fixtures, packaging and HTTP/IPC parity use Cargo's implicit host target after the runner architecture is verified. They share the compatible debug graph in `target/agents`. The Intel debug job allows 120 minutes and the Apple Silicon debug job allows 90 minutes. Trusted release jobs allow 120 minutes on both architectures.
+Mac debug unit tests, Rune fixtures, packaging and HTTP/IPC parity use Cargo's implicit host target after the runner architecture is verified. They share the compatible debug graph in `target/agents`. Both architectures allow up to 180 minutes for debug and release app jobs. The packaging command also lets each Cargo invocation run for up to 180 minutes within the overall job deadline. Preview packages use the shared debug graph with debug info disabled. Trusted releases use Cargo's release profile.
 
-PR jobs can restore compatible Rust caches from eligible base or default branches. Cache writes remain disabled for PR events. A branch-dispatched second pass cannot rely on caches scoped to the PR merge ref. The verified first-pass results avoid repeating the Mac work for the same head and base. [GitHub Actions cache access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
+Mac jobs restore compatible Rust caches from eligible base or default branches. Integration pushes save shared dependency caches. A same-repository Nightly PR can save a cache on its own merge ref for later runs of that PR. Manual previews restore eligible caches. The verified first-pass artifacts avoid a second Mac build for the same head and base. [GitHub Actions cache access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 
 Use a standard dispatch with `components=macos` as a scoped fallback when you need a fresh exact-head Mac preview. This dispatch runs both architectures and their normal app checks and production-view fixtures. Nightly still requires its validated second pass.
 
@@ -70,7 +70,7 @@ For a cross-branch preview, the Actions run belongs to the workflow branch. Use 
 
 ## GitHub Actions and Depot build routing
 
-The first pass for a same-repository PR into `nightly` defaults to GitHub-hosted Linux runners and Buildx. The second pass defaults to Depot CI for affected Linux backend and Intel Web checks and Depot Container Builds for affected images. Image smoke tests run on the matching GitHub-hosted Linux architecture against the exact loaded image IDs. Both Mac architectures and their selected Assistant checks run on GitHub-hosted Macs. The GitHub Actions scope and required checks bind both passes to the same PR head.
+Both review passes for same-repository PRs into `nightly` default to Depot CI for selected Linux native, backend and Intel Web checks and to Depot Container Builds for selected images. Image smoke tests run on the matching GitHub-hosted Linux architecture against the exact loaded image IDs. The first pass starts selected Intel and Apple Silicon packages on GitHub-hosted Macs alongside Linux. The GitHub Actions scope and required checks bind both passes to the same PR head and base.
 
 For same-repository Nightly PRs, selected Embedded Assistant verification exercises the exact packaged Linux x86_64, macOS Intel and macOS Apple Silicon apps in the first pass. The offline smoke checks the GPT-2 Small default, measured Thinking and Writing inputs against their independent 512-token targets and 928 Thinking / 896 Writing input ceilings on current 1,024-position checkpoints, worker reuse, cancellation and unload. The Linux pack job also runs an isolated streaming workload for FLAN-T5 Base.
 
@@ -80,11 +80,11 @@ The [image helper](../../../.github/scripts/release_images.py) builds and loads 
 
 ### Switch the default provider
 
-Use independent Actions repository variables for the Nightly review passes. Choose GitHub-hosted runners for short scopes and Depot for longer supported work. Base the estimate on the affected targets and dependency graph, build profile, cache state and timings from comparable runs.
+The Nightly review passes use independent Actions repository variables to select the Linux compute provider and image builder. Both passes default to Depot. Base the duration estimate on the affected targets, build profile, cache state and comparable runs.
 
 | Variable | Default | Choices |
 | --- | --- | --- |
-| `FLEETWORKS_FIRST_PASS_PROVIDER` | `github` | `github`, `depot` |
+| `FLEETWORKS_FIRST_PASS_PROVIDER` | `depot` | `github`, `depot` |
 | `FLEETWORKS_SECOND_PASS_PROVIDER` | `depot` | `github`, `depot` |
 | `FLEETWORKS_FIRST_PASS_IMAGE_BUILDER` | Matches the first-pass provider | `buildx`, `depot` |
 | `FLEETWORKS_SECOND_PASS_IMAGE_BUILDER` | Matches the second-pass provider | `buildx`, `depot` |
@@ -99,13 +99,13 @@ Depot CI uses Ubuntu 24.04 x86_64 and Arm64 sandboxes for the canonical Linux jo
 
 When a failed-jobs rerun keeps the successful preparation job, the broker downloads that job's definition by artifact ID and verifies its Actions run, branch ref and source SHA. The native package records the retry attempt and the attempt that supplied its verified Assistant pack. Packaged Assistant smoke uses the stream gate from the same pack attempt. The review receipt records the Depot run and job IDs.
 
-The repository is personally owned. Depot's GitHub Actions runner labels require an organization-owned repository, and Depot CI provides Linux execution. The required Intel and Apple Silicon macOS jobs retain their existing GitHub runners. [Depot GitHub Actions runner requirements](https://depot.dev/docs/github-actions/overview)
+This personally owned repository uses Depot CI's Linux sandboxes and GitHub-hosted `macos-15-intel` and `macos-15` runners for Intel and Apple Silicon. Depot's GitHub Actions runners require an organization-owned repository, and its macOS offerings use Apple Silicon. [Depot runner requirements](https://depot.dev/docs/github-actions/overview) · [Depot runner types](https://depot.dev/docs/github-actions/runner-types#macos-runners)
 
 ### Standard dispatches and release builds
 
 Set the repository variable `FLEETWORKS_CI_PROVIDER` in **Settings → Secrets and variables → Actions → Variables** or use the GitHub CLI. An unset variable selects GitHub. Start a fresh workflow after a change so its scope plan selects the intended provider.
 
-Select Depot for eligible nightly builds.
+Select Depot for standard dispatches, eligible same-repository Linux checks and trusted Linux release builds.
 
 ```sh
 gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body depot
@@ -117,10 +117,10 @@ Return to GitHub-hosted builds.
 gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body github
 ```
 
-Configure Depot billing and access before selecting it. The `depot` setting restores the nightly Depot routes using the projects and tokens below. A selected Depot route fails its gate if its credentials, build or load fail. Standard manual dispatches can override the image builder with `image_builder=depot` or `image_builder=buildx`. GitHub-hosted macOS jobs continue to verify the Intel and Apple Silicon packages.
+With `depot` selected, the Linux native job builds the verified Assistant pack on Depot before building the native package. The release package uses the release profile. Actions validates and publishes the resulting archives and evidence for the exact revision and attempt. GitHub-hosted macOS jobs verify the Intel and Apple Silicon packages. A selected Depot route fails its gate if its credentials, build or load fail. Standard manual dispatches can override the image builder with `image_builder=depot` or `image_builder=buildx`.
 
 - **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, validated second passes, standard nightly dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
-- **Release.** Set `DEPOT_RELEASE_PROJECT_ID` to a different project. The selected nightly release image build uses the GitHub `fleetworks-release-images` environment with either provider. Restrict its deployments to `nightly` and store a project-scoped token there as `DEPOT_RELEASE_TOKEN` for Depot. Keep the token out of repository secrets and Depot CI imports. Dev and main release images use Buildx. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens) · [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+- **Release.** Set `DEPOT_RELEASE_PROJECT_ID` to a different project. Trusted release image staging uses the GitHub `fleetworks-release-images` environment with either provider. Restrict its deployments to `dev`, `nightly` and `main` and store the project-scoped `DEPOT_RELEASE_TOKEN` there for Depot. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens) · [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
 
 ### Compare build times
 
@@ -145,8 +145,6 @@ Run the pilot against a pushed branch and its current exact SHA:
 gh workflow run fleetworks.yml --ref "$review_branch" \
   -f head="$review_head" -f depot_linux_native_pilot=true
 ```
-
-To route selected nightly Linux x86_64 release builds through Depot, set `FLEETWORKS_CI_PROVIDER=depot` and `DEPOT_NIGHTLY_NATIVE_ENABLED=true` after verifying the Depot CI token and the release build. GitHub Actions checks the result for the same commit and republishes the package, UI captures and verification files in the current Actions run. The manual pilot runs the cold and warm debug comparison on demand.
 
 Depot CI supports Linux on x86_64 and Arm64. GitHub’s macOS jobs provide real Intel and Apple Silicon package verification for a personally owned repository. [Depot CI sandbox types](https://depot.dev/docs/ci/overview#depot-ci-sandboxes) · [Depot GitHub Actions runner requirements](https://depot.dev/docs/github-actions/overview)
 

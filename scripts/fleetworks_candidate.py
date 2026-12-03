@@ -67,6 +67,8 @@ INBOX_PACK_DIRECTORY = "inbox-qa-pack"
 INBOX_PACK_MODEL = "gpt2-small"
 MAX_INBOX_PACK_UNPACKED_BYTES = qa_pack.MAX_BASE_UNPACKED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
 MAX_INBOX_PACK_ARCHIVE_BYTES = qa_pack.MAX_BASE_COMPRESSED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
+DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS = 3600
+MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS = 10800
 DIAGNOSTIC_STARTUP_PROBE_SECONDS = 2.0
 DIAGNOSTIC_ECHO_LIMIT = 256 * 1024
 DIAGNOSTIC_TAIL_LIMIT = 8 * 1024
@@ -105,7 +107,7 @@ def _progress(message):
     print(f"fleetworks-candidate: {message}", file=sys.stderr, flush=True)
 
 
-def _run_cargo(command, *, root=ROOT, environment=None, timeout=3600):
+def _run_cargo(command, *, root=ROOT, environment=None, timeout=DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS):
     """Tee Cargo progress immediately while retaining its exact JSON artifact stream.
 
     Cargo writes human progress/rendered compiler diagnostics to stderr. Drain
@@ -1576,6 +1578,13 @@ def native_main(args):
         _progress("Inspecting host, toolchain and native target")
     info = detect()
     target = resolve_native_target(info, args.target)
+    cargo_timeout = getattr(args, "cargo_timeout_seconds", None)
+    if cargo_timeout is None:
+        cargo_timeout = DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS
+    elif target not in DARWIN_NATIVE_TARGETS or os.environ.get("GITHUB_ACTIONS") != "true":
+        raise ValueError("--cargo-timeout-seconds requires a macOS GitHub Actions build")
+    elif not 1 <= cargo_timeout <= MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS:
+        raise ValueError(f"--cargo-timeout-seconds must be between 1 and {MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS}")
     version = artifact_version(getattr(args, "version", None), root=ROOT)
     if args.open and target != info.native_target:
         raise ValueError("--open cannot launch an artifact for the other physical Mac architecture")
@@ -1630,12 +1639,12 @@ def native_main(args):
         environment["RUSTUP_AUTO_INSTALL"] = "0"
         _progress(f"Building {NATIVE_BINARY} ({target}, {args.profile})")
         _progress(shlex.join(command))
-        binary = cargo_executable(_run_cargo(command, environment=environment, timeout=3600))
+        binary = cargo_executable(_run_cargo(command, environment=environment, timeout=cargo_timeout))
         if companion_command:
             _progress(f"Building {COMPANION_BINARY} ({target}, {args.profile})")
             _progress(shlex.join(companion_command))
             companion_binary = cargo_executable(
-                _run_cargo(companion_command, environment=environment, timeout=3600),
+                _run_cargo(companion_command, environment=environment, timeout=cargo_timeout),
                 name=COMPANION_BINARY, package=COMPANION_PACKAGE,
             )
         else:
@@ -1675,6 +1684,8 @@ def main():
     build_native.add_argument("--without-companion", dest="with_companion", action="store_false")
     build_native.add_argument("--companion-features", help="Explicit Cargo feature list for argos-api-host")
     build_native.add_argument("--companion-no-default-features", action="store_true")
+    build_native.add_argument("--cargo-timeout-seconds", type=int,
+                              help="Per-Cargo-command timeout override for macOS GitHub Actions builds")
     pack_native = commands.add_parser("package-native", help="Package a built native executable using the same checked app packager")
     for command in (build_native, pack_native):
         command.add_argument("--target", choices=("host", *NATIVE_TARGETS), default="host")

@@ -60,7 +60,9 @@ jobs:
     name: Native app and real-view fixtures
     needs: inbox_qa_pack
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.release-version == '' && inputs.target == 'aarch64-apple-darwin' && 90 || 120 }}
+    timeout-minutes: 180
+    env:
+      MACOS_CARGO_TIMEOUT_SECONDS: "10800"
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-url: ${{ steps.upload.outputs.artifact-url }}
@@ -118,7 +120,11 @@ jobs:
           key: desktop-${{ inputs.target }}-${{ steps.pin.outputs.version }}-${{ hashFiles('Cargo.lock', 'apps/fleetworks-desktop/Cargo.toml', 'services/api-host/Cargo.toml', 'services/search-index/Cargo.toml') }}
           workspaces: . -> target/agents
           cache-on-failure: true
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: >-
+            ${{ github.event_name == 'push' ||
+                (github.event_name == 'pull_request' &&
+                 github.event.pull_request.base.ref == 'nightly' &&
+                 github.event.pull_request.head.repo.full_name == github.repository) }}
       - name: Run scoped desktop unit tests
         shell: bash
         run: |
@@ -311,6 +317,7 @@ jobs:
           # Keep debug binaries on the host graph already used by tests and fixtures.
           python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
             --target host --profile debug \
+            --cargo-timeout-seconds "$MACOS_CARGO_TIMEOUT_SECONDS" \
             --output "$dist" \
             --revision "$FLEETWORKS_HEAD" \
             --workflow "${{ github.workflow }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" \
@@ -402,6 +409,7 @@ jobs:
           pack="$RUNNER_TEMP/inbox-qa-pack"
           python3 scripts/fleetworks_candidate.py build-native --agent --with-companion \
             --target "$NATIVE_TARGET" --profile release --output "$output" --version "$RELEASE_VERSION" \
+            --cargo-timeout-seconds "$MACOS_CARGO_TIMEOUT_SECONDS" \
             --revision "$FLEETWORKS_HEAD" --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT" --archive --require-clean \
             --inbox-pack-archive "$pack/Fleetworks-Inbox-QA-Pack-$NATIVE_TARGET.tar.gz" \

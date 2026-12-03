@@ -56,6 +56,7 @@ class DepotReviewTests(unittest.TestCase):
     def test_review_renders_one_exact_job_and_a_supported_sandbox(self):
         expected = (
             ("native", "amd64", "native_linux", "x86_64", "Package and verify"),
+            ("pack", "amd64", "linux", "x86_64", "Link, test, archive and verify"),
             ("embedded", "arm64", "embedded", "aarch64", "Restrict SQLite"),
             ("server", "arm64", "server", "aarch64", "Exercise bootstrap"),
             ("bert", "arm64", "runtime", "aarch64", "extracted bundle"),
@@ -85,6 +86,44 @@ class DepotReviewTests(unittest.TestCase):
         embedded = self.render("embedded", "arm64", scoped=False)
         self.assertIn("if: ${{ !fromJSON('false') }}", embedded)
 
+    def test_depot_core_passes_one_architecture_per_selected_job(self):
+        core = (depot_review_ci.WORKFLOWS / "gsd-nightly-core.yml").read_text()
+        jobs = dict(re.findall(
+            r"(?ms)^  (embedded_depot|server_depot|bert_depot):\n(.*?)(?=^  \w+:|\Z)", core
+        ))
+        self.assertEqual(set(jobs), {"embedded_depot", "server_depot", "bert_depot"})
+        for lane, job in jobs.items():
+            with self.subTest(lane=lane):
+                self.assertIn("fail-fast: false", job)
+                self.assertIn("include: ${{ fromJson(inputs.backend-matrix) }}", job)
+                self.assertIn("arch: ${{ matrix.arch }}", job)
+                self.assertNotIn("inputs.backend-arch", job)
+
+    def test_native_release_uses_the_release_profile_and_version(self):
+        debug = self.render("native", "amd64")
+        self.assertIn("LINUX_PROFILE: ${{ fromJSON('\"debug\"') }}", debug)
+        self.assertIn("key: depot-review-", debug)
+        for version in ("0.63.0-nightly.1.g" + HEAD, "0.63.0+dev.g" + HEAD):
+            with self.subTest(version=version):
+                release = self.render("native", "amd64", release_version=version)
+                self.assertIn("LINUX_PROFILE: ${{ fromJSON('\"release\"') }}", release)
+                self.assertIn(f"RELEASE_VERSION: ${{{{ {depot_review_ci.expression(version)} }}}}", release)
+                self.assertIn("key: depot-release-", release)
+                self.assertNotIn("key: depot-review-", release)
+        with self.assertRaisesRegex(ValueError, "release version"):
+            self.render("native", "amd64", release_version="1.0.0'${{ github.token }}")
+
+    def test_pack_selects_the_exact_linux_target_and_requested_checks(self):
+        disabled = self.render("pack", "amd64")
+        self.assertIn("QA_TARGET: ${{ fromJSON('\"x86_64-unknown-linux-gnu\"') }}", disabled)
+        self.assertIn("if: fromJSON('false')", disabled)
+        enabled = self.render("pack", "arm64", inbox_qa=True, probe_all_models=True)
+        self.assertIn("QA_TARGET: ${{ fromJSON('\"aarch64-unknown-linux-gnu\"') }}", enabled)
+        self.assertIn("container: python:3.11-bookworm", enabled)
+        self.assertIn("if: always() && fromJSON('true')", enabled)
+        self.assertIn("timeout-minutes: ${{ fromJSON('true') && 85 || 60 }}", enabled)
+        self.assertNotIn("    if: endsWith(", enabled)
+
     def test_definition_download_uses_the_successful_producer_id_in_the_same_run(self):
         workflow = BROKER.read_text()
         self.assertIn("definition-id: ${{ steps.definition.outputs.artifact-id }}", workflow)
@@ -112,6 +151,24 @@ class DepotReviewTests(unittest.TestCase):
                 self.assertNotIn("github.run_attempt", bound)
                 pack_attempt = depot_review_ci.expression(attempt)
                 self.assertIn(f"PACK_RUN_ATTEMPT: ${{{{ {pack_attempt} || {pack_attempt} }}}}", bound)
+
+    def test_pack_receipt_and_artifact_names_share_the_callers_actions_identity(self):
+        definition = self.render("pack", "amd64", inbox_qa=True, probe_all_models=True)
+        for attempt in ("1", "2"):
+            with self.subTest(attempt=attempt):
+                result, bound = self.bind(definition, LANE="pack", GITHUB_RUN_ATTEMPT=attempt)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run_expression = f"${{{{ {depot_review_ci.expression(RUN)} }}}}"
+                attempt_expression = f"${{{{ {depot_review_ci.expression(attempt)} }}}}"
+                self.assertIn(f"FLEETWORKS_ACTIONS_RUN_ID: {run_expression}", bound)
+                self.assertIn(f"FLEETWORKS_ACTIONS_RUN_ATTEMPT: {attempt_expression}", bound)
+                self.assertIn('run_id=os.environ["FLEETWORKS_ACTIONS_RUN_ID"]', bound)
+                self.assertIn('run_attempt=int(os.environ["FLEETWORKS_ACTIONS_RUN_ATTEMPT"])', bound)
+                names = [line for line in bound.splitlines() if "name: Fleetworks-Inbox-QA-" in line]
+                self.assertEqual(len(names), 3)
+                self.assertTrue(all(f"{run_expression}.{attempt_expression}" in name for name in names))
+                self.assertNotIn("github.run_id", bound)
+                self.assertNotIn("github.run_attempt", bound)
 
     def test_retried_native_review_can_reuse_the_exact_pack_and_stream_gate(self):
         pack = "Fleetworks-Inbox-QA-Pack-x86_64-unknown-linux-gnu"

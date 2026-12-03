@@ -166,7 +166,7 @@ jobs:
       trusted_nightly_release: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' }}
       automatic_image_builder: ${{ steps.builders.outputs.automatic }}
       review_runner: ${{ steps.builders.outputs.review_runner }}
-      review_base: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha }}
+      review_base: ${{ steps.promotion.outputs.base || github.event.pull_request.base.sha || steps.depot_base.outputs.sha }}
       selected_image_builder: ${{ steps.builders.outputs.selected }}
       local_backend: ${{ steps.verification.outputs.local_backend }}
       server: ${{ steps.verification.outputs.server }}
@@ -217,6 +217,21 @@ jobs:
             ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
                 (inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') }}
         run: python3 .github/scripts/fleetworks_ci.py providers --output "$GITHUB_OUTPUT"
+      - name: Resolve the trusted base for a Depot release or manual run
+        id: depot_base
+        if: steps.builders.outputs.review_runner == 'depot' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.stage == 'standard'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            base="$GITHUB_SHA"
+          else
+            base="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/nightly" --jq '.object.sha')"
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ && ! "$base" =~ ^0+$ ]]
+          printf 'sha=%s\n' "$base" >> "$GITHUB_OUTPUT"
       - name: Validate explicitly requested image build
         if: github.event_name == 'workflow_dispatch' && (inputs.image_builder != 'auto' || inputs.native_embedded_image)
         env:
@@ -465,8 +480,8 @@ jobs:
           python3 .github/scripts/fleetworks_ci.py select --stage "$FLEETWORKS_STAGE" \
             --plan "$RUNNER_TEMP/release.json" --output "$GITHUB_OUTPUT"
 
-      - name: Require a separate Depot project for nightly release images
-        if: steps.builders.outputs.automatic == 'depot' && github.event_name == 'push' && github.ref == 'refs/heads/nightly' && steps.release.outputs.publish == 'true' && steps.verification.outputs.images == 'true'
+      - name: Require a separate Depot project for release images
+        if: steps.builders.outputs.automatic == 'depot' && github.event_name == 'push' && steps.release.outputs.publish == 'true' && steps.verification.outputs.images == 'true'
         env:
           DEPOT_RELEASE_PROJECT_ID: ${{ vars.DEPOT_RELEASE_PROJECT_ID }}
           DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
@@ -536,7 +551,6 @@ jobs:
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
     secrets:
       depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
-      depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.core_native_linux == 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
 
   gsd_ui:
     name: "GSD Nightly: UI"
@@ -560,7 +574,6 @@ jobs:
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
     secrets:
       depot-review-ci-token: ${{ needs.scope.outputs.review_runner == 'depot' && secrets.DEPOT_REVIEW_CI_TOKEN || '' }}
-      depot-ci-token: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.automatic_image_builder == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' && secrets.DEPOT_LINUX_NATIVE_PILOT_TOKEN || '' }}
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
@@ -903,6 +916,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+    environment: fleetworks-release-images
     strategy:
       fail-fast: false
       matrix:
@@ -912,7 +926,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      IMAGE_BUILDER: buildx
+      IMAGE_BUILDER: ${{ needs.scope.outputs.automatic_image_builder }}
+      DEPOT_RELEASE_PROJECT_ID: ${{ vars.DEPOT_RELEASE_PROJECT_ID }}
+      DEPOT_REVIEW_PROJECT_ID: ${{ vars.DEPOT_REVIEW_PROJECT_ID }}
     steps: &release_image_steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -948,7 +964,7 @@ jobs:
           builder=(--builder "$IMAGE_BUILDER")
           if [[ "$IMAGE_BUILDER" == depot ]]; then
             if [[ -z "$DEPOT_RELEASE_PROJECT_ID" || "$DEPOT_RELEASE_PROJECT_ID" == "$DEPOT_REVIEW_PROJECT_ID" || -z "$DEPOT_TOKEN" ]]; then
-              echo '::error::Nightly Depot staging requires a distinct release project and its protected environment token'
+              echo '::error::Depot release staging requires a distinct release project and its protected environment token'
               exit 1
             fi
             builder+=(--depot-project "$DEPOT_RELEASE_PROJECT_ID")

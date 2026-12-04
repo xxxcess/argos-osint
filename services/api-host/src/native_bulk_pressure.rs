@@ -65,8 +65,9 @@ const SEED_RETAINED_MARGIN_BYTES: u64 = 1024 * 1024;
 /// for headroom instead of letting the scan fail partway.
 ///
 /// Rows come from the checkpoint `total` when one exists, else from
-/// `dataset_size_bytes / 64`. The result is capped at the parser's default
-/// budget, because admission can never offer more.
+/// `dataset_size_bytes / 64`, and never exceed the parser's row limit: a file
+/// with more rows fails validation instead of retaining them. The result is
+/// also capped at the parser's default budget, which admission can never exceed.
 // shortcut: assumes source IDs of at most 36 bytes and copies #91's charge
 // as a constant. Store the measured `peak_retained_bytes` on the checkpoint
 // and use it here once a catalog with longer IDs appears.
@@ -76,7 +77,8 @@ pub(super) fn seed_required_retained_bytes(
 ) -> u64 {
     let rows = checkpoint_total
         .filter(|total| *total > 0)
-        .unwrap_or(dataset_size_bytes / SEED_ROW_BYTES_GUESS);
+        .unwrap_or(dataset_size_bytes / SEED_ROW_BYTES_GUESS)
+        .min(ActorReadLimits::default().max_rows as u64);
     rows.saturating_mul(SEED_ID_SET_ROW_BYTES)
         .saturating_add(SEED_RETAINED_MARGIN_BYTES)
         .min(ActorReadLimits::default().max_retained_bytes)
@@ -1003,9 +1005,57 @@ mod tests {
         );
         assert_eq!(
             seed_required_retained_bytes(Some(10_000_000), 1),
-            32 * mib,
-            "the estimate never asks for more than the default budget"
+            100_000 * SEED_ID_SET_ROW_BYTES + mib,
+            "the estimate never counts more rows than the parser accepts"
         );
+    }
+
+    #[test]
+    fn fresh_bundled_seed_estimate_is_bounded_by_the_parser_row_limit() {
+        // The 139,885,998-byte bundled CSV has no checkpoint: size / 64 would
+        // be 2,185,718 rows and a 32 MiB request that no pause line can offer.
+        let required = seed_required_retained_bytes(None, 139_885_998);
+        assert_eq!(required, 100_000 * SEED_ID_SET_ROW_BYTES + 1024 * 1024);
+        assert!(required < ActorReadLimits::default().max_retained_bytes / 2);
+    }
+
+    #[test]
+    fn fresh_bundled_seed_is_admitted_with_headroom_and_still_waits_without_it() {
+        let limits = incident_limits();
+        let now = Instant::now();
+        let mut admission = Admission {
+            required_retained_bytes: seed_required_retained_bytes(None, 139_885_998),
+            ..Admission::default()
+        };
+        // 118.5 MiB pause and 80 MiB RSS leave a 9.6 MiB budget, below the
+        // 10.6 MiB this scan needs: genuinely insufficient headroom waits.
+        assert!(matches!(
+            admission.observe(&limits, rss(80), now).expect("tight"),
+            Decision::Wait {
+                reason: "worker_parser_headroom",
+                ..
+            }
+        ));
+        // At 70 MiB RSS the budget is 12.1 MiB: the fresh seed is admitted.
+        let after_cooldown = now + Duration::from_millis(u64::from(limits.cooldown_ms));
+        let Decision::Ready(budget) = admission
+            .observe(&limits, rss(70), after_cooldown)
+            .expect("fits")
+        else {
+            panic!("expected the fresh bundled seed to fit at 70 MiB RSS")
+        };
+        assert!(budget.retained_bytes >= admission.required_retained_bytes);
+        // Even an idle worker is admitted: the request no longer exceeds the
+        // pause line's headroom.
+        assert!(matches!(
+            Admission {
+                required_retained_bytes: admission.required_retained_bytes,
+                ..Admission::default()
+            }
+            .observe(&limits, rss(0), now)
+            .expect("idle"),
+            Decision::Ready(_)
+        ));
     }
 
     #[test]

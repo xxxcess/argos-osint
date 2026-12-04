@@ -25,6 +25,7 @@ use argos_osint_core::storage::setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
 use fleetworks_contracts::embedded_resources::ResourceAllocation;
 use fleetworks_contracts::readiness::DatasetRef;
+#[cfg(feature = "embedded")]
 use fleetworks_search_index::pressure::release_unused_heap;
 
 #[derive(Clone, Copy, Debug)]
@@ -202,6 +203,7 @@ impl ParserBudget {
 
     /// Release free pages before the Embedded index starts applying committed work.
     pub(super) fn release_seed_allocations(&self) {
+        #[cfg(feature = "embedded")]
         if self.reclaim_unused_memory {
             release_unused_heap();
         }
@@ -478,17 +480,21 @@ fn produce_actor_batches_with_probe(
 }
 
 fn measure(workspace: &Path, reclaim_from: Option<u64>) -> Measurement {
-    let resident = process_resident_bytes();
-    let reclaim = resident
+    let resident_bytes = process_resident_bytes();
+    #[cfg(feature = "embedded")]
+    let resident_bytes = if resident_bytes
         .zip(reclaim_from)
-        .is_some_and(|(resident, threshold)| resident >= threshold);
-    let resident = if reclaim && release_unused_heap() {
+        .is_some_and(|(resident, threshold)| resident >= threshold)
+        && release_unused_heap()
+    {
         process_resident_bytes()
     } else {
-        resident
+        resident_bytes
     };
+    #[cfg(not(feature = "embedded"))]
+    let _ = reclaim_from;
     Measurement {
-        resident_bytes: resident,
+        resident_bytes,
         workspace_free_bytes: argos_osint_core::hardware::filesystem_available_bytes(workspace),
     }
 }
@@ -836,7 +842,7 @@ mod tests {
         assert!(measured.resident_bytes.is_some_and(|value| value > 0));
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(all(feature = "embedded", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn combined_backend_rss_budget_coordinates_search_meter_and_bulk_admission() {
         let dir = tempfile::tempdir().expect("tempdir");

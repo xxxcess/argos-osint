@@ -61,7 +61,7 @@ SERVER_STORAGE_PATHS = {
 }
 DESKTOP_PACKAGES = ("-p", "fleetworks-desktop", "-p", "fleetworks-workstation", "-p", "fleetworks-contracts")
 EVENTS = ("push", "pull_request", "workflow_dispatch", "schedule")
-COMPONENTS = ("auto", "native", "backend", "all")
+COMPONENTS = ("auto", "native", "backend", "intel-web", "all")
 
 
 def component_plan(components, scopes, images):
@@ -70,6 +70,8 @@ def component_plan(components, scopes, images):
         return {"desktop", "local_backend"}, set()
     if components == "backend":
         return set(ALL_SCOPES - {"desktop", "web", "web_dev"}), set(BACKEND_IMAGES)
+    if components == "intel-web":
+        return {"web", "images"}, {"web"}
     if components == "all":
         return set(ALL_SCOPES), set(ALL_IMAGES)
     return set(scopes), set(images)
@@ -181,6 +183,8 @@ def raw_path_scopes(path):
         "crates/fleetworks-jobs/",
         "crates/argos-osint-core/src/storage/", "crates/argos-osint-core/tests/storage_",
         "crates/argos-osint-core/src/intel_recon/brief_",
+        # The seed parser's unit tests run only in the embedded storage lane.
+        "crates/argos-osint-core/src/actor_catalog",
     )):
         return scopes | {"server", "storage", "queue", "local_backend"}
     if path.startswith(SERVER_PREFIXES) or path == "scripts/fleetworks_atlas_smoke.py":

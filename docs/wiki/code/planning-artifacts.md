@@ -52,7 +52,7 @@ reproducible commands and results instead. Do not present planned checks as pass
 At completion, consolidate useful knowledge before any cleanup. Retain active
 plans and unresolved evidence locally. Remove only task-owned obsolete artifacts
 when safe, and repair references first. Never delete unrelated plans or unresolved evidence.
-TUI evidence follows [tui-verification.md](tui-verification.md).
+Evidence for the retired terminal clients is kept in [tui-verification.md](tui-verification.md) as historical reference; use [native-verification.md](native-verification.md) for current work.
 
 For the initial semantic-versioning setup, retain the curated
 [acceptance record](https://github.com/xxxcess/argos-osint/blob/15577471cf1e6d0472e918b96ff6868f4834fccf/.planning/2026-10-11-semantic-versioning/acceptance.md).

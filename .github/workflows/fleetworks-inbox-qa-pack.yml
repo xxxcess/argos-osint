@@ -24,6 +24,8 @@ permissions:
 
 env:
   FLEETWORKS_HEAD: ${{ inputs.head }}
+  FLEETWORKS_ACTIONS_RUN_ID: ${{ github.run_id }}
+  FLEETWORKS_ACTIONS_RUN_ATTEMPT: ${{ github.run_attempt }}
   QA_TARGET: ${{ inputs.target }}
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: never
@@ -99,8 +101,9 @@ jobs:
           import os
           receipt = Path(os.environ["RECEIPT"])
           value = json.loads(receipt.read_text())
-          value.update(source_sha=os.environ["FLEETWORKS_HEAD"], run_id=os.environ["GITHUB_RUN_ID"],
-                       run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]))
+          value.update(source_sha=os.environ["FLEETWORKS_HEAD"],
+                       run_id=os.environ["FLEETWORKS_ACTIONS_RUN_ID"],
+                       run_attempt=int(os.environ["FLEETWORKS_ACTIONS_RUN_ATTEMPT"]))
           receipt.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print(f"Inbox QA pack for `{value['target']}` at `{value['source_sha']}`", file=summary)

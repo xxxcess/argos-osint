@@ -6,6 +6,8 @@
 
 Atlas uses a private Rust-BERT worker. The worker scores the six ordered domain hypotheses defined by the [taxonomy](../../../crates/argos-osint-core/src/atlas_taxonomy.rs). Each domain has an independent score. The admission policy allows at most two qualifying domains and abstains on ambiguous ties. A cold deployment uses the configured, pinned DistilBERT MNLI baseline. Only the backend operator can install a verified fine-tuned candidate.
 
+[![Pinned Rust-BERT classification on Linux](../../diagrams/classifier-runtime.svg)](../../diagrams/classifier-runtime.html)
+
 ## Runtime and model identity
 
 The [standalone worker](../../../tools/atlas-bert) supplies LibTorch independently of the Fleetworks service host. The [classifier service](../../../services/api-host/src/classifier_service.rs) exposes authenticated private pin, validate, and inference routes for Distributed. A backend using the local workspace loads the same bounded model bundle and worker protocol. Workstation Status distinguishes reachability from verified inference. Registered native clients can read the persisted candidate model ID and activation revision through either transport. The declaration can be present before the worker verifies the checkpoint. The classic Atlas collection cycle is supported by the [Distributed overlay](../../../deploy/atlas-dispatch.md).

@@ -14,7 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from fleetworks_verify import ALL_IMAGES, ALL_SCOPES, BACKEND_IMAGES
+from fleetworks_verify import ALL_IMAGES, ALL_SCOPES, BACKEND_IMAGES, COMPONENTS
 from fleetworks_verify import github_plan_outputs, select_plan
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -159,7 +159,7 @@ def validate_scope(scope, event, base, head):
         raise ValueError("Image targets and the images verification scope must agree")
     if type(scope.get("full")) is not bool or scope.get("image_arches") != ["amd64", "arm64"]:
         raise ValueError("Scope plan requires an explicit full flag and both native Linux image architectures")
-    if scope.get("components") not in {"auto", "native", "backend", "all"}:
+    if scope.get("components") not in COMPONENTS:
         raise ValueError("Scope plan contains an unknown component selection")
     return {
         "native": "desktop" in scopes,

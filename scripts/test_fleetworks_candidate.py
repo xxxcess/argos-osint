@@ -27,6 +27,7 @@ from fleetworks_candidate import (
 from fleetworks_candidate import _json_bytes, _validated_dataset_pins, _verify_bundled_datasets
 from fleetworks_candidate import main, native_main, open_native, _run_cargo, apple_versions, cargo_companion_command, cargo_executable, cargo_native_command
 from fleetworks_candidate import artifact_version, checksum_line, elf_architecture, extract_native, linux_runtime_preflight, native_output, package_native, sha256, verify_engine_free
+from fleetworks_platform import PlatformInfo
 
 
 def fixture_datasets(test):
@@ -578,6 +579,57 @@ sys.stdout.write(sys.argv[2]); sys.stdout.flush()
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(subprocess.TimeoutExpired):
             _run_cargo([sys.executable, "-u", "-c", script], root=self.root, timeout=0.1)
 
+    def test_macos_ci_cargo_timeout_reaches_the_desktop_and_companion_builds(self):
+        (self.root / "version.txt").write_text("0.2.1\n")
+        (self.root / "Cargo.lock").write_text("synthetic lockfile\n")
+        companion = self.messages.replace(NATIVE_BINARY, COMPANION_BINARY)
+        result = {"app": str(self.root / NATIVE_APP)}
+        for arch, target, selection, profile in (
+            ("arm64", "aarch64-apple-darwin", "host", "debug"),
+            ("x86_64", "x86_64-apple-darwin", "x86_64-apple-darwin", "release"),
+        ):
+            with self.subTest(target=target, profile=profile):
+                info = PlatformInfo("Darwin", arch, arch, False, target, "1.95.0", target, "")
+                cargo = mock.Mock(side_effect=[self.messages, companion])
+                argv = [
+                    "fleetworks_candidate.py", "build-native", "--target", selection, "--profile", profile,
+                    "--cargo-timeout-seconds", "10800",
+                    "--inbox-pack-archive", str(self.root / "pack.tar.gz"),
+                    "--inbox-pack-digests", str(self.root / "digests.json"),
+                ]
+                with mock.patch("sys.argv", argv), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                     mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()), \
+                     mock.patch.multiple(
+                         "fleetworks_candidate", ROOT=self.root, detect=lambda: info,
+                         validate_toolchain=lambda *_: "1.95.0", native_output=lambda *_: self.root,
+                         repository_identity=lambda **_: ("1" * 40, False),
+                         locked_rune_revision=lambda: "2" * 40, _run=lambda *_: "",
+                         _inbox_pack_receipt=lambda *_: None, _run_cargo=cargo,
+                         package_native=lambda *_args, **_kwargs: result,
+                     ):
+                    self.assertEqual(main(), 0)
+                self.assertEqual([call.kwargs["timeout"] for call in cargo.call_args_list], [10800, 10800])
+                self.assertIn(NATIVE_BINARY, cargo.call_args_list[0].args[0])
+                self.assertIn(COMPANION_BINARY, cargo.call_args_list[1].args[0])
+
+    def test_cargo_timeout_override_is_bounded_and_macos_ci_only(self):
+        for target, actions, value, message in (
+            ("x86_64-apple-darwin", "true", "0", "must be between 1 and 10800"),
+            ("x86_64-apple-darwin", "true", "10801", "must be between 1 and 10800"),
+            ("x86_64-apple-darwin", "false", "10800", "requires a macOS GitHub Actions build"),
+            ("x86_64-unknown-linux-gnu", "true", "10800", "requires a macOS GitHub Actions build"),
+        ):
+            with self.subTest(target=target, actions=actions, value=value):
+                argv = ["fleetworks_candidate.py", "build-native", "--cargo-timeout-seconds", value]
+                stderr = io.StringIO()
+                with mock.patch("sys.argv", argv), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
+                     mock.patch("sys.stderr", stderr), mock.patch.multiple(
+                         "fleetworks_candidate", detect=lambda: None, resolve_native_target=lambda *_: target,
+                         validate_toolchain=mock.Mock(side_effect=AssertionError("invalid option reached build setup")),
+                     ):
+                    self.assertEqual(main(), 1)
+                self.assertIn(message, stderr.getvalue())
+
     def test_build_stages_are_visible_before_operations_and_stdout_keeps_artifact_interface(self):
         (self.root / "version.txt").write_text("0.2.1\n")
         (self.root / "Cargo.lock").write_text("synthetic lockfile\n")
@@ -605,6 +657,7 @@ sys.stdout.write(sys.argv[2]); sys.stdout.flush()
             self.assertIn("--message-format=json-render-diagnostics", stderr.getvalue())
             self.assertNotIn("--target", command, "implicit host keeps its existing cache graph")
             self.assertNotIn("ARGOS_EMBED", kwargs["environment"])
+            self.assertEqual(kwargs["timeout"], 3600)
             return self.messages
 
         def package(*_args, **_kwargs):
@@ -946,6 +999,12 @@ class LinuxNativeCandidateTests(unittest.TestCase):
             run_id=None, run_attempt="1", workflow="fixture", archive=False,
         )
         run_calls = []
+        cargo = mock.Mock(return_value=json.dumps({
+            "reason": "compiler-artifact",
+            "target": {"name": NATIVE_BINARY, "kind": ["bin"]},
+            "package_id": "path+file:///fixture/apps/fleetworks-desktop#0.2.1",
+            "executable": str(self.binary),
+        }) + "\n" + json.dumps({"reason": "build-finished", "success": True}))
         with mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", io.StringIO()), \
              mock.patch.multiple(
                  "fleetworks_candidate",
@@ -957,16 +1016,12 @@ class LinuxNativeCandidateTests(unittest.TestCase):
                  repository_identity=lambda **_: ("1" * 40, False),
                  locked_rune_revision=lambda: "2" * 40,
                  _run=lambda cmd, **kw: run_calls.append(cmd) or "",
-                 _run_cargo=lambda *_a, **_kw: json.dumps({
-                     "reason": "compiler-artifact",
-                     "target": {"name": NATIVE_BINARY, "kind": ["bin"]},
-                     "package_id": "path+file:///fixture/apps/fleetworks-desktop#0.2.1",
-                     "executable": str(self.binary),
-                 }) + "\n" + json.dumps({"reason": "build-finished", "success": True}),
+                 _run_cargo=cargo,
                  package_native=lambda *_a, **_kw: {"app": str(self.destination / "Fleetworks-linux-x86_64"), "manifest": str(self.destination / "manifest.json"), "identity": {}},
              ):
             self.assertEqual(native_main(args), 0)
         self.assertEqual(run_calls, [["readelf", "--version"]])
+        self.assertEqual(cargo.call_args.kwargs["timeout"], 3600)
 
     def test_companion_packaging_and_extraction_verify_macos_and_linux_archives(self):
         mac_bin = self.root / "mac-desktop"
@@ -1044,7 +1099,10 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         def clean_runner(command, **_kw):
             if "--invert" in command:
                 return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1fleetworks-jobs v0.2.1\n", "")
-            return subprocess.CompletedProcess(command, 0, "fleetworks-contracts v0.2.1\ntokio v1.53.3\n", "")
+            output = "fleetworks-contracts v0.2.1\ntokio v1.53.3\n"
+            if COMPANION_PACKAGE in command:
+                output += "fleetworks-search-index v0.2.1\ntantivy v0.27.0\n"
+            return subprocess.CompletedProcess(command, 0, output, "")
 
         summary = verify_engine_free(self.root, runner=clean_runner)
         self.assertTrue(summary["client_engine_free"])
@@ -1056,10 +1114,18 @@ class LinuxNativeCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Engine-free native crates"):
             verify_engine_free(self.root, runner=leaky_client_runner)
 
+        def missing_embedded_search_runner(command, **kw):
+            if COMPANION_PACKAGE in command and "--no-default-features" in command:
+                return subprocess.CompletedProcess(command, 0, "argos-api-host v0.2.1\n", "")
+            return clean_runner(command, **kw)
+
+        with self.assertRaisesRegex(ValueError, "Embedded companion .* lacks local actor search"):
+            verify_engine_free(self.root, runner=missing_embedded_search_runner)
+
         def leaky_sqlite_runner(command, **_kw):
             if "--invert" in command:
                 return subprocess.CompletedProcess(command, 0, "0rusqlite v0.41.1\n1argos-osint-api v0.2.1\n", "")
-            return subprocess.CompletedProcess(command, 0, "argos-api-host v0.2.1\n", "")
+            return clean_runner(command, **_kw)
 
         with self.assertRaisesRegex(ValueError, "fleetworks-jobs"):
             verify_engine_free(self.root, runner=leaky_sqlite_runner)

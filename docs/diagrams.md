@@ -53,16 +53,7 @@ Open a file under `docs/diagrams/` in a browser for the HTML page. Matching `.sv
 | Native Runtime, capture and separate acceptance | Data flow | [native-verification.html](diagrams/native-verification.html) | [native-verification.svg](diagrams/native-verification.svg) |
 | Agent handoffs | Process | [agent-team.html](diagrams/agent-team.html) | [agent-team.svg](diagrams/agent-team.svg) |
 
-The catalog covers current Fleetworks contracts and explicitly labeled target architectures. The [Jobs persistence plan](wiki/code/jobs-persistence.md) distinguishes implemented foundations from the pending authority cutover. Earlier design figures and dated verification evidence are collected in [the archive](archive/index.md).
-
-## Historical figures
-
-These CLI-only workflows were retired on 2026-11-12. Their diagrams preserve the former architecture; current replacements are linked below and the [retirement record](archive/cli-retirement.md) records disposition.
-
-| Historical figure | HTML | SVG | Current replacement |
-| --- | --- | --- | --- |
-| Retired Venture lifecycle | [venture-navigation.html](diagrams/venture-navigation.html) | [venture-navigation.svg](diagrams/venture-navigation.svg) | [Native connections](diagrams/native-connections.html) and [Docker image loop](diagrams/dev-loop-images.html) |
-| Retired CLI development loop | [dev-loop-cli.html](diagrams/dev-loop-cli.html) | [dev-loop-cli.svg](diagrams/dev-loop-cli.svg) | [Native app development loop](diagrams/dev-loop-native.html) |
+The catalog covers current Fleetworks contracts and explicitly labeled target architectures. The [Jobs persistence plan](wiki/code/jobs-persistence.md) distinguishes implemented foundations from the pending authority cutover. Earlier design figures and dated verification evidence are collected in [the archive](archive/index.md), including the figures for the CLI workflows retired on 2026-11-12 (see the [retirement record](archive/cli-retirement.md)).
 
 ## When to draw
 

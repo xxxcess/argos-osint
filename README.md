@@ -10,7 +10,7 @@ Fleetworks collects public-source intelligence, connects evidence to actors and 
 
 ## Approved visual direction
 
-The [matte canvas design reference](docs/design/matte-canvas/README.md) defines the approved native/shared-web target, exact reproduction recipes, symbol-only branding, continuous-scroll and stable-loading behavior. It includes four reviewed concept mockups and the [Quiet Orbit motion contract](docs/design/matte-canvas/motion.md).
+The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines the approved native/shared-web target, exact reproduction recipes, symbol-only branding, continuous-scroll and stable-loading behavior. It includes four reviewed concept mockups and the [Quiet Orbit motion contract](docs/design/matte-canvas/motion.md).
 
 ## Quick start
 
@@ -126,7 +126,9 @@ Choose the shortest loop for the changed surface. The native app/fixture graph i
 | Dependencies, Dockerfile, Compose or private search | Build the affected image with `docker buildx bake -f deploy/docker-bake.hcl <target>`, then use its isolated deployment checks. |
 | Packaging or release | Push and read the hosted CI results for that revision. |
 
-PRs targeting `dev`, `nightly` or `main` automatically run affected Linux x86_64 native and AMD64 backend checks when opened or updated. After first-pass CI succeeds, dispatch the affected macOS and React Native Web builds and checks for the same commit. Track Linux visual review in parallel. [CI review passes](docs/wiki/code/ci.md#nightly-gsd-order) Trusted pushes publish selected verified unsigned Mac ZIPs and dual-architecture GHCR images: `nightly` → nightly, `dev`/`main` → stable. [Visual checks/publication flow](docs/diagrams/native-release.html) · [Artifact identities and limits](docs/wiki/code/build-artifacts.md#hosted-artifacts-and-publication)
+PRs targeting `dev`, `nightly` or `main` run affected Linux x86_64 native and AMD64 backend checks when opened or updated. First-pass checks gate the Nightly merge. Selected Mac packages start alongside Linux and count toward second-pass verification for promotion to `dev`. Track affected app and Web review with the corresponding CI pass. [Nightly merge and dev promotion](docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
+
+Trusted pushes publish selected verified unsigned Mac ZIPs and dual-architecture GHCR images. The `nightly` branch publishes to the nightly channel, while `dev` and `main` publish to stable. [Visual checks and publication](docs/diagrams/native-release.html) · [Artifact identities and limits](docs/wiki/code/build-artifacts.md#hosted-artifacts-and-publication)
 
 Run host checks first, then the affected container loop, then hosted CI. [Full loop guide](docs/wiki/code/contributing.md#development-loops-local-cli-and-docker)
 

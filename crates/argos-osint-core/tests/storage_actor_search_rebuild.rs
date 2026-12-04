@@ -1135,11 +1135,8 @@ async fn high_rss_with_a_missing_disk_reading_keeps_the_measurement_unavailable_
     // RSS is above its resume line but the disk was not measured: the index
     // keeps the explicit unavailable pause that admission honors, and does
     // not yield to the seed under a reason admission ignores.
-    measure(
-        &mut status,
-        status.limits.memory_resume_bytes + 1,
-        1024 * 1024 * 1024,
-    );
+    let high_rss = status.limits.memory_resume_bytes + 1;
+    measure(&mut status, high_rss, 1024 * 1024 * 1024);
     status.pressure.as_mut().expect("pressure").disk_free_bytes = None;
     let at = Utc::now();
     assert!(matches!(

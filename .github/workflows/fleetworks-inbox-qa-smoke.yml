@@ -119,7 +119,6 @@ jobs:
           PACK_ATTEMPT: ${{ steps.pack.outputs.attempt }}
           APP_ATTEMPT: ${{ steps.app.outputs.attempt }}
           PROFILE: ${{ steps.app.outputs.profile }}
-          DEPOT_NATIVE_RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/nightly' && vars.FLEETWORKS_CI_PROVIDER == 'depot' && vars.DEPOT_NIGHTLY_NATIVE_ENABLED == 'true' }}
           QA_NIGHTLY_RELEASE: ${{ inputs.release-asset && github.event_name == 'push' && github.ref == 'refs/heads/nightly' }}
         shell: bash
         run: |
@@ -139,16 +138,9 @@ jobs:
           test "${#archives[@]}" = 1
           test "${#manifests[@]}" = 1
           version="${RELEASE_VERSION:-$(cat version.txt)}"
-          if [[ "$QA_TARGET:$PROFILE:$DEPOT_NATIVE_RELEASE" == x86_64-unknown-linux-gnu:release:true ]]; then
-            # The exact cross-job Actions artifact encloses the native Depot
-            # archive with Depot's internal run identity.
-            jq -e --arg head "$FLEETWORKS_HEAD" '.revision == $head and .dirty == false and .profile == "release"' \
-              "${manifests[0]}" >/dev/null
-          else
-            jq -e --arg head "$FLEETWORKS_HEAD" --arg run "$GITHUB_RUN_ID" --arg attempt "$APP_ATTEMPT" \
-              '.revision == $head and .run_id == $run and .run_attempt == $attempt and .dirty == false' \
-              "${manifests[0]}" >/dev/null
-          fi
+          jq -e --arg head "$FLEETWORKS_HEAD" --arg run "$GITHUB_RUN_ID" --arg attempt "$APP_ATTEMPT" \
+            '.revision == $head and .run_id == $run and .run_attempt == $attempt and .dirty == false' \
+            "${manifests[0]}" >/dev/null
           jq -e --arg head "$FLEETWORKS_HEAD" --arg run "$GITHUB_RUN_ID" --argjson attempt "$PACK_ATTEMPT" \
             --arg target "$QA_TARGET" \
             '.source_sha == $head and .run_id == $run and .run_attempt == $attempt and .target == $target' "$pack/digests.json" >/dev/null

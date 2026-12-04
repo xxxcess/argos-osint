@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from fleetworks_release import artifact_identity, commit_impact, main, plan_release
+from fleetworks_verify import ALL_IMAGES, ALL_SCOPES, component_plan
 
 
 class ReleasePlanTests(unittest.TestCase):
@@ -178,6 +179,18 @@ class ReleasePlanTests(unittest.TestCase):
         bert = self.plan(scope=self.scope(scopes=["bert"], images=[]))
         self.assertTrue(bert["publish"] and bert["bert"])
         self.assertFalse(bert["backend"] or bert["native"] or bert["web"])
+
+    def test_intel_web_dispatch_preserves_only_the_web_image_without_publication(self):
+        event = "workflow_dispatch"
+        scopes, images = component_plan("intel-web", ALL_SCOPES, ALL_IMAGES)
+        scope = self.scope(event=event, scopes=sorted(scopes), images=sorted(images))
+        scope["components"] = "intel-web"
+        plan = self.plan(branch="nightly", event=event, scope=scope)
+        self.assertFalse(plan["publish"])
+        self.assertTrue(plan["web"])
+        self.assertFalse(plan["backend"] or plan["native"] or plan["bert"])
+        self.assertEqual(plan["scope"]["scopes"], ["images", "web"])
+        self.assertEqual(plan["image_targets"], ["web"])
 
     def test_unreachable_and_other_channel_tags_cannot_inflate_stable(self):
         self.git("checkout", "--quiet", "-b", "unrelated")

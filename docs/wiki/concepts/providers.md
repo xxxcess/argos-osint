@@ -70,7 +70,7 @@ Failed outbound requests are structured.
 
 **Categories:** `auth`, `permission`, `invalid_model`, `configuration`, `malformed_request`, `unsupported_transport`, `rate_limited`, `server`, `timeout`, `network`, `stream_interrupted`, `premature_eof`, `sse_error`, `malformed_payload`, `token_limit`, `refused`, `empty`, `invalid_result`, `persistence`, `cancelled`
 
-Surfaces: Brain summary failure card, Jobs dashboard, `provider_verify` CLI. Events redact secrets.
+Surfaces: Brain summary failure card, Jobs dashboard. Events redact secrets.
 
 ## Budgeted executor
 

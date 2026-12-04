@@ -12,6 +12,11 @@ on:
       publish:
         type: boolean
         required: true
+      review-runner:
+        type: string
+        default: github
+      review-base:
+        type: string
       release-version:
         type: string
       linux-native:
@@ -35,8 +40,11 @@ on:
       bert:
         type: boolean
         required: true
+      inbox-qa:
+        type: boolean
+        default: false
     secrets:
-      depot-ci-token:
+      depot-review-ci-token:
         required: false
     outputs:
       desktop_linux_result:
@@ -67,16 +75,19 @@ jobs:
     uses: ./.github/workflows/fleetworks-native-linux-route.yml
     with:
       expected-head: ${{ inputs.head }}
+      provider: ${{ inputs.review-runner }}
+      base: ${{ inputs.review-base }}
       mode: ${{ inputs.full && 'full' || 'pr' }}
       profile: ${{ inputs.publish && 'release' || 'debug' }}
       capture-ui: ${{ inputs.publish }}
       release-version: ${{ inputs.release-version }}
+      inbox-qa: ${{ inputs.inbox-qa }}
     secrets:
-      depot-ci-token: ${{ secrets.depot-ci-token }}
+      depot-ci-token: ${{ inputs.review-runner == 'depot' && secrets.depot-review-ci-token || '' }}
 
   embedded:
     name: Affected embedded storage
-    if: inputs.storage
+    if: inputs.storage && inputs.review-runner == 'github'
     uses: ./.github/workflows/embedded.yml
     with:
       head: ${{ inputs.head }}
@@ -85,7 +96,7 @@ jobs:
 
   server:
     name: Backend suite / Linux ${{ matrix.arch }}
-    if: inputs.server
+    if: inputs.server && inputs.review-runner == 'github'
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +143,12 @@ jobs:
           rustc --version | grep -q '^rustc 1\.95\.0 '
           cargo fmt --all -- --check
           features=(--no-default-features --features server,nlp,classifier)
+          graph="$(cargo tree --locked --color never --prefix none --edges normal,build \
+            -p argos-api-host "${features[@]}")"
+          if grep -Eq '^(fleetworks-search-index|tantivy) v' <<< "$graph"; then
+            echo "::error::The Distributed runtime must use the private search service over HTTP"
+            exit 1
+          fi
           python3 scripts/fleetworks_verify.py timed --phase server-check -- \
             python3 scripts/agent_cargo.py check --timings --locked -p argos-api-host "${features[@]}"
           python3 scripts/fleetworks_verify.py timed --phase server-build -- \
@@ -243,15 +260,67 @@ jobs:
 
   bert:
     name: Atlas BERT runtime
-    if: inputs.bert
+    if: inputs.bert && inputs.review-runner == 'github'
     uses: ./.github/workflows/atlas-bert.yml
     with:
       head: ${{ inputs.head }}
       arch: ${{ inputs.backend-arch }}
 
+  embedded_depot:
+    name: Depot review / embedded / ${{ matrix.arch }}
+    if: inputs.storage && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.review-base }}
+      head: ${{ inputs.head }}
+      lane: embedded
+      arch: ${{ matrix.arch }}
+      scoped: ${{ github.event_name == 'pull_request' }}
+    secrets:
+      token: ${{ secrets.depot-review-ci-token }}
+
+  server_depot:
+    name: Depot review / server / ${{ matrix.arch }}
+    if: inputs.server && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.review-base }}
+      head: ${{ inputs.head }}
+      lane: server
+      arch: ${{ matrix.arch }}
+      full: ${{ inputs.full }}
+      storage: ${{ inputs.storage }}
+      queue: ${{ inputs.queue }}
+    secrets:
+      token: ${{ secrets.depot-review-ci-token }}
+
+  bert_depot:
+    name: Depot review / bert / ${{ matrix.arch }}
+    if: inputs.bert && inputs.review-runner == 'depot'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.backend-matrix) }}
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.review-base }}
+      head: ${{ inputs.head }}
+      lane: bert
+      arch: ${{ matrix.arch }}
+    secrets:
+      token: ${{ secrets.depot-review-ci-token }}
+
   results:
     name: Collect Core verification results
-    needs: [desktop_linux, embedded, server, bert]
+    needs: [desktop_linux, embedded, server, bert, embedded_depot, server_depot, bert_depot]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -266,9 +335,9 @@ jobs:
         id: results
         env:
           DESKTOP_LINUX_RESULT: ${{ needs.desktop_linux.result }}
-          EMBEDDED_RESULT: ${{ needs.embedded.result }}
-          SERVER_RESULT: ${{ needs.server.result }}
-          BERT_RESULT: ${{ needs.bert.result }}
+          EMBEDDED_RESULT: ${{ inputs.review-runner == 'depot' && needs.embedded_depot.result || needs.embedded.result }}
+          SERVER_RESULT: ${{ inputs.review-runner == 'depot' && needs.server_depot.result || needs.server.result }}
+          BERT_RESULT: ${{ inputs.review-runner == 'depot' && needs.bert_depot.result || needs.bert.result }}
         shell: bash
         run: |
           printf '%s=%s\n' desktop_linux_result "$DESKTOP_LINUX_RESULT" >> "$GITHUB_OUTPUT"

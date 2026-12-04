@@ -182,7 +182,7 @@ Embedded derives its writer, RSS, and disk limits from [Resources in native Sett
 | Index RSS | Pause/resume at 384/320 MiB by default |
 | Free disk | Pause/resume at 256/512 MiB free by default |
 | Source backlog | Pause/resume bulk production at 500,000/250,000 unacknowledged events |
-| Upstream priority | While an open seed cause exists and the index is not `source_complete`, an observation with RSS above the resume line or free disk below its resume line records `pressure_reason=upstream_priority`. Delivery then takes no new page, finishes a prepared batch and keeps serving queries. A full backlog lifts the floor so the index can drain |
+| Upstream priority | While an open seed cause exists and the index is not `source_complete`, an observation with RSS above the resume line or free disk below its resume line records `pressure_reason=upstream_priority`. A missing RSS or disk reading is never tight: it keeps `resource_measurement_unavailable`, which admission honors. Delivery then takes no new page, finishes a prepared batch and keeps serving queries. A full backlog lifts the floor so the index can drain |
 
 The index yields to its upstream seed through one control flag in
 `actor_search_control`, read by the shared delivery code in Embedded and
@@ -193,6 +193,7 @@ and the backlog bound still applies. The co-located seed check fails with
 `worker_memory_pressure` or `worker_workspace_disk_pressure` only when the
 throttle has lasted one index cooldown (60 s by default) and the same resource
 is still tight, so neither side waits on the other for longer than that.
+Schema v15 added `upstream_priority_since`; bootstrap backfills `''` on an existing v14 control row, and a runtime session refuses the store until that bootstrap runs. Test: [v14 upgrade](../../../crates/argos-osint-core/tests/storage_actor_search_rebuild.rs).
 A stale sample never fails the seed. On Linux glibc builds the Embedded index
 meter already returns free allocator pages whenever RSS is above the resume
 line, which is the floor's trigger, so the floor adds no second release path. Tests:

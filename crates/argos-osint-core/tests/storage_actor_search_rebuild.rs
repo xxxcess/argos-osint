@@ -13,6 +13,7 @@ use std::sync::Arc;
 use argos_osint_core::actor_catalog::Actor;
 use argos_osint_core::storage::actor_catalog;
 use argos_osint_core::storage::actor_search_outbox as index;
+use argos_osint_core::storage::bootstrap;
 use argos_osint_core::storage::connect_registry;
 use argos_osint_core::storage::connect_registry::RegistryAuthority;
 use argos_osint_core::storage::job_dispatch;
@@ -1121,6 +1122,94 @@ async fn upstream_seed_throttles_index_pages_and_never_pauses_the_seed() {
         panic!("a prepared batch finishes at the floor");
     };
     assert_eq!(again.batch.batch_id, prepared.batch.batch_id);
+}
+
+#[tokio::test]
+async fn high_rss_with_a_missing_disk_reading_keeps_the_measurement_unavailable_pause() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("search_live", "upstream_unmeasured").await;
+    let mut status = configured_index(&repo).await;
+    open_seed_cause(&repo).await;
+    // RSS is above its resume line but the disk was not measured: the index
+    // keeps the explicit unavailable pause that admission honors, and does
+    // not yield to the seed under a reason admission ignores.
+    measure(
+        &mut status,
+        status.limits.memory_resume_bytes + 1,
+        1024 * 1024 * 1024,
+    );
+    status.pressure.as_mut().expect("pressure").disk_free_bytes = None;
+    let at = Utc::now();
+    assert!(matches!(
+        coordinator_turn(&repo, "upstream-unmeasured-index", &status, at).await,
+        index::Preparation::Waiting
+    ));
+    let source = index::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert!(source.pressure_paused);
+    assert_eq!(source.pressure_reason, "resource_measurement_unavailable");
+}
+
+#[tokio::test]
+async fn schema_v14_store_without_upstream_priority_since_upgrades_to_a_readable_control_row() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("search_live", "upgrade_v14").await;
+    let _ = configured_index(&repo).await;
+    let owner = "upgrade-v14-index";
+    index::claim(&repo, owner, Utc::now())
+        .await
+        .expect("elect the coordinator")
+        .expect("coordinator lease");
+
+    // Shape a store that #90 bootstrapped at v14: the control row has no
+    // `upstream_priority_since` and the field is not defined yet.
+    repo.db()
+        .query(
+            "REMOVE FIELD upstream_priority_since ON actor_search_control;
+             UPDATE actor_search_control:catalog UNSET upstream_priority_since RETURN NONE;
+             UPSERT storage_meta:schema SET version = 14 RETURN NONE;",
+        )
+        .await
+        .expect("shape the v14 store")
+        .check()
+        .expect("v14 store statements");
+
+    // A runtime session refuses it until the explicit bootstrap runs.
+    assert!(bootstrap::verify_schema(repo.db()).await.is_err());
+    let upgraded = bootstrap::ensure_schema(repo.db())
+        .await
+        .expect("upgrade the v14 store in place");
+    assert_eq!(upgraded.previous, 14);
+    assert_eq!(upgraded.version, bootstrap::SCHEMA_VERSION);
+    bootstrap::verify_schema(repo.db())
+        .await
+        .expect("the runtime accepts the upgraded store");
+
+    // The control row reads back with the field's default.
+    let mut response = repo
+        .db()
+        .query("SELECT VALUE upstream_priority_since FROM ONLY actor_search_control:catalog")
+        .await
+        .expect("read the backfilled field")
+        .check()
+        .expect("backfill statement");
+    assert_eq!(
+        response
+            .take::<Option<String>>(0)
+            .expect("field value")
+            .as_deref(),
+        Some("")
+    );
+    index::claim(&repo, owner, Utc::now())
+        .await
+        .expect("the upgraded control row is readable");
+    assert!(index::observe(&repo).await.expect("observe").is_some());
 }
 
 #[tokio::test]

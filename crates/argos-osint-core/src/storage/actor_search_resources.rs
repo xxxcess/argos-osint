@@ -43,9 +43,10 @@ fn tight_resource(
     limits: &ActorIndexLimits,
     pressure: &ActorIndexPressure,
 ) -> Option<TightResource> {
-    if pressure.resident_bytes? > limits.memory_resume_bytes {
+    let (resident, disk_free) = (pressure.resident_bytes?, pressure.disk_free_bytes?);
+    if resident > limits.memory_resume_bytes {
         Some(TightResource::Memory)
-    } else if pressure.disk_free_bytes? < limits.disk_resume_free_bytes {
+    } else if disk_free < limits.disk_resume_free_bytes {
         Some(TightResource::Disk)
     } else {
         None

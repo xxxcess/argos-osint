@@ -153,6 +153,21 @@ impl ParserBudget {
             ..Default::default()
         }
     }
+
+    /// A retained-memory failure under a budget that live headroom shrank is
+    /// worker pressure, not a dataset property: the same bytes fit the default.
+    fn classify_parse_error(&self, error: anyhow::Error) -> anyhow::Error {
+        let headroom_sized = self.retained_bytes < ActorReadLimits::default().max_retained_bytes;
+        if headroom_sized
+            && error
+                .chain()
+                .any(|cause| cause.to_string() == "actor_parse_memory_budget")
+        {
+            error.context("worker_parser_headroom_budget")
+        } else {
+            error
+        }
+    }
     fn check_sample(&self, sample: Measurement) -> Result<()> {
         match physical_reason(&self.limits, sample, false, false) {
             Some(reason) => Err(anyhow::anyhow!(reason)),
@@ -376,7 +391,8 @@ fn scan_actors_with_probe(
             spool.write_all(&frame.0)?;
             Ok(())
         },
-    )?;
+    )
+    .map_err(|error| budget.classify_parse_error(error))?;
     super::verify_complete(reader, dataset)?;
     ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
     probe()?;
@@ -520,6 +536,14 @@ mod tests {
     }
 
     fn spool_fixture(rows: usize) -> (tempfile::TempDir, std::path::PathBuf, DatasetRef) {
+        spool_fixture_with_id_len(rows, 0)
+    }
+
+    /// `id_len` zero-pads each `synthetic-<n>` source ID to that many bytes (0 keeps it short).
+    fn spool_fixture_with_id_len(
+        rows: usize,
+        id_len: usize,
+    ) -> (tempfile::TempDir, std::path::PathBuf, DatasetRef) {
         use fleetworks_contracts::readiness::DatasetKind;
         use sha2::Digest;
         let root = tempfile::tempdir().expect("private fixture");
@@ -531,7 +555,8 @@ mod tests {
         let mut bytes = String::from("actor_id,actor_name,actor_type,aliases,name_normalized\n");
         for index in 0..rows {
             bytes.push_str(&format!(
-                "synthetic-{index},Harbor Union {index},organization,[],harbor union {index}\n"
+                "synthetic-{index:0>width$},Harbor Union {index},organization,[],harbor union {index}\n",
+                width = id_len.saturating_sub("synthetic-".len()),
             ));
         }
         std::fs::write(&path, bytes.as_bytes()).expect("fixture CSV");
@@ -657,6 +682,48 @@ mod tests {
         });
         assert!(receive.recv().await.expect("controlled error").is_err());
         assert!(producer.await.expect("joined malformed producer").is_err());
+    }
+
+    #[test]
+    fn headroom_sized_parser_budget_failure_is_retryable_worker_pressure() {
+        // 100,000 IDs of 100 bytes charge about 17.6 MiB of retained bytes with
+        // the compact ID set: more than an 8 MiB headroom-sized budget, less
+        // than the 32 MiB default. Short IDs no longer reach 8 MiB (#91).
+        let (_root, path, dataset) = spool_fixture_with_id_len(100_000, 100);
+        let cancel = AtomicBool::new(false);
+        let budget = ParserBudget {
+            retained_bytes: 8 * 1024 * 1024,
+            ..fixture_budget()
+        };
+        let error = scan_actors_with_probe(&path, &dataset, &budget, &cancel, || Ok(()))
+            .err()
+            .expect("the ID set cannot fit the headroom-sized budget");
+        let reason = super::super::safe_failure_reason(&error);
+        assert_eq!(reason, "setup_worker_parser_headroom");
+        assert!(super::super::is_worker_pressure_failure(reason));
+
+        let validated =
+            scan_actors_with_probe(&path, &dataset, &fixture_budget(), &cancel, || Ok(()))
+                .expect("the same CSV fits the 32 MiB default budget");
+        assert_eq!(validated.total, 100_000);
+    }
+
+    #[test]
+    fn exhausting_the_default_parser_budget_stays_a_dataset_limit() {
+        // 256-byte IDs need more than 32 MiB for the arena alone.
+        let (_root, path, dataset) = spool_fixture_with_id_len(100_000, 256);
+        let error = scan_actors_with_probe(
+            &path,
+            &dataset,
+            &fixture_budget(),
+            &AtomicBool::new(false),
+            || Ok(()),
+        )
+        .err()
+        .expect("the ID set cannot fit the default budget");
+        let reason = super::super::safe_failure_reason(&error);
+        assert_eq!(reason, "setup_dataset_resource_budget");
+        assert!(!super::super::is_worker_pressure_failure(reason));
     }
 
     #[test]

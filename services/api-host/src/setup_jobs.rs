@@ -57,8 +57,8 @@ pub(crate) fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
             "worker_parse_resource_budget"
             | "worker_seed_resource_budget"
             | "worker_training_resource_budget" => return "setup_worker_resource_pressure",
-            "worker_training_input_budget"
-            | "actor_parse_memory_budget"
+            "worker_parser_headroom_budget" => return "setup_worker_parser_headroom",
+            "actor_parse_memory_budget"
             | "actor_parse_raw_record_budget"
             | "actor_parse_row_budget"
             | "actor_parse_identity_expansion_budget"
@@ -78,6 +78,7 @@ pub(crate) fn is_worker_pressure_failure(reason: &str) -> bool {
         "setup_worker_memory_pressure"
             | "setup_worker_disk_pressure"
             | "setup_worker_pressure_unavailable"
+            | "setup_worker_parser_headroom"
     )
 }
 
@@ -532,6 +533,10 @@ mod tests {
             (
                 "worker_pressure_unknown",
                 "setup_worker_pressure_unavailable",
+            ),
+            (
+                "worker_parser_headroom_budget",
+                "setup_worker_parser_headroom",
             ),
         ] {
             assert_eq!(safe_failure_reason(&anyhow::anyhow!(code)), reason);

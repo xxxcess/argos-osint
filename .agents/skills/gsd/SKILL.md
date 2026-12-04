@@ -24,7 +24,7 @@ Use GitHub Actions to orchestrate applicable hosted checks, tests, builds, image
 
 Both Nightly review passes default to Depot CI for selected Linux builds and checks and Depot Container Builds for selected images. Both Mac targets run on GitHub-hosted Macs. Estimate duration from the affected targets, build profile, available cache and comparable runs. Record the runner with the verification scope and report any runner or access failure that prevents a required check. [Per-pass settings](../../../docs/wiki/code/ci.md#switch-the-default-provider)
 
-For same-repository Nightly PRs, both selected Mac package jobs start alongside Linux when the first-pass scope plan succeeds. Review the retained packages and production-view fixtures as they become available. After the first pass succeeds, dispatch the second pass for the same head and base. It reuses the verified Mac results and runs the remaining selected checks.
+For same-repository Nightly PRs, both selected Mac package jobs start alongside Linux when the first-pass scope plan succeeds. Review the retained packages and production-view fixtures as they become available. Dispatch the second pass for the same head and base as soon as first-pass **Fleetworks required** succeeds. It waits for the selected Mac results while running the remaining selected checks.
 
 Use a [scoped Mac dispatch](../../../docs/wiki/code/ci.md#start-mac-packages-early) if the regular first pass cannot supply a required preview. Use a workflow branch with the candidate's packaging contract when dispatching an open Nightly PR by number. Record the preview separately from the required same-head second pass.
 
@@ -89,8 +89,8 @@ Run these steps in order. UI uses the visual review routine below.
    | --- | --- | --- |
    | 1 | Affected AMD64 backend, embedded, backend images and other selected backend checks | Fix in the first pass |
    | 1 | `Linux app / x86_64-unknown-linux-gnu` | Fix in the first pass and collect the exact-head reviewer verdict |
-   | 1 | Selected Intel and Apple Silicon Mac app jobs | Fix in the first pass for same-repository Nightly PRs and record exact-head evidence |
-   | 2 | Remaining backend architectures, `Scoped web` and Web images | Dispatch as soon as first-pass CI succeeds. Selected Mac jobs also run if first-pass Mac verification is missing |
+   | 2 | Selected Intel and Apple Silicon Mac app jobs | On same-repository Nightly PRs, verify the results of the early jobs and record exact-head evidence |
+   | 2 | Remaining backend architectures, `Scoped web` and Web images | Dispatch as soon as the first-pass Linux and policy gate succeeds. Selected Mac jobs run here when a successful exact-base first pass lacks matching Mac evidence |
 
    A runner-capacity or toolchain failure (lost runner, no capacity, GitHub 5xx, a C build such as `blake3`) is not our code: rerun the failed jobs at most twice per commit with `gh api -X POST repos/xxxcess/argos-osint/actions/runs/<id>/rerun-failed-jobs` once the run has completed, then report it without changing code. Fix real failures at the root cause. Refresh visual-regression baselines only from CI capture artifacts, never from local renders.
 9. **Keep docs and design in sync.** Update affected docs, tags and diagrams in the same change ([conventions](../../../docs/wiki/code/conventions.md)). Keep [docs/design/matte-canvas](../../../docs/design/matte-canvas/README.md) consistent with the code and add reproduction steps for anything generated or derived. Do not touch work the owner put on hold.

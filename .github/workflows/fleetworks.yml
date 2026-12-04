@@ -1,7 +1,11 @@
 name: Fleetworks
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+    format('Fleetworks second pass #{0}', inputs.pr) || github.event.pull_request.title ||
+    github.event.head_commit.message || 'Fleetworks' }}
 
 # Nightly PRs start selected Mac packages alongside the Linux first pass.
-# Dispatch the second pass after first-pass CI succeeds.
+# Linux gates the first pass. The second pass verifies or reuses the Mac packages.
 # Branch publication keeps the complete release gates.
 on:
   push:
@@ -130,7 +134,7 @@ jobs:
     needs: macos_preview_scope
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &macos_matrix
         include:
           - target: x86_64-apple-darwin
             runner: macos-15-intel
@@ -154,6 +158,9 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.release.outputs.head }}
+      promotion_base: ${{ steps.promotion.outputs.base }}
+      promotion_base_ref: ${{ steps.promotion.outputs.base_ref }}
+      first_run_id: ${{ steps.promotion.outputs.first_run_id }}
       desktop_linux: ${{ steps.verification.outputs.desktop_linux }}
       core_native_linux: ${{ steps.verification.outputs.core_native_linux }}
       desktop_macos: ${{ steps.verification.outputs.desktop_macos }}
@@ -175,7 +182,6 @@ jobs:
       storage: ${{ steps.verification.outputs.storage }}
       bert: ${{ steps.verification.outputs.bert }}
       inbox_qa: ${{ steps.verification.outputs.inbox_qa }}
-      inbox_qa_packs: ${{ steps.verification.outputs.inbox_qa_packs }}
       web: ${{ steps.verification.outputs.web }}
       web_dev: ${{ steps.verification.outputs.web_dev }}
       images: ${{ steps.verification.outputs.images }}
@@ -472,7 +478,6 @@ jobs:
             ${{ github.event_name == 'pull_request' &&
                 github.event.pull_request.base.ref == 'nightly' &&
                 github.event.pull_request.head.repo.full_name == github.repository }}
-          FIRST_PASS_MACOS_VERIFIED: ${{ steps.promotion.outputs.macos_verified }}
           INBOX_QA_ELIGIBLE: >-
             ${{ (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly') ||
                 (github.event_name == 'workflow_dispatch' && inputs.stage == 'second' && steps.promotion.outputs.base_ref == 'nightly') ||
@@ -530,6 +535,39 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/trusted-planner" "$RUNNER_TEMP/trusted-planner-ready"
 
+  reuse_macos:
+    name: Verify first-pass Mac packages
+    needs: scope
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+      needs.scope.outputs.desktop_macos == 'true' && needs.scope.outputs.promotion_base_ref == 'nightly'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 230
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      reused: ${{ steps.reuse.outputs.reused }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.scope.outputs.head }}
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: .github/scripts/fleetworks_ci.py
+          sparse-checkout-cone-mode: false
+      - name: ${{ format('Await first-pass run {0} at {1}', needs.scope.outputs.first_run_id, needs.scope.outputs.promotion_base) }}
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD: ${{ needs.scope.outputs.head }}
+          EXPECTED_BASE: ${{ needs.scope.outputs.promotion_base }}
+          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
+          MACOS_QA_REQUIRED: ${{ needs.scope.outputs.inbox_qa }}
+        run: python3 .github/scripts/fleetworks_ci.py reuse-macos --output "$GITHUB_OUTPUT"
+
   gsd_core:
     name: "GSD Nightly: Core"
     needs: scope
@@ -580,18 +618,16 @@ jobs:
 
   gsd_ui_macos:
     name: "GSD Nightly: UI / Mac app / ${{ matrix.target }}"
-    needs: scope
+    needs: [scope, reuse_macos]
     if: >-
       ${{ !cancelled() && needs.scope.result == 'success' &&
-        needs.scope.outputs.desktop_macos == 'true' }}
+        needs.scope.outputs.desktop_macos == 'true' &&
+        ((needs.reuse_macos.result == 'success' && needs.reuse_macos.outputs.reused == 'false') ||
+         (needs.reuse_macos.result == 'skipped' &&
+          (inputs.stage != 'second' || contains(fromJSON('["dev","main"]'), needs.scope.outputs.promotion_base_ref)))) }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
-          - target: aarch64-apple-darwin
-            runner: macos-15
+      matrix: *macos_matrix
     uses: ./.github/workflows/fleetworks-native.yml
     with:
       expected-head: ${{ needs.scope.outputs.head }}
@@ -600,14 +636,31 @@ jobs:
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
       inbox-qa: ${{ needs.scope.outputs.inbox_qa == 'true' }}
 
-  inbox_qa_embedded:
+  inbox_qa_embedded_linux:
+    name: Inbox QA Embedded / x86_64-unknown-linux-gnu
+    needs: [scope, gsd_ui]
+    if: >-
+      ${{ !cancelled() && needs.scope.result == 'success' &&
+        needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' &&
+        needs.gsd_ui.outputs.desktop_linux_result == 'success' }}
+    uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      head: ${{ needs.scope.outputs.head }}
+      target: x86_64-unknown-linux-gnu
+      runner: ubuntu-24.04
+      release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
+      release-asset: ${{ fromJson(needs.scope.outputs.release_plan).inbox_qa == true }}
+
+  inbox_qa_embedded_macos:
     name: Inbox QA Embedded / ${{ matrix.target }}
-    needs: [scope, gsd_ui, gsd_ui_macos]
-    if: ${{ !cancelled() && needs.scope.outputs.inbox_qa == 'true' }}
+    needs: [scope, gsd_ui_macos]
+    if: ${{ !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.inbox_qa == 'true' && needs.gsd_ui_macos.result == 'success' }}
     strategy:
       fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.scope.outputs.inbox_qa_packs) }}
+      matrix: *macos_matrix
     uses: ./.github/workflows/fleetworks-inbox-qa-smoke.yml
     permissions:
       contents: read
@@ -804,7 +857,7 @@ jobs:
 
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
-    needs: [scope, gsd_core, gsd_ui, gsd_ui_macos, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded]
+    needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
     if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -812,8 +865,6 @@ jobs:
       - name: Require success for every selected scope
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
-          PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}
-          MAC_SELECTED: ${{ needs.scope.outputs.desktop_macos }}
           CORE_LINUX_SELECTED: ${{ needs.scope.outputs.core_native_linux }}
           UI_LINUX_SELECTED: ${{ needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true' }}
           LOCAL_BACKEND_SELECTED: ${{ needs.scope.outputs.local_backend }}
@@ -829,7 +880,6 @@ jobs:
           IMAGE_TARGETS: ${{ needs.scope.outputs.image_targets }}
           QUEUE_SELECTED: ${{ needs.scope.outputs.queue }}
           STORAGE_SELECTED: ${{ needs.scope.outputs.storage }}
-          DESKTOP_RESULT: ${{ needs.gsd_ui_macos.result }}
           CORE_LINUX_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.desktop_linux_result }}
           UI_LINUX_RESULT: ${{ needs.gsd_ui.result == 'skipped' && 'skipped' || needs.gsd_ui.outputs.desktop_linux_result }}
           SERVER_RESULT: ${{ needs.gsd_core.result == 'skipped' && 'skipped' || needs.gsd_core.outputs.server_result }}
@@ -839,8 +889,8 @@ jobs:
           BUILDX_IMAGES_RESULT: ${{ needs.images_buildx.result }}
           DEPOT_IMAGES_RESULT: ${{ needs.images_depot.result }}
           NATIVE_EMBEDDED_IMAGE_RESULT: ${{ needs.native_embedded_image.result }}
-          INBOX_QA_SELECTED: ${{ needs.scope.outputs.inbox_qa }}
-          INBOX_QA_EMBEDDED_RESULT: ${{ needs.inbox_qa_embedded.result }}
+          INBOX_QA_LINUX_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_linux == 'true' }}
+          INBOX_QA_LINUX_RESULT: ${{ needs.inbox_qa_embedded_linux.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -857,16 +907,6 @@ jobs:
               *) echo "::error::$1 selected=${2:-missing} result=${3:-missing}"; return 1 ;;
             esac
           }
-          # Other platform app builds always report, but only block trusted publication, whose
-          # release plan attaches their archives. A red build stays red in its own check.
-          report() {
-            printf '%s (reported, not required): selected=%s result=%s\n' "$1" "${2:-missing}" "${3:-missing}" >> "$GITHUB_STEP_SUMMARY"
-            case "$2:$3" in
-              true:success|false:skipped) ;;
-              true:failure) echo "::warning::$1 failed; it does not block this gate" ;;
-              *) echo "::notice::$1 selected=${2:-missing} result=${3:-missing}; it does not block this gate" ;;
-            esac
-          }
           failed=0
           for value in "$QUEUE_SELECTED" "$STORAGE_SELECTED"; do
             case "$value:$SERVER_SELECTED" in
@@ -878,11 +918,6 @@ jobs:
             true:true|false:true|false:false) ;;
             *) echo '::error::Development browser scope needs the web gate'; failed=1 ;;
           esac
-          if [[ "$PUBLISH_SELECTED" == true || "$FLEETWORKS_STAGE" != standard ]]; then
-            verify desktop "$MAC_SELECTED" "$DESKTOP_RESULT" || failed=1
-          else
-            report desktop "$MAC_SELECTED" "$DESKTOP_RESULT"
-          fi
           verify "Core Linux native" "$CORE_LINUX_SELECTED" "$CORE_LINUX_RESULT" || failed=1
           verify "UI Linux native" "$UI_LINUX_SELECTED" "$UI_LINUX_RESULT" || failed=1
           verify server "$SERVER_SELECTED" "$SERVER_RESULT" || failed=1
@@ -896,7 +931,7 @@ jobs:
           verify images_buildx "$BUILDX_IMAGES_SELECTED" "$BUILDX_IMAGES_RESULT" || failed=1
           verify images_depot "$DEPOT_IMAGES_SELECTED" "$DEPOT_IMAGES_RESULT" || failed=1
           verify native_embedded_image "$NATIVE_EMBEDDED_IMAGE_SELECTED" "$NATIVE_EMBEDDED_IMAGE_RESULT" || failed=1
-          verify "Inbox QA Embedded" "$INBOX_QA_SELECTED" "$INBOX_QA_EMBEDDED_RESULT" || failed=1
+          verify "Inbox QA Embedded / Linux" "$INBOX_QA_LINUX_SELECTED" "$INBOX_QA_LINUX_RESULT" || failed=1
           case "$REVIEW_IMAGE_SKIP_REASON" in
             fork) reason='fork pull request' ;;
             outside_nightly) reason='outside the nightly review scope; use an exact-head manual image-builder dispatch to verify' ;;
@@ -912,10 +947,76 @@ jobs:
             "${LOCAL_BACKEND_SELECTED:-missing}" "${WEB_DEV_SELECTED:-missing}" >> "$GITHUB_STEP_SUMMARY"
           exit "$failed"
 
+  required:
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks required' || 'Fleetworks first pass' }}
+    needs: source_checks
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # Linked PR metadata can reflect a base that moved after the run started.
+      - name: Require first-pass checks at ${{ github.event.pull_request.base.sha }}
+        env:
+          SOURCE_RESULT: ${{ needs.source_checks.result }}
+        run: test "$SOURCE_RESULT" = success
+
+  macos_checks:
+    name: Fleetworks Mac checks
+    needs: [scope, reuse_macos, gsd_ui_macos, inbox_qa_embedded_macos]
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify the selected Mac packages and offline inference checks
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}
+          MAC_SELECTED: ${{ needs.scope.outputs.desktop_macos }}
+          MAC_RESULT: ${{ needs.gsd_ui_macos.result }}
+          QA_SELECTED: ${{ needs.scope.outputs.inbox_qa == 'true' && needs.scope.outputs.desktop_macos == 'true' }}
+          QA_RESULT: ${{ needs.inbox_qa_embedded_macos.result }}
+          REUSE_SELECTED: ${{ inputs.stage == 'second' && needs.scope.outputs.promotion_base_ref == 'nightly' && needs.scope.outputs.desktop_macos == 'true' }}
+          REUSE_RESULT: ${{ needs.reuse_macos.result }}
+          REUSED: ${{ needs.reuse_macos.outputs.reused }}
+          FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$SCOPE_RESULT" = success
+          verify() {
+            printf '%s: selected=%s result=%s\n' "$1" "${2:-missing}" "${3:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            case "$2:$3" in
+              true:success|false:skipped) ;;
+              *) echo "::error::$1 selected=${2:-missing} result=${3:-missing}"; return 1 ;;
+            esac
+          }
+          case "$REUSE_SELECTED:$REUSE_RESULT:$REUSED" in
+            true:success:true)
+              verify "Mac packages in this run" false "$MAC_RESULT"
+              verify "Mac offline inference in this run" false "$QA_RESULT"
+              printf 'Verified Mac packages from first-pass run %s. Offline inference selected=%s.\n' \
+                "$FIRST_RUN_ID" "$QA_SELECTED" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            true:success:false|false:skipped:) ;;
+            *) echo "::error::Mac reuse selected=$REUSE_SELECTED result=$REUSE_RESULT reused=${REUSED:-missing}"; exit 1 ;;
+          esac
+          if [[ "$MAC_SELECTED:$FLEETWORKS_STAGE:$PUBLISH_SELECTED:$QA_SELECTED" == true:standard:false:false ]]; then
+            printf 'Mac package result for this standard run: %s\n' "${MAC_RESULT:-missing}" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$MAC_RESULT" != success ]]; then
+              echo "::warning::Mac app checks finished with ${MAC_RESULT:-missing}"
+            fi
+          else
+            verify "Mac app" "$MAC_SELECTED" "$MAC_RESULT"
+          fi
+          verify "Inbox QA Embedded / macOS" "$QA_SELECTED" "$QA_RESULT"
+
   release_images:
     name: Verified release image staging / Linux ${{ matrix.arch }}
-    needs: [scope, source_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
+    needs: [scope, source_checks, macos_checks]
+    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref)
     permissions:
       contents: read
       packages: write
@@ -998,8 +1099,8 @@ jobs:
 
   release_images_nightly:
     name: Verified nightly release image staging (${{ needs.scope.outputs.automatic_image_builder }}) / Linux ${{ matrix.arch }}
-    needs: [scope, source_checks]
-    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
+    needs: [scope, source_checks, macos_checks]
+    if: always() && needs.scope.result == 'success' && needs.source_checks.result == 'success' && needs.macos_checks.result == 'success' && needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true'
     permissions:
       contents: read
       packages: write
@@ -1020,13 +1121,14 @@ jobs:
 
   prepublish:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular artifact checks' || inputs.stage == 'second' && 'Fleetworks second pass artifact checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual artifact checks' || 'Fleetworks artifact checks' }}
-    needs: [scope, source_checks, release_images, release_images_nightly]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    needs: [scope, source_checks, macos_checks, release_images, release_images_nightly]
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
       - name: Require source checks and every selected release image
         env:
           SOURCE_RESULT: ${{ needs.source_checks.result }}
+          MAC_RESULT: ${{ needs.macos_checks.result }}
           BUILDX_SELECTED: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release != 'true' }}
           NIGHTLY_SELECTED: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.images == 'true' && needs.scope.outputs.trusted_nightly_release == 'true' }}
           BUILDX_RESULT: ${{ needs.release_images.result }}
@@ -1034,6 +1136,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$SOURCE_RESULT" = success
+          test "$MAC_RESULT" = success
           verify_staging() {
             case "$2:$3" in
               true:success|false:skipped) ;;
@@ -1122,18 +1225,19 @@ jobs:
           python3 .github/scripts/publish_release.py --plan "$RUNNER_TEMP/release-plan.json" \
             --directory "$RUNNER_TEMP/release"
 
-  required:
-    name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
+  verification:
+    name: ${{ github.event_name == 'pull_request' && 'Fleetworks branch verification' || inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular verification' || inputs.stage == 'second' && 'Fleetworks second pass' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual verification' || 'Fleetworks required' }}
     needs: [scope, prepublish, publish]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && github.event_name != 'pull_request' && needs.scope.result != 'skipped'
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every selected check and publication
+      - name: ${{ inputs.stage == 'second' && format('Require second-pass checks at {0}', needs.scope.outputs.promotion_base) || 'Require every selected check and publication' }}
         env:
           CHECKS_RESULT: ${{ needs.prepublish.result }}
           PUBLISH_SELECTED: ${{ needs.scope.outputs.publish }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
         run: |
+          set -euo pipefail
           test "$CHECKS_RESULT" = success
           case "$PUBLISH_SELECTED:$PUBLISH_RESULT" in
             true:success|false:skipped) ;;

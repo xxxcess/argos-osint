@@ -169,7 +169,7 @@ retirement paths preserve this shared corpus and index.
 
 The validated [ActorIndexLimits](../../../crates/fleetworks-contracts/src/actor_index.rs)
 policy applies to one backend resource. The following defaults apply to Distributed.
-Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup.
+Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup. Embedded headroom has a 64 MiB floor and the RSS resume line sits at least 16 MiB below the pause line. After a degraded start-up memory reading, Embedded measures again while running and raises the RSS pause/resume lines once memory reads normal. The writer budget keeps its start-up size. Distributed limits do not change.
 
 | Control | Current starting policy |
 | --- | --- |
@@ -221,7 +221,11 @@ limits raw records to 64 KiB, headers to 64 fields, rows to 100,000, retained
 actors/IDs/metadata to at most 32 MiB (less with limited memory headroom), and
 name/alias expansion before transaction construction. Cancellation/resource probes
 run during parsing. A validated upload can still fail an explicit worker budget;
-the retained input is dropped before source writes. Later pressure cancels and
+the retained input is dropped before source writes. Admission sizes the retained
+budget from live headroom as a quarter of the distance to the RSS pause line. When
+that shrunk budget, not the 32 MiB default, is what the catalog exceeds, the
+attempt fails as `setup_worker_parser_headroom` worker pressure and is retried
+like the other pressure codes ([failure codes](actor-catalog.md#seed-failure-codes)). Later pressure cancels and
 awaits owned work, retaining honest committed partial source/index intent.
 
 Tools has an independent bounded execution lane. Seed and Natural training share

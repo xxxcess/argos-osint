@@ -153,6 +153,21 @@ impl ParserBudget {
             ..Default::default()
         }
     }
+
+    /// A retained-memory failure under a budget that live headroom shrank is
+    /// worker pressure, not a dataset property: the same bytes fit the default.
+    fn classify_parse_error(&self, error: anyhow::Error) -> anyhow::Error {
+        let headroom_sized = self.retained_bytes < ActorReadLimits::default().max_retained_bytes;
+        if headroom_sized
+            && error
+                .chain()
+                .any(|cause| cause.to_string() == "actor_parse_memory_budget")
+        {
+            error.context("worker_parser_headroom_budget")
+        } else {
+            error
+        }
+    }
     fn check_sample(&self, sample: Measurement) -> Result<()> {
         match physical_reason(&self.limits, sample, false, false) {
             Some(reason) => Err(anyhow::anyhow!(reason)),
@@ -210,6 +225,15 @@ impl ParserBudget {
     }
 }
 
+/// The Embedded limits for one admission poll. The shared allocation is read
+/// on every poll, so a memory budget raised by a later re-measure reaches a
+/// seed that is already waiting instead of leaving it on its start-up copy.
+fn embedded_limits(
+    resources: &impl Fn() -> Option<ResourceAllocation>,
+) -> Option<ActorIndexLimits> {
+    resources().map(ResourceAllocation::actor_index_limits)
+}
+
 /// Wait before reading/parsing any bulk input, retaining no Actor Vec. The
 /// existing delivery future owns renewals/cancellation and the separate Tools
 /// lane continues while this lane waits. OS reads run on a blocking worker.
@@ -219,17 +243,17 @@ pub(super) async fn await_admission(
     workspace: &Path,
     cancel: &AtomicBool,
     reclaim_unused_memory: bool,
-    allocation: Option<ResourceAllocation>,
+    resources: impl Fn() -> Option<ResourceAllocation>,
 ) -> Result<ParserBudget> {
     let mut policy = Admission {
         reclaim_unused_memory,
-        spool_budget_bytes: allocation.map(|allocation| allocation.disk_budget_bytes),
+        spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
         ..Admission::default()
     };
     loop {
         ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
-        let limits = match allocation {
-            Some(allocation) => allocation.actor_index_limits(),
+        let limits = match embedded_limits(&resources) {
+            Some(limits) => limits,
             None => actor_search_outbox::resource_limits(repo).await?,
         };
         let reclaim_from = reclaim_unused_memory.then_some(limits.memory_resume_bytes);
@@ -376,7 +400,8 @@ fn scan_actors_with_probe(
             spool.write_all(&frame.0)?;
             Ok(())
         },
-    )?;
+    )
+    .map_err(|error| budget.classify_parse_error(error))?;
     super::verify_complete(reader, dataset)?;
     ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
     probe()?;
@@ -520,6 +545,14 @@ mod tests {
     }
 
     fn spool_fixture(rows: usize) -> (tempfile::TempDir, std::path::PathBuf, DatasetRef) {
+        spool_fixture_with_id_len(rows, 0)
+    }
+
+    /// `id_len` zero-pads each `synthetic-<n>` source ID to that many bytes (0 keeps it short).
+    fn spool_fixture_with_id_len(
+        rows: usize,
+        id_len: usize,
+    ) -> (tempfile::TempDir, std::path::PathBuf, DatasetRef) {
         use fleetworks_contracts::readiness::DatasetKind;
         use sha2::Digest;
         let root = tempfile::tempdir().expect("private fixture");
@@ -531,7 +564,8 @@ mod tests {
         let mut bytes = String::from("actor_id,actor_name,actor_type,aliases,name_normalized\n");
         for index in 0..rows {
             bytes.push_str(&format!(
-                "synthetic-{index},Harbor Union {index},organization,[],harbor union {index}\n"
+                "synthetic-{index:0>width$},Harbor Union {index},organization,[],harbor union {index}\n",
+                width = id_len.saturating_sub("synthetic-".len()),
             ));
         }
         std::fs::write(&path, bytes.as_bytes()).expect("fixture CSV");
@@ -657,6 +691,131 @@ mod tests {
         });
         assert!(receive.recv().await.expect("controlled error").is_err());
         assert!(producer.await.expect("joined malformed producer").is_err());
+    }
+
+    #[test]
+    fn headroom_sized_parser_budget_failure_is_retryable_worker_pressure() {
+        // 100,000 IDs of 100 bytes charge about 17.6 MiB of retained bytes with
+        // the compact ID set: more than an 8 MiB headroom-sized budget, less
+        // than the 32 MiB default. Short IDs no longer reach 8 MiB (#91).
+        let (_root, path, dataset) = spool_fixture_with_id_len(100_000, 100);
+        let cancel = AtomicBool::new(false);
+        let budget = ParserBudget {
+            retained_bytes: 8 * 1024 * 1024,
+            ..fixture_budget()
+        };
+        let error = scan_actors_with_probe(&path, &dataset, &budget, &cancel, || Ok(()))
+            .err()
+            .expect("the ID set cannot fit the headroom-sized budget");
+        let reason = super::super::safe_failure_reason(&error);
+        assert_eq!(reason, "setup_worker_parser_headroom");
+        assert!(super::super::is_worker_pressure_failure(reason));
+
+        let validated =
+            scan_actors_with_probe(&path, &dataset, &fixture_budget(), &cancel, || Ok(()))
+                .expect("the same CSV fits the 32 MiB default budget");
+        assert_eq!(validated.total, 100_000);
+    }
+
+    #[test]
+    fn exhausting_the_default_parser_budget_stays_a_dataset_limit() {
+        // 256-byte IDs need more than 32 MiB for the arena alone.
+        let (_root, path, dataset) = spool_fixture_with_id_len(100_000, 256);
+        let error = scan_actors_with_probe(
+            &path,
+            &dataset,
+            &fixture_budget(),
+            &AtomicBool::new(false),
+            || Ok(()),
+        )
+        .err()
+        .expect("the ID set cannot fit the default budget");
+        let reason = super::super::safe_failure_reason(&error);
+        assert_eq!(reason, "setup_dataset_resource_budget");
+        assert!(!super::super::is_worker_pressure_failure(reason));
+    }
+
+    #[test]
+    fn waiting_seed_is_admitted_when_the_shared_allocation_rises() {
+        use argos_osint_api::datasets::DatasetStore;
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("temporary staging parent");
+        let parent = root.path().canonicalize().expect("canonical parent");
+        let startup = ResourceAllocation {
+            cpu_threads: 2,
+            memory_budget_bytes: 124 * MIB,
+            memory_headroom_bytes: 64 * MIB,
+            disk_budget_bytes: 1024 * MIB,
+            disk_reserve_bytes: 256 * MIB,
+        };
+        let store = DatasetStore::open(parent.join("uploads"))
+            .expect("staging store")
+            .with_embedded_resources(startup);
+        let resources = || store.embedded_resources();
+        let busy = Measurement {
+            resident_bytes: Some(150 * MIB),
+            ..healthy()
+        };
+        let now = Instant::now();
+
+        // One delivery, one policy: it waits under the start-up limit.
+        let startup_limits = embedded_limits(&resources).expect("embedded limits");
+        let mut admission = Admission {
+            spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
+            ..Admission::default()
+        };
+        assert!(matches!(
+            admission
+                .observe(&startup_limits, busy, now)
+                .expect("startup poll"),
+            Decision::Wait {
+                reason: "worker_memory_pressure",
+                ..
+            }
+        ));
+
+        // The re-measure raises the shared memory budget while it waits.
+        assert!(store.raise_embedded_memory(ResourceAllocation {
+            memory_budget_bytes: 2048 * MIB,
+            memory_headroom_bytes: 1900 * MIB,
+            ..startup
+        }));
+        let later = now + Duration::from_secs(61);
+        assert!(
+            matches!(
+                Admission::default()
+                    .observe(&startup_limits, busy, later)
+                    .expect("stale copy"),
+                Decision::Wait {
+                    reason: "worker_memory_pressure",
+                    ..
+                }
+            ),
+            "a start-up copy would keep the seed blocked"
+        );
+        let raised_limits = embedded_limits(&resources).expect("embedded limits");
+        let Decision::Ready(budget) = admission
+            .observe(&raised_limits, busy, later)
+            .expect("next poll")
+        else {
+            panic!("the raised allocation must admit the waiting seed")
+        };
+
+        // Only memory moved: CPU and disk limits are the start-up ones.
+        let current = resources().expect("embedded resources");
+        assert_eq!(current.cpu_threads, startup.cpu_threads);
+        assert_eq!(current.disk_budget_bytes, startup.disk_budget_bytes);
+        assert_eq!(current.disk_reserve_bytes, startup.disk_reserve_bytes);
+        assert_eq!(budget.spool_budget_bytes, Some(startup.disk_budget_bytes));
+        assert_eq!(
+            budget.limits.disk_pause_free_bytes,
+            startup_limits.disk_pause_free_bytes
+        );
+        assert_eq!(
+            budget.limits.disk_resume_free_bytes,
+            startup_limits.disk_resume_free_bytes
+        );
+        assert_eq!(budget.limits.memory_pause_bytes, 2048 * MIB);
     }
 
     #[test]

@@ -99,6 +99,10 @@ impl Drop for CancelValidation {
 
 struct EmbeddedDatasetResources {
     allocation: ResourceAllocation,
+    /// Memory budget and headroom, raised when a degraded start-up reading is
+    /// re-measured. CPU and disk stay at their start-up values.
+    memory_budget_bytes: AtomicU64,
+    memory_headroom_bytes: AtomicU64,
     root: Arc<PathBuf>,
     write_gate: Arc<Mutex<()>>,
     validation_bytes: AtomicU64,
@@ -121,7 +125,7 @@ impl EmbeddedDatasetResources {
         self.validation_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |reserved| {
                 let total = reserved.checked_add(bytes)?;
-                (resident.checked_add(total)? <= self.allocation.memory_budget_bytes)
+                (resident.checked_add(total)? <= self.memory_budget_bytes.load(Ordering::Acquire))
                     .then_some(total)
             })
             .map_err(|_| anyhow::anyhow!("dataset validation memory capacity unavailable"))?;
@@ -297,6 +301,8 @@ impl DatasetStore {
         self.uploads = Arc::new(Semaphore::new(slots));
         self.embedded = Some(Arc::new(EmbeddedDatasetResources {
             allocation,
+            memory_budget_bytes: AtomicU64::new(allocation.memory_budget_bytes),
+            memory_headroom_bytes: AtomicU64::new(allocation.memory_headroom_bytes),
             root: Arc::clone(&self.root),
             write_gate: Arc::new(Mutex::new(())),
             validation_bytes: AtomicU64::new(0),
@@ -304,10 +310,33 @@ impl DatasetStore {
         self
     }
 
-    /// The startup allocation shared with Embedded bulk work, if configured.
+    /// The allocation shared with Embedded bulk work, if configured.
     #[must_use]
     pub fn embedded_resources(&self) -> Option<ResourceAllocation> {
-        self.embedded.as_ref().map(|resources| resources.allocation)
+        self.embedded.as_ref().map(|resources| ResourceAllocation {
+            memory_budget_bytes: resources.memory_budget_bytes.load(Ordering::Acquire),
+            memory_headroom_bytes: resources.memory_headroom_bytes.load(Ordering::Acquire),
+            ..resources.allocation
+        })
+    }
+
+    /// Raise the Embedded memory budget after a degraded start-up reading was
+    /// measured again. Upload slots keep their start-up count. Returns whether
+    /// the budget changed.
+    pub fn raise_embedded_memory(&self, allocation: ResourceAllocation) -> bool {
+        let Some(resources) = self.embedded.as_ref() else {
+            return false;
+        };
+        let previous = resources
+            .memory_budget_bytes
+            .fetch_max(allocation.memory_budget_bytes, Ordering::AcqRel);
+        if allocation.memory_budget_bytes <= previous {
+            return false;
+        }
+        resources
+            .memory_headroom_bytes
+            .fetch_max(allocation.memory_headroom_bytes, Ordering::AcqRel);
+        true
     }
 
     fn check_embedded_transfer_size(&self, size: u64) -> std::io::Result<()> {
@@ -1361,6 +1390,42 @@ mod tests {
         allocation.cpu_threads = 1;
         let cpu_limited = store.with_embedded_resources(allocation);
         assert_eq!(cpu_limited.uploads.available_permits(), 1);
+    }
+
+    #[test]
+    fn re_measured_embedded_memory_only_rises_and_keeps_cpu_and_disk() {
+        let root = tempfile::tempdir().expect("temporary staging parent");
+        let parent = root
+            .path()
+            .canonicalize()
+            .expect("canonical staging parent");
+        let startup = ResourceAllocation {
+            cpu_threads: 2,
+            memory_budget_bytes: 124 * MIB,
+            memory_headroom_bytes: 64 * MIB,
+            disk_budget_bytes: 1024 * MIB,
+            disk_reserve_bytes: 256 * MIB,
+        };
+        let store = DatasetStore::open(parent.join("uploads"))
+            .expect("staging store")
+            .with_embedded_resources(startup);
+        let shared = store.clone();
+        let remeasured = ResourceAllocation {
+            cpu_threads: 8,
+            memory_budget_bytes: 2048 * MIB,
+            memory_headroom_bytes: 1900 * MIB,
+            disk_budget_bytes: 9999 * MIB,
+            disk_reserve_bytes: 1,
+        };
+        assert!(store.raise_embedded_memory(remeasured));
+        let raised = shared.embedded_resources().expect("embedded resources");
+        assert_eq!(raised.memory_budget_bytes, 2048 * MIB);
+        assert_eq!(raised.memory_headroom_bytes, 1900 * MIB);
+        assert_eq!(raised.cpu_threads, startup.cpu_threads);
+        assert_eq!(raised.disk_budget_bytes, startup.disk_budget_bytes);
+        assert_eq!(raised.disk_reserve_bytes, startup.disk_reserve_bytes);
+        assert!(!store.raise_embedded_memory(startup));
+        assert_eq!(shared.embedded_resources(), Some(raised));
     }
 
     #[cfg(unix)]

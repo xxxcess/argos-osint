@@ -1,5 +1,7 @@
 # TUI database and index responsiveness
 
+> Historical reference: Venture, the six terminal clients and the legacy `argos` executable were retired on 2026-11-12. The event loop, source paths and verification below describe the earlier implementation and are not current instructions. Use [native verification](native-verification.md) and the [retirement disposition](../../archive/cli-retirement.md).
+
 [Code route](index.md) · [Wiki](../../index.md)
 
 The terminal event loop renders cached state and handles navigation while bulk

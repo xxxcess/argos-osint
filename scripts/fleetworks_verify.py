@@ -61,7 +61,7 @@ SERVER_STORAGE_PATHS = {
 }
 DESKTOP_PACKAGES = ("-p", "fleetworks-desktop", "-p", "fleetworks-workstation", "-p", "fleetworks-contracts")
 EVENTS = ("push", "pull_request", "workflow_dispatch", "schedule")
-COMPONENTS = ("auto", "native", "backend", "all")
+COMPONENTS = ("auto", "native", "backend", "intel-web", "all")
 
 
 def component_plan(components, scopes, images):
@@ -70,6 +70,8 @@ def component_plan(components, scopes, images):
         return {"desktop", "local_backend"}, set()
     if components == "backend":
         return set(ALL_SCOPES - {"desktop", "web", "web_dev"}), set(BACKEND_IMAGES)
+    if components == "intel-web":
+        return {"web", "images"}, {"web"}
     if components == "all":
         return set(ALL_SCOPES), set(ALL_IMAGES)
     return set(scopes), set(images)

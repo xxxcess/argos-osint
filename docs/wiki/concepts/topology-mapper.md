@@ -216,10 +216,10 @@ is required.
 
 ## Verification and ownership
 
-Core owns typed resolution/traversal and scope eligibility. The TUI app owns
-request generations, typed entries, origin/history and actions. Layout owns pure
-geometry; renderers consume immutable snapshots. Shared density helpers preserve
-spaced defaults. See the [architecture figure](../../diagrams/brain-topology.html).
+Core owns typed resolution/traversal and scope eligibility. The terminal app
+that owned request generations, typed entries, origin/history and actions, and
+its layout and renderer split, was retired on 2026-11-12; that description is
+historical. See the [architecture figure](../../diagrams/brain-topology.html).
 
 The offline gate is fmt → strict Clippy → workspace tests through the
 [agent Cargo wrapper](../code/contributing.md#build-and-test), with locked dependencies,
@@ -229,10 +229,10 @@ provenance, inference/topic relations, source identity, budgets and path closure
 Interaction fixtures cover generation races, selection/recenter, stable focus,
 origin restoration, filters, compact pages and keyboard/pointer parity.
 
-Use fresh actual TestBackend captures per [TUI verification](../code/tui-verification.md):
+Historical (terminal clients retired 2026-11-12; not current instructions): the earlier review used fresh actual TestBackend captures per [TUI verification](../code/tui-verification.md). For current native checks use [native verification](../code/native-verification.md). The earlier captures were:
 `dump_brain_topology_screens` / `topology-*` and `topology-summary-*` (committed in `screens/topology-summary/`),
 `dump_topology_density_and_entries_screens` / `density-*` and `intel-topology-*`.
-Review 160×50, 120×40, 100×32, 80×24, 60×20, 60×18 and 40×20,
-plus 132/131-column and 100×34/100×33 height split boundaries. Include selected edges, controls, crowded,
-isolated, loading, stale and error states. Record image observations separately
-from interaction and data results; generation alone does not complete review.
+Those reviews covered 160×50, 120×40, 100×32, 80×24, 60×20, 60×18 and 40×20,
+plus 132/131-column and 100×34/100×33 height split boundaries, with selected edges, controls, crowded,
+isolated, loading, stale and error states. Image observations were recorded separately
+from interaction and data results; generation alone did not complete review.

@@ -10,7 +10,7 @@ Fleetworks collects public-source intelligence, connects evidence to actors and 
 
 ## Approved visual direction
 
-The [matte canvas design reference](docs/design/matte-canvas/README.md) defines the approved native/shared-web target, exact reproduction recipes, symbol-only branding, continuous-scroll and stable-loading behavior. It includes four reviewed concept mockups and the [Quiet Orbit motion contract](docs/design/matte-canvas/motion.md).
+The [Glass Canvas design reference](docs/design/matte-canvas/README.md) defines the approved native/shared-web target, exact reproduction recipes, symbol-only branding, continuous-scroll and stable-loading behavior. It includes four reviewed concept mockups and the [Quiet Orbit motion contract](docs/design/matte-canvas/motion.md).
 
 ## Quick start
 

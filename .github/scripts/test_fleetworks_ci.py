@@ -1,5 +1,6 @@
 """Offline contracts for first-pass and second-pass verification routing."""
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,8 +34,212 @@ class BuildProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Image builder"):
             ci.build_providers("github", "unknown")
 
+    def test_nightly_defaults_to_depot_for_linux_compute_and_images(self):
+        self.assertEqual(ci.review_providers("first", True, False, "depot", "auto"),
+                         ("depot", "depot", "depot"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "auto"),
+                         ("buildx", "depot", "depot"))
+
+    def test_review_passes_and_image_builders_override_independently(self):
+        variables = {
+            "first_provider": "depot", "first_builder": "buildx",
+            "second_provider": "github", "second_builder": "depot",
+        }
+        self.assertEqual(ci.review_providers("first", True, False, "", "auto", **variables),
+                         ("buildx", "buildx", "depot"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "auto", **variables),
+                         ("buildx", "depot", "github"))
+        self.assertEqual(ci.review_providers("second", True, False, "", "buildx", **variables),
+                         ("buildx", "buildx", "github"))
+
+    def test_standard_and_non_nightly_follow_the_repository_provider(self):
+        for stage, nightly, fork in (("standard", True, False), ("second", False, False)):
+            with self.subTest(stage=stage, nightly=nightly, fork=fork):
+                self.assertEqual(ci.review_providers(stage, nightly, fork, "depot", "auto"),
+                                 ("depot", "depot", "depot"))
+        self.assertEqual(ci.review_providers("first", True, True, "depot", "auto"),
+                         ("depot", "depot", "github"))
+
+    def test_invalid_pass_configuration_names_the_failed_variable(self):
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_FIRST_PASS_PROVIDER"):
+            ci.review_providers("first", True, False, "", "auto", first_provider="other")
+        with self.assertRaisesRegex(ValueError, "FLEETWORKS_SECOND_PASS_IMAGE_BUILDER"):
+            ci.review_providers("second", True, False, "", "", second_builder="other")
+
+
+class MacOSPreviewTests(unittest.TestCase):
+    def test_preview_pins_the_dispatched_branch_when_no_pr_is_given(self):
+        head = "a" * 40
+        with patch.object(ci, "github_json") as api:
+            self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/topic", "", head, head), head)
+            api.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "candidate branch"):
+            ci.macos_preview("owner/repo", "refs/heads/launcher", "", head, "b" * 40)
+
+    def test_preview_accepts_current_nightly_pr_before_its_ci_has_run(self):
+        head = "a" * 40
+        pr = {"state": "open", "head": {"sha": head, "repo": {"full_name": "owner/repo"}},
+              "base": {"ref": "nightly"}}
+        with patch.object(ci, "github_json", return_value=pr) as api:
+            self.assertEqual(ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40), head)
+            api.assert_called_once_with("repos/owner/repo/pulls/82")
+
+    def test_preview_rejects_stale_forked_closed_and_non_nightly_prs(self):
+        head = "a" * 40
+        for state, current, repo, base in (
+            ("open", "b" * 40, "owner/repo", "nightly"),
+            ("open", head, "fork/repo", "nightly"),
+            ("closed", head, "owner/repo", "nightly"),
+            ("open", head, "owner/repo", "main"),
+        ):
+            pr = {"state": state, "head": {"sha": current, "repo": {"full_name": repo}},
+                  "base": {"ref": base}}
+            with self.subTest(pr=pr), patch.object(ci, "github_json", return_value=pr):
+                with self.assertRaisesRegex(ValueError, "current head"):
+                    ci.macos_preview("owner/repo", "refs/heads/launcher", "82", head, "b" * 40)
+
+
+def success(name):
+    return {"name": name, "status": "completed", "conclusion": "success"}
+
+
+def package_job(target, *, upload="success"):
+    package = success(f"GSD Nightly: UI / Mac app / {target} / Native app and real-view fixtures")
+    step = success("Retain the verified debug app for pull-request review")
+    package["steps"] = [dict(step, conclusion=upload)]
+    return package
+
+
+class FirstPassMacEvidenceTests(unittest.TestCase):
+    def test_both_verified_packages_on_the_promoted_run_allow_reuse(self):
+        jobs = [package_job(target) for target in ci.MACOS_RUNNERS]
+        self.assertTrue(ci.macos_verified(jobs, 42, qa_required=False))
+
+    def test_affected_inbox_requires_offline_smoke_on_both_architectures(self):
+        jobs = [package_job(target) for target in ci.MACOS_RUNNERS]
+        smoke_jobs = [
+            success(f"Inbox QA Embedded / {target} / Packaged Embedded inference offline")
+            for target in ci.MACOS_RUNNERS
+        ]
+        self.assertFalse(ci.macos_verified(jobs + smoke_jobs[:1], 42, qa_required=True))
+        self.assertTrue(ci.macos_verified(jobs + smoke_jobs, 42, qa_required=True))
+
+    def test_old_or_incomplete_first_pass_keeps_mac_builds_in_the_second_pass(self):
+        intel = package_job("x86_64-apple-darwin")
+        cases = (
+            [],
+            [intel],
+            [intel, package_job("aarch64-apple-darwin", upload="skipped")],
+            [intel, dict(package_job("aarch64-apple-darwin"), conclusion="skipped")],
+        )
+        for jobs in cases:
+            with self.subTest(jobs=jobs):
+                self.assertFalse(ci.macos_verified(jobs, 42, qa_required=False))
+
+    def test_failed_or_cancelled_early_mac_checks_fail_reuse(self):
+        package = package_job("aarch64-apple-darwin")
+        pack = success(
+            "GSD Nightly: UI / Mac app / x86_64-apple-darwin / Verified Assistant pack / Native macOS CPU worker"
+        )
+        smoke = success("Inbox QA Embedded / x86_64-apple-darwin / Packaged Embedded inference offline")
+        for job, conclusion in ((package, "failure"), (pack, "cancelled"), (smoke, "timed_out")):
+            with self.subTest(job=job["name"]), self.assertRaisesRegex(ValueError, "Early Mac verification failed"):
+                ci.macos_verified([dict(job, conclusion=conclusion)], 42, qa_required=True)
+
+    def test_duplicate_exact_package_evidence_is_rejected(self):
+        package = package_job("aarch64-apple-darwin")
+        with self.assertRaisesRegex(ValueError, "ambiguous Mac verification evidence"):
+            ci.macos_verified([package, package], 42, qa_required=False)
+
+
+class NativeBuildSchedulingTests(unittest.TestCase):
+    def job(self, workflow, job_id):
+        directory = Path(__file__).resolve().parents[1] / "workflows"
+        jobs = (directory / workflow).read_text().partition("\njobs:\n")[2]
+        body = re.search(rf"(?ms)^  {job_id}:\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs)
+        self.assertIsNotNone(body, f"{workflow} has no {job_id} job")
+        return body[1]
+
+    def test_selected_platform_builds_can_start_together_after_scope(self):
+        for job_id in ("gsd_core", "gsd_ui"):
+            with self.subTest(job=job_id):
+                job = self.job("fleetworks.yml", job_id)
+                self.assertRegex(job, r"(?m)^    needs: scope$")
+                self.assertEqual(set(re.findall(r"\bneeds\.(\w+)\.", job)), {"scope"})
+        mac = self.job("fleetworks.yml", "gsd_ui_macos")
+        self.assertIn("needs: [scope, reuse_macos]", mac)
+        self.assertIn("needs.scope.result == 'success'", mac)
+        self.assertIn("needs.scope.outputs.desktop_macos == 'true'", mac)
+        self.assertIn("expected-head: ${{ needs.scope.outputs.head }}", mac)
+        for job_id in ("desktop", "desktop_linux", "web", "web_depot"):
+            with self.subTest(ui_job=job_id):
+                self.assertNotRegex(self.job("gsd-nightly-ui.yml", job_id), r"(?m)^    needs:")
+
+    def test_selected_mac_review_packaging_reuses_host_graph_and_always_retains_bundle(self):
+        job = self.job("fleetworks-native.yml", "package")
+        self.assertIn('--target host --profile debug', job)
+        self.assertIn("timeout-minutes: 180", job)
+        self.assertIn('MACOS_CARGO_TIMEOUT_SECONDS: "10800"', job)
+        self.assertEqual(job.count('--cargo-timeout-seconds "$MACOS_CARGO_TIMEOUT_SECONDS"'), 2)
+        self.assertIn(
+            "name: Retain the verified debug app for pull-request review\n"
+            "        if: inputs.release-version == ''",
+            job,
+        )
+
+    def test_scope_passes_same_repository_nightly_and_promotion_evidence_to_policy(self):
+        scope = self.job("fleetworks.yml", "scope")
+        self.assertRegex(scope, r"EARLY_MACOS: >-\s+\$\{\{ github.event_name == 'pull_request' &&")
+        self.assertIn("github.event.pull_request.base.ref == 'nightly' &&", scope)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", scope)
+        self.assertIn("first_run_id: ${{ steps.promotion.outputs.first_run_id }}", scope)
+        self.assertNotIn("FIRST_PASS_MACOS_VERIFIED", scope)
+        reuse = self.job("fleetworks.yml", "reuse_macos")
+        self.assertRegex(reuse, r"(?m)^    needs: scope$")
+        self.assertIn("FIRST_RUN_ID: ${{ needs.scope.outputs.first_run_id }}", reuse)
+        self.assertIn("MACOS_QA_REQUIRED: ${{ needs.scope.outputs.inbox_qa }}", reuse)
+        self.assertIn('reuse-macos --output "$GITHUB_OUTPUT"', reuse)
+
+    def test_mac_artifacts_still_gate_packaged_qa_and_required_checks(self):
+        mac_qa = self.job("fleetworks.yml", "inbox_qa_embedded_macos")
+        self.assertIn("needs: [scope, gsd_ui_macos]", mac_qa)
+        linux_qa = self.job("fleetworks.yml", "inbox_qa_embedded_linux")
+        self.assertIn("needs: [scope, gsd_ui]", linux_qa)
+        source = self.job("fleetworks.yml", "source_checks")
+        self.assertIn("inbox_qa_embedded_linux", source)
+        self.assertNotRegex(source, r"\b(reuse_macos|gsd_ui_macos|inbox_qa_embedded_macos)\b")
+        required = self.job("fleetworks.yml", "required")
+        self.assertIn("'Fleetworks required'", required)
+        self.assertRegex(required, r"(?m)^    needs: source_checks$")
+        self.assertIn("name: Require first-pass checks at ${{ github.event.pull_request.base.sha }}", required)
+        mac_checks = self.job("fleetworks.yml", "macos_checks")
+        self.assertIn("needs: [scope, reuse_macos, gsd_ui_macos, inbox_qa_embedded_macos]", mac_checks)
+        prepublish = self.job("fleetworks.yml", "prepublish")
+        self.assertRegex(prepublish, r"(?m)^    needs: \[[^\n]*\bsource_checks, macos_checks\b")
+        self.assertIn('test "$SOURCE_RESULT" = success', prepublish)
+        self.assertIn('test "$MAC_RESULT" = success', prepublish)
+        publish = self.job("fleetworks.yml", "publish")
+        self.assertRegex(publish, r"(?m)^    needs: \[[^\n]*\bprepublish\b")
+        self.assertIn("needs.prepublish.result == 'success'", publish)
+
 
 class DepotNativeWorkflowTests(unittest.TestCase):
+    def test_native_linux_uses_the_pack_from_its_selected_provider(self):
+        test = NativeBuildSchedulingTests()
+        workflow = "fleetworks-native-linux-route.yml"
+        depot_pack = test.job(workflow, "depot_pack")
+        self.assertIn("inputs.provider == 'depot'", depot_pack)
+        self.assertIn("lane: pack", depot_pack)
+        depot = test.job(workflow, "depot")
+        self.assertIn("needs: depot_pack", depot)
+        self.assertIn("lane: native", depot)
+        self.assertIn("release-version: ${{ inputs.release-version }}", depot)
+        github = test.job(workflow, "github")
+        self.assertIn("needs: inbox_qa_pack", github)
+        broker = test.job("fleetworks-depot-review.yml", "verify")
+        self.assertIn("needs: prepare", broker)
+        self.assertNotIn("native_pack", broker)
+
     def test_release_and_pilot_keep_one_job_with_the_github_pack_source(self):
         source = (Path(__file__).resolve().parents[2] / DEPOT_NATIVE_WORKFLOW).read_text()
         head = "a" * 40
@@ -47,6 +252,11 @@ class DepotNativeWorkflowTests(unittest.TestCase):
                 self.assertNotIn("\n  inbox_qa_pack:\n", workflow)
                 self.assertNotIn("needs.inbox_qa_pack", workflow)
                 self.assertNotIn("inputs.", workflow)
+                profile = "release" if version else "debug"
+                self.assertIn(
+                    f"""    timeout-minutes: ${{{{ fromJSON('"{profile}"') == 'release' && 90 || 60 }}}}""",
+                    workflow,
+                )
                 self.assertIn("PACK_RUN_ID: ${{ fromJSON('\"123\"') || github.run_id }}", workflow)
                 self.assertIn("PACK_RUN_ATTEMPT: ${{ fromJSON('\"2\"') || github.run_attempt }}", workflow)
                 self.assertIn("github-token: ${{ secrets.GITHUB_TOKEN }}", workflow)
@@ -69,14 +279,13 @@ class VerificationPassTests(unittest.TestCase):
 
         first = ci.verification("first", plan, inbox_qa=True)
         self.assertTrue(first["desktop_linux"])
-        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
-                         ["x86_64-unknown-linux-gnu"])
+        self.assertFalse(first["desktop_macos"])
+        self.assertTrue(first["inbox_qa"])
 
         second = ci.verification("second", plan, inbox_qa=True)
         self.assertTrue(second["desktop_macos"])
         self.assertFalse(second["desktop_linux"])
-        self.assertEqual([entry["target"] for entry in second["inbox_qa_packs"]],
-                         ["x86_64-apple-darwin", "aarch64-apple-darwin"])
+        self.assertTrue(second["inbox_qa"])
         self.assertFalse(second["web"])
 
     def test_workstation_benchmark_uses_existing_inbox_qa_lanes(self):
@@ -89,8 +298,7 @@ class VerificationPassTests(unittest.TestCase):
                 self.assertTrue(first["desktop_linux"])
                 self.assertFalse(first["server"])
                 self.assertFalse(first["images"])
-                self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
-                                 ["x86_64-unknown-linux-gnu"])
+                self.assertTrue(first["inbox_qa"])
 
     def test_inbox_qa_support_modules_trigger_inbox_qa_path(self):
         for path in (
@@ -106,9 +314,8 @@ class VerificationPassTests(unittest.TestCase):
         plan["inbox_qa"] = True
         selected = ci.verification("standard", plan)
         self.assertTrue(selected["inbox_qa"])
-        self.assertEqual([entry["target"] for entry in selected["inbox_qa_packs"]], [
-            "x86_64-unknown-linux-gnu", "x86_64-apple-darwin", "aarch64-apple-darwin",
-        ])
+        self.assertTrue(selected["desktop_linux"])
+        self.assertTrue(selected["desktop_macos"])
 
     def test_native_implementation_and_artwork_use_only_native_linux_first(self):
         plan = self.scopes(
@@ -124,13 +331,9 @@ class VerificationPassTests(unittest.TestCase):
         self.assertFalse(first["images"])
         self.assertFalse(first["web"])
         self.assertFalse(first["inbox_qa"])
-        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
-                         ["x86_64-unknown-linux-gnu"])
         second = ci.verification("second", plan)
         self.assertTrue(second["desktop_macos"])
         self.assertFalse(second["inbox_qa"])
-        self.assertEqual([entry["target"] for entry in second["inbox_qa_packs"]],
-                         ["x86_64-apple-darwin", "aarch64-apple-darwin"])
 
     def test_backend_change_selects_linux_native_parity_and_scoped_checks(self):
         plan = self.scopes("crates/argos-osint-core/src/storage/setup_jobs.rs")
@@ -138,8 +341,6 @@ class VerificationPassTests(unittest.TestCase):
         self.assertTrue(first["desktop_linux"])
         self.assertTrue(first["core_native_linux"])
         self.assertFalse(first["inbox_qa"])
-        self.assertEqual([entry["target"] for entry in first["inbox_qa_packs"]],
-                         ["x86_64-unknown-linux-gnu"])
         for selected in ("server", "storage", "queue", "images"):
             self.assertTrue(first[selected], selected)
         self.assertFalse(first["web"])
@@ -217,17 +418,31 @@ class VerificationPassTests(unittest.TestCase):
         for skipped in ("desktop_macos", "server", "images", "storage", "compose", "web"):
             self.assertFalse(first[skipped], skipped)
 
+    def test_nightly_mac_packages_and_selected_inbox_checks_run_on_first_pass(self):
+        plan = self.scopes("Cargo.lock", "package.json")
+        first = ci.verification("first", plan, inbox_qa=True, early_macos=True)
+        self.assertTrue(first["desktop_linux"])
+        self.assertTrue(first["desktop_macos"])
+        self.assertTrue(first["inbox_qa"])
+        self.assertFalse(first["web"])
+        second = ci.verification("second", plan, inbox_qa=True)
+        self.assertFalse(second["desktop_linux"])
+        self.assertTrue(second["desktop_macos"])
+        self.assertTrue(second["inbox_qa"])
+        self.assertTrue(second["server"])
+        self.assertTrue(second["web"])
+
     def test_web_only_first_pass_selects_no_unrelated_builds(self):
         plan = self.scopes("package.json", "packages/intel/src/views/bulletin/SearchResults.tsx")
-        first = ci.verification("first", plan)
+        first = ci.verification("first", plan, early_macos=True)
         for skipped in ("desktop_linux", "desktop_macos", "server", "compose", "images", "web"):
             self.assertFalse(first[skipped], skipped)
         self.assertEqual(first["image_matrix"], [])
-        self.assertEqual(first["inbox_qa_packs"], [])
+        self.assertFalse(first["inbox_qa"])
         self.assertFalse(first["review_images"])
         second = ci.verification("second", plan)
         self.assertTrue(second["web"])
-        self.assertEqual(second["inbox_qa_packs"], [])
+        self.assertFalse(second["inbox_qa"])
         self.assertEqual({entry["targets"] for entry in second["image_matrix"]}, {"web"})
         self.assertEqual({entry["targets"] for entry in second["review_image_matrix"]}, {"web"})
 
@@ -258,6 +473,26 @@ class VerificationPassTests(unittest.TestCase):
         self.assertEqual(standard["review_image_matrix"], [])
         self.assertTrue(plan["publish"])
         self.assertEqual(plan["scope"]["image_arches"], ["amd64", "arm64"])
+
+    def test_intel_web_dispatch_checks_only_the_app_and_its_image(self):
+        scopes, images = planner.component_plan("intel-web", planner.ALL_SCOPES, planner.ALL_IMAGES)
+        scope = {
+            "components": "intel-web", "scopes": scopes, "image_targets": images,
+            "full": False, "base": "", "head": "a" * 40,
+        }
+        with patch.object(ci.Path, "is_file", return_value=True):
+            inbox_qa = ci.inbox_qa_affected(scope)
+        standard = ci.verification("standard", {"scope": scope, "publish": False}, inbox_qa=inbox_qa)
+        self.assertEqual({name for name in planner.ALL_SCOPES if standard[name]}, {"web", "images"})
+        self.assertFalse(standard["desktop_linux"])
+        self.assertFalse(standard["desktop_macos"])
+        self.assertFalse(standard["inbox_qa"])
+        self.assertEqual(standard["image_targets"], "web")
+        self.assertEqual(
+            {(entry["arch"], entry["targets"], entry["compose"], entry["dev"])
+             for entry in standard["review_image_matrix"]},
+            {("amd64", "web", False, False), ("arm64", "web", False, False)},
+        )
 
     def test_compose_only_checks_use_the_review_builder_on_each_pass(self):
         plan = self.scopes("deploy/compose.yml")
@@ -328,7 +563,7 @@ class VerificationPassTests(unittest.TestCase):
             self.assertEqual(select.call_args_list[-1].args[1], "")
 
 
-class SecondPassPromotionTests(unittest.TestCase):
+class SecondPassBindingTests(unittest.TestCase):
     def setUp(self):
         self.repository = "example/fleetworks"
         self.branch = "refs/heads/feature"
@@ -336,42 +571,128 @@ class SecondPassPromotionTests(unittest.TestCase):
         self.base = "b" * 40
         self.pr = {
             "state": "open",
+            "draft": False,
             "head": {"repo": {"full_name": self.repository}, "sha": self.head, "ref": "feature"},
-            "base": {"ref": "nightly", "sha": self.base},
+            "base": {"repo": {"full_name": self.repository}, "ref": "nightly", "sha": self.base},
         }
+        self.gate = success("Fleetworks required")
+        self.gate["steps"] = [success(f"Require first-pass checks at {self.base}")]
 
-    def promotion(self, runs, *, revision=None):
-        with patch.object(ci, "github_json", side_effect=[self.pr, {"workflow_runs": runs}]):
+    def promotion(self, runs, *, jobs=None, revision=None):
+        job_pages = [{"jobs": [self.gate] if jobs is None else jobs}]
+        with patch.object(ci, "github_json", side_effect=[self.pr, [{"workflow_runs": runs}], job_pages]):
             return ci.promote(
                 self.repository, self.branch, "7", self.head, revision or self.head, "", "auto",
             )
 
-    def first_run(self, *, number=7, base=None, conclusion="success"):
-        return {
+    def first_run(self, *, number=7, base=None, **updates):
+        run = {
             "id": 42,
-            "conclusion": conclusion,
-            "pull_requests": [{"number": number, "base": {"sha": base or self.base}}],
+            "event": "pull_request",
+            "head_sha": self.head,
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "pull_requests": [{
+                "number": number,
+                "head": {"sha": "c" * 40},
+                "base": {"sha": base or self.base},
+            }],
         }
+        return dict(run, **updates)
 
-    def test_exact_open_pr_and_successful_first_pass_allow_promotion(self):
-        self.assertEqual(self.promotion([self.first_run()]), (self.base, "nightly", 42))
+    def reuse(self, *responses):
+        with patch.object(ci, "github_json", side_effect=responses), patch.object(ci.time, "sleep"):
+            return ci.reuse_macos(self.repository, self.branch, "7", self.head, self.base, "42", False)
+
+    def listed_run(self, run, *, pr=None):
+        return [self.pr if pr is None else pr, [{"workflow_runs": [run]}]]
+
+    def test_exact_successful_gate_allows_promotion_while_macos_is_pending_or_failed(self):
+        for status, conclusion in (("queued", None), ("in_progress", None), ("completed", "failure")):
+            with self.subTest(status=status):
+                run = self.first_run(status=status, conclusion=conclusion)
+                self.assertEqual(self.promotion([run]), (self.base, "nightly", 42))
 
     def test_stale_branch_head_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "exact branch head"):
             self.promotion([self.first_run()], revision="c" * 40)
 
     def test_other_pr_or_changed_base_do_not_allow_promotion(self):
-        with self.assertRaisesRegex(ValueError, "first pass must succeed"):
+        with self.assertRaisesRegex(ValueError, "No first-pass run matches"):
             self.promotion([self.first_run(number=8), self.first_run(base="c" * 40)])
 
-    def test_latest_first_pass_failure_cannot_fall_back_to_older_green_run(self):
-        with self.assertRaisesRegex(ValueError, "first pass must succeed"):
-            self.promotion([self.first_run(conclusion="failure"), self.first_run()])
+    def test_other_head_or_manual_run_does_not_allow_promotion(self):
+        with self.assertRaisesRegex(ValueError, "No first-pass run matches"):
+            self.promotion([self.first_run(head_sha="c" * 40), self.first_run(event="workflow_dispatch")])
 
-    def test_closed_pull_request_cannot_be_promoted(self):
-        self.pr["state"] = "closed"
-        with self.assertRaisesRegex(ValueError, "open same-repository PR branch"):
-            self.promotion([self.first_run()])
+    def test_latest_first_pass_needs_one_completed_successful_required_gate(self):
+        for jobs in ([], [self.gate, self.gate], [dict(self.gate, status="in_progress", conclusion=None)],
+                     [dict(self.gate, conclusion="failure")], [dict(self.gate, conclusion="skipped")]):
+            with self.subTest(jobs=jobs), self.assertRaisesRegex(ValueError, "successful Fleetworks required"):
+                self.promotion([self.first_run(), self.first_run(id=41)], jobs=jobs)
+
+    def test_current_pr_metadata_cannot_replace_an_exact_base_witness(self):
+        step = self.gate["steps"][0]
+        old_step = success(f"Require first-pass checks at {'d' * 40}")
+        for steps in ([], [old_step], [step, step], [dict(step, conclusion="skipped")]):
+            with self.subTest(steps=steps), self.assertRaisesRegex(ValueError, "does not certify"):
+                self.promotion([self.first_run()], jobs=[dict(self.gate, steps=steps)])
+
+    def test_closed_draft_and_fork_pull_requests_cannot_be_promoted(self):
+        original = self.pr
+        fork = dict(original["head"], repo={"full_name": "other/fleetworks"})
+        for pr in (dict(original, state="closed"), dict(original, draft=True), dict(original, head=fork)):
+            self.pr = pr
+            with self.subTest(pr=pr), self.assertRaisesRegex(ValueError, "open non-draft same-repository PR branch"):
+                self.promotion([self.first_run()])
+
+    def test_reuse_waits_for_exact_first_run_and_accepts_paginated_mac_evidence(self):
+        pending = self.first_run(status="in_progress", conclusion=None)
+        complete = self.first_run(run_attempt=2)
+        jobs = [{"jobs": [self.gate]}, {"jobs": [package_job(target) for target in ci.MACOS_RUNNERS]}]
+        self.assertTrue(self.reuse(*self.listed_run(pending), complete, jobs, *self.listed_run(complete)))
+
+    def test_successful_legacy_first_run_without_mac_evidence_allows_fallback(self):
+        complete = self.first_run()
+        self.assertFalse(self.reuse(*self.listed_run(complete), [{"jobs": [self.gate]}], *self.listed_run(complete)))
+
+    def test_legacy_first_run_without_base_proof_does_not_allow_fallback(self):
+        complete = self.first_run()
+        jobs = [{"jobs": [success("Fleetworks required")]}]
+        with self.assertRaisesRegex(ValueError, "does not certify"):
+            self.reuse(*self.listed_run(complete), jobs, *self.listed_run(complete))
+
+    def test_failed_or_cancelled_first_run_blocks_mac_fallback(self):
+        for conclusion in ("failure", "cancelled"):
+            complete = self.first_run(conclusion=conclusion)
+            with self.subTest(conclusion=conclusion), self.assertRaisesRegex(ValueError, "did not succeed"):
+                self.reuse(*self.listed_run(complete), [{"jobs": [self.gate]}], *self.listed_run(complete))
+
+    def test_reuse_rechecks_current_base_and_latest_attempt_before_accepting(self):
+        complete = self.first_run()
+        jobs = [{"jobs": [self.gate] + [package_job(target) for target in ci.MACOS_RUNNERS]}]
+        rebased = dict(self.pr, base=dict(self.pr["base"], sha="c" * 40))
+        with self.assertRaisesRegex(ValueError, "current Nightly PR base differs"):
+            self.reuse(*self.listed_run(complete), jobs, rebased)
+        with self.assertRaisesRegex(ValueError, "no longer the latest"):
+            self.reuse(*self.listed_run(complete), jobs, *self.listed_run(self.first_run(id=43)))
+        with self.assertRaisesRegex(ValueError, "changed while its Mac results"):
+            self.reuse(*self.listed_run(complete), jobs, *self.listed_run(self.first_run(run_attempt=2)))
+
+    def test_pending_first_run_wait_is_bounded(self):
+        pending = self.first_run(status="queued", conclusion=None)
+        with patch.object(ci, "MACOS_REUSE_SECONDS", 0), self.assertRaisesRegex(ValueError, "Timed out"):
+            self.reuse(*self.listed_run(pending))
+
+    def test_reuse_retries_reads_of_the_same_pending_run_with_a_bounded_budget(self):
+        pending = self.first_run(status="in_progress", conclusion=None)
+        complete = self.first_run()
+        failed_read = subprocess.CalledProcessError(1, ["gh", "api"])
+        self.assertFalse(self.reuse(*self.listed_run(pending), failed_read, complete,
+                                    [{"jobs": [self.gate]}], *self.listed_run(complete)))
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.reuse(*self.listed_run(pending), failed_read, failed_read, failed_read)
 
 
 if __name__ == "__main__":

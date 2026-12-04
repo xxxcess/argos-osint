@@ -58,7 +58,8 @@ LEGACY_DATASET_LIMITS = {
 NATIVE_CPU_TYPES = {"x86_64-apple-darwin": 0x01000007, "aarch64-apple-darwin": 0x0100000C}
 LINUX_ELF_MACHINES = {"x86_64-unknown-linux-gnu": 62}
 DISALLOWED_LINUX_LIBRARIES = ("libssl", "libcrypto", "librocksdb", "libsurreal", "libtorch", "libonnxruntime")
-FORBIDDEN_CLIENT_ENGINE_CRATES = ("surrealdb", "rocksdb", "rusqlite", "tantivy", "lancedb", "argos-osint-core")
+LOCAL_ACTOR_SEARCH_CRATES = {"fleetworks-search-index", "tantivy"}
+FORBIDDEN_CLIENT_ENGINE_CRATES = {"surrealdb", "rocksdb", "rusqlite", "lancedb", "argos-osint-core"} | LOCAL_ACTOR_SEARCH_CRATES
 CLIENT_ENGINE_FREE_PACKAGES = ("fleetworks-desktop", "fleetworks-contracts", "fleetworks-workstation")
 ALLOWED_RUSQLITE_PARENTS = ("fleetworks-jobs",)
 MAX_NATIVE_UNPACKED_BYTES = 1024 * 1024 * 1024
@@ -67,6 +68,8 @@ INBOX_PACK_DIRECTORY = "inbox-qa-pack"
 INBOX_PACK_MODEL = "gpt2-small"
 MAX_INBOX_PACK_UNPACKED_BYTES = qa_pack.MAX_BASE_UNPACKED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
 MAX_INBOX_PACK_ARCHIVE_BYTES = qa_pack.MAX_BASE_COMPRESSED + qa_pack.GENERATOR_LIMITS[INBOX_PACK_MODEL]
+DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS = 3600
+MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS = 10800
 DIAGNOSTIC_STARTUP_PROBE_SECONDS = 2.0
 DIAGNOSTIC_ECHO_LIMIT = 256 * 1024
 DIAGNOSTIC_TAIL_LIMIT = 8 * 1024
@@ -105,7 +108,7 @@ def _progress(message):
     print(f"fleetworks-candidate: {message}", file=sys.stderr, flush=True)
 
 
-def _run_cargo(command, *, root=ROOT, environment=None, timeout=3600):
+def _run_cargo(command, *, root=ROOT, environment=None, timeout=DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS):
     """Tee Cargo progress immediately while retaining its exact JSON artifact stream.
 
     Cargo writes human progress/rendered compiler diagnostics to stderr. Drain
@@ -282,7 +285,7 @@ def _parse_cargo_tree_crates(listing):
 
 
 def verify_engine_free(root=ROOT, *, runner=None):
-    """Verify engine-free native client invariants and companion backend DB bounds."""
+    """Verify the native client and Embedded companion dependency boundaries."""
     client_command = ["cargo", "tree", "--locked", "--prefix", "none"]
     for package in CLIENT_ENGINE_FREE_PACKAGES:
         client_command += ["-p", package]
@@ -302,6 +305,9 @@ def verify_engine_free(root=ROOT, *, runner=None):
         crates = _parse_cargo_tree_crates(_run(command, runner=runner, root=root, timeout=120))
         if "lancedb" in crates:
             raise ValueError(f"Companion backend ({variant}) must never depend on lancedb")
+        missing_search = sorted(LOCAL_ACTOR_SEARCH_CRATES - crates)
+        if missing_search:
+            raise ValueError(f"Embedded companion ({variant}) lacks local actor search: {', '.join(missing_search)}")
 
     rusqlite_tree = _run(
         ["cargo", "tree", "--locked", "--prefix", "depth", "--invert", "rusqlite",
@@ -1576,6 +1582,13 @@ def native_main(args):
         _progress("Inspecting host, toolchain and native target")
     info = detect()
     target = resolve_native_target(info, args.target)
+    cargo_timeout = getattr(args, "cargo_timeout_seconds", None)
+    if cargo_timeout is None:
+        cargo_timeout = DEFAULT_CARGO_BUILD_TIMEOUT_SECONDS
+    elif target not in DARWIN_NATIVE_TARGETS or os.environ.get("GITHUB_ACTIONS") != "true":
+        raise ValueError("--cargo-timeout-seconds requires a macOS GitHub Actions build")
+    elif not 1 <= cargo_timeout <= MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS:
+        raise ValueError(f"--cargo-timeout-seconds must be between 1 and {MACOS_CI_CARGO_BUILD_TIMEOUT_LIMIT_SECONDS}")
     version = artifact_version(getattr(args, "version", None), root=ROOT)
     if args.open and target != info.native_target:
         raise ValueError("--open cannot launch an artifact for the other physical Mac architecture")
@@ -1630,12 +1643,12 @@ def native_main(args):
         environment["RUSTUP_AUTO_INSTALL"] = "0"
         _progress(f"Building {NATIVE_BINARY} ({target}, {args.profile})")
         _progress(shlex.join(command))
-        binary = cargo_executable(_run_cargo(command, environment=environment, timeout=3600))
+        binary = cargo_executable(_run_cargo(command, environment=environment, timeout=cargo_timeout))
         if companion_command:
             _progress(f"Building {COMPANION_BINARY} ({target}, {args.profile})")
             _progress(shlex.join(companion_command))
             companion_binary = cargo_executable(
-                _run_cargo(companion_command, environment=environment, timeout=3600),
+                _run_cargo(companion_command, environment=environment, timeout=cargo_timeout),
                 name=COMPANION_BINARY, package=COMPANION_PACKAGE,
             )
         else:
@@ -1675,6 +1688,8 @@ def main():
     build_native.add_argument("--without-companion", dest="with_companion", action="store_false")
     build_native.add_argument("--companion-features", help="Explicit Cargo feature list for argos-api-host")
     build_native.add_argument("--companion-no-default-features", action="store_true")
+    build_native.add_argument("--cargo-timeout-seconds", type=int,
+                              help="Per-Cargo-command timeout override for macOS GitHub Actions builds")
     pack_native = commands.add_parser("package-native", help="Package a built native executable using the same checked app packager")
     for command in (build_native, pack_native):
         command.add_argument("--target", choices=("host", *NATIVE_TARGETS), default="host")

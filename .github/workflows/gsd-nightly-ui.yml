@@ -12,6 +12,11 @@ on:
       publish:
         type: boolean
         required: true
+      review-runner:
+        type: string
+        default: github
+      review-base:
+        type: string
       release-version:
         type: string
       linux-native:
@@ -30,7 +35,7 @@ on:
         type: boolean
         default: false
     secrets:
-      depot-ci-token:
+      depot-review-ci-token:
         required: false
     outputs:
       desktop_result:
@@ -47,8 +52,7 @@ permissions:
 jobs:
   desktop:
     name: Mac app / ${{ matrix.target }}
-    needs: desktop_linux
-    if: always() && inputs.macos && (needs.desktop_linux.result == 'success' || needs.desktop_linux.result == 'skipped')
+    if: inputs.macos
     strategy:
       fail-fast: false
       matrix:
@@ -71,24 +75,38 @@ jobs:
     uses: ./.github/workflows/fleetworks-native-linux-route.yml
     with:
       expected-head: ${{ inputs.head }}
+      provider: ${{ inputs.review-runner }}
+      base: ${{ inputs.review-base }}
       mode: ${{ inputs.full && 'full' || 'pr' }}
       profile: ${{ inputs.publish && 'release' || 'debug' }}
       release-version: ${{ inputs.release-version }}
       inbox-qa: ${{ inputs.inbox-qa }}
     secrets:
-      depot-ci-token: ${{ secrets.depot-ci-token }}
+      depot-ci-token: ${{ inputs.review-runner == 'depot' && secrets.depot-review-ci-token || '' }}
 
   web:
     name: Scoped web
-    if: inputs.web
+    if: inputs.web && inputs.review-runner == 'github'
     uses: ./.github/workflows/intel-web.yml
     with:
       head: ${{ inputs.head }}
       development: ${{ inputs.web-dev }}
 
+  web_depot:
+    name: Depot review / web
+    if: inputs.web && inputs.review-runner == 'depot'
+    uses: ./.github/workflows/fleetworks-depot-review.yml
+    with:
+      base: ${{ inputs.review-base }}
+      head: ${{ inputs.head }}
+      lane: web
+      development: ${{ inputs.web-dev }}
+    secrets:
+      token: ${{ secrets.depot-review-ci-token }}
+
   results:
     name: Collect UI verification results
-    needs: [desktop, desktop_linux, web]
+    needs: [desktop, desktop_linux, web, web_depot]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -103,7 +121,7 @@ jobs:
         env:
           DESKTOP_RESULT: ${{ needs.desktop.result }}
           DESKTOP_LINUX_RESULT: ${{ needs.desktop_linux.result }}
-          WEB_RESULT: ${{ needs.web.result }}
+          WEB_RESULT: ${{ inputs.review-runner == 'depot' && needs.web_depot.result || needs.web.result }}
         shell: bash
         run: |
           printf '%s=%s\n' desktop_result "$DESKTOP_RESULT" >> "$GITHUB_OUTPUT"

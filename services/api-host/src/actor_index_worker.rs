@@ -2,6 +2,7 @@
 //! There is no broker, CSV indexer, detached writer or application retry layer.
 //! Source progress advances only after the serving reader's matching receipt.
 
+#[cfg(feature = "embedded")]
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -10,7 +11,9 @@ use std::time::SystemTime;
 #[path = "actor_index_rebuild.rs"]
 mod rebuild;
 
+#[cfg(feature = "embedded")]
 use argos_osint_api::actor_search::ActorSearchBackend;
+#[cfg(feature = "embedded")]
 use argos_osint_api::actor_search::SearchFuture;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::actor_search_outbox::Preparation;
@@ -18,14 +21,18 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use chrono::Utc;
 use fleetworks_contracts::actor_index::ActorIndexBatch;
+#[cfg(feature = "embedded")]
 use fleetworks_contracts::actor_index::ActorIndexQuery;
+#[cfg(feature = "embedded")]
 use fleetworks_contracts::actor_index::ActorIndexQueryResponse;
 use fleetworks_contracts::actor_index::ActorIndexReceipt;
 use fleetworks_contracts::actor_index::ActorIndexStatus;
 use fleetworks_contracts::actor_index::ACTOR_INDEX_ANALYZER;
 use fleetworks_contracts::actor_index::ACTOR_INDEX_PROTOCOL;
 use fleetworks_contracts::actor_index::ACTOR_INDEX_SCHEMA;
+#[cfg(feature = "embedded")]
 use fleetworks_search_index::service::SearchService;
+#[cfg(feature = "embedded")]
 use fleetworks_search_index::service::ServiceError;
 use reqwest::header;
 use reqwest::header::HeaderValue;
@@ -49,12 +56,25 @@ enum IndexTransport {
         writer: HeaderValue,
         http: reqwest::Client,
     },
+    #[cfg(feature = "embedded")]
     Local(Arc<SearchService>),
 }
 
+impl IndexTransport {
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Http { .. } => false,
+            #[cfg(feature = "embedded")]
+            Self::Local(_) => true,
+        }
+    }
+}
+
 /// In-process [`ActorSearchBackend`] backed directly by a [`SearchService`].
+#[cfg(feature = "embedded")]
 pub struct LocalActorSearchBackend(pub Arc<SearchService>);
 
+#[cfg(feature = "embedded")]
 impl ActorSearchBackend for LocalActorSearchBackend {
     fn status(&self) -> SearchFuture<'_, ActorIndexStatus> {
         Box::pin(async move {
@@ -131,6 +151,7 @@ impl ActorIndexWorker {
     }
 
     /// Construct a coordinator talking directly to an in-process [`SearchService`].
+    #[cfg(feature = "embedded")]
     pub fn local(service: Arc<SearchService>, owner: String) -> anyhow::Result<Self> {
         validate_owner(&owner)?;
         Ok(Self {
@@ -170,6 +191,7 @@ impl ActorIndexWorker {
                     .map_err(|_| DeliveryFailure::transient())?;
                 decode(response).await?
             }
+            #[cfg(feature = "embedded")]
             IndexTransport::Local(service) => service.status().await.map_err(map_service_error)?,
         };
         if status.protocol != ACTOR_INDEX_PROTOCOL
@@ -181,7 +203,7 @@ impl ActorIndexWorker {
         if let Some(pressure) = status
             .pressure
             .as_ref()
-            .filter(|_| matches!(&self.transport, IndexTransport::Local(_)))
+            .filter(|_| self.transport.is_local())
         {
             let previous = self
                 .status
@@ -223,6 +245,7 @@ impl ActorIndexWorker {
                     .map_err(|_| DeliveryFailure::transient())?;
                 decode(response).await
             }
+            #[cfg(feature = "embedded")]
             IndexTransport::Local(service) => {
                 let raw_len = serde_json::to_vec(batch).ok().map(|bytes| bytes.len());
                 service
@@ -257,7 +280,7 @@ impl ActorIndexWorker {
             }
         };
         actor_search_outbox::observe_resources(repo, &claim, &status, Utc::now()).await?;
-        let embedded = matches!(&self.transport, IndexTransport::Local(_));
+        let embedded = self.transport.is_local();
         if embedded
             && status
                 .pressure
@@ -461,6 +484,7 @@ fn is_transient_status(status: StatusCode) -> bool {
         )
 }
 
+#[cfg(feature = "embedded")]
 fn map_service_error(error: ServiceError) -> DeliveryFailure {
     let status = StatusCode::from_u16(error.status).ok();
     let permanent = !status.is_some_and(is_transient_status);
@@ -602,6 +626,7 @@ mod tests {
         assert_eq!(retry_after("later", now), None);
     }
 
+    #[cfg(feature = "embedded")]
     #[test]
     fn service_error_mapping_preserves_transient_retry_after_and_permanent_codes() {
         let busy = map_service_error(ServiceError::busy("writer_busy"));

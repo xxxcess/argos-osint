@@ -55,7 +55,9 @@ Application code owns surface restrictions, budgets, credentials, and recovery. 
 - `insufficient` / `ambiguous` / `no_match` → `EnforcementOutcome::Uncertain`
 - Only `Pass` approves. `Uncertain` and `Unavailable` do not progress.
 
-## TUI
+## TUI (historical)
+
+> The terminal clients were retired on 2026-11-12. The native app is the only client; its Roles view is described in the [native design system](native-design-system.md). The bullets below describe the retired terminal display.
 
 - Defaults pane: active model, inheritance, adapter (`native_decisions`, `strict_json_schema`, …)
 - Live: `Deciding… · <model> · <gate>` then `Decision · <summary> [<outcome>] · <model>`

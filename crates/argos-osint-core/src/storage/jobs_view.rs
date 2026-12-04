@@ -38,6 +38,7 @@ pub(crate) const ROW_FIELDS: &str = "record::id(id) AS key,
     app, title, provider, model, tool, run_ref, resource_ref, result_ref, error_category,
     error_summary, correlation_id, stage_coverage_json, active_ms, queue_ms, retry_wait_ms,
     attempts_used, attempt_cap, worker_owner, progress_done, progress_total,
+    upstream_job ?? '' AS upstream_job,
     IF heartbeat_at != NONE { <string>heartbeat_at } ELSE { '' } AS heartbeat_at,
     IF active_since != NONE { <string>active_since } ELSE { '' } AS active_since,
     <string>created_at AS created_at,
@@ -96,6 +97,7 @@ pub(crate) struct Raw {
     worker_owner: String,
     progress_done: Option<i64>,
     progress_total: Option<i64>,
+    upstream_job: String,
     heartbeat_at: String,
     active_since: String,
     events: i64,
@@ -110,6 +112,8 @@ pub(crate) struct Raw {
 
 fn row(r: Raw) -> JobRow {
     JobRow {
+        priority_class: fleetworks_contracts::PriorityClass::for_operation(&r.operation),
+        upstream_job: r.upstream_job,
         cancellable: r.kind != "service" && (r.cancellable_flag || r.tasks > 0),
         app: r.app,
         title: r.title,
@@ -471,6 +475,8 @@ pub(crate) fn activity_row(raw: Raw, private: bool) -> ActivityJobRow {
             created_at: job.created_at,
             queued_at: job.queued_at,
             finished_at: job.finished_at,
+            // Derived from the operation, which status-only rows already show.
+            priority_class: job.priority_class,
             ..JobRow::default()
         };
     }

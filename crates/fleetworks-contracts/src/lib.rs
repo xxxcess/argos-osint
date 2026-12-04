@@ -14,6 +14,7 @@ pub mod embedded_resources;
 pub mod ipc;
 pub mod job_actions;
 mod job_display;
+pub mod job_priority;
 pub mod operational_logs;
 pub mod pairing;
 pub mod qa_worker;
@@ -38,6 +39,7 @@ pub use ipc::LocalIpcClient;
 pub use ipc::LocalIpcTransport;
 pub use ipc::ShutdownAck;
 pub use job_display::job_display_name;
+pub use job_priority::PriorityClass;
 pub use qa_worker::qa_calculation;
 
 use serde::{Deserialize, Serialize};
@@ -202,6 +204,12 @@ pub struct JobSummary {
     pub progress_done: Option<i64>,
     pub progress_total: Option<i64>,
     pub error_summary: String,
+    /// Server-derived class from the operation; `None` when it has none.
+    #[serde(default)]
+    pub priority_class: Option<PriorityClass>,
+    /// Job whose output this job consumes (`""` when none).
+    #[serde(default)]
+    pub upstream_job: String,
 }
 
 /// Recent Jobs response.

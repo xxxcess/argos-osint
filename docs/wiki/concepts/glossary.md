@@ -24,6 +24,8 @@ A native **container** is the protected `~/.fleetworks` settings directory in th
 
 A **Job** is the operator-visible durable root unit of work tracked in Jobs & Logs; a **Task** is a schedulable unit inside a job, and an **Attempt** is one leased execution epoch of a task. **Stop** is the single operator action for active running work: for checkpoint-capable Actor Seed jobs (`stop_pauses`), Stop closes the active attempt and parks the job in the **Paused** state while keeping its committed cursor and single `actor_catalog` slot; for non-checkpointed jobs, Stop terminally cancels the job tree. **Resume** re-queues a paused job from its pinned dataset and checkpoint under an explicit persisted `resume_queued` marker (independent of display `phase` text) until a worker claims the next attempt or **Cancel** releases the slot.
 
+An **upstream job** produces data another job consumes; the server records it on the consumer (Actor Seed is the upstream of its actor-index job), and Jobs & Logs rows carry it beside the server-derived priority class (`upstream`, `downstream` or `interactive`). [Jobs persistence](../code/jobs-persistence.md#upstream-jobs-and-priority-class)
+
 ## Inbox Assistant
 
 The **Assistant** switch in **Settings → Computer** controls Embedded Assistant inference. The card reports the model-pack and worker startup state. [Assistant chat contract](../code/assistant-chat-contract.md#inbox-qa-v2)

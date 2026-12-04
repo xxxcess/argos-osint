@@ -126,6 +126,7 @@ use fleetworks_contracts::AtlasCycleRequest;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
 use fleetworks_contracts::Jobs;
+use fleetworks_contracts::PriorityClass;
 use fleetworks_contracts::ToolRunRequest;
 use fleetworks_contracts::ATLAS_CYCLES_PATH;
 use fleetworks_contracts::CAPABILITIES_PATH;
@@ -1187,6 +1188,11 @@ async fn run_shared_flow(
             1,
             "{transport}: replayed seed must produce exactly one job row"
         );
+        assert_eq!(
+            matches[0].priority_class,
+            Some(PriorityClass::Upstream),
+            "{transport}: seed priority class is derived from its operation"
+        );
         if matches[0].state == "completed" {
             break;
         }
@@ -1209,6 +1215,7 @@ async fn run_shared_flow(
         .await
         .expect("job detail");
     assert_eq!(job_detail["job"]["id"], seed_receipt.job_id);
+    assert_eq!(job_detail["job"]["priority_class"], "upstream");
     record(
         &mut *report,
         "job_detail",

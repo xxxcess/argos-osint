@@ -183,6 +183,8 @@ def raw_path_scopes(path):
         "crates/fleetworks-jobs/",
         "crates/argos-osint-core/src/storage/", "crates/argos-osint-core/tests/storage_",
         "crates/argos-osint-core/src/intel_recon/brief_",
+        # The seed parser's unit tests run only in the embedded storage lane.
+        "crates/argos-osint-core/src/actor_catalog",
     )):
         return scopes | {"server", "storage", "queue", "local_backend"}
     if path.startswith(SERVER_PREFIXES) or path == "scripts/fleetworks_atlas_smoke.py":

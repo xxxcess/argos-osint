@@ -22,6 +22,8 @@ Offer the applicable [verification choices](contributing.md#choose-a-verificatio
 
 During Nightly GSD, select GitHub Actions for affected checks, tests, builds and captures whenever available. Use exact-head hosted artifacts for review. The [GSD verification policy](../../../.agents/skills/gsd/SKILL.md#github-ci-first) defines when local execution is needed.
 
+Plan Nightly landing and dev promotion as separate milestones. First-pass checks and applicable PR requirements gate the Nightly merge. Second-pass checks and applicable review for the pinned promotion candidate gate dev. Record the Nightly merge SHA so verification continues after the PR closes. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
+
 Read the active plan, dirty-tree baseline and relevant contracts. Reuse existing authorization. Identify dependencies, the earliest decisive check and the remaining required work. Build realistic isolated fixtures through public services; never forge authority or relax guards to make tests pass. Smoke a costly fixture before repetitions.
 
 ## Coordinate work that can actually run in parallel

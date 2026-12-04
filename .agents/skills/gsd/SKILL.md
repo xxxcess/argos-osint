@@ -8,7 +8,7 @@ description: >-
 
 # GSD — PR Babysitter, Security Responder & Spec Implementer
 
-Run a bounded (~1 hour) loop for open PRs targeting `nightly` in `xxxcess/argos-osint`. Select Core or UI for each invocation. Keep eligible PRs open for the owner to merge.
+Run a bounded (~1 hour) loop for PRs targeting `nightly` in `xxxcess/argos-osint` and follow merged revisions through their pending promotion checks. Select Core or UI for each invocation. Core or the integration owner handles authorized merges and promotions. [Nightly merge and dev promotion](../../../docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
 
 ---
 
@@ -24,9 +24,9 @@ Use GitHub Actions to orchestrate applicable hosted checks, tests, builds, image
 
 Both Nightly review passes default to Depot CI for selected Linux builds and checks and Depot Container Builds for selected images. Both Mac targets run on GitHub-hosted Macs. Estimate duration from the affected targets, build profile, available cache and comparable runs. Record the runner with the verification scope and report any runner or access failure that prevents a required check. [Per-pass settings](../../../docs/wiki/code/ci.md#switch-the-default-provider)
 
-For same-repository Nightly PRs, both selected Mac package jobs start alongside Linux when the first-pass scope plan succeeds. Review the retained packages and production-view fixtures as they become available. Dispatch the second pass for the same head and base as soon as first-pass **Fleetworks required** succeeds. It waits for the selected Mac results while running the remaining selected checks.
+For same-repository Nightly PRs, both selected Mac package jobs start alongside Linux when the first-pass scope plan succeeds. Review the retained packages and production-view fixtures as they become available. While the PR is open, dispatch the second pass for the same head and base after first-pass **Fleetworks required** succeeds. It waits for the selected Mac results while running the remaining selected checks. The Nightly merge can proceed once the first-pass checks and PR requirements are satisfied.
 
-Use a [scoped Mac dispatch](../../../docs/wiki/code/ci.md#start-mac-packages-early) if the regular first pass cannot supply a required preview. Use a workflow branch with the candidate's packaging contract when dispatching an open Nightly PR by number. Record the preview separately from the required same-head second pass.
+Use a scoped Mac dispatch if the regular first pass cannot supply a required preview. Use a workflow branch with the candidate's packaging contract when dispatching an open Nightly PR by number. Record the preview separately from second-pass CI. [Early Mac packages](../../../docs/wiki/code/ci.md#start-mac-packages-early)
 
 Apply this to Core, UI, integration owners, and subagents. Local work covers source inspection, edits, formatting, Git and commit-policy preflight, and inspecting hosted artifacts. Build in hosted CI first. To open the app locally, use the CI package for the exact host platform and architecture. Replace only the changed files in the locally synced shared cache under the repository root `target/` folder. Run a local check or build only for necessary evidence the hosted runners cannot supply and within the user's authorized scope. Report missing coverage as pending with the reason.
 
@@ -58,7 +58,7 @@ Use generated images of the affected production UI states for every selected cli
 
 For each capture, record the exact head SHA, platform and window or viewport size, Rune scene or Playwright test, UI state, artifact link, and inspection result. When the regular CI artifacts lack an affected state, identify the missing capture in the comment for Core and keep visual review pending. Core can request a scoped capture on the same SHA. Record live app or browser review as additional evidence. [Scoped visual review](../../../docs/wiki/code/native-verification.md#dispatchable-ui-visual-review)
 
-After first-pass **Fleetworks required** is green, Core dispatches the second pass for the same PR, head and base. UI also inspects any visual evidence produced by that pass. Every new head starts a new first pass. Trusted integration pushes retain release verification.
+Every new PR head starts a new first pass. UI inspects affected Mac and Web evidence as it becomes available. If the PR has merged, record new evidence for Core against the merged Nightly revision so it can inform promotion.
 
 ### KPI evidence
 
@@ -98,7 +98,7 @@ Run these steps in order. UI uses the visual review routine below.
     The poll output reports aggregate `verification_passes`, `needs_second_pass_dispatch` (`true` when first-pass `Fleetworks required` is green and no `Fleetworks second pass` check has started yet), and separate Core and UI `verification_tracks` (where Core includes sibling `Inbox QA worker pack / ...`, `Inbox QA Embedded / ...`, `Image checks (Buildx|Depot) / ...`, and `Conventional commits and shared version` checks). Unresolved review threads include `last_comment_author` and `last_comment_id`, and `review_discussion` (fetched for both `--track core` and `--track ui`) tags sentinel comments (`gsd-ui-review`, `gsd-perf-security-review`, `gsd-core-review-reply`, `gsd-status`, `retro-arch-flow`) via `marker`.
     Under `prs.<n>.nightly`, record `core` and `ui` with `head_sha`, scope reason, check status by pass, links, and a `kpis` list for [KPI evidence](#kpi-evidence). The poll reports those KPIs under `nightly_kpis` when their recorded SHA matches the PR head. Use `skipped` when the plan confirms the workflow has no selected checks. Start selected checks at `pending` on each new head and retain earlier results as history.
 11. **Report status.** Report the head SHA, first- and second-pass gates, evidence and KPIs, review outcomes and open requirements. Keep GitHub replies with their original threads. When a separate Core status comment is authorized, maintain one comment marked `<!-- gsd-status -->`. Before any comment, repeat the PR eligibility and head check.
-12. **Track both passes.** Record the [second-pass run and results](../../../docs/wiki/code/ci.md#nightly-gsd-order) separately from native package, fixture and live evidence. Refresh visual baselines from CI captures.
+12. **Track both branches.** Record the Nightly merge SHA and first-pass evidence, then track the second-pass run and scoped review for the candidate going to `dev`. Keep native package, fixture and live evidence distinct. Refresh visual baselines from CI captures. [Nightly merge and dev promotion](../../../docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
 
 ---
 
@@ -215,9 +215,8 @@ For each eligible tracked PR:
    - Distinguish **transient runner/infra issues** (e.g. runner lost communication, macOS capacity timeout, GitHub API 502/rate limit) from **real code/lint/test/service-log failures**.
    - For transient failures: rerun failed jobs with `gh api -X POST repos/xxxcess/argos-osint/actions/runs/<run_id>/rerun-failed-jobs` after the run completes (at most twice per commit SHA before flagging as blocked; do not change code for a runner or toolchain problem).
    - For real failures or backend container errors / actionable semantic warnings: dispatch or wake that PR's subagent in `.agent-scratch/worktrees/pr-<num>` to fix the root cause cleanly, verify with the affected test in GitHub Actions, validate commit message & versions, and push back by full branch name and literal sha. Fix in the [priority order](#nightly-workflow-canonical).
-4. **Selected checks green, applicable Linux review recorded, responses posted, and actionable findings verified**:
-   - Mark the PR's current `headRefOid` as `"complete"` in `.agent-scratch/gsd-state.json`.
-   - **Do NOT merge the PR.** Leave merging to the user and note that the PR is green and ready for review/merge.
+4. **First pass green.** Record the current head and base, applicable Linux review and resolution of blocking findings. If merge is authorized, recheck the ready PR, required checks, dependencies and owner holds, then merge to `nightly` with the expected-head guard. Otherwise report the PR as ready for its authorized merger.
+5. **Nightly merge recorded.** Track the merged SHA after the PR leaves the open-PR poll. Follow the exact Nightly push run and fill gaps against the current `dev` base. When every applicable second-pass check and required review passes for that promotion candidate, promote it by PR under the operator's authorization. Record the promotion SHA, evidence and outcome. [Nightly merge and dev promotion](../../../docs/wiki/code/ci.md#nightly-merge-and-dev-promotion)
 
 ### 5. UI visual review and feedback
 
@@ -230,6 +229,6 @@ For each eligible tracked PR:
 - **Wake on events, not in-turn loops.** Wake on the `schedule` timer or when the owner reports a CI event; after a push, report and end the turn instead of waiting on CI.
 - **Stop condition**: End the scheduled loop once **both**:
   1. Current time >= `end_at` (~1 hour after `started_at`), **and**
-  2. Selected implementation, review feedback, and CI follow-up have settled or have a recorded blocker.
+  2. Selected implementation, review feedback, CI follow-up and authorized promotion have settled or have a recorded blocker.
 - If `end_at` is reached while a triggered PR subagent, review fix, or its final CI verification is still in flight, finish that item before stopping.
 - Provide a concise status table with separate Core and UI rows on exit and whenever new specs complete, security fixes land, or checks turn green or become blocked. Link the PR, exact-head check runs, and KPI evidence.

@@ -50,23 +50,48 @@ enum PressureRetry {
 
 /// Back off 1, 2 and 4 min, then every 5 min, while worker pressure persists.
 /// `attempts` is newest first, starting with the attempt that just failed.
-/// Earlier attempts join the streak while each ended in a pressure retry, so
-/// the streak's age spans every retry delay and admission wait in it.
+///
+/// The streak runs from the first pressure event. An attempt that ran longer
+/// than the starvation limit cannot have been waiting only (an admission wait
+/// fails the attempt at that limit), so it was productive: its pressure event
+/// is its end, and older attempts no longer count. A shorter attempt in the
+/// streak counts from its start, so the age spans every retry delay and
+/// admission wait after the first event.
+/// shortcut: productive runs shorter than the limit are not told apart from
+/// waiting; persist per-attempt wait time if short productive runs must reset.
 fn pressure_retry(attempts: &[job_dispatch::AttemptSummary]) -> PressureRetry {
-    let streak = attempts
-        .iter()
-        .skip(1)
-        .take_while(|attempt| {
-            attempt.outcome == "retry_scheduled"
-                && crate::setup_jobs::is_worker_pressure_failure(&attempt.error_message)
+    // The attempt that just failed is still open: it has run for its whole age.
+    let ran_ms = |index: usize, attempt: &job_dispatch::AttemptSummary| {
+        if index == 0 {
+            attempt.age_ms
+        } else {
+            attempt.duration_ms
+        }
+    };
+    let productive = |index, attempt| ran_ms(index, attempt) > PRESSURE_STARVATION_LIMIT_MS;
+    let pressure_retry_before = |index: usize| {
+        attempts.get(index + 1).is_some_and(|older| {
+            older.outcome == "retry_scheduled"
+                && crate::setup_jobs::is_worker_pressure_failure(&older.error_message)
         })
-        .count();
-    let starved_ms = attempts.get(streak).map_or(0, |attempt| attempt.age_ms);
+    };
+    let first = attempts
+        .iter()
+        .enumerate()
+        .position(|(index, attempt)| productive(index, attempt) || !pressure_retry_before(index))
+        .unwrap_or(0);
+    let starved_ms = attempts.get(first).map_or(0, |attempt| {
+        if productive(first, attempt) {
+            attempt.age_ms - ran_ms(first, attempt)
+        } else {
+            attempt.age_ms
+        }
+    });
     if starved_ms >= PRESSURE_STARVATION_LIMIT_MS {
         return PressureRetry::TimedOut;
     }
     PressureRetry::After {
-        delay_secs: (PRESSURE_RETRY_BASE_SECS << streak.min(3)).min(PRESSURE_RETRY_MAX_SECS),
+        delay_secs: (PRESSURE_RETRY_BASE_SECS << first.min(3)).min(PRESSURE_RETRY_MAX_SECS),
     }
 }
 
@@ -750,6 +775,19 @@ mod pressure_retry_tests {
             outcome: outcome.into(),
             error_message: error_message.into(),
             age_ms: age_secs * 1000,
+            duration_ms: 0,
+        }
+    }
+
+    /// An attempt that ran `ran_secs` and ended `ended_secs` ago.
+    fn finished(
+        error_message: &str,
+        ran_secs: i64,
+        ended_secs: i64,
+    ) -> job_dispatch::AttemptSummary {
+        job_dispatch::AttemptSummary {
+            duration_ms: ran_secs * 1000,
+            ..attempt("retry_scheduled", error_message, ran_secs + ended_secs)
         }
     }
 
@@ -790,6 +828,41 @@ mod pressure_retry_tests {
                 PressureRetry::After { delay_secs: 120 }
             );
         }
+    }
+
+    #[test]
+    fn a_long_productive_seed_gets_the_normal_first_pressure_retry() {
+        let limit = 30 * 60;
+        let pressure = "setup_worker_memory_pressure";
+        // 45 minutes of progress, then the first pressure event.
+        assert_eq!(
+            pressure_retry(&[attempt("", "", 45 * 60)]),
+            PressureRetry::After { delay_secs: 60 }
+        );
+        // Sustained pressure after it still times out at 30 minutes, whatever
+        // came before the productive run.
+        let sustained = |ended_secs| {
+            vec![
+                attempt("", "", 10),
+                finished(pressure, 60, 300),
+                finished(pressure, 45 * 60, ended_secs),
+                finished(pressure, 45 * 60, 2 * 60 * 60),
+            ]
+        };
+        assert!(matches!(
+            pressure_retry(&sustained(limit - 1)),
+            PressureRetry::After { delay_secs: 240 }
+        ));
+        assert_eq!(pressure_retry(&sustained(limit)), PressureRetry::TimedOut);
+        // A productive attempt after earlier pressure restarts the streak.
+        assert_eq!(
+            pressure_retry(&[
+                attempt("", "", 40 * 60),
+                finished(pressure, 5 * 60, 40 * 60),
+                finished(pressure, 5 * 60, 80 * 60),
+            ]),
+            PressureRetry::After { delay_secs: 60 }
+        );
     }
 }
 

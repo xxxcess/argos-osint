@@ -890,6 +890,8 @@ pub struct AttemptSummary {
     pub outcome: String,
     pub error_message: String,
     pub age_ms: i64,
+    /// Run time of a finished attempt; 0 while it is open.
+    pub duration_ms: i64,
 }
 
 /// The leased task's newest attempts, starting with the one this lease holds.
@@ -904,7 +906,8 @@ pub async fn recent_attempts(
             &tx,
             tx.query(
                 "SELECT number, outcome, error_message,
-                     duration::millis(<datetime>$now-started_at) AS age_ms
+                     duration::millis(<datetime>$now-started_at) AS age_ms,
+                     duration_ms ?? 0 AS duration_ms
                  FROM attempt WHERE task=$task ORDER BY number DESC LIMIT $limit",
             )
             .bind(("task", jobs::rid("task", &lease.task.id)))
@@ -1510,6 +1513,10 @@ mod relinquish_tests {
                         && attempt.error_message == "setup_worker_memory_pressure"
                 }));
                 assert_eq!(attempts[4].age_ms, 300_000);
+                assert_eq!(attempts[0].duration_ms, 0);
+                assert!(attempts[1..]
+                    .iter()
+                    .all(|attempt| attempt.duration_ms == 60_000));
                 break;
             }
             assert_eq!(

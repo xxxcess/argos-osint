@@ -132,10 +132,12 @@ pub(crate) async fn execute(
         .context("setup_dataset_unavailable")?;
     let reclaim_unused_memory = embedded && payload.operation == MaintenanceOperation::SeedActors;
     let started = Instant::now();
-    let allocation = if reclaim_unused_memory {
-        store.embedded_resources()
-    } else {
-        None
+    // Read on every admission poll, not copied: a raised memory budget must
+    // reach a seed that is already waiting.
+    let resources = || {
+        reclaim_unused_memory
+            .then(|| store.embedded_resources())
+            .flatten()
     };
     let budget = bulk_pressure::await_admission(
         repo,
@@ -143,7 +145,7 @@ pub(crate) async fn execute(
         &workspace,
         &cancel,
         reclaim_unused_memory,
-        allocation,
+        resources,
     )
     .await;
     if reclaim_unused_memory {

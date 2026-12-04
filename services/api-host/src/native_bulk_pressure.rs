@@ -225,6 +225,15 @@ impl ParserBudget {
     }
 }
 
+/// The Embedded limits for one admission poll. The shared allocation is read
+/// on every poll, so a memory budget raised by a later re-measure reaches a
+/// seed that is already waiting instead of leaving it on its start-up copy.
+fn embedded_limits(
+    resources: &impl Fn() -> Option<ResourceAllocation>,
+) -> Option<ActorIndexLimits> {
+    resources().map(ResourceAllocation::actor_index_limits)
+}
+
 /// Wait before reading/parsing any bulk input, retaining no Actor Vec. The
 /// existing delivery future owns renewals/cancellation and the separate Tools
 /// lane continues while this lane waits. OS reads run on a blocking worker.
@@ -234,17 +243,17 @@ pub(super) async fn await_admission(
     workspace: &Path,
     cancel: &AtomicBool,
     reclaim_unused_memory: bool,
-    allocation: Option<ResourceAllocation>,
+    resources: impl Fn() -> Option<ResourceAllocation>,
 ) -> Result<ParserBudget> {
     let mut policy = Admission {
         reclaim_unused_memory,
-        spool_budget_bytes: allocation.map(|allocation| allocation.disk_budget_bytes),
+        spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
         ..Admission::default()
     };
     loop {
         ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
-        let limits = match allocation {
-            Some(allocation) => allocation.actor_index_limits(),
+        let limits = match embedded_limits(&resources) {
+            Some(limits) => limits,
             None => actor_search_outbox::resource_limits(repo).await?,
         };
         let reclaim_from = reclaim_unused_memory.then_some(limits.memory_resume_bytes);
@@ -724,6 +733,89 @@ mod tests {
         let reason = super::super::safe_failure_reason(&error);
         assert_eq!(reason, "setup_dataset_resource_budget");
         assert!(!super::super::is_worker_pressure_failure(reason));
+    }
+
+    #[test]
+    fn waiting_seed_is_admitted_when_the_shared_allocation_rises() {
+        use argos_osint_api::datasets::DatasetStore;
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("temporary staging parent");
+        let parent = root.path().canonicalize().expect("canonical parent");
+        let startup = ResourceAllocation {
+            cpu_threads: 2,
+            memory_budget_bytes: 124 * MIB,
+            memory_headroom_bytes: 64 * MIB,
+            disk_budget_bytes: 1024 * MIB,
+            disk_reserve_bytes: 256 * MIB,
+        };
+        let store = DatasetStore::open(parent.join("uploads"))
+            .expect("staging store")
+            .with_embedded_resources(startup);
+        let resources = || store.embedded_resources();
+        let busy = Measurement {
+            resident_bytes: Some(150 * MIB),
+            ..healthy()
+        };
+        let now = Instant::now();
+
+        // One delivery, one policy: it waits under the start-up limit.
+        let startup_limits = embedded_limits(&resources).expect("embedded limits");
+        let mut admission = Admission {
+            spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
+            ..Admission::default()
+        };
+        assert!(matches!(
+            admission
+                .observe(&startup_limits, busy, now)
+                .expect("startup poll"),
+            Decision::Wait {
+                reason: "worker_memory_pressure",
+                ..
+            }
+        ));
+
+        // The re-measure raises the shared memory budget while it waits.
+        assert!(store.raise_embedded_memory(ResourceAllocation {
+            memory_budget_bytes: 2048 * MIB,
+            memory_headroom_bytes: 1900 * MIB,
+            ..startup
+        }));
+        let later = now + Duration::from_secs(61);
+        assert!(
+            matches!(
+                Admission::default()
+                    .observe(&startup_limits, busy, later)
+                    .expect("stale copy"),
+                Decision::Wait {
+                    reason: "worker_memory_pressure",
+                    ..
+                }
+            ),
+            "a start-up copy would keep the seed blocked"
+        );
+        let raised_limits = embedded_limits(&resources).expect("embedded limits");
+        let Decision::Ready(budget) = admission
+            .observe(&raised_limits, busy, later)
+            .expect("next poll")
+        else {
+            panic!("the raised allocation must admit the waiting seed")
+        };
+
+        // Only memory moved: CPU and disk limits are the start-up ones.
+        let current = resources().expect("embedded resources");
+        assert_eq!(current.cpu_threads, startup.cpu_threads);
+        assert_eq!(current.disk_budget_bytes, startup.disk_budget_bytes);
+        assert_eq!(current.disk_reserve_bytes, startup.disk_reserve_bytes);
+        assert_eq!(budget.spool_budget_bytes, Some(startup.disk_budget_bytes));
+        assert_eq!(
+            budget.limits.disk_pause_free_bytes,
+            startup_limits.disk_pause_free_bytes
+        );
+        assert_eq!(
+            budget.limits.disk_resume_free_bytes,
+            startup_limits.disk_resume_free_bytes
+        );
+        assert_eq!(budget.limits.memory_pause_bytes, 2048 * MIB);
     }
 
     #[test]

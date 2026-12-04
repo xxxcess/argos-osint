@@ -57,7 +57,7 @@ jobs:
   prepare:
     name: Prepare exact Depot review
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     outputs:
       definition-id: ${{ steps.definition.outputs.artifact-id }}
     env:

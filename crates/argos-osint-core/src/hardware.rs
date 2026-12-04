@@ -198,16 +198,37 @@ fn run(args: &[&str]) -> Option<String> {
     }
 }
 
+/// One reading of physical memory headroom for local workers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemoryReading {
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+    /// The host reported no headroom or raised memory pressure, so the reading
+    /// understates what becomes available once pressure eases.
+    pub degraded: bool,
+}
+
 /// Fresh physical memory headroom for local workers.
+#[must_use]
+pub fn available_memory_bytes() -> u64 {
+    memory_reading().available_bytes
+}
+
+/// Fresh physical memory headroom, total memory and whether the reading is degraded.
 ///
 /// Count reclaimable cache on macOS at normal memory pressure, and constrain
 /// Linux headroom by the cgroup limit when available.
 #[must_use]
-pub fn available_memory_bytes() -> u64 {
+pub fn memory_reading() -> MemoryReading {
     let mut system = System::new();
     system.refresh_memory();
+    let total_bytes = system.total_memory();
     #[cfg(target_os = "macos")]
-    if let Some(available) = run(&[
+    let mut pressured = false;
+    #[cfg(not(target_os = "macos"))]
+    let pressured = false;
+    #[cfg(target_os = "macos")]
+    if let Some(output) = run(&[
         "/usr/sbin/sysctl",
         "-n",
         "kern.memorystatus_vm_pressure_level",
@@ -215,19 +236,39 @@ pub fn available_memory_bytes() -> u64 {
         "vm.page_free_count",
         "vm.page_pageable_external_count",
         "vm.page_purgeable_count",
-    ])
-    .as_deref()
-    .and_then(macos_reclaimable_memory_bytes)
-    {
-        return available.min(system.total_memory());
+    ]) {
+        if let Some(available) = macos_reclaimable_memory_bytes(&output) {
+            let available_bytes = available.min(total_bytes);
+            return MemoryReading {
+                available_bytes,
+                total_bytes,
+                degraded: available_bytes == 0,
+            };
+        }
+        pressured = macos_pressure_degraded(&output);
     }
-    let available = system.available_memory().min(system.total_memory());
-    if available == 0 {
-        return 0;
+    let available = system.available_memory().min(total_bytes);
+    let available_bytes = if available == 0 {
+        0
+    } else {
+        system
+            .cgroup_limits()
+            .map_or(available, |limits| available.min(limits.free_memory))
+    };
+    MemoryReading {
+        available_bytes,
+        total_bytes,
+        degraded: pressured || available_bytes == 0,
     }
-    system
-        .cgroup_limits()
-        .map_or(available, |limits| available.min(limits.free_memory))
+}
+
+/// Whether the macOS pressure sysctl reports a level other than normal (1).
+#[cfg(any(target_os = "macos", test))]
+fn macos_pressure_degraded(output: &str) -> bool {
+    output
+        .split_whitespace()
+        .next()
+        .is_some_and(|level| level.parse::<u32>().is_ok_and(|level| level != 1))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -570,6 +611,18 @@ mod tests {
             macos_reclaimable_memory_bytes("1\n4096\n18446744073709551615\n1\n0"),
             None,
         );
+    }
+
+    #[test]
+    fn macos_warn_or_critical_pressure_marks_the_reading_degraded() {
+        let pages = "4096\n65536\n655360\n196608";
+        assert!(!macos_pressure_degraded(&format!("1\n{pages}")));
+        for pressure in [2, 4] {
+            assert!(macos_pressure_degraded(&format!("{pressure}\n{pages}")));
+        }
+        // A failed or malformed sysctl read is not a pressure signal.
+        assert!(!macos_pressure_degraded(""));
+        assert!(!macos_pressure_degraded("unknown\n4096"));
     }
 
     #[test]

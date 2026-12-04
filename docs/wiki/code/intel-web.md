@@ -36,7 +36,7 @@ UI creation and review follow the [React UI design rules](react-ui.md), includin
 
 ## Web presentation
 
-The approved [matte canvas target](../../design/matte-canvas/README.md) uses cool-neutral text, smooth tonal layers, symbol-only branding and action-role-specific obsidian texture. It supersedes gold/ivory primary accents and reflective ordinary controls. Preserve web typography, routes, evidence composition and topology/list behavior; native has a separate control allowlist. The new documentation describes a target, not completed runtime adoption.
+The approved [Glass Canvas design reference](../../design/matte-canvas/README.md) (folder `matte-canvas`) uses a deep-space `#060709` backdrop, layered smoked/frosted glass, crisp static liquid-metal rim highlights, symbol-only crescent branding, and warm molten-gold and cool-cyan accents with action-role-specific fractured crescent texture. Preserve web typography, routes, evidence composition and topology/list behavior; native has a separate control allowlist. The new documentation describes a target, not completed runtime adoption.
 
 | Surface | Presentation |
 | --- | --- |

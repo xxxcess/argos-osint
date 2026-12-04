@@ -33,6 +33,7 @@ These are dated implementation records, audits and checklists. They may describe
 
 - [Research turn](diagrams/recon-turn.html), [tool bindings](diagrams/recon-bindings.html), [tool picker](diagrams/tool-picker.html), and [investigation harness](diagrams/investigation-harness.html).
 - [Terminal shell](diagrams/tui-shell.html), [launcher menu](diagrams/venture-navigation.html), and [Intel web launch](diagrams/intel-web.html).
+- [Retired CLI development loop](diagrams/dev-loop-cli.html); current replacement: [Native app development loop](../diagrams/dev-loop-native.html).
 
 ## Evidence collections
 

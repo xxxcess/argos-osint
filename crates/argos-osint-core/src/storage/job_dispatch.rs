@@ -1328,6 +1328,9 @@ pub async fn recover_expired(
                 actor_catalog::fail_paused_job_seed_checkpoint_in(&tx, &job_id, now).await?;
             }
         }
+        if pool == setup_jobs::SEED_POOL {
+            actor_catalog::repair_failed_job_paused_seed_in(&tx, now).await?;
+        }
         Ok(recovered)
     })
     .await?

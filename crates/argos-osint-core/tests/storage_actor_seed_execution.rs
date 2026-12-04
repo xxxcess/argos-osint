@@ -962,10 +962,21 @@ async fn stop_fences_live_seed_and_resume_after_restart_skips_its_committed_pref
 
 #[tokio::test]
 async fn resumed_seed_failing_before_its_source_lease_reports_failed_and_retries_from_cursor() {
+    failed_resume_retries_from_cursor("failed_resume", false).await;
+}
+
+#[tokio::test]
+async fn startup_repair_fails_the_paused_cursor_of_a_job_an_older_build_left_failed() {
+    failed_resume_retries_from_cursor("failed_resume_upgrade", true).await;
+}
+
+/// `older_build` restores the pair an older build persisted: a Failed job that
+/// still owns a `paused` cursor, which only the recovery sweep can repair.
+async fn failed_resume_retries_from_cursor(name: &str, older_build: bool) {
     let Some(server) = support::Server::start() else {
         return;
     };
-    let repo = server.repo("seed_execution", "failed_resume").await;
+    let repo = server.repo("seed_execution", name).await;
     let first = claim_seed_dataset(&repo, "failed-resume", 'b').await;
     let job_id = &first.task.job_id;
     let cancel = AtomicBool::new(false);
@@ -1024,6 +1035,25 @@ async fn resumed_seed_failing_before_its_source_lease_reports_failed_and_retries
         .expect("record the terminal attempt failure"),
         job_dispatch::DeliveryFinish::Failed
     );
+    if older_build {
+        repo.db()
+            .query("UPDATE brain_actor_seed:catalog SET status='paused' RETURN NONE")
+            .await
+            .expect("restore the older build's paused cursor")
+            .check()
+            .expect("paused cursor written");
+        assert_eq!(
+            setup_jobs::active_actor_seed_state(&repo).await.unwrap(),
+            Some("paused".to_owned()),
+            "before the repair health reads the stale pause"
+        );
+        for _ in 0..2 {
+            // The sweep is idempotent: a second pass finds nothing to repair.
+            job_dispatch::recover_expired(repo.db(), setup_jobs::SEED_POOL, Utc::now())
+                .await
+                .expect("startup recovery sweep");
+        }
+    }
     let checkpoint = setup_jobs::actor_seed_checkpoint(&repo, job_id, &"b".repeat(64))
         .await
         .expect("read failed cursor")

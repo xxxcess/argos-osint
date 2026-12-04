@@ -256,14 +256,28 @@ UI review requires tool-generated images of the actual affected UI states. Use R
 
 1. Push a focused change. The automatic first pass uses the PR merge-base diff to select Linux x86_64 app and AMD64 backend checks. For a same-repository Nightly PR, it also starts the selected Intel and Apple Silicon Mac app jobs. Web checks and the Web image wait for the second pass.
 2. As soon as the exact-head [native packages and Rune evidence](#native-app-review-evidence) are available, reviewers can exercise the affected behavior on matching hardware while other jobs continue. Use both **Embedded** and **Distributed** when a shared contract changes. Record the reviewer verdict and inspected captures or walkthrough on the PR. Fix reported regressions and review the new head.
-3. Dispatch the second pass as soon as first-pass **Fleetworks required** is green for the exact head and base. Continue any outstanding native visual review in parallel. The workflow verifies the first-pass Linux and policy gate, then runs the remaining selected checks, including affected Web and ARM64 backend checks, while waiting for the selected Mac results. It reuses successful early Mac results for the same revision and runs selected Mac checks when a successful exact-base first pass lacks the matching job records. Trusted integration pushes still verify releases independently.
+3. While the PR is open, dispatch the review second pass after first-pass **Fleetworks required** is green for the exact head and base. The workflow runs affected Web and ARM64 backend checks while waiting for the selected Mac results. It reuses successful early Mac results for the same revision and runs selected Mac checks when a successful exact-base first pass lacks matching job records. Continue visual review in parallel. Follow the merge and promotion gates below.
 
 ```sh
 gh workflow run fleetworks.yml --ref "<pr-head-branch>" \
   -f stage=second -f pr="<pr-number>" -f head="<full-head-sha>"
 ```
 
-If the first pass selects no native app or backend work, its policy gate still records the exact head. Run the second pass for deferred web or platform work. Track per-head first-pass, review and second-pass results in the [GSD workflow](../../../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical).
+If the first pass selects no native app or backend work, its policy gate still records the exact head. Track per-head first-pass, review and second-pass results in the [GSD workflow](../../../.agents/skills/gsd/SKILL.md#nightly-workflow-canonical).
+
+## Nightly merge and dev promotion
+
+1. **Merge to `nightly`.** The authorized merger checks that all selected first-pass jobs and required PR checks have passed. Use the PR's **Fleetworks required** job and its current base SHA step to confirm the Linux and shared-policy gate. Record applicable first-pass review and confirm dependencies, blocking findings and owner actions are resolved. Recheck the current head and Nightly base before using an expected-head merge. Early Mac packages and other second-pass jobs may still be running.
+2. **Verify the revision going to `dev`.** Record the Nightly merge SHA and follow its trusted push run. Confirm that successful jobs cover all selected second-pass checks for the changes being promoted, including any earlier Nightly merges in the promotion. Use an exact-revision scoped dispatch against the current `dev` base for missing coverage. The review-only `stage=second` dispatch and early Mac reuse require an open PR, so follow the merged SHA once the Nightly PR closes. Record run links, intentional scope skips and any remaining Mac or Web review. A failed or pending second-pass check keeps promotion pending.
+3. **Promote by PR to `dev`.** Pin the promotion to the verified Nightly SHA. If changes on `dev` alter the resulting tree, verify the combined candidate. Before merging, confirm all applicable second-pass checks and required PR checks have passed for the candidate and current base, and that required review and owner holds are resolved. Recheck the head and base and use an expected-head merge. The resulting `dev` push verifies publication independently.
+
+For missing coverage, use a scoped standard dispatch on the pinned candidate branch. Set the image builder explicitly so affected image checks run from that branch.
+
+```sh
+gh workflow run fleetworks.yml --ref "<candidate-branch>" \
+  -f stage=standard -f mode=pr -f base="<dev-base-sha>" -f head="<candidate-sha>" \
+  -f image_builder="<depot-or-buildx>"
+```
 
 ## Local verification before CI
 

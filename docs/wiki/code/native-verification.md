@@ -129,7 +129,7 @@ free of backend Docker engines.
 | Unit tests | `not_run_by_this_command`; retain scoped test results separately |
 | Backend/inference | Not exercised; source-to-visible search and real model/checkpoint gates remain separate |
 
-The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. Dispatch the second pass when **Fleetworks required** passes for the exact PR head and base. This gate covers Linux and shared checks. Selected Mac jobs can finish while the second pass runs. [Nightly verification order](ci.md#nightly-gsd-order)
+The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. Linux and shared checks gate the Nightly merge. Selected Mac checks gate dev promotion even if their builds started during the first pass. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
 
 For a shared backend change, exercise the same affected native operation with Embedded IPC and Distributed HTTP under equivalent capabilities and authority.
 

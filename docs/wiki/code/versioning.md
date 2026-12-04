@@ -157,10 +157,12 @@ Verified Rust-BERT Linux worker bundles and exported image archives are attached
 
 ```mermaid
 flowchart LR
-  A[PR creation / update] --> B[Linux and affected backend first pass]
-  B --> I[Green first pass triggers exact-head second pass]
-  B --> J[Linux visual review tracks the package and captures]
-  C[Merge into nightly / dev / main] --> D[Recover unpublished source scope]
+  A[Nightly PR creation / update] --> B[Linux and policy first pass]
+  B --> C[Merge into nightly]
+  C --> I[Verify selected second-pass checks for promotion]
+  I --> J[Merge verified revision into dev]
+  C --> D[Recover unpublished source scope]
+  J --> D
   D --> E[Checks + native app verification]
   E --> F[Build / smoke selected images]
   F --> G[Verify versioned assets + digests]
@@ -173,8 +175,11 @@ build failed. The first publication covers all production targets. Later
 native-only or web-only changes leave unrelated images alone; documentation-only
 changes publish nothing once that baseline exists.
 
-PR checks and the [exact-head second pass](ci.md#nightly-gsd-order) produce review evidence. Trusted integration pushes
-publish only after selected checks pass. Native release packaging receives the
+First-pass checks gate entry to `nightly`. Second-pass checks for the selected
+revision gate promotion to `dev`. Trusted integration pushes publish only after
+their selected checks pass. [Nightly merge and dev promotion](ci.md#nightly-merge-and-dev-promotion)
+
+Native release packaging receives the
 calculated `--version`, so app metadata, its manifest and archive agree without
 editing Cargo source versions. Linux jobs smoke exact loaded image IDs, verify
 pushed per-architecture digests and verify their combined index before promotion.

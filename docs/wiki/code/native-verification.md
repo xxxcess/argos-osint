@@ -129,7 +129,9 @@ free of backend Docker engines.
 | Unit tests | `not_run_by_this_command`; retain scoped test results separately |
 | Backend/inference | Not exercised; source-to-visible search and real model/checkpoint gates remain separate |
 
-The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. [Dispatch the second pass](ci.md#nightly-gsd-order) when first-pass CI is green. For a shared backend change, exercise the same affected native operation with Embedded IPC and Distributed HTTP under equivalent capabilities and authority.
+The [Linux x86_64 workflow](../../../.github/workflows/fleetworks-native-linux.yml) supplies the first-pass debug package, scoped tests and Rune artifacts, including the settled `backend-choice` fixture. The `backend-choice-opening` and `backend-choice-reduced-motion` scenes capture the first pose and the accessibility fallback. Review the package as soon as it is available for the exact head and record the visual verdict. Dispatch the second pass when **Fleetworks required** passes for the exact PR head and base. This gate covers Linux and shared checks. Selected Mac jobs can finish while the second pass runs. [Nightly verification order](ci.md#nightly-gsd-order)
+
+For a shared backend change, exercise the same affected native operation with Embedded IPC and Distributed HTTP under equivalent capabilities and authority.
 
 ## Workstation workflow coverage
 
@@ -254,6 +256,12 @@ attachments from the affected design docs, or supply `release_tag` for an existi
 trusted Release whose commit is the same SHA; the workflow can attach its image
 bundle there. A workflow artifact alone expires and is not a GitHub Release asset.
 
+GitHub accepts a manual dispatch once the workflow is present on the default
+branch (`main`). The workflow also loads its trusted review helper from that
+branch. Until both reach `main`, inspect the exact-head CI artifacts and attach
+selected PNGs to the pull request with `gh pr comment --attach`.
+[GitHub manual dispatch requirements](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch)
+
 ```sh
 UI_PR_NUMBER=67
 UI_HEAD_SHA="$(git rev-parse HEAD)"
@@ -266,9 +274,5 @@ gh workflow run ui-visual-review.yml -R xxxcess/argos-osint --ref "$UI_BRANCH" \
 Use `scope=web -f web_surface=bulletin` for a web-only change, choosing
 `brief`, `topology`, `actors` or `all` only when affected. `scope=both` runs both
 paths. Native scene names are comma-separated; `native_script=none` is the default.
-Keep the PR open through capture/comment publication and inspect the exact run
-before claiming success. New `workflow_dispatch` workflows accept events only
-after their file exists on the repository default branch. For a PR that introduces
-this workflow, use the existing native/web CI evidence artifacts and manually
-attach selected PNGs to its PR comment with `gh pr comment --attach`; report the
-dispatch path as pending until merge.
+Keep the PR open through capture and comment publication. Inspect the exact run
+and record the visual verdict.

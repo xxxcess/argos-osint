@@ -490,11 +490,20 @@ impl HttpHarness {
         jobs_client::install_local(jobs_store).expect("install local jobs store");
         jobs_client::install_queue((*jobs_queue).clone()).expect("install local jobs queue");
 
+        // This harness runs the worker and index inside the shared test binary,
+        // so their RSS gates measure every concurrent test, not this backend.
+        // One sample over the default 384 MiB line starts a 60 s seed cooldown.
+        // The IPC side runs in its own process and keeps the defaults.
+        let limits = ActorIndexLimits {
+            memory_resume_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pause_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
         let engine_config = LocalEngineConfig::for_identity(
             search_dir,
             deployment.deployment_id.clone(),
             "local-source-1".to_owned(),
-            ActorIndexLimits::default(),
+            limits,
         )
         .expect("search config");
         let engine = Engine::open(engine_config.engine.clone()).expect("open tantivy engine");
@@ -1196,11 +1205,20 @@ async fn run_shared_flow(
         if matches[0].state == "completed" {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < seed_deadline,
-            "{transport}: timed out waiting for seed job {} completion",
-            seed_receipt.job_id
-        );
+        if tokio::time::Instant::now() >= seed_deadline {
+            // Name the wait (admission pressure, cooldown, index pause) in the failure.
+            let logs: serde_json::Value = client
+                .get_with_query(
+                    LOGS_PATH,
+                    &json!({"id": seed_receipt.job_id.as_str(), "limit": 20}),
+                )
+                .await
+                .unwrap_or_default();
+            panic!(
+                "{transport}: timed out waiting for seed job {} completion: {:?}; logs: {logs}",
+                seed_receipt.job_id, matches[0]
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     record(

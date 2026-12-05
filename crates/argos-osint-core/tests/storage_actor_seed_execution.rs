@@ -961,6 +961,199 @@ async fn stop_fences_live_seed_and_resume_after_restart_skips_its_committed_pref
 }
 
 #[tokio::test]
+async fn resumed_seed_failing_before_its_source_lease_reports_failed_and_retries_from_cursor() {
+    failed_resume_retries_from_cursor("failed_resume", false).await;
+}
+
+#[tokio::test]
+async fn startup_repair_fails_the_paused_cursor_of_a_job_an_older_build_left_failed() {
+    failed_resume_retries_from_cursor("failed_resume_upgrade", true).await;
+}
+
+#[tokio::test]
+async fn recovery_skips_failed_seed_history_without_a_paused_receipt() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let db = server
+        .raw_root("seed_execution", "recovery_without_paused_receipt")
+        .await;
+    // This history row matches the old failed-task query but cannot be
+    // projected as a job ID. Recovery must not read it for an idle catalog.
+    db.query(
+        "DEFINE TABLE brain_actor_seed SCHEMALESS;
+         DEFINE TABLE setup_resource SCHEMALESS;
+         DEFINE TABLE task SCHEMALESS;
+         CREATE task:history SET pool=$pool,state='failed',job={state:'failed'} RETURN NONE;",
+    )
+    .bind(("pool", setup_jobs::SEED_POOL))
+    .await
+    .expect("write isolated failed history")
+    .check()
+    .expect("create failed history sentinel");
+    assert_eq!(
+        job_dispatch::recover_expired(&db, setup_jobs::SEED_POOL, Utc::now())
+            .await
+            .expect("recovery ignores failed history without a paused receipt"),
+        0
+    );
+}
+
+/// `older_build` restores the pair an older build persisted: a Failed job that
+/// still owns a `paused` cursor, which only the recovery sweep can repair.
+async fn failed_resume_retries_from_cursor(name: &str, older_build: bool) {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let repo = server.repo("seed_execution", name).await;
+    let first = claim_seed_dataset(&repo, "failed-resume", 'b').await;
+    let job_id = &first.task.job_id;
+    let cancel = AtomicBool::new(false);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &first.task, &cancel)
+        .await
+        .expect("original seed claim");
+    let committed = Notify::new();
+    let continue_worker = Notify::new();
+    let batches =
+        futures_util::stream::iter([Ok(actors(1))]).chain(futures_util::stream::once(async {
+            continue_worker.notified().await;
+            Ok(actors(2).split_off(1))
+        }));
+    let mut work = Box::pin(actor_catalog::seed_actors_stream_claimed(
+        &repo,
+        2,
+        batches,
+        &execution,
+        &cancel,
+        |progress| {
+            if progress.processed == 1 {
+                committed.notify_one();
+            }
+        },
+    ));
+    tokio::select! {
+        _ = committed.notified() => {}
+        result = &mut work => panic!("seed finished without reaching the pause boundary: {result:?}"),
+    }
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Stop, "stop-before-failed-resume").await,
+        "paused"
+    );
+    continue_worker.notify_one();
+    assert!(work.as_mut().await.is_err(), "the paused worker is fenced");
+    drop(work);
+    acknowledge_seed_projection(&repo).await;
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Resume, "resume-then-fail").await,
+        "queued"
+    );
+
+    // The resumed attempt fails while validating the dataset, before it takes
+    // the source lease, exactly as a parser or admission budget does.
+    let resumed = claim_ready_seed(&repo, "resume-then-fail").await;
+    assert_eq!(
+        job_dispatch::finish_delivery(
+            repo.db(),
+            &resumed,
+            job_dispatch::DeliveryOutcome::Failed {
+                reason: "setup_dataset_resource_budget",
+            },
+            Utc::now(),
+        )
+        .await
+        .expect("record the terminal attempt failure"),
+        job_dispatch::DeliveryFinish::Failed
+    );
+    if older_build {
+        let mut response = repo
+            .db()
+            .query(
+                "SELECT VALUE job_id FROM ONLY setup_resource:actor_catalog;
+                 UPDATE brain_actor_seed:catalog SET status='paused' RETURN NONE;",
+            )
+            .await
+            .expect("restore the older build's paused cursor")
+            .check()
+            .expect("paused cursor written");
+        assert_eq!(
+            response
+                .take::<Option<String>>(0)
+                .expect("read the seed slot")
+                .as_ref(),
+            Some(job_id),
+            "the terminal failure retained the paused job's durable seed slot"
+        );
+        assert_eq!(
+            setup_jobs::active_actor_seed_state(&repo).await.unwrap(),
+            Some("paused".to_owned()),
+            "before the repair health reads the stale pause"
+        );
+        for _ in 0..2 {
+            // The sweep is idempotent: a second pass finds nothing to repair.
+            job_dispatch::recover_expired(repo.db(), setup_jobs::SEED_POOL, Utc::now())
+                .await
+                .expect("startup recovery sweep");
+        }
+    }
+    let checkpoint = setup_jobs::actor_seed_checkpoint(&repo, job_id, &"b".repeat(64))
+        .await
+        .expect("read failed cursor")
+        .expect("the failure keeps the committed cursor");
+    assert_eq!(
+        (
+            checkpoint.status.as_str(),
+            checkpoint.processed,
+            checkpoint.total
+        ),
+        ("failed", 1, 2)
+    );
+    assert_eq!(
+        setup_jobs::active_actor_seed_state(&repo).await.unwrap(),
+        None,
+        "health no longer reports a pause for a failed job"
+    );
+
+    let (authority, context) = seed_context(&repo).await;
+    let available = job_actions::availability(
+        &repo,
+        authority.scope_id(),
+        &context,
+        std::slice::from_ref(job_id),
+    )
+    .await
+    .expect("failed seed action availability");
+    assert!(available[0].can_retry, "the failed resume can be retried");
+    assert_eq!(
+        seed_action(&repo, job_id, Action::Retry, "retry-failed-resume").await,
+        "queued"
+    );
+    let retried = claim_ready_seed(&repo, "retry-failed-resume").await;
+    assert_eq!(retried.task.id, first.task.id);
+    assert!(retried.task.lease_epoch > resumed.task.lease_epoch);
+    let execution = actor_catalog::SeedExecution::from_claimed(&repo, &retried.task, &cancel)
+        .await
+        .expect("retried seed claim");
+    let first_report = std::cell::Cell::new(None);
+    let result = actor_catalog::seed_actors_stream_claimed(
+        &repo,
+        2,
+        futures_util::stream::iter([Ok(actors(2))]),
+        &execution,
+        &cancel,
+        |progress| {
+            if first_report.get().is_none() {
+                first_report.set(Some(progress.processed));
+            }
+        },
+    )
+    .await
+    .expect("retried seed completes");
+    assert_eq!(first_report.get(), Some(1), "Retry resumes from the cursor");
+    assert!(result.complete);
+    assert_eq!(support::count(repo.db(), "brain_actor").await, 2);
+}
+
+#[tokio::test]
 async fn cancelled_seed_retention_does_not_strand_prepared_index_receipts() {
     let Some(server) = support::Server::start() else {
         return;

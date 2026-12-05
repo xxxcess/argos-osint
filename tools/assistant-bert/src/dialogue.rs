@@ -1,5 +1,6 @@
-#[path = "dialogue/gpt2.rs"]
+#[path = "dialogue/choice.rs"]
 mod choice;
+#[path = "dialogue/gpt2.rs"]
 mod gpt2;
 #[path = "dialogue/thinking.rs"]
 mod thinking;

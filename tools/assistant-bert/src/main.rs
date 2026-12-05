@@ -56,6 +56,7 @@ use protocol::QaWorkerPanicSource;
 use protocol::QaWorkerReply;
 use protocol::QaWorkerRequest;
 use protocol::QaWorkerSequence;
+use protocol::QA_CHOICE_ENV;
 use protocol::QA_CONTEXT_USAGE_ENV;
 use protocol::QA_CONTEXT_WINDOW_TOKENS;
 use protocol::QA_DECODED_CLARIFICATION_ENV;
@@ -73,7 +74,6 @@ use protocol::QA_MODEL_REVISION;
 use protocol::QA_MODEL_TARGET_ENV;
 use protocol::QA_RESPONSE_PLAN_ENV;
 use protocol::QA_STREAMING_ENV;
-use protocol::QA_CHOICE_ENV;
 use protocol::QA_TWO_PASS_ENV;
 use protocol::QA_WORKER_PROTOCOL;
 

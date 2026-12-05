@@ -389,6 +389,7 @@ mod embedded {
         model_admission: Arc<tokio::sync::Mutex<()>>,
         context_journal: Option<(Arc<workstation_context::Journal>, Arc<context::Observer>)>,
         helpers: Option<HelperChildren>,
+        bbk: crate::bbk_service::BbkWorker,
         _jobs_store: Store,
         _search_service: Arc<SearchService>,
         _engine_slot: Arc<EngineSlot>,
@@ -526,7 +527,10 @@ mod embedded {
                 jobs_enabled: true,
             };
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
-            let mut gateway = LocalGateway::new(state, services, capability_config)?;
+            let bbk = crate::bbk_service::BbkWorker::new(&repo);
+            bbk.start().await;
+            let mut gateway =
+                LocalGateway::new(state, services, capability_config)?.with_bbk(bbk.service());
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(
@@ -588,6 +592,7 @@ mod embedded {
                 model_admission,
                 context_journal,
                 helpers: Some(helpers),
+                bbk,
                 _jobs_store: jobs_store,
                 _search_service: search_service,
                 _engine_slot: engine_slot,
@@ -646,6 +651,8 @@ mod embedded {
             )
             .await;
             report_shutdown_phase("ipc_drained");
+            // No new shutdown phase name: smoke tooling tracks a fixed phase set.
+            self.bbk.stop();
             if let Some(remeasure) = remeasure {
                 remeasure.abort();
             }

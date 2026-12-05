@@ -256,7 +256,11 @@ impl GameState {
         }
         let mut rng = Rng::new(seed);
         let roll = rng.next_u64();
-        let first_team = if roll.is_multiple_of(2) { Team::P1 } else { Team::P2 };
+        let first_team = if roll.is_multiple_of(2) {
+            Team::P1
+        } else {
+            Team::P2
+        };
         let state = Self {
             schema: STATE_SCHEMA_VERSION,
             engine: ENGINE_VERSION,

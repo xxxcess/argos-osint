@@ -21,6 +21,144 @@ const LEASE: i64 = 30;
 const HEAD_BOUND: usize = 8;
 
 #[tokio::test]
+async fn v15_job_attempts_survive_pressure_retry_schema_upgrade() {
+    use argos_osint_core::storage::bootstrap;
+    use argos_osint_core::storage::job_dispatch;
+    use job_dispatch::{DeliveryClaim, DeliveryFinish, DeliveryOutcome, PressureStreak};
+
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.root("argos", "legacy_pressure_attempts").await;
+    bootstrap::ensure_network_identity(&db).await.unwrap();
+    let pool = "actor_seed";
+    job_dispatch::enable_pool(&db, pool).await.unwrap();
+    let start = Utc::now();
+    let job = NewJob {
+        id: "seed-job-upgrade",
+        kind: "task",
+        operation: pool,
+        parent: None,
+        created_at: start,
+    };
+    let task = NewTask {
+        id: "seed-task-upgrade",
+        job: job.id,
+        pool,
+        operation: pool,
+        priority: 100,
+        deps: vec![],
+        input_hash: "seed-fingerprint",
+        created_at: start,
+    };
+    assert!(job_dispatch::submit(&db, &job, &task).await.unwrap());
+    let claim = |round, now| {
+        let db = &db;
+        async move {
+            let queued = job_dispatch::claim_ready(db, pool, "fixture-relay", now)
+                .await
+                .unwrap()
+                .expect("queued delivery");
+            let DeliveryClaim::Claimed(lease) = job_dispatch::claim_delivery(
+                db,
+                &queued.envelope,
+                "fixture-worker",
+                120,
+                now,
+                &format!("pressure-upgrade-{round}"),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected the delivery to be leased");
+            };
+            lease
+        }
+    };
+    let mut now = start;
+    let pressure_reason = "setup_worker_memory_pressure";
+    for (round, reason) in [(1, "ordinary_failure"), (2, pressure_reason)] {
+        let lease = claim(round, now).await;
+        now += Duration::seconds(30);
+        assert_eq!(
+            job_dispatch::finish_delivery(
+                &db,
+                &lease,
+                DeliveryOutcome::Retry {
+                    reason,
+                    delay_secs: 0
+                },
+                now
+            )
+            .await
+            .unwrap(),
+            DeliveryFinish::Requeued,
+        );
+    }
+    db.query(
+        "REMOVE FIELD pressure_since_ms ON attempt;
+         REMOVE FIELD pressure_retry_count ON attempt;
+         UPSERT storage_meta:schema SET version=15 RETURN NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    assert!(bootstrap::verify_schema(&db).await.is_err());
+    let upgraded = bootstrap::ensure_schema(&db).await.unwrap();
+    assert_eq!(upgraded.previous, 15);
+    assert_eq!(upgraded.version, bootstrap::SCHEMA_VERSION);
+
+    let held = claim(3, now).await;
+    let attempts = job_dispatch::recent_attempts(&db, &held, 10, now)
+        .await
+        .unwrap();
+    assert_eq!(attempts.len(), 3);
+    let ordinary = &attempts[2];
+    let legacy = &attempts[1];
+    assert_eq!(ordinary.error_message, "ordinary_failure");
+    assert_eq!(ordinary.finished_age_ms, Some(30_000));
+    assert_eq!(legacy.error_message, pressure_reason);
+    assert_eq!(legacy.finished_age_ms, Some(0));
+    for attempt in [ordinary, legacy] {
+        assert_eq!(attempt.outcome, "retry_scheduled");
+        assert_eq!(attempt.pressure_since_ms, None);
+        assert_eq!(attempt.pressure_retry_count, None);
+    }
+
+    let streak = PressureStreak {
+        since_ms: now.timestamp_millis(),
+        retries: 2,
+    };
+    let retry = DeliveryOutcome::PressureRetry {
+        reason: pressure_reason,
+        delay_secs: 60,
+        streak,
+    };
+    assert_eq!(
+        job_dispatch::finish_delivery(&db, &held, retry, now)
+            .await
+            .unwrap(),
+        DeliveryFinish::Requeued,
+    );
+    now += Duration::seconds(60);
+    let next = claim(4, now).await;
+    assert_eq!(
+        job_dispatch::finish_delivery(&db, &held, retry, now)
+            .await
+            .unwrap(),
+        DeliveryFinish::Stale,
+    );
+    let attempts = job_dispatch::recent_attempts(&db, &next, 10, now)
+        .await
+        .unwrap();
+    assert!(attempts[0].outcome.is_empty());
+    assert_eq!(attempts[1].pressure_since_ms, Some(streak.since_ms));
+    assert_eq!(attempts[1].pressure_retry_count, Some(streak.retries));
+    assert_eq!(attempts[2].error_message, pressure_reason);
+    assert_eq!(attempts[2].pressure_since_ms, None);
+}
+
+#[tokio::test]
 async fn dispatch_pool_configuration_upgrades_legacy_records() {
     use argos_osint_core::storage::job_dispatch;
     let Some(server) = Server::start() else {

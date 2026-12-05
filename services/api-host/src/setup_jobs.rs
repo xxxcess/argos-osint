@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +29,7 @@ use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::jobs::ClaimedTask;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
+use chrono::Utc;
 use fleetworks_contracts::readiness::DatasetRef;
 use fleetworks_contracts::readiness::MaintenanceOperation;
 use serde_json::json;
@@ -44,6 +46,23 @@ mod bulk_pressure;
 pub(crate) enum SetupOutcome {
     Complete,
     Interrupted,
+    Pressure {
+        reason: &'static str,
+        event: PressureEvent,
+    },
+}
+
+/// Timing and progress observed by this seed attempt before its cleanup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PressureEvent {
+    pub(crate) observed_at_ms: i64,
+    pub(crate) committed_new_rows: bool,
+}
+
+pub(crate) const SEED_PRESSURE_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+pub(crate) fn seed_pressure_age(since_ms: i64, now_ms: i64) -> Duration {
+    Duration::from_millis(now_ms.saturating_sub(since_ms).max(0) as u64)
 }
 
 /// Bounded public Jobs diagnostics; never return raw parser text, paths or IDs.
@@ -117,6 +136,7 @@ pub(crate) async fn execute(
     task: &ClaimedTask,
     cancel: Arc<AtomicBool>,
     embedded: bool,
+    previous_pressure_since_ms: Option<i64>,
 ) -> anyhow::Result<SetupOutcome> {
     let payload = setup_jobs::payload(repo, &task.job_id, &task.input_hash).await?;
     anyhow::ensure!(
@@ -156,9 +176,9 @@ pub(crate) async fn execute(
         task,
         &workspace,
         &cancel,
-        reclaim_unused_memory,
+        bulk_pressure::Admission::new(reclaim_unused_memory, required_retained_bytes),
         resources,
-        required_retained_bytes,
+        previous_pressure_since_ms,
     )
     .await;
     if reclaim_unused_memory {
@@ -253,6 +273,20 @@ async fn check_shared_seed_pressure(repo: &Repository) -> anyhow::Result<()> {
     };
     // Physical pressure from the co-located index describes the seed worker too.
     match observation.pressure_reason.as_str() {
+        // The index already yielded to this seed. Give it one cooldown to
+        // release, and fail only if the pressure outlives that.
+        actor_search_outbox::UPSTREAM_PRIORITY => {
+            match actor_search_outbox::persisted_upstream_pressure(repo, chrono::Utc::now()).await?
+            {
+                Some(actor_search_outbox::TightResource::Memory) => {
+                    anyhow::bail!("worker_memory_pressure")
+                }
+                Some(actor_search_outbox::TightResource::Disk) => {
+                    anyhow::bail!("worker_workspace_disk_pressure")
+                }
+                None => Ok(()),
+            }
+        }
         "memory_high_water" => anyhow::bail!("worker_memory_pressure"),
         "disk_high_water" => anyhow::bail!("worker_workspace_disk_pressure"),
         "pressure_measurement_unavailable" | "resource_measurement_unavailable" => {
@@ -338,6 +372,48 @@ fn validation_stop_line(error: &anyhow::Error, cancelled: bool) -> Option<String
         .then(|| format!("Actor seed stopped during validation: {code}"))
 }
 
+fn seed_failure(error: anyhow::Error, event: PressureEvent) -> anyhow::Result<SetupOutcome> {
+    let reason = safe_failure_reason(&error);
+    if is_worker_pressure_failure(reason) {
+        return Ok(SetupOutcome::Pressure { reason, event });
+    }
+    Err(error)
+}
+
+struct SeedProgress {
+    initial_rows: AtomicUsize,
+    committed_new_rows: AtomicBool,
+}
+
+impl SeedProgress {
+    fn new() -> Self {
+        Self {
+            initial_rows: AtomicUsize::new(usize::MAX),
+            committed_new_rows: AtomicBool::new(false),
+        }
+    }
+
+    fn observe(&self, processed: usize) {
+        // The first report is the retained cursor, before this attempt commits.
+        let initial = self.initial_rows.compare_exchange(
+            usize::MAX,
+            processed,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        if initial.is_err_and(|initial| processed > initial) {
+            self.committed_new_rows.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn pressure_event(&self, observed_at_ms: i64) -> PressureEvent {
+        PressureEvent {
+            observed_at_ms,
+            committed_new_rows: self.committed_new_rows.load(Ordering::Relaxed),
+        }
+    }
+}
+
 async fn seed(
     repo: &Repository,
     task: &ClaimedTask,
@@ -348,6 +424,7 @@ async fn seed(
     cancel: Arc<AtomicBool>,
 ) -> anyhow::Result<SetupOutcome> {
     let execution = actor_catalog::SeedExecution::from_claimed(repo, task, &cancel).await?;
+    let seed_progress = SeedProgress::new();
     let selected = dataset.clone();
     let started = Instant::now();
     let validated = tokio::task::spawn_blocking({
@@ -364,12 +441,13 @@ async fn seed(
     {
         Ok(validated) => validated,
         Err(error) => {
+            let event = seed_progress.pressure_event(Utc::now().timestamp_millis());
             // Validation runs before the source lease, so no checkpoint moved
             // and report_seed_failure has nothing to report.
             if let Some(line) = validation_stop_line(&error, cancel.load(Ordering::Acquire)) {
                 record_job_event(repo, task, Severity::Error, "worker.error", line).await;
             }
-            return Err(error);
+            return seed_failure(error, event);
         }
     };
     if cancel.load(Ordering::Acquire) {
@@ -401,6 +479,7 @@ async fn seed(
         receiver.recv().await.map(|batch| (batch, receiver))
     });
     let (report, mut receive) = mpsc::channel(1);
+    let checkpoint = &seed_progress;
     let mut operation = Box::pin(actor_catalog::seed_actors_stream_claimed(
         repo,
         total,
@@ -408,6 +487,7 @@ async fn seed(
         &execution,
         &cancel,
         move |progress| {
+            checkpoint.observe(progress.processed);
             let _ = report.try_send(progress);
         },
     ));
@@ -419,6 +499,7 @@ async fn seed(
     let pressure_interval = Duration::from_secs(5);
     let mut pressure_tick = tokio::time::interval(pressure_interval);
     pressure_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut pressure_observed_at_ms = None;
     let complete = loop {
         tokio::select! {
             result=&mut operation=>break result,
@@ -429,6 +510,7 @@ async fn seed(
                 // While the shared guard is paused, the source future can
                 // wait indefinitely without sending another Progress event.
                 if let Err(error) = check_shared_seed_pressure(repo).await {
+                    pressure_observed_at_ms = Some(Utc::now().timestamp_millis());
                     argos_osint_core::cancellation::cancel_with_notify(&cancel);
                     let _ = operation.as_mut().await;
                     break Err(error);
@@ -438,6 +520,7 @@ async fn seed(
                 last_batch_at = Instant::now();
                 let observation=tokio::task::spawn_blocking({let workspace=workspace.clone();let budget=budget.clone();move||budget.check_running(&workspace)}).await;
                 if let Err(error) = observation.map_err(anyhow::Error::from).and_then(|result| result) {
+                    pressure_observed_at_ms = Some(Utc::now().timestamp_millis());
                     argos_osint_core::cancellation::cancel_with_notify(&cancel);
                     let _=operation.as_mut().await;
                     break Err(error);
@@ -480,6 +563,7 @@ async fn seed(
             }
         }
     };
+    let observed_at_ms = pressure_observed_at_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
     if complete.is_err() {
         argos_osint_core::cancellation::cancel_with_notify(&cancel);
     }
@@ -490,12 +574,21 @@ async fn seed(
     let complete = match complete {
         Ok(complete) => complete,
         Err(error) => {
+            let event = seed_progress.pressure_event(observed_at_ms);
             let published = last_published.map(|(_, counts)| counts);
             report_seed_failure(repo, task, &dataset, published, &error).await;
-            return Err(error);
+            return seed_failure(error, event);
         }
     };
-    produced.context("actor batch producer stopped")??;
+    if let Err(error) = produced
+        .context("actor batch producer stopped")
+        .and_then(|result| result)
+    {
+        return seed_failure(
+            error,
+            seed_progress.pressure_event(Utc::now().timestamp_millis()),
+        );
+    }
     let _ = tokio::task::spawn_blocking(move || budget.release_seed_allocations()).await;
     let phase = if complete.complete {
         "Database seeded"
@@ -581,6 +674,17 @@ mod tests {
             validation_stop_line(&anyhow::anyhow!("actor_parse_cancelled"), true),
             None
         );
+    }
+
+    #[test]
+    fn retained_cursor_and_validation_do_not_reset_pressure() {
+        let progress = SeedProgress::new();
+        assert!(!progress.pressure_event(1000).committed_new_rows);
+        progress.observe(140);
+        progress.observe(140);
+        assert!(!progress.pressure_event(2000).committed_new_rows);
+        progress.observe(142);
+        assert!(progress.pressure_event(3000).committed_new_rows);
     }
 
     #[test]

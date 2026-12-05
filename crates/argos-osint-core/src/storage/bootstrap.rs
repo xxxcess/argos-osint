@@ -40,7 +40,10 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v13 adds persisted `job.resume_queued` for checkpointed resume cancellation
 /// independent of display phase text.
 /// v14 adds `job.upstream_job`, the server-set data dependency of a job.
-pub const SCHEMA_VERSION: i64 = 14;
+/// v15 adds `actor_search_control.upstream_priority_since`, backfilled to `''`
+/// on the existing control row so a v14 store reads after explicit bootstrap.
+/// v16 adds optional pressure-retry evidence to job attempts.
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its

@@ -22,7 +22,7 @@ The complete CSV is parsed and validated before writes. Empty inputs, missing co
 
 ### Seed failure codes
 
-A failed seed attempt records one bounded code from [`safe_failure_reason`](../../../services/api-host/src/setup_jobs.rs); raw parser text, paths and IDs never reach Jobs & Logs. Worker-pressure codes are retried by the Embedded seed lane without using up the task's failure attempts. Retries back off 1, 2 and 4 minutes, then every 5 minutes. The job fails with `setup_worker_pressure_timeout` once pressure has lasted 30 minutes, counted from the first pressure event, or once a single admission wait does. An attempt that ran longer than 30 minutes was making progress, so its pressure event is its end: a seed that worked for an hour and then hit pressure gets the normal first retry, and older attempts stop counting. The other codes end the job.
+A failed seed attempt records one bounded code from [`safe_failure_reason`](../../../services/api-host/src/setup_jobs.rs). Raw parser text, paths and IDs stay out of Jobs & Logs. The Embedded seed lane retries worker pressure without using up the task's failure attempts. Retries back off 1, 2 and 4 minutes, then up to 5 minutes. The 30-minute limit starts with the observed pressure event or the first blocked admission sample and includes retry delays. An attempt that commits new rows starts a fresh pressure window if it encounters pressure again. Validation and the retained cursor do not restart the timer. Legacy pressure retries use their recorded finish time. A retry that reaches the limit ends with `setup_worker_pressure_timeout`.
 
 | Code | Meaning | Retried as pressure |
 | --- | --- | --- |

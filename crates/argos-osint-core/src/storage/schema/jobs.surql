@@ -121,6 +121,8 @@ DEFINE FIELD IF NOT EXISTS started_at ON attempt TYPE datetime;
 DEFINE FIELD IF NOT EXISTS finished_at ON attempt TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS outcome ON attempt TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS duration_ms ON attempt TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS pressure_since_ms ON attempt TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS pressure_retry_count ON attempt TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS error_category ON attempt TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS error_message ON attempt TYPE string DEFAULT '';
 DEFINE INDEX IF NOT EXISTS attempt_task ON attempt FIELDS task, number UNIQUE;

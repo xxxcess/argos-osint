@@ -11,7 +11,7 @@
 <p>Planned target: Jobs / SQLite owns claims, attempts, retries, cancellation and progress. Clients inspect these through versioned HTTP. Domain publication must reconcile fences and applied receipts before a conflicting cancellation or takeover becomes effective.</p>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 384" role="img" aria-labelledby="jobs-lifecycle-title jobs-lifecycle-desc">
 <title id="jobs-lifecycle-title">Durable jobs and terminal operations · planned target</title>
-<desc id="jobs-lifecycle-desc">The Jobs client reads durable job and task state and bounded logs through the versioned API. A worker takes a lease before execution. The planned Jobs/SQLite authority owns transitions; domain-owned fences and receipts protect publication. Current production scheduling still uses SurrealDB.</desc>
+<desc id="jobs-lifecycle-desc">The Jobs client reads durable job and task state and bounded logs through the versioned API. A worker takes a lease before execution. The planned Jobs/SQLite authority owns transitions; domain-owned fences and receipts protect publication. Current production scheduling still uses SurrealDB. Stop on a checkpointed Actor Seed parks it Paused with its committed cursor; Resume queues it again. A resumed attempt that fails settles Failed with the cursor kept, and Retry resumes from it.</desc>
 <defs>
   <marker id="jobs-lifecycle-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker>
 </defs>
@@ -34,7 +34,9 @@
 <path d="M366 152V204H364V232" class="edge"/>
 <path d="M460 136H598V232" class="edge"/>
 <path d="M692 268H728" class="edge"/>
-<path d="M824 304V336H134V152" class="edge"/>
+<path d="M824 304V336H20V116H40" class="edge"/>
+<path d="M300 152V192H184V232" class="edge"/>
+<path d="M88 232V152" class="edge"/>
 <rect x="40" y="80" width="188" height="72" rx="6" class="node"/>
 <text x="134" y="113" class="label" text-anchor="middle">Queued</text>
 <text x="134" y="131" class="note" text-anchor="middle">Wait for eligible work</text>
@@ -52,7 +54,12 @@
 <text x="364" y="283" class="note" text-anchor="middle">Fence before acknowledgment</text>
 <rect x="728" y="232" width="192" height="72" rx="6" class="accent"/>
 <text x="824" y="265" class="label" text-anchor="middle">Retry eligible work</text>
-<text x="824" y="283" class="note" text-anchor="middle">Requeue failed tasks</text>
+<text x="824" y="283" class="note" text-anchor="middle">Requeue; seeds keep cursor</text>
+<rect x="40" y="232" width="188" height="72" rx="6" class="node"/>
+<text x="134" y="265" class="label" text-anchor="middle">Paused</text>
+<text x="134" y="283" class="note" text-anchor="middle">Actor Seed cursor kept</text>
+<text x="242" y="186" class="note" text-anchor="middle">Stop</text>
+<text x="96" y="208" class="note" text-anchor="start">Resume</text>
 <text x="40" y="364" class="note" text-anchor="start">Target: Jobs / SQLite owns transitions. Current scheduling remains in SurrealDB.</text>
 </svg>
 <p>The state model remains useful during migration, but SQLite primitives alone do not establish scheduler parity. Queue redelivery is at least once; stage effects must be idempotent. <a href="../wiki/code/jobs-persistence.md">Rollout scopes and acceptance</a>.</p>

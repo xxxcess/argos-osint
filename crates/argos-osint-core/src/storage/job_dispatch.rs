@@ -841,6 +841,9 @@ async fn finish_error(
         ("task.retry_scheduled", DeliveryFinish::Requeued)
     } else {
         jobs::settle_finished_job_in(tx, &task.job_id).await?;
+        if task.pool == setup_jobs::SEED_POOL {
+            actor_catalog::fail_paused_job_seed_checkpoint_in(tx, &task.job_id, now).await?;
+        }
         ("task.failed", DeliveryFinish::Failed)
     };
     // Keep the bounded reason after the generic terminal rollup.
@@ -1321,6 +1324,12 @@ pub async fn recover_expired(
         .await?;
         for job_id in jobs::take::<Vec<String>>(&mut reply, 0)? {
             jobs::settle_finished_job_in(&tx, &job_id).await?;
+            if pool == setup_jobs::SEED_POOL {
+                actor_catalog::fail_paused_job_seed_checkpoint_in(&tx, &job_id, now).await?;
+            }
+        }
+        if pool == setup_jobs::SEED_POOL {
+            actor_catalog::repair_failed_job_paused_seed_in(&tx, now).await?;
         }
         Ok(recovered)
     })

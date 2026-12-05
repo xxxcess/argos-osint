@@ -1,0 +1,51 @@
+//! Synthetic Apps and BBK states: Embedded, registered, no companion and no network.
+
+use fleetworks_desktop::State;
+
+fn seed(state: &mut State, scene: &str) {
+    super::readiness_scenes::embedded_status_checks(state);
+    assert!(
+        state.seed_bbk_fixture(scene),
+        "known BBK fixture scene {scene}"
+    );
+}
+
+pub fn workstation_apps(state: &mut State) {
+    seed(state, "workstation");
+}
+pub fn apps_tab(state: &mut State) {
+    seed(state, "apps");
+}
+pub fn apps_starting(state: &mut State) {
+    seed(state, "apps-starting");
+}
+pub fn setup(state: &mut State) {
+    seed(state, "setup");
+}
+pub fn game(state: &mut State) {
+    seed(state, "game");
+}
+pub fn trace(state: &mut State) {
+    seed(state, "trace");
+}
+pub fn confirm(state: &mut State) {
+    seed(state, "confirm");
+}
+pub fn target(state: &mut State) {
+    seed(state, "target");
+}
+pub fn autopilot(state: &mut State) {
+    seed(state, "autopilot");
+}
+pub fn hidden_bomb_p2(state: &mut State) {
+    seed(state, "hidden-bomb-p2");
+}
+pub fn ghost_entry(state: &mut State) {
+    seed(state, "ghost-entry");
+}
+pub fn sessions(state: &mut State) {
+    seed(state, "sessions");
+}
+pub fn timeline(state: &mut State) {
+    seed(state, "timeline");
+}

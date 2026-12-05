@@ -98,7 +98,9 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     }
     match state.page {
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
+        Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
         Page::Brain => brain(state, cx, kit),
+        Page::Apps => crate::bbk_views::apps_page(state, cx, kit, layers),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
                 .layout_size("scoped-logs-table")
@@ -1962,7 +1964,19 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .px(20.0)
         .pt(52.0)
         .gap(14.0)
-        .child(actor_catalog_avatar(kit));
+        .child(
+            rune::row()
+                .key("data-collections")
+                .role("list")
+                .label("Data collections")
+                .gap(8.0)
+                .child(actor_catalog_avatar(kit))
+                .children(
+                    state
+                        .apps_supported()
+                        .then(|| crate::bbk_timeline::collection_avatar(kit)),
+                ),
+        );
     let mut results = rune::col();
     if !matches!(state.brain.results, Load::Idle) {
         results = results.child(

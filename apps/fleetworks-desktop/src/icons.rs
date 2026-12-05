@@ -253,3 +253,17 @@ pub static COMMAND: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M5.5 5.5h5v5h-5zM5.5 5.5H3.75A1.75 1.75 0 1 1 5.5 3.75v1.75Zm5 0V3.75a1.75 1.75 0 1 1 1.75 1.75H10.5Zm0 5h1.75a1.75 1.75 0 1 1-1.75 1.75V10.5Zm-5 0v1.75a1.75 1.75 0 1 1-1.75-1.75H5.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// Installed apps: a two-by-two tile grid.
+pub static APPS: Icon = Icon {
+    name: "fw-apps",
+    view: 16.0,
+    body: r#"<rect x="2.3" y="2.3" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><rect x="9.1" y="2.3" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><rect x="2.3" y="9.1" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M11.4 9.1v4.6M9.1 11.4h4.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// BBK: a banner on a pole beside a bomb.
+pub static BBK: Icon = Icon {
+    name: "fw-bbk",
+    view: 16.0,
+    body: r#"<path d="M3.2 14V2.4m0 .4h6.4l-1.6 2.3 1.6 2.3H3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="11.2" cy="11.4" r="2.6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M12.9 9.4l1-1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

@@ -51,6 +51,7 @@ Open a file under `docs/diagrams/` in a browser for the HTML page. Matching `.sv
 | Fleetworks development scopes | Data flow | [ci-scopes.html](diagrams/ci-scopes.html) | [ci-scopes.svg](diagrams/ci-scopes.svg) |
 | Native review artifacts and trusted promotion gates | Process | [native-release.html](diagrams/native-release.html) | [native-release.svg](diagrams/native-release.svg) |
 | Native Runtime, capture and separate acceptance | Data flow | [native-verification.html](diagrams/native-verification.html) | [native-verification.svg](diagrams/native-verification.svg) |
+| BBK app: client, Embedded service, engine and storage | Data flow | [bbk-flow.html](diagrams/bbk-flow.html) | [bbk-flow.svg](diagrams/bbk-flow.svg) |
 | Agent handoffs | Process | [agent-team.html](diagrams/agent-team.html) | [agent-team.svg](diagrams/agent-team.svg) |
 
 The catalog covers current Fleetworks contracts and explicitly labeled target architectures. The [Jobs persistence plan](wiki/code/jobs-persistence.md) distinguishes implemented foundations from the pending authority cutover. Earlier design figures and dated verification evidence are collected in [the archive](archive/index.md), including the figures for the CLI workflows retired on 2026-11-12 (see the [retirement record](archive/cli-retirement.md)).

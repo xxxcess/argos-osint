@@ -1717,7 +1717,9 @@ mod tests {
         let executor = Executor {
             repo: repo.clone(),
             broker: Client::local(queue, crate::queue_client::QA_QUEUE.to_owned()),
-            model: QaWorkerSupervisor::embedded_for_state(dir.path().join("qa")),
+            model: std::sync::Arc::new(QaWorkerSupervisor::embedded_for_state(
+                dir.path().join("qa"),
+            )),
             owner: "assistant-qa-relay-test".to_owned(),
             placement: "relay-test".to_owned(),
             availability: None,

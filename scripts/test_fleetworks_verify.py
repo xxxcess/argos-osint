@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -64,7 +65,14 @@ class PathScopesTests(unittest.TestCase):
             "services/search-index/src/schema.rs": {"server", "local_backend", "images"},
             "services/search-index/src/query.rs": {"server", "local_backend", "images"},
             "services/search-index/tests/index_contract.rs": {"server", "local_backend", "images"},
-            "crates/argos-osint-api/src/lib.rs": {"server", "queue", "local_backend", "images"},
+            "crates/argos-osint-api/src/lib.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "crates/argos-osint-api/tests/api_contract.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/tests/local_ipc_binary.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/src/inbox_qa_service.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/src/qa_worker.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/src/qa_model_assets.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/src/workstation_context.rs": {"server", "storage", "queue", "local_backend", "images"},
+            "services/api-host/src/local_ipc.rs": {"server", "storage", "queue", "local_backend", "images"},
             "crates/fleetworks-jobs/src/queue.rs": {"server", "storage", "queue", "local_backend", "images"},
             "crates/fleetworks-broker/src/lib.rs": {"server", "queue", "images"},
             "scripts/fleetworks_atlas_smoke.py": {"server", "queue"},
@@ -119,6 +127,47 @@ class PathScopesTests(unittest.TestCase):
             self.assertEqual(path_images(f"crates/{crate}/src/native/mod.rs"), set())
         self.assertEqual(path_images("deploy/Dockerfile.dockerignore"), ALL_IMAGES)
         self.assertEqual(component_plan("backend", set(), set())[1], {"runtime", "surrealdb", "search-index"})
+
+
+REPOSITORY = PLANNER.parents[1]
+# Embedded-only targets that the embedded lane does not name, each with the place that runs it.
+EMBEDDED_LANE_EXCUSES = {
+    "http_ipc_parity": ".github/workflows/fleetworks-native.yml",
+    "classifier_cycle_benchmark": "#[ignore]",
+    "storage_atlas_derivative_benchmark": "#[ignore]",
+}
+
+
+class EmbeddedTargetTests(unittest.TestCase):
+    """A target gated on the embedded feature must run on pull requests."""
+
+    @staticmethod
+    def embedded_only_targets():
+        for path in sorted((*REPOSITORY.glob("crates/*/tests/*.rs"), *REPOSITORY.glob("services/*/tests/*.rs"))):
+            gate = next((line for line in path.read_text(encoding="utf-8").splitlines()
+                         if line.startswith("#![cfg(")), "")
+            if 'feature = "embedded"' in gate and not gate.startswith("#![cfg(any("):
+                yield path.stem
+
+    @unittest.skipUnless((REPOSITORY / ".github/workflows/embedded.yml").is_file(), "needs a full checkout")
+    def test_every_embedded_only_target_runs_in_the_embedded_lane_or_is_excused(self):
+        lane = (REPOSITORY / ".github/workflows/embedded.yml").read_text(encoding="utf-8")
+        named = set(re.findall(r"--test (\w+)", lane))
+        targets = set(self.embedded_only_targets())
+        self.assertIn("api_contract", targets)
+        self.assertEqual(sorted(targets - named - set(EMBEDDED_LANE_EXCUSES)), [])
+        for target, place in EMBEDDED_LANE_EXCUSES.items():
+            with self.subTest(target=target):
+                self.assertIn(target, targets)
+                self.assertNotIn(target, named)
+                if place.startswith(".github/"):
+                    self.assertIn(f"--test {target}", (REPOSITORY / place).read_text(encoding="utf-8"))
+
+    @unittest.skipUnless((REPOSITORY / "crates").is_dir(), "needs a full checkout")
+    def test_the_embedded_lane_names_only_targets_that_exist(self):
+        lane = (REPOSITORY / ".github/workflows/embedded.yml").read_text(encoding="utf-8")
+        existing = {path.stem for path in REPOSITORY.glob("*/*/tests/*.rs")}
+        self.assertEqual(sorted(set(re.findall(r"--test (\w+)", lane)) - existing), [])
 
 
 class GitScopeTests(unittest.TestCase):

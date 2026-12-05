@@ -216,9 +216,9 @@ pub(crate) fn board(
             } else if target {
                 theme::hex(theme::STATUS_OK).alpha(0.22)
             } else if let Some(distance) = blast {
-                theme::hex(theme::STATUS_WARN).alpha(if distance == 0 { 0.55 } else { 0.30 })
+                theme::hex(theme::STATUS_WARN).alpha(if distance == 0 { 0.70 } else { 0.42 })
             } else if ghost_hit {
-                theme::hex(theme::STATUS_ERR).alpha(0.34)
+                theme::hex(theme::STATUS_ERR).alpha(0.45)
             } else if let Some(team) = field {
                 team_color(team).alpha(0.10)
             } else {

@@ -1358,7 +1358,8 @@ impl State {
             "showcase" => {
                 use fleetworks_contracts::bbk::EventKind;
                 // Mid-battle: a ghost hits the Knight on entry, P1's thrown bomb has just
-                // burst on P2's Knight, and the Knight's next path waits on its confirm card.
+                // burst on P2's Knight, and the Knight traces its escape from the field (the
+                // confirm card itself is the bbk-confirm scene; its scrim would hide the board).
                 let mut view = fixture_view(Team::P1, "P1-K1", false);
                 view.units[3].health = 2;
                 view.units[0].health = 4;
@@ -1428,7 +1429,6 @@ impl State {
                 for cell in [Cell::new(6, 10), Cell::new(7, 10), Cell::new(7, 9)] {
                     self.bbk_board_drag(cell);
                 }
-                self.bbk_board_up(Cell::new(7, 9), true);
             }
             "sessions" | "timeline" => {
                 self.page = crate::app::Page::Brain;
@@ -1769,7 +1769,7 @@ mod tests {
             assert!(confirm.find("bbk-confirm-cost").is_some());
             assert!(runtime("autopilot", size).find("bbk-deciding").is_some());
             let showcase = runtime("showcase", size);
-            assert!(showcase.find("bbk-confirm").is_some());
+            assert!(showcase.find("bbk-trace-label").is_some());
             assert!(showcase.find("bbk-recent").is_some());
             assert!(runtime("sessions", size)
                 .find("bbk-session-bbk-fixture")

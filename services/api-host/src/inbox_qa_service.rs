@@ -126,6 +126,16 @@ fn operation_deadline(permit: Option<&ResidentPermit>, limit: Duration) -> Insta
     permit.map_or(until, |permit| until.min(permit.confirmed_until))
 }
 
+/// Whether this idle pass also recovers expired relay leases; schedules the next recovery.
+fn recovery_due(next_recovery: &mut Instant) -> bool {
+    let now = Instant::now();
+    if now < *next_recovery {
+        return false;
+    }
+    *next_recovery = now + CHECK;
+    true
+}
+
 impl ReplicaLease {
     async fn release(
         &mut self,
@@ -196,7 +206,7 @@ impl Executor {
         let mut loaded: Option<ResidentPermit> = None;
         let mut observed_generation = None;
         let mut next_warm = Instant::now();
-        let mut next_dispatch = Instant::now();
+        let mut next_recovery = Instant::now();
         let mut next_cleanup = Instant::now();
         let mut initialized = false;
         let mut next_store_notice = Instant::now();
@@ -364,15 +374,17 @@ impl Executor {
             if stop.is_cancelled() {
                 continue;
             }
-            if Instant::now() >= next_dispatch {
-                next_dispatch = Instant::now() + CHECK;
-                let deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
-                if !matches!(timeout_at(deadline, self.relay()).await, Ok(Ok(()))) {
-                    tracing::warn!(
-                        qa_queue_stage = "relay",
-                        "Inbox QA wake-up relay unavailable"
-                    );
-                }
+            // Publish on every idle pass so the claim below takes a turn admitted
+            // during the last pause. Its evidence budget then loses at most one
+            // POLL to queueing. Lease recovery and the warning keep the CHECK cadence.
+            let recover = recovery_due(&mut next_recovery);
+            let deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
+            let relayed = timeout_at(deadline, self.relay(recover)).await;
+            if recover && !matches!(relayed, Ok(Ok(()))) {
+                tracing::warn!(
+                    qa_queue_stage = "relay",
+                    "Inbox QA wake-up relay unavailable"
+                );
             }
             if Instant::now() >= permit.confirmed_until || stop.is_cancelled() {
                 continue;
@@ -577,9 +589,11 @@ impl Executor {
         }
     }
 
-    async fn relay(&self) -> Result<()> {
+    async fn relay(&self, recover: bool) -> Result<()> {
         let now = Utc::now();
-        job_dispatch::recover_expired(self.repo.db(), POOL, now).await?;
+        if recover {
+            job_dispatch::recover_expired(self.repo.db(), POOL, now).await?;
+        }
         if let Some(claim) =
             job_dispatch::claim_ready(self.repo.db(), POOL, &self.owner, now).await?
         {
@@ -1676,6 +1690,21 @@ mod tests {
         );
         assert_eq!(permit.confirmed_until, new_deadline);
         assert_eq!(permit.next_check, Instant::now() + CHECK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_relay_publishes_every_pass_and_recovers_on_the_check_cadence() {
+        // Every pass publishes. A turn admitted during a pause waits one POLL, not CHECK.
+        let mut next_recovery = Instant::now();
+        assert!(recovery_due(&mut next_recovery));
+        assert_eq!(next_recovery, Instant::now() + CHECK);
+        advance(POLL).await;
+        assert!(!recovery_due(&mut next_recovery));
+        advance(CHECK - POLL - Duration::from_millis(1)).await;
+        assert!(!recovery_due(&mut next_recovery));
+        advance(Duration::from_millis(1)).await;
+        assert!(recovery_due(&mut next_recovery));
+        assert_eq!(next_recovery, Instant::now() + CHECK);
     }
 
     #[tokio::test(start_paused = true)]

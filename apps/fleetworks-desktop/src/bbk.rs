@@ -121,7 +121,6 @@ pub(crate) struct Timeline {
     pub(crate) playing: bool,
     pub(crate) speed: f64,
     pub(crate) next_step_at: f64,
-    pub(crate) log_open: bool,
 }
 
 impl Timeline {
@@ -1000,7 +999,6 @@ impl State {
             session: summary.session.clone(),
             name: summary.name.clone(),
             speed: 1.0,
-            log_open: true,
             ..Timeline::default()
         });
         self.bbk.timeline_error = None;
@@ -1340,7 +1338,6 @@ impl State {
                         turns,
                         selected: 2,
                         speed: 1.0,
-                        log_open: true,
                         ..Timeline::default()
                     });
                 }

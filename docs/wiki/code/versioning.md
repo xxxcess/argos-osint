@@ -125,6 +125,10 @@ and applies the highest Conventional Commit impact since those releases. Stable
 commits does not bump them again. Stable excludes nightly prereleases as release
 anchors, so nightly publication cannot hide unreleased stable changes.
 
+Stable publication on `dev` and `main` waits for owner approval: the image staging and
+`publish` jobs run in the `fleetworks-stable-release` environment. Nightly keeps
+automatic prereleases through `fleetworks-release-images`.
+
 Historical untyped feature commits conservatively contribute patch impact and
 are reported as `untyped_commits`; they are not silently discarded. Recorded PR
 titles and breaking footers in actual merge commits retain their impact. New

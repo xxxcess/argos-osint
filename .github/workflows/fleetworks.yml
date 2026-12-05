@@ -1020,7 +1020,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    environment: fleetworks-release-images
+    environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1150,6 +1150,7 @@ jobs:
     name: Publish verified version and channel
     needs: [scope, prepublish]
     if: always() && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
+    environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

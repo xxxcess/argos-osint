@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::RwLock;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -150,7 +151,7 @@ impl Policy {
 
 pub struct Meter {
     directory: PathBuf,
-    limits: ActorIndexLimits,
+    limits: RwLock<ActorIndexLimits>,
     policy: Mutex<Policy>,
     reclaimed_at: Option<Mutex<Option<Instant>>>,
 }
@@ -160,7 +161,7 @@ impl Meter {
         limits.validate().map_err(IndexError::protocol)?;
         Ok(Self {
             directory,
-            limits,
+            limits: RwLock::new(limits),
             policy: Mutex::new(Policy::default()),
             reclaimed_at: None,
         })
@@ -174,12 +175,38 @@ impl Meter {
         self
     }
 
-    fn sample(&self) -> Result<Measurement, IndexError> {
+    fn limits(&self) -> Result<ActorIndexLimits, IndexError> {
+        self.limits
+            .read()
+            .map(|limits| limits.clone())
+            .map_err(|_| IndexError::unavailable("pressure_state_poisoned"))
+    }
+
+    /// Raise the memory pause and resume lines after the companion re-measured
+    /// a degraded start-up reading. Writer memory stays as the index opened it,
+    /// and lower lines are ignored. Returns whether the lines changed.
+    pub fn raise_memory_lines(&self, pause: u64, resume: u64) -> Result<bool, IndexError> {
+        let mut limits = self
+            .limits
+            .write()
+            .map_err(|_| IndexError::unavailable("pressure_state_poisoned"))?;
+        if pause <= limits.memory_pause_bytes {
+            return Ok(false);
+        }
+        let mut raised = limits.clone();
+        raised.memory_pause_bytes = pause;
+        raised.memory_resume_bytes = resume.max(limits.memory_resume_bytes);
+        raised.validate().map_err(IndexError::protocol)?;
+        *limits = raised;
+        Ok(true)
+    }
+
+    fn sample(&self, limits: &ActorIndexLimits) -> Result<Measurement, IndexError> {
         let mut sample = measure(&self.directory);
         let reclaim = self.reclaimed_at.as_ref().filter(|_| {
             sample
                 .resident_bytes
-                .is_some_and(|resident| resident >= self.limits.memory_resume_bytes)
+                .is_some_and(|resident| resident >= limits.memory_resume_bytes)
         });
         if let Some(reclaim) = reclaim {
             // Status and writes share one trim window. The pressure policy is
@@ -198,12 +225,13 @@ impl Meter {
     }
 
     pub fn snapshot(&self) -> Result<ActorIndexPressure, IndexError> {
-        let sample = self.sample()?;
+        let limits = self.limits()?;
+        let sample = self.sample(&limits)?;
         let mut policy = self
             .policy
             .lock()
             .map_err(|_| IndexError::unavailable("pressure_state_poisoned"))?;
-        let (paused, reason) = policy.observe(&self.limits, sample, Instant::now());
+        let (paused, reason) = policy.observe(&limits, sample, Instant::now());
         Ok(ActorIndexPressure {
             resident_bytes: sample.resident_bytes,
             disk_free_bytes: sample.disk_free_bytes,
@@ -220,12 +248,13 @@ impl Meter {
     }
 
     pub fn admit_write(&self) -> Result<(), IndexError> {
-        let sample = self.sample()?;
+        let limits = self.limits()?;
+        let sample = self.sample(&limits)?;
         let mut policy = self
             .policy
             .lock()
             .map_err(|_| IndexError::unavailable("pressure_state_poisoned"))?;
-        if !policy.admit(&self.limits, sample, Instant::now()) {
+        if !policy.admit(&limits, sample, Instant::now()) {
             return Err(IndexError::unavailable("resource_pressure_paused"));
         }
         Ok(())
@@ -519,5 +548,23 @@ mod tests {
             healthy(&limits),
             probe + Duration::from_millis(500)
         ));
+    }
+
+    #[test]
+    fn re_measured_memory_lines_only_rise_and_stay_valid() {
+        let limits = ActorIndexLimits::default();
+        let meter = Meter::new(PathBuf::from("."), limits.clone()).unwrap();
+        assert!(!meter
+            .raise_memory_lines(limits.memory_pause_bytes, limits.memory_resume_bytes)
+            .unwrap());
+        let mib = 1024 * 1024;
+        assert!(meter.raise_memory_lines(512 * mib, 448 * mib).unwrap());
+        let raised = meter.limits().unwrap();
+        assert_eq!(raised.memory_pause_bytes, 512 * mib);
+        assert_eq!(raised.memory_resume_bytes, 448 * mib);
+        assert_eq!(raised.writer_memory_bytes, limits.writer_memory_bytes);
+        // A resume line at or above the pause line is refused and changes nothing.
+        assert!(meter.raise_memory_lines(600 * mib, 600 * mib).is_err());
+        assert_eq!(meter.limits().unwrap().memory_pause_bytes, 512 * mib);
     }
 }

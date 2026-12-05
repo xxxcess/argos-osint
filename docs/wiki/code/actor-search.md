@@ -99,7 +99,7 @@ construct this execution identity.
 
 Reader acknowledgement settles the durable index cause and advances the catalog cursor even after automatic Jobs retention expires its history. A retained Jobs row receives progress and completion under the parent guard. An expired row stays absent. Manual Delete still waits for the active indexing child to settle.
 
-When the cause opens, the indexing child records its producer as `upstream_job`, and its Jobs row reads `priority_class: downstream` while the seed reads `upstream`. Both fields are server-owned metadata in Embedded and Distributed; no pressure or scheduling rule reads them yet. See [upstream jobs and priority class](jobs-persistence.md#upstream-jobs-and-priority-class).
+When the cause opens, the indexing child records its producer as `upstream_job`, and its Jobs row reads `priority_class: downstream` while the seed reads `upstream`. Both fields are server-owned metadata in Embedded and Distributed. Neither drives scheduling. The [upstream priority](#shared-bounds-and-pressure) rule reads the same open cause directly. See [upstream jobs and priority class](jobs-persistence.md#upstream-jobs-and-priority-class).
 
 ## Rebuild and recovery
 
@@ -169,7 +169,7 @@ retirement paths preserve this shared corpus and index.
 
 The validated [ActorIndexLimits](../../../crates/fleetworks-contracts/src/actor_index.rs)
 policy applies to one backend resource. The following defaults apply to Distributed.
-Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup.
+Embedded derives its writer, RSS, and disk limits from [Resources in native Settings](native-connections.md#embedded-resource-settings) at companion startup. Embedded headroom has a 64 MiB floor and the RSS resume line sits at least 16 MiB below the pause line. After a degraded start-up memory reading, Embedded measures again while running and raises the RSS pause/resume lines once memory reads normal. The writer budget keeps its start-up size. Distributed limits do not change.
 
 | Control | Current starting policy |
 | --- | --- |
@@ -182,6 +182,23 @@ Embedded derives its writer, RSS, and disk limits from [Resources in native Sett
 | Index RSS | Pause/resume at 384/320 MiB by default |
 | Free disk | Pause/resume at 256/512 MiB free by default |
 | Source backlog | Pause/resume bulk production at 500,000/250,000 unacknowledged events |
+| Upstream priority | While an open seed cause exists and the index is not `source_complete`, an observation with RSS above the resume line or free disk below its resume line records `pressure_reason=upstream_priority`. A missing RSS or disk reading is never tight: it keeps `resource_measurement_unavailable`, which admission honors. Delivery then takes no new page, finishes a prepared batch and keeps serving queries. A full backlog lifts the floor so the index can drain |
+
+The index yields to its upstream seed through one control flag in
+`actor_search_control`, read by the shared delivery code in Embedded and
+Distributed alike. The coordinator stamps `upstream_priority_since` on the first
+throttled observation and clears it when the process drops below the resume
+lines. The seed never waits on `upstream_priority`: bulk admission ignores it
+and the backlog bound still applies. The co-located seed check fails with
+`worker_memory_pressure` or `worker_workspace_disk_pressure` only when the
+throttle has lasted one index cooldown (60 s by default) and the same resource
+is still tight, so neither side waits on the other for longer than that.
+Schema v15 added `upstream_priority_since`; bootstrap backfills `''` on an existing v14 control row, and a runtime session refuses the store until that bootstrap runs. Test: [v14 upgrade](../../../crates/argos-osint-core/tests/storage_actor_search_rebuild.rs).
+A stale sample never fails the seed. On Linux glibc builds the Embedded index
+meter already returns free allocator pages whenever RSS is above the resume
+line, which is the floor's trigger, so the floor adds no second release path. Tests:
+[floor and cooldown](../../../crates/argos-osint-core/tests/storage_actor_search_rebuild.rs),
+[Embedded and Distributed delivery policy](../../../services/api-host/tests/http_ipc_parity.rs).
 
 Linux RSS and free disk are actual OS observations. Query/commit EWMA, high/low
 hysteresis and cooldown probes protect the serving reader. Unknown measurements
@@ -204,7 +221,11 @@ limits raw records to 64 KiB, headers to 64 fields, rows to 100,000, retained
 actors/IDs/metadata to at most 32 MiB (less with limited memory headroom), and
 name/alias expansion before transaction construction. Cancellation/resource probes
 run during parsing. A validated upload can still fail an explicit worker budget;
-the retained input is dropped before source writes. Later pressure cancels and
+the retained input is dropped before source writes. Admission sizes the retained
+budget from live headroom as a quarter of the distance to the RSS pause line. When
+that shrunk budget, not the 32 MiB default, is what the catalog exceeds, the
+attempt fails as `setup_worker_parser_headroom` worker pressure and is retried
+like the other pressure codes ([failure codes](actor-catalog.md#seed-failure-codes)). Later pressure cancels and
 awaits owned work, retaining honest committed partial source/index intent.
 
 Tools has an independent bounded execution lane. Seed and Natural training share

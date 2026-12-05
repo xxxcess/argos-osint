@@ -57,8 +57,8 @@ pub(crate) fn safe_failure_reason(error: &anyhow::Error) -> &'static str {
             "worker_parse_resource_budget"
             | "worker_seed_resource_budget"
             | "worker_training_resource_budget" => return "setup_worker_resource_pressure",
-            "worker_training_input_budget"
-            | "actor_parse_memory_budget"
+            "worker_parser_headroom_budget" => return "setup_worker_parser_headroom",
+            "actor_parse_memory_budget"
             | "actor_parse_raw_record_budget"
             | "actor_parse_row_budget"
             | "actor_parse_identity_expansion_budget"
@@ -78,6 +78,7 @@ pub(crate) fn is_worker_pressure_failure(reason: &str) -> bool {
         "setup_worker_memory_pressure"
             | "setup_worker_disk_pressure"
             | "setup_worker_pressure_unavailable"
+            | "setup_worker_parser_headroom"
     )
 }
 
@@ -131,10 +132,12 @@ pub(crate) async fn execute(
         .context("setup_dataset_unavailable")?;
     let reclaim_unused_memory = embedded && payload.operation == MaintenanceOperation::SeedActors;
     let started = Instant::now();
-    let allocation = if reclaim_unused_memory {
-        store.embedded_resources()
-    } else {
-        None
+    // Read on every admission poll, not copied: a raised memory budget must
+    // reach a seed that is already waiting.
+    let resources = || {
+        reclaim_unused_memory
+            .then(|| store.embedded_resources())
+            .flatten()
     };
     let budget = bulk_pressure::await_admission(
         repo,
@@ -142,7 +145,7 @@ pub(crate) async fn execute(
         &workspace,
         &cancel,
         reclaim_unused_memory,
-        allocation,
+        resources,
     )
     .await;
     if reclaim_unused_memory {
@@ -237,6 +240,20 @@ async fn check_shared_seed_pressure(repo: &Repository) -> anyhow::Result<()> {
     };
     // Physical pressure from the co-located index describes the seed worker too.
     match observation.pressure_reason.as_str() {
+        // The index already yielded to this seed. Give it one cooldown to
+        // release, and fail only if the pressure outlives that.
+        actor_search_outbox::UPSTREAM_PRIORITY => {
+            match actor_search_outbox::persisted_upstream_pressure(repo, chrono::Utc::now()).await?
+            {
+                Some(actor_search_outbox::TightResource::Memory) => {
+                    anyhow::bail!("worker_memory_pressure")
+                }
+                Some(actor_search_outbox::TightResource::Disk) => {
+                    anyhow::bail!("worker_workspace_disk_pressure")
+                }
+                None => Ok(()),
+            }
+        }
         "memory_high_water" => anyhow::bail!("worker_memory_pressure"),
         "disk_high_water" => anyhow::bail!("worker_workspace_disk_pressure"),
         "pressure_measurement_unavailable" | "resource_measurement_unavailable" => {
@@ -532,6 +549,10 @@ mod tests {
             (
                 "worker_pressure_unknown",
                 "setup_worker_pressure_unavailable",
+            ),
+            (
+                "worker_parser_headroom_budget",
+                "setup_worker_parser_headroom",
             ),
         ] {
             assert_eq!(safe_failure_reason(&anyhow::anyhow!(code)), reason);

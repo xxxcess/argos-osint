@@ -20,6 +20,21 @@ At native startup, an installed package validates and stages its bundled CSV onc
 
 The complete CSV is parsed and validated before writes. Empty inputs, missing columns, duplicate IDs, malformed CSV and malformed alias arrays fail rather than marking a partial import complete. The streaming parser keeps one decoded record plus a compact exact source-ID set: accepted IDs packed in one byte arena with `u32` end offsets, and a keyed 64-bit fingerprint set. A fingerprint hit is confirmed against the arena bytes, so a collision never reports a false duplicate and no duplicate is missed. Its retained-memory charge is the real capacity of those three allocations, about 2.7 MiB for 100,000 short IDs instead of the former 128 B tree-node charge per row. Ingestion commits batches of 128 actors, aliases, typed memories, graph nodes and progress together. Stable record keys and insert-if-absent writes make a retry idempotent. A leased `brain_actor_seed:catalog` receipt prevents competing seed writers; interrupted processes become retryable after the five-minute lease. The receipt becomes `complete` only after all batches commit. A resumed seed validates the whole dataset before it takes the lease, so a terminal failure there would leave a paused receipt; the Jobs failure path marks this job's paused receipt `failed` with its counts kept (`fail_paused_job_seed_checkpoint_in`). Health then reports `database_seed_failed`, the seed slot no longer reads as busy, and **Retry** resumes from the committed cursor. A store an older build left with a Failed job and a still-paused cursor is repaired the same way by the recovery sweep at startup (`repair_failed_job_paused_seed_in`), which is idempotent. This is an initial static catalog import; updating existing catalog identities requires an explicit reset/reseed, not a silent overwrite of analyst state.
 
+### Seed failure codes
+
+A failed seed attempt records one bounded code from [`safe_failure_reason`](../../../services/api-host/src/setup_jobs.rs); raw parser text, paths and IDs never reach Jobs & Logs. Worker-pressure codes are retried by the Embedded seed lane within the task's finite attempt limit; the other codes end the job.
+
+| Code | Meaning | Retried as pressure |
+| --- | --- | --- |
+| `setup_worker_memory_pressure` | Worker RSS reached its pause line | Yes |
+| `setup_worker_disk_pressure` | Workspace free disk reached its pause line | Yes |
+| `setup_worker_pressure_unavailable` | RSS or free disk could not be measured | Yes |
+| `setup_worker_parser_headroom` | The parser's retained-memory budget, shrunk below its 32 MiB default by live memory headroom, could not hold the catalog | Yes |
+| `setup_worker_resource_pressure` | A worker parse, seed or training resource budget | No |
+| `setup_dataset_resource_budget` | The input itself exceeded a parser, spool or batch limit under the full default budget | No |
+| `setup_interrupted` | The worker was cancelled or shut down | Relinquished |
+| `native_domain_operation_failed` | Any other failure | No |
+
 ## Article and claim association
 
 A repository caches one deterministic multi-pattern matcher. Matcher initialization runs in an owning worker so an HTTP timeout cannot discard a partially loaded cache and restart it on the next request. Per-article reads check the catalog completion receipt directly; full actor counts remain part of explicit catalog status/setup, not every brief read. Title and description are matched first; the current retained cleaned article artifact is matched after cleanup. These texts are compared against canonical names, `name_normalized` and strong aliases with normalized Unicode letters/digits, collapsed punctuation/spacing and word boundaries. Matching retains byte spans into the original text. Short keys under three characters and `weak_aliases` are excluded. Aliases with multiple catalog owners stay ambiguous and do not pick a person or organization. Dataset-specific actor types map to Brain person/place/organization/unknown; their original values remain in provenance.

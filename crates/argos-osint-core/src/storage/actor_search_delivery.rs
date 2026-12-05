@@ -127,6 +127,9 @@ pub(super) async fn prepare(
         }
         if control.deployment_id!=status.deployment_id||control.source_epoch!=status.source_epoch||control.index_generation!=active.generation {return Err(invalid("actor_index_source_or_generation_mismatch"));}
         if active.visible_checkpoint<control.acknowledged_sequence as u64 {return Err(invalid("actor_index_rebuild_required"));}
+        // The index sits at its floor while the upstream seed is incomplete and
+        // resources are tight: no new page, but a prepared batch still commits.
+        if control.pending_json.is_empty()&&resources::upstream_throttled(&control,now)? {return Ok(Preparation::Waiting);}
         if instant(&control.lease_until)?>now&&control.lease_owner!=owner {return Ok(Preparation::Waiting);}
         if control.blocked||instant(&control.retry_at)?>now||instant(&control.next_start_at)?>now {return Ok(Preparation::Waiting);}
         let remote=i64::try_from(active.writer_epoch).map_err(|_|invalid("actor_index_epoch_invalid"))?;

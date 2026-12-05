@@ -970,6 +970,35 @@ async fn startup_repair_fails_the_paused_cursor_of_a_job_an_older_build_left_fai
     failed_resume_retries_from_cursor("failed_resume_upgrade", true).await;
 }
 
+#[tokio::test]
+async fn recovery_skips_failed_seed_history_without_a_paused_receipt() {
+    let Some(server) = support::Server::start() else {
+        return;
+    };
+    let db = server
+        .raw_root("seed_execution", "recovery_without_paused_receipt")
+        .await;
+    // This history row matches the old failed-task query but cannot be
+    // projected as a job ID. Recovery must not read it for an idle catalog.
+    db.query(
+        "DEFINE TABLE brain_actor_seed SCHEMALESS;
+         DEFINE TABLE setup_resource SCHEMALESS;
+         DEFINE TABLE task SCHEMALESS;
+         CREATE task:history SET pool=$pool,state='failed',job={state:'failed'} RETURN NONE;",
+    )
+    .bind(("pool", setup_jobs::SEED_POOL))
+    .await
+    .expect("write isolated failed history")
+    .check()
+    .expect("create failed history sentinel");
+    assert_eq!(
+        job_dispatch::recover_expired(&db, setup_jobs::SEED_POOL, Utc::now())
+            .await
+            .expect("recovery ignores failed history without a paused receipt"),
+        0
+    );
+}
+
 /// `older_build` restores the pair an older build persisted: a Failed job that
 /// still owns a `paused` cursor, which only the recovery sweep can repair.
 async fn failed_resume_retries_from_cursor(name: &str, older_build: bool) {
@@ -1036,12 +1065,24 @@ async fn failed_resume_retries_from_cursor(name: &str, older_build: bool) {
         job_dispatch::DeliveryFinish::Failed
     );
     if older_build {
-        repo.db()
-            .query("UPDATE brain_actor_seed:catalog SET status='paused' RETURN NONE")
+        let mut response = repo
+            .db()
+            .query(
+                "SELECT VALUE job_id FROM ONLY setup_resource:actor_catalog;
+                 UPDATE brain_actor_seed:catalog SET status='paused' RETURN NONE;",
+            )
             .await
             .expect("restore the older build's paused cursor")
             .check()
             .expect("paused cursor written");
+        assert_eq!(
+            response
+                .take::<Option<String>>(0)
+                .expect("read the seed slot")
+                .as_ref(),
+            Some(job_id),
+            "the terminal failure retained the paused job's durable seed slot"
+        );
         assert_eq!(
             setup_jobs::active_actor_seed_state(&repo).await.unwrap(),
             Some("paused".to_owned()),

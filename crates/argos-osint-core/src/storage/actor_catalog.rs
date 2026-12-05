@@ -1347,14 +1347,17 @@ pub(super) async fn fail_paused_job_seed_checkpoint_in(
     Ok(())
 }
 
+#[derive(SurrealValue)]
+struct PausedSeedOwner {
+    owner: String,
+    job_id: String,
+}
+
 /// Repair a paused cursor owned by a seed job that is already Failed.
 ///
 /// A build without `fail_paused_job_seed_checkpoint_in` persisted that pair
-/// when a resumed attempt failed, and its terminal Jobs row is skipped by the
-/// recovery sweep. Idempotent: it does nothing once no paused cursor remains.
-///
-/// shortcut: scans every failed seed task once a paused cursor exists; seed
-/// jobs are few, so bound it if the pool ever holds thousands.
+/// when a resumed attempt failed. Stop and Resume bind the cursor to the
+/// durable seed slot, which cannot be replaced while the cursor is paused.
 pub(super) async fn repair_failed_job_paused_seed_in(
     tx: &Tx,
     now: chrono::DateTime<chrono::Utc>,
@@ -1362,20 +1365,30 @@ pub(super) async fn repair_failed_job_paused_seed_in(
     let mut response = run(
         tx,
         tx.query(
-            "SELECT VALUE owner FROM ONLY brain_actor_seed:catalog WHERE status='paused';
-             SELECT VALUE record::id(job) FROM task WHERE pool=$pool
-                AND state='failed' AND job.state='failed'",
+            "SELECT owner, (setup_resource:actor_catalog.job_id ?? '') AS job_id
+             FROM ONLY brain_actor_seed:catalog WHERE status='paused'",
+        ),
+    )
+    .await?;
+    let Some(PausedSeedOwner { owner, job_id }) = take(&mut response, 0)? else {
+        return Ok(());
+    };
+    if job_id.is_empty() || !owner.starts_with(&job_owner_prefix(&job_id)) {
+        return Ok(());
+    }
+
+    let mut response = run(
+        tx,
+        tx.query(
+            "SELECT VALUE id FROM task WITH INDEX task_job
+             WHERE job=$job AND state='failed' AND pool=$pool AND job.state='failed' LIMIT 1",
         )
+        .bind(("job", rid("job", &job_id)))
         .bind(("pool", super::setup_jobs::SEED_POOL)),
     )
     .await?;
-    let Some(owner) = take::<Option<String>>(&mut response, 0)? else {
-        return Ok(());
-    };
-    for job_id in take::<Vec<String>>(&mut response, 1)? {
-        if owner.starts_with(&job_owner_prefix(&job_id)) {
-            return fail_paused_job_seed_checkpoint_in(tx, &job_id, now).await;
-        }
+    if !take::<Vec<RecordId>>(&mut response, 0)?.is_empty() {
+        fail_paused_job_seed_checkpoint_in(tx, &job_id, now).await?;
     }
     Ok(())
 }

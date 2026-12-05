@@ -202,7 +202,7 @@ pub struct Commit<'a> {
 fn event_statements(sql: &mut String, prefix: &str, count: usize) {
     for i in 0..count {
         sql.push_str(&format!(
-            "CREATE ${prefix}r{i} SET session=$session, seq=${prefix}s{i}, turn=${prefix}t{i}, \
+            "CREATE ${prefix}r{i} SET session=$sid, seq=${prefix}s{i}, turn=${prefix}t{i}, \
              revision=${prefix}v{i}, payload=${prefix}p{i} RETURN NONE;"
         ));
     }
@@ -251,7 +251,7 @@ async fn write_turn(
     jobs::run(
         tx,
         tx.query(
-            "CREATE $row SET session=$session, turn=$turn, unit=$unit, controller=$controller, \
+            "CREATE $row SET session=$sid, turn=$turn, unit=$unit, controller=$controller, \
              source=$source, revision=$revision, previous_turn=$previous, last_event=$last, \
              ruleset=$ruleset, engine=$engine, state_schema=$schema, state_hash=$hash, \
              state_json=$state RETURN NONE",
@@ -260,7 +260,7 @@ async fn write_turn(
             "row",
             jobs::rid("bbk_turn", &format!("{session}/{:08}", closed.turn)),
         ))
-        .bind(("session", session.to_owned()))
+        .bind(("sid", session.to_owned()))
         .bind(("turn", i64::from(closed.turn)))
         .bind(("unit", closed.unit.clone()))
         .bind(("controller", controller_text(controller)))
@@ -280,14 +280,14 @@ async fn write_turn(
     let mut sql = String::new();
     for i in 0..entities.len() {
         sql.push_str(&format!(
-            "UPSERT $en{i} SET session=$session, entity=$ei{i}, kind=$ek{i}, visibility=$ev{i} RETURN NONE;"
+            "UPSERT $en{i} SET session=$sid, entity=$ei{i}, kind=$ek{i}, visibility=$ev{i} RETURN NONE;"
         ));
     }
     for i in 0..relations.len() {
         sql.push_str(&format!(
-            "UPSERT $cf{i} SET session=$session, entity=$cfi{i}, kind=$cfk{i}, visibility='public' RETURN NONE;\
-             UPSERT $ct{i} SET session=$session, entity=$cti{i}, kind=$ctk{i}, visibility='public' RETURN NONE;\
-             RELATE $cf{i}->$rr{i}->$ct{i} SET session=$session, kind=$rk{i}, turn=$turn, \
+            "UPSERT $cf{i} SET session=$sid, entity=$cfi{i}, kind=$cfk{i}, visibility=visibility ?? 'public' RETURN NONE;\
+             UPSERT $ct{i} SET session=$sid, entity=$cti{i}, kind=$ctk{i}, visibility=visibility ?? 'public' RETURN NONE;\
+             RELATE $cf{i}->$rr{i}->$ct{i} SET session=$sid, kind=$rk{i}, turn=$turn, \
              source_revision=$revision, visibility=$rv{i}, version=$version, payload=$rp{i} RETURN NONE;"
         ));
     }
@@ -310,7 +310,7 @@ async fn write_turn(
     };
     let mut query = tx
         .query(sql)
-        .bind(("session", session.to_owned()))
+        .bind(("sid", session.to_owned()))
         .bind(("turn", i64::from(closed.turn)))
         .bind(("revision", to_i64(snapshot.revision)))
         .bind(("version", i64::from(graph::RELATION_VERSION)));
@@ -395,7 +395,7 @@ pub async fn create(
             let query = tx
                 .query(sql)
                 .bind(("row", jobs::rid("bbk_session", &meta.session)))
-                .bind(("session", meta.session.clone()))
+                .bind(("sid", meta.session.clone()))
                 .bind(("owner", owner.to_owned()))
                 .bind(("name", meta.name.clone()))
                 .bind(("created", meta.created_at.clone()))
@@ -448,8 +448,8 @@ pub async fn load(
 pub async fn batch_steps(repo: &Repository, session: &str, batch: &str) -> Result<usize, TxError> {
     let mut result = repo
         .db()
-        .query("SELECT VALUE id FROM bbk_action WHERE session=$session AND batch=$batch")
-        .bind(("session", session.to_owned()))
+        .query("SELECT VALUE id FROM bbk_action WHERE session=$sid AND batch=$batch")
+        .bind(("sid", session.to_owned()))
         .bind(("batch", batch.to_owned()))
         .await?
         .check()?;
@@ -479,10 +479,10 @@ pub async fn commit(repo: &Repository, owner: &str, commit: &Commit<'_>) -> Resu
                 return Err(abort(STALE));
             }
             let mut sql = String::from(
-                "CREATE $action SET session=$session, request_id=$request, batch=$batch, unit=$unit, \
-                 source=$source, command=$command, revision_before=$before, revision_after=$after, \
+                "CREATE $action SET session=$sid, request_id=$request, batch=$batch, unit=$unit, \
+                 source=$source, command=$command, revision_before=$rev_before, revision_after=$rev_after, \
                  created_ms=$now RETURN NONE;\
-                 UPDATE $row SET revision=$after, state_json=$state, status=$status, \
+                 UPDATE $row SET revision=$rev_after, state_json=$state, status=$status, \
                  turns=turns + $closed, outcome=$outcome, updated_ms=$now RETURN NONE;",
             );
             event_statements(&mut sql, "e", commit.events.len());
@@ -494,14 +494,14 @@ pub async fn commit(repo: &Repository, owner: &str, commit: &Commit<'_>) -> Resu
                     jobs::rid("bbk_action", &format!("{}/{}", commit.session, commit.request_id)),
                 ))
                 .bind(("row", row))
-                .bind(("session", commit.session.to_owned()))
+                .bind(("sid", commit.session.to_owned()))
                 .bind(("request", commit.request_id.to_owned()))
                 .bind(("batch", commit.batch.to_owned()))
                 .bind(("unit", commit.unit.to_owned()))
                 .bind(("source", source_text(commit.source)))
                 .bind(("command", commit.command.to_owned()))
-                .bind(("before", to_i64(commit.before_revision)))
-                .bind(("after", to_i64(commit.state.revision)))
+                .bind(("rev_before", to_i64(commit.before_revision)))
+                .bind(("rev_after", to_i64(commit.state.revision)))
                 .bind(("state", state_text))
                 .bind(("status", status_text(commit.state.status)))
                 .bind(("closed", i64::from(closed_turns)))
@@ -543,14 +543,14 @@ pub async fn commit_control(
                 Some(_) => {}
             }
             let mut sql = String::from(
-                "UPDATE $row SET revision=$after, state_json=$state, status=$status, updated_ms=$now RETURN NONE;",
+                "UPDATE $row SET revision=$rev_after, state_json=$state, status=$status, updated_ms=$now RETURN NONE;",
             );
             event_statements(&mut sql, "e", events.len());
             let query = tx
                 .query(sql)
                 .bind(("row", row))
-                .bind(("session", session.to_owned()))
-                .bind(("after", to_i64(state.revision)))
+                .bind(("sid", session.to_owned()))
+                .bind(("rev_after", to_i64(state.revision)))
                 .bind(("state", state_text))
                 .bind(("status", status_text(state.status)))
                 .bind(("now", chrono::Utc::now().timestamp_millis()));
@@ -642,9 +642,9 @@ pub async fn history(
         .db()
         .query(
             "SELECT turn, unit, controller, source, state_json FROM bbk_turn \
-             WHERE session=$session AND turn > $from ORDER BY turn ASC LIMIT $fetch",
+             WHERE session=$sid AND turn > $from ORDER BY turn ASC LIMIT $fetch",
         )
-        .bind(("session", session.to_owned()))
+        .bind(("sid", session.to_owned()))
         .bind(("from", from))
         .bind(("fetch", fetch))
         .await?
@@ -659,10 +659,10 @@ pub async fn history(
     let mut result = repo
         .db()
         .query(
-            "SELECT payload, seq FROM bbk_event WHERE session=$session AND turn >= $first AND turn <= $last \
+            "SELECT payload, seq FROM bbk_event WHERE session=$sid AND turn >= $first AND turn <= $last \
              ORDER BY seq ASC",
         )
-        .bind(("session", session.to_owned()))
+        .bind(("sid", session.to_owned()))
         .bind(("first", first_turn))
         .bind(("last", last_turn))
         .await?

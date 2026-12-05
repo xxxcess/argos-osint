@@ -129,15 +129,26 @@ jobs:
           grep -Fq "test $lifecycle ... ok" "$lifecycle_log"
           "${cargo[@]}" test --locked "${backend[@]}" --no-default-features \
             --features embedded,nlp,classifier --lib --bins --no-fail-fast -- --skip "$lifecycle"
+          # Every `#![cfg(feature = "embedded")]` integration target runs here, because a
+          # pull request never reaches the workspace gate. scripts/test_fleetworks_verify.py
+          # fails when a new embedded-only target is neither listed here nor excused there.
           "${cargo[@]}" test --locked -p argos-osint-api --no-default-features \
-            --features embedded,nlp,classifier --test classifier_activation --test activity_actions
+            --features embedded,nlp,classifier --no-fail-fast \
+            --test classifier_activation --test activity_actions --test activity_paging \
+            --test api_contract --test api_topology_summary --test durable_tools \
+            --test live --test operational_logs
+          "${cargo[@]}" test --locked -p argos-api-host --no-default-features \
+            --features embedded,nlp,classifier --test local_ipc_binary
           "${cargo[@]}" test --locked -p argos-osint-core --no-default-features \
             --features embedded,nlp,classifier,fixtures --no-fail-fast \
             --test storage_contracts --test storage_jobs --test storage_jobs_view --test storage_brief --test storage_brief_publish \
             --test storage_provider_pacer --test storage_provider_account --test storage_credits \
             --test storage_actor_catalog --test storage_atlas_delete --test storage_setup_jobs \
             --test storage_actor_seed_execution --test storage_actor_search_rebuild \
-            --test storage_classifier_activation --test storage_operational_logs --test storage_job_actions
+            --test storage_classifier_activation --test storage_operational_logs --test storage_job_actions \
+            --test storage_admission_maintenance --test storage_atlas_derivatives \
+            --test storage_classifier_admission --test storage_classifier_calibration \
+            --test storage_classifier_single_domain --test storage_indexed_links
       - name: Local matrix leg (embedded)
         if: '!inputs.scoped'
         run: bash scripts/local_matrix.sh --storage embedded

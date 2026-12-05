@@ -160,12 +160,23 @@ pub(crate) async fn execute(
             .then(|| store.embedded_resources())
             .flatten()
     };
+    let required_retained_bytes = if payload.operation == MaintenanceOperation::SeedActors {
+        let checkpoint_total =
+            setup_jobs::actor_seed_checkpoint(repo, &task.job_id, &dataset.sha256)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|checkpoint| u64::try_from(checkpoint.total).ok());
+        bulk_pressure::seed_required_retained_bytes(checkpoint_total, dataset.size_bytes)
+    } else {
+        0
+    };
     let budget = bulk_pressure::await_admission(
         repo,
         task,
         &workspace,
         &cancel,
-        reclaim_unused_memory,
+        bulk_pressure::Admission::new(reclaim_unused_memory, required_retained_bytes),
         resources,
         previous_pressure_since_ms,
     )

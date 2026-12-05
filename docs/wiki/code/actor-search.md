@@ -225,7 +225,8 @@ the retained input is dropped before source writes. Admission sizes the retained
 budget from live headroom as a quarter of the distance to the RSS pause line. When
 that shrunk budget, not the 32 MiB default, is what the catalog exceeds, the
 attempt fails as `setup_worker_parser_headroom` worker pressure and is retried
-like the other pressure codes ([failure codes](actor-catalog.md#seed-failure-codes)). Later pressure cancels and
+like the other pressure codes, with backoff up to 5 minutes and a 30-minute
+starvation limit ([failure codes](actor-catalog.md#seed-failure-codes)). Later pressure cancels and
 awaits owned work, retaining honest committed partial source/index intent.
 
 Tools has an independent bounded execution lane. Seed and Natural training share

@@ -650,13 +650,38 @@ pub async fn renew_delivery(
     .value)
 }
 
+/// Pressure onset and retry count that outlive the worker which scheduled a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressureStreak {
+    /// Unix time in milliseconds of the first pressure event in this streak.
+    pub since_ms: i64,
+    /// Retry decisions already made in the streak, including the one being saved.
+    pub retries: i64,
+}
+
 /// The safe result of service work. Failure reasons are machine-readable codes.
+/// `PressureRetry` follows worker-local resource pressure: like a relinquish it
+/// never consumes a failure attempt, and the caller bounds continuous starvation.
 #[derive(Debug, Clone, Copy)]
 pub enum DeliveryOutcome<'a> {
-    Complete { result_ref: &'a str },
-    Retry { reason: &'a str, delay_secs: i64 },
-    Relinquish { reason: &'a str },
-    Failed { reason: &'a str },
+    Complete {
+        result_ref: &'a str,
+    },
+    Retry {
+        reason: &'a str,
+        delay_secs: i64,
+    },
+    PressureRetry {
+        reason: &'a str,
+        delay_secs: i64,
+        streak: PressureStreak,
+    },
+    Relinquish {
+        reason: &'a str,
+    },
+    Failed {
+        reason: &'a str,
+    },
 }
 
 /// State durably recorded before the consumer acknowledges the delivery.
@@ -682,8 +707,9 @@ pub async fn finish_delivery(
             return Err(invalid("invalid_dispatch_result"));
         }
         DeliveryOutcome::Retry { reason, delay_secs }
-            if !valid_pool(reason) || !(0..=3600).contains(&delay_secs) =>
-        {
+        | DeliveryOutcome::PressureRetry {
+            reason, delay_secs, ..
+        } if !valid_pool(reason) || !(0..=3600).contains(&delay_secs) => {
             return Err(invalid("invalid_dispatch_retry"));
         }
         DeliveryOutcome::Relinquish { reason } if !valid_identity(reason) => {
@@ -718,12 +744,19 @@ pub async fn finish_delivery(
                 Ok(DeliveryFinish::Completed)
             }
             DeliveryOutcome::Retry { reason, delay_secs } => {
-                finish_error(&tx, task, reason, now, Some(delay_secs)).await
+                finish_error(&tx, task, reason, now, Some(delay_secs), None).await
             }
+            DeliveryOutcome::PressureRetry {
+                reason,
+                delay_secs,
+                streak,
+            } => finish_error(&tx, task, reason, now, Some(delay_secs), Some(streak)).await,
             DeliveryOutcome::Relinquish { reason } => {
                 finish_relinquish(&tx, task, reason, &at).await
             }
-            DeliveryOutcome::Failed { reason } => finish_error(&tx, task, reason, now, None).await,
+            DeliveryOutcome::Failed { reason } => {
+                finish_error(&tx, task, reason, now, None, None).await
+            }
         }
     })
     .await?
@@ -795,10 +828,14 @@ async fn finish_error(
     reason: &str,
     now: DateTime<Utc>,
     retry_delay: Option<i64>,
+    pressure: Option<PressureStreak>,
 ) -> Result<DeliveryFinish, TxError> {
     let task_key = jobs::rid("task", &task.id);
     let job_key = jobs::rid("job", &task.job_id);
-    let retry = if let Some(delay) = retry_delay {
+    let extend_attempts = pressure.is_some();
+    let retry = if let Some(delay) = retry_delay.filter(|_| extend_attempts) {
+        Some(delay)
+    } else if let Some(delay) = retry_delay {
         let mut reply = jobs::run(
             tx,
             tx.query("SELECT VALUE attempts < max_attempts FROM ONLY $task")
@@ -818,18 +855,26 @@ async fn finish_error(
                  lease_epoch+=1, lease_owner='', process_owner='', lease_until=NONE,
                  finished_at=IF $retry {NONE} ELSE {<datetime>$now},
                  next_eligible_at=<datetime>$next, updated_at=<datetime>$now,
+                 max_attempts=IF $extend {max_attempts+1} ELSE {max_attempts},
                  error_category='dispatch', error_message=$reason RETURN NONE;
              LET $open=SELECT VALUE id FROM attempt
                  WHERE task=$task AND epoch=$epoch AND finished_at=NONE;
              UPDATE $open SET finished_at=<datetime>$now,
                  duration_ms=duration::millis(<datetime>$now-started_at),
                  outcome=IF $retry {'retry_scheduled'} ELSE {'failed'},
+                 pressure_since_ms=$pressure_since_ms, pressure_retry_count=$pressure_retry_count,
                  error_category='dispatch', error_message=$reason RETURN NONE;",
         )
         .bind(("task", task_key))
         .bind(("epoch", task.lease_epoch))
         .bind(("reason", reason.to_owned()))
         .bind(("retry", requeued))
+        .bind(("extend", extend_attempts))
+        .bind(("pressure_since_ms", pressure.map(|streak| streak.since_ms)))
+        .bind((
+            "pressure_retry_count",
+            pressure.map(|streak| streak.retries),
+        ))
         .bind((
             "next",
             jobs::ts(now + Duration::seconds(retry.unwrap_or_default())),
@@ -870,6 +915,52 @@ async fn finish_error(
     )
     .await?;
     Ok(disposition)
+}
+
+/// One attempt of a task, newest first, with its age at the caller's `now`.
+#[derive(Clone, Debug, SurrealValue)]
+pub struct AttemptSummary {
+    pub number: i64,
+    pub outcome: String,
+    pub error_message: String,
+    pub age_ms: i64,
+    /// Run time of a finished attempt; 0 while it is open.
+    pub duration_ms: i64,
+    /// Time since the attempt finished, absent while it is open.
+    pub finished_age_ms: Option<i64>,
+    /// Durable pressure onset, absent on attempts recorded before v16.
+    pub pressure_since_ms: Option<i64>,
+    /// Number of retries since pressure onset, including this attempt's retry.
+    pub pressure_retry_count: Option<i64>,
+}
+
+/// The leased task's newest attempts, starting with the one this lease holds.
+pub async fn recent_attempts(
+    db: &Surreal<Any>,
+    lease: &DeliveryLease,
+    limit: i64,
+    now: DateTime<Utc>,
+) -> Result<Vec<AttemptSummary>, TxError> {
+    Ok(run_tx(db, RetryPolicy::default(), |tx| async move {
+        let mut reply = jobs::run(
+            &tx,
+            tx.query(
+                "SELECT number, outcome, error_message,
+                     duration::millis(<datetime>$now-started_at) AS age_ms,
+                     IF finished_at = NONE {NONE}
+                        ELSE {duration::millis(<datetime>$now-finished_at)} AS finished_age_ms,
+                     duration_ms ?? 0 AS duration_ms, pressure_since_ms, pressure_retry_count
+                 FROM attempt WHERE task=$task ORDER BY number DESC LIMIT $limit",
+            )
+            .bind(("task", jobs::rid("task", &lease.task.id)))
+            .bind(("limit", limit))
+            .bind(("now", jobs::ts(now))),
+        )
+        .await?;
+        jobs::take::<Vec<AttemptSummary>>(&mut reply, 0)
+    })
+    .await?
+    .value)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1346,8 +1437,8 @@ mod relinquish_tests {
 
     use super::{
         atlas_worker_availability, claim_delivery, claim_ready, enable_pool, finish_delivery,
-        recover_expired, submit, AtlasWorkerAvailability, DeliveryClaim, DeliveryFinish,
-        DeliveryOutcome, ATLAS_POOL,
+        recent_attempts, recover_expired, submit, AtlasWorkerAvailability, DeliveryClaim,
+        DeliveryFinish, DeliveryOutcome, PressureStreak, ATLAS_POOL,
     };
     use crate::storage::bootstrap;
     use crate::storage::jobs::{self, NewJob, NewTask};
@@ -1396,6 +1487,118 @@ mod relinquish_tests {
             atlas_worker_availability(db, stale).await.unwrap(),
             AtlasWorkerAvailability::AwaitingWorker
         );
+    }
+
+    #[tokio::test]
+    async fn pressure_retries_keep_failure_attempts_and_report_the_starvation_streak() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .unwrap();
+        let db = repo.db();
+        bootstrap::ensure_network_identity(db).await.unwrap();
+        enable_pool(db, "actor_seed").await.unwrap();
+        let now = Utc::now();
+        let job = NewJob {
+            id: "seed-job-pressure",
+            kind: "task",
+            operation: "actor_seed",
+            parent: None,
+            created_at: now,
+        };
+        let task = NewTask {
+            id: "seed-task-pressure",
+            job: job.id,
+            pool: "actor_seed",
+            operation: job.operation,
+            priority: 100,
+            deps: vec![],
+            input_hash: "seed-fingerprint",
+            created_at: now,
+        };
+        assert!(submit(db, &job, &task).await.unwrap());
+        db.query("UPDATE type::record('task', $id) SET max_attempts = 2 RETURN NONE")
+            .bind(("id", task.id))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+
+        let mut cursor = now;
+        let since_ms = (now + Duration::seconds(60)).timestamp_millis();
+        for round in 0..=4 {
+            let claimed = claim_ready(db, "actor_seed", &format!("relay-{round}"), cursor)
+                .await
+                .unwrap()
+                .expect("a pressure retry stays queued past max_attempts");
+            let DeliveryClaim::Claimed(lease) = claim_delivery(
+                db,
+                &claimed.envelope,
+                &format!("worker-{round}"),
+                // Outlive the 60 s step so the lease is live when it finishes.
+                120,
+                cursor,
+                &format!("claim-{round}"),
+            )
+            .await
+            .unwrap() else {
+                panic!("expected claimed delivery in round {round}");
+            };
+            cursor += Duration::seconds(60);
+            if round == 4 {
+                let attempts = recent_attempts(db, &lease, 16, cursor).await.unwrap();
+                assert_eq!(attempts.len(), 5);
+                assert_eq!(attempts[0].number, 5);
+                assert!(attempts[0].outcome.is_empty(), "the held attempt is open");
+                assert_eq!(attempts[0].age_ms, 60_000);
+                assert!(attempts[1..].iter().all(|attempt| {
+                    attempt.outcome == "retry_scheduled"
+                        && attempt.error_message == "setup_worker_memory_pressure"
+                }));
+                assert_eq!(attempts[4].age_ms, 300_000);
+                assert_eq!(attempts[0].duration_ms, 0);
+                assert!(attempts[1..]
+                    .iter()
+                    .all(|attempt| attempt.duration_ms == 60_000));
+                assert_eq!(attempts[0].finished_age_ms, None);
+                assert_eq!(attempts[1].finished_age_ms, Some(60_000));
+                assert_eq!(attempts[1].pressure_since_ms, Some(since_ms));
+                assert_eq!(attempts[1].pressure_retry_count, Some(4));
+                assert_eq!(attempts[4].pressure_since_ms, Some(since_ms));
+                assert_eq!(attempts[4].pressure_retry_count, Some(1));
+                break;
+            }
+            assert_eq!(
+                finish_delivery(
+                    db,
+                    &lease,
+                    DeliveryOutcome::PressureRetry {
+                        reason: "setup_worker_memory_pressure",
+                        delay_secs: 0,
+                        streak: PressureStreak {
+                            since_ms,
+                            retries: round + 1,
+                        },
+                    },
+                    cursor,
+                )
+                .await
+                .unwrap(),
+                DeliveryFinish::Requeued
+            );
+            let detail = jobs_view::job_detail(db, job.id, 10)
+                .await
+                .unwrap()
+                .expect("job detail after a pressure retry");
+            assert_eq!(detail.tasks[0].state, "queued");
+            assert!(detail.tasks[0].attempts < detail.tasks[0].max_attempts);
+        }
     }
 
     #[tokio::test]

@@ -91,7 +91,7 @@ ACTIVE_JOB_STATES = {"queued", "running", "waiting", "reconciling", "retry_sched
 SAFE_CATALOG_FAILURES = {
     "setup_worker_resource_pressure", "setup_dataset_resource_budget",
     "setup_worker_memory_pressure", "setup_worker_disk_pressure", "setup_worker_pressure_unavailable",
-    "setup_worker_parser_headroom",
+    "setup_worker_parser_headroom", "setup_worker_pressure_timeout",
     "setup_interrupted", "native_domain_operation_failed",
 }
 SAFE_INDEX_REASONS = {

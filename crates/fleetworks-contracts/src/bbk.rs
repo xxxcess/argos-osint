@@ -491,6 +491,8 @@ impl ActionKind {
 pub struct CommandRequest {
     pub v: u16,
     pub session: String,
+    /// Perspective of the returned view.
+    pub perspective: Team,
     pub unit: String,
     pub expected_revision: u64,
     pub request_id: String,
@@ -518,6 +520,7 @@ impl CommandRequest {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutopilotRequest {
     pub session: String,
+    pub perspective: Team,
     pub expected_revision: u64,
     pub request_id: String,
     pub controller_epoch: u64,
@@ -534,6 +537,7 @@ pub struct UnitControl {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ControlRequest {
     pub session: String,
+    pub perspective: Team,
     pub request_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<UnitControl>,
@@ -1414,6 +1418,7 @@ mod tests {
         let command = CommandRequest {
             v: 1,
             session: "S1".into(),
+            perspective: Team::P1,
             unit: "P1-K1".into(),
             expected_revision: 1,
             request_id: "R2".into(),

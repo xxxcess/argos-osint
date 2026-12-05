@@ -212,7 +212,10 @@ jobs:
       - name: Select CI build providers
         id: builders
         env:
-          REPOSITORY_CI_PROVIDER: ${{ vars.FLEETWORKS_CI_PROVIDER }}
+          REPOSITORY_CI_PROVIDER: >-
+            ${{ github.event_name == 'push' &&
+                contains(fromJson('["refs/heads/dev","refs/heads/main"]'), github.ref) &&
+                'github' || vars.FLEETWORKS_CI_PROVIDER }}
           REQUESTED_IMAGE_BUILDER: ${{ inputs.image_builder }}
           FIRST_PASS_PROVIDER: ${{ vars.FLEETWORKS_FIRST_PASS_PROVIDER }}
           SECOND_PASS_PROVIDER: ${{ vars.FLEETWORKS_SECOND_PASS_PROVIDER }}
@@ -1020,7 +1023,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    environment: fleetworks-release-images
+    environment: fleetworks-stable-release
     strategy:
       fail-fast: false
       matrix:
@@ -1150,6 +1153,7 @@ jobs:
     name: Publish verified version and channel
     needs: [scope, prepublish]
     if: always() && needs.scope.result == 'success' && needs.prepublish.result == 'success' && needs.scope.outputs.publish == 'true' && github.event_name == 'push' && contains(fromJson('["refs/heads/dev","refs/heads/nightly","refs/heads/main"]'), github.ref)
+    environment: ${{ github.ref == 'refs/heads/nightly' && 'fleetworks-release-images' || 'fleetworks-stable-release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

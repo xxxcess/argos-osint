@@ -183,6 +183,7 @@ Embedded derives its writer, RSS, and disk limits from [Resources in native Sett
 | Free disk | Pause/resume at 256/512 MiB free by default |
 | Source backlog | Pause/resume bulk production at 500,000/250,000 unacknowledged events |
 | Upstream priority | While an open seed cause exists and the index is not `source_complete`, an observation with RSS above the resume line or free disk below its resume line records `pressure_reason=upstream_priority`. A missing RSS or disk reading is never tight: it keeps `resource_measurement_unavailable`, which admission honors. Delivery then takes no new page, finishes a prepared batch and keeps serving queries. A full backlog lifts the floor so the index can drain |
+| Upstream admission hold | After a restart, while the actor seed has an open checkpoint and its attempt is queued to run or running but has not yet taken the source lease, the coordinator records the same `pressure_reason=upstream_priority` for at most two minutes (`UPSTREAM_ADMISSION_GRACE`), so initial catch-up takes no page. Search queries are never held. The hold ends when the seed takes the source lease or fails, and the window never renews for an attempt that stays in admission, so a seed that is never admitted cannot hold the index longer |
 
 The index yields to its upstream seed through one control flag in
 `actor_search_control`, read by the shared delivery code in Embedded and
@@ -193,6 +194,7 @@ and the backlog bound still applies. The co-located seed check fails with
 `worker_memory_pressure` or `worker_workspace_disk_pressure` only when the
 throttle has lasted one index cooldown (60 s by default) and the same resource
 is still tight, so neither side waits on the other for longer than that.
+The admission hold uses the same flag: the coordinator process opens the window the first time it sees the seed in admission, in Embedded and in a Distributed index worker alike, and logs `actor_index_catch_up_held` once. Tests: `resumed_seed_is_admitted_before_the_first_index_page_in_both_runtimes` and `index_catch_up_starts_when_the_admission_window_ends_in_both_runtimes` in [`http_ipc_parity.rs`](../../../services/api-host/tests/http_ipc_parity.rs).
 Schema v15 added `upstream_priority_since`; bootstrap backfills `''` on an existing v14 control row, and a runtime session refuses the store until that bootstrap runs. Test: [v14 upgrade](../../../crates/argos-osint-core/tests/storage_actor_search_rebuild.rs).
 A stale sample never fails the seed. On Linux glibc builds the Embedded index
 meter already returns free allocator pages whenever RSS is above the resume

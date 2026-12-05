@@ -58,8 +58,12 @@ pub use resources::await_bulk_capacity;
 pub(crate) use resources::await_bulk_capacity_claimed;
 pub(super) use resources::check_bulk_capacity_in;
 pub use resources::observe_resources;
+pub use resources::observe_resources_holding;
 pub use resources::persisted_upstream_pressure;
+pub use resources::upstream_in_admission;
 pub use resources::TightResource;
+pub use resources::UpstreamHold;
+pub use resources::UPSTREAM_ADMISSION_GRACE;
 pub use resources::UPSTREAM_PRIORITY;
 
 pub const SCHEMA: &str = concat!(

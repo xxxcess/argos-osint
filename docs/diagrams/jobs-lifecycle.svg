@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 384" role="img" aria-labelledby="jobs-lifecycle-title jobs-lifecycle-desc">
 <title id="jobs-lifecycle-title">Durable jobs and terminal operations · planned target</title>
-<desc id="jobs-lifecycle-desc">The Jobs client reads durable job and task state and bounded logs through the versioned API. A worker takes a lease before execution. The planned Jobs/SQLite authority owns transitions; domain-owned fences and receipts protect publication. Current production scheduling still uses SurrealDB. Stop on a checkpointed Actor Seed parks it Paused with its committed cursor; Resume queues it again. A resumed attempt that fails settles Failed with the cursor kept, and Retry resumes from it.</desc>
+<desc id="jobs-lifecycle-desc">The Jobs client reads durable job and task state and bounded logs through the versioned API. A worker takes a lease before execution. The planned Jobs/SQLite authority owns transitions; domain-owned fences and receipts protect publication. Current production scheduling still uses SurrealDB. Stop on a checkpointed Actor Seed parks it Paused with its committed cursor; Resume queues it again. A resumed attempt that fails settles Failed with the cursor kept, and Retry resumes from it. After a restart the queued Actor Seed is admitted first; index catch-up waits up to two minutes.</desc>
 <defs>
   <marker id="jobs-lifecycle-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker>
 </defs>
@@ -47,6 +47,9 @@
 <rect x="40" y="232" width="188" height="72" rx="6" class="node"/>
 <text x="134" y="265" class="label" text-anchor="middle">Paused</text>
 <text x="134" y="283" class="note" text-anchor="middle">Actor Seed cursor kept</text>
+<rect x="736" y="168" width="184" height="56" rx="6" class="accent"/>
+<text x="828" y="192" class="label" text-anchor="middle">Restart</text>
+<text x="828" y="210" class="note" text-anchor="middle">Seed first, index waits</text>
 <text x="242" y="186" class="note" text-anchor="middle">Stop</text>
 <text x="96" y="208" class="note" text-anchor="start">Resume</text>
 <text x="40" y="364" class="note" text-anchor="start">Target: Jobs / SQLite owns transitions. Current scheduling remains in SurrealDB.</text>

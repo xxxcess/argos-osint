@@ -734,15 +734,12 @@ impl State {
         let (Some(view), Some(unit)) = (self.bbk.view.as_ref(), self.bbk.manual_unit()) else {
             return;
         };
+        let rules = rules_of(view);
         match self.bbk.mode {
-            BoardMode::Target(kind) => {
-                match spend_for(view, unit, kind, Some(cell), rules_of(view)) {
-                    Some(spend) => self.bbk.pending = Some(spend),
-                    None => {
-                        self.bbk.notice = Some(format!("{} cannot target {cell}", kind.title()))
-                    }
-                }
-            }
+            BoardMode::Target(kind) => match spend_for(view, unit, kind, Some(cell), rules) {
+                Some(spend) => self.bbk.pending = Some(spend),
+                None => self.bbk.notice = Some(format!("{} cannot target {cell}", kind.title())),
+            },
             BoardMode::Move => {
                 if cell == unit.cell {
                     return;

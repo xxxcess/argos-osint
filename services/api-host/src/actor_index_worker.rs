@@ -110,6 +110,7 @@ pub struct ActorIndexWorker {
     deferred_initial_seed: bool,
     upstream_hold: UpstreamHold,
     upstream_hold_logged: bool,
+    upstream_hold_failed: bool,
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {
@@ -153,6 +154,7 @@ impl ActorIndexWorker {
             deferred_initial_seed: false,
             upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
             upstream_hold_logged: false,
+            upstream_hold_failed: false,
         })
     }
 
@@ -167,6 +169,7 @@ impl ActorIndexWorker {
             deferred_initial_seed: false,
             upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
             upstream_hold_logged: false,
+            upstream_hold_failed: false,
         })
     }
 
@@ -288,8 +291,34 @@ impl ActorIndexWorker {
             }
         };
         // After a restart the resumed seed is admitted before initial catch-up
-        // takes its first page; the index yields for a bounded window.
-        let hold_upstream = self.upstream_hold.holds(repo, Utc::now()).await?;
+        // takes its first page; the index yields for a bounded window. Only
+        // initial catch-up yields, and the check fails open: an unreadable seed
+        // state must never keep the pressure sample from being published.
+        let catching_up = status
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.source_complete);
+        let hold_upstream = if catching_up {
+            match self.upstream_hold.holds(repo, Utc::now()).await {
+                Ok(held) => {
+                    self.upstream_hold_failed = false;
+                    held
+                }
+                Err(error) => {
+                    if !self.upstream_hold_failed {
+                        self.upstream_hold_failed = true;
+                        tracing::warn!(
+                            code = "actor_index_hold_check_failed",
+                            error = %error,
+                            "Actor index catch-up is not held: the seed admission state is unreadable"
+                        );
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if hold_upstream != self.upstream_hold_logged {
             self.upstream_hold_logged = hold_upstream;
             if hold_upstream {

@@ -236,19 +236,19 @@ fn embedded_limits(
 }
 
 const ADMISSION_LOG_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// One continuous admission wait fails the attempt after this long.
-const ADMISSION_WAIT_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// Rate-limits admission wait lines in Logs and bounds one continuous wait.
 struct AdmissionWait {
     started: Instant,
+    prior_age: Duration,
     logged: Option<(&'static str, Instant)>,
 }
 
 impl AdmissionWait {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, prior_age: Duration) -> Self {
         Self {
             started: now,
+            prior_age,
             logged: None,
         }
     }
@@ -257,7 +257,9 @@ impl AdmissionWait {
     /// A cooldown continues the reason before it instead of changing it.
     fn observe(&mut self, reason: &'static str, now: Instant) -> Result<Option<String>> {
         ensure!(
-            now.saturating_duration_since(self.started) < ADMISSION_WAIT_LIMIT,
+            self.prior_age
+                .saturating_add(now.saturating_duration_since(self.started))
+                < super::SEED_PRESSURE_LIMIT,
             "worker_pressure_timeout"
         );
         let reason = match self.logged {
@@ -293,13 +295,14 @@ pub(super) async fn await_admission(
     cancel: &AtomicBool,
     reclaim_unused_memory: bool,
     resources: impl Fn() -> Option<ResourceAllocation>,
+    previous_pressure_since_ms: Option<i64>,
 ) -> Result<ParserBudget> {
     let mut policy = Admission {
         reclaim_unused_memory,
         spool_budget_bytes: resources().map(|allocation| allocation.disk_budget_bytes),
         ..Admission::default()
     };
-    let mut wait = AdmissionWait::new(Instant::now());
+    let mut wait = None;
     loop {
         ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
         let limits = match embedded_limits(&resources) {
@@ -313,13 +316,20 @@ pub(super) async fn await_admission(
         })
         .await?;
         ensure!(!cancel.load(Ordering::Acquire), "worker_bulk_cancelled");
-        match policy.observe(&limits, sample, Instant::now())? {
+        let now = Instant::now();
+        match policy.observe(&limits, sample, now)? {
             Decision::Ready(budget) => return Ok(budget),
             Decision::Wait {
                 reason,
                 retry_after,
             } => {
-                if let Some(line) = wait.observe(reason, Instant::now())? {
+                let wait = wait.get_or_insert_with(|| {
+                    let prior_age = previous_pressure_since_ms.map_or(Duration::ZERO, |since_ms| {
+                        super::seed_pressure_age(since_ms, chrono::Utc::now().timestamp_millis())
+                    });
+                    AdmissionWait::new(now, prior_age)
+                });
+                if let Some(line) = wait.observe(reason, now)? {
                     super::record_job_event(repo, task, Severity::Info, "worker.progress", line)
                         .await;
                 }
@@ -876,7 +886,7 @@ mod tests {
     fn admission_wait_logs_once_per_reason_change_and_every_five_minutes() {
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
-        let mut wait = AdmissionWait::new(start);
+        let mut wait = AdmissionWait::new(start, Duration::ZERO);
         let mut lines = Vec::new();
         for (secs, reason) in [
             (0, "worker_memory_pressure"),
@@ -925,6 +935,23 @@ mod tests {
         assert!(!super::super::is_worker_pressure_failure(
             "setup_worker_pressure_timeout"
         ));
+    }
+
+    #[test]
+    fn admission_wait_counts_prior_pressure_and_retry_delay() {
+        let now = Instant::now();
+        let mut wait = AdmissionWait::new(now, Duration::from_secs(29 * 60));
+        assert!(wait.observe("worker_memory_pressure", now).is_ok());
+        assert!(wait
+            .observe("worker_pressure_cooldown", now + Duration::from_secs(59))
+            .is_ok());
+        let error = wait
+            .observe("worker_memory_pressure", now + Duration::from_secs(60))
+            .expect_err("the continuous wait reaches thirty minutes across deliveries");
+        assert_eq!(
+            super::super::safe_failure_reason(&error),
+            "setup_worker_pressure_timeout"
+        );
     }
 
     #[test]

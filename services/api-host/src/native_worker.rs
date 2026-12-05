@@ -19,6 +19,7 @@ use argos_osint_core::storage::job_dispatch::DeliveryClaim;
 use argos_osint_core::storage::job_dispatch::DeliveryFinish;
 use argos_osint_core::storage::job_dispatch::DeliveryOutcome;
 use argos_osint_core::storage::job_dispatch::Envelope;
+use argos_osint_core::storage::job_dispatch::PressureStreak;
 use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
@@ -37,62 +38,73 @@ use crate::queue_client::Disposition;
 use crate::queue_client::Received;
 
 const LEASE_SECONDS: i64 = 45;
-/// Continuous worker-pressure starvation after which a seed stops retrying.
-const PRESSURE_STARVATION_LIMIT_MS: i64 = 30 * 60 * 1000;
 const PRESSURE_RETRY_BASE_SECS: i64 = 60;
 const PRESSURE_RETRY_MAX_SECS: i64 = 5 * 60;
 
 #[derive(Debug, PartialEq, Eq)]
 enum PressureRetry {
-    After { delay_secs: i64 },
+    After {
+        delay_secs: i64,
+        streak: PressureStreak,
+    },
     TimedOut,
 }
 
-/// Back off 1, 2 and 4 min, then every 5 min, while worker pressure persists.
-/// `attempts` is newest first, starting with the attempt that just failed.
-///
-/// The streak runs from the first pressure event. An attempt that ran longer
-/// than the starvation limit cannot have been waiting only (an admission wait
-/// fails the attempt at that limit), so it was productive: its pressure event
-/// is its end, and older attempts no longer count. A shorter attempt in the
-/// streak counts from its start, so the age spans every retry delay and
-/// admission wait after the first event.
-/// shortcut: productive runs shorter than the limit are not told apart from
-/// waiting; persist per-attempt wait time if short productive runs must reset.
-fn pressure_retry(attempts: &[job_dispatch::AttemptSummary]) -> PressureRetry {
-    // The attempt that just failed is still open: it has run for its whole age.
-    let ran_ms = |index: usize, attempt: &job_dispatch::AttemptSummary| {
-        if index == 0 {
-            attempt.age_ms
-        } else {
-            attempt.duration_ms
+/// The open attempt comes first. Interruption, relinquish and non-pressure
+/// outcomes interrupt the evidence of continuous pressure.
+fn previous_pressure_streak(
+    attempts: &[job_dispatch::AttemptSummary],
+    now_ms: i64,
+) -> Option<PressureStreak> {
+    let mut since_ms = None;
+    let mut retries = 0_i64;
+    for attempt in attempts.iter().skip(1) {
+        if attempt.outcome != "retry_scheduled"
+            || !crate::setup_jobs::is_worker_pressure_failure(&attempt.error_message)
+        {
+            break;
         }
-    };
-    let productive = |index, attempt| ran_ms(index, attempt) > PRESSURE_STARVATION_LIMIT_MS;
-    let pressure_retry_before = |index: usize| {
-        attempts.get(index + 1).is_some_and(|older| {
-            older.outcome == "retry_scheduled"
-                && crate::setup_jobs::is_worker_pressure_failure(&older.error_message)
-        })
-    };
-    let first = attempts
-        .iter()
-        .enumerate()
-        .position(|(index, attempt)| productive(index, attempt) || !pressure_retry_before(index))
-        .unwrap_or(0);
-    let starved_ms = attempts.get(first).map_or(0, |attempt| {
-        if productive(first, attempt) {
-            attempt.age_ms - ran_ms(first, attempt)
-        } else {
-            attempt.age_ms
+        if let (Some(since_ms), Some(saved_retries)) =
+            (attempt.pressure_since_ms, attempt.pressure_retry_count)
+        {
+            return Some(PressureStreak {
+                since_ms,
+                retries: saved_retries.saturating_add(retries),
+            });
         }
-    });
-    if starved_ms >= PRESSURE_STARVATION_LIMIT_MS {
+        // Old attempts only have a reliable pressure event at finish.
+        let Some(since_finish) = attempt.finished_age_ms else {
+            break;
+        };
+        since_ms = Some(now_ms.saturating_sub(since_finish.max(0)));
+        retries += 1;
+    }
+    since_ms.map(|since_ms| PressureStreak { since_ms, retries })
+}
+
+/// Back off 1, 2 and 4 min, then up to 5 min, while worker pressure persists.
+fn pressure_retry(
+    previous: Option<PressureStreak>,
+    event: crate::setup_jobs::PressureEvent,
+    now_ms: i64,
+) -> PressureRetry {
+    let mut streak = previous
+        .filter(|_| !event.committed_new_rows)
+        .unwrap_or(PressureStreak {
+            since_ms: event.observed_at_ms,
+            retries: 0,
+        });
+    let age = crate::setup_jobs::seed_pressure_age(streak.since_ms, now_ms);
+    let limit = crate::setup_jobs::SEED_PRESSURE_LIMIT;
+    if age >= limit {
         return PressureRetry::TimedOut;
     }
-    PressureRetry::After {
-        delay_secs: (PRESSURE_RETRY_BASE_SECS << first.min(3)).min(PRESSURE_RETRY_MAX_SECS),
-    }
+    let remaining_secs = (limit - age).as_millis().div_ceil(1000) as i64;
+    let delay_secs = (PRESSURE_RETRY_BASE_SECS << streak.retries.clamp(0, 3))
+        .min(PRESSURE_RETRY_MAX_SECS)
+        .min(remaining_secs);
+    streak.retries = streak.retries.saturating_add(1);
+    PressureRetry::After { delay_secs, streak }
 }
 
 #[path = "native_pool.rs"]
@@ -529,6 +541,16 @@ async fn handle(
             reason: "native_worker_shutdown",
         },
     };
+    let embedded_seed = relinquish_on_shutdown && lease.task.pool == setup_jobs::SEED_POOL;
+    let already_stopping = *stop.borrow();
+    let previous_pressure = if embedded_seed && !already_stopping && lease.task.attempts > 1 {
+        let now = Utc::now();
+        let attempts = job_dispatch::recent_attempts(repo.db(), &lease, 64, now).await?;
+        previous_pressure_streak(&attempts, now.timestamp_millis())
+    } else {
+        None
+    };
+    let mut pressure_event = None;
     let outcome = if *stop.borrow() {
         shutdown_outcome()
     } else {
@@ -560,6 +582,7 @@ async fn handle(
                     &lease.task,
                     cancel.clone(),
                     relinquish_on_shutdown,
+                    previous_pressure.map(|streak| streak.since_ms),
                 )
                 .await?
                 {
@@ -570,6 +593,10 @@ async fn handle(
                         Ok(DurableToolOutcome::Failed {
                             reason: "setup_interrupted",
                         })
+                    }
+                    crate::setup_jobs::SetupOutcome::Pressure { reason, event } => {
+                        pressure_event = Some(event);
+                        Ok(DurableToolOutcome::Failed { reason })
                     }
                 }
             }
@@ -627,8 +654,7 @@ async fn handle(
                             shutdown_outcome()
                         }
                         DurableToolOutcome::Failed { reason }
-                            if relinquish_on_shutdown
-                                && lease.task.pool == setup_jobs::SEED_POOL
+                            if embedded_seed
                                 && crate::setup_jobs::is_worker_pressure_failure(reason) =>
                         {
                             WorkerOutcome::RetrySeedPressure { reason }
@@ -687,17 +713,22 @@ async fn handle(
             finish
         }
         WorkerOutcome::RetrySeedPressure { reason } => {
-            let attempts = job_dispatch::recent_attempts(repo.db(), &lease, 64, Utc::now()).await?;
-            let outcome = match pressure_retry(&attempts) {
-                PressureRetry::After { delay_secs } => {
-                    DeliveryOutcome::PressureRetry { reason, delay_secs }
-                }
+            let now = Utc::now();
+            let event = pressure_event.unwrap_or(crate::setup_jobs::PressureEvent {
+                observed_at_ms: now.timestamp_millis(),
+                committed_new_rows: false,
+            });
+            let outcome = match pressure_retry(previous_pressure, event, now.timestamp_millis()) {
+                PressureRetry::After { delay_secs, streak } => DeliveryOutcome::PressureRetry {
+                    reason,
+                    delay_secs,
+                    streak,
+                },
                 PressureRetry::TimedOut => DeliveryOutcome::Failed {
                     reason: "setup_worker_pressure_timeout",
                 },
             };
-            let finish =
-                job_dispatch::finish_delivery(repo.db(), &lease, outcome, Utc::now()).await?;
+            let finish = job_dispatch::finish_delivery(repo.db(), &lease, outcome, now).await?;
             if finish == DeliveryFinish::Failed {
                 crate::setup_jobs::record_job_event(
                     repo,
@@ -768,100 +799,122 @@ async fn handle(
 #[cfg(test)]
 mod pressure_retry_tests {
     use super::*;
+    use crate::setup_jobs::PressureEvent;
 
-    fn attempt(outcome: &str, error_message: &str, age_secs: i64) -> job_dispatch::AttemptSummary {
-        job_dispatch::AttemptSummary {
-            number: 0,
-            outcome: outcome.into(),
-            error_message: error_message.into(),
-            age_ms: age_secs * 1000,
-            duration_ms: 0,
+    fn event(secs: i64, committed_new_rows: bool) -> PressureEvent {
+        PressureEvent {
+            observed_at_ms: secs * 1000,
+            committed_new_rows,
         }
     }
 
-    /// An attempt that ran `ran_secs` and ended `ended_secs` ago.
-    fn finished(
-        error_message: &str,
-        ran_secs: i64,
-        ended_secs: i64,
-    ) -> job_dispatch::AttemptSummary {
+    fn attempt(outcome: &str, age_secs: i64, ran_secs: i64) -> job_dispatch::AttemptSummary {
         job_dispatch::AttemptSummary {
+            number: 0,
+            outcome: outcome.into(),
+            error_message: "setup_worker_memory_pressure".into(),
+            age_ms: age_secs * 1000,
             duration_ms: ran_secs * 1000,
-            ..attempt("retry_scheduled", error_message, ran_secs + ended_secs)
+            finished_age_ms: (!outcome.is_empty()).then_some((age_secs - ran_secs) * 1000),
+            pressure_since_ms: None,
+            pressure_retry_count: None,
         }
+    }
+
+    fn scheduled(outcome: PressureRetry, expected_delay: i64) -> PressureStreak {
+        let PressureRetry::After { delay_secs, streak } = outcome else {
+            panic!("expected a pressure retry");
+        };
+        assert_eq!(delay_secs, expected_delay);
+        streak
+    }
+
+    #[test]
+    fn late_first_pressure_still_allows_the_normal_second_retry() {
+        let first = 29 * 60;
+        let second = first + 60 + 5;
+        let streak = scheduled(pressure_retry(None, event(first, true), first * 1000), 60);
+        assert_eq!(streak.since_ms, first * 1000);
+        let stored = job_dispatch::AttemptSummary {
+            pressure_since_ms: Some(streak.since_ms),
+            pressure_retry_count: Some(streak.retries),
+            ..attempt("retry_scheduled", second, first)
+        };
+        let prior = previous_pressure_streak(&[attempt("", 5, 0), stored], second * 1000);
+        assert_eq!(prior, Some(streak));
+        let streak = scheduled(
+            pressure_retry(prior, event(second, false), second * 1000),
+            120,
+        );
+        assert_eq!(streak.since_ms, first * 1000);
+        assert_eq!(streak.retries, 2);
     }
 
     #[test]
     fn pressure_retries_back_off_to_five_minutes_and_stop_after_thirty() {
-        let pressure =
-            |age_secs| attempt("retry_scheduled", "setup_worker_parser_headroom", age_secs);
-        let mut attempts = vec![attempt("", "", 10)];
-        let mut delays = Vec::new();
-        for _ in 0..6 {
-            let PressureRetry::After { delay_secs } = pressure_retry(&attempts) else {
-                panic!("a short streak is retried");
-            };
-            delays.push(delay_secs);
-            attempts.insert(1, pressure(0));
+        let mut streak = None;
+        let mut now = 0;
+        for delay in [60, 120, 240, 300, 300, 300] {
+            streak = Some(scheduled(
+                pressure_retry(streak, event(now, false), now * 1000),
+                delay,
+            ));
+            now += delay;
         }
-        assert_eq!(delays, [60, 120, 240, 300, 300, 300]);
-
-        let streak = |oldest_secs| vec![attempt("", "", 10), pressure(400), pressure(oldest_secs)];
-        assert!(matches!(
-            pressure_retry(&streak(30 * 60 - 1)),
-            PressureRetry::After { delay_secs: 240 }
-        ));
-        assert_eq!(pressure_retry(&streak(30 * 60)), PressureRetry::TimedOut);
-        assert_eq!(
-            pressure_retry(&[attempt("", "", 30 * 60)]),
-            PressureRetry::TimedOut,
-            "one admission wait alone can starve the seed"
+        let last_second = 30 * 60 - 1;
+        scheduled(
+            pressure_retry(streak, event(last_second, false), last_second * 1000),
+            1,
         );
-
-        // A relinquished or non-pressure attempt ends the streak.
-        for older in [
-            attempt("relinquished", "", 40 * 60),
-            attempt("retry_scheduled", "native_domain_operation_failed", 40 * 60),
-        ] {
-            assert_eq!(
-                pressure_retry(&[attempt("", "", 10), pressure(300), older]),
-                PressureRetry::After { delay_secs: 120 }
-            );
-        }
+        assert_eq!(
+            pressure_retry(streak, event(30 * 60, false), 30 * 60 * 1000),
+            PressureRetry::TimedOut,
+        );
     }
 
     #[test]
-    fn a_long_productive_seed_gets_the_normal_first_pressure_retry() {
-        let limit = 30 * 60;
-        let pressure = "setup_worker_memory_pressure";
-        // 45 minutes of progress, then the first pressure event.
+    fn committed_rows_restart_the_pressure_streak_even_during_a_short_attempt() {
+        let now = 40 * 60;
+        let prior = Some(PressureStreak {
+            since_ms: 0,
+            retries: 5,
+        });
         assert_eq!(
-            pressure_retry(&[attempt("", "", 45 * 60)]),
-            PressureRetry::After { delay_secs: 60 }
+            pressure_retry(prior, event(now, false), now * 1000),
+            PressureRetry::TimedOut,
         );
-        // Sustained pressure after it still times out at 30 minutes, whatever
-        // came before the productive run.
-        let sustained = |ended_secs| {
-            vec![
-                attempt("", "", 10),
-                finished(pressure, 60, 300),
-                finished(pressure, 45 * 60, ended_secs),
-                finished(pressure, 45 * 60, 2 * 60 * 60),
-            ]
+        let streak = scheduled(pressure_retry(prior, event(now, true), now * 1000), 60);
+        assert_eq!(streak.since_ms, now * 1000);
+        assert_eq!(streak.retries, 1);
+    }
+
+    #[test]
+    fn legacy_pressure_history_counts_finishes_and_stops_at_interruptions() {
+        let now = 29 * 60 + 65;
+        let legacy = attempt("retry_scheduled", now, 29 * 60);
+        let current = attempt("", 5, 0);
+        let non_pressure = job_dispatch::AttemptSummary {
+            error_message: "native_domain_operation_failed".into(),
+            ..attempt("retry_scheduled", 45 * 60, 60)
         };
-        assert!(matches!(
-            pressure_retry(&sustained(limit - 1)),
-            PressureRetry::After { delay_secs: 240 }
-        ));
-        assert_eq!(pressure_retry(&sustained(limit)), PressureRetry::TimedOut);
-        // A productive attempt after earlier pressure restarts the streak.
+        for boundary in [
+            attempt("lease_expired", 45 * 60, 60),
+            attempt("relinquished", 45 * 60, 60),
+            attempt("cancelled", 45 * 60, 60),
+            non_pressure,
+        ] {
+            let attempts = [current.clone(), legacy.clone(), boundary, legacy.clone()];
+            let prior = previous_pressure_streak(&attempts, now * 1000);
+            let streak = scheduled(pressure_retry(prior, event(now, false), now * 1000), 120);
+            assert_eq!(streak.since_ms, 29 * 60 * 1000);
+            assert_eq!(streak.retries, 2);
+        }
         assert_eq!(
-            pressure_retry(&[
-                attempt("", "", 40 * 60),
-                finished(pressure, 5 * 60, 40 * 60),
-                finished(pressure, 5 * 60, 80 * 60),
-            ]),
-            PressureRetry::After { delay_secs: 60 }
+            previous_pressure_streak(
+                &[current, attempt("lease_expired", 60, 30), legacy],
+                now * 1000
+            ),
+            None,
         );
     }
 }

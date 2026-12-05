@@ -49,7 +49,11 @@ DEFAULT_INFERENCE_PROFILE = {
     "trace_target": 64, "trace_max": THINKING_OUTPUT_TOKENS,
 }
 FIXTURE_MODEL_MEMORY_MIB = 2048
-RUNNING_SEED_ROWS = 16_384
+# The attached-job fixture must still be running at its last General question, after the expiry probe and
+# five scoped turns (about 25 s). 16_384 rows finished first on Linux x86_64 CI (runs 47482180254, 47476860831).
+# shortcut: a larger fixture widens the margin, it does not hold the job; replace it with a seed pause hook
+# in the companion if a faster runner outpaces this size again.
+RUNNING_SEED_ROWS = 65_536
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 DIAGNOSTIC = re.compile(r'\b(qa_(?:warm|replica|queue|turn|settings)_stage)="?([a-z0-9_]{1,40})\b')
 CONTEXT_DIAGNOSTIC = re.compile(r'\bcode="?(embedded_workstation_context_(?:path_)?unavailable)\b')

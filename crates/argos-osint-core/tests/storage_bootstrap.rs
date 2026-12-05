@@ -115,6 +115,12 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "inbox_qa_latest",
         "inbox_qa_health",
         "inbox_qa_event",
+        "bbk_session",
+        "bbk_turn",
+        "bbk_action",
+        "bbk_event",
+        "bbk_entity",
+        "bbk_relation",
     ] {
         assert!(info.contains(&format!("\"{table}\"")), "missing {table}");
     }
@@ -122,8 +128,8 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
     let again = ensure_schema(&db).await.unwrap();
     assert_eq!(again.previous, SCHEMA_VERSION);
     // The 48 v6 modules plus pairing, registry, cycle history, reset, origin,
-    // actions, setup, classifier activation, actor search, uploads and Inbox QA.
-    assert_eq!(bootstrap::schemas().len(), 59);
+    // actions, setup, classifier activation, actor search, uploads, Inbox QA and BBK.
+    assert_eq!(bootstrap::schemas().len(), 60);
     for (table, index) in [
         ("native_pairing", "native_pairing_token"),
         ("native_pairing", "native_pairing_credential"),
@@ -169,6 +175,11 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         ("inbox_qa_replica", "inbox_qa_replica_owner"),
         ("inbox_qa_exchange", "inbox_qa_owner"),
         ("inbox_qa_exchange", "inbox_qa_workstation"),
+        ("bbk_session", "bbk_session_owner"),
+        ("bbk_turn", "bbk_turn_session_turn"),
+        ("bbk_action", "bbk_action_request"),
+        ("bbk_event", "bbk_event_session_seq"),
+        ("bbk_relation", "bbk_relation_session_turn"),
     ] {
         let mut result = db
             .query(format!("INFO FOR TABLE {table}"))

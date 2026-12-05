@@ -1,0 +1,21 @@
+//! BBK (Bombs, Banners & Knights): the pure game engine behind the Fleetworks BBK app.
+//!
+//! - [`rules`]: the authoritative transition function over [`rules::GameState`].
+//! - [`perspective`]: player projections and the belief state planning uses.
+//! - [`planner`]: the deterministic plan shortlist for Auto pilot.
+//! - [`graph`]: entity and relation projection stored with each closed turn.
+//!
+//! The engine has no I/O. Storage lives in `storage::bbk`; the numbers live in the
+//! versioned [`fleetworks_contracts::bbk::Ruleset`].
+
+pub mod graph;
+pub mod perspective;
+pub mod planner;
+pub mod rules;
+
+#[cfg(test)]
+mod tests;
+
+pub use rules::Actor;
+pub use rules::GameState;
+pub use rules::Step;

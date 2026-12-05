@@ -1,0 +1,1425 @@
+//! BBK (Bombs, Banners & Knights) wire contract.
+//!
+//! The versioned ruleset, typed commands, projected session views, events, and
+//! the movement trace preview shared by the native client and the Embedded
+//! companion. Every view here is already projected for one player: it never
+//! carries the private RNG checkpoint, the canonical state hash, or bombs the
+//! viewer may not see. BBK is served by the Embedded companion over private
+//! IPC only; Distributed HTTP gateways do not route these paths.
+
+use std::fmt;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::chat::QaPhase;
+use crate::chat::QaSettings;
+
+/// Stable app identifier listed by [`APPS_PATH`].
+pub const BBK_APP_ID: &str = "bbk";
+/// Display title of the BBK app.
+pub const BBK_TITLE: &str = "BBK";
+/// Full display name of the BBK app.
+pub const BBK_SUBTITLE: &str = "Bombs, Banners & Knights";
+/// Version of the BBK command and view protocol.
+pub const BBK_PROTOCOL_VERSION: u16 = 1;
+
+/// Installed apps and their service health.
+pub const APPS_PATH: &str = "/api/v1/apps";
+/// Create a BBK session.
+pub const BBK_SESSION_CREATE_PATH: &str = "/api/v1/apps/bbk/sessions/create";
+/// Page through BBK sessions owned by the registered workstation.
+pub const BBK_SESSIONS_PATH: &str = "/api/v1/apps/bbk/sessions";
+/// Read the live head of one BBK session for one perspective.
+pub const BBK_SESSION_PATH: &str = "/api/v1/apps/bbk/session";
+/// Page through recorded turns of one BBK session.
+pub const BBK_HISTORY_PATH: &str = "/api/v1/apps/bbk/history";
+/// Read the deterministic plan shortlist for the active unit.
+pub const BBK_CANDIDATES_PATH: &str = "/api/v1/apps/bbk/candidates";
+/// Submit one manual command batch.
+pub const BBK_COMMANDS_PATH: &str = "/api/v1/apps/bbk/commands";
+/// Run the active unit's Auto pilot turn.
+pub const BBK_AUTOPILOT_PATH: &str = "/api/v1/apps/bbk/autopilot";
+/// Pause a session.
+pub const BBK_PAUSE_PATH: &str = "/api/v1/apps/bbk/pause";
+/// Resume a session, optionally changing unit controllers.
+pub const BBK_RESUME_PATH: &str = "/api/v1/apps/bbk/resume";
+
+/// Maximum sessions returned by one [`BBK_SESSIONS_PATH`] page.
+pub const MAX_SESSIONS_PAGE: u16 = 50;
+/// Maximum turns returned by one [`BBK_HISTORY_PATH`] page.
+pub const MAX_HISTORY_PAGE: u16 = 40;
+/// Maximum commands in one batch (a traced path on the 14×14 board).
+pub const MAX_COMMAND_BATCH: usize = 16;
+/// Maximum length of request IDs and session names.
+pub const MAX_LABEL_LEN: usize = 80;
+
+/// Planner limits, versioned with the ruleset.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlannerLimits {
+    pub beam_width: u16,
+    pub max_expansions: u16,
+    pub max_steps: u8,
+    pub max_plans: u8,
+}
+
+/// Every BBK game number in one versioned value.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Ruleset {
+    pub version: u16,
+    pub board_size: u8,
+    pub max_units: u8,
+    pub start_health: u8,
+    pub turn_ap: u8,
+    pub move_cost: u8,
+    pub knight_free_steps: u8,
+    pub knight_start_shield: u8,
+    pub knight_max_shield: u8,
+    pub knight_attack_cost: u8,
+    pub knight_attack_range: u8,
+    pub knight_attack_damage: u8,
+    pub bomber_plant_cost: u8,
+    pub bomber_throw_cost: u8,
+    pub bomber_range: u8,
+    pub throw_damage: u8,
+    pub throw_splash_damage: u8,
+    pub throw_splash_radius: u8,
+    pub bomb_center_damage: u8,
+    pub bomb_splash_damage: u8,
+    pub bomb_splash_radius: u8,
+    /// Completed unit turns after placement before a bomb expires.
+    pub bomb_fuse_turns: u8,
+    pub field_on_cost: u8,
+    pub field_off_cost: u8,
+    pub field_radius: u8,
+    pub ghosts_per_banner: u8,
+    pub ghost_damage: u8,
+    pub frighten_percent: u8,
+    pub frighten_ap_loss: u8,
+    pub planner: PlannerLimits,
+}
+
+/// Version 1: the confirmed mechanics plus the proposed v1 defaults.
+pub const RULESET_V1: Ruleset = Ruleset {
+    version: 1,
+    board_size: 14,
+    max_units: 3,
+    start_health: 5,
+    turn_ap: 5,
+    move_cost: 1,
+    knight_free_steps: 1,
+    knight_start_shield: 1,
+    knight_max_shield: 5,
+    knight_attack_cost: 1,
+    knight_attack_range: 1,
+    knight_attack_damage: 1,
+    bomber_plant_cost: 3,
+    bomber_throw_cost: 3,
+    bomber_range: 2,
+    throw_damage: 1,
+    throw_splash_damage: 1,
+    throw_splash_radius: 1,
+    bomb_center_damage: 2,
+    bomb_splash_damage: 1,
+    bomb_splash_radius: 1,
+    bomb_fuse_turns: 2,
+    field_on_cost: 3,
+    field_off_cost: 1,
+    field_radius: 3,
+    ghosts_per_banner: 2,
+    ghost_damage: 1,
+    frighten_percent: 30,
+    frighten_ap_loss: 1,
+    planner: PlannerLimits {
+        beam_width: 12,
+        max_expansions: 2048,
+        max_steps: 6,
+        max_plans: 6,
+    },
+};
+
+impl Ruleset {
+    /// The ruleset new sessions use.
+    #[must_use]
+    pub fn current() -> &'static Self {
+        &RULESET_V1
+    }
+
+    /// The ruleset a recorded session was created with.
+    #[must_use]
+    pub fn for_version(version: u16) -> Option<&'static Self> {
+        (version == RULESET_V1.version).then_some(&RULESET_V1)
+    }
+
+    /// AP an action costs, or `None` for an action that is not an AP spend.
+    #[must_use]
+    pub fn action_cost(&self, kind: ActionKind) -> Option<u8> {
+        match kind {
+            ActionKind::Move => Some(self.move_cost),
+            ActionKind::Attack => Some(self.knight_attack_cost),
+            ActionKind::PlantBomb => Some(self.bomber_plant_cost),
+            ActionKind::ThrowBomb => Some(self.bomber_throw_cost),
+            ActionKind::FieldOn => Some(self.field_on_cost),
+            ActionKind::FieldOff => Some(self.field_off_cost),
+            ActionKind::EndTurn => None,
+        }
+    }
+}
+
+/// One of the two local players.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum Team {
+    P1,
+    P2,
+}
+
+impl Team {
+    pub const BOTH: [Self; 2] = [Self::P1, Self::P2];
+
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::P1 => Self::P2,
+            Self::P2 => Self::P1,
+        }
+    }
+
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Self::P1 => 0,
+            Self::P2 => 1,
+        }
+    }
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P1 => "P1",
+            Self::P2 => "P2",
+        }
+    }
+}
+
+/// Unit type.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitKind {
+    Bomber,
+    Banner,
+    Knight,
+}
+
+impl UnitKind {
+    pub const ALL: [Self; 3] = [Self::Bomber, Self::Banner, Self::Knight];
+
+    /// Letter used in stable unit IDs (`P1-K1`).
+    #[must_use]
+    pub fn letter(self) -> char {
+        match self {
+            Self::Bomber => 'B',
+            Self::Banner => 'F',
+            Self::Knight => 'K',
+        }
+    }
+
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Bomber => "Bomber",
+            Self::Banner => "Banner",
+            Self::Knight => "Knight",
+        }
+    }
+}
+
+/// A zero-based board cell, serialized as `[x, y]`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(from = "[u8; 2]", into = "[u8; 2]")]
+pub struct Cell {
+    pub x: u8,
+    pub y: u8,
+}
+
+impl From<[u8; 2]> for Cell {
+    fn from([x, y]: [u8; 2]) -> Self {
+        Self { x, y }
+    }
+}
+
+impl From<Cell> for [u8; 2] {
+    fn from(cell: Cell) -> Self {
+        [cell.x, cell.y]
+    }
+}
+
+impl fmt::Display for Cell {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "[{}, {}]", self.x, self.y)
+    }
+}
+
+impl Cell {
+    #[must_use]
+    pub fn new(x: u8, y: u8) -> Self {
+        Self { x, y }
+    }
+
+    /// Manhattan distance, the only range measure on the open field.
+    #[must_use]
+    pub fn distance(self, other: Self) -> u8 {
+        self.x.abs_diff(other.x) + self.y.abs_diff(other.y)
+    }
+
+    /// Whether `other` is one orthogonal step away.
+    #[must_use]
+    pub fn is_adjacent(self, other: Self) -> bool {
+        self.distance(other) == 1
+    }
+
+    #[must_use]
+    pub fn in_board(self, board_size: u8) -> bool {
+        self.x < board_size && self.y < board_size
+    }
+
+    /// Orthogonal neighbours inside the board, in a stable order (up, right, down, left).
+    #[must_use]
+    pub fn neighbors(self, board_size: u8) -> Vec<Self> {
+        let mut out = Vec::with_capacity(4);
+        if self.y > 0 {
+            out.push(Self::new(self.x, self.y - 1));
+        }
+        if self.x + 1 < board_size {
+            out.push(Self::new(self.x + 1, self.y));
+        }
+        if self.y + 1 < board_size {
+            out.push(Self::new(self.x, self.y + 1));
+        }
+        if self.x > 0 {
+            out.push(Self::new(self.x - 1, self.y));
+        }
+        out
+    }
+
+    /// One orthogonal step toward `target`, along x first.
+    #[must_use]
+    pub fn step_toward(self, target: Self) -> Self {
+        if self.x < target.x {
+            Self::new(self.x + 1, self.y)
+        } else if self.x > target.x {
+            Self::new(self.x - 1, self.y)
+        } else if self.y < target.y {
+            Self::new(self.x, self.y + 1)
+        } else if self.y > target.y {
+            Self::new(self.x, self.y - 1)
+        } else {
+            self
+        }
+    }
+}
+
+/// Who chooses a unit's actions.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Controller {
+    #[default]
+    Manual,
+    Autopilot,
+}
+
+/// Where a recorded action came from.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionSource {
+    #[default]
+    Manual,
+    /// Auto pilot chose a shortlisted plan.
+    Autopilot,
+    /// Auto pilot used the top deterministic plan (no model choice, timeout or bad output).
+    Fallback,
+    /// The engine closed the turn (the active unit was defeated).
+    Engine,
+}
+
+/// One roster row: unit type and its own Auto pilot switch.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RosterEntry {
+    pub kind: UnitKind,
+    #[serde(default)]
+    pub autopilot: bool,
+}
+
+impl RosterEntry {
+    #[must_use]
+    pub fn new(kind: UnitKind, autopilot: bool) -> Self {
+        Self { kind, autopilot }
+    }
+}
+
+/// Create a session from two locked rosters. Order is the locked turn order.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionCreateRequest {
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub p1: Vec<RosterEntry>,
+    pub p2: Vec<RosterEntry>,
+}
+
+/// Why a request was malformed before it reached the engine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestError {
+    InvalidLabel,
+    InvalidRoster,
+    InvalidBatch,
+    InvalidVersion,
+    InvalidLimit,
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidLabel => "request ID or name is empty or too long",
+            Self::InvalidRoster => "each roster needs 1 to 3 units",
+            Self::InvalidBatch => "a command batch needs 1 to 16 commands",
+            Self::InvalidVersion => "unsupported BBK protocol version",
+            Self::InvalidLimit => "page limit is out of range",
+        })
+    }
+}
+
+fn valid_label(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= MAX_LABEL_LEN && !value.chars().any(char::is_control)
+}
+
+impl SessionCreateRequest {
+    /// Check shape before the companion touches storage.
+    pub fn validate(&self, rules: &Ruleset) -> Result<(), RequestError> {
+        if !valid_label(&self.request_id) || self.name.as_deref().is_some_and(|n| !valid_label(n)) {
+            return Err(RequestError::InvalidLabel);
+        }
+        let max = usize::from(rules.max_units);
+        if [&self.p1, &self.p2]
+            .iter()
+            .any(|roster| roster.is_empty() || roster.len() > max)
+        {
+            return Err(RequestError::InvalidRoster);
+        }
+        Ok(())
+    }
+}
+
+/// One BBK command. Coordinates are zero-based `[x, y]`; MOVE is one orthogonal step.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Command {
+    Move { to: Cell },
+    Attack { target: String },
+    PlantBomb { cell: Cell },
+    ThrowBomb { cell: Cell },
+    FieldOn,
+    FieldOff,
+    EndTurn,
+}
+
+impl Command {
+    #[must_use]
+    pub fn kind(&self) -> ActionKind {
+        match self {
+            Self::Move { .. } => ActionKind::Move,
+            Self::Attack { .. } => ActionKind::Attack,
+            Self::PlantBomb { .. } => ActionKind::PlantBomb,
+            Self::ThrowBomb { .. } => ActionKind::ThrowBomb,
+            Self::FieldOn => ActionKind::FieldOn,
+            Self::FieldOff => ActionKind::FieldOff,
+            Self::EndTurn => ActionKind::EndTurn,
+        }
+    }
+
+    /// Stable text used for tie-breaking and logs.
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        match self {
+            Self::Move { to } => format!("MOVE {} {}", to.x, to.y),
+            Self::Attack { target } => format!("ATTACK {target}"),
+            Self::PlantBomb { cell } => format!("PLANT_BOMB {} {}", cell.x, cell.y),
+            Self::ThrowBomb { cell } => format!("THROW_BOMB {} {}", cell.x, cell.y),
+            Self::FieldOn => "FIELD_ON".to_owned(),
+            Self::FieldOff => "FIELD_OFF".to_owned(),
+            Self::EndTurn => "END_TURN".to_owned(),
+        }
+    }
+}
+
+/// Action kind, the AP-spend classification the client's confirm step uses.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Move,
+    Attack,
+    PlantBomb,
+    ThrowBomb,
+    FieldOn,
+    FieldOff,
+    EndTurn,
+}
+
+impl ActionKind {
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Attack => "Attack",
+            Self::PlantBomb => "Plant bomb",
+            Self::ThrowBomb => "Throw bomb",
+            Self::FieldOn => "Field on",
+            Self::FieldOff => "Field off",
+            Self::EndTurn => "End turn",
+        }
+    }
+
+    /// Whether this action spends AP and therefore needs a confirm step.
+    #[must_use]
+    pub fn spends_ap(self) -> bool {
+        self != Self::EndTurn
+    }
+}
+
+/// A manual command batch for the active unit. Commands run in order and stop at the
+/// first rejection or material interruption (the unit took damage or the game ended).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CommandRequest {
+    pub v: u16,
+    pub session: String,
+    pub unit: String,
+    pub expected_revision: u64,
+    pub request_id: String,
+    pub controller_epoch: u64,
+    pub commands: Vec<Command>,
+}
+
+impl CommandRequest {
+    pub fn validate(&self) -> Result<(), RequestError> {
+        if self.v != BBK_PROTOCOL_VERSION {
+            return Err(RequestError::InvalidVersion);
+        }
+        if !valid_label(&self.request_id) || !valid_label(&self.session) || !valid_label(&self.unit)
+        {
+            return Err(RequestError::InvalidLabel);
+        }
+        if self.commands.is_empty() || self.commands.len() > MAX_COMMAND_BATCH {
+            return Err(RequestError::InvalidBatch);
+        }
+        Ok(())
+    }
+}
+
+/// Run the active Auto pilot unit's turn (server-chosen plan).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotRequest {
+    pub session: String,
+    pub expected_revision: u64,
+    pub request_id: String,
+    pub controller_epoch: u64,
+}
+
+/// Change one unit's controller while resuming.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnitControl {
+    pub unit: String,
+    pub controller: Controller,
+}
+
+/// Pause or resume a session.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ControlRequest {
+    pub session: String,
+    pub request_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub controllers: Vec<UnitControl>,
+}
+
+/// Read one session from one player's perspective.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionQuery {
+    pub session: String,
+    pub perspective: Team,
+}
+
+/// Page sessions, newest first.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionsQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+impl SessionsQuery {
+    pub fn validate(&self) -> Result<u16, RequestError> {
+        match self.limit {
+            None => Ok(20),
+            Some(limit) if (1..=MAX_SESSIONS_PAGE).contains(&limit) => Ok(limit),
+            Some(_) => Err(RequestError::InvalidLimit),
+        }
+    }
+}
+
+/// Page recorded turns, oldest first, from `after_turn` (exclusive).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HistoryQuery {
+    pub session: String,
+    pub perspective: Team,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_turn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u16>,
+}
+
+impl HistoryQuery {
+    pub fn validate(&self) -> Result<u16, RequestError> {
+        match self.limit {
+            None => Ok(MAX_HISTORY_PAGE),
+            Some(limit) if (1..=MAX_HISTORY_PAGE).contains(&limit) => Ok(limit),
+            Some(_) => Err(RequestError::InvalidLimit),
+        }
+    }
+}
+
+/// Ask for the active unit's deterministic shortlist.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CandidatesQuery {
+    pub session: String,
+}
+
+/// A planted bomb as the viewer may see it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BombView {
+    pub id: String,
+    pub team: Team,
+    pub cell: Cell,
+    /// Global turn whose end detonates the bomb.
+    pub fuse_ends_turn: u32,
+    /// Still in its planting turn, so both players see it.
+    pub public: bool,
+}
+
+/// One ghost slot of a Banner.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GhostView {
+    pub slot: u8,
+    /// Entry charge available.
+    pub ready: bool,
+}
+
+/// A Banner's field.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FieldView {
+    pub active: bool,
+    pub radius: u8,
+    pub ghosts: Vec<GhostView>,
+}
+
+/// Frightened state of a unit.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fright {
+    #[default]
+    None,
+    /// Applies on the unit's next own turn.
+    Pending,
+    /// Applied to the current own turn.
+    Active,
+    /// Active now, and another instance is pending for the next own turn.
+    ActiveAndPending,
+}
+
+/// Public unit state.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UnitView {
+    pub id: String,
+    pub team: Team,
+    pub kind: UnitKind,
+    pub cell: Cell,
+    pub health: u8,
+    pub shield: u8,
+    pub ap: u8,
+    pub alive: bool,
+    pub controller: Controller,
+    pub fright: Fright,
+    /// Knight free steps left this turn.
+    pub free_steps: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<FieldView>,
+}
+
+/// Session lifecycle.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    #[default]
+    Active,
+    Paused,
+    Finished,
+}
+
+/// Final result.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Outcome {
+    Winner { team: Team },
+    Draw,
+}
+
+/// Whether Auto pilot can run, from the existing Assistant inference setting.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotAvailability {
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl AutopilotAvailability {
+    /// Derive availability from the Assistant settings the Inbox already reads.
+    #[must_use]
+    pub fn from_assistant(settings: Option<&QaSettings>) -> Self {
+        let reason = match settings {
+            None => Some("Assistant settings are not available on this backend"),
+            Some(settings) if !settings.enabled => {
+                Some("Assistant is off. Turn it on in Settings to use Auto pilot")
+            }
+            Some(settings) => match settings.phase {
+                QaPhase::Ready => None,
+                QaPhase::Starting => {
+                    Some("Assistant is starting. Auto pilot waits until it is ready")
+                }
+                QaPhase::Off | QaPhase::Stopping => {
+                    Some("Assistant is off. Turn it on in Settings to use Auto pilot")
+                }
+                _ => Some("Assistant is unavailable. Units play manually"),
+            },
+        };
+        Self {
+            available: reason.is_none(),
+            reason: reason.map(str::to_owned),
+        }
+    }
+}
+
+/// A session's live head projected for one player.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionView {
+    pub v: u16,
+    pub session: String,
+    pub name: String,
+    pub created_at: String,
+    pub ruleset_version: u16,
+    pub revision: u64,
+    pub turn: u32,
+    pub status: SessionStatus,
+    pub perspective: Team,
+    pub first_team: Team,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_unit: Option<String>,
+    /// Locked unit orders, `[P1, P2]`.
+    pub order: [Vec<String>; 2],
+    /// Upcoming units after the active one.
+    pub upcoming: Vec<String>,
+    pub units: Vec<UnitView>,
+    pub bombs: Vec<BombView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+    pub controller_epoch: u64,
+    #[serde(default)]
+    pub autopilot: AutopilotAvailability,
+}
+
+impl SessionView {
+    #[must_use]
+    pub fn unit(&self, id: &str) -> Option<&UnitView> {
+        self.units.iter().find(|unit| unit.id == id)
+    }
+
+    #[must_use]
+    pub fn active(&self) -> Option<&UnitView> {
+        self.active_unit.as_deref().and_then(|id| self.unit(id))
+    }
+
+    /// The alive unit standing on `cell`.
+    #[must_use]
+    pub fn occupant(&self, cell: Cell) -> Option<&UnitView> {
+        self.units
+            .iter()
+            .find(|unit| unit.alive && unit.cell == cell)
+    }
+
+    /// Whether the active unit is controlled by Auto pilot right now.
+    #[must_use]
+    pub fn autopilot_turn(&self) -> bool {
+        self.status == SessionStatus::Active
+            && self.autopilot.available
+            && self
+                .active()
+                .is_some_and(|unit| unit.controller == Controller::Autopilot)
+    }
+}
+
+/// Why an explosion happened.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplosionCause {
+    Entry,
+    Fuse,
+    Throw,
+}
+
+/// Why a ghost attacked.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GhostTrigger {
+    Entry,
+    TurnEnd,
+}
+
+/// One recorded event. Every event is public once it happened.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EventKind {
+    SessionCreated {
+        first_team: Team,
+        roll: u32,
+    },
+    TurnStarted {
+        unit: String,
+        ap: u8,
+        frightened: bool,
+    },
+    Action {
+        unit: String,
+        action: ActionKind,
+        ap_cost: u8,
+        ap_left: u8,
+        controller: Controller,
+        source: DecisionSource,
+    },
+    Moved {
+        unit: String,
+        from: Cell,
+        to: Cell,
+        free_step: bool,
+    },
+    BombPlanted {
+        unit: String,
+        bomb: String,
+        cell: Cell,
+    },
+    Explosion {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bomb: Option<String>,
+        cell: Cell,
+        cause: ExplosionCause,
+    },
+    GhostAttack {
+        banner: String,
+        ghost: u8,
+        target: String,
+        trigger: GhostTrigger,
+    },
+    Damage {
+        target: String,
+        shield_loss: u8,
+        health_loss: u8,
+        health: u8,
+        shield: u8,
+    },
+    FrightenRoll {
+        target: String,
+        roll: u8,
+        success: bool,
+    },
+    FieldChanged {
+        unit: String,
+        active: bool,
+    },
+    ShieldRecovered {
+        unit: String,
+        shield: u8,
+    },
+    FrightExpired {
+        unit: String,
+    },
+    UnitDefeated {
+        unit: String,
+    },
+    TurnEnded {
+        unit: String,
+    },
+    GameOver {
+        outcome: Outcome,
+    },
+    Paused,
+    Resumed {
+        controller_epoch: u64,
+    },
+    ControllerChanged {
+        unit: String,
+        controller: Controller,
+    },
+}
+
+/// An event with its order and causal parent.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct EventRecord {
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    pub turn: u32,
+    pub revision: u64,
+    #[serde(flatten)]
+    pub kind: EventKind,
+}
+
+/// Structured rejection codes. A rejected command spends no AP and draws no RNG.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectionCode {
+    StaleRevision,
+    StaleController,
+    NotActiveUnit,
+    NotYourController,
+    Paused,
+    GameOver,
+    InsufficientAp,
+    OutOfBoard,
+    NotAdjacent,
+    Occupied,
+    OutOfRange,
+    InvalidTarget,
+    WrongUnitKind,
+    Rooted,
+    FieldAlreadyOn,
+    FieldAlreadyOff,
+    AutopilotUnavailable,
+    UnknownSession,
+    UnknownUnit,
+}
+
+impl RejectionCode {
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::StaleRevision => "The game moved on. Showing the latest board",
+            Self::StaleController => "Controls changed. Showing the latest board",
+            Self::NotActiveUnit => "It is another unit's turn",
+            Self::NotYourController => "This unit is on Auto pilot",
+            Self::Paused => "The game is paused",
+            Self::GameOver => "The game is over",
+            Self::InsufficientAp => "Not enough AP",
+            Self::OutOfBoard => "That cell is off the board",
+            Self::NotAdjacent => "Move one cell at a time, up, down, left or right",
+            Self::Occupied => "A unit is standing there",
+            Self::OutOfRange => "Out of range",
+            Self::InvalidTarget => "Not a valid target",
+            Self::WrongUnitKind => "This unit cannot do that",
+            Self::Rooted => "The Banner's field roots it. Turn the field off to move",
+            Self::FieldAlreadyOn => "The field is already on",
+            Self::FieldAlreadyOff => "The field is already off",
+            Self::AutopilotUnavailable => "Auto pilot is unavailable. Units play manually",
+            Self::UnknownSession => "Game not found",
+            Self::UnknownUnit => "Unit not found",
+        }
+    }
+}
+
+/// A rejected command.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Rejection {
+    pub code: RejectionCode,
+    pub message: String,
+}
+
+impl From<RejectionCode> for Rejection {
+    fn from(code: RejectionCode) -> Self {
+        Self {
+            code,
+            message: code.message().to_owned(),
+        }
+    }
+}
+
+/// Result of a command batch or Auto pilot turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CommandReceipt {
+    /// Commands applied from the batch.
+    pub accepted: u16,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<Rejection>,
+    /// The batch stopped early after a material reaction.
+    #[serde(default)]
+    pub interrupted: bool,
+    /// The receipt replays an earlier request with the same request ID.
+    #[serde(default)]
+    pub replayed: bool,
+    pub source: DecisionSource,
+    pub events: Vec<EventRecord>,
+    pub view: SessionView,
+}
+
+/// One shortlisted plan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PlanView {
+    pub choice: String,
+    pub commands: Vec<Command>,
+    pub score: i64,
+    pub summary: String,
+}
+
+/// The deterministic shortlist for the active unit.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Candidates {
+    pub decision: String,
+    pub session: String,
+    pub unit: String,
+    pub revision: u64,
+    pub plans: Vec<PlanView>,
+}
+
+/// One session row in Data → BBK.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionSummary {
+    pub session: String,
+    pub name: String,
+    pub created_at: String,
+    pub status: SessionStatus,
+    pub turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+    /// Units that started on Auto pilot.
+    pub autopilot_units: u8,
+}
+
+/// A page of sessions.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionsPage {
+    pub sessions: Vec<SessionSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// One recorded unit turn: the board at its end, and the events inside it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TurnRecord {
+    pub turn: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub controller: Controller,
+    pub source: DecisionSource,
+    pub end: SessionView,
+    pub events: Vec<EventRecord>,
+}
+
+/// A page of recorded turns. Turn 0 is the deployed board before the first turn.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HistoryPage {
+    pub session: String,
+    pub perspective: Team,
+    pub live_revision: u64,
+    pub turns: Vec<TurnRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_after_turn: Option<u32>,
+}
+
+/// Health of an installed app's service, as the Inbox Assistant reports its worker.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPhase {
+    #[default]
+    Starting,
+    Ready,
+    Unavailable,
+}
+
+/// One installed app.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AppEntry {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub phase: AppPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// The workstation's newest unfinished session, for "Resume game".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_session: Option<String>,
+}
+
+impl AppEntry {
+    /// Only a healthy app is listed and launchable.
+    #[must_use]
+    pub fn launchable(&self) -> bool {
+        self.phase == AppPhase::Ready
+    }
+}
+
+/// Installed apps.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AppsStatus {
+    pub apps: Vec<AppEntry>,
+}
+
+impl AppsStatus {
+    /// Apps to list in the Apps tab and the Workstation Status row.
+    pub fn listed(&self) -> impl Iterator<Item = &AppEntry> {
+        self.apps.iter().filter(|app| app.launchable())
+    }
+}
+
+/// Why a traced path cannot grow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TraceStop {
+    /// The next step would cost more AP than the unit has.
+    Budget,
+    /// A unit stands on the cell.
+    Blocked,
+    /// The cell is not one orthogonal step from the path's end.
+    NotAdjacent,
+    OutOfBoard,
+    /// A Banner with an active field cannot move.
+    Rooted,
+}
+
+impl TraceStop {
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Budget => "Out of AP",
+            Self::Blocked => "Blocked by a unit",
+            Self::NotAdjacent => "Trace one cell at a time",
+            Self::OutOfBoard => "Off the board",
+            Self::Rooted => "Field is on: the Banner cannot move",
+        }
+    }
+}
+
+/// A movement path traced cell by cell, priced live against the unit's AP.
+///
+/// Pricing follows the engine: the Knight's free steps come first, then each step costs
+/// `move_cost`. The trace never passes through a unit and stops at the AP budget. It only
+/// reads the projected view, so hidden bombs never change it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Trace {
+    pub unit: String,
+    pub origin: Cell,
+    pub cells: Vec<Cell>,
+    pub ap_cost: u8,
+    pub free_steps_used: u8,
+    pub budget: u8,
+    free_steps: u8,
+    move_cost: u8,
+    board_size: u8,
+    pub stop: Option<TraceStop>,
+}
+
+impl Trace {
+    /// Start a trace on the active unit. `None` when `unit` is not the active alive unit.
+    #[must_use]
+    pub fn start(view: &SessionView, unit: &str, rules: &Ruleset) -> Option<Self> {
+        let active = view
+            .active()
+            .filter(|active| active.id == unit && active.alive)?;
+        let rooted = active.field.as_ref().is_some_and(|field| field.active);
+        Some(Self {
+            unit: active.id.clone(),
+            origin: active.cell,
+            cells: Vec::new(),
+            ap_cost: 0,
+            free_steps_used: 0,
+            budget: active.ap,
+            free_steps: active.free_steps,
+            move_cost: rules.move_cost,
+            board_size: rules.board_size,
+            stop: rooted.then_some(TraceStop::Rooted),
+        })
+    }
+
+    /// The path's last cell (the unit's cell when empty).
+    #[must_use]
+    pub fn end(&self) -> Cell {
+        self.cells.last().copied().unwrap_or(self.origin)
+    }
+
+    /// AP left after the traced path.
+    #[must_use]
+    pub fn ap_left(&self) -> u8 {
+        self.budget.saturating_sub(self.ap_cost)
+    }
+
+    fn step_cost(&self, index: usize) -> (u8, bool) {
+        if index < usize::from(self.free_steps) {
+            (0, true)
+        } else {
+            (self.move_cost, false)
+        }
+    }
+
+    fn reprice(&mut self) {
+        self.ap_cost = 0;
+        self.free_steps_used = 0;
+        for index in 0..self.cells.len() {
+            let (cost, free) = self.step_cost(index);
+            self.ap_cost += cost;
+            self.free_steps_used += u8::from(free);
+        }
+    }
+
+    /// Extend the path by one orthogonal step. Stepping back onto the previous cell
+    /// shortens the path instead, so dragging back undoes.
+    pub fn push(&mut self, view: &SessionView, cell: Cell) -> Result<(), TraceStop> {
+        if self.stop == Some(TraceStop::Rooted) {
+            return Err(TraceStop::Rooted);
+        }
+        if cell == self.end() {
+            return Ok(());
+        }
+        let previous = if self.cells.len() >= 2 {
+            Some(self.cells[self.cells.len() - 2])
+        } else if self.cells.len() == 1 {
+            Some(self.origin)
+        } else {
+            None
+        };
+        if previous == Some(cell) {
+            self.cells.pop();
+            self.reprice();
+            self.stop = None;
+            return Ok(());
+        }
+        let result = self.check(view, cell);
+        if let Err(stop) = result {
+            self.stop = Some(stop);
+            return Err(stop);
+        }
+        self.cells.push(cell);
+        self.reprice();
+        self.stop = None;
+        Ok(())
+    }
+
+    fn check(&self, view: &SessionView, cell: Cell) -> Result<(), TraceStop> {
+        if !cell.in_board(self.board_size) {
+            return Err(TraceStop::OutOfBoard);
+        }
+        if !self.end().is_adjacent(cell) {
+            return Err(TraceStop::NotAdjacent);
+        }
+        let mover_left = cell == self.origin;
+        if !mover_left && view.occupant(cell).is_some() {
+            return Err(TraceStop::Blocked);
+        }
+        let (cost, _) = self.step_cost(self.cells.len());
+        if self.ap_cost + cost > self.budget {
+            return Err(TraceStop::Budget);
+        }
+        Ok(())
+    }
+
+    /// Follow the pointer to `cell`, one orthogonal step at a time, stopping at the
+    /// first step that cannot be taken. Returns the stop reason, if any.
+    pub fn drag_to(&mut self, view: &SessionView, cell: Cell) -> Option<TraceStop> {
+        let mut guard = 0;
+        while self.end() != cell && guard < 64 {
+            guard += 1;
+            let next = self.end().step_toward(cell);
+            if let Err(stop) = self.push(view, next) {
+                return Some(stop);
+            }
+        }
+        None
+    }
+
+    /// The MOVE commands this path sends once confirmed.
+    #[must_use]
+    pub fn commands(&self) -> Vec<Command> {
+        self.cells.iter().map(|&to| Command::Move { to }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(id: &str, team: Team, kind: UnitKind, cell: Cell, ap: u8) -> UnitView {
+        UnitView {
+            id: id.to_owned(),
+            team,
+            kind,
+            cell,
+            health: 5,
+            shield: 0,
+            ap,
+            alive: true,
+            controller: Controller::Manual,
+            fright: Fright::None,
+            free_steps: if kind == UnitKind::Knight { 1 } else { 0 },
+            field: (kind == UnitKind::Banner).then(|| FieldView {
+                active: false,
+                radius: 3,
+                ghosts: Vec::new(),
+            }),
+        }
+    }
+
+    fn view(units: Vec<UnitView>) -> SessionView {
+        SessionView {
+            v: 1,
+            session: "S1".into(),
+            name: "Game".into(),
+            created_at: String::new(),
+            ruleset_version: 1,
+            revision: 1,
+            turn: 1,
+            status: SessionStatus::Active,
+            perspective: Team::P1,
+            first_team: Team::P1,
+            active_unit: Some(units[0].id.clone()),
+            order: [Vec::new(), Vec::new()],
+            upcoming: Vec::new(),
+            units,
+            bombs: Vec::new(),
+            outcome: None,
+            controller_epoch: 1,
+            autopilot: AutopilotAvailability::default(),
+        }
+    }
+
+    #[test]
+    fn knight_trace_prices_the_free_step_and_stops_at_the_budget() {
+        let board = view(vec![unit(
+            "P1-K1",
+            Team::P1,
+            UnitKind::Knight,
+            Cell::new(5, 5),
+            5,
+        )]);
+        let mut trace = Trace::start(&board, "P1-K1", Ruleset::current()).unwrap();
+        assert_eq!(
+            trace.drag_to(&board, Cell::new(5, 12)),
+            Some(TraceStop::Budget)
+        );
+        // One free step plus five paid steps.
+        assert_eq!(trace.cells.len(), 6);
+        assert_eq!(
+            (trace.ap_cost, trace.free_steps_used, trace.ap_left()),
+            (5, 1, 0)
+        );
+        assert_eq!(trace.commands().len(), 6);
+    }
+
+    #[test]
+    fn trace_refuses_occupied_cells_and_drag_back_shortens() {
+        let board = view(vec![
+            unit("P1-B1", Team::P1, UnitKind::Bomber, Cell::new(5, 5), 5),
+            unit("P2-K1", Team::P2, UnitKind::Knight, Cell::new(7, 5), 5),
+        ]);
+        let mut trace = Trace::start(&board, "P1-B1", Ruleset::current()).unwrap();
+        assert_eq!(
+            trace.drag_to(&board, Cell::new(8, 5)),
+            Some(TraceStop::Blocked)
+        );
+        assert_eq!(trace.cells, vec![Cell::new(6, 5)]);
+        assert_eq!(trace.ap_cost, 1);
+        trace.push(&board, Cell::new(5, 5)).unwrap();
+        assert!(trace.cells.is_empty());
+        assert_eq!(trace.ap_cost, 0);
+        assert_eq!(
+            trace.push(&board, Cell::new(7, 7)),
+            Err(TraceStop::NotAdjacent)
+        );
+    }
+
+    #[test]
+    fn rooted_banner_cannot_trace_and_non_active_units_cannot_start() {
+        let mut banner = unit("P1-F1", Team::P1, UnitKind::Banner, Cell::new(0, 0), 5);
+        banner.field.as_mut().unwrap().active = true;
+        let board = view(vec![
+            banner,
+            unit("P2-K1", Team::P2, UnitKind::Knight, Cell::new(9, 9), 5),
+        ]);
+        let mut trace = Trace::start(&board, "P1-F1", Ruleset::current()).unwrap();
+        assert_eq!(trace.push(&board, Cell::new(1, 0)), Err(TraceStop::Rooted));
+        assert!(Trace::start(&board, "P2-K1", Ruleset::current()).is_none());
+    }
+
+    #[test]
+    fn command_wire_format_matches_the_protocol() {
+        let move_json = serde_json::to_value(Command::Move {
+            to: Cell::new(6, 7),
+        })
+        .unwrap();
+        assert_eq!(move_json, serde_json::json!({"type": "MOVE", "to": [6, 7]}));
+        let end: Command = serde_json::from_value(serde_json::json!({"type": "END_TURN"})).unwrap();
+        assert_eq!(end, Command::EndTurn);
+        assert!(!ActionKind::EndTurn.spends_ap());
+        assert!(ActionKind::FieldOff.spends_ap());
+    }
+
+    #[test]
+    fn autopilot_follows_the_assistant_setting() {
+        assert!(!AutopilotAvailability::from_assistant(None).available);
+        let off = QaSettings::new(false, QaPhase::Off, 1, 1, true);
+        let off = AutopilotAvailability::from_assistant(Some(&off));
+        assert!(!off.available);
+        assert!(off.reason.unwrap().contains("Settings"));
+        let ready = QaSettings::new(true, QaPhase::Ready, 1, 1, true);
+        assert!(AutopilotAvailability::from_assistant(Some(&ready)).available);
+        let starting = QaSettings::new(true, QaPhase::Starting, 1, 1, true);
+        assert!(!AutopilotAvailability::from_assistant(Some(&starting)).available);
+    }
+
+    #[test]
+    fn only_ready_apps_are_listed() {
+        let entry = |phase| AppEntry {
+            id: BBK_APP_ID.into(),
+            title: BBK_TITLE.into(),
+            subtitle: BBK_SUBTITLE.into(),
+            phase,
+            detail: None,
+            resume_session: None,
+        };
+        let status = AppsStatus {
+            apps: vec![entry(AppPhase::Starting), entry(AppPhase::Unavailable)],
+        };
+        assert_eq!(status.listed().count(), 0);
+        let status = AppsStatus {
+            apps: vec![entry(AppPhase::Ready)],
+        };
+        assert_eq!(status.listed().count(), 1);
+    }
+
+    #[test]
+    fn requests_validate_shape() {
+        let mut create = SessionCreateRequest {
+            request_id: "R1".into(),
+            name: None,
+            p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+            p2: vec![RosterEntry::new(UnitKind::Knight, true); 3],
+        };
+        assert!(create.validate(Ruleset::current()).is_ok());
+        create.p2.push(RosterEntry::new(UnitKind::Bomber, false));
+        assert_eq!(
+            create.validate(Ruleset::current()),
+            Err(RequestError::InvalidRoster)
+        );
+        let command = CommandRequest {
+            v: 1,
+            session: "S1".into(),
+            unit: "P1-K1".into(),
+            expected_revision: 1,
+            request_id: "R2".into(),
+            controller_epoch: 1,
+            commands: Vec::new(),
+        };
+        assert_eq!(command.validate(), Err(RequestError::InvalidBatch));
+    }
+}

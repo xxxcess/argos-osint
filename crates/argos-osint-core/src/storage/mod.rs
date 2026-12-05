@@ -32,6 +32,7 @@ pub mod atlas_derivative_status;
 pub mod atlas_memory;
 pub mod atlas_metadata;
 pub mod atlas_work;
+pub mod bbk;
 pub mod bootstrap;
 pub mod brain_backfill;
 pub mod brain_store;

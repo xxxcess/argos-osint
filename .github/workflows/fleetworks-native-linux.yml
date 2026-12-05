@@ -282,19 +282,6 @@ jobs:
             --scene tools-catalog-ready-matte \
             --scene models-ready \
             --scene models-ready-matte \
-            --scene bbk-workstation-apps \
-            --scene bbk-apps \
-            --scene bbk-apps-starting \
-            --scene bbk-setup \
-            --scene bbk-game \
-            --scene bbk-trace \
-            --scene bbk-confirm \
-            --scene bbk-target \
-            --scene bbk-autopilot \
-            --scene bbk-hidden-bomb-p2 \
-            --scene bbk-ghost-entry \
-            --scene bbk-sessions \
-            --scene bbk-timeline \
             --scene brain-search-ready \
             --scene workstation-seed-action \
             --scene workstation-index-action \
@@ -499,6 +486,38 @@ jobs:
             --script-expect-key workstation-status-checks-mixed=workstation-connection-details \
             --script "setup-connected-distributed-advanced-collapsed=$scripts/setup-advanced-toggle.json" \
             --script-expect-key setup-connected-distributed-advanced-collapsed=backend-readiness-checks \
+            --size 1280x800 --size 640x480 --scale 1
+
+      - name: Capture BBK app views (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-bbk-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/bbk" \
+            --scene bbk-workstation-apps \
+            --scene bbk-apps \
+            --scene bbk-apps-starting \
+            --scene bbk-setup \
+            --scene bbk-game \
+            --scene bbk-trace \
+            --scene bbk-confirm \
+            --scene bbk-target \
+            --scene bbk-autopilot \
+            --scene bbk-hidden-bomb-p2 \
+            --scene bbk-ghost-entry \
+            --scene bbk-sessions \
+            --scene bbk-timeline \
             --size 1280x800 --size 640x480 --scale 1
 
       - name: Publish Linux UI captures for early review

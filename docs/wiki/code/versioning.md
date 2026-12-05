@@ -125,9 +125,9 @@ and applies the highest Conventional Commit impact since those releases. Stable
 commits does not bump them again. Stable excludes nightly prereleases as release
 anchors, so nightly publication cannot hide unreleased stable changes.
 
-Stable publication on `dev` and `main` waits for owner approval: the image staging and
-`publish` jobs run in the `fleetworks-stable-release` environment. Nightly keeps
-automatic prereleases through `fleetworks-release-images`.
+Stable releases on `dev` and `main` use GitHub-hosted runners and build release
+images with Docker Buildx. Image staging and publication require owner approval
+through `fleetworks-stable-release`. Nightly prereleases use `fleetworks-release-images`.
 
 Historical untyped feature commits conservatively contribute patch impact and
 are reported as `untyped_commits`; they are not silently discarded. Recorded PR

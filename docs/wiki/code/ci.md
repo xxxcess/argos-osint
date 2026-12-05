@@ -105,7 +105,7 @@ This personally owned repository uses Depot CI's Linux sandboxes and GitHub-host
 
 Set the repository variable `FLEETWORKS_CI_PROVIDER` in **Settings → Secrets and variables → Actions → Variables** or use the GitHub CLI. An unset variable selects GitHub. Start a fresh workflow after a change so its scope plan selects the intended provider.
 
-Select Depot for standard dispatches, eligible same-repository Linux checks and trusted Linux release builds.
+Select Depot for standard dispatches, eligible same-repository Linux checks and Nightly release builds.
 
 ```sh
 gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body depot
@@ -120,7 +120,8 @@ gh variable set FLEETWORKS_CI_PROVIDER --repo xxxcess/argos-osint --body github
 With `depot` selected, the Linux native job builds the verified Assistant pack on Depot before building the native package. The release package uses the release profile. Actions validates and publishes the resulting archives and evidence for the exact revision and attempt. GitHub-hosted macOS jobs verify the Intel and Apple Silicon packages. A selected Depot route fails its gate if its credentials, build or load fail. Standard manual dispatches can override the image builder with `image_builder=depot` or `image_builder=buildx`.
 
 - **Review.** Set `DEPOT_REVIEW_PROJECT_ID` to a dedicated project with GitHub OIDC trust for this repository. Keep public fork PR access disabled. The project serves same-repository reviews targeting `nightly`, validated second passes, standard Nightly dispatches, exact-head Intel Web dispatches and explicit Depot dispatches. Fork PRs skip the protected image lanes. [Depot GitHub OIDC](https://depot.dev/docs/container-builds/integrations/github-actions#authentication)
-- **Release.** Set `DEPOT_RELEASE_PROJECT_ID` to a different project. Trusted release image staging uses the GitHub `fleetworks-release-images` environment with either provider. Restrict its deployments to `dev`, `nightly` and `main` and store the project-scoped `DEPOT_RELEASE_TOKEN` there for Depot. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens) · [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags) Stable pushes to `dev` and `main` use the `fleetworks-stable-release` environment instead, which requires the owner's approval before images are staged and published; copy `DEPOT_RELEASE_TOKEN` there when `depot` builds stable images.
+- **Stable releases.** Pushes to `dev` and `main` use GitHub-hosted runners and Docker Buildx for release images. Image staging and publication use `fleetworks-stable-release`, which requires owner approval and allows deployments from `dev` and `main`. [GitHub deployment branch rules](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags)
+- **Nightly releases.** Nightly image staging and publication use `fleetworks-release-images`. When Nightly uses Depot, set `DEPOT_RELEASE_PROJECT_ID` to a project distinct from the review project and store the project-scoped `DEPOT_RELEASE_TOKEN` in that environment. [Depot project tokens](https://depot.dev/docs/cli/authentication#project-tokens)
 
 ### Build one component
 

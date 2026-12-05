@@ -5,6 +5,7 @@ DEFINE FIELD IF NOT EXISTS pressure_reason ON actor_search_control TYPE string D
 DEFINE FIELD IF NOT EXISTS pressure_observed_at ON actor_search_control TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS backlog_paused ON actor_search_control TYPE bool DEFAULT false;
 DEFINE FIELD IF NOT EXISTS tail_since ON actor_search_control TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS upstream_priority_since ON actor_search_control TYPE string DEFAULT '';
 DEFINE FIELD IF NOT EXISTS retired_through ON actor_search_control TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS index_pause_reason ON brain_actor_seed TYPE string DEFAULT '';
 DEFINE TABLE IF NOT EXISTS actor_search_rebuild SCHEMAFULL;
@@ -32,5 +33,6 @@ UPDATE actor_search_control:catalog SET
     pressure_json=pressure_json ?? '',pressure_paused=pressure_paused ?? false,
     pressure_reason=pressure_reason ?? '',pressure_observed_at=pressure_observed_at ?? '',
     backlog_paused=backlog_paused ?? false,tail_since=tail_since ?? '',
+    upstream_priority_since=upstream_priority_since ?? '',
     retired_through=retired_through ?? 0 RETURN NONE;
 UPDATE brain_actor_seed:catalog SET index_pause_reason=index_pause_reason ?? '' RETURN NONE;

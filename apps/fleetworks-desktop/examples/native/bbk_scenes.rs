@@ -49,3 +49,6 @@ pub fn sessions(state: &mut State) {
 pub fn timeline(state: &mut State) {
     seed(state, "timeline");
 }
+pub fn showcase(state: &mut State) {
+    seed(state, "showcase");
+}

@@ -4,6 +4,8 @@ use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Controller;
+use fleetworks_contracts::bbk::EventKind;
+use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::Fright;
 use fleetworks_contracts::bbk::Outcome;
 use fleetworks_contracts::bbk::Ruleset;
@@ -65,6 +67,22 @@ pub(crate) struct Overlay<'a> {
     pub(crate) mode: Option<BoardMode>,
     /// Interactive boards accept pointer drag and keys; replay boards are read-only.
     pub(crate) interactive: bool,
+    /// Events received this turn: blasts and ghost hits flash on the board.
+    pub(crate) recent: &'a [EventRecord],
+}
+
+/// Cells caught by this turn's explosions, and units hit by ghosts this turn.
+fn turn_effects(view: &SessionView, recent: &[EventRecord]) -> (Vec<Cell>, Vec<String>) {
+    let mut blasts = Vec::new();
+    let mut haunted = Vec::new();
+    for record in recent.iter().filter(|record| record.turn == view.turn) {
+        match &record.kind {
+            EventKind::Explosion { cell, .. } => blasts.push(*cell),
+            EventKind::GhostAttack { target, .. } => haunted.push(target.clone()),
+            _ => {}
+        }
+    }
+    (blasts, haunted)
 }
 
 fn in_field(view: &SessionView, cell: Cell) -> Option<Team> {
@@ -163,6 +181,10 @@ pub(crate) fn board(
     kit: &Kit,
 ) -> El {
     let rules = Ruleset::current();
+    let splash = bbk::rules_of(view)
+        .bomb_splash_radius
+        .max(bbk::rules_of(view).throw_splash_radius);
+    let (blasts, haunted) = turn_effects(view, overlay.recent);
     let mut grid = rune::col().gap(0.0);
     for y in 0..rules.board_size {
         let mut row = rune::row().gap(0.0);
@@ -176,6 +198,14 @@ pub(crate) fn board(
                 .is_some_and(|trace| trace.end() == cell && !trace.cells.is_empty());
             let field = in_field(view, cell);
             let target = target_ok(view, overlay.mode, cell);
+            let blast = blasts
+                .iter()
+                .map(|center| center.distance(cell))
+                .filter(|distance| *distance <= splash)
+                .min();
+            let ghost_hit = view
+                .occupant(cell)
+                .is_some_and(|unit| haunted.contains(&unit.id));
             let base = if (x + y) % 2 == 0 {
                 theme::hex(theme::SURFACE)
             } else {
@@ -185,6 +215,10 @@ pub(crate) fn board(
                 theme::hex(theme::ACCENT).alpha(if path_end { 0.42 } else { 0.24 })
             } else if target {
                 theme::hex(theme::STATUS_OK).alpha(0.22)
+            } else if let Some(distance) = blast {
+                theme::hex(theme::STATUS_WARN).alpha(if distance == 0 { 0.55 } else { 0.30 })
+            } else if ghost_hit {
+                theme::hex(theme::STATUS_ERR).alpha(0.34)
             } else if let Some(team) = field {
                 team_color(team).alpha(0.10)
             } else {
@@ -924,6 +958,7 @@ fn game(
             cursor: state.bbk.cursor,
             mode: Some(state.bbk.mode),
             interactive: state.bbk.manual_unit().is_some(),
+            recent: &state.bbk.recent,
         },
         size,
         kit,

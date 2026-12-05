@@ -1226,6 +1226,7 @@ mod native {
                 ("bbk-ghost-entry", bbk_scenes::ghost_entry),
                 ("bbk-sessions", bbk_scenes::sessions),
                 ("bbk-timeline", bbk_scenes::timeline),
+                ("bbk-showcase", bbk_scenes::showcase),
                 ("backend-choice", startup_scenes::folders),
                 ("backend-choice-opening", |state| {
                     state.fixture_show_backend_choice();

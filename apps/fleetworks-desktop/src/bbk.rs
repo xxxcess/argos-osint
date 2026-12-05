@@ -1355,6 +1355,81 @@ impl State {
                     },
                 ];
             }
+            "showcase" => {
+                use fleetworks_contracts::bbk::EventKind;
+                // Mid-battle: a ghost hits the Knight on entry, P1's thrown bomb has just
+                // burst on P2's Knight, and the Knight's next path waits on its confirm card.
+                let mut view = fixture_view(Team::P1, "P1-K1", false);
+                view.units[3].health = 2;
+                view.units[0].health = 4;
+                view.units[0].fright = fleetworks_contracts::bbk::Fright::Pending;
+                view.units[5].cell = Cell::new(5, 12);
+                game(self, view);
+                let record = |seq: u64, parent: Option<u64>, kind: EventKind| EventRecord {
+                    seq,
+                    parent,
+                    turn: 6,
+                    revision: 21,
+                    kind,
+                };
+                self.bbk.recent = vec![
+                    record(
+                        36,
+                        None,
+                        EventKind::Explosion {
+                            bomb: None,
+                            cell: Cell::new(5, 6),
+                            cause: fleetworks_contracts::bbk::ExplosionCause::Throw,
+                        },
+                    ),
+                    record(
+                        37,
+                        Some(36),
+                        EventKind::Damage {
+                            target: "P2-K1".into(),
+                            shield_loss: 0,
+                            health_loss: 2,
+                            health: 2,
+                            shield: 0,
+                        },
+                    ),
+                    record(
+                        40,
+                        None,
+                        EventKind::GhostAttack {
+                            banner: "P2-F1".into(),
+                            ghost: 1,
+                            target: "P1-K1".into(),
+                            trigger: fleetworks_contracts::bbk::GhostTrigger::Entry,
+                        },
+                    ),
+                    record(
+                        41,
+                        Some(40),
+                        EventKind::Damage {
+                            target: "P1-K1".into(),
+                            shield_loss: 0,
+                            health_loss: 1,
+                            health: 4,
+                            shield: 0,
+                        },
+                    ),
+                    record(
+                        42,
+                        Some(40),
+                        EventKind::FrightenRoll {
+                            target: "P1-K1".into(),
+                            roll: 12,
+                            success: true,
+                        },
+                    ),
+                ];
+                self.bbk_board_down(Cell::new(5, 10));
+                for cell in [Cell::new(6, 10), Cell::new(7, 10), Cell::new(7, 9)] {
+                    self.bbk_board_drag(cell);
+                }
+                self.bbk_board_up(Cell::new(7, 9), true);
+            }
             "sessions" | "timeline" => {
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
@@ -1693,6 +1768,9 @@ mod tests {
             assert!(confirm.find("bbk-confirm").is_some());
             assert!(confirm.find("bbk-confirm-cost").is_some());
             assert!(runtime("autopilot", size).find("bbk-deciding").is_some());
+            let showcase = runtime("showcase", size);
+            assert!(showcase.find("bbk-confirm").is_some());
+            assert!(showcase.find("bbk-recent").is_some());
             assert!(runtime("sessions", size)
                 .find("bbk-session-bbk-fixture")
                 .is_some());

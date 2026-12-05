@@ -518,6 +518,7 @@ jobs:
             --scene bbk-ghost-entry \
             --scene bbk-sessions \
             --scene bbk-timeline \
+            --scene bbk-showcase \
             --size 1280x800 --size 640x480 --scale 1
 
       - name: Publish Linux UI captures for early review

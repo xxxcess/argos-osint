@@ -64,6 +64,85 @@ async fn upstream_incomplete(repo: &Repository) -> Result<bool, TxError> {
     Ok(response.take::<Option<bool>>(0)? == Some(true))
 }
 
+/// How long initial catch-up yields to an upstream seed that is in admission.
+pub const UPSTREAM_ADMISSION_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Whether the actor seed has an open checkpoint and an attempt that is queued
+/// to run now or running, but has not yet taken the source lease. That is a
+/// resumed seed after a restart: it needs admission before the index starts.
+/// A seed waiting out a retry delay, or one that is paused, failed or done, is not.
+pub async fn upstream_in_admission(repo: &Repository, now: DateTime<Utc>) -> Result<bool, TxError> {
+    #[derive(SurrealValue)]
+    struct SeedHead {
+        status: String,
+        lease_until: String,
+    }
+    let mut response = repo
+        .db()
+        .query(
+            "SELECT status, lease_until FROM ONLY brain_actor_seed:catalog;
+             SELECT VALUE job_id FROM ONLY setup_resource:actor_catalog;",
+        )
+        .await?
+        .check()?;
+    let seed = response.take::<Option<SeedHead>>(0)?;
+    let job_id = response.take::<Option<String>>(1)?.unwrap_or_default();
+    let open_checkpoint = match seed {
+        Some(seed) => match seed.status.as_str() {
+            "paused" | "failed" => true,
+            // A crashed attempt leaves `running` behind until its lease lapses.
+            "running" => !seed.lease_until.is_empty() && instant(&seed.lease_until)? <= now,
+            _ => false,
+        },
+        None => false,
+    };
+    if !open_checkpoint || job_id.is_empty() {
+        return Ok(false);
+    }
+    let mut response = repo
+        .db()
+        .query(
+            "SELECT VALUE state FROM ONLY $job;
+             RETURN array::len((SELECT VALUE id FROM task WHERE job = $job AND (state = 'running' OR (state = 'queued' AND next_eligible_at <= <datetime>$now)) LIMIT 1)) > 0;",
+        )
+        .bind(("job", jobs::rid("job", &job_id)))
+        .bind(("now", now.to_rfc3339()))
+        .await?
+        .check()?;
+    let state = response.take::<Option<String>>(0)?;
+    let runnable = response.take::<Option<bool>>(1)? == Some(true);
+    Ok(matches!(state.as_deref(), Some("queued" | "running")) && runnable)
+}
+
+/// The coordinator's bounded grace for initial catch-up. It opens when an
+/// upstream attempt is first seen in admission and never renews while that
+/// attempt stays there, so a seed that never gets admitted cannot hold the
+/// index past the window.
+pub struct UpstreamHold {
+    grace: Duration,
+    since: Option<DateTime<Utc>>,
+}
+
+impl UpstreamHold {
+    pub fn new(grace: std::time::Duration) -> Self {
+        Self {
+            grace: Duration::from_std(grace).unwrap_or(Duration::zero()),
+            since: None,
+        }
+    }
+
+    /// True while catch-up must yield. The hold ends when the seed reaches the
+    /// source lease or fails (not in admission), or when the window ends.
+    pub async fn holds(&mut self, repo: &Repository, now: DateTime<Utc>) -> Result<bool, TxError> {
+        if !upstream_in_admission(repo, now).await? {
+            self.since = None;
+            return Ok(false);
+        }
+        let since = *self.since.get_or_insert(now);
+        Ok(now - since < self.grace)
+    }
+}
+
 /// The elected coordinator publishes measured service evidence once per status
 /// observation. A source producer cannot multiply an index budget by workspace.
 pub async fn observe_resources(
@@ -71,6 +150,19 @@ pub async fn observe_resources(
     lease: &Lease,
     status: &ActorIndexStatus,
     now: DateTime<Utc>,
+) -> Result<(), TxError> {
+    observe_resources_holding(repo, lease, status, now, false).await
+}
+
+/// [`observe_resources`] with the upstream hold: `hold_upstream` puts the index
+/// at the same floor as upstream pressure (`upstream_priority`) without tight
+/// resources, so initial catch-up takes no page while the seed is admitted.
+pub async fn observe_resources_holding(
+    repo: &Repository,
+    lease: &Lease,
+    status: &ActorIndexStatus,
+    now: DateTime<Utc>,
+    hold_upstream: bool,
 ) -> Result<(), TxError> {
     status
         .limits
@@ -120,11 +212,12 @@ pub async fn observe_resources(
         .active
         .as_ref()
         .is_some_and(|active| active.source_complete)
-        && pressure.is_some_and(|value| tight_resource(&status.limits, value).is_some())
         && !observed
             .as_ref()
             .is_some_and(|observed| observed.backlog_paused)
-        && upstream_incomplete(repo).await?;
+        && (hold_upstream
+            || (pressure.is_some_and(|value| tight_resource(&status.limits, value).is_some())
+                && upstream_incomplete(repo).await?));
     let reason = if throttle {
         UPSTREAM_PRIORITY.to_owned()
     } else {

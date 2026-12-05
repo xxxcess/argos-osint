@@ -17,6 +17,8 @@ use argos_osint_api::actor_search::ActorSearchBackend;
 use argos_osint_api::actor_search::SearchFuture;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::actor_search_outbox::Preparation;
+use argos_osint_core::storage::actor_search_outbox::UpstreamHold;
+use argos_osint_core::storage::actor_search_outbox::UPSTREAM_ADMISSION_GRACE;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use chrono::Utc;
@@ -106,6 +108,8 @@ pub struct ActorIndexWorker {
     owner: String,
     status: Option<(Instant, ActorIndexStatus)>,
     deferred_initial_seed: bool,
+    upstream_hold: UpstreamHold,
+    upstream_hold_logged: bool,
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {
@@ -147,6 +151,8 @@ impl ActorIndexWorker {
             owner,
             status: None,
             deferred_initial_seed: false,
+            upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
+            upstream_hold_logged: false,
         })
     }
 
@@ -159,6 +165,8 @@ impl ActorIndexWorker {
             owner,
             status: None,
             deferred_initial_seed: false,
+            upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
+            upstream_hold_logged: false,
         })
     }
 
@@ -279,7 +287,27 @@ impl ActorIndexWorker {
                 });
             }
         };
-        actor_search_outbox::observe_resources(repo, &claim, &status, Utc::now()).await?;
+        // After a restart the resumed seed is admitted before initial catch-up
+        // takes its first page; the index yields for a bounded window.
+        let hold_upstream = self.upstream_hold.holds(repo, Utc::now()).await?;
+        if hold_upstream != self.upstream_hold_logged {
+            self.upstream_hold_logged = hold_upstream;
+            if hold_upstream {
+                tracing::info!(
+                    code = "actor_index_catch_up_held",
+                    grace_secs = UPSTREAM_ADMISSION_GRACE.as_secs(),
+                    "Holding actor index catch-up while the upstream seed is admitted"
+                );
+            }
+        }
+        actor_search_outbox::observe_resources_holding(
+            repo,
+            &claim,
+            &status,
+            Utc::now(),
+            hold_upstream,
+        )
+        .await?;
         let embedded = self.transport.is_local();
         if embedded
             && status

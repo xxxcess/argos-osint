@@ -183,6 +183,7 @@ readiness_reasons! {
     DatabaseSeedIncomplete => "database_seed_incomplete", "No completed seed was verified.";
     DatabaseSeedRunning => "database_seed_running", "The accepted seed had not completed.";
     DatabaseSeedPaused => "database_seed_paused", "The actor seed was paused.";
+    DatabaseSeedFailed => "database_seed_failed", "The actor seed failed.";
     SeedReceiptUnavailable => "seed_receipt_unavailable", "The seed receipt could not be checked.";
     IndexReaderVisible => "index_reader_visible", "The index was visible through the observed source checkpoint.";
     IndexBuilding => "index_building", "Index visibility was incomplete.";

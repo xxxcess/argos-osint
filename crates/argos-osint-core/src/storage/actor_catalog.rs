@@ -1323,6 +1323,76 @@ pub(super) async fn cancel_job_seed_checkpoint_in(
     Ok(())
 }
 
+/// Mark this job's paused cursor failed when its resumed attempt fails terminally.
+///
+/// A resumed attempt validates the whole dataset before it takes the source
+/// lease, so a failure there leaves the cursor `paused`. Keep its committed
+/// counts so Retry resumes from them, and stop health from reporting a pause.
+pub(super) async fn fail_paused_job_seed_checkpoint_in(
+    tx: &Tx,
+    job_id: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), TxError> {
+    run(
+        tx,
+        tx.query(
+            "UPDATE brain_actor_seed:catalog SET status='failed',lease_until='',
+                index_pause_reason='',updated_at=$now
+             WHERE status='paused' AND string::starts_with(owner,$prefix) RETURN NONE",
+        )
+        .bind(("prefix", job_owner_prefix(job_id)))
+        .bind(("now", now.to_rfc3339())),
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(SurrealValue)]
+struct PausedSeedOwner {
+    owner: String,
+    job_id: String,
+}
+
+/// Repair a paused cursor owned by a seed job that is already Failed.
+///
+/// A build without `fail_paused_job_seed_checkpoint_in` persisted that pair
+/// when a resumed attempt failed. Stop and Resume bind the cursor to the
+/// durable seed slot, which cannot be replaced while the cursor is paused.
+pub(super) async fn repair_failed_job_paused_seed_in(
+    tx: &Tx,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), TxError> {
+    let mut response = run(
+        tx,
+        tx.query(
+            "SELECT owner, (setup_resource:actor_catalog.job_id ?? '') AS job_id
+             FROM ONLY brain_actor_seed:catalog WHERE status='paused'",
+        ),
+    )
+    .await?;
+    let Some(PausedSeedOwner { owner, job_id }) = take(&mut response, 0)? else {
+        return Ok(());
+    };
+    if job_id.is_empty() || !owner.starts_with(&job_owner_prefix(&job_id)) {
+        return Ok(());
+    }
+
+    let mut response = run(
+        tx,
+        tx.query(
+            "SELECT VALUE id FROM task WITH INDEX task_job
+             WHERE job=$job AND state='failed' AND pool=$pool AND job.state='failed' LIMIT 1",
+        )
+        .bind(("job", rid("job", &job_id)))
+        .bind(("pool", super::setup_jobs::SEED_POOL)),
+    )
+    .await?;
+    if !take::<Vec<RecordId>>(&mut response, 0)?.is_empty() {
+        fail_paused_job_seed_checkpoint_in(tx, &job_id, now).await?;
+    }
+    Ok(())
+}
+
 async fn acquire_seed_in(
     tx: &Tx,
     fingerprint: &str,

@@ -197,7 +197,7 @@ impl Executor {
         let mut loaded: Option<ResidentPermit> = None;
         let mut observed_generation = None;
         let mut next_warm = Instant::now();
-        let mut next_dispatch = Instant::now();
+        let mut next_recovery = Instant::now();
         let mut next_cleanup = Instant::now();
         let mut initialized = false;
         let mut next_store_notice = Instant::now();
@@ -365,16 +365,7 @@ impl Executor {
             if stop.is_cancelled() {
                 continue;
             }
-            if Instant::now() >= next_dispatch {
-                next_dispatch = Instant::now() + CHECK;
-                let deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
-                if !matches!(timeout_at(deadline, self.relay()).await, Ok(Ok(()))) {
-                    tracing::warn!(
-                        qa_queue_stage = "relay",
-                        "Inbox QA wake-up relay unavailable"
-                    );
-                }
-            }
+            self.relay_pass(&mut next_recovery, permit).await;
             if Instant::now() >= permit.confirmed_until || stop.is_cancelled() {
                 continue;
             }
@@ -578,9 +569,29 @@ impl Executor {
         }
     }
 
-    async fn relay(&self) -> Result<()> {
+    /// Publish on every idle pass so the next claim takes a turn admitted during
+    /// the last pause. Its evidence budget then loses at most one POLL to
+    /// queueing. Lease recovery and the warning keep the CHECK cadence.
+    async fn relay_pass(&self, next_recovery: &mut Instant, permit: &ResidentPermit) {
+        let recover = Instant::now() >= *next_recovery;
+        if recover {
+            *next_recovery = Instant::now() + CHECK;
+        }
+        let deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
+        let relayed = timeout_at(deadline, self.relay(recover)).await;
+        if recover && !matches!(relayed, Ok(Ok(()))) {
+            tracing::warn!(
+                qa_queue_stage = "relay",
+                "Inbox QA wake-up relay unavailable"
+            );
+        }
+    }
+
+    async fn relay(&self, recover: bool) -> Result<()> {
         let now = Utc::now();
-        job_dispatch::recover_expired(self.repo.db(), POOL, now).await?;
+        if recover {
+            job_dispatch::recover_expired(self.repo.db(), POOL, now).await?;
+        }
         if let Some(claim) =
             job_dispatch::claim_ready(self.repo.db(), POOL, &self.owner, now).await?
         {
@@ -1677,6 +1688,93 @@ mod tests {
         );
         assert_eq!(permit.confirmed_until, new_deadline);
         assert_eq!(permit.next_check, Instant::now() + CHECK);
+    }
+
+    #[tokio::test]
+    async fn idle_pass_publishes_a_turn_admitted_before_lease_recovery_is_due() {
+        use argos_osint_core::storage::bootstrap;
+        use argos_osint_core::storage::jobs::{NewJob, NewTask};
+        use argos_osint_core::storage::open::Target;
+        use fleetworks_jobs::queue::Queue;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: dir.path().join("db"),
+            },
+            "fixture",
+            "fixture",
+        )
+        .await
+        .expect("embedded repo");
+        bootstrap::ensure_network_identity(repo.db())
+            .await
+            .expect("network identity");
+        job_dispatch::enable_pool(repo.db(), POOL)
+            .await
+            .expect("Assistant pool");
+        let queue = std::sync::Arc::new(Queue::open(dir.path().join("jobs")).await.expect("queue"));
+        let executor = Executor {
+            repo: repo.clone(),
+            broker: Client::local(queue, crate::queue_client::QA_QUEUE.to_owned()),
+            model: QaWorkerSupervisor::embedded_for_state(dir.path().join("qa")),
+            owner: "assistant-qa-relay-test".to_owned(),
+            placement: "relay-test".to_owned(),
+            availability: None,
+            history_available: false,
+            replica_lease: ReplicaLease::default(),
+            resident_generation: None,
+        };
+        let permit = ResidentPermit::new(1, Instant::now() + store::REPLICA_LEASE);
+        let mut next_recovery = Instant::now();
+        executor.relay_pass(&mut next_recovery, &permit).await;
+        let recovery_due = next_recovery;
+        assert!(executor
+            .broker
+            .claim(&executor.owner)
+            .await
+            .expect("empty claim")
+            .is_none());
+
+        // The next question arrives right after the previous reply's idle pass.
+        let now = Utc::now();
+        let job = NewJob {
+            id: "qa-turn",
+            kind: POOL,
+            operation: POOL,
+            parent: None,
+            created_at: now,
+        };
+        let task = NewTask {
+            id: "qa-turn",
+            job: job.id,
+            pool: POOL,
+            operation: POOL,
+            priority: 0,
+            deps: Vec::new(),
+            input_hash: "qa-turn",
+            created_at: now,
+        };
+        assert!(job_dispatch::submit(repo.db(), &job, &task)
+            .await
+            .expect("admitted turn"));
+        executor.relay_pass(&mut next_recovery, &permit).await;
+        assert_eq!(next_recovery, recovery_due);
+        assert!(
+            Instant::now() < recovery_due,
+            "lease recovery is still waiting"
+        );
+        let delivery = executor
+            .broker
+            .claim(&executor.owner)
+            .await
+            .expect("claim")
+            .expect("the next idle pass published the admitted turn");
+        let envelope = Envelope::decode(delivery.payload()).expect("dispatch envelope");
+        assert_eq!(
+            (envelope.pool.as_str(), envelope.task_id.as_str()),
+            (POOL, "qa-turn")
+        );
     }
 
     #[tokio::test(start_paused = true)]

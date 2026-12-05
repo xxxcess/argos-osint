@@ -127,7 +127,7 @@ fn candidate_commands(state: &GameState, rules: &Ruleset) -> Vec<Command> {
         }
     }
     match unit.kind {
-        UnitKind::Knight => {
+        UnitKind::Knight if unit.attacks_this_turn < rules.knight_max_attacks => {
             for enemy in state
                 .units
                 .iter()
@@ -140,6 +140,7 @@ fn candidate_commands(state: &GameState, rules: &Ruleset) -> Vec<Command> {
                 }
             }
         }
+        UnitKind::Knight => {}
         UnitKind::Bomber => {
             let range = rules.bomber_range;
             for enemy in state
@@ -147,7 +148,7 @@ fn candidate_commands(state: &GameState, rules: &Ruleset) -> Vec<Command> {
                 .iter()
                 .filter(|other| other.alive && other.team != unit.team)
             {
-                if unit.cell.distance(enemy.cell) <= range {
+                if unit.cell.distance(enemy.cell) <= rules.bomber_throw_range {
                     out.push(Command::ThrowBomb { cell: enemy.cell });
                 }
             }
@@ -226,7 +227,7 @@ pub fn evaluate(state: &GameState, team: Team, rules: &Ruleset, frights: u32) ->
             other.alive
                 && other.team != team
                 && other.field_active
-                && other.cell.distance(unit.cell) <= rules.field_radius
+                && other.cell.distance(unit.cell) <= state.field_radius(rules)
         });
         if in_enemy_field {
             score -= FIELD_EXPOSURE;
@@ -240,8 +241,8 @@ pub fn evaluate(state: &GameState, team: Team, rules: &Ruleset, frights: u32) ->
             .unwrap_or(0);
         let ideal = match unit.kind {
             UnitKind::Knight => 1,
-            UnitKind::Bomber => i64::from(rules.bomber_range),
-            UnitKind::Banner => i64::from(rules.field_radius),
+            UnitKind::Bomber => i64::from(rules.bomber_throw_range),
+            UnitKind::Banner => i64::from(state.field_radius(rules)),
         };
         score -= DISTANCE * (nearest - ideal).abs();
     }

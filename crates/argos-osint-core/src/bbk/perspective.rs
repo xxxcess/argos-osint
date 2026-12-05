@@ -40,7 +40,7 @@ fn fright(unit: &Unit) -> Fright {
     }
 }
 
-fn unit_view(unit: &Unit, rules: &Ruleset) -> UnitView {
+fn unit_view(unit: &Unit, radius: u8) -> UnitView {
     UnitView {
         id: unit.id.clone(),
         team: unit.team,
@@ -53,9 +53,10 @@ fn unit_view(unit: &Unit, rules: &Ruleset) -> UnitView {
         controller: unit.controller,
         fright: fright(unit),
         free_steps: unit.free_steps,
+        attacks: unit.attacks_this_turn,
         field: (unit.kind == UnitKind::Banner).then(|| FieldView {
             active: unit.field_active,
-            radius: rules.field_radius,
+            radius,
             ghosts: unit
                 .ghosts
                 .iter()
@@ -102,7 +103,7 @@ pub fn project(
         units: state
             .units
             .iter()
-            .map(|unit| unit_view(unit, rules))
+            .map(|unit| unit_view(unit, state.field_radius(rules)))
             .collect(),
         bombs: state
             .bombs

@@ -16,23 +16,39 @@ BBK is the first Fleetworks **app**. It runs inside the Embedded companion on th
 
 Health follows the Inbox Assistant pattern: the companion reports `AppPhase` (`starting`, `ready`, `unavailable`) through `apps_list`, and the client polls it every 5 seconds while Workstation Status or Apps is open.
 
-## Rules (ruleset v1)
+## Rules (ruleset v2)
 
-All numbers live in `fleetworks_contracts::bbk::RULESET_V1`.
+All numbers live in `fleetworks_contracts::bbk::RULESET_V2`, which new sessions use. `RULESET_V1` stays for replaying sessions recorded under it: each session keeps its own `ruleset` version, and v1 states serialize and hash as before.
 
-| Area | v1 value |
-| --- | --- |
-| Board | 14×14 open field, orthogonal steps, Manhattan ranges; units block movement, bombs do not |
-| Rosters | 1–3 units per player, any mix; locked order; first player drawn 50/50 once and recorded |
-| Turn | 5 AP; one step costs 1 AP; End Turn keeps unused AP unspent |
-| Knight | Starts with 1 shield (max 5); first step each own turn is free; attack 1 AP, range 1, 1 damage; +1 shield at own turn end if undamaged |
-| Bomber | Plant or throw 3 AP, range 2. Throw: 1 to the target cell, 1 within radius 1. Planted bomb: 2 at center, 1 within radius 1, on entry or when its fuse ends after 2 completed turns |
-| Bomb visibility | Both players see it during the planting turn; then only the owner |
-| Banner | Field on 3 AP (roots the Banner), off 1 AP; radius 3; two ghosts with one entry charge each until the Banner's next turn starts; both ghosts also attack at the Banner's turn end |
-| Ghost hit | 1 damage, 30% Frighten chance: −1 starting AP on the target's next own turn; does not stack |
-| End | Last player with a surviving unit wins; simultaneous elimination is a draw |
+| Area | v2 (new sessions) | v1 (replay only) |
+| --- | --- | --- |
+| Board | 14×14 open field, orthogonal steps, Manhattan ranges; units block movement, bombs do not | same |
+| Rosters | 1–3 units per player, any mix; locked order; first player drawn 50/50 once and recorded | same |
+| Turn | 5 AP; one step costs 1 AP; End Turn keeps unused AP unspent. **The match's first unit turn has 3 AP** | 5 AP on every turn |
+| Knight | Starts with **0** shields, max **3**; first step each own turn is free; attack 1 AP, range 1, 1 damage, **at most 2 attacks per own turn** (the count resets at turn start); **+1 shield at own turn end if it made no attack that turn** | starts with 1 shield, max 5; no attack cap; +1 shield if it took no damage |
+| Bomber | Plant **2 AP**, range 2; throw 3 AP, range **3**. Throw: **2** to the target cell, 1 within radius 1. Planted bomb: 2 at center, 1 within radius 1, on entry or when its fuse ends after **3** completed unit turns (placement turn excluded) | plant 3 AP; throw range 2, 1 damage; fuse 2 |
+| Bomb center hit | A Knight on the center cell (planted center or thrown target) **loses all shields before damage**; splash is absorbed by shields as before | shields absorb |
+| Bomb visibility | Both players see it during the planting turn; then only the owner | same |
+| Banner | Field on 3 AP (roots the Banner), off **0 AP**; radius **2**; two ghosts with one entry charge each until the Banner's next turn starts; both ghosts also attack at the Banner's turn end | off 1 AP; radius 3 |
+| Ghost hit | 1 damage, **40%** Frighten chance: −1 starting AP on the target's next own turn; does not stack | 30% |
+| Sudden death | From global unit turn 60 (the session's `turn` counter), every Banner field radius shrinks by 1 at each round start (every 2 unit turns, minimum 1; event `sudden_death`). If no unit takes damage for 5 rounds (10 unit turns, counted from turn 59 at the earliest), the game ends on total remaining health; equal totals are a draw | none |
+| End | Last player with a surviving unit wins; simultaneous elimination is a draw | same |
 
-Turn end resolves Banner attacks, expiring bombs, Knight recovery, status expiry, then the outcome, and snapshots before the next start.
+Turn end resolves Banner attacks, expiring bombs, Knight recovery, status expiry, then the outcome (including the sudden-death health count), and snapshots before the next start.
+
+### Balance calibration
+
+The v2 numbers come from the owner's rulings plus seeded self-play calibration: deterministic top-plan policy, every equal-size mix (82 pairings over 1v1, 2v2 and 3v3), 40 games per pairing (2 initiative orders × 2 seats × 10 seeds), 300-turn limit. Calibration changed four numbers, one per kept iteration: throw damage 1→2, first-turn AP 4→3, Knight start shield 1→0, field radius 3→2.
+
+| Measure | v1 | v2 |
+| --- | --- | --- |
+| Mirror first-player win (all sizes) | 70% | 60% |
+| Cross-mix pairings won >65% (of 63) | 58 | 31 |
+| Every unit type in a top-3 roster of each size | yes, Knight-heavy | yes |
+| Stalled at 300 turns (of 3280) | 103 | 0 |
+| Median length (unit turns) | 19 | 22 |
+
+Two targets are not met: mirror first-player 45–55% and no mix above 65%. Spawn cells are fixed and mirrored and the policy is deterministic, so Frighten rolls are the only randomness, results cluster at 0/25/50/75/100%, and a 1v1 mirror always goes to the unit that strikes first.
 
 ## Movement and AP spending in the client
 
@@ -41,9 +57,21 @@ Turn end resolves Banner attacks, expiring bombs, Knight recovery, status expiry
 - **Every AP spend** (path, attack, plant, throw, field on/off) opens a confirm card with its cost and the AP left. Only **Confirm** sends. **End turn** is not an AP spend and sends directly.
 - The P1/P2 switch changes only what this client shows.
 
+A third Knight attack is rejected with `attack_limit` and spends nothing. The client disables **Attack** with that reason, and the planner never proposes a third attack.
+
 ## Auto pilot
 
-Each roster row has its own **Auto pilot** switch, off by default, bound to the unit ID. Auto pilot runs only while the existing Assistant setting is on and its phase is `ready` (`AutopilotAvailability::from_assistant`). Otherwise the switches are disabled with the reason and an **Open Settings** action, and Auto pilot units play manually. The companion plans from the unit's own belief state (hidden bombs removed, no RNG). This release runs the top deterministic plan and records it as `fallback`; model selection through the Inbox model owner is not wired yet.
+Each roster row has its own **Auto pilot** switch, off by default, bound to the unit ID. Auto pilot runs only while the existing Assistant setting is on and its phase is `ready` (`AutopilotAvailability::from_assistant`). Otherwise the switches are disabled with the reason and an **Open Settings** action, and Auto pilot units play manually.
+
+On an Auto pilot turn the companion:
+
+1. Builds the deterministic shortlist (up to 6 plans) from the unit's own belief state (opponent-hidden bombs removed, no RNG).
+2. Builds a BBK-only prompt from the same view (`bbk::autopilot::prompt`): the unit, the public board by role, its team's bombs and the numbered plans. Other units' plans and hidden state never enter it.
+3. Sends an isolated `choose` command to the one admitted Inbox model owner (`QaWorkerSupervisor::choose`). The worker scores one token per plan number in a single forward pass and returns a label; it never generates free text.
+4. Turns the label into `{"v":1,"decision":"D<revision>_<epoch>","choice":"C<n>"}` and validates it against the issued shortlist. The plan runs as `autopilot`.
+5. Falls back to the top plan, recorded as `fallback`, when the worker is busy with an Inbox turn (BBK never waits for Inbox), the choice is not negotiated, the reply is malformed or out of range, or 1.5 s pass.
+
+The worker negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `choice: true` in its two-pass ready reply, so older packs never receive it.
 
 ## Service and storage
 
@@ -52,11 +80,16 @@ Each roster row has its own **Auto pilot** switch, off by default, bound to the 
 - Views are projected before serialization. They never carry the RNG checkpoint, the hash, or an opponent's hidden bomb. Sessions are scoped to the registered workstation.
 - BBK tables sit outside the OSINT memory graph and its retention policies.
 
+## Timeline frames
+
+The timeline shows each turn's end snapshot and an **event n of m** label. Stepping events derives intermediate frames from the previous turn's end snapshot plus this turn's recorded events (`SessionView::apply_recorded`); it applies recorded outcomes only and never runs rules or draws randomness.
+
 ## Tests
 
-- `argos-osint-core` lib: `bbk::tests` (rules, timing, visibility, replay, planner determinism) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging).
+- `argos-osint-core` lib: `bbk::tests` (rules, timing, visibility, replay, planner determinism, v2 rulings: attack cap, shield strip, recovery, ranges, costs, first-turn AP, sudden-death shrink and health count, v1 replay unchanged) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging).
 - `fleetworks-contracts` lib: `bbk::tests`, `ipc::tests::bbk_operations_round_trip_through_typed_routes`.
 - `argos-osint-api` lib: `context_boundary::tests::apps_routes_require_registered_context_and_never_fall_back_to_global_read`.
-- `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, Auto pilot fallback, health-gated listing, headless Runtime scenes at 1280×800 and 640×480).
+- `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, attack cap, Auto pilot fallback, health-gated listing, timeline frames, headless Runtime scenes at 1280×800 and 640×480).
+- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*` (validated choice and fallback).
 - `services/api-host/tests/http_ipc_parity.rs`: BBK over IPC, 404 over Distributed HTTP.
 - Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`.

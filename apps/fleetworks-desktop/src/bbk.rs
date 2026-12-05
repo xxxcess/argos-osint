@@ -158,6 +158,26 @@ impl Timeline {
         });
     }
 
+    /// The board to show: the turn's end snapshot, or, while stepping events, the previous
+    /// turn's end with this turn's recorded events applied up to the selected one.
+    #[must_use]
+    pub(crate) fn frame(&self) -> Option<SessionView> {
+        let current = self.current()?;
+        let (Some(event), Some(previous)) = (
+            self.event,
+            self.selected
+                .checked_sub(1)
+                .and_then(|index| self.turns.get(index)),
+        ) else {
+            return Some(current.end.clone());
+        };
+        let mut frame = previous.end.clone();
+        for record in current.events.iter().take(event + 1) {
+            frame.apply_recorded(&record.kind);
+        }
+        Some(frame)
+    }
+
     #[must_use]
     pub(crate) fn at_end(&self) -> bool {
         self.selected + 1 >= self.turns.len() && self.next_after_turn.is_none()
@@ -251,12 +271,17 @@ pub(crate) fn spend_for(
     target: Option<Cell>,
     rules: &Ruleset,
 ) -> Option<PendingSpend> {
+    // Costs and ranges follow the session's own ruleset version.
+    let rules = Ruleset::for_version(view.ruleset_version).unwrap_or(rules);
     let cost = rules.action_cost(kind)?;
     if unit.ap < cost {
         return None;
     }
     let (command, summary) = match kind {
         ActionKind::Attack => {
+            if attacks_left(view, unit) == 0 {
+                return None;
+            }
             let enemy = view
                 .occupant(target?)
                 .filter(|other| other.team != unit.team)?;
@@ -287,7 +312,7 @@ pub(crate) fn spend_for(
             let cell = target?;
             if cell == unit.cell
                 || view.occupant(cell).is_none()
-                || unit.cell.distance(cell) > rules.bomber_range
+                || unit.cell.distance(cell) > rules.bomber_throw_range
             {
                 return None;
             }
@@ -308,6 +333,20 @@ pub(crate) fn spend_for(
         ap_left: unit.ap - cost,
         summary,
     })
+}
+
+/// The ruleset the session was created with (v1 sessions keep v1 costs and ranges).
+#[must_use]
+pub(crate) fn rules_of(view: &SessionView) -> &'static Ruleset {
+    Ruleset::for_version(view.ruleset_version).unwrap_or(Ruleset::current())
+}
+
+/// Knight attacks left this turn under the session's own ruleset version.
+#[must_use]
+pub(crate) fn attacks_left(view: &SessionView, unit: &UnitView) -> u8 {
+    rules_of(view)
+        .knight_max_attacks
+        .saturating_sub(unit.attacks)
 }
 
 /// Confirm card for a traced path. `None` for an empty path.
@@ -654,7 +693,7 @@ impl State {
         if unit.cell != cell {
             return;
         }
-        self.bbk.trace = Trace::start(view, &unit.id, Ruleset::current());
+        self.bbk.trace = Trace::start(view, &unit.id, rules_of(view));
         self.bbk.trace_stop = self.bbk.trace.as_ref().and_then(|trace| trace.stop);
         self.bbk.dragging = self.bbk.trace.is_some();
     }
@@ -692,15 +731,18 @@ impl State {
         if self.bbk.pending.is_some() {
             return;
         }
-        let rules = Ruleset::current();
         let (Some(view), Some(unit)) = (self.bbk.view.as_ref(), self.bbk.manual_unit()) else {
             return;
         };
         match self.bbk.mode {
-            BoardMode::Target(kind) => match spend_for(view, unit, kind, Some(cell), rules) {
-                Some(spend) => self.bbk.pending = Some(spend),
-                None => self.bbk.notice = Some(format!("{} cannot target {cell}", kind.title())),
-            },
+            BoardMode::Target(kind) => {
+                match spend_for(view, unit, kind, Some(cell), rules_of(view)) {
+                    Some(spend) => self.bbk.pending = Some(spend),
+                    None => {
+                        self.bbk.notice = Some(format!("{} cannot target {cell}", kind.title()))
+                    }
+                }
+            }
             BoardMode::Move => {
                 if cell == unit.cell {
                     return;
@@ -746,7 +788,7 @@ impl State {
                     .view
                     .as_ref()
                     .zip(self.bbk.manual_unit())
-                    .and_then(|(view, unit)| Trace::start(view, &unit.id, Ruleset::current()));
+                    .and_then(|(view, unit)| Trace::start(view, &unit.id, rules_of(view)));
                 self.bbk.trace = start;
             }
             if let (Some(view), Some(trace)) = (self.bbk.view.as_ref(), self.bbk.trace.as_mut()) {
@@ -783,17 +825,24 @@ impl State {
         self.bbk.notice = None;
         self.bbk.trace = None;
         self.bbk.trace_stop = None;
-        let rules = Ruleset::current();
         let (Some(view), Some(unit)) = (self.bbk.view.as_ref(), self.bbk.manual_unit()) else {
             return;
         };
+        let rules = rules_of(view);
         let field = spend_for(view, unit, kind, None, rules);
         let (unit_ap, unit_cell) = (unit.ap, unit.cell);
+        let no_attacks_left = attacks_left(view, unit) == 0;
         match kind {
             ActionKind::FieldOn | ActionKind::FieldOff => self.bbk.pending = field,
             ActionKind::Attack | ActionKind::PlantBomb | ActionKind::ThrowBomb => {
                 let cost = rules.action_cost(kind).unwrap_or(0);
-                if unit_ap < cost {
+                if kind == ActionKind::Attack && no_attacks_left {
+                    self.bbk.notice = Some(
+                        fleetworks_contracts::bbk::RejectionCode::AttackLimit
+                            .message()
+                            .to_owned(),
+                    );
+                } else if unit_ap < cost {
                     self.bbk.notice = Some(format!("{} needs {cost} AP", kind.title()));
                 } else {
                     self.bbk.mode = BoardMode::Target(kind);
@@ -1094,9 +1143,10 @@ fn fixture_unit(
         controller,
         fright: fleetworks_contracts::bbk::Fright::None,
         free_steps: u8::from(kind == UnitKind::Knight),
+        attacks: 0,
         field: (kind == UnitKind::Banner).then(|| fleetworks_contracts::bbk::FieldView {
             active: false,
-            radius: 3,
+            radius: Ruleset::current().field_radius,
             ghosts: vec![
                 fleetworks_contracts::bbk::GhostView {
                     slot: 0,
@@ -1188,7 +1238,7 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
         session: "bbk-fixture".into(),
         name: "Game 2026-12-05 10:30".into(),
         created_at: "2026-12-05T15:30:00Z".into(),
-        ruleset_version: 1,
+        ruleset_version: 2,
         revision: 21,
         turn: 6,
         status: SessionStatus::Active,
@@ -1373,6 +1423,7 @@ mod tests {
             controller,
             fright: Fright::None,
             free_steps: u8::from(kind == UnitKind::Knight),
+            attacks: 0,
             field: (kind == UnitKind::Banner).then(|| FieldView {
                 active: false,
                 radius: 3,
@@ -1387,7 +1438,7 @@ mod tests {
             session: "bbk-fixture".into(),
             name: "Fixture".into(),
             created_at: "2026-12-05T10:00:00Z".into(),
-            ruleset_version: 1,
+            ruleset_version: 2,
             revision: 7,
             turn: 3,
             status: SessionStatus::Active,
@@ -1486,6 +1537,31 @@ mod tests {
     }
 
     #[test]
+    fn attack_is_refused_with_a_reason_after_the_knights_second_attack() {
+        let mut view = fixture_view(Controller::Manual, false);
+        view.ruleset_version = 2;
+        view.units[2].cell = Cell::new(5, 9);
+        view.units[0].attacks = 2;
+        let mut state = game_state(view);
+        state.bbk_choose_action(ActionKind::Attack);
+        assert_eq!(state.bbk.mode, BoardMode::Move);
+        assert!(state
+            .bbk
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("attacks")));
+        assert!(state.bbk.pending.is_none());
+        let view = state.bbk.view.clone().unwrap();
+        assert_eq!(attacks_left(&view, &view.units[0]), 0);
+        let mut v1 = view.clone();
+        v1.ruleset_version = 1;
+        assert!(
+            attacks_left(&v1, &v1.units[0]) > 0,
+            "v1 sessions keep no cap"
+        );
+    }
+
+    #[test]
     fn field_toggle_and_bomb_targets_open_confirm_cards() {
         let mut view = fixture_view(Controller::Manual, false);
         view.active_unit = Some("P1-B1".into());
@@ -1499,7 +1575,11 @@ mod tests {
                 cell: Cell::new(8, 10)
             }]
         );
-        assert_eq!((pending.ap_cost, pending.ap_left), (3, 2));
+        assert_eq!(
+            (pending.ap_cost, pending.ap_left),
+            (2, 3),
+            "ruleset v2 plant costs 2 AP"
+        );
         state.bbk_cancel_spend();
         state.bbk_choose_action(ActionKind::PlantBomb);
         state.bbk_board_click(Cell::new(8, 7));
@@ -1685,5 +1765,62 @@ mod tests {
         assert_eq!(timeline.selected, 0);
         timeline.step_event(1);
         assert_eq!(timeline.event, None, "no events to step");
+    }
+
+    #[test]
+    fn timeline_event_frames_derive_from_the_previous_snapshot_and_recorded_events() {
+        let start = fixture_view(Controller::Manual, false);
+        let mut end = start.clone();
+        end.units[0].cell = Cell::new(5, 8);
+        let moved = |seq, to| EventRecord {
+            seq,
+            parent: None,
+            turn: 1,
+            revision: 8,
+            kind: fleetworks_contracts::bbk::EventKind::Moved {
+                unit: "P1-K1".into(),
+                from: Cell::new(5, 10),
+                to,
+                free_step: false,
+            },
+        };
+        let record = |turn, end: SessionView, events| TurnRecord {
+            turn,
+            unit: Some("P1-K1".into()),
+            controller: Controller::Manual,
+            source: fleetworks_contracts::bbk::DecisionSource::Manual,
+            end,
+            events,
+        };
+        let mut timeline = Timeline {
+            turns: vec![
+                record(0, start.clone(), Vec::new()),
+                record(
+                    1,
+                    end.clone(),
+                    vec![moved(1, Cell::new(5, 9)), moved(2, Cell::new(5, 8))],
+                ),
+            ],
+            selected: 1,
+            ..Timeline::default()
+        };
+        assert_eq!(
+            timeline.frame().unwrap(),
+            end,
+            "no event selected: the end snapshot"
+        );
+        timeline.step_event(1);
+        let first = timeline.frame().unwrap();
+        assert_eq!(
+            first.units[0].cell,
+            Cell::new(5, 9),
+            "first event on the start frame"
+        );
+        timeline.step_event(1);
+        assert_eq!(timeline.frame().unwrap().units[0].cell, Cell::new(5, 8));
+        assert_eq!(
+            timeline.turns[0].end, start,
+            "playback never mutates recorded turns"
+        );
     }
 }

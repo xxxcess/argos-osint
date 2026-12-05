@@ -73,6 +73,7 @@ use protocol::QA_MODEL_REVISION;
 use protocol::QA_MODEL_TARGET_ENV;
 use protocol::QA_RESPONSE_PLAN_ENV;
 use protocol::QA_STREAMING_ENV;
+use protocol::QA_CHOICE_ENV;
 use protocol::QA_TWO_PASS_ENV;
 use protocol::QA_WORKER_PROTOCOL;
 
@@ -695,6 +696,7 @@ enum GeneralSupport {
     TwoPass {
         position_tokens: u16,
         model_position_budgets: bool,
+        choice: bool,
     },
 }
 
@@ -713,12 +715,14 @@ fn ready(
             GeneralSupport::TwoPass {
                 position_tokens,
                 model_position_budgets,
+                choice,
             } => {
                 return QaWorkerReply::ReadyWithTwoPass {
                     protocol: QA_WORKER_PROTOCOL,
                     model_revision,
                     position_tokens,
                     model_position_budgets,
+                    choice,
                 }
             }
             GeneralSupport::JobLogs => {
@@ -845,12 +849,14 @@ pub(crate) fn run(
         && env::var_os(QA_TWO_PASS_ENV).as_deref() == Some("1".as_ref());
     let model_position_budgets =
         two_pass && env::var_os(QA_MODEL_POSITION_BUDGETS_ENV).as_deref() == Some("1".as_ref());
+    let choice = two_pass && env::var_os(QA_CHOICE_ENV).as_deref() == Some("1".as_ref());
     let general_support = if two_pass {
         GeneralSupport::TwoPass {
             position_tokens: target
                 .position_tokens()
                 .ok_or_else(|| anyhow!("QA model does not support both inference passes"))?,
             model_position_budgets,
+            choice,
         }
     } else if job_log_context {
         GeneralSupport::JobLogs
@@ -976,6 +982,28 @@ pub(crate) fn run(
                     if !stopping.load(Ordering::Acquire) {
                         answer(extractive, request, report_context, &mut output, &stopping)?;
                     }
+                }
+            }
+            QaWorkerCommand::Choose { request } => {
+                ensure!(choice, "QA choice support was not negotiated");
+                request.validate()?;
+                let ResidentModel::Dialogue(generator) = &model else {
+                    return Err(anyhow!("QA choice requires a resident generator"));
+                };
+                let selected = dialogue::choose(generator, target, &request, &stopping)?;
+                if !stopping.load(Ordering::Acquire) {
+                    let (choice, input_tokens) = match selected {
+                        Some((index, tokens)) => (request.options.get(index).cloned(), tokens),
+                        None => (None, 0),
+                    };
+                    send(
+                        QaWorkerReply::Choice {
+                            request_id: request.request_id,
+                            choice,
+                            input_tokens,
+                        },
+                        None,
+                    )?;
                 }
             }
             QaWorkerCommand::Shutdown => return Ok(()),

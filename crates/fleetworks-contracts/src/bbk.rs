@@ -71,6 +71,8 @@ pub struct Ruleset {
     pub max_units: u8,
     pub start_health: u8,
     pub turn_ap: u8,
+    /// AP of the very first unit turn of a match (global turn 1).
+    pub first_turn_ap: u8,
     pub move_cost: u8,
     pub knight_free_steps: u8,
     pub knight_start_shield: u8,
@@ -78,9 +80,19 @@ pub struct Ruleset {
     pub knight_attack_cost: u8,
     pub knight_attack_range: u8,
     pub knight_attack_damage: u8,
+    /// Knight attacks allowed per own turn; `u8::MAX` means no cap (ruleset v1).
+    pub knight_max_attacks: u8,
     pub bomber_plant_cost: u8,
     pub bomber_throw_cost: u8,
+    /// Plant range.
     pub bomber_range: u8,
+    pub bomber_throw_range: u8,
+    /// A bomb's center hit (planted center or thrown target) removes all Knight shields first.
+    pub bomb_center_strips_shield: bool,
+    /// Knight shield recovery requires that it took no damage that turn (v1 rule).
+    pub knight_recovery_requires_no_damage: bool,
+    /// Knight shield recovery requires that it made no attack that turn (v2 rule).
+    pub knight_recovery_requires_no_attack: bool,
     pub throw_damage: u8,
     pub throw_splash_damage: u8,
     pub throw_splash_radius: u8,
@@ -96,16 +108,23 @@ pub struct Ruleset {
     pub ghost_damage: u8,
     pub frighten_percent: u8,
     pub frighten_ap_loss: u8,
+    /// Global unit turn from which sudden death applies; 0 disables it.
+    pub sudden_death_turn: u32,
+    /// In sudden death, a match with no damage for this many rounds (2 unit turns each)
+    /// ends by total remaining health; equal totals are a draw.
+    pub sudden_death_quiet_rounds: u8,
     pub planner: PlannerLimits,
 }
 
-/// Version 1: the confirmed mechanics plus the proposed v1 defaults.
+/// Version 1: the confirmed mechanics plus the proposed v1 defaults. Kept for replaying
+/// sessions recorded under it.
 pub const RULESET_V1: Ruleset = Ruleset {
     version: 1,
     board_size: 14,
     max_units: 3,
     start_health: 5,
     turn_ap: 5,
+    first_turn_ap: 5,
     move_cost: 1,
     knight_free_steps: 1,
     knight_start_shield: 1,
@@ -113,9 +132,14 @@ pub const RULESET_V1: Ruleset = Ruleset {
     knight_attack_cost: 1,
     knight_attack_range: 1,
     knight_attack_damage: 1,
+    knight_max_attacks: u8::MAX,
     bomber_plant_cost: 3,
     bomber_throw_cost: 3,
     bomber_range: 2,
+    bomber_throw_range: 2,
+    bomb_center_strips_shield: false,
+    knight_recovery_requires_no_damage: true,
+    knight_recovery_requires_no_attack: false,
     throw_damage: 1,
     throw_splash_damage: 1,
     throw_splash_radius: 1,
@@ -130,6 +154,8 @@ pub const RULESET_V1: Ruleset = Ruleset {
     ghost_damage: 1,
     frighten_percent: 30,
     frighten_ap_loss: 1,
+    sudden_death_turn: 0,
+    sudden_death_quiet_rounds: 0,
     planner: PlannerLimits {
         beam_width: 12,
         max_expansions: 2048,
@@ -138,17 +164,48 @@ pub const RULESET_V1: Ruleset = Ruleset {
     },
 };
 
+/// Version 2 (owner balance rulings, 2026-12-05, then calibrated by seeded self-play;
+/// see docs/wiki/code/bbk.md): at most 2 Knight attacks per own turn; bomb center hits
+/// strip Knight shields; Knight recovery needs only that it made no attack; Knight max
+/// shield 3; fuse 3 turns; throw range 3; plant 2 AP; Frighten 40%; field off free; the
+/// match's first unit turn has reduced AP; sudden death from global turn 60. Calibrated:
+/// first-turn AP 3, throw damage 2, Knight start shield 0, field radius 2.
+pub const RULESET_V2: Ruleset = Ruleset {
+    version: 2,
+    knight_max_attacks: 2,
+    knight_max_shield: 3,
+    bomber_plant_cost: 2,
+    bomber_throw_range: 3,
+    bomb_fuse_turns: 3,
+    bomb_center_strips_shield: true,
+    knight_recovery_requires_no_damage: false,
+    knight_recovery_requires_no_attack: true,
+    frighten_percent: 40,
+    field_off_cost: 0,
+    first_turn_ap: 3,
+    throw_damage: 2,
+    knight_start_shield: 0,
+    field_radius: 2,
+    sudden_death_turn: 60,
+    sudden_death_quiet_rounds: 5,
+    ..RULESET_V1
+};
+
 impl Ruleset {
     /// The ruleset new sessions use.
     #[must_use]
     pub fn current() -> &'static Self {
-        &RULESET_V1
+        &RULESET_V2
     }
 
     /// The ruleset a recorded session was created with.
     #[must_use]
     pub fn for_version(version: u16) -> Option<&'static Self> {
-        (version == RULESET_V1.version).then_some(&RULESET_V1)
+        match version {
+            1 => Some(&RULESET_V1),
+            2 => Some(&RULESET_V2),
+            _ => None,
+        }
     }
 
     /// AP an action costs, or `None` for an action that is not an AP spend.
@@ -478,7 +535,7 @@ impl ActionKind {
         }
     }
 
-    /// Whether this action spends AP and therefore needs a confirm step.
+    /// Whether this action is a board action that needs a confirm step (all but End Turn).
     #[must_use]
     pub fn spends_ap(self) -> bool {
         self != Self::EndTurn
@@ -653,6 +710,9 @@ pub struct UnitView {
     pub fright: Fright,
     /// Knight free steps left this turn.
     pub free_steps: u8,
+    /// Knight attacks used this own turn.
+    #[serde(default)]
+    pub attacks: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<FieldView>,
 }
@@ -757,6 +817,139 @@ impl SessionView {
             .find(|unit| unit.alive && unit.cell == cell)
     }
 
+    /// Advance a replay frame by one recorded event (timeline only).
+    ///
+    /// This applies recorded outcomes to the board the viewer already saw; it computes no
+    /// randomness and no rules. Bombs appear only when their planting was public, which it
+    /// always is during the planting turn.
+    pub fn apply_recorded(&mut self, kind: &EventKind) {
+        match kind {
+            EventKind::TurnStarted {
+                unit: id,
+                ap,
+                frightened,
+            } => {
+                self.active_unit = Some(id.clone());
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.ap = *ap;
+                    if *frightened {
+                        unit.fright = Fright::Active;
+                    }
+                }
+            }
+            EventKind::Action {
+                unit: id, ap_left, ..
+            } => {
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.ap = *ap_left;
+                }
+            }
+            EventKind::Moved { unit: id, to, .. } => {
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.cell = *to;
+                }
+            }
+            EventKind::BombPlanted {
+                unit: id,
+                bomb,
+                cell,
+            } => {
+                let team = self.unit(id).map(|unit| unit.team);
+                if let Some(team) = team {
+                    if !self.bombs.iter().any(|known| &known.id == bomb) {
+                        self.bombs.push(BombView {
+                            id: bomb.clone(),
+                            team,
+                            cell: *cell,
+                            fuse_ends_turn: self.turn,
+                            public: true,
+                        });
+                    }
+                }
+            }
+            EventKind::Explosion {
+                bomb: Some(bomb), ..
+            } => {
+                self.bombs.retain(|known| &known.id != bomb);
+            }
+            EventKind::Damage {
+                target,
+                health,
+                shield,
+                ..
+            } => {
+                if let Some(unit) = unit_mut(&mut self.units, target) {
+                    unit.health = *health;
+                    unit.shield = *shield;
+                }
+            }
+            EventKind::UnitDefeated { unit: id } => {
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.alive = false;
+                    if let Some(field) = unit.field.as_mut() {
+                        field.active = false;
+                    }
+                }
+            }
+            EventKind::FieldChanged { unit: id, active } => {
+                if let Some(field) =
+                    unit_mut(&mut self.units, id).and_then(|unit| unit.field.as_mut())
+                {
+                    field.active = *active;
+                }
+            }
+            EventKind::GhostAttack {
+                banner,
+                ghost,
+                trigger: GhostTrigger::Entry,
+                ..
+            } => {
+                if let Some(slot) = unit_mut(&mut self.units, banner)
+                    .and_then(|unit| unit.field.as_mut())
+                    .and_then(|field| field.ghosts.iter_mut().find(|slot| slot.slot == *ghost))
+                {
+                    slot.ready = false;
+                }
+            }
+            EventKind::FrightenRoll {
+                target,
+                success: true,
+                ..
+            } => {
+                if let Some(unit) = unit_mut(&mut self.units, target) {
+                    unit.fright = match unit.fright {
+                        Fright::Active | Fright::ActiveAndPending => Fright::ActiveAndPending,
+                        _ => Fright::Pending,
+                    };
+                }
+            }
+            EventKind::ShieldRecovered { unit: id, shield } => {
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.shield = *shield;
+                }
+            }
+            EventKind::FrightExpired { unit: id } => {
+                if let Some(unit) = unit_mut(&mut self.units, id) {
+                    unit.fright = match unit.fright {
+                        Fright::ActiveAndPending => Fright::Pending,
+                        _ => Fright::None,
+                    };
+                }
+            }
+            EventKind::SuddenDeath { field_radius } => {
+                for field in self.units.iter_mut().filter_map(|unit| unit.field.as_mut()) {
+                    field.radius = *field_radius;
+                }
+            }
+            EventKind::GameOver { outcome } => {
+                self.outcome = Some(*outcome);
+                self.status = SessionStatus::Finished;
+                self.active_unit = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Whether the active unit is controlled by Auto pilot right now.
     #[must_use]
     pub fn autopilot_turn(&self) -> bool {
@@ -766,6 +959,10 @@ impl SessionView {
                 .active()
                 .is_some_and(|unit| unit.controller == Controller::Autopilot)
     }
+}
+
+fn unit_mut<'a>(units: &'a mut [UnitView], id: &str) -> Option<&'a mut UnitView> {
+    units.iter_mut().find(|unit| unit.id == id)
 }
 
 /// Why an explosion happened.
@@ -865,6 +1062,10 @@ pub enum EventKind {
     Resumed {
         controller_epoch: u64,
     },
+    /// Sudden death: every Banner field shrinks to this radius.
+    SuddenDeath {
+        field_radius: u8,
+    },
     ControllerChanged {
         unit: String,
         controller: Controller,
@@ -889,6 +1090,7 @@ pub struct EventRecord {
 pub enum RejectionCode {
     StaleRevision,
     StaleController,
+    AttackLimit,
     NotActiveUnit,
     NotYourController,
     Paused,
@@ -914,6 +1116,7 @@ impl RejectionCode {
         match self {
             Self::StaleRevision => "The game moved on. Showing the latest board",
             Self::StaleController => "Controls changed. Showing the latest board",
+            Self::AttackLimit => "This Knight has used its attacks for this turn",
             Self::NotActiveUnit => "It is another unit's turn",
             Self::NotYourController => "This unit is on Auto pilot",
             Self::Paused => "The game is paused",
@@ -1266,6 +1469,7 @@ mod tests {
             controller: Controller::Manual,
             fright: Fright::None,
             free_steps: if kind == UnitKind::Knight { 1 } else { 0 },
+            attacks: 0,
             field: (kind == UnitKind::Banner).then(|| FieldView {
                 active: false,
                 radius: 3,
@@ -1366,6 +1570,37 @@ mod tests {
         assert_eq!(end, Command::EndTurn);
         assert!(!ActionKind::EndTurn.spends_ap());
         assert!(ActionKind::FieldOff.spends_ap());
+    }
+
+    #[test]
+    fn replay_frames_apply_recorded_outcomes_without_rules_or_randomness() {
+        let mut frame = view(vec![
+            unit("P1-K1", Team::P1, UnitKind::Knight, Cell::new(5, 5), 5),
+            unit("P2-B1", Team::P2, UnitKind::Bomber, Cell::new(5, 7), 5),
+        ]);
+        frame.apply_recorded(&EventKind::Moved {
+            unit: "P1-K1".into(),
+            from: Cell::new(5, 5),
+            to: Cell::new(5, 6),
+            free_step: true,
+        });
+        frame.apply_recorded(&EventKind::Damage {
+            target: "P2-B1".into(),
+            shield_loss: 0,
+            health_loss: 5,
+            health: 0,
+            shield: 0,
+        });
+        frame.apply_recorded(&EventKind::UnitDefeated {
+            unit: "P2-B1".into(),
+        });
+        frame.apply_recorded(&EventKind::GameOver {
+            outcome: Outcome::Winner { team: Team::P1 },
+        });
+        assert_eq!(frame.unit("P1-K1").unwrap().cell, Cell::new(5, 6));
+        assert!(!frame.unit("P2-B1").unwrap().alive);
+        assert_eq!(frame.status, SessionStatus::Finished);
+        assert!(frame.active_unit.is_none());
     }
 
     #[test]

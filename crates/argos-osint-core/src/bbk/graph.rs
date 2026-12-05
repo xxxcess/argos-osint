@@ -144,7 +144,7 @@ pub fn relations(state: &GameState, rules: &Ruleset) -> Vec<Relation> {
             }
             if enemy && unit.kind == UnitKind::Banner && unit.field_active {
                 let distance = unit.cell.distance(other.cell);
-                if distance <= rules.field_radius {
+                if distance <= state.field_radius(rules) {
                     out.push(Relation {
                         kind: "inside_field",
                         from: other.id.clone(),

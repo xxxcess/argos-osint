@@ -614,9 +614,12 @@ mod embedded {
                 .worker_config
                 .take()
                 .ok_or_else(|| anyhow!("local worker configuration already consumed"))?;
-            let model =
+            let model = Arc::new(
                 crate::qa_worker::QaWorkerSupervisor::embedded_for_state(self.state_root.clone())
-                    .with_model_admission(Arc::clone(&self.model_admission));
+                    .with_model_admission(Arc::clone(&self.model_admission)),
+            );
+            // BBK Auto pilot shares this one admitted model owner (isolated choice only).
+            self.bbk.attach_model(Arc::clone(&model));
             let remeasure = self
                 .degraded_startup
                 .take()

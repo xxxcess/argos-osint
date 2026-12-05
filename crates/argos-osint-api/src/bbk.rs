@@ -8,13 +8,16 @@
 //! the Assistant reports ready, and Auto pilot units play manually otherwise.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::BuildHasher;
 use std::hash::Hasher;
+use std::pin::Pin;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use argos_osint_core::bbk::autopilot::Decision;
 use argos_osint_core::bbk::perspective;
 use argos_osint_core::bbk::planner;
 use argos_osint_core::bbk::rules::Actor;
@@ -53,6 +56,7 @@ use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
+use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -64,6 +68,21 @@ const PHASE_UNAVAILABLE: u8 = 2;
 
 /// Maximum plan selections per Auto pilot turn: one, plus one after a material interruption.
 const MAX_SELECTIONS: usize = 2;
+/// Upper bound on one model choice, including waiting for the shared worker.
+const CHOICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Future returned by a [`PlanChooser`].
+pub type ChoiceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+
+/// The shared admitted model, seen only through an isolated constrained choice.
+///
+/// The Embedded companion implements this over the Inbox model owner. It returns the
+/// selected option label, `None` when the model could not score the options, or an
+/// error when the worker is unavailable or busy.
+pub trait PlanChooser: Send + Sync + 'static {
+    fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_>;
+}
 
 fn not_found() -> ApiError {
     ApiError(StatusCode::NOT_FOUND, "BBK game not found")
@@ -93,6 +112,7 @@ struct Inner {
     // shortcut: one lock per session ever opened, kept for the process lifetime; prune
     // finished sessions if a workstation ever keeps thousands of games.
     sessions: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    chooser: std::sync::RwLock<Option<Arc<dyn PlanChooser>>>,
 }
 
 impl BbkService {
@@ -104,6 +124,7 @@ impl BbkService {
                 repo,
                 phase: AtomicU8::new(PHASE_STARTING),
                 sessions: std::sync::Mutex::new(HashMap::new()),
+                chooser: std::sync::RwLock::new(None),
             }),
         }
     }
@@ -129,8 +150,76 @@ impl BbkService {
     /// Stop accepting work (companion shutdown). Committed sessions stay authoritative.
     pub fn stop(&self) {
         self.inner.phase.store(PHASE_UNAVAILABLE, Ordering::Release);
+        self.set_chooser(None);
     }
 
+    /// Attach (or detach) the shared model used for Auto pilot choices.
+    pub fn set_chooser(&self, chooser: Option<Arc<dyn PlanChooser>>) {
+        *self
+            .inner
+            .chooser
+            .write()
+            .expect("BBK chooser lock is never poisoned") = chooser;
+    }
+
+    fn chooser(&self) -> Option<Arc<dyn PlanChooser>> {
+        self.inner
+            .chooser
+            .read()
+            .expect("BBK chooser lock is never poisoned")
+            .clone()
+    }
+
+    async fn select(&self, state: &GameState, plans: &[planner::Plan]) -> (usize, DecisionSource) {
+        select_plan(self.chooser(), state, plans).await
+    }
+}
+
+/// Pick a plan index: the model's validated choice, else the top plan (fallback).
+async fn select_plan(
+    chooser: Option<Arc<dyn PlanChooser>>,
+    state: &GameState,
+    plans: &[planner::Plan],
+) -> (usize, DecisionSource) {
+    let Some(chooser) = chooser.filter(|_| plans.len() >= 2) else {
+        return (0, DecisionSource::Fallback);
+    };
+    let Some(team) = state.active().map(|unit| unit.team) else {
+        return (0, DecisionSource::Fallback);
+    };
+    let belief = perspective::belief_state(state, team);
+    let rules = Ruleset::for_version(state.ruleset).unwrap_or(Ruleset::current());
+    let Some(prompt) = argos_osint_core::bbk::autopilot::prompt(&belief, rules, plans) else {
+        return (0, DecisionSource::Fallback);
+    };
+    let decision = Decision::id(state.revision, state.controller_epoch);
+    let request = QaChoiceRequest::new(
+        decision.clone(),
+        prompt,
+        argos_osint_core::bbk::autopilot::labels(plans),
+    );
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(CHOICE_TIMEOUT, chooser.choose(request)).await;
+    let chosen_ms = started.elapsed().as_millis();
+    let index = match outcome {
+        Ok(Ok(Some(label))) => {
+            Decision::from_label(&decision, &label).plan_index(&decision, plans.len())
+        }
+        _ => None,
+    };
+    tracing::info!(
+        target: "bbk",
+        chosen_ms,
+        model_choice = index.is_some(),
+        "Auto pilot choice"
+    );
+    match index {
+        Some(index) => (index, DecisionSource::Autopilot),
+        None => (0, DecisionSource::Fallback),
+    }
+}
+
+impl BbkService {
     /// Current service health.
     #[must_use]
     pub fn phase(&self) -> AppPhase {
@@ -432,23 +521,30 @@ impl BbkService {
             return Ok(rejected(&record, request.perspective, code, autopilot));
         }
         let unit = state.active_unit.clone().expect("checked active unit");
-        let run = Run {
+        let mut run = Run {
             service: self,
             owner,
             session: &request.session,
             batch: &request.request_id,
             unit: &unit,
             epoch: request.controller_epoch,
-            // No model choice is wired: the top deterministic plan runs, labelled fallback.
             source: DecisionSource::Fallback,
         };
         let mut current = state.clone();
         let mut total = Outcome::new(current.clone());
+        let mut sources = Vec::new();
         for selection in 0..MAX_SELECTIONS {
             let started = Instant::now();
             let plans = shortlist(&current).await?;
             let planned_ms = started.elapsed().as_millis();
-            let Some(plan) = plans.into_iter().next() else {
+            if plans.is_empty() {
+                break;
+            }
+            // The model only picks among the deterministic shortlist; anything else falls back.
+            let (index, source) = self.select(&current, &plans).await;
+            run.source = source;
+            sources.push(source);
+            let Some(plan) = plans.into_iter().nth(index) else {
                 break;
             };
             tracing::info!(
@@ -485,7 +581,15 @@ impl BbkService {
                 total.absorb(end);
             }
         }
-        total.source = DecisionSource::Fallback;
+        total.source = if !sources.is_empty()
+            && sources
+                .iter()
+                .all(|source| *source == DecisionSource::Autopilot)
+        {
+            DecisionSource::Autopilot
+        } else {
+            DecisionSource::Fallback
+        };
         Ok(total.receipt(&record.meta, request.perspective, autopilot))
     }
 
@@ -753,6 +857,87 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::session_id;
+    use super::ChoiceFuture;
+    use super::PlanChooser;
+    use fleetworks_contracts::qa_worker::QaChoiceRequest;
+
+    /// Records each request and answers with a fixed label.
+    struct Fixed(&'static str, std::sync::Mutex<Vec<QaChoiceRequest>>);
+
+    impl PlanChooser for Fixed {
+        fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            self.1.lock().unwrap().push(request);
+            let label = self.0.to_owned();
+            Box::pin(async move { Ok(Some(label)) })
+        }
+    }
+
+    struct Broken;
+
+    impl PlanChooser for Broken {
+        fn choose(&self, _request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            Box::pin(async { Err("QA worker is busy".to_owned()) })
+        }
+    }
+
+    fn board() -> argos_osint_core::bbk::GameState {
+        use fleetworks_contracts::bbk::RosterEntry;
+        use fleetworks_contracts::bbk::Ruleset;
+        use fleetworks_contracts::bbk::UnitKind;
+        argos_osint_core::bbk::GameState::new(
+            Ruleset::current(),
+            &[RosterEntry::new(UnitKind::Knight, true)],
+            &[RosterEntry::new(UnitKind::Bomber, false)],
+            5,
+        )
+        .0
+    }
+
+    #[tokio::test]
+    async fn model_choice_selects_a_shortlisted_plan_and_labels_it_autopilot() {
+        let state = board();
+        let plans = super::shortlist(&state).await.unwrap();
+        assert!(plans.len() >= 2);
+        let fixed = std::sync::Arc::new(Fixed("2", std::sync::Mutex::new(Vec::new())));
+        let chooser: std::sync::Arc<dyn PlanChooser> = fixed.clone();
+        let (index, source) = super::select_plan(Some(chooser), &state, &plans).await;
+        assert_eq!(
+            (index, source),
+            (1, fleetworks_contracts::bbk::DecisionSource::Autopilot)
+        );
+        let requests = fixed.1.lock().unwrap();
+        let request = &requests[0];
+        request.validate().unwrap();
+        assert_eq!(request.options.len(), plans.len());
+        assert_eq!(
+            request.request_id,
+            format!("D{}_{}", state.revision, state.controller_epoch)
+        );
+        let active = state.active().unwrap();
+        assert!(request.prompt.contains(&active.id));
+    }
+
+    #[tokio::test]
+    async fn malformed_out_of_range_or_failed_choices_fall_back_to_the_top_plan() {
+        let state = board();
+        let plans = super::shortlist(&state).await.unwrap();
+        for chooser in [
+            std::sync::Arc::new(Fixed("9", std::sync::Mutex::new(Vec::new())))
+                as std::sync::Arc<dyn PlanChooser>,
+            std::sync::Arc::new(Fixed("C2", std::sync::Mutex::new(Vec::new()))),
+            std::sync::Arc::new(Broken),
+        ] {
+            assert_eq!(
+                super::select_plan(Some(chooser), &state, &plans).await,
+                (0, fleetworks_contracts::bbk::DecisionSource::Fallback)
+            );
+        }
+        assert_eq!(
+            super::select_plan(None, &state, &plans).await,
+            (0, fleetworks_contracts::bbk::DecisionSource::Fallback),
+            "no model attached"
+        );
+    }
 
     #[test]
     fn session_ids_are_stable_per_owner_request_and_distinct_across_owners() {

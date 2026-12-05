@@ -282,6 +282,19 @@ jobs:
             --scene tools-catalog-ready-matte \
             --scene models-ready \
             --scene models-ready-matte \
+            --scene bbk-workstation-apps \
+            --scene bbk-apps \
+            --scene bbk-apps-starting \
+            --scene bbk-setup \
+            --scene bbk-game \
+            --scene bbk-trace \
+            --scene bbk-confirm \
+            --scene bbk-target \
+            --scene bbk-autopilot \
+            --scene bbk-hidden-bomb-p2 \
+            --scene bbk-ghost-entry \
+            --scene bbk-sessions \
+            --scene bbk-timeline \
             --scene brain-search-ready \
             --scene workstation-seed-action \
             --scene workstation-index-action \

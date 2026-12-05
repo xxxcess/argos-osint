@@ -31,6 +31,7 @@ use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::qa_worker::qa_frame_len;
+use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use fleetworks_contracts::qa_worker::QaInferenceProfile;
 use fleetworks_contracts::qa_worker::QaWorkerCommand;
 use fleetworks_contracts::qa_worker::QaWorkerEvent;
@@ -38,6 +39,7 @@ use fleetworks_contracts::qa_worker::QaWorkerReply;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use fleetworks_contracts::qa_worker::QaWorkerSequence;
 use fleetworks_contracts::qa_worker::QaWorkerThinking;
+use fleetworks_contracts::qa_worker::QA_CHOICE_ENV;
 use fleetworks_contracts::qa_worker::QA_CONTEXT_USAGE_ENV;
 use fleetworks_contracts::qa_worker::QA_DECODED_CLARIFICATION_ENV;
 use fleetworks_contracts::qa_worker::QA_DIALOGUE_ENV;
@@ -94,6 +96,9 @@ const MAX_PACK_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PACK_FILES: usize = 32;
 const WARM_LIMIT: Duration = Duration::from_secs(45);
 pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(25);
+/// Budget for one isolated constrained choice (one forward pass). It stays below the
+/// Inbox heartbeat timeout so a choice can never make Inbox reap a healthy worker.
+pub(crate) const CHOICE_LIMIT: Duration = Duration::from_millis(1500);
 const PING_LIMIT: Duration = Duration::from_secs(2);
 const UNLOAD_LIMIT: Duration = Duration::from_secs(3);
 const MIB: u64 = 1024 * 1024;
@@ -623,6 +628,42 @@ impl QaWorkerSupervisor {
         result
     }
 
+    /// Run one isolated constrained choice on the resident worker (BBK Auto pilot).
+    ///
+    /// It shares the single admitted worker with Inbox turns but never waits for it: when
+    /// an Inbox turn or warmup holds the session, the caller falls back at once. A missing
+    /// or unnegotiated worker also returns an error; a failure mid-frame restarts the
+    /// worker as an Inbox failure would.
+    pub(crate) async fn choose(&self, request: QaChoiceRequest) -> Result<Option<String>> {
+        request.validate()?;
+        let deadline = tokio::time::Instant::now() + CHOICE_LIMIT;
+        let mut slot = self
+            .session
+            .try_lock()
+            .map_err(|_| anyhow!("QA worker is busy"))?;
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready && session.choice)
+            .ok_or_else(|| anyhow!("QA choice is unavailable"))?;
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        session.lifecycle = WorkerLifecycle::Busy;
+        let result = tokio::select! {
+            biased;
+            error = guard_resident(child_pid, resident_limit) => Err(error),
+            result = timeout_at(deadline, session.choose(&request)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow!("QA choice exceeded its budget")),
+            },
+        };
+        if result.is_ok() {
+            session.lifecycle = WorkerLifecycle::Ready;
+        } else {
+            let _ = stop_worker(&mut slot).await;
+        }
+        result
+    }
+
     pub(crate) async fn check_ready(&self) -> Result<()> {
         let mut slot = self.session.lock().await;
         let session = slot
@@ -784,6 +825,8 @@ struct WorkerSession {
     child: Option<Child>,
     streaming_window: Option<u16>,
     response_plan: ResponsePlanSupport,
+    /// The isolated constrained-choice command was negotiated.
+    choice: bool,
     model_target: QaModelTarget,
     resident_limit: u64,
 }
@@ -808,6 +851,7 @@ impl WorkerSession {
             .env(QA_JOB_LOG_CONTEXT_ENV, "1")
             .env(QA_TWO_PASS_ENV, "1")
             .env(QA_MODEL_POSITION_BUDGETS_ENV, "1")
+            .env(QA_CHOICE_ENV, "1")
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -836,6 +880,7 @@ impl WorkerSession {
             child: Some(child),
             streaming_window: None,
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: limits.resident_bytes,
         })
@@ -874,6 +919,7 @@ impl WorkerSession {
     }
 
     fn validate_ready(&mut self, reply: QaWorkerReply) -> Result<()> {
+        let choice = matches!(reply, QaWorkerReply::ReadyWithTwoPass { choice: true, .. });
         let (streaming_window, response_plan) = match reply {
             QaWorkerReply::ReadyWithDialogue {
                 protocol,
@@ -955,6 +1001,7 @@ impl WorkerSession {
                 model_revision,
                 position_tokens,
                 model_position_budgets,
+                ..
             } if protocol == QA_WORKER_PROTOCOL
                 && model_revision == self.model_target.revision()
                 && Some(position_tokens) == self.model_target.position_tokens() =>
@@ -989,11 +1036,13 @@ impl WorkerSession {
         ensure!(
             self.lifecycle != WorkerLifecycle::Ready
                 || (self.streaming_window == streaming_window
-                    && self.response_plan == response_plan),
+                    && self.response_plan == response_plan
+                    && self.choice == choice),
             "QA worker changed its negotiated context"
         );
         self.streaming_window = streaming_window;
         self.response_plan = response_plan;
+        self.choice = choice;
         Ok(())
     }
 
@@ -1048,6 +1097,26 @@ impl WorkerSession {
             record.validate_for(&request)?;
         }
         Ok(record)
+    }
+
+    async fn choose(&mut self, request: &QaChoiceRequest) -> Result<Option<String>> {
+        ensure!(self.choice, "QA choice support was not negotiated");
+        self.send(&QaWorkerCommand::Choose {
+            request: Box::new(request.clone()),
+        })
+        .await?;
+        let QaWorkerReply::Choice {
+            request_id, choice, ..
+        } = self.receive().await?
+        else {
+            return Err(anyhow!("QA worker did not return a choice"));
+        };
+        ensure!(
+            request_id == request.request_id,
+            "QA worker changed the choice request binding"
+        );
+        // A label outside the request is malformed output, never a choice.
+        Ok(choice.filter(|choice| request.accepts(choice)))
     }
 
     async fn ask(
@@ -1979,6 +2048,108 @@ mod tests {
         );
     }
 
+    fn choice_session(
+        writer: tokio::net::unix::OwnedWriteHalf,
+        reader: tokio::net::unix::OwnedReadHalf,
+        choice: bool,
+    ) -> WorkerSession {
+        let target = QaModelTarget::Gpt2Small;
+        WorkerSession {
+            lifecycle: WorkerLifecycle::Ready,
+            input: Box::new(writer),
+            output: Box::new(reader),
+            child: None,
+            streaming_window: Some(target.input_tokens()),
+            response_plan: ResponsePlanSupport::TwoPass {
+                model_position_budgets: true,
+            },
+            choice,
+            model_target: target,
+            resident_limit: WorkerLimits::for_target(target).resident_bytes,
+        }
+    }
+
+    fn choice_request() -> QaChoiceRequest {
+        QaChoiceRequest::new(
+            "D9_2".into(),
+            "Plans:\n1. End turn\n2. Attack\nBest plan number:".into(),
+            vec!["1".into(), "2".into()],
+        )
+    }
+
+    #[tokio::test]
+    async fn choice_returns_only_a_requested_label_and_keeps_the_worker_ready() {
+        let (io, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, true));
+        let worker = tokio::spawn(async move {
+            for answer in [Some("2"), Some("7")] {
+                let QaWorkerCommand::Choose { request } = read_command(&mut peer).await else {
+                    panic!("expected an isolated choice command");
+                };
+                assert_eq!(request.request_id, "D9_2");
+                write_reply(
+                    &mut peer,
+                    QaWorkerReply::Choice {
+                        request_id: request.request_id,
+                        choice: answer.map(str::to_owned),
+                        input_tokens: 20,
+                    },
+                )
+                .await;
+            }
+            peer
+        });
+        assert_eq!(
+            supervisor
+                .choose(choice_request())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            supervisor.choose(choice_request()).await.unwrap(),
+            None,
+            "a label outside the request is malformed output"
+        );
+        let _peer = worker.await.unwrap();
+        assert!(
+            supervisor
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .map(|session| session.lifecycle)
+                == Some(WorkerLifecycle::Ready),
+            "Inbox keeps the same ready worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn choice_never_waits_for_inbox_and_needs_negotiation() {
+        let (io, _peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, false));
+        assert!(
+            supervisor.choose(choice_request()).await.is_err(),
+            "an older worker without the choice command is never sent one"
+        );
+        let held = supervisor.session.lock().await;
+        let started = std::time::Instant::now();
+        assert!(supervisor.choose(choice_request()).await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "busy worker: immediate fallback"
+        );
+        drop(held);
+        let mut invalid = choice_request();
+        invalid.options = vec!["1".into()];
+        assert!(supervisor.choose(invalid).await.is_err());
+    }
+
     #[tokio::test]
     async fn retry_reaps_an_interrupted_shutdown_without_reusing_the_worker() {
         let (io, mut peer) = UnixStream::pair().unwrap();
@@ -2002,6 +2173,7 @@ mod tests {
             child: Some(child),
             streaming_window: Some(QA_LEGACY_STREAMING_WINDOW_TOKENS),
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         });
@@ -2063,6 +2235,7 @@ mod tests {
                     child: None,
                     streaming_window: None,
                     response_plan: ResponsePlanSupport::Unavailable,
+                    choice: false,
                     model_target: target,
                     resident_limit: WorkerLimits::for_target(target).resident_bytes,
                 };
@@ -2149,6 +2322,7 @@ mod tests {
                 child: None,
                 streaming_window: None,
                 response_plan: ResponsePlanSupport::Unavailable,
+                choice: false,
                 model_target: target,
                 resident_limit: WorkerLimits::for_target(target).resident_bytes,
             };
@@ -2231,6 +2405,7 @@ mod tests {
                     model_revision: target.revision().into(),
                     position_tokens,
                     model_position_budgets,
+                    choice: false,
                 };
             assert!(session.validate_ready(two_pass(512, true)).is_err());
             let compatible = session.validate_ready(two_pass(1_024, false));
@@ -2293,6 +2468,7 @@ mod tests {
             child: None,
             streaming_window: None,
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         };

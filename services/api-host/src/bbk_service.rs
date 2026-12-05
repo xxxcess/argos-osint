@@ -5,8 +5,30 @@
 //! to the native client through `apps_list`, and stops it before releasing the
 //! datastore on shutdown. Distributed mode does not start BBK.
 
+use std::sync::Arc;
+
 use argos_osint_api::bbk::BbkService;
+use argos_osint_api::bbk::ChoiceFuture;
+use argos_osint_api::bbk::PlanChooser;
 use argos_osint_core::storage::repo::Repository;
+use fleetworks_contracts::qa_worker::QaChoiceRequest;
+
+use crate::qa_worker::QaWorkerSupervisor;
+
+/// BBK Auto pilot's view of the one admitted Inbox model owner: the isolated
+/// constrained-choice command only, never Inbox turns or their evidence.
+pub(crate) struct ModelChooser(pub(crate) Arc<QaWorkerSupervisor>);
+
+impl PlanChooser for ModelChooser {
+    fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+        Box::pin(async move {
+            self.0
+                .choose(request)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+}
 
 /// Owns the companion's BBK service for its lifetime.
 pub(crate) struct BbkWorker {
@@ -36,6 +58,12 @@ impl BbkWorker {
                 "BBK storage is unavailable; the app stays unlisted"
             );
         }
+    }
+
+    /// Share the companion's admitted model for Auto pilot choices.
+    pub(crate) fn attach_model(&self, model: Arc<QaWorkerSupervisor>) {
+        self.service
+            .set_chooser(Some(Arc::new(ModelChooser(model))));
     }
 
     /// Stop accepting BBK work; committed sessions stay authoritative.

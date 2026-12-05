@@ -81,7 +81,7 @@ fn target_ok(view: &SessionView, mode: Option<BoardMode>, cell: Cell) -> bool {
     let (Some(BoardMode::Target(kind)), Some(unit)) = (mode, view.active()) else {
         return false;
     };
-    bbk::spend_for(view, unit, kind, Some(cell), Ruleset::current()).is_some()
+    bbk::spend_for(view, unit, kind, Some(cell), bbk::rules_of(view)).is_some()
 }
 
 fn cell_size(width: f32, height: f32) -> f32 {
@@ -587,8 +587,15 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .child(heading("New BBK game", kit).role("heading")),
         )
         .child(quiet(
-            "Each player locks a turn order of 1 to 3 units. When you start, one player is drawn \
-             50/50 to go first; their first unit moves first. Players then alternate.",
+            format!(
+                "Each player locks a turn order of 1 to 3 units. When you start, one player is \
+                 drawn 50/50 to go first; their first unit moves first, with {} AP on that one \
+                 turn. Players then alternate. From unit turn {}, sudden death shrinks Banner \
+                 fields each round, and {} rounds without damage end the game on total health.",
+                Ruleset::current().first_turn_ap,
+                Ruleset::current().sudden_death_turn,
+                Ruleset::current().sudden_death_quiet_rounds,
+            ),
             kit,
         ));
     if let Some(reason) = autopilot.reason.clone() {
@@ -693,8 +700,14 @@ fn unit_line(view: &SessionView, unit: &UnitView, kit: &Kit) -> El {
         .wrap()
 }
 
-fn action_buttons(state: &State, unit: &UnitView, preferences: ViewPreferences, kit: &Kit) -> El {
-    let rules = Ruleset::current();
+fn action_buttons(
+    state: &State,
+    view: &SessionView,
+    unit: &UnitView,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let rules = bbk::rules_of(view);
     let kinds: Vec<ActionKind> = match unit.kind {
         UnitKind::Knight => vec![ActionKind::Attack],
         UnitKind::Bomber => vec![ActionKind::PlantBomb, ActionKind::ThrowBomb],
@@ -711,6 +724,7 @@ fn action_buttons(state: &State, unit: &UnitView, preferences: ViewPreferences, 
     for kind in kinds {
         let cost = rules.action_cost(kind).unwrap_or(0);
         let selected = state.bbk.mode == BoardMode::Target(kind);
+        let capped = kind == ActionKind::Attack && bbk::attacks_left(view, unit) == 0;
         actions = actions.child(
             ActionButton::new(format!("{} · {cost} AP", kind.title()))
                 .key(format!("bbk-action-{kind:?}").to_lowercase())
@@ -719,18 +733,27 @@ fn action_buttons(state: &State, unit: &UnitView, preferences: ViewPreferences, 
                 } else {
                     MetalFinish::Gunmetal
                 })
-                .disabled(unit.ap < cost)
+                .disabled(unit.ap < cost || capped)
                 .on_press(move |state: &mut State| state.bbk_choose_action(kind))
                 .build(kit, preferences, None),
         );
     }
-    actions.child(
-        ActionButton::new("End turn")
-            .key("bbk-end-turn")
-            .finish(MetalFinish::Fractured)
-            .on_press(|state: &mut State| state.bbk_end_turn())
-            .build(kit, preferences, None),
-    )
+    let capped = unit.kind == UnitKind::Knight && bbk::attacks_left(view, unit) == 0;
+    actions
+        .children(capped.then(|| {
+            quiet(
+                fleetworks_contracts::bbk::RejectionCode::AttackLimit.message(),
+                kit,
+            )
+            .key("bbk-attack-limit")
+        }))
+        .child(
+            ActionButton::new("End turn")
+                .key("bbk-end-turn")
+                .finish(MetalFinish::Fractured)
+                .on_press(|state: &mut State| state.bbk_end_turn())
+                .build(kit, preferences, None),
+        )
 }
 
 fn outcome_text(outcome: Outcome) -> String {
@@ -785,7 +808,7 @@ fn side_panel(state: &State, view: &SessionView, preferences: ViewPreferences, k
                 kit,
             ));
         } else if let Some(unit) = state.bbk.manual_unit() {
-            panel = panel.child(action_buttons(state, unit, preferences, kit));
+            panel = panel.child(action_buttons(state, view, unit, preferences, kit));
             if let Some(trace) = state.bbk.trace.as_ref() {
                 panel = panel.child(
                     rune::text(bbk::trace_label(trace, state.bbk.trace_stop))

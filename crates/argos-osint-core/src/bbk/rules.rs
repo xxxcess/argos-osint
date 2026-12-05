@@ -96,8 +96,20 @@ pub struct Unit {
     pub fright_active: bool,
     pub damaged_this_turn: bool,
     pub free_steps: u8,
+    /// Knight attacks this own turn; only counted when the ruleset caps them, so states
+    /// recorded under an uncapped ruleset serialize (and hash) exactly as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attacks_this_turn: u8,
     pub field_active: bool,
     pub ghosts: Vec<Ghost>,
+}
+
+fn is_zero(value: &u8) -> bool {
+    *value == 0
+}
+
+fn is_zero_turn(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A planted bomb. Bombs never block movement or planting.
@@ -135,6 +147,13 @@ pub struct GameState {
     pub outcome: Option<Outcome>,
     pub controller_epoch: u64,
     pub rng: Rng,
+    /// Sudden-death field shrink applied so far (v2+). Omitted when zero, so earlier
+    /// states serialize and hash as before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub field_shrink: u8,
+    /// Last global turn with any shield or health loss (tracked only with sudden death).
+    #[serde(default, skip_serializing_if = "is_zero_turn")]
+    pub last_damage_turn: u32,
 }
 
 /// Who sends a command and what it expects.
@@ -242,6 +261,7 @@ impl GameState {
                     fright_active: false,
                     damaged_this_turn: false,
                     free_steps: 0,
+                    attacks_this_turn: 0,
                     field_active: false,
                     ghosts: (0..rules.ghosts_per_banner)
                         .filter(|_| entry.kind == UnitKind::Banner)
@@ -280,6 +300,8 @@ impl GameState {
             outcome: None,
             controller_epoch: 1,
             rng,
+            field_shrink: 0,
+            last_damage_turn: 0,
         };
         let mut ctx = Ctx::new(state, rules, Mode::Real, first_team);
         ctx.emit(
@@ -305,6 +327,12 @@ impl GameState {
     #[must_use]
     pub fn active(&self) -> Option<&Unit> {
         self.active_unit.as_deref().and_then(|id| self.unit(id))
+    }
+
+    /// Banner field radius after any sudden-death shrink (never below 1).
+    #[must_use]
+    pub fn field_radius(&self, rules: &Ruleset) -> u8 {
+        rules.field_radius.saturating_sub(self.field_shrink).max(1)
     }
 
     /// The alive unit standing on `cell`.
@@ -442,6 +470,9 @@ impl GameState {
                 ctx.resolve_entry(action, index, from, *to);
             }
             Command::Attack { target } => {
+                if rules.knight_max_attacks < u8::MAX || rules.knight_recovery_requires_no_attack {
+                    ctx.state.units[index].attacks_this_turn += 1;
+                }
                 let target = ctx.state.unit_index(target).expect("validated target");
                 ctx.damage(target, rules.knight_attack_damage, action);
             }
@@ -544,6 +575,9 @@ impl GameState {
                 if unit.cell.distance(target.cell) > rules.knight_attack_range {
                     return Err(RejectionCode::OutOfRange);
                 }
+                if unit.attacks_this_turn >= rules.knight_max_attacks {
+                    return Err(RejectionCode::AttackLimit);
+                }
                 need(rules.knight_attack_cost)
             }
             Command::PlantBomb { cell } => {
@@ -567,7 +601,7 @@ impl GameState {
                 if *cell == unit.cell || self.occupant(*cell).is_none() {
                     return Err(RejectionCode::InvalidTarget);
                 }
-                if unit.cell.distance(*cell) > rules.bomber_range {
+                if unit.cell.distance(*cell) > rules.bomber_throw_range {
                     return Err(RejectionCode::OutOfRange);
                 }
                 need(rules.bomber_throw_cost)
@@ -746,7 +780,7 @@ impl<'r> Ctx<'r> {
             if field.team == mover_team || !field.alive || !field.field_active {
                 continue;
             }
-            let radius = self.rules.field_radius;
+            let radius = self.state.field_radius(self.rules);
             let entered = from.distance(field.cell) > radius && to.distance(field.cell) <= radius;
             if !entered {
                 continue;
@@ -795,7 +829,15 @@ impl<'r> Ctx<'r> {
             })
             .collect();
         for (index, amount) in victims {
-            self.damage(index, amount, explosion);
+            let center = self.state.units[index].cell == cell;
+            if center
+                && rules.bomb_center_strips_shield
+                && self.state.units[index].kind == UnitKind::Knight
+            {
+                self.damage_stripping_shield(index, amount, explosion);
+            } else {
+                self.damage(index, amount, explosion);
+            }
         }
     }
 
@@ -831,15 +873,29 @@ impl<'r> Ctx<'r> {
 
     /// Shield absorbs before health. Shield or health loss counts as taking damage.
     fn damage(&mut self, index: usize, amount: u8, parent: u64) {
+        self.apply_damage(index, amount, false, parent);
+    }
+
+    /// A bomb center hit on a Knight (v2): every shield is removed, then the full amount
+    /// hits health.
+    fn damage_stripping_shield(&mut self, index: usize, amount: u8, parent: u64) {
+        self.apply_damage(index, amount, true, parent);
+    }
+
+    fn apply_damage(&mut self, index: usize, amount: u8, strip_shield: bool, parent: u64) {
         let unit = &mut self.state.units[index];
         if !unit.alive || amount == 0 {
             return;
         }
-        let shield_loss = unit.shield.min(amount);
-        unit.shield -= shield_loss;
-        let health_loss = unit.health.min(amount - shield_loss);
+        let stripped = if strip_shield { unit.shield } else { 0 };
+        unit.shield -= stripped;
+        let absorbed = unit.shield.min(amount);
+        unit.shield -= absorbed;
+        let shield_loss = absorbed + stripped;
+        let health_loss = unit.health.min(amount - absorbed);
         unit.health -= health_loss;
-        if shield_loss + health_loss > 0 {
+        let damaged = shield_loss + health_loss > 0;
+        if damaged {
             unit.damaged_this_turn = true;
         }
         let defeated = unit.health == 0;
@@ -848,6 +904,9 @@ impl<'r> Ctx<'r> {
             unit.field_active = false;
         }
         let (id, health, shield) = (unit.id.clone(), unit.health, unit.shield);
+        if damaged && self.rules.sudden_death_turn > 0 {
+            self.state.last_damage_turn = self.state.turn;
+        }
         if self.mover.as_deref() == Some(id.as_str()) {
             self.interrupted = true;
         }
@@ -897,6 +956,7 @@ impl<'r> Ctx<'r> {
                 .iter()
                 .map(|g| g.slot)
                 .collect();
+            let radius = self.state.field_radius(rules);
             for slot in slots {
                 let banner = &self.state.units[index];
                 let center = banner.cell;
@@ -906,9 +966,7 @@ impl<'r> Ctx<'r> {
                     .into_iter()
                     .filter(|&other| {
                         let unit = &self.state.units[other];
-                        unit.alive
-                            && unit.team != team
-                            && unit.cell.distance(center) <= rules.field_radius
+                        unit.alive && unit.team != team && unit.cell.distance(center) <= radius
                     })
                     .min_by_key(|&other| {
                         let unit = &self.state.units[other];
@@ -944,7 +1002,8 @@ impl<'r> Ctx<'r> {
         let unit = &mut self.state.units[index];
         if unit.alive
             && unit.kind == UnitKind::Knight
-            && !unit.damaged_this_turn
+            && !(rules.knight_recovery_requires_no_damage && unit.damaged_this_turn)
+            && !(rules.knight_recovery_requires_no_attack && unit.attacks_this_turn > 0)
             && unit.shield < rules.knight_max_shield
         {
             unit.shield += 1;
@@ -962,6 +1021,7 @@ impl<'r> Ctx<'r> {
         }
         self.state.units[index].ap = 0;
         self.state.units[index].free_steps = 0;
+        self.state.units[index].attacks_this_turn = 0;
         self.emit(
             Some(parent),
             EventKind::TurnEnded {
@@ -972,6 +1032,10 @@ impl<'r> Ctx<'r> {
             self.finish(outcome, parent);
             return;
         }
+        if let Some(outcome) = self.quiet_sudden_death() {
+            self.finish(outcome, parent);
+            return;
+        }
         self.closed = Some(ClosedTurn {
             turn,
             unit: active_id,
@@ -979,6 +1043,34 @@ impl<'r> Ctx<'r> {
         });
         let next = self.state.active_team.other();
         self.start_turn(next);
+    }
+
+    /// In sudden death, a quiet stretch (no damage for the configured rounds) ends the
+    /// match by total remaining health; equal totals are a draw.
+    fn quiet_sudden_death(&self) -> Option<Outcome> {
+        let rules = self.rules;
+        let start = rules.sudden_death_turn;
+        let turn = self.state.turn;
+        if start == 0 || rules.sudden_death_quiet_rounds == 0 || turn < start {
+            return None;
+        }
+        let quiet_since = self.state.last_damage_turn.max(start - 1);
+        if turn - quiet_since < 2 * u32::from(rules.sudden_death_quiet_rounds) {
+            return None;
+        }
+        let health = |team| {
+            self.state
+                .units
+                .iter()
+                .filter(|unit| unit.alive && unit.team == team)
+                .map(|unit| u32::from(unit.health))
+                .sum::<u32>()
+        };
+        Some(match health(Team::P1).cmp(&health(Team::P2)) {
+            std::cmp::Ordering::Greater => Outcome::Winner { team: Team::P1 },
+            std::cmp::Ordering::Less => Outcome::Winner { team: Team::P2 },
+            std::cmp::Ordering::Equal => Outcome::Draw,
+        })
     }
 
     /// Own-turn start: AP with pending Frighten, reset flags, refresh ghost charges.
@@ -993,16 +1085,32 @@ impl<'r> Ctx<'r> {
         self.state.active_team = team;
         self.state.active_unit = Some(id.clone());
         let rules = self.rules;
+        // Sudden death: fields shrink by 1 at the start of every round (2 unit turns).
+        let start = rules.sudden_death_turn;
+        if start > 0 && self.state.turn >= start && (self.state.turn - start).is_multiple_of(2) {
+            let before = self.state.field_radius(rules);
+            self.state.field_shrink = self.state.field_shrink.saturating_add(1);
+            let field_radius = self.state.field_radius(rules);
+            if field_radius < before || self.state.turn == start {
+                self.emit(None, EventKind::SuddenDeath { field_radius });
+            }
+        }
+        let first_turn = self.state.turn == 1;
         let index = self.state.unit_index(&id).expect("ordered unit exists");
         let unit = &mut self.state.units[index];
         let frightened = unit.fright_pending;
-        unit.ap = rules.turn_ap;
+        unit.ap = if first_turn {
+            rules.first_turn_ap
+        } else {
+            rules.turn_ap
+        };
         if frightened {
             unit.fright_pending = false;
             unit.fright_active = true;
             unit.ap = unit.ap.saturating_sub(rules.frighten_ap_loss);
         }
         unit.damaged_this_turn = false;
+        unit.attacks_this_turn = 0;
         unit.free_steps = if unit.kind == UnitKind::Knight {
             rules.knight_free_steps
         } else {

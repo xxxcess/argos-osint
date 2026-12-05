@@ -140,6 +140,9 @@ pub(crate) fn event_text(kind: &EventKind) -> String {
         EventKind::UnitDefeated { unit } => format!("{unit} is defeated"),
         EventKind::TurnEnded { unit } => format!("{unit} ends its turn"),
         EventKind::GameOver { outcome } => outcome_text(*outcome),
+        EventKind::SuddenDeath { field_radius } => {
+            format!("Sudden death: Banner fields shrink to radius {field_radius}")
+        }
         EventKind::Paused => "Paused".to_owned(),
         EventKind::Resumed { .. } => "Resumed".to_owned(),
         EventKind::ControllerChanged { unit, controller } => format!(
@@ -353,9 +356,10 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
     let size = ((width.min(height - 200.0) - 40.0) / 14.0).clamp(22.0, 34.0);
+    let frame = timeline.frame().unwrap_or_else(|| turn.end.clone());
     let board = bbk_views::board(
         "bbk-replay-board",
-        &turn.end,
+        &frame,
         bbk_views::Overlay::default(),
         size,
         kit,
@@ -364,6 +368,10 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         (_, 0) => "Turn 0 · deployed board".to_owned(),
         (Some(unit), number) => format!("Turn {number} · {unit} · {}", source_text(turn.source)),
         (None, number) => format!("Turn {number}"),
+    };
+    let label = match timeline.event {
+        Some(event) => format!("{label} · event {} of {}", event + 1, turn.events.len()),
+        None => label,
     };
     let last = timeline.turns.len().saturating_sub(1);
     let controls = rune::row()

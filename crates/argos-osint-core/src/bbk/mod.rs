@@ -3,11 +3,13 @@
 //! - [`rules`]: the authoritative transition function over [`rules::GameState`].
 //! - [`perspective`]: player projections and the belief state planning uses.
 //! - [`planner`]: the deterministic plan shortlist for Auto pilot.
+//! - [`autopilot`]: the unit-perspective model prompt and decision protocol.
 //! - [`graph`]: entity and relation projection stored with each closed turn.
 //!
 //! The engine has no I/O. Storage lives in `storage::bbk`; the numbers live in the
 //! versioned [`fleetworks_contracts::bbk::Ruleset`].
 
+pub mod autopilot;
 pub mod graph;
 pub mod perspective;
 pub mod planner;

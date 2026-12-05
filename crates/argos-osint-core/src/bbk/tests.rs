@@ -17,6 +17,7 @@ use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::UnitControl;
 use fleetworks_contracts::bbk::UnitKind;
 
+use super::autopilot;
 use super::graph;
 use super::perspective;
 use super::planner;
@@ -30,8 +31,21 @@ use UnitKind::Banner;
 use UnitKind::Bomber;
 use UnitKind::Knight;
 
+/// The original v1 rules: the legacy tests below pin v1 behavior for replay.
 fn rules() -> &'static Ruleset {
-    Ruleset::current()
+    Ruleset::for_version(1).expect("v1 stays available for replay")
+}
+
+fn v2() -> &'static Ruleset {
+    Ruleset::for_version(2).expect("v2 is current")
+}
+
+fn game_v2(p1: &[UnitKind], p2: &[UnitKind]) -> GameState {
+    GameState::new(v2(), &roster(p1), &roster(p2), seed_for(Team::P1)).0
+}
+
+fn rules_of(state: &GameState) -> &'static Ruleset {
+    Ruleset::for_version(state.ruleset).expect("known ruleset")
 }
 
 fn roster(kinds: &[UnitKind]) -> Vec<RosterEntry> {
@@ -86,7 +100,7 @@ fn activate(state: &mut GameState, id: &str) {
 fn try_act(state: &GameState, command: Command) -> Result<Step, RejectionCode> {
     let id = state.active_unit.clone().expect("an active unit");
     state.apply(
-        rules(),
+        rules_of(state),
         &Actor {
             unit: &id,
             expected_revision: state.revision,
@@ -684,7 +698,7 @@ fn simultaneous_final_elimination_is_a_draw_and_never_starts_another_turn() {
 
 fn try_act_on(state: &GameState, unit: &str, command: Command) -> Result<Step, RejectionCode> {
     state.apply(
-        rules(),
+        rules_of(state),
         &Actor {
             unit,
             expected_revision: state.revision,
@@ -939,4 +953,479 @@ fn relations_stay_bounded_and_scope_bomb_edges_to_the_owner() {
     assert!(graph::entities(&state)
         .iter()
         .any(|entity| entity.kind == "ghost"));
+}
+
+#[test]
+fn decision_records_bind_the_issued_shortlist_and_reject_malformed_or_foreign_choices() {
+    use autopilot::Decision;
+    let id = Decision::id(42, 3);
+    assert_eq!(id, "D42_3");
+    let record = Decision::from_label(&id, "2");
+    assert_eq!(
+        serde_json::to_value(&record).unwrap(),
+        serde_json::json!({"v": 1, "decision": "D42_3", "choice": "C2"})
+    );
+    assert_eq!(record.plan_index(&id, 4), Some(1));
+    assert_eq!(record.plan_index("D41_3", 4), None, "stale decision");
+    assert_eq!(
+        Decision::from_label(&id, "7").plan_index(&id, 4),
+        None,
+        "out of range"
+    );
+    assert_eq!(Decision::from_label(&id, "0").plan_index(&id, 4), None);
+    let parsed = Decision::parse(r#"{"v":1,"decision":"D42_3","choice":"C4"}"#).unwrap();
+    assert_eq!(parsed.plan_index(&id, 4), Some(3));
+    for malformed in [
+        "C2",
+        r#"{"v":1,"decision":"D42_3"}"#,
+        r#"{"v":1,"decision":"D42_3","choice":"C2","extra":true}"#,
+        r#"{"v":2,"decision":"D42_3","choice":"C2"}"#,
+    ] {
+        let index = Decision::parse(malformed).and_then(|record| record.plan_index(&id, 4));
+        assert_eq!(index, None, "{malformed}");
+    }
+}
+
+#[test]
+fn autopilot_prompt_is_the_acting_units_own_view_only() {
+    let base = || {
+        let mut state = game(&[Knight, Bomber], &[Bomber]);
+        place(&mut state, "P1-K1", 5, 8);
+        place(&mut state, "P1-B1", 2, 10);
+        place(&mut state, "P2-B1", 5, 4);
+        state
+    };
+    let clean = base();
+    let mut trapped = base();
+    trapped.bombs.push(super::rules::Bomb {
+        id: "BM9".into(),
+        team: Team::P2,
+        planter: "P2-B1".into(),
+        cell: Cell::new(9, 9),
+        planted_turn: 0,
+        fuse_ends_turn: 2,
+    });
+    trapped.rng = Rng::new(77);
+    let prompt_for = |state: &GameState| {
+        let belief = perspective::belief_state(state, Team::P1);
+        let plans = planner::shortlist(&belief, rules());
+        autopilot::prompt(&belief, rules(), &plans).expect("prompt fits")
+    };
+    let prompt = prompt_for(&clean);
+    assert_eq!(
+        prompt,
+        prompt_for(&trapped),
+        "hidden state never changes the prompt"
+    );
+    assert!(!prompt.contains("9,9"), "opponent-hidden bomb stays out");
+    assert!(prompt.contains("P1-K1") && prompt.ends_with("Best plan number:"));
+    assert!(
+        !prompt.contains("P1-B1"),
+        "other units appear only by role, never their plans"
+    );
+    // Another unit of the same team gets its own prompt.
+    let mut bomber = clean.clone();
+    activate(&mut bomber, "P1-B1");
+    let belief = perspective::belief_state(&bomber, Team::P1);
+    let plans = planner::shortlist(&belief, rules());
+    let other = autopilot::prompt(&belief, rules(), &plans).unwrap();
+    assert!(other.contains("P1-B1") && !other.contains("for P1-K1"));
+    assert_eq!(autopilot::labels(&plans).len(), plans.len());
+    assert!(prompt.len() <= autopilot::MAX_PROMPT_BYTES);
+}
+
+#[test]
+fn ruleset_v2_caps_knight_attacks_at_two_per_own_turn_and_resets_next_turn() {
+    assert_eq!(Ruleset::current().version, 2);
+    assert_eq!(Ruleset::current().knight_max_attacks, 2);
+    let mut state = game_v2(&[Knight], &[Banner]);
+    assert_eq!(state.ruleset, 2);
+    place(&mut state, "P1-K1", 5, 5);
+    place(&mut state, "P2-F1", 5, 6);
+    let attack = Command::Attack {
+        target: "P2-F1".into(),
+    };
+    act(&mut state, attack.clone());
+    act(&mut state, attack.clone());
+    let before = state.clone();
+    assert_eq!(
+        try_act(&state, attack.clone()).unwrap_err(),
+        RejectionCode::AttackLimit
+    );
+    assert_eq!(
+        state, before,
+        "a capped attack spends no AP and draws no RNG"
+    );
+    assert_eq!(
+        unit(&state, "P1-K1").ap,
+        1,
+        "3 first-turn AP less 2 attacks"
+    );
+    let view = perspective::project(
+        &state,
+        Team::P1,
+        &perspective::SessionMeta::default(),
+        AutopilotAvailability::default(),
+    );
+    assert_eq!(view.unit("P1-K1").unwrap().attacks, 2);
+    let plans = planner::shortlist(&perspective::belief_state(&state, Team::P1), v2());
+    assert!(plans.iter().all(|plan| !plan
+        .commands
+        .iter()
+        .any(|command| matches!(command, Command::Attack { .. }))));
+    act(&mut state, Command::EndTurn);
+    act(&mut state, Command::EndTurn);
+    assert_eq!(state.active_unit.as_deref(), Some("P1-K1"));
+    assert_eq!(
+        unit(&state, "P1-K1").attacks_this_turn,
+        0,
+        "the cap resets at turn start"
+    );
+    act(&mut state, attack);
+}
+
+#[test]
+fn ruleset_v1_sessions_replay_unchanged_without_an_attack_cap() {
+    let v1 = Ruleset::for_version(1).unwrap();
+    assert_eq!(v1.knight_max_attacks, u8::MAX);
+    let (mut state, _) = GameState::new(
+        v1,
+        &roster(&[Knight]),
+        &roster(&[Bomber]),
+        seed_for(Team::P1),
+    );
+    assert_eq!(state.ruleset, 1);
+    place(&mut state, "P1-K1", 5, 5);
+    place(&mut state, "P2-B1", 5, 6);
+    let actor = |state: &GameState| Actor {
+        unit: "P1-K1",
+        expected_revision: state.revision,
+        controller_epoch: state.controller_epoch,
+        source: DecisionSource::Manual,
+    };
+    for _ in 0..4 {
+        let step = state
+            .apply(
+                v1,
+                &actor(&state),
+                &Command::Attack {
+                    target: "P2-B1".into(),
+                },
+            )
+            .expect("v1 has no attack cap");
+        state = step.state;
+    }
+    assert_eq!(unit(&state, "P2-B1").health, 1);
+    let text = serde_json::to_string(&state).unwrap();
+    assert!(
+        !text.contains("attacks_this_turn"),
+        "v1 states serialize and hash as before"
+    );
+}
+
+#[test]
+fn v2_throw_reaches_three_and_its_center_strips_every_knight_shield() {
+    let mut state = game_v2(&[Bomber], &[Knight, Knight]);
+    place(&mut state, "P1-B1", 5, 4);
+    place(&mut state, "P2-K1", 5, 8);
+    assert_eq!(
+        try_act(
+            &state,
+            Command::ThrowBomb {
+                cell: Cell::new(5, 8)
+            }
+        )
+        .unwrap_err(),
+        RejectionCode::OutOfRange,
+        "range 4 is out"
+    );
+    place(&mut state, "P1-B1", 5, 5);
+    place(&mut state, "P2-K2", 6, 8);
+    unit_mut(&mut state, "P2-K1").shield = 3;
+    unit_mut(&mut state, "P2-K2").shield = 1;
+    act(
+        &mut state,
+        Command::ThrowBomb {
+            cell: Cell::new(5, 8),
+        },
+    );
+    let target = unit(&state, "P2-K1");
+    assert_eq!(
+        (target.shield, target.health),
+        (0, 3),
+        "shields stripped, then 2 throw damage"
+    );
+    let splash = unit(&state, "P2-K2");
+    assert_eq!(
+        (splash.shield, splash.health),
+        (0, 5),
+        "splash is absorbed, not stripped"
+    );
+    assert_eq!(
+        unit(&state, "P1-B1").ap,
+        0,
+        "3 first-turn AP less a 3 AP throw"
+    );
+}
+
+#[test]
+fn v2_plant_costs_two_keeps_range_two_and_its_center_strips_shields_on_entry() {
+    let mut state = game_v2(&[Bomber], &[Knight]);
+    place(&mut state, "P1-B1", 5, 5);
+    place(&mut state, "P2-K1", 5, 9);
+    assert_eq!(
+        try_act(
+            &state,
+            Command::PlantBomb {
+                cell: Cell::new(5, 8)
+            }
+        )
+        .unwrap_err(),
+        RejectionCode::OutOfRange
+    );
+    act(
+        &mut state,
+        Command::PlantBomb {
+            cell: Cell::new(5, 7),
+        },
+    );
+    assert_eq!(
+        unit(&state, "P1-B1").ap,
+        1,
+        "3 first-turn AP less a 2 AP plant"
+    );
+    act(&mut state, Command::EndTurn);
+    unit_mut(&mut state, "P2-K1").shield = 3;
+    mv(&mut state, 5, 8);
+    mv(&mut state, 5, 7);
+    let knight = unit(&state, "P2-K1");
+    assert_eq!(
+        (knight.shield, knight.health),
+        (0, 3),
+        "all 3 shields go, then 2 damage"
+    );
+}
+
+#[test]
+fn v2_bomb_fuse_lasts_three_completed_turns_excluding_placement() {
+    let mut state = game_v2(&[Bomber], &[Knight]);
+    place(&mut state, "P1-B1", 5, 5);
+    place(&mut state, "P2-K1", 9, 9);
+    act(
+        &mut state,
+        Command::PlantBomb {
+            cell: Cell::new(5, 6),
+        },
+    );
+    for _ in 0..3 {
+        act(&mut state, Command::EndTurn);
+        assert_eq!(state.bombs.len(), 1);
+    }
+    let step = act(&mut state, Command::EndTurn);
+    assert_eq!(
+        count(&step.events, |kind| matches!(
+            kind,
+            EventKind::Explosion {
+                cause: ExplosionCause::Fuse,
+                ..
+            }
+        )),
+        1
+    );
+}
+
+#[test]
+fn v2_knight_recovers_one_shield_unless_it_attacked_and_caps_at_three() {
+    let mut state = game_v2(&[Knight], &[Bomber]);
+    place(&mut state, "P1-K1", 5, 5);
+    place(&mut state, "P2-B1", 5, 6);
+    assert_eq!(
+        unit(&state, "P1-K1").shield,
+        0,
+        "v2 Knights start unshielded"
+    );
+    unit_mut(&mut state, "P1-K1").shield = 1;
+    unit_mut(&mut state, "P1-K1").damaged_this_turn = true;
+    act(&mut state, Command::EndTurn);
+    assert_eq!(
+        unit(&state, "P1-K1").shield,
+        2,
+        "damage no longer blocks recovery"
+    );
+    act(&mut state, Command::EndTurn);
+    act(
+        &mut state,
+        Command::Attack {
+            target: "P2-B1".into(),
+        },
+    );
+    act(&mut state, Command::EndTurn);
+    assert_eq!(unit(&state, "P1-K1").shield, 2, "an attack blocks recovery");
+    act(&mut state, Command::EndTurn);
+    act(&mut state, Command::EndTurn);
+    assert_eq!(unit(&state, "P1-K1").shield, 3);
+    act(&mut state, Command::EndTurn);
+    let step = act(&mut state, Command::EndTurn);
+    assert_eq!(unit(&state, "P1-K1").shield, 3, "max shield 3");
+    assert_eq!(
+        count(&step.events, |kind| matches!(
+            kind,
+            EventKind::ShieldRecovered { .. }
+        )),
+        0
+    );
+}
+
+#[test]
+fn v2_frighten_chance_is_forty_percent_and_field_off_is_free() {
+    let roll = (0..10_000)
+        .map(Rng::new)
+        .find(|rng| (30..40).contains(&rng.peek_percent()))
+        .expect("a roll between 30 and 39");
+    for (version, frightened) in [(1, false), (2, true)] {
+        let ruleset = Ruleset::for_version(version).unwrap();
+        let mut state = GameState::new(
+            ruleset,
+            &roster(&[Banner]),
+            &roster(&[Knight]),
+            seed_for(Team::P1),
+        )
+        .0;
+        place(&mut state, "P1-F1", 5, 9);
+        place(&mut state, "P2-K1", 5, 7);
+        unit_mut(&mut state, "P1-F1").field_active = true;
+        unit_mut(&mut state, "P1-F1").ghosts.truncate(1);
+        state.rng = roll;
+        act(&mut state, Command::EndTurn);
+        assert_eq!(
+            unit(&state, "P2-K1").fright_active,
+            frightened,
+            "ruleset v{version}"
+        );
+    }
+    let mut state = game_v2(&[Banner], &[Knight]);
+    act(&mut state, Command::FieldOn);
+    act(&mut state, Command::FieldOff);
+    assert_eq!(
+        unit(&state, "P1-F1").ap,
+        0,
+        "3 first-turn AP, field on 3 AP, off 0 AP"
+    );
+}
+
+#[test]
+fn v2_only_the_first_players_first_unit_starts_with_reduced_ap() {
+    assert_eq!(v2().first_turn_ap, 3);
+    for first in Team::BOTH {
+        let state = GameState::new(
+            v2(),
+            &roster(&[Knight]),
+            &roster(&[Knight]),
+            seed_for(first),
+        )
+        .0;
+        assert_eq!(state.first_team, first);
+        let opener = state.active_unit.clone().unwrap();
+        assert_eq!(unit(&state, &opener).team, first);
+        assert_eq!(unit(&state, &opener).ap, 3, "first turn of the match");
+        let mut state = state;
+        act(&mut state, Command::EndTurn);
+        let reply = state.active_unit.clone().unwrap();
+        assert_eq!(unit(&state, &reply).ap, 5, "the reply turn has full AP");
+        act(&mut state, Command::EndTurn);
+        assert_eq!(unit(&state, &opener).ap, 5, "the opener's second turn too");
+    }
+    let state = game(&[Knight], &[Knight]);
+    assert_eq!(unit(&state, "P1-K1").ap, 5, "v1 sessions keep 5 AP");
+}
+
+/// Two Banners far apart, so no damage happens while turns pass.
+fn quiet_banners() -> GameState {
+    let mut state = game_v2(&[Banner], &[Banner]);
+    place(&mut state, "P1-F1", 0, 0);
+    place(&mut state, "P2-F1", 9, 9);
+    state
+}
+
+#[test]
+fn v2_sudden_death_shrinks_banner_fields_each_round_from_turn_sixty() {
+    let mut state = quiet_banners();
+    let full = v2().field_radius;
+    assert_eq!(full, 2);
+    state.turn = 58;
+    act(&mut state, Command::EndTurn);
+    assert_eq!((state.turn, state.field_radius(v2())), (59, full));
+    let step = act(&mut state, Command::EndTurn);
+    assert_eq!((state.turn, state.field_radius(v2())), (60, full - 1));
+    assert!(step.events.iter().any(|record| record.kind
+        == EventKind::SuddenDeath {
+            field_radius: full - 1
+        }));
+    act(&mut state, Command::EndTurn);
+    assert_eq!(state.field_shrink, 1, "once per round, not per turn");
+    let step = act(&mut state, Command::EndTurn);
+    assert_eq!(state.field_shrink, 2, "the next round shrinks again");
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|record| matches!(record.kind, EventKind::SuddenDeath { .. })),
+        "no event once the radius is at its floor"
+    );
+    for _ in 0..4 {
+        act(&mut state, Command::EndTurn);
+    }
+    assert_eq!(state.field_radius(v2()), 1, "never below radius 1");
+    let view = perspective::project(
+        &state,
+        Team::P1,
+        &perspective::SessionMeta::default(),
+        AutopilotAvailability::default(),
+    );
+    assert_eq!(
+        view.unit("P1-F1").unwrap().field.as_ref().unwrap().radius,
+        1
+    );
+    let mut old = game(&[Banner], &[Banner]);
+    place(&mut old, "P1-F1", 0, 0);
+    place(&mut old, "P2-F1", 9, 9);
+    old.turn = 70;
+    act(&mut old, Command::EndTurn);
+    assert_eq!(
+        old.field_radius(rules()),
+        rules().field_radius,
+        "v1 has no sudden death"
+    );
+}
+
+#[test]
+fn v2_quiet_sudden_death_ends_on_total_health_or_a_draw() {
+    let quiet = 2 * u32::from(v2().sudden_death_quiet_rounds);
+    for (p1, p2, outcome) in [
+        (5, 3, Outcome::Winner { team: Team::P1 }),
+        (2, 4, Outcome::Winner { team: Team::P2 }),
+        (4, 4, Outcome::Draw),
+    ] {
+        let mut state = quiet_banners();
+        unit_mut(&mut state, "P1-F1").health = p1;
+        unit_mut(&mut state, "P2-F1").health = p2;
+        state.turn = 59;
+        // No damage since before turn 60: the clock starts at 59.
+        while state.turn < 59 + quiet {
+            act(&mut state, Command::EndTurn);
+            assert_eq!(state.outcome, None, "turn {}", state.turn);
+        }
+        act(&mut state, Command::EndTurn);
+        assert_eq!(state.outcome, Some(outcome));
+        assert_eq!(state.status, SessionStatus::Finished);
+    }
+    let mut state = quiet_banners();
+    state.turn = 64;
+    state.last_damage_turn = 64;
+    while state.turn < 64 + quiet {
+        act(&mut state, Command::EndTurn);
+    }
+    assert_eq!(state.outcome, None, "damage restarts the quiet count");
+    act(&mut state, Command::EndTurn);
+    assert!(state.outcome.is_some());
 }

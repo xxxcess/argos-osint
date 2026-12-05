@@ -27,6 +27,12 @@ pub const QA_JOB_LOG_CONTEXT_ENV: &str = "FLEETWORKS_QA_JOB_LOG_CONTEXT";
 pub const QA_TWO_PASS_ENV: &str = "FLEETWORKS_QA_TWO_PASS";
 pub const QA_MODEL_POSITION_BUDGETS_ENV: &str = "FLEETWORKS_QA_MODEL_POSITION_BUDGETS";
 pub const QA_INFERENCE_PROFILE_ENV: &str = "FLEETWORKS_QA_INFERENCE_PROFILE";
+/// Enables the isolated constrained-choice command (BBK Auto pilot) on a two-pass worker.
+pub const QA_CHOICE_ENV: &str = "FLEETWORKS_QA_CHOICE";
+/// Largest prompt a constrained choice may carry.
+pub const QA_MAX_CHOICE_PROMPT_BYTES: usize = 4096;
+/// Most option labels in one constrained choice.
+pub const QA_MAX_CHOICE_OPTIONS: usize = 6;
 pub const QA_REPORTED_INBOX_PREFIX: &str = "Inbox notification groups reported by the desktop.";
 pub const QA_MODEL_PINS: &str = include_str!("qa_models.json");
 pub const QA_MODEL_TARGET_ENV: &str = "FLEETWORKS_QA_MODEL_TARGET";
@@ -1026,6 +1032,10 @@ pub enum QaWorkerCommand {
     Ask {
         request: Box<QaWorkerRequest>,
     },
+    /// Score one continuation per option label; never generates free text.
+    Choose {
+        request: Box<QaChoiceRequest>,
+    },
     Shutdown,
 }
 
@@ -1078,12 +1088,22 @@ pub enum QaWorkerReply {
         /// Full checkpoint budgets were negotiated. Omit for the original two-pass host.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         model_position_budgets: bool,
+        /// The isolated constrained-choice command was negotiated. Omit when absent.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        choice: bool,
     },
     Thinking {
         turn_id: String,
         snapshot_id: String,
         /// Absent when no complete record fits the authorized input and output limits.
         record: Option<QaWorkerThinking>,
+    },
+    /// The selected label of a constrained choice, or none when it could not be scored.
+    Choice {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
+        input_tokens: u16,
     },
     StartupFailed {
         source: QaWorkerPanicSource,
@@ -1340,6 +1360,55 @@ pub fn qa_frame_len(header: [u8; 4]) -> io::Result<usize> {
     Ok(len)
 }
 
+/// An isolated constrained choice, separate from Inbox turns and their evidence.
+///
+/// The worker reads `prompt` and scores the first token of `"{prompt} {option}"` for each
+/// option label, returning the best label. The prompt is plain data built by the caller.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaChoiceRequest {
+    pub request_id: String,
+    pub prompt: String,
+    pub options: Vec<String>,
+}
+
+impl QaChoiceRequest {
+    #[must_use]
+    pub fn new(request_id: String, prompt: String, options: Vec<String>) -> Self {
+        Self {
+            request_id,
+            prompt,
+            options,
+        }
+    }
+
+    /// Validate identifiers, size and labels before work can enter the model.
+    pub fn validate(&self) -> io::Result<()> {
+        let mut seen = BTreeSet::new();
+        if !opaque_id(&self.request_id)
+            || !bounded_text(&self.prompt, QA_MAX_CHOICE_PROMPT_BYTES)
+            || self.prompt.ends_with(char::is_whitespace)
+            || !(2..=QA_MAX_CHOICE_OPTIONS).contains(&self.options.len())
+            || self.options.iter().any(|option| {
+                option.is_empty()
+                    || option.len() > 8
+                    || !option.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    || !seen.insert(option.as_str())
+            })
+        {
+            return Err(invalid("invalid QA choice request"));
+        }
+        Ok(())
+    }
+
+    /// Whether a returned label is one of this request's options.
+    #[must_use]
+    pub fn accepts(&self, choice: &str) -> bool {
+        self.options.iter().any(|option| option == choice)
+    }
+}
+
 fn opaque_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_OPAQUE_ID_BYTES
@@ -1496,10 +1565,47 @@ mod tests {
             &reply,
             QaWorkerReply::ReadyWithTwoPass {
                 model_position_budgets: false,
+                choice: false,
                 ..
             }
         ));
         assert_eq!(serde_json::to_value(reply).unwrap(), wire);
+    }
+
+    #[test]
+    fn choice_requests_are_bounded_and_only_accept_their_own_labels() {
+        let options = || (1..=4).map(|n| n.to_string()).collect::<Vec<_>>();
+        let request = QaChoiceRequest::new("bbk_7_2".into(), "Best plan number:".into(), options());
+        request.validate().unwrap();
+        assert!(request.accepts("3"));
+        assert!(!request.accepts("7"));
+        let mut duplicate = request.clone();
+        duplicate.options.push("1".into());
+        assert!(duplicate.validate().is_err());
+        let mut trailing = request.clone();
+        trailing.prompt.push(' ');
+        assert!(trailing.validate().is_err());
+        let mut long = request.clone();
+        long.prompt = "x".repeat(QA_MAX_CHOICE_PROMPT_BYTES + 1);
+        assert!(long.validate().is_err());
+        let mut one = request;
+        one.options.truncate(1);
+        assert!(one.validate().is_err());
+        let wire = serde_json::json!({"command": "choose", "request": {
+            "request_id": "bbk_7_2", "prompt": "Best plan number:", "options": ["1", "2"]}});
+        assert!(matches!(
+            serde_json::from_value::<QaWorkerCommand>(wire).unwrap(),
+            QaWorkerCommand::Choose { .. }
+        ));
+        let reply = serde_json::json!({"reply": "choice", "request_id": "bbk_7_2",
+            "choice": "2", "input_tokens": 40});
+        assert!(matches!(
+            serde_json::from_value::<QaWorkerReply>(reply).unwrap(),
+            QaWorkerReply::Choice {
+                choice: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

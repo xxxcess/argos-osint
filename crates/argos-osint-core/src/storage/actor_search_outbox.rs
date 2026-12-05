@@ -58,6 +58,9 @@ pub use resources::await_bulk_capacity;
 pub(crate) use resources::await_bulk_capacity_claimed;
 pub(super) use resources::check_bulk_capacity_in;
 pub use resources::observe_resources;
+pub use resources::persisted_upstream_pressure;
+pub use resources::TightResource;
+pub use resources::UPSTREAM_PRIORITY;
 
 pub const SCHEMA: &str = concat!(
     include_str!("schema/actor_search_outbox.surql"),
@@ -564,6 +567,7 @@ struct Control {
     pressure_observed_at: String,
     backlog_paused: bool,
     tail_since: String,
+    upstream_priority_since: String,
 }
 #[derive(Clone, SurrealValue)]
 struct Event {
@@ -572,7 +576,7 @@ struct Event {
     cause_job: Option<String>,
 }
 
-const CONTROL_SELECT_SURQL: &str = "SELECT next_sequence,acknowledged_sequence,deployment_id,source_epoch,index_generation,lease_owner,lease_epoch,<string>lease_until AS lease_until,<string>next_start_at AS next_start_at,<string>retry_at AS retry_at,failures,last_error,blocked,pending_json,backfill_after,backfill_complete,effective_limits_json,pressure_paused,pressure_reason,pressure_observed_at,backlog_paused,tail_since FROM ONLY actor_search_control:catalog";
+const CONTROL_SELECT_SURQL: &str = "SELECT next_sequence,acknowledged_sequence,deployment_id,source_epoch,index_generation,lease_owner,lease_epoch,<string>lease_until AS lease_until,<string>next_start_at AS next_start_at,<string>retry_at AS retry_at,failures,last_error,blocked,pending_json,backfill_after,backfill_complete,effective_limits_json,pressure_paused,pressure_reason,pressure_observed_at,backlog_paused,tail_since,upstream_priority_since FROM ONLY actor_search_control:catalog";
 const LEASE_RENEW_WINDOW_SECS: i64 = 15;
 
 fn validate_control(control: Control) -> Result<Control, TxError> {

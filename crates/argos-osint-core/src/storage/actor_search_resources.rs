@@ -7,6 +7,7 @@ use chrono::DateTime;
 use chrono::Duration;
 use chrono::Utc;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
+use fleetworks_contracts::actor_index::ActorIndexPressure;
 use fleetworks_contracts::actor_index::ActorIndexStatus;
 use surrealdb::types::SurrealValue;
 
@@ -22,6 +23,46 @@ use super::Repository;
 use super::RetryPolicy;
 use super::Tx;
 use super::TxError;
+
+/// `pressure_reason` while the index sits at its floor so an incomplete
+/// upstream seed can use the resources. Delivery honors it, the seed never waits on it.
+pub const UPSTREAM_PRIORITY: &str = "upstream_priority";
+/// A pressure sample older than this no longer describes the process.
+const PRESSURE_STALE_SECS: i64 = 30;
+
+/// The resource that is still above its resume line.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TightResource {
+    Memory,
+    Disk,
+}
+
+/// Tight means RSS above the resume line or free disk below its resume line.
+/// A missing reading is never tight; it stays a measurement-unavailable pause.
+fn tight_resource(
+    limits: &ActorIndexLimits,
+    pressure: &ActorIndexPressure,
+) -> Option<TightResource> {
+    let (resident, disk_free) = (pressure.resident_bytes?, pressure.disk_free_bytes?);
+    if resident > limits.memory_resume_bytes {
+        Some(TightResource::Memory)
+    } else if disk_free < limits.disk_resume_free_bytes {
+        Some(TightResource::Disk)
+    } else {
+        None
+    }
+}
+
+/// An open cause is a seed that has committed events the index cannot yet
+/// finish without its remaining chunks.
+async fn upstream_incomplete(repo: &Repository) -> Result<bool, TxError> {
+    let mut response = repo
+        .db()
+        .query("RETURN array::len((SELECT VALUE id FROM actor_search_cause WHERE done = false AND closed = false LIMIT 1)) > 0")
+        .await?
+        .check()?;
+    Ok(response.take::<Option<bool>>(0)? == Some(true))
+}
 
 /// The elected coordinator publishes measured service evidence once per status
 /// observation. A source producer cannot multiply an index budget by workspace.
@@ -64,13 +105,32 @@ pub async fn observe_resources(
         pressure_paused: bool,
         pressure_reason: String,
         pressure_observed_at: String,
+        backlog_paused: bool,
     }
     let mut current = repo
         .db()
-        .query("SELECT deployment_id, source_epoch, lease_owner, lease_epoch, <string>lease_until AS lease_until, effective_limits_json, pressure_paused, pressure_reason, pressure_observed_at FROM ONLY actor_search_control:catalog")
+        .query("SELECT deployment_id, source_epoch, lease_owner, lease_epoch, <string>lease_until AS lease_until, effective_limits_json, pressure_paused, pressure_reason, pressure_observed_at, backlog_paused FROM ONLY actor_search_control:catalog")
         .await?
         .check()?;
-    if let Some(observed) = current.take::<Option<ObservedControl>>(0)? {
+    let observed = current.take::<Option<ObservedControl>>(0)?;
+    // The upstream seed goes first: while it is incomplete and the process is
+    // tight, the index throttles to its floor whatever the service itself saw.
+    // A seed blocked on a full backlog needs the index to drain, so it never yields then.
+    let throttle = !status
+        .active
+        .as_ref()
+        .is_some_and(|active| active.source_complete)
+        && pressure.is_some_and(|value| tight_resource(&status.limits, value).is_some())
+        && !observed
+            .as_ref()
+            .is_some_and(|observed| observed.backlog_paused)
+        && upstream_incomplete(repo).await?;
+    let reason = if throttle {
+        UPSTREAM_PRIORITY.to_owned()
+    } else {
+        reason
+    };
+    if let Some(observed) = observed {
         if observed.lease_owner == lease.owner
             && observed.lease_epoch == lease.epoch as i64
             && instant(&observed.lease_until)? > now
@@ -98,11 +158,19 @@ pub async fn observe_resources(
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
         let limits=limits.clone();let reason=reason.clone();let pressure_json=pressure_json.clone();
         async move {
+            let throttled = reason == UPSTREAM_PRIORITY;
             guard(&tx).await?;let control=control_in(&tx).await?;
             if control.lease_owner!=lease.owner||control.lease_epoch!=lease.epoch as i64||instant(&control.lease_until)?<=now {return Err(invalid("actor_index_lease_lost"));}
             if !control.deployment_id.is_empty()&&(control.deployment_id!=status.deployment_id||control.source_epoch!=status.source_epoch) {return Err(invalid("actor_index_source_identity_mismatch"));}
-            jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET effective_limits_json=$limits,pressure_json=$pressure,pressure_paused=$paused,pressure_reason=$reason,pressure_observed_at=$now RETURN NONE")
-                .bind(("limits",limits)).bind(("pressure",pressure_json)).bind(("paused",!reason.is_empty())).bind(("reason",reason)).bind(("now",now.to_rfc3339()))).await?;
+            // The throttle's start survives repeated observations so the seed can
+            // tell how long the index has already yielded.
+            let since = match (throttled, control.upstream_priority_since.is_empty()) {
+                (false, _) => String::new(),
+                (true, true) => now.to_rfc3339(),
+                (true, false) => control.upstream_priority_since.clone(),
+            };
+            jobs::run(&tx,tx.query("UPDATE actor_search_control:catalog SET effective_limits_json=$limits,pressure_json=$pressure,pressure_paused=$paused,pressure_reason=$reason,pressure_observed_at=$now,upstream_priority_since=$since RETURN NONE")
+                .bind(("limits",limits)).bind(("pressure",pressure_json)).bind(("paused",!reason.is_empty())).bind(("reason",reason)).bind(("now",now.to_rfc3339())).bind(("since",since))).await?;
             Ok(())
         }
     }).await?;
@@ -131,17 +199,74 @@ fn bulk_pause_reason(control: &Control, now: DateTime<Utc>) -> Result<(&str, boo
         backlog >= limits.backlog_pause_events
     };
     let stale = !control.pressure_observed_at.is_empty()
-        && (now - instant(&control.pressure_observed_at)?).num_seconds() > 30;
+        && (now - instant(&control.pressure_observed_at)?).num_seconds() > PRESSURE_STALE_SECS;
     let reason = if backlog_paused {
         "actor_index_backlog"
     } else if stale {
         "actor_index_pressure_stale"
-    } else if control.pressure_paused {
+    } else if control.pressure_paused && control.pressure_reason != UPSTREAM_PRIORITY {
+        // The index yields to the seed; its floor never pauses the seed.
         &control.pressure_reason
     } else {
         ""
     };
     Ok((reason, backlog_paused))
+}
+
+/// Whether delivery must take no new page because the upstream seed goes
+/// first. A page already prepared still finishes: only fresh evidence counts.
+pub(super) fn upstream_throttled(control: &Control, now: DateTime<Utc>) -> Result<bool, TxError> {
+    if !control.pressure_paused
+        || control.backlog_paused
+        || control.pressure_reason != UPSTREAM_PRIORITY
+        || control.pressure_observed_at.is_empty()
+    {
+        return Ok(false);
+    }
+    Ok((now - instant(&control.pressure_observed_at)?).num_seconds() <= PRESSURE_STALE_SECS)
+}
+
+/// The resource still tight once the index has yielded for a whole cooldown.
+/// `None` means the seed keeps going: the index is not throttled, has not had
+/// its cooldown yet, or its evidence is stale. This bounds the seed's wait on
+/// the index so neither side waits on the other forever.
+pub async fn persisted_upstream_pressure(
+    repo: &Repository,
+    now: DateTime<Utc>,
+) -> Result<Option<TightResource>, TxError> {
+    #[derive(SurrealValue)]
+    struct Observed {
+        pressure_reason: String,
+        pressure_observed_at: String,
+        pressure_json: String,
+        effective_limits_json: String,
+        upstream_priority_since: String,
+    }
+    let mut response = repo
+        .db()
+        .query("SELECT pressure_reason, pressure_observed_at, pressure_json, effective_limits_json, upstream_priority_since FROM ONLY actor_search_control:catalog")
+        .await?
+        .check()?;
+    let Some(observed) = response.take::<Option<Observed>>(0)? else {
+        return Ok(None);
+    };
+    if observed.pressure_reason != UPSTREAM_PRIORITY
+        || observed.upstream_priority_since.is_empty()
+        || observed.pressure_observed_at.is_empty()
+    {
+        return Ok(None);
+    }
+    let limits: ActorIndexLimits = serde_json::from_str(&observed.effective_limits_json)
+        .map_err(|_| invalid("actor_index_limits_invalid"))?;
+    if (now - instant(&observed.pressure_observed_at)?).num_seconds() > PRESSURE_STALE_SECS
+        || now - instant(&observed.upstream_priority_since)?
+            < Duration::milliseconds(i64::from(limits.cooldown_ms))
+    {
+        return Ok(None);
+    }
+    let pressure: Option<ActorIndexPressure> = serde_json::from_str(&observed.pressure_json)
+        .map_err(|_| invalid("actor_index_pressure_encoding"))?;
+    Ok(pressure.and_then(|pressure| tight_resource(&limits, &pressure)))
 }
 
 /// Check source capacity under the guard held through the chunk's outbox write.

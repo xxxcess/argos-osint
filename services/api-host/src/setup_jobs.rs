@@ -240,6 +240,20 @@ async fn check_shared_seed_pressure(repo: &Repository) -> anyhow::Result<()> {
     };
     // Physical pressure from the co-located index describes the seed worker too.
     match observation.pressure_reason.as_str() {
+        // The index already yielded to this seed. Give it one cooldown to
+        // release, and fail only if the pressure outlives that.
+        actor_search_outbox::UPSTREAM_PRIORITY => {
+            match actor_search_outbox::persisted_upstream_pressure(repo, chrono::Utc::now()).await?
+            {
+                Some(actor_search_outbox::TightResource::Memory) => {
+                    anyhow::bail!("worker_memory_pressure")
+                }
+                Some(actor_search_outbox::TightResource::Disk) => {
+                    anyhow::bail!("worker_workspace_disk_pressure")
+                }
+                None => Ok(()),
+            }
+        }
         "memory_high_water" => anyhow::bail!("worker_memory_pressure"),
         "disk_high_water" => anyhow::bail!("worker_workspace_disk_pressure"),
         "pressure_measurement_unavailable" | "resource_measurement_unavailable" => {

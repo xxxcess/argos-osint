@@ -2507,3 +2507,192 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     let _ = std::fs::remove_dir_all(&ipc_root);
     let _ = std::fs::remove_dir_all(&fixture_dir);
 }
+
+/// One actor index coordinator turn in the worker's order: elect, publish the
+/// measured sample, then prepare a page under the transport's delivery policy.
+async fn index_turn(
+    repo: &Repository,
+    status: &fleetworks_contracts::actor_index::ActorIndexStatus,
+    at: chrono::DateTime<chrono::Utc>,
+    embedded: bool,
+) -> argos_osint_core::storage::actor_search_outbox::Preparation {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    let lease = outbox::claim(repo, "parity-upstream-index", at)
+        .await
+        .expect("elect the coordinator")
+        .expect("coordinator lease");
+    outbox::observe_resources(repo, &lease, status, at)
+        .await
+        .expect("publish the measured sample");
+    outbox::prepare_with_embedded_policy(repo, "parity-upstream-index", status, at, embedded)
+        .await
+        .expect("prepare under the sample")
+}
+
+/// The seed-first control flag lives in `actor_search_control`, which Embedded
+/// and Distributed share. Both delivery policies must read it the same way.
+async fn upstream_priority_flow(embedded: bool) {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    use fleetworks_contracts::actor_index::ActorIndexGeneration;
+    use fleetworks_contracts::actor_index::ActorIndexPressure;
+    use fleetworks_contracts::actor_index::ActorIndexStatus;
+
+    let transport = if embedded { "embedded" } else { "distributed" };
+    let root = create_private_dir("fleetworks-upstream-priority");
+    let repo = Repository::connect(
+        &Target::Embedded {
+            path: root.join("surreal"),
+        },
+        server::NS,
+        server::DB,
+    )
+    .await
+    .expect("connect embedded surreal");
+    bootstrap::ensure_network_identity(repo.db())
+        .await
+        .expect("ensure network identity");
+    let mut identity = repo
+        .db()
+        .query("SELECT VALUE instance_id FROM ONLY storage_meta:identity")
+        .await
+        .expect("identity")
+        .check()
+        .expect("identity statement");
+    let deployment: Option<String> = identity.take(0).expect("deployment");
+    let mut status = ActorIndexStatus {
+        protocol: 1,
+        deployment_id: deployment.expect("bootstrapped deployment"),
+        source_epoch: "parity-source".into(),
+        schema_version: 1,
+        analyzer_version: 1,
+        tantivy_version: "0.27.0".into(),
+        index_format_version: 7,
+        active: Some(ActorIndexGeneration {
+            generation: "g1".into(),
+            committed_checkpoint: 0,
+            visible_checkpoint: 0,
+            source_complete: false,
+            writer_epoch: 0,
+        }),
+        visible_documents: None,
+        rebuilding: None,
+        retained_generations: 0,
+        retained_generation_ids: Vec::new(),
+        manifest_checksum: None,
+        recovery_available: false,
+        limits: ActorIndexLimits::default(),
+        pressure: Some(ActorIndexPressure {
+            resident_bytes: Some(64 * 1024 * 1024),
+            disk_free_bytes: Some(1024 * 1024 * 1024),
+            query_ewma_ms: 1,
+            commit_ewma_ms: 1,
+            paused: false,
+            reason_code: None,
+            observed_at_unix_ms: 0,
+        }),
+        state: "not_built".into(),
+        reason_code: None,
+    };
+    status.limits.batch_documents = 2;
+    let over_memory = status.limits.memory_resume_bytes + 1;
+    let mut at = chrono::Utc::now();
+    assert!(
+        matches!(
+            index_turn(&repo, &status, at, embedded).await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: an empty source has nothing to deliver"
+    );
+
+    // An open seed cause, an incomplete index and RSS above the resume line.
+    repo.db()
+        .query("CREATE type::record('actor_search_cause','parity-open-seed') SET parent_job='parity-seed-job',operation_id='parity-seed-operation' RETURN NONE")
+        .await
+        .expect("open seed cause")
+        .check()
+        .expect("open seed cause statement");
+    status
+        .pressure
+        .as_mut()
+        .expect("measured pressure")
+        .resident_bytes = Some(over_memory);
+    at += chrono::Duration::seconds(1);
+    index_turn(&repo, &status, at, embedded).await;
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert!(source.pressure_paused, "{transport}: the index yields");
+    assert_eq!(
+        source.pressure_reason,
+        outbox::UPSTREAM_PRIORITY,
+        "{transport}: the floor is recorded under one reason"
+    );
+
+    // Seed admission proceeds while the index is throttled.
+    let actors = (0..3)
+        .map(|number| argos_osint_core::actor_catalog::Actor {
+            id: format!("parity-actor-{number:04}"),
+            source_id: format!("parity:{number}"),
+            name: format!("Harbor Union {number}"),
+            subtype: "organization".into(),
+            aliases: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+        })
+        .collect();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        argos_osint_core::storage::actor_catalog::seed_actors_pinned(
+            &repo,
+            actors,
+            "parity-upstream-first",
+            &std::sync::atomic::AtomicBool::new(false),
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{transport}: the seed waited on the throttled index"))
+    .expect("seed commits");
+
+    // No new page leaves the source while the index is throttled.
+    at += chrono::Duration::seconds(1);
+    assert!(
+        matches!(
+            index_turn(&repo, &status, at, embedded).await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: the throttled index takes no page"
+    );
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert_eq!(
+        (source.acknowledged_sequence, source.next_sequence),
+        (0, 3),
+        "{transport}: the seed's events wait in the outbox"
+    );
+
+    // Below the resume line the same events are delivered.
+    status
+        .pressure
+        .as_mut()
+        .expect("measured pressure")
+        .resident_bytes = Some(64 * 1024 * 1024);
+    at += chrono::Duration::seconds(1);
+    let outbox::Preparation::Batch { prepared, .. } =
+        index_turn(&repo, &status, at, embedded).await
+    else {
+        panic!("{transport}: the index resumes below its resume line");
+    };
+    assert_eq!(prepared.batch.mutations.len(), 2);
+
+    drop(repo);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn upstream_priority_flag_has_one_contract_for_embedded_and_distributed_delivery() {
+    upstream_priority_flow(true).await;
+    upstream_priority_flow(false).await;
+}

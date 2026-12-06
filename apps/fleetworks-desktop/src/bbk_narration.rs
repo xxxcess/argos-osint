@@ -1428,10 +1428,9 @@ pub(crate) fn recorded_policy(scope: &DetailScope<'_>, decision: &AutopilotDecis
             Stage::Observe,
             None,
             decision.revision,
-            observed.active().map_or_else(
-                || rune::row(),
-                |unit| observation_view(&Observation::from_view(observed, unit), kit),
-            ),
+            observed.active().map_or_else(rune::row, |unit| {
+                observation_view(&Observation::from_view(observed, unit), kit)
+            }),
             || {
                 scope.raw(
                     "bbk-observe",

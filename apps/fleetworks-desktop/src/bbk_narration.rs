@@ -13,6 +13,7 @@ use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::Posture;
+use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::StageKind;
 use fleetworks_contracts::bbk::Team;
@@ -27,6 +28,7 @@ use serde::Serialize;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::State;
+use crate::bbk;
 use crate::bbk_timeline;
 use crate::bbk_views;
 use crate::icons;
@@ -369,6 +371,7 @@ pub(crate) struct DetailScope<'a> {
     revision: u64,
     prefix: &'static str,
     recorded_revision: Option<u64>,
+    hide_opponent_plants: bool,
     preferences: ViewPreferences,
     kit: &'a Kit,
 }
@@ -378,6 +381,7 @@ impl<'a> DetailScope<'a> {
         state: &'a State,
         view: &'a SessionView,
         turn: u32,
+        finished: bool,
         preferences: ViewPreferences,
         kit: &'a Kit,
     ) -> Self {
@@ -388,6 +392,7 @@ impl<'a> DetailScope<'a> {
             revision: view.revision,
             prefix: "history-",
             recorded_revision: None,
+            hide_opponent_plants: !finished,
             preferences,
             kit,
         }
@@ -525,6 +530,9 @@ impl<'a> DetailScope<'a> {
     }
 
     pub(crate) fn event(&self, id: &str, event: &EventRecord) -> El {
+        if let Some(unit) = self.hidden_planter(&event.kind) {
+            return quiet(format!("{unit} plants a bomb"), self.kit).key(id.to_owned());
+        }
         let caption = bbk_timeline::event_text(&event.kind);
         self.row(
             id,
@@ -532,6 +540,42 @@ impl<'a> DetailScope<'a> {
             &caption,
             bbk_timeline::event_caption(&event.kind, self.view, self.kit),
             || self.raw(id, "Committed event", Some(event)),
+        )
+    }
+
+    fn hidden_planter<'event>(&self, kind: &'event EventKind) -> Option<&'event str> {
+        match kind {
+            EventKind::BombPlanted { unit, .. }
+                if self.hide_opponent_plants
+                    && self
+                        .view
+                        .unit(unit)
+                        .is_none_or(|owner| owner.team != self.view.perspective) =>
+            {
+                Some(unit)
+            }
+            _ => None,
+        }
+    }
+
+    fn raw_events(&self, id: &str, caption: &str, events: &[EventRecord]) -> El {
+        let visible: Vec<&EventRecord> = events
+            .iter()
+            .filter(|event| self.hidden_planter(&event.kind).is_none())
+            .collect();
+        self.raw(id, caption, Some(&visible))
+    }
+
+    fn raw_published_view(&self, view: Option<&SessionView>) -> El {
+        let redacted = view.filter(|_| self.hide_opponent_plants).map(|view| {
+            let mut view = view.clone();
+            bbk::hide_archived_opponent_bombs(&mut view);
+            view
+        });
+        self.raw(
+            "bbk-publish",
+            "Recorded end-of-turn view",
+            redacted.as_ref().or(view),
         )
     }
 
@@ -1481,6 +1525,7 @@ pub(crate) fn panel(
         revision: record.map_or(view.revision, |record| record.revision),
         prefix: "live-",
         recorded_revision: None,
+        hide_opponent_plants: turn != view_turn && view.status != SessionStatus::Finished,
         preferences,
         kit,
     };
@@ -1586,13 +1631,7 @@ pub(crate) fn panel(
                 record.stage,
                 scope.revision,
                 execution_view(&scope, record),
-                || {
-                    scope.raw(
-                        "bbk-execute",
-                        "Committed execution events",
-                        Some(&record.events),
-                    )
-                },
+                || scope.raw_events("bbk-execute", "Committed execution events", &record.events),
             ));
         }
         if record.stage == Some(Stage::Published) {
@@ -1606,15 +1645,11 @@ pub(crate) fn panel(
                     rune::col()
                         .w_full()
                         .gap(4.0)
-                        .child(scope.raw(
-                            "bbk-publish",
-                            "Recorded end-of-turn view",
-                            record.published_view.as_deref(),
-                        ))
-                        .child(scope.raw(
+                        .child(scope.raw_published_view(record.published_view.as_deref()))
+                        .child(scope.raw_events(
                             "bbk-publish-events",
                             "Published events",
-                            Some(&record.events),
+                            &record.events,
                         ))
                 },
             ));

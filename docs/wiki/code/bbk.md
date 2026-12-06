@@ -88,6 +88,8 @@ The `bbk-trainer` binary runs staged, seeded calibration, generates training dat
 
 The timeline shows each turn's end snapshot and an **event n of m** label. Stepping events derives intermediate frames from the previous turn's end snapshot plus this turn's recorded events (`SessionView::apply_recorded`); it applies recorded outcomes only and never runs rules or draws randomness.
 
+While a game is active, earlier-turn boards and event details hide the opposing player's planted bomb squares. The event list still records that a unit planted a bomb. Completed timelines show the recorded planting details.
+
 ## Verification
 
 - `bbk-trainer` tests and the calibration, training and evaluation workflow exercise the same pure game and policy modules used by the companion.

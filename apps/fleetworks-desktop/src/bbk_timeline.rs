@@ -448,13 +448,19 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .role("alert"),
         );
     }
-    let Some(turn) = timeline.current() else {
+    let (Some(turn), Some(frame)) = (timeline.current(), timeline.frame()) else {
         return body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"));
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
     let size = ((width.min(height - 140.0) - 40.0) / 14.0).clamp(15.0, 34.0);
-    let frame = timeline.frame().unwrap_or_else(|| turn.end.clone());
-    let scope = DetailScope::timeline(state, &frame, turn.turn, preferences, kit);
+    let scope = DetailScope::timeline(
+        state,
+        &frame,
+        turn.turn,
+        timeline.is_finished(),
+        preferences,
+        kit,
+    );
     let board = bbk_views::board(
         "bbk-replay-board",
         &frame,

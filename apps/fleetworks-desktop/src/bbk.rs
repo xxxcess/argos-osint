@@ -115,6 +115,7 @@ impl Default for Setup {
 pub(crate) struct Timeline {
     pub(crate) session: String,
     pub(crate) name: String,
+    known_finished: bool,
     pub(crate) turns: Vec<TurnRecord>,
     pub(crate) next_after_turn: Option<u32>,
     pub(crate) live_revision: u64,
@@ -169,25 +170,43 @@ impl Timeline {
     #[must_use]
     pub(crate) fn frame(&self) -> Option<SessionView> {
         let current = self.current()?;
-        let (Some(event), Some(previous)) = (
+        let mut frame = if let (Some(event), Some(previous)) = (
             self.event,
             self.selected
                 .checked_sub(1)
                 .and_then(|index| self.turns.get(index)),
-        ) else {
-            return Some(current.end.clone());
+        ) {
+            let mut frame = previous.end.clone();
+            for record in current.events.iter().take(event + 1) {
+                frame.apply_recorded(&record.kind);
+            }
+            frame
+        } else {
+            current.end.clone()
         };
-        let mut frame = previous.end.clone();
-        for record in current.events.iter().take(event + 1) {
-            frame.apply_recorded(&record.kind);
+        if !self.is_finished() {
+            hide_archived_opponent_bombs(&mut frame);
         }
         Some(frame)
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.known_finished
+            || self
+                .turns
+                .last()
+                .is_some_and(|turn| turn.end.status == SessionStatus::Finished)
     }
 
     #[must_use]
     pub(crate) fn at_end(&self) -> bool {
         self.selected + 1 >= self.turns.len() && self.next_after_turn.is_none()
     }
+}
+
+/// A closed turn in an active game must not reveal an opponent's planted squares.
+pub(crate) fn hide_archived_opponent_bombs(view: &mut SessionView) {
+    view.bombs.retain(|bomb| bomb.team == view.perspective);
 }
 
 /// All Apps and BBK presentation state.
@@ -220,7 +239,6 @@ pub(crate) struct BbkState {
     progress_at: f64,
     pending_perspective: Option<Team>,
     pending_pause: Option<bool>,
-    request_seq: u64,
     pub(crate) sessions: Load<Vec<SessionSummary>>,
     pub(crate) sessions_cursor: Option<String>,
     sessions_request: Option<RequestTask>,
@@ -228,6 +246,7 @@ pub(crate) struct BbkState {
     pub(crate) timeline: Option<Timeline>,
     pub(crate) timeline_error: Option<String>,
     history_request: Option<RequestTask>,
+    history_request_generation: u64,
     pub(crate) timeline_perspective: Option<Team>,
     /// Fixture only: commands the confirm gate released (no effects run in fixtures).
     pub(crate) fixture_sent: Vec<Vec<Command>>,
@@ -441,12 +460,14 @@ impl State {
         Some(RequestTask(task.abort_handle()))
     }
 
-    fn bbk_next_request_id(&mut self, prefix: &str) -> String {
-        self.bbk.request_seq += 1;
-        format!(
-            "{prefix}-{}-{}",
-            self.connection.epoch, self.bbk.request_seq
-        )
+    fn bbk_request_id(&mut self) -> Option<String> {
+        match crate::platform::request_id() {
+            Ok(id) => Some(id),
+            Err(error) => {
+                self.bbk.error = Some(error.to_string());
+                None
+            }
+        }
     }
 
     /// Apps are only served by an Embedded companion to a registered workstation.
@@ -653,8 +674,11 @@ impl State {
                 .map(|entry| RosterEntry::new(entry.kind, entry.autopilot && available))
                 .collect::<Vec<_>>()
         });
+        let Some(request_id) = self.bbk_request_id() else {
+            return;
+        };
         let request = SessionCreateRequest {
-            request_id: self.bbk_next_request_id("bbk-create"),
+            request_id,
             name: None,
             p1,
             p2,
@@ -1004,8 +1028,11 @@ impl State {
             controller_epoch: view.controller_epoch,
             commands,
         };
+        let Some(request_id) = self.bbk_request_id() else {
+            return;
+        };
         let request = CommandRequest {
-            request_id: self.bbk_next_request_id("bbk-command"),
+            request_id,
             ..request
         };
         self.bbk.busy = true;
@@ -1032,8 +1059,11 @@ impl State {
             request_id: String::new(),
             controller_epoch: view.controller_epoch,
         };
+        let Some(request_id) = self.bbk_request_id() else {
+            return;
+        };
         let request = AutopilotRequest {
-            request_id: self.bbk_next_request_id("bbk-autopilot"),
+            request_id,
             ..request
         };
         let progress = AutopilotProgressQuery {
@@ -1120,8 +1150,11 @@ impl State {
             request_id: String::new(),
             controllers: Vec::new(),
         };
+        let Some(request_id) = self.bbk_request_id() else {
+            return;
+        };
         let request = ControlRequest {
-            request_id: self.bbk_next_request_id("bbk-control"),
+            request_id,
             ..request
         };
         self.bbk.busy = true;
@@ -1206,6 +1239,7 @@ impl State {
         self.bbk.timeline = Some(Timeline {
             session: summary.session.clone(),
             name: summary.name.clone(),
+            known_finished: summary.status == SessionStatus::Finished,
             speed: 1.0,
             ..Timeline::default()
         });
@@ -1244,20 +1278,29 @@ impl State {
             after_turn,
             limit: None,
         };
+        let perspective = query.perspective;
+        self.bbk.history_request_generation += 1;
+        let generation = self.bbk.history_request_generation;
         self.bbk.history_request = self.bbk_launch(
             move |client| async move { client.bbk_history(&query).await },
             move |state, result: Result<HistoryPage, String>| {
+                if state.bbk.history_request_generation != generation {
+                    return;
+                }
                 state.bbk.history_request = None;
                 let Some(timeline) = state.bbk.timeline.as_mut() else {
                     return;
                 };
                 match result {
-                    Ok(page) if page.session == timeline.session => {
+                    Ok(page)
+                        if page.session == timeline.session && page.perspective == perspective =>
+                    {
                         let first_page = after_turn.is_none();
                         if first_page {
                             timeline.turns.clear();
                         }
                         timeline.turns.extend(page.turns);
+                        timeline.known_finished = timeline.is_finished();
                         timeline.next_after_turn = page.next_after_turn;
                         timeline.live_revision = page.live_revision;
                         if first_page {
@@ -2215,15 +2258,28 @@ impl State {
                         controller: Controller::Autopilot,
                         source: DecisionSource::Autopilot,
                         end,
-                        events: vec![EventRecord {
-                            seq: 46,
-                            parent: None,
-                            turn: initial.turn,
-                            revision: 23,
-                            kind: EventKind::TurnEnded {
-                                unit: initial.unit.clone(),
+                        events: vec![
+                            EventRecord {
+                                seq: 45,
+                                parent: None,
+                                turn: initial.turn,
+                                revision: 22,
+                                kind: EventKind::BombPlanted {
+                                    unit: "P2-B1".into(),
+                                    bomb: "BM2".into(),
+                                    cell: Cell::new(7, 3),
+                                },
                             },
-                        }],
+                            EventRecord {
+                                seq: 46,
+                                parent: None,
+                                turn: initial.turn,
+                                revision: 23,
+                                kind: EventKind::TurnEnded {
+                                    unit: initial.unit.clone(),
+                                },
+                            },
+                        ],
                         autopilot: vec![initial, replanned],
                     };
                     for row in ["bbk-decision-21", "bbk-route-A2"] {
@@ -2261,6 +2317,9 @@ impl State {
 mod tests {
     use fleetworks_contracts::bbk::AppEntry;
     use fleetworks_contracts::bbk::AppPhase;
+    use fleetworks_contracts::bbk::BombView;
+    use fleetworks_contracts::bbk::DecisionSource;
+    use fleetworks_contracts::bbk::EventKind;
     use fleetworks_contracts::bbk::FieldView;
     use fleetworks_contracts::bbk::Fright;
     use fleetworks_contracts::bbk::BBK_APP_ID;
@@ -2621,6 +2680,224 @@ mod tests {
     }
 
     #[test]
+    fn first_game_after_relaunch_has_a_new_request_identity() {
+        let mut first = crate::tests::registered_fixture();
+        let mut relaunched = crate::tests::registered_fixture();
+        assert_ne!(
+            first.bbk_request_id().expect("first game request"),
+            relaunched
+                .bbk_request_id()
+                .expect("new game after relaunch")
+        );
+    }
+
+    fn planting_turn(perspective: Team) -> TurnRecord {
+        let mut end = fixture_view(perspective, "P2-B1", false);
+        let planted = BombView {
+            id: "fixture-plant".to_owned(),
+            team: Team::P2,
+            cell: Cell::new(7, 3),
+            fuse_ends_turn: end.turn + 3,
+            public: true,
+        };
+        let events = vec![
+            EventRecord {
+                seq: 90,
+                parent: None,
+                turn: end.turn,
+                revision: end.revision,
+                kind: EventKind::BombPlanted {
+                    unit: "P2-B1".to_owned(),
+                    bomb: planted.id.clone(),
+                    cell: planted.cell,
+                },
+            },
+            EventRecord {
+                seq: 91,
+                parent: None,
+                turn: end.turn,
+                revision: end.revision + 1,
+                kind: EventKind::TurnEnded {
+                    unit: "P2-B1".to_owned(),
+                },
+            },
+        ];
+        end.bombs.push(planted);
+        TurnRecord {
+            turn: end.turn,
+            unit: Some("P2-B1".to_owned()),
+            controller: Controller::Manual,
+            source: DecisionSource::Manual,
+            end,
+            events,
+            autopilot: Vec::new(),
+        }
+    }
+
+    fn assert_plant_label(runtime: &rune::Runtime<State>, key: &str, shows_square: bool) {
+        let label = if shows_square {
+            "P2-B1 plants a bomb at [7, 3]"
+        } else {
+            "P2-B1 plants a bomb"
+        };
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key)
+                    && (element.label.as_deref() == Some(label)
+                        || element.text.as_deref() == Some(label))
+            }),
+            "expected {label} in {key}"
+        );
+    }
+
+    #[test]
+    fn live_history_hides_the_opponents_bomb_in_labels_and_copied_payloads_after_handoff() {
+        let mut runtime = runtime("game", (1280.0, 800.0));
+        for (perspective, after_handoff) in [
+            (Team::P1, false),
+            (Team::P2, false),
+            (Team::P2, true),
+            (Team::P1, true),
+            (Team::P2, true),
+            (Team::P1, true),
+        ] {
+            runtime.update(|state, _| {
+                state.bbk_set_perspective(perspective);
+                let planted = planting_turn(perspective);
+                let mut view = planted.end.clone();
+                if after_handoff {
+                    view.turn += 1;
+                    view.revision += 2;
+                    view.active_unit = Some("P1-K1".to_owned());
+                    hide_archived_opponent_bombs(&mut view);
+                }
+                state.bbk.narration = Narration::default();
+                state.bbk.details = Details::default();
+                state.bbk.narration.restore(&view, vec![planted]);
+                state.bbk.view = Some(view);
+            });
+            runtime.frame(0.2);
+            if after_handoff {
+                press_with_keyboard(&mut runtime, "bbk-live-turn-6");
+            }
+
+            let shows_square = !after_handoff || perspective == Team::P2;
+            assert_plant_label(&runtime, "bbk-committed-90", shows_square);
+            if shows_square {
+                press_with_keyboard(&mut runtime, "bbk-committed-90");
+                assert!(text_of(&runtime, "bbk-committed-90-raw")
+                    .expect("visible planting event")
+                    .contains("fixture-plant"));
+            }
+            assert_eq!(
+                runtime.find("bbk-committed-90-copy").is_some(),
+                shows_square
+            );
+
+            press_with_keyboard(&mut runtime, "bbk-stage-execute");
+            let events =
+                text_of(&runtime, "bbk-execute-raw").expect("committed event copy payload");
+            assert_eq!(events.contains("fixture-plant"), shows_square);
+            assert!(events.contains("turn_ended"));
+            press_with_keyboard(&mut runtime, "bbk-stage-published");
+            for key in ["bbk-publish-raw", "bbk-publish-events-raw"] {
+                let raw = text_of(&runtime, key).expect("published copy payload");
+                assert_eq!(raw.contains("fixture-plant"), shows_square, "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn active_timeline_hides_opponent_plants_and_finished_replay_restores_them() {
+        let mut runtime = runtime("timeline", (1280.0, 800.0));
+        for (perspective, finished) in [
+            (Team::P1, false),
+            (Team::P2, false),
+            (Team::P1, false),
+            (Team::P1, true),
+        ] {
+            runtime.update(|state, _| {
+                state.bbk_set_timeline_perspective(perspective);
+                let timeline = state.bbk.timeline.as_mut().expect("game timeline");
+                let planted = planting_turn(perspective);
+                let mut before = planted.clone();
+                before.turn -= 1;
+                before.end.turn = before.turn;
+                before.end.bombs.retain(|bomb| bomb.id != "fixture-plant");
+                before.events.clear();
+                timeline.turns = vec![before, planted];
+                timeline.selected = 1;
+                timeline.event = None;
+                if finished {
+                    let mut final_turn = timeline.turns[1].clone();
+                    final_turn.turn += 1;
+                    final_turn.end.turn = final_turn.turn;
+                    final_turn.end.status = SessionStatus::Finished;
+                    final_turn.events.clear();
+                    timeline.turns.push(final_turn);
+                }
+            });
+            runtime.frame(0.2);
+            let shows_square = perspective == Team::P2 || finished;
+            assert_plant_label(&runtime, "bbk-event-90", shows_square);
+            for stepping in [false, true] {
+                if stepping {
+                    runtime.update(|state, _| {
+                        state.bbk.timeline.as_mut().expect("timeline").step_event(1);
+                    });
+                    runtime.frame(0.3);
+                }
+                let frame = runtime
+                    .state
+                    .bbk
+                    .timeline
+                    .as_ref()
+                    .unwrap()
+                    .frame()
+                    .unwrap();
+                assert_eq!(
+                    frame.bombs.iter().any(|bomb| bomb.id == "fixture-plant"),
+                    shows_square,
+                    "timeline replay frame while event stepping is {stepping}"
+                );
+            }
+            if shows_square {
+                press_with_keyboard(&mut runtime, "bbk-event-90");
+                assert!(text_of(&runtime, "bbk-event-90-raw")
+                    .expect("visible archived planting event")
+                    .contains("fixture-plant"));
+            }
+            assert_eq!(runtime.find("bbk-event-90-copy").is_some(), shows_square);
+        }
+    }
+
+    #[test]
+    fn finished_timeline_shows_opponent_plants_on_a_partial_history_page() {
+        let mut runtime = runtime("timeline", (1280.0, 800.0));
+        runtime.update(|state, _| {
+            let Load::Ready(sessions) = &state.bbk.sessions else {
+                panic!("session list fixture");
+            };
+            let mut summary = sessions[0].clone();
+            summary.status = SessionStatus::Finished;
+            summary.turns = 8;
+            state.bbk_open_timeline(&summary);
+
+            let planted = planting_turn(Team::P1);
+            let timeline = state.bbk.timeline.as_mut().expect("game timeline");
+            timeline.next_after_turn = Some(planted.turn);
+            timeline.turns.push(planted);
+        });
+        runtime.frame(0.2);
+        assert_plant_label(&runtime, "bbk-event-90", true);
+        press_with_keyboard(&mut runtime, "bbk-event-90");
+        assert!(text_of(&runtime, "bbk-event-90-raw")
+            .expect("visible archived planting event on the first page")
+            .contains("fixture-plant"));
+        assert!(runtime.find("bbk-event-90-copy").is_some());
+    }
+
+    #[test]
     fn progressive_narration_reveals_only_observed_stages_and_public_opponent_actions() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             for (scene, phase, next) in [
@@ -2757,6 +3034,7 @@ mod tests {
     #[test]
     fn archived_policy_decisions_keep_matching_routes_independent() {
         let mut runtime = runtime("timeline", (640.0, 480.0));
+        assert_plant_label(&runtime, "bbk-event-45", false);
         let first_route = "bbk-decision-21-route-A2";
         let replanned_route = "bbk-decision-22-route-A2";
         assert_eq!(

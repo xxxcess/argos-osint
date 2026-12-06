@@ -14,13 +14,23 @@ use tokio::io::AsyncReadExt;
 const POLICY_FILE: &str = "bbk-policy.f32";
 
 async fn load_policy(path: &Path) -> Result<Policy, FallbackReason> {
-    let file = tokio::fs::File::open(path).await.map_err(|error| {
-        if error.kind() == ErrorKind::NotFound {
-            FallbackReason::MissingPolicy
-        } else {
-            FallbackReason::InvalidPolicy
-        }
-    })?;
+    // This optional file is read before the companion can serve IPC.
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => FallbackReason::MissingPolicy,
+            _ => FallbackReason::InvalidPolicy,
+        })?;
+    let metadata = file
+        .metadata()
+        .await
+        .map_err(|_| FallbackReason::InvalidPolicy)?;
+    if !metadata.is_file() {
+        return Err(FallbackReason::InvalidPolicy);
+    }
     let mut bytes = Vec::with_capacity(MODEL_BYTES);
     file.take(MODEL_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
@@ -108,6 +118,27 @@ mod tests {
         assert_eq!(
             load_policy(&path).await.unwrap_err(),
             FallbackReason::IncompatiblePolicy
+        );
+    }
+
+    #[tokio::test]
+    async fn loader_rejects_directories_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_policy(root.path()).await.unwrap_err(),
+            FallbackReason::InvalidPolicy
+        );
+
+        let checkpoint = root.path().join("checkpoint.bbk");
+        let model = Policy::from_parameters(&vec![0.0; PARAMETERS]).unwrap();
+        tokio::fs::write(&checkpoint, model.to_bytes())
+            .await
+            .unwrap();
+        let path = root.path().join("bbk-policy.f32");
+        tokio::fs::symlink(&checkpoint, &path).await.unwrap();
+        assert_eq!(
+            load_policy(&path).await.unwrap_err(),
+            FallbackReason::InvalidPolicy
         );
     }
 }

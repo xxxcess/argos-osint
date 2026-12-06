@@ -77,7 +77,7 @@ The worker negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `cho
 
 Every plan selection writes one versioned `AutopilotDecision` record (`v: 1`), and the client shows it in two places:
 
-- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab, then Enter) expands input and output. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
+- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab to it, then Space) expands input and output. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
 - **Data → BBK timeline:** each recorded decision gets an expandable row right after the first Auto pilot action it caused. An Auto pilot turn recorded before these records existed shows `Auto pilot input and output: not recorded.`
 
 | Part | Field | Shown as |

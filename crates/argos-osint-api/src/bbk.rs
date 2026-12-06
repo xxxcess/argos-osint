@@ -615,11 +615,11 @@ impl BbkService {
                 break;
             }
             // The model only picks among the deterministic shortlist; anything else falls back.
-            let selection = self.select(&current, &plans).await;
-            run.source = selection.source;
-            sources.push(selection.source);
-            let record = selection.record(&current, &plans);
-            let Some(plan) = plans.into_iter().nth(selection.index) else {
+            let picked = self.select(&current, &plans).await;
+            run.source = picked.source;
+            sources.push(picked.source);
+            let record = picked.record(&current, &plans);
+            let Some(plan) = plans.into_iter().nth(picked.index) else {
                 break;
             };
             tracing::info!(

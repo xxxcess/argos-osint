@@ -2052,8 +2052,9 @@ mod tests {
                     && element.role == "button"),
             "{key} is a focusable button"
         );
+        // Space presses a focused button (Return is for rows and links).
         runtime.key(rune::KeyEvent {
-            key: rune::Key::Enter,
+            key: rune::Key::Text(" ".into()),
             mods: rune::Mods::default(),
         });
         runtime.frame(0.5);
@@ -2103,7 +2104,7 @@ mod tests {
                 text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
                 Some("Turn 4 · P2-B1: hidden (opponent's Auto pilot)")
             );
-            // Keyboard: Enter on the toggle collapses the card.
+            // Keyboard: Space on the focused toggle collapses the card.
             press_with_keyboard(&mut runtime, "bbk-autopilot-toggle");
             assert!(!runtime.state.bbk.autopilot_open);
             assert!(runtime.find("bbk-autopilot-packet").is_none(), "{size:?}");

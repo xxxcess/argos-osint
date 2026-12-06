@@ -26,6 +26,7 @@ use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_api::inbox_qa::CancellationToken;
 use argos_osint_core::hardware;
+use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
@@ -637,14 +638,21 @@ impl QaWorkerSupervisor {
     pub(crate) async fn choose(&self, request: QaChoiceRequest) -> Result<Option<String>> {
         request.validate()?;
         let deadline = tokio::time::Instant::now() + CHOICE_LIMIT;
+        // Failures carry a typed BBK fallback reason so Auto pilot can record why.
         let mut slot = self
             .session
             .try_lock()
-            .map_err(|_| anyhow!("QA worker is busy"))?;
+            .map_err(|_| anyhow::Error::new(FallbackReason::Busy).context("QA worker is busy"))?;
         let session = slot
             .as_mut()
-            .filter(|session| session.lifecycle == WorkerLifecycle::Ready && session.choice)
-            .ok_or_else(|| anyhow!("QA choice is unavailable"))?;
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| {
+                anyhow::Error::new(FallbackReason::Unavailable).context("QA choice is unavailable")
+            })?;
+        if !session.choice {
+            return Err(anyhow::Error::new(FallbackReason::NotNegotiated)
+                .context("QA choice support was not negotiated"));
+        }
         let child_pid = session.child_id();
         let resident_limit = session.resident_limit;
         session.lifecycle = WorkerLifecycle::Busy;
@@ -653,7 +661,8 @@ impl QaWorkerSupervisor {
             error = guard_resident(child_pid, resident_limit) => Err(error),
             result = timeout_at(deadline, session.choose(&request)) => match result {
                 Ok(result) => result,
-                Err(_) => Err(anyhow!("QA choice exceeded its budget")),
+                Err(_) => Err(anyhow::Error::new(FallbackReason::Timeout)
+                    .context("QA choice exceeded its budget")),
             },
         };
         if result.is_ok() {
@@ -2133,13 +2142,26 @@ mod tests {
         let (reader, writer) = io.into_split();
         let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
         *supervisor.session.lock().await = Some(choice_session(writer, reader, false));
-        assert!(
-            supervisor.choose(choice_request()).await.is_err(),
+        let reason = |error: anyhow::Error| error.downcast_ref::<FallbackReason>().copied();
+        assert_eq!(
+            supervisor
+                .choose(choice_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::NotNegotiated),
             "an older worker without the choice command is never sent one"
         );
         let held = supervisor.session.lock().await;
         let started = std::time::Instant::now();
-        assert!(supervisor.choose(choice_request()).await.is_err());
+        assert_eq!(
+            supervisor
+                .choose(choice_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::Busy)
+        );
         assert!(
             started.elapsed() < Duration::from_millis(100),
             "busy worker: immediate fallback"

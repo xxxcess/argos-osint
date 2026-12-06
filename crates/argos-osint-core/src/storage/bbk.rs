@@ -7,6 +7,7 @@
 //! workstation; every read and write checks that owner. BBK tables sit outside
 //! the OSINT memory graph and its retention policies.
 
+use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::EventRecord;
@@ -15,6 +16,7 @@ use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionSummary;
 use fleetworks_contracts::bbk::SessionsPage;
+use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
 use surrealdb::types::SurrealValue;
 
 use super::jobs;
@@ -148,6 +150,14 @@ struct EventRow {
 }
 
 #[derive(SurrealValue)]
+struct DecisionRow {
+    turn: i64,
+    version: i64,
+    record_json: String,
+    revision: i64,
+}
+
+#[derive(SurrealValue)]
 struct HeadRow {
     owner: String,
     revision: i64,
@@ -182,6 +192,8 @@ pub struct StoredTurn {
     pub source: DecisionSource,
     pub state: GameState,
     pub events: Vec<EventRecord>,
+    /// Auto pilot selections recorded in this turn, oldest first (unprojected).
+    pub decisions: Vec<AutopilotDecision>,
 }
 
 /// Everything one accepted action commits.
@@ -519,6 +531,38 @@ pub async fn commit(repo: &Repository, owner: &str, commit: &Commit<'_>) -> Resu
     Ok(())
 }
 
+/// Record one Auto pilot selection after its actions committed. A retry overwrites the
+/// same row (keyed by the revision the shortlist was issued at).
+pub async fn record_decision(
+    repo: &Repository,
+    session: &str,
+    record: &AutopilotDecision,
+) -> Result<(), TxError> {
+    let record_json = serde_json::to_string(record).map_err(|_| abort("bbk:encode"))?;
+    repo.db()
+        .query(
+            "UPSERT $row SET session=$sid, turn=$turn, revision=$revision, unit=$unit, \
+             version=$version, record_json=$record, created_ms=$now RETURN NONE",
+        )
+        .bind((
+            "row",
+            jobs::rid(
+                "bbk_decision",
+                &format!("{session}/{:012}", record.revision),
+            ),
+        ))
+        .bind(("sid", session.to_owned()))
+        .bind(("turn", i64::from(record.turn)))
+        .bind(("revision", to_i64(record.revision)))
+        .bind(("unit", record.unit.clone()))
+        .bind(("version", i64::from(record.v)))
+        .bind(("record", record_json))
+        .bind(("now", chrono::Utc::now().timestamp_millis()))
+        .await?
+        .check()?;
+    Ok(())
+}
+
 /// Commit a pause or resume (no action row; events and head only).
 pub async fn commit_control(
     repo: &Repository,
@@ -672,12 +716,39 @@ pub async fn history(
         .into_iter()
         .filter_map(|row| serde_json::from_str(&row.payload).ok())
         .collect();
+    let mut result = repo
+        .db()
+        .query(
+            "SELECT turn, version, record_json, revision FROM bbk_decision WHERE session=$sid \
+             AND turn >= $first AND turn <= $last ORDER BY revision ASC",
+        )
+        .bind(("sid", session.to_owned()))
+        .bind(("first", first_turn))
+        .bind(("last", last_turn))
+        .await?
+        .check()?;
+    let decisions: Vec<DecisionRow> = result.take(0)?;
+    // Another record version, or one that no longer parses, reads as "not recorded".
+    let mut decisions: Vec<(i64, AutopilotDecision)> = decisions
+        .into_iter()
+        .filter(|row| row.version == i64::from(AUTOPILOT_RECORD_VERSION))
+        .filter_map(|row| {
+            serde_json::from_str::<AutopilotDecision>(&row.record_json)
+                .ok()
+                .filter(|record| record.v == AUTOPILOT_RECORD_VERSION)
+                .map(|record| (row.turn, record))
+        })
+        .collect();
     let mut turns = Vec::with_capacity(rows.len());
     for row in rows {
         let turn = u32::try_from(row.turn).unwrap_or(0);
         let (mine, rest): (Vec<EventRecord>, Vec<EventRecord>) =
             events.into_iter().partition(|event| event.turn == turn);
         events = rest;
+        let (chosen, rest): (Vec<_>, Vec<_>) = decisions
+            .into_iter()
+            .partition(|(decision_turn, _)| *decision_turn == row.turn);
+        decisions = rest;
         turns.push(StoredTurn {
             turn,
             unit: row.unit,
@@ -685,6 +756,7 @@ pub async fn history(
             source: source_from(&row.source),
             state: parse_state(&row.state_json)?,
             events: mine,
+            decisions: chosen.into_iter().map(|(_, record)| record).collect(),
         });
     }
     Ok((turns, more))
@@ -829,6 +901,61 @@ mod tests {
             .unwrap();
         let recorded = replay.closed.unwrap().snapshot;
         assert_eq!(recorded.canonical_hash(), turns[1].state.canonical_hash());
+    }
+
+    fn decision(turn: u32, revision: u64, unit: &str) -> AutopilotDecision {
+        use fleetworks_contracts::bbk::FallbackReason;
+        use fleetworks_contracts::bbk::PlanView;
+        use fleetworks_contracts::bbk::Team;
+        AutopilotDecision {
+            v: AUTOPILOT_RECORD_VERSION,
+            decision: format!("D{revision}_0"),
+            turn,
+            revision,
+            unit: unit.to_owned(),
+            team: Team::P1,
+            packet: Some("BBK tactics on a 14x14 grid.\nBest plan number:".to_owned()),
+            plans: vec![PlanView {
+                choice: "C1".to_owned(),
+                commands: vec![Command::EndTurn],
+                score: 7,
+                summary: "End turn".to_owned(),
+            }],
+            choice: Some("C1".to_owned()),
+            source: DecisionSource::Fallback,
+            reason: Some(FallbackReason::Busy),
+            latency_ms: Some(3),
+            ran: 1,
+            cut_short: false,
+            hidden: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_records_round_trip_with_their_turn_and_other_versions_read_as_not_recorded() {
+        let (_root, repo) = repo("bbk_decisions").await;
+        let (state, events) = new_game();
+        create(&repo, "ws-a", &meta("S1"), &state, &events)
+            .await
+            .unwrap();
+        let before = load(&repo, "ws-a", "S1").await.unwrap().unwrap().state;
+        let unit = before.active_unit.clone().unwrap();
+        let record = decision(before.turn, before.revision, &unit);
+        record_decision(&repo, "S1", &record).await.unwrap();
+        // A retry overwrites the same row instead of adding a second one.
+        record_decision(&repo, "S1", &record).await.unwrap();
+        // A record from a future version is skipped, so the timeline says "not recorded".
+        let mut future = decision(before.turn, before.revision + 50, &unit);
+        future.v = AUTOPILOT_RECORD_VERSION + 1;
+        record_decision(&repo, "S1", &future).await.unwrap();
+        end_turn(&repo, "ws-a", "S1", "R1").await;
+        let (turns, _) = history(&repo, "S1", None, 10).await.unwrap();
+        assert!(turns[0].decisions.is_empty(), "turn 0 has no decisions");
+        let closed = turns
+            .iter()
+            .find(|turn| turn.turn == before.turn)
+            .expect("the acting unit's closed turn");
+        assert_eq!(closed.decisions, vec![record]);
     }
 
     #[tokio::test]

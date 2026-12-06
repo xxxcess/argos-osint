@@ -118,6 +118,7 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "bbk_session",
         "bbk_turn",
         "bbk_action",
+        "bbk_decision",
         "bbk_event",
         "bbk_entity",
         "bbk_relation",
@@ -178,6 +179,7 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         ("bbk_session", "bbk_session_owner"),
         ("bbk_turn", "bbk_turn_session_turn"),
         ("bbk_action", "bbk_action_request"),
+        ("bbk_decision", "bbk_decision_session_turn"),
         ("bbk_event", "bbk_event_session_seq"),
         ("bbk_relation", "bbk_relation_session_turn"),
     ] {

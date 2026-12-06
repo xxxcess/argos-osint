@@ -1171,6 +1171,9 @@ pub struct CommandReceipt {
     pub source: DecisionSource,
     pub events: Vec<EventRecord>,
     pub view: SessionView,
+    /// Auto pilot selections in this turn, projected for the request's perspective.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autopilot: Vec<AutopilotDecision>,
 }
 
 /// One shortlisted plan.
@@ -1190,6 +1193,145 @@ pub struct Candidates {
     pub unit: String,
     pub revision: u64,
     pub plans: Vec<PlanView>,
+}
+
+/// Version of the stored [`AutopilotDecision`] record. Records of another version read
+/// as "not recorded".
+pub const AUTOPILOT_RECORD_VERSION: u16 = 1;
+/// Cap on the recorded view packet text, so storage and IPC stay small.
+pub const MAX_AUTOPILOT_PACKET_BYTES: usize = 8 * 1024;
+/// Cap on recorded shortlist plans.
+pub const MAX_AUTOPILOT_PLANS: usize = 6;
+
+/// Why Auto pilot used the top deterministic plan instead of a model choice.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The shared worker was answering an Inbox turn.
+    Busy,
+    /// The model did not answer within its limit.
+    Timeout,
+    /// The answer was not one of the issued labels.
+    Malformed,
+    /// The worker did not negotiate constrained choice.
+    NotNegotiated,
+    /// No ready model was attached.
+    Unavailable,
+    /// The shortlist had a single plan, so there was nothing to choose.
+    SinglePlan,
+    /// Any other worker or prompt failure.
+    Error,
+}
+
+impl FallbackReason {
+    #[must_use]
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Busy => "worker busy",
+            Self::Timeout => "timed out",
+            Self::Malformed => "malformed answer",
+            Self::NotNegotiated => "choice not negotiated",
+            Self::Unavailable => "model unavailable",
+            Self::SinglePlan => "single plan",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for FallbackReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.text())
+    }
+}
+
+impl std::error::Error for FallbackReason {}
+
+/// One Auto pilot plan selection: what the unit saw (input) and what it did (output).
+///
+/// Stored with the turn's actions and projected per viewer: the other side gets only
+/// `hidden: true` with the unit, turn, revision and source.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotDecision {
+    pub v: u16,
+    /// `D<revision>_<epoch>`, the ID the model's choice was bound to.
+    pub decision: String,
+    pub turn: u32,
+    /// Revision the shortlist was issued at; the plan's actions follow it.
+    pub revision: u64,
+    pub unit: String,
+    pub team: Team,
+    /// The view packet exactly as sent to the model, capped at
+    /// [`MAX_AUTOPILOT_PACKET_BYTES`]. `None` when no prompt was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packet: Option<String>,
+    /// The deterministic shortlist C1..C6.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<PlanView>,
+    /// The plan that ran (`C<n>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    pub source: DecisionSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<FallbackReason>,
+    /// Model round trip, when a request was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Steps of the chosen plan that ran; the rest were cut short.
+    #[serde(default)]
+    pub ran: u16,
+    /// The plan stopped early (interruption, rejection or the unit's turn ended).
+    #[serde(default)]
+    pub cut_short: bool,
+    /// The viewer is the other side: input and output are withheld.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+}
+
+impl AutopilotDecision {
+    /// The record as `viewer` may see it.
+    #[must_use]
+    pub fn project(&self, viewer: Team) -> Self {
+        if self.team == viewer && !self.hidden {
+            return self.clone();
+        }
+        Self {
+            v: self.v,
+            decision: self.decision.clone(),
+            turn: self.turn,
+            revision: self.revision,
+            unit: self.unit.clone(),
+            team: self.team,
+            packet: None,
+            plans: Vec::new(),
+            choice: None,
+            source: self.source,
+            reason: None,
+            latency_ms: None,
+            ran: 0,
+            cut_short: false,
+            hidden: true,
+        }
+    }
+
+    /// The chosen plan, when visible.
+    #[must_use]
+    pub fn chosen(&self) -> Option<&PlanView> {
+        let choice = self.choice.as_deref()?;
+        self.plans.iter().find(|plan| plan.choice == choice)
+    }
+}
+
+/// Cap a packet at [`MAX_AUTOPILOT_PACKET_BYTES`] on a character boundary.
+#[must_use]
+pub fn cap_packet(mut text: String) -> String {
+    if text.len() > MAX_AUTOPILOT_PACKET_BYTES {
+        let mut end = MAX_AUTOPILOT_PACKET_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
 }
 
 /// One session row in Data → BBK.
@@ -1224,6 +1366,10 @@ pub struct TurnRecord {
     pub source: DecisionSource,
     pub end: SessionView,
     pub events: Vec<EventRecord>,
+    /// Recorded Auto pilot selections, projected for the page's perspective. Empty for
+    /// manual turns and for sessions recorded before decision records existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autopilot: Vec<AutopilotDecision>,
 }
 
 /// A page of recorded turns. Turn 0 is the deployed board before the first turn.
@@ -1455,6 +1601,50 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autopilot_decisions_hide_from_the_other_side_cap_packets_and_round_trip() {
+        let record = AutopilotDecision {
+            v: AUTOPILOT_RECORD_VERSION,
+            decision: "D18_2".to_owned(),
+            turn: 5,
+            revision: 18,
+            unit: "P1-B1".to_owned(),
+            team: Team::P1,
+            packet: Some(cap_packet("é".repeat(MAX_AUTOPILOT_PACKET_BYTES))),
+            plans: vec![PlanView {
+                choice: "C1".to_owned(),
+                commands: vec![Command::EndTurn],
+                score: 3,
+                summary: "End turn".to_owned(),
+            }],
+            choice: Some("C1".to_owned()),
+            source: DecisionSource::Fallback,
+            reason: Some(FallbackReason::Timeout),
+            latency_ms: Some(1500),
+            ran: 1,
+            cut_short: false,
+            hidden: false,
+        };
+        let packet = record.packet.as_deref().unwrap();
+        assert!(packet.len() <= MAX_AUTOPILOT_PACKET_BYTES && packet.chars().all(|c| c == 'é'));
+        assert_eq!(record.project(Team::P1), record);
+        assert_eq!(record.chosen().map(|plan| plan.score), Some(3));
+        let hidden = record.project(Team::P2);
+        assert!(hidden.hidden && hidden.chosen().is_none());
+        let wire = serde_json::to_value(&hidden).unwrap();
+        for field in ["packet", "plans", "choice", "reason", "latency_ms"] {
+            assert!(wire.get(field).is_none(), "{field} leaks: {wire}");
+        }
+        assert_eq!(hidden.project(Team::P1), hidden, "hidden stays hidden");
+        let round: AutopilotDecision =
+            serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(round, record);
+        assert_eq!(
+            serde_json::to_value(FallbackReason::NotNegotiated).unwrap(),
+            "not_negotiated"
+        );
+    }
 
     fn unit(id: &str, team: Team, kind: UnitKind, cell: Cell, ap: u8) -> UnitView {
         UnitView {

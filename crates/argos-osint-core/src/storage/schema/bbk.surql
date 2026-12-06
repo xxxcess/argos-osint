@@ -48,6 +48,19 @@ DEFINE FIELD IF NOT EXISTS created_ms ON bbk_action TYPE int;
 DEFINE INDEX IF NOT EXISTS bbk_action_request ON bbk_action FIELDS session, request_id UNIQUE;
 DEFINE INDEX IF NOT EXISTS bbk_action_batch ON bbk_action FIELDS session, batch;
 
+-- One Auto pilot plan selection per row (versioned record JSON: view packet, shortlist,
+-- choice, source, fallback reason, latency, steps run). Written right after the plan's
+-- actions commit; keyed by the revision the shortlist was issued at.
+DEFINE TABLE IF NOT EXISTS bbk_decision SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS session ON bbk_decision TYPE string;
+DEFINE FIELD IF NOT EXISTS turn ON bbk_decision TYPE int;
+DEFINE FIELD IF NOT EXISTS revision ON bbk_decision TYPE int;
+DEFINE FIELD IF NOT EXISTS unit ON bbk_decision TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON bbk_decision TYPE int;
+DEFINE FIELD IF NOT EXISTS record_json ON bbk_decision TYPE string;
+DEFINE FIELD IF NOT EXISTS created_ms ON bbk_decision TYPE int;
+DEFINE INDEX IF NOT EXISTS bbk_decision_session_turn ON bbk_decision FIELDS session, turn;
+
 -- Durable ordered event log with causal parents (mid-turn recovery and replay).
 DEFINE TABLE IF NOT EXISTS bbk_event SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS session ON bbk_event TYPE string;

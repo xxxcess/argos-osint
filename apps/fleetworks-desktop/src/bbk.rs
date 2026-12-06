@@ -11,6 +11,7 @@ use std::future::Future;
 use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppsStatus;
 use fleetworks_contracts::bbk::AutopilotAvailability;
+use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::AutopilotRequest;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
@@ -121,6 +122,8 @@ pub(crate) struct Timeline {
     pub(crate) playing: bool,
     pub(crate) speed: f64,
     pub(crate) next_step_at: f64,
+    /// Revision of the Auto pilot decision whose input and output row is expanded.
+    pub(crate) expanded: Option<u64>,
 }
 
 impl Timeline {
@@ -205,6 +208,10 @@ pub(crate) struct BbkState {
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) recent: Vec<EventRecord>,
+    /// The latest Auto pilot decision of each side, as projected for the request's view.
+    pub(crate) autopilot_last: Vec<AutopilotDecision>,
+    /// The side panel's Auto pilot card is expanded.
+    pub(crate) autopilot_open: bool,
     pub(crate) autopilot_at: Option<f64>,
     request_seq: u64,
     pub(crate) sessions: Load<Vec<SessionSummary>>,
@@ -230,6 +237,33 @@ impl BbkState {
                     .and_then(|view| view.active().map(|unit| unit.team))
             })
             .unwrap_or(Team::P1)
+    }
+
+    /// Keep each side's newest Auto pilot decision for the side panel card.
+    pub(crate) fn remember_autopilot(&mut self, decisions: Vec<AutopilotDecision>) {
+        for decision in decisions {
+            self.autopilot_last
+                .retain(|kept| kept.team != decision.team);
+            self.autopilot_last.push(decision);
+        }
+    }
+
+    /// The decision the card shows: the viewer's side's newest one.
+    #[must_use]
+    pub(crate) fn autopilot_card(&self) -> Option<&AutopilotDecision> {
+        let viewer = self.perspective();
+        self.autopilot_last
+            .iter()
+            .find(|decision| decision.team == viewer)
+    }
+
+    /// The other side's newest decision, shown only as hidden.
+    #[must_use]
+    pub(crate) fn autopilot_opponent(&self) -> Option<&AutopilotDecision> {
+        let viewer = self.perspective();
+        self.autopilot_last
+            .iter()
+            .find(|decision| decision.team != viewer)
     }
 
     fn clear_board_input(&mut self) {
@@ -541,6 +575,7 @@ impl State {
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;
+        self.bbk.autopilot_last.clear();
         match resume {
             Some(session) => {
                 self.bbk.screen = Screen::Game;
@@ -630,6 +665,7 @@ impl State {
                         state.bbk.view = Some(view);
                         state.bbk.screen = Screen::Game;
                         state.bbk.recent.clear();
+                        state.bbk.autopilot_last.clear();
                         state.refresh_apps();
                     }
                     Err(error) => state.bbk.error = Some(error),
@@ -943,6 +979,7 @@ impl State {
                 state.bbk.recent.extend(receipt.events);
                 let excess = state.bbk.recent.len().saturating_sub(40);
                 state.bbk.recent.drain(..excess);
+                state.bbk.remember_autopilot(receipt.autopilot);
                 state.bbk.view = Some(receipt.view);
                 state.bbk.error = None;
             }
@@ -1259,6 +1296,99 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
     }
 }
 
+/// Fixture only: a recorded Auto pilot decision for P1's Bomber, as the companion would
+/// project it for P1. `source` picks a model choice or a fallback with its reason.
+pub(crate) fn fixture_decision(
+    source: fleetworks_contracts::bbk::DecisionSource,
+) -> AutopilotDecision {
+    use fleetworks_contracts::bbk::DecisionSource;
+    use fleetworks_contracts::bbk::FallbackReason;
+    use fleetworks_contracts::bbk::PlanView;
+    let plan = |choice: &str, score: i64, summary: &str, commands: Vec<Command>| PlanView {
+        choice: choice.into(),
+        commands,
+        score,
+        summary: summary.into(),
+    };
+    let plans = vec![
+        plan(
+            "C1",
+            1840,
+            "Move to [6, 11] (2 steps)",
+            vec![
+                Command::Move {
+                    to: Cell::new(7, 11),
+                },
+                Command::Move {
+                    to: Cell::new(6, 11),
+                },
+                Command::EndTurn,
+            ],
+        ),
+        plan(
+            "C2",
+            1795,
+            "Move to [7, 10] (2 steps), then throw at [5, 9]",
+            vec![
+                Command::Move {
+                    to: Cell::new(8, 10),
+                },
+                Command::Move {
+                    to: Cell::new(7, 10),
+                },
+                Command::ThrowBomb {
+                    cell: Cell::new(5, 9),
+                },
+                Command::EndTurn,
+            ],
+        ),
+        plan(
+            "C3",
+            1620,
+            "Plant at [8, 10]",
+            vec![
+                Command::PlantBomb {
+                    cell: Cell::new(8, 10),
+                },
+                Command::EndTurn,
+            ],
+        ),
+    ];
+    let packet =
+        "BBK tactics on a 14x14 grid. Pick the best plan for P1-B1, a bomber of team P1.\n\
+        You: cell 8,11 health 5 shield 0 AP 5.\n\
+        Units:\n\
+        - ally knight at 5,10 health 5 shield 1\n\
+        - ally banner at 2,11 health 5 shield 0\n\
+        - enemy knight at 5,6 health 4 shield 0\n\
+        - enemy bomber at 9,3 health 5 shield 0\n\
+        - enemy banner at 11,2 health 5 shield 0 field on\n\
+        - your bomb at 6,7\n\
+        Plans:\n\
+        1. Move to [6, 11] (2 steps)\n\
+        2. Move to [7, 10] (2 steps), then throw at [5, 9]\n\
+        3. Plant at [8, 10]\n\
+        Best plan number:";
+    let model = source == DecisionSource::Autopilot;
+    AutopilotDecision {
+        v: fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION,
+        decision: "D18_2".into(),
+        turn: 5,
+        revision: 18,
+        unit: "P1-B1".into(),
+        team: Team::P1,
+        packet: Some(packet.into()),
+        plans,
+        choice: Some(if model { "C2" } else { "C1" }.into()),
+        source,
+        reason: (!model).then_some(FallbackReason::Busy),
+        latency_ms: Some(if model { 312 } else { 0 }),
+        ran: if model { 2 } else { 3 },
+        cut_short: model,
+        hidden: false,
+    }
+}
+
 impl State {
     /// Fixture only: seed a synthetic Apps/BBK scene with no companion. Unknown names
     /// return `false`.
@@ -1326,6 +1456,23 @@ impl State {
                 self.bbk_choose_action(ActionKind::PlantBomb);
             }
             "autopilot" => game(self, fixture_view(Team::P1, "P1-B1", true)),
+            "autopilot-io" => {
+                // P1's Bomber just ran its model-chosen plan; a ghost hit cut it short.
+                game(self, fixture_view(Team::P1, "P2-B1", true));
+                let opponent =
+                    fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot)
+                        .project(Team::P2);
+                self.bbk.remember_autopilot(vec![
+                    AutopilotDecision {
+                        unit: "P2-B1".into(),
+                        team: Team::P2,
+                        turn: 4,
+                        ..opponent
+                    },
+                    fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot),
+                ]);
+                self.bbk.autopilot_open = true;
+            }
             "hidden-bomb-p2" => game(self, fixture_view(Team::P2, "P2-K1", false)),
             "ghost-entry" => {
                 game(self, fixture_view(Team::P1, "P1-K1", false));
@@ -1430,6 +1577,101 @@ impl State {
                     self.bbk_board_drag(cell);
                 }
             }
+            "autopilot-io-timeline" => {
+                // Data → BBK: P1's Bomber turn with its recorded decision expanded. Turn 4
+                // predates decision records and says so.
+                use fleetworks_contracts::bbk::DecisionSource;
+                use fleetworks_contracts::bbk::EventKind;
+                self.page = crate::app::Page::Brain;
+                self.bbk.data_open = true;
+                let event = |seq: u64, revision: u64, kind: EventKind| EventRecord {
+                    seq,
+                    parent: None,
+                    turn: 5,
+                    revision,
+                    kind,
+                };
+                let action = |seq: u64, revision: u64, ap_cost: u8, ap_left: u8| {
+                    event(
+                        seq,
+                        revision,
+                        EventKind::Action {
+                            unit: "P1-B1".into(),
+                            action: ActionKind::Move,
+                            ap_cost,
+                            ap_left,
+                            controller: Controller::Autopilot,
+                            source: DecisionSource::Autopilot,
+                        },
+                    )
+                };
+                let moved = |seq: u64, revision: u64, from: Cell, to: Cell| {
+                    event(
+                        seq,
+                        revision,
+                        EventKind::Moved {
+                            unit: "P1-B1".into(),
+                            from,
+                            to,
+                            free_step: false,
+                        },
+                    )
+                };
+                let events = vec![
+                    event(
+                        30,
+                        18,
+                        EventKind::TurnStarted {
+                            unit: "P1-B1".into(),
+                            ap: 5,
+                            frightened: false,
+                        },
+                    ),
+                    action(31, 19, 1, 4),
+                    moved(32, 19, Cell::new(8, 11), Cell::new(8, 10)),
+                    action(33, 20, 1, 3),
+                    moved(34, 20, Cell::new(8, 10), Cell::new(7, 10)),
+                    event(
+                        35,
+                        20,
+                        EventKind::GhostAttack {
+                            banner: "P2-F1".into(),
+                            ghost: 1,
+                            target: "P1-B1".into(),
+                            trigger: fleetworks_contracts::bbk::GhostTrigger::Entry,
+                        },
+                    ),
+                    event(
+                        36,
+                        21,
+                        EventKind::TurnEnded {
+                            unit: "P1-B1".into(),
+                        },
+                    ),
+                ];
+                let record = |turn: u32, source: DecisionSource, events, autopilot| TurnRecord {
+                    turn,
+                    unit: Some(if turn == 5 { "P1-B1" } else { "P2-B1" }.to_owned()),
+                    controller: Controller::Autopilot,
+                    source,
+                    end: fixture_view(Team::P1, "P2-B1", true),
+                    events,
+                    autopilot,
+                };
+                let decision = fixture_decision(DecisionSource::Autopilot);
+                self.bbk.timeline = Some(Timeline {
+                    session: "bbk-fixture".into(),
+                    name: "Game 2026-12-05 10:30".into(),
+                    turns: vec![
+                        record(4, DecisionSource::Fallback, Vec::new(), Vec::new()),
+                        record(5, DecisionSource::Autopilot, events, vec![decision.clone()]),
+                    ],
+                    selected: 1,
+                    speed: 1.0,
+                    expanded: Some(decision.revision),
+                    ..Timeline::default()
+                });
+            }
             "sessions" | "timeline" => {
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
@@ -1452,6 +1694,7 @@ impl State {
                             source: fleetworks_contracts::bbk::DecisionSource::Manual,
                             end: fixture_view(Team::P1, "P2-K1", false),
                             events: Vec::new(),
+                            autopilot: Vec::new(),
                         })
                         .collect();
                     self.bbk.timeline = Some(Timeline {
@@ -1777,7 +2020,177 @@ mod tests {
             assert!(runtime("timeline", size)
                 .find("bbk-replay-board-cell-0-0")
                 .is_some());
+            assert!(runtime("autopilot-io", size)
+                .find("bbk-autopilot-card")
+                .is_some());
+            assert!(runtime("autopilot-io-timeline", size)
+                .find("bbk-decision-18-detail")
+                .is_some());
         }
+    }
+
+    fn text_of(runtime: &rune::Runtime<State>, key: &str) -> Option<String> {
+        runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+    }
+
+    fn press_with_keyboard(runtime: &mut rune::Runtime<State>, key: &'static str) {
+        runtime.update(|_, tx| {
+            tx.scroll_into_view(key);
+            tx.focus(key, true);
+        });
+        runtime.frame(0.3);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.key.as_deref() == Some(key)
+                    && element.focused
+                    && element.role == "button"),
+            "{key} is a focusable button"
+        );
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Enter,
+            mods: rune::Mods::default(),
+        });
+        runtime.frame(0.5);
+    }
+
+    #[test]
+    fn autopilot_card_shows_input_and_output_and_hides_the_opponents() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("autopilot-io", size);
+            // Input: the packet as sent and every candidate plan with its steps and score.
+            let packet = text_of(&runtime, "bbk-autopilot-packet").expect("packet");
+            assert!(
+                packet.starts_with("BBK tactics on a 14x14 grid."),
+                "{size:?}"
+            );
+            assert!(packet.contains("your bomb at 6,7"));
+            assert!(runtime.find("bbk-autopilot-plans").is_some());
+            let chosen =
+                "C2 · score 1795 · MOVE [8, 10], MOVE [7, 10], THROW [5, 9], END TURN (chosen)";
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(chosen)));
+            // Output: the choice, its source and latency, and which steps ran.
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-source").as_deref(),
+                Some("C2 · model · 312 ms")
+            );
+            let steps: Vec<String> = runtime
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .filter(|text| text.contains(" · ran") || text.contains(" · cut short"))
+                .collect();
+            assert_eq!(
+                steps,
+                [
+                    "1. MOVE [8, 10] · ran",
+                    "2. MOVE [7, 10] · ran",
+                    "3. THROW [5, 9] · cut short",
+                    "4. END TURN · cut short",
+                ]
+            );
+            assert!(runtime.find("bbk-autopilot-cut").is_some());
+            // The opponent's decision is only named, never shown.
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
+                Some("Turn 4 · P2-B1: hidden (opponent's Auto pilot)")
+            );
+            // Keyboard: Enter on the toggle collapses the card.
+            press_with_keyboard(&mut runtime, "bbk-autopilot-toggle");
+            assert!(!runtime.state.bbk.autopilot_open);
+            assert!(runtime.find("bbk-autopilot-packet").is_none(), "{size:?}");
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-autopilot-toggle")
+                    && element.label.as_deref()
+                        == Some("Auto pilot input and output: turn 5 · P1-B1 · C2 · model · 312 ms")
+            }));
+        }
+    }
+
+    #[test]
+    fn autopilot_card_names_the_fallback_reason_and_follows_the_viewer() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_bbk_fixture("autopilot-io"));
+        state.bbk.autopilot_last = vec![fixture_decision(
+            fleetworks_contracts::bbk::DecisionSource::Fallback,
+        )];
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-source").as_deref(),
+            Some("C1 · fallback (worker busy) · 0 ms")
+        );
+        // From P2's view, P1's decision is the opponent's: no packet, no plans.
+        runtime.update(|state, _| state.bbk.perspective = Some(Team::P2));
+        runtime.frame(0.2);
+        assert!(runtime.find("bbk-autopilot-packet").is_none());
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
+            Some("Turn 5 · P1-B1: hidden (opponent's Auto pilot)")
+        );
+    }
+
+    #[test]
+    fn timeline_expands_recorded_decisions_and_marks_older_turns_not_recorded() {
+        let mut runtime = runtime("autopilot-io-timeline", (1280.0, 800.0));
+        assert!(runtime.find("bbk-decision-18-packet").is_some());
+        assert_eq!(
+            text_of(&runtime, "bbk-decision-18-source").as_deref(),
+            Some("C2 · model · 312 ms")
+        );
+        press_with_keyboard(&mut runtime, "bbk-decision-18");
+        assert!(runtime.find("bbk-decision-18-packet").is_none());
+        assert!(runtime.find("bbk-decision-18").is_some(), "the row stays");
+        assert!(runtime.find("bbk-autopilot-not-recorded").is_none());
+        runtime.update(|state, _| {
+            if let Some(timeline) = state.bbk.timeline.as_mut() {
+                timeline.step(-1);
+            }
+        });
+        runtime.frame(0.6);
+        assert!(runtime.find("bbk-autopilot-not-recorded").is_some());
+    }
+
+    #[test]
+    fn hidden_records_render_only_the_opponent_notice() {
+        let hidden = fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot)
+            .project(Team::P2);
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_bbk_fixture("autopilot-io-timeline"));
+        if let Some(timeline) = state.bbk.timeline.as_mut() {
+            timeline.turns[1].autopilot = vec![hidden];
+        }
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::app::view,
+            (1280.0, 800.0),
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        runtime.frame(0.0);
+        runtime.frame(0.1);
+        assert!(runtime.find("bbk-decision-18-hidden").is_some());
+        assert!(runtime.find("bbk-decision-18-packet").is_none());
+        assert!(runtime.find("bbk-decision-18-plans").is_none());
     }
 
     #[test]
@@ -1827,6 +2240,7 @@ mod tests {
             source: fleetworks_contracts::bbk::DecisionSource::Manual,
             end: view.clone(),
             events: Vec::new(),
+            autopilot: Vec::new(),
         };
         let mut timeline = Timeline {
             turns: vec![record(0), record(1), record(2)],
@@ -1866,6 +2280,7 @@ mod tests {
             source: fleetworks_contracts::bbk::DecisionSource::Manual,
             end,
             events,
+            autopilot: Vec::new(),
         };
         let mut timeline = Timeline {
             turns: vec![

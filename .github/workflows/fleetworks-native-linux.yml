@@ -519,6 +519,8 @@ jobs:
             --scene bbk-sessions \
             --scene bbk-timeline \
             --scene bbk-showcase \
+            --scene bbk-autopilot-io \
+            --scene bbk-autopilot-io-timeline \
             --size 1280x800 --size 640x480 --scale 1
 
       - name: Publish Linux UI captures for early review

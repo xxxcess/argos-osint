@@ -11,6 +11,7 @@ use argos_osint_api::bbk::BbkService;
 use argos_osint_api::bbk::ChoiceFuture;
 use argos_osint_api::bbk::PlanChooser;
 use argos_osint_core::storage::repo::Repository;
+use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
 
 use crate::qa_worker::QaWorkerSupervisor;
@@ -22,10 +23,12 @@ pub(crate) struct ModelChooser(pub(crate) Arc<QaWorkerSupervisor>);
 impl PlanChooser for ModelChooser {
     fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
         Box::pin(async move {
-            self.0
-                .choose(request)
-                .await
-                .map_err(|error| error.to_string())
+            self.0.choose(request).await.map_err(|error| {
+                error
+                    .downcast_ref::<FallbackReason>()
+                    .copied()
+                    .unwrap_or(FallbackReason::Error)
+            })
         })
     }
 }

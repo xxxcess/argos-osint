@@ -73,10 +73,26 @@ On an Auto pilot turn the companion:
 
 The worker negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `choice: true` in its two-pass ready reply, so older packs never receive it.
 
+### Auto pilot input and output
+
+Every plan selection writes one versioned `AutopilotDecision` record (`v: 1`), and the client shows it in two places:
+
+- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab, then Enter) expands input and output. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
+- **Data → BBK timeline:** each recorded decision gets an expandable row right after the first Auto pilot action it caused. An Auto pilot turn recorded before these records existed shows `Auto pilot input and output: not recorded.`
+
+| Part | Field | Shown as |
+| --- | --- | --- |
+| Input | `packet` | The prompt exactly as sent to the model (the unit, the public board by role, its team's bombs, the numbered plans), capped at 8 KB. Empty when no request was sent, with the reason. |
+| Input | `plans` | C1..C6, each with its score and steps, e.g. `C2 · score 1795 · MOVE [8, 10], MOVE [7, 10], THROW [5, 9], END TURN`. |
+| Output | `choice`, `source`, `reason`, `latency_ms` | `C2 · model · 312 ms`, or `C1 · fallback (worker busy) · 0 ms`. Reasons: `busy`, `timeout`, `malformed`, `not_negotiated`, `unavailable` (no model attached), `single_plan`, `error`. |
+| Output | `ran`, `cut_short` | Each step of the chosen plan marked `ran` or `cut short`. A plan is cut short when an interruption (damage, defeat, game end) or a rejection stops it; the replan after an interruption is its own record. |
+
+Privacy: the record is the acting unit's own view. The companion projects it before serialization (`AutopilotDecision::project`): the other side's copy keeps only the unit, turn, revision and source, with `hidden: true`. The packet is built from the unit's belief state, so it never holds the RNG checkpoint or an opponent-hidden bomb. The worker's typed failure (`FallbackReason`) travels inside its error, so the reason survives the companion boundary.
+
 ## Service and storage
 
 - `argos_osint_api::bbk::BbkService` serializes each session, validates turn, controller epoch, AP and rules, and commits each atomic action before acknowledging it. A retried request ID returns the earlier result. A stale revision is rejected without spending AP or drawing RNG.
-- Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure).
+- Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_decision` (one Auto pilot selection per row, keyed by the revision its shortlist was issued at; written right after the plan's actions commit, so a lost write only reads as "not recorded"), `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure).
 - Views are projected before serialization. They never carry the RNG checkpoint, the hash, or an opponent's hidden bomb. Sessions are scoped to the registered workstation.
 - BBK tables sit outside the OSINT memory graph and its retention policies.
 
@@ -86,10 +102,10 @@ The timeline shows each turn's end snapshot and an **event n of m** label. Stepp
 
 ## Tests
 
-- `argos-osint-core` lib: `bbk::tests` (rules, timing, visibility, replay, planner determinism, v2 rulings: attack cap, shield strip, recovery, ranges, costs, first-turn AP, sudden-death shrink and health count, v1 replay unchanged) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging).
-- `fleetworks-contracts` lib: `bbk::tests`, `ipc::tests::bbk_operations_round_trip_through_typed_routes`.
+- `argos-osint-core` lib: `bbk::tests` (rules, timing, visibility, replay, planner determinism, v2 rulings: attack cap, shield strip, recovery, ranges, costs, first-turn AP, sudden-death shrink and health count, v1 replay unchanged) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging, decision record round trip and version skip).
+- `fleetworks-contracts` lib: `bbk::tests` (including `autopilot_decisions_hide_from_the_other_side_cap_packets_and_round_trip`), `ipc::tests::bbk_operations_round_trip_through_typed_routes`.
 - `argos-osint-api` lib: `context_boundary::tests::apps_routes_require_registered_context_and_never_fall_back_to_global_read`.
-- `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, attack cap, Auto pilot fallback, health-gated listing, timeline frames, headless Runtime scenes at 1280×800 and 640×480).
-- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*` (validated choice and fallback).
+- `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, attack cap, Auto pilot fallback, Auto pilot card and timeline rows with input, output, fallback reason, hidden opponent and keyboard toggle, health-gated listing, timeline frames, headless Runtime scenes at 1280×800 and 640×480).
+- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*`, `decision_records_*` (validated choice, fallback reasons, the record and its projection).
 - `services/api-host/tests/http_ipc_parity.rs`: BBK over IPC, 404 over Distributed HTTP.
-- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path). The live board tints this turn's blast cells and ghost-hit units from the recent events.
+- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path), `bbk-autopilot-io` (the live Auto pilot card expanded) and `bbk-autopilot-io-timeline` (a recorded decision expanded in the timeline log). The live board tints this turn's blast cells and ghost-hit units from the recent events.

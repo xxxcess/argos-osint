@@ -1227,6 +1227,11 @@ mod native {
                 ("bbk-sessions", bbk_scenes::sessions),
                 ("bbk-timeline", bbk_scenes::timeline),
                 ("bbk-showcase", bbk_scenes::showcase),
+                ("bbk-autopilot-io", bbk_scenes::autopilot_io),
+                (
+                    "bbk-autopilot-io-timeline",
+                    bbk_scenes::autopilot_io_timeline,
+                ),
                 ("backend-choice", startup_scenes::folders),
                 ("backend-choice-opening", |state| {
                     state.fixture_show_backend_choice();

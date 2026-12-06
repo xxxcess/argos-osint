@@ -3,6 +3,7 @@
 //! Playback reads recorded end-of-turn snapshots and events only. It never computes
 //! randomness, spends AP or runs Auto pilot. "Resume current game" opens the live head.
 
+use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::Outcome;
@@ -162,6 +163,34 @@ fn source_text(source: DecisionSource) -> &'static str {
         DecisionSource::Fallback => "Auto pilot (fallback)",
         DecisionSource::Engine => "Engine",
     }
+}
+
+fn is_autopilot(source: DecisionSource) -> bool {
+    matches!(source, DecisionSource::Autopilot | DecisionSource::Fallback)
+}
+
+/// An expandable input/output row for one recorded Auto pilot decision.
+fn decision_row(decision: &AutopilotDecision, expanded: Option<u64>, kit: &Kit) -> El {
+    let revision = decision.revision;
+    let open = expanded == Some(revision);
+    let key = format!("bbk-decision-{revision}");
+    let mut row = rune::col().w_full().min_w(0.0).gap(4.0).pl(16.0).child(
+        bbk_views::autopilot_toggle(
+            key.clone(),
+            bbk_views::decision_summary(decision),
+            open,
+            kit,
+        )
+        .on_press(move |state: &mut State| {
+            if let Some(timeline) = state.bbk.timeline.as_mut() {
+                timeline.expanded = if open { None } else { Some(revision) };
+            }
+        }),
+    );
+    if open {
+        row = row.child(bbk_views::autopilot_detail(decision, &key, kit));
+    }
+    row
 }
 
 fn outcome_text(outcome: Outcome) -> String {
@@ -495,9 +524,19 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .label("Action log")
         .w_full()
         .gap(3.0);
+    // Each recorded decision gets its row right after the first Auto pilot action it caused.
+    let mut decisions = turn.autopilot.iter().peekable();
     for (index, event) in turn.events.iter().enumerate() {
         let selected = timeline.event == Some(index);
         let indent = if event.parent.is_some() { 16.0 } else { 0.0 };
+        let mut caused = Vec::new();
+        if matches!(&event.kind, EventKind::Action { source, .. } if is_autopilot(*source)) {
+            while let Some(decision) =
+                decisions.next_if(|decision| decision.revision < event.revision)
+            {
+                caused.push(decision);
+            }
+        }
         log = log.child(
             rune::text(event_text(&event.kind))
                 .key(format!("bbk-event-{}", event.seq))
@@ -513,6 +552,19 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     kit.c.text_muted
                 })
                 .wrap(),
+        );
+        // Decisions issued before this action that have no row yet.
+        for decision in caused {
+            log = log.child(decision_row(decision, timeline.expanded, kit));
+        }
+    }
+    for decision in decisions {
+        log = log.child(decision_row(decision, timeline.expanded, kit));
+    }
+    if is_autopilot(turn.source) && turn.autopilot.is_empty() && turn.turn > 0 {
+        log = log.child(
+            quiet("Auto pilot input and output: not recorded.", kit)
+                .key("bbk-autopilot-not-recorded"),
         );
     }
     if turn.events.is_empty() {

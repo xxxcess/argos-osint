@@ -30,6 +30,7 @@ use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AppPhase;
 use fleetworks_contracts::bbk::AppsStatus;
 use fleetworks_contracts::bbk::AutopilotAvailability;
+use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::AutopilotRequest;
 use fleetworks_contracts::bbk::Candidates;
 use fleetworks_contracts::bbk::CandidatesQuery;
@@ -40,6 +41,7 @@ use fleetworks_contracts::bbk::ControlRequest;
 use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::EventRecord;
+use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
 use fleetworks_contracts::bbk::Rejection;
@@ -53,9 +55,11 @@ use fleetworks_contracts::bbk::SessionsPage;
 use fleetworks_contracts::bbk::SessionsQuery;
 use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::TurnRecord;
+use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
 use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
+use fleetworks_contracts::bbk::MAX_AUTOPILOT_PLANS;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use sha2::Digest;
 use sha2::Sha256;
@@ -73,13 +77,13 @@ const CHOICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// Future returned by a [`PlanChooser`].
 pub type ChoiceFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<Option<String>, FallbackReason>> + Send + 'a>>;
 
 /// The shared admitted model, seen only through an isolated constrained choice.
 ///
 /// The Embedded companion implements this over the Inbox model owner. It returns the
-/// selected option label, `None` when the model could not score the options, or an
-/// error when the worker is unavailable or busy.
+/// selected option label, `None` when the model could not score the options, or the
+/// reason it could not answer (busy, not negotiated, timeout, error).
 pub trait PlanChooser: Send + Sync + 'static {
     fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_>;
 }
@@ -170,8 +174,61 @@ impl BbkService {
             .clone()
     }
 
-    async fn select(&self, state: &GameState, plans: &[planner::Plan]) -> (usize, DecisionSource) {
+    async fn select(&self, state: &GameState, plans: &[planner::Plan]) -> Selection {
         select_plan(self.chooser(), state, plans).await
+    }
+}
+
+/// One plan selection: the index that runs, where it came from, and what was sent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Selection {
+    index: usize,
+    source: DecisionSource,
+    reason: Option<FallbackReason>,
+    latency_ms: Option<u32>,
+    /// The prompt exactly as sent to the model, when one was sent.
+    packet: Option<String>,
+}
+
+impl Selection {
+    fn fallback(reason: FallbackReason) -> Self {
+        Self {
+            index: 0,
+            source: DecisionSource::Fallback,
+            reason: Some(reason),
+            latency_ms: None,
+            packet: None,
+        }
+    }
+
+    /// The versioned record for this selection, before its plan runs.
+    fn record(&self, state: &GameState, plans: &[planner::Plan]) -> Option<AutopilotDecision> {
+        let unit = state.active()?;
+        Some(AutopilotDecision {
+            v: AUTOPILOT_RECORD_VERSION,
+            decision: Decision::id(state.revision, state.controller_epoch),
+            turn: state.turn,
+            revision: state.revision,
+            unit: unit.id.clone(),
+            team: unit.team,
+            packet: self
+                .packet
+                .clone()
+                .map(fleetworks_contracts::bbk::cap_packet),
+            plans: plans
+                .iter()
+                .take(MAX_AUTOPILOT_PLANS)
+                .enumerate()
+                .map(|(index, plan)| plan.to_view(index))
+                .collect(),
+            choice: Some(format!("C{}", self.index + 1)),
+            source: self.source,
+            reason: self.reason,
+            latency_ms: self.latency_ms,
+            ran: 0,
+            cut_short: false,
+            hidden: false,
+        })
     }
 }
 
@@ -180,42 +237,54 @@ async fn select_plan(
     chooser: Option<Arc<dyn PlanChooser>>,
     state: &GameState,
     plans: &[planner::Plan],
-) -> (usize, DecisionSource) {
-    let Some(chooser) = chooser.filter(|_| plans.len() >= 2) else {
-        return (0, DecisionSource::Fallback);
+) -> Selection {
+    if plans.len() < 2 {
+        return Selection::fallback(FallbackReason::SinglePlan);
+    }
+    let Some(chooser) = chooser else {
+        return Selection::fallback(FallbackReason::Unavailable);
     };
     let Some(team) = state.active().map(|unit| unit.team) else {
-        return (0, DecisionSource::Fallback);
+        return Selection::fallback(FallbackReason::Error);
     };
     let belief = perspective::belief_state(state, team);
     let rules = Ruleset::for_version(state.ruleset).unwrap_or(Ruleset::current());
     let Some(prompt) = argos_osint_core::bbk::autopilot::prompt(&belief, rules, plans) else {
-        return (0, DecisionSource::Fallback);
+        return Selection::fallback(FallbackReason::Error);
     };
     let decision = Decision::id(state.revision, state.controller_epoch);
     let request = QaChoiceRequest::new(
         decision.clone(),
-        prompt,
+        prompt.clone(),
         argos_osint_core::bbk::autopilot::labels(plans),
     );
     let started = Instant::now();
     let outcome = tokio::time::timeout(CHOICE_TIMEOUT, chooser.choose(request)).await;
     let chosen_ms = started.elapsed().as_millis();
-    let index = match outcome {
-        Ok(Ok(Some(label))) => {
-            Decision::from_label(&decision, &label).plan_index(&decision, plans.len())
-        }
-        _ => None,
+    let chosen = match outcome {
+        Ok(Ok(Some(label))) => Decision::from_label(&decision, &label)
+            .plan_index(&decision, plans.len())
+            .ok_or(FallbackReason::Malformed),
+        Ok(Ok(None)) => Err(FallbackReason::Malformed),
+        Ok(Err(reason)) => Err(reason),
+        Err(_) => Err(FallbackReason::Timeout),
     };
     tracing::info!(
         target: "bbk",
         chosen_ms,
-        model_choice = index.is_some(),
+        model_choice = chosen.is_ok(),
         "Auto pilot choice"
     );
-    match index {
-        Some(index) => (index, DecisionSource::Autopilot),
-        None => (0, DecisionSource::Fallback),
+    let (index, source, reason) = match chosen {
+        Ok(index) => (index, DecisionSource::Autopilot, None),
+        Err(reason) => (0, DecisionSource::Fallback, Some(reason)),
+    };
+    Selection {
+        index,
+        source,
+        reason,
+        latency_ms: Some(u32::try_from(chosen_ms).unwrap_or(u32::MAX)),
+        packet: Some(prompt),
     }
 }
 
@@ -383,6 +452,11 @@ impl BbkService {
                     AutopilotAvailability::default(),
                 ),
                 events: turn.events,
+                autopilot: turn
+                    .decisions
+                    .iter()
+                    .map(|decision| decision.project(query.perspective))
+                    .collect(),
             })
             .collect();
         Ok(HistoryPage {
@@ -541,10 +615,11 @@ impl BbkService {
                 break;
             }
             // The model only picks among the deterministic shortlist; anything else falls back.
-            let (index, source) = self.select(&current, &plans).await;
-            run.source = source;
-            sources.push(source);
-            let Some(plan) = plans.into_iter().nth(index) else {
+            let selection = self.select(&current, &plans).await;
+            run.source = selection.source;
+            sources.push(selection.source);
+            let record = selection.record(&current, &plans);
+            let Some(plan) = plans.into_iter().nth(selection.index) else {
                 break;
             };
             tracing::info!(
@@ -559,6 +634,17 @@ impl BbkService {
             let step = run
                 .execute(current.clone(), current.revision, &plan.commands, offset)
                 .await?;
+            if let Some(mut record) = record {
+                record.ran = u16::try_from(step.accepted).unwrap_or(u16::MAX);
+                record.cut_short = step.accepted < plan.commands.len();
+                // The actions are committed; a lost record only reads as "not recorded".
+                if let Err(error) =
+                    store::record_decision(&self.inner.repo, &request.session, &record).await
+                {
+                    tracing::warn!(target: "bbk", %error, "Auto pilot decision not recorded");
+                }
+                total.autopilot.push(record);
+            }
             current = step.state.clone();
             total.absorb(step);
             let still_acting = current.status == SessionStatus::Active
@@ -706,6 +792,7 @@ fn replay_receipt(
         source: DecisionSource::Manual,
         events: Vec::new(),
         view: perspective::project(&record.state, perspective, &record.meta, autopilot),
+        autopilot: Vec::new(),
     }
 }
 
@@ -724,6 +811,7 @@ fn rejected(
         source: DecisionSource::Manual,
         events: Vec::new(),
         view: perspective::project(&record.state, perspective, &record.meta, autopilot),
+        autopilot: Vec::new(),
     }
 }
 
@@ -735,6 +823,8 @@ struct Outcome {
     interrupted: bool,
     source: DecisionSource,
     events: Vec<EventRecord>,
+    /// Auto pilot selections in this run (unprojected).
+    autopilot: Vec<AutopilotDecision>,
 }
 
 impl Outcome {
@@ -746,6 +836,7 @@ impl Outcome {
             interrupted: false,
             source: DecisionSource::Manual,
             events: Vec::new(),
+            autopilot: Vec::new(),
         }
     }
 
@@ -755,6 +846,7 @@ impl Outcome {
         self.rejection = other.rejection;
         self.interrupted |= other.interrupted;
         self.events.extend(other.events);
+        self.autopilot.extend(other.autopilot);
     }
 
     fn receipt(
@@ -772,6 +864,11 @@ impl Outcome {
             source: self.source,
             events: self.events,
             view: perspective::project(&self.state, perspective, meta, autopilot),
+            autopilot: self
+                .autopilot
+                .iter()
+                .map(|decision| decision.project(perspective))
+                .collect(),
         }
     }
 }
@@ -876,7 +973,7 @@ mod tests {
 
     impl PlanChooser for Broken {
         fn choose(&self, _request: QaChoiceRequest) -> ChoiceFuture<'_> {
-            Box::pin(async { Err("QA worker is busy".to_owned()) })
+            Box::pin(async { Err(fleetworks_contracts::bbk::FallbackReason::Busy) })
         }
     }
 
@@ -900,13 +997,22 @@ mod tests {
         assert!(plans.len() >= 2);
         let fixed = std::sync::Arc::new(Fixed("2", std::sync::Mutex::new(Vec::new())));
         let chooser: std::sync::Arc<dyn PlanChooser> = fixed.clone();
-        let (index, source) = super::select_plan(Some(chooser), &state, &plans).await;
+        let selection = super::select_plan(Some(chooser), &state, &plans).await;
         assert_eq!(
-            (index, source),
-            (1, fleetworks_contracts::bbk::DecisionSource::Autopilot)
+            (selection.index, selection.source, selection.reason),
+            (
+                1,
+                fleetworks_contracts::bbk::DecisionSource::Autopilot,
+                None
+            )
         );
         let requests = fixed.1.lock().unwrap();
         let request = &requests[0];
+        assert_eq!(
+            selection.packet.as_deref(),
+            Some(request.prompt.as_str()),
+            "the recorded packet is the prompt as sent"
+        );
         request.validate().unwrap();
         assert_eq!(request.options.len(), plans.len());
         assert_eq!(
@@ -919,23 +1025,80 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_out_of_range_or_failed_choices_fall_back_to_the_top_plan() {
+        use fleetworks_contracts::bbk::DecisionSource;
+        use fleetworks_contracts::bbk::FallbackReason;
         let state = board();
         let plans = super::shortlist(&state).await.unwrap();
-        for chooser in [
-            std::sync::Arc::new(Fixed("9", std::sync::Mutex::new(Vec::new())))
-                as std::sync::Arc<dyn PlanChooser>,
-            std::sync::Arc::new(Fixed("C2", std::sync::Mutex::new(Vec::new()))),
-            std::sync::Arc::new(Broken),
+        for (chooser, reason) in [
+            (
+                std::sync::Arc::new(Fixed("9", std::sync::Mutex::new(Vec::new())))
+                    as std::sync::Arc<dyn PlanChooser>,
+                FallbackReason::Malformed,
+            ),
+            (
+                std::sync::Arc::new(Fixed("C2", std::sync::Mutex::new(Vec::new()))),
+                FallbackReason::Malformed,
+            ),
+            (std::sync::Arc::new(Broken), FallbackReason::Busy),
         ] {
+            let selection = super::select_plan(Some(chooser), &state, &plans).await;
             assert_eq!(
-                super::select_plan(Some(chooser), &state, &plans).await,
-                (0, fleetworks_contracts::bbk::DecisionSource::Fallback)
+                (selection.index, selection.source, selection.reason),
+                (0, DecisionSource::Fallback, Some(reason))
             );
+            assert!(selection.packet.is_some(), "a sent prompt is recorded");
         }
+        let none = super::select_plan(None, &state, &plans).await;
         assert_eq!(
-            super::select_plan(None, &state, &plans).await,
-            (0, fleetworks_contracts::bbk::DecisionSource::Fallback),
+            (none.index, none.source, none.reason, none.packet),
+            (
+                0,
+                DecisionSource::Fallback,
+                Some(FallbackReason::Unavailable),
+                None
+            ),
             "no model attached"
+        );
+        let single = super::select_plan(None, &state, &plans[..1]).await;
+        assert_eq!(single.reason, Some(FallbackReason::SinglePlan));
+    }
+
+    #[tokio::test]
+    async fn decision_records_carry_the_input_and_output_and_hide_from_the_other_side() {
+        use fleetworks_contracts::bbk::DecisionSource;
+        use fleetworks_contracts::bbk::FallbackReason;
+        let state = board();
+        let plans = super::shortlist(&state).await.unwrap();
+        let selection = super::select_plan(Some(std::sync::Arc::new(Broken)), &state, &plans).await;
+        let record = selection.record(&state, &plans).expect("an acting unit");
+        let unit = state.active().unwrap();
+        assert_eq!(record.unit, unit.id);
+        assert_eq!(record.team, unit.team);
+        assert_eq!(record.revision, state.revision);
+        assert_eq!(record.choice.as_deref(), Some("C1"));
+        assert_eq!(record.source, DecisionSource::Fallback);
+        assert_eq!(record.reason, Some(FallbackReason::Busy));
+        assert_eq!(record.plans.len(), plans.len().min(6));
+        assert_eq!(record.plans[0].commands, plans[0].commands);
+        assert!(record
+            .packet
+            .as_deref()
+            .is_some_and(|packet| packet.contains(&unit.id)
+                && packet.len() <= fleetworks_contracts::bbk::MAX_AUTOPILOT_PACKET_BYTES));
+        // The acting side sees everything; the other side only that a decision happened.
+        assert_eq!(record.project(unit.team), record);
+        let other = record.project(unit.team.other());
+        assert!(other.hidden);
+        assert!(other.packet.is_none() && other.plans.is_empty() && other.choice.is_none());
+        assert_eq!(other.reason, None);
+        assert_eq!(
+            (other.unit.as_str(), other.source),
+            (unit.id.as_str(), record.source)
+        );
+        let wire = serde_json::to_string(&other).unwrap();
+        assert!(
+            !wire.contains("packet") && !wire.contains("plans"),
+            "{wire}"
         );
     }
 

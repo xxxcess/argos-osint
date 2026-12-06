@@ -43,8 +43,8 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v15 adds `actor_search_control.upstream_priority_since`, backfilled to `''`
 /// on the existing control row so a v14 store reads after explicit bootstrap.
 /// v16 adds optional pressure-retry evidence to job attempts.
-/// v17 adds the additive BBK app tables (sessions, turn snapshots, actions, events,
-/// entities and relations); existing records are untouched.
+/// v17 adds the additive BBK app tables (sessions, turn snapshots, actions, Auto pilot
+/// decisions, events, entities and relations); existing records are untouched.
 pub const SCHEMA_VERSION: i64 = 17;
 
 /// Module schemas in apply order: counters before the outbox; the graph

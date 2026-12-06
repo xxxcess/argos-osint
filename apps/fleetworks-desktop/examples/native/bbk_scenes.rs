@@ -52,3 +52,9 @@ pub fn timeline(state: &mut State) {
 pub fn showcase(state: &mut State) {
     seed(state, "showcase");
 }
+pub fn autopilot_io(state: &mut State) {
+    seed(state, "autopilot-io");
+}
+pub fn autopilot_io_timeline(state: &mut State) {
+    seed(state, "autopilot-io-timeline");
+}

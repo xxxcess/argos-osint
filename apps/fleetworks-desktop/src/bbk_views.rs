@@ -2,12 +2,16 @@
 
 use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppEntry;
+use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::Cell;
+use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::Controller;
+use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::Fright;
 use fleetworks_contracts::bbk::Outcome;
+use fleetworks_contracts::bbk::PlanView;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionView;
@@ -797,6 +801,271 @@ fn outcome_text(outcome: Outcome) -> String {
     }
 }
 
+/// One plan step, e.g. `MOVE [6, 7]` or `ATTACK P2-K1`.
+fn step_text(command: &Command) -> String {
+    match command {
+        Command::Move { to } => format!("MOVE {to}"),
+        Command::Attack { target } => format!("ATTACK {target}"),
+        Command::PlantBomb { cell } => format!("PLANT {cell}"),
+        Command::ThrowBomb { cell } => format!("THROW {cell}"),
+        Command::FieldOn => "FIELD ON".to_owned(),
+        Command::FieldOff => "FIELD OFF".to_owned(),
+        Command::EndTurn => "END TURN".to_owned(),
+    }
+}
+
+fn plan_text(plan: &PlanView) -> String {
+    let steps: Vec<String> = plan.commands.iter().map(step_text).collect();
+    format!(
+        "{} · score {} · {}",
+        plan.choice,
+        plan.score,
+        steps.join(", ")
+    )
+}
+
+/// Where the chosen plan came from: the model, or the fallback and why.
+pub(crate) fn decision_source_text(decision: &AutopilotDecision) -> String {
+    let mut text = match (decision.source, decision.reason) {
+        (DecisionSource::Autopilot, _) => "model".to_owned(),
+        (_, Some(reason)) => format!("fallback ({})", reason.text()),
+        _ => "fallback".to_owned(),
+    };
+    if let Some(ms) = decision.latency_ms {
+        text.push_str(&format!(" · {ms} ms"));
+    }
+    text
+}
+
+/// One-line summary for a collapsed Auto pilot row.
+pub(crate) fn decision_summary(decision: &AutopilotDecision) -> String {
+    if decision.hidden {
+        return format!("{} · hidden (opponent's Auto pilot)", decision.unit);
+    }
+    format!(
+        "{} · {} · {}",
+        decision.unit,
+        decision.choice.as_deref().unwrap_or("no plan"),
+        decision_source_text(decision)
+    )
+}
+
+fn section_title(text: &str, kit: &Kit) -> El {
+    rune::text(text.to_owned())
+        .font(kit.ty.small_medium)
+        .color(kit.c.text_base)
+}
+
+/// Input (view packet and shortlist) and output (choice, source, steps run) of one
+/// Auto pilot decision. `key` prefixes every element key.
+pub(crate) fn autopilot_detail(decision: &AutopilotDecision, key: &str, kit: &Kit) -> El {
+    if decision.hidden {
+        return quiet("Hidden (opponent's Auto pilot)", kit).key(format!("{key}-hidden"));
+    }
+    let packet = match decision.packet.as_deref() {
+        Some(packet) => rune::text(packet.to_owned())
+            .key(format!("{key}-packet"))
+            .label("View packet as sent")
+            .font(kit.ty.mono)
+            .color(kit.c.text_muted)
+            .wrap()
+            .selectable(true),
+        None => quiet(
+            format!(
+                "No packet sent ({}).",
+                decision
+                    .reason
+                    .map_or("no model request", |reason| reason.text())
+            ),
+            kit,
+        )
+        .key(format!("{key}-packet")),
+    };
+    let mut plans = rune::col()
+        .key(format!("{key}-plans"))
+        .role("list")
+        .label("Candidate plans")
+        .gap(2.0);
+    for plan in &decision.plans {
+        let chosen = decision.choice.as_deref() == Some(plan.choice.as_str());
+        let text = if chosen {
+            format!("{} (chosen)", plan_text(plan))
+        } else {
+            plan_text(plan)
+        };
+        plans = plans.child(
+            rune::text(text)
+                .font(if chosen {
+                    kit.ty.small_medium
+                } else {
+                    kit.ty.small
+                })
+                .color(if chosen {
+                    StatusTone::Accent.fg()
+                } else {
+                    kit.c.text_muted
+                })
+                .wrap(),
+        );
+    }
+    let input = rune::col()
+        .key(format!("{key}-input"))
+        .role("group")
+        .label("Auto pilot input")
+        .w_full()
+        .gap(4.0)
+        .child(section_title("Input", kit))
+        .child(packet)
+        .child(plans);
+    let mut steps = rune::col()
+        .key(format!("{key}-steps"))
+        .role("list")
+        .label("Plan steps")
+        .gap(2.0);
+    if let Some(plan) = decision.chosen() {
+        for (index, command) in plan.commands.iter().enumerate() {
+            let ran = index < usize::from(decision.ran);
+            steps = steps.child(
+                rune::text(format!(
+                    "{}. {} · {}",
+                    index + 1,
+                    step_text(command),
+                    if ran { "ran" } else { "cut short" }
+                ))
+                .font(kit.ty.small)
+                .color(if ran {
+                    kit.c.text_base
+                } else {
+                    StatusTone::Warn.fg()
+                })
+                .wrap(),
+            );
+        }
+    }
+    let mut output = rune::col()
+        .key(format!("{key}-output"))
+        .role("group")
+        .label("Auto pilot output")
+        .w_full()
+        .gap(4.0)
+        .child(section_title("Output", kit))
+        .child(
+            rune::text(format!(
+                "{} · {}",
+                decision.choice.as_deref().unwrap_or("no plan"),
+                decision_source_text(decision)
+            ))
+            .key(format!("{key}-source"))
+            .role("status")
+            .font(kit.ty.small_medium)
+            .color(kit.c.text_base)
+            .wrap(),
+        )
+        .child(steps);
+    if decision.cut_short {
+        output = output.child(
+            quiet("The plan stopped early: an interruption or a replan.", kit)
+                .key(format!("{key}-cut")),
+        );
+    }
+    rune::col()
+        .key(format!("{key}-detail"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(input)
+        .child(output)
+}
+
+/// Expandable row header shared by the side panel card and the timeline log.
+pub(crate) fn autopilot_toggle(key: String, summary: String, expanded: bool, kit: &Kit) -> El {
+    rune::row()
+        .key(key)
+        .role("button")
+        .label(format!("Auto pilot input and output: {summary}"))
+        .expanded(expanded)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, kit.c.border_focus)
+        .radius(6.0)
+        .hover(kit.c.layer_02)
+        .w_full()
+        .min_w(0.0)
+        .min_h(28.0)
+        .px(6.0)
+        .py(3.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            rune::icon(
+                if expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(kit.c.text_muted)
+            .a11y_hidden(),
+        )
+        .child(
+            rune::text(format!("Auto pilot · {summary}"))
+                .font(kit.ty.small_medium)
+                .color(StatusTone::Accent.fg())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .a11y_hidden(),
+        )
+}
+
+/// The side panel's Auto pilot card: the viewer's side's newest decision, expandable,
+/// plus a hidden line for the other side's.
+fn autopilot_card(state: &State, kit: &Kit) -> Option<El> {
+    let own = state.bbk.autopilot_card();
+    let other = state.bbk.autopilot_opponent();
+    if own.is_none() && other.is_none() {
+        return None;
+    }
+    let mut card = rune::col()
+        .key("bbk-autopilot-card")
+        .role("group")
+        .label("Auto pilot")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .padding(8.0)
+        .radius(8.0)
+        .fill(kit.c.layer_01);
+    if let Some(decision) = own {
+        let open = state.bbk.autopilot_open;
+        card = card.child(
+            autopilot_toggle(
+                "bbk-autopilot-toggle".to_owned(),
+                format!("turn {} · {}", decision.turn, decision_summary(decision)),
+                open,
+                kit,
+            )
+            .on_press(|state: &mut State| state.bbk.autopilot_open = !state.bbk.autopilot_open),
+        );
+        if open {
+            card = card.child(autopilot_detail(decision, "bbk-autopilot", kit));
+        }
+    }
+    if let Some(decision) = other {
+        card = card.child(
+            quiet(
+                format!(
+                    "Turn {} · {}: hidden (opponent's Auto pilot)",
+                    decision.turn, decision.unit
+                ),
+                kit,
+            )
+            .key("bbk-autopilot-opponent"),
+        );
+    }
+    Some(card)
+}
+
 fn side_panel(state: &State, view: &SessionView, preferences: ViewPreferences, kit: &Kit) -> El {
     let mut panel = rune::col().key("bbk-side").w_full().min_w(0.0).gap(8.0);
     if let Some(outcome) = view.outcome {
@@ -878,6 +1147,9 @@ fn side_panel(state: &State, view: &SessionView, preferences: ViewPreferences, k
     if !view.upcoming.is_empty() {
         panel =
             panel.child(quiet(format!("Next: {}", view.upcoming.join(", ")), kit).key("bbk-next"));
+    }
+    if let Some(card) = autopilot_card(state, kit) {
+        panel = panel.child(card);
     }
     let mut units = rune::col().role("list").label("Units").gap(4.0);
     for unit in &view.units {

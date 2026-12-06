@@ -3,6 +3,8 @@
 use super::Client;
 use super::ClientError;
 use crate::bbk::AppsStatus;
+use crate::bbk::AutopilotProgress;
+use crate::bbk::AutopilotProgressQuery;
 use crate::bbk::AutopilotRequest;
 use crate::bbk::Candidates;
 use crate::bbk::CandidatesQuery;
@@ -18,6 +20,7 @@ use crate::bbk::SessionsPage;
 use crate::bbk::SessionsQuery;
 use crate::bbk::APPS_PATH;
 use crate::bbk::BBK_AUTOPILOT_PATH;
+use crate::bbk::BBK_AUTOPILOT_PROGRESS_PATH;
 use crate::bbk::BBK_CANDIDATES_PATH;
 use crate::bbk::BBK_COMMANDS_PATH;
 use crate::bbk::BBK_HISTORY_PATH;
@@ -99,6 +102,15 @@ impl Client {
     ) -> Result<CommandReceipt, ClientError> {
         self.require_bbk_registration()?;
         self.post(BBK_AUTOPILOT_PATH, request).await
+    }
+
+    /// Read revision-scoped Auto pilot progress for the registered workstation.
+    pub async fn bbk_autopilot_progress(
+        &self,
+        query: &AutopilotProgressQuery,
+    ) -> Result<Option<AutopilotProgress>, ClientError> {
+        self.require_bbk_registration()?;
+        self.post(BBK_AUTOPILOT_PROGRESS_PATH, query).await
     }
 
     /// Pause a session.

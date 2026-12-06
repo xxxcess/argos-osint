@@ -5,7 +5,6 @@ use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;
@@ -35,7 +34,9 @@ use crate::app::Load;
 use crate::app::State;
 use crate::bbk;
 use crate::bbk::BoardMode;
+use crate::bbk::PendingSpend;
 use crate::bbk::Screen;
+use crate::bbk_narration;
 use crate::icons;
 use crate::material;
 use crate::material::MetalFinish;
@@ -49,17 +50,17 @@ use crate::views::quiet;
 
 /// Board element key; owns pointer drag and keyboard input.
 pub(crate) const BOARD: &str = "bbk-board";
-const MIN_CELL: f32 = 22.0;
+const MIN_CELL: f32 = 15.0;
 const MAX_CELL: f32 = 40.0;
 
-fn team_color(team: Team) -> rune::Color {
+pub(crate) fn team_color(team: Team) -> rune::Color {
     match team {
         Team::P1 => theme::hex(theme::ACCENT),
         Team::P2 => theme::hex(theme::MOLTEN_ACCENT),
     }
 }
 
-fn team_name(team: Team) -> &'static str {
+pub(crate) fn team_name(team: Team) -> &'static str {
     match team {
         Team::P1 => "Player 1",
         Team::P2 => "Player 2",
@@ -76,6 +77,10 @@ pub(crate) struct Overlay<'a> {
     pub(crate) interactive: bool,
     /// Events received this turn: blasts and ghost hits flash on the board.
     pub(crate) recent: &'a [EventRecord],
+    /// A visible route preview chosen from this player's perspective.
+    pub(crate) plan: Option<&'a [Command]>,
+    pub(crate) alternative: bool,
+    pub(crate) reduced_motion: bool,
 }
 
 /// Cells caught by this turn's explosions, and units hit by ghosts this turn.
@@ -92,14 +97,19 @@ fn turn_effects(view: &SessionView, recent: &[EventRecord]) -> (Vec<Cell>, Vec<S
     (blasts, haunted)
 }
 
-fn in_field(view: &SessionView, cell: Cell) -> Option<Team> {
-    view.units.iter().find_map(|unit| {
-        let field = unit
-            .field
-            .as_ref()
-            .filter(|field| field.active && unit.alive)?;
-        (unit.cell.distance(cell) <= field.radius).then_some(unit.team)
-    })
+fn fields_at(view: &SessionView, cell: Cell) -> [u8; 2] {
+    let mut count = [0; 2];
+    for unit in &view.units {
+        if unit.alive
+            && unit
+                .field
+                .as_ref()
+                .is_some_and(|field| field.active && unit.cell.distance(cell) <= field.radius)
+        {
+            count[unit.team.index()] += 1;
+        }
+    }
+    count
 }
 
 fn target_ok(view: &SessionView, mode: Option<BoardMode>, cell: Cell) -> bool {
@@ -121,37 +131,78 @@ fn cell_at(x: f32, y: f32, size: f32) -> Cell {
     Cell::new(clamp(x) as u8, clamp(y) as u8)
 }
 
-fn unit_token(unit: &UnitView, size: f32, kit: &Kit) -> El {
-    let color = team_color(unit.team);
-    let letter = unit.kind.letter().to_string();
-    let mut token = rune::col()
-        .size(size - 6.0, size - 6.0)
+pub(crate) fn class_icon(kind: UnitKind) -> &'static rune::Icon {
+    match kind {
+        UnitKind::Knight => &icons::KNIGHT_AVATAR,
+        UnitKind::Bomber => &icons::BOMBER_AVATAR,
+        UnitKind::Banner => &icons::BANNER_AVATAR,
+    }
+}
+
+pub(crate) fn class_avatar(kind: UnitKind, team: Team, size: f32, emphasized: bool) -> El {
+    let color = team_color(team);
+    rune::row()
+        .size(size, size)
         .radius(999.0)
         .center()
-        .fill(color.alpha(if unit.alive { 0.22 } else { 0.06 }))
-        .border(
-            if unit.controller == Controller::Autopilot {
-                2.0
-            } else {
-                1.0
-            },
-            color,
-        )
+        .fill(color.alpha(if emphasized { 0.2 } else { 0.08 }))
+        .border(if emphasized { 1.8 } else { 1.0 }, color)
+        .child(rune::icon(class_icon(kind), size * 0.63).color(color))
+        .a11y_hidden()
+}
+
+fn unit_token(unit: &UnitView, view: &SessionView, size: f32, kit: &Kit) -> El {
+    let active = view.active_unit.as_deref() == Some(unit.id.as_str());
+    let status = if !unit.alive {
+        Some((&icons::SKULL, kit.c.text_muted))
+    } else if unit.fright != Fright::None {
+        Some((&icons::ALERT, StatusTone::Warn.fg()))
+    } else if unit.shield != 0 {
+        Some((&icons::SHIELD_CHECK, StatusTone::Info.fg()))
+    } else if unit.health < bbk::rules_of(view).start_health {
+        Some((&icons::HEART, StatusTone::Err.fg()))
+    } else {
+        None
+    };
+    let avatar = size - if size >= 24.0 { 6.0 } else { 2.0 };
+    let mut token = rune::row()
+        .key(format!("{}-avatar", unit.id))
+        .size(size, size)
+        .center()
         .child(
-            rune::text(letter)
-                .font(kit.ty.small_medium)
-                .color(if unit.alive { color } else { kit.c.text_muted })
-                .a11y_hidden(),
+            class_avatar(unit.kind, unit.team, avatar, active).opacity(if unit.alive {
+                1.0
+            } else {
+                0.42
+            }),
         );
-    if unit.alive && size >= 30.0 {
+    if let Some(field) = unit.field.as_ref().filter(|_| unit.alive) {
+        let badge = rune::row()
+            .absolute(size - 12.0, size - 13.0)
+            .min_w(12.0)
+            .h(13.0)
+            .center()
+            .radius(6.0)
+            .fill(kit.c.layer_01)
+            .child(
+                rune::text(field.ghosts.len().to_string())
+                    .font(kit.ty.small_medium)
+                    .color(team_color(unit.team)),
+            );
+        token = token.child(badge);
+    }
+    if let Some((icon, color)) = status {
         token = token.child(
-            rune::text(format!("{}", unit.health))
-                .font(kit.ty.small)
-                .color(kit.c.text_base)
-                .a11y_hidden(),
+            rune::row()
+                .absolute(size - 10.0, 0.0)
+                .size(10.0, 10.0)
+                .radius(5.0)
+                .center()
+                .fill(kit.c.layer_01)
+                .child(rune::icon(icon, 8.0).color(color)),
         );
     }
-    token
+    token.a11y_hidden()
 }
 
 fn cell_label(view: &SessionView, cell: Cell) -> String {
@@ -165,6 +216,12 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
             unit.health,
             unit.shield
         ));
+        if let Some(field) = &unit.field {
+            parts.push(format!("{} ghosts", field.ghosts.len()));
+        }
+        if let Some(fright) = fright_label(unit.fright) {
+            parts.push(fright.to_owned());
+        }
     }
     for bomb in view.bombs.iter().filter(|bomb| bomb.cell == cell) {
         parts.push(format!(
@@ -173,8 +230,10 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
             bomb.fuse_ends_turn
         ));
     }
-    if let Some(team) = in_field(view, cell) {
-        parts.push(format!("inside {} field", team_name(team)));
+    for (team, fields) in [Team::P1, Team::P2].into_iter().zip(fields_at(view, cell)) {
+        if fields > 0 {
+            parts.push(format!("inside {fields} active {} fields", team_name(team)));
+        }
     }
     parts.join(", ")
 }
@@ -187,11 +246,20 @@ pub(crate) fn board(
     size: f32,
     kit: &Kit,
 ) -> El {
-    let rules = Ruleset::current();
-    let splash = bbk::rules_of(view)
-        .bomb_splash_radius
-        .max(bbk::rules_of(view).throw_splash_radius);
+    let rules = bbk::rules_of(view);
+    let splash = rules.bomb_splash_radius.max(rules.throw_splash_radius);
     let (blasts, haunted) = turn_effects(view, overlay.recent);
+    let projected_cells: Vec<Cell> = overlay
+        .plan
+        .into_iter()
+        .flatten()
+        .filter_map(|command| match command {
+            Command::Move { to } => Some(*to),
+            Command::PlantBomb { cell } | Command::ThrowBomb { cell } => Some(*cell),
+            Command::Attack { target } => view.unit(target).map(|unit| unit.cell),
+            _ => None,
+        })
+        .collect();
     let mut grid = rune::col().gap(0.0);
     for y in 0..rules.board_size {
         let mut row = rune::row().gap(0.0);
@@ -203,7 +271,8 @@ pub(crate) fn board(
             let path_end = overlay
                 .trace
                 .is_some_and(|trace| trace.end() == cell && !trace.cells.is_empty());
-            let field = in_field(view, cell);
+            let [p1_fields, p2_fields] = fields_at(view, cell);
+            let inside = p1_fields + p2_fields;
             let target = target_ok(view, overlay.mode, cell);
             let blast = blasts
                 .iter()
@@ -218,16 +287,24 @@ pub(crate) fn board(
             } else {
                 theme::hex(theme::SURFACE_RAISED)
             };
+            let planned = projected_cells.contains(&cell);
             let fill = if traced {
                 theme::hex(theme::ACCENT).alpha(if path_end { 0.42 } else { 0.24 })
+            } else if planned && !overlay.alternative {
+                StatusTone::Violet.fg().alpha(0.28)
             } else if target {
                 theme::hex(theme::STATUS_OK).alpha(0.22)
             } else if let Some(distance) = blast {
                 theme::hex(theme::STATUS_WARN).alpha(if distance == 0 { 0.70 } else { 0.42 })
             } else if ghost_hit {
                 theme::hex(theme::STATUS_ERR).alpha(0.45)
-            } else if let Some(team) = field {
-                team_color(team).alpha(0.10)
+            } else if inside > 0 {
+                let p1 = p1_fields > 0 && (p2_fields == 0 || (x + y) % 2 == 0);
+                team_color(if p1 { Team::P1 } else { Team::P2 }).alpha(if inside > 1 {
+                    0.23
+                } else {
+                    0.10
+                })
             } else {
                 base
             };
@@ -249,15 +326,56 @@ pub(crate) fn board(
                     },
                 )
                 .a11y_hidden();
-            if let Some(unit) = view.occupant(cell) {
-                tile = tile.child(unit_token(unit, size, kit));
-            } else if let Some(bomb) = view.bombs.iter().find(|bomb| bomb.cell == cell) {
+            if planned && overlay.alternative {
+                tile = tile
+                    .border(1.4, StatusTone::Violet.fg())
+                    .border_dash(3.0, 2.0);
+            }
+            if projected_cells.last() == Some(&cell) {
                 tile = tile.child(
-                    rune::text(if bomb.public { "◉" } else { "●" })
-                        .font(kit.ty.small_medium)
-                        .color(team_color(bomb.team))
+                    rune::icon(&icons::ROUTE, 9.0)
+                        .absolute(1.0, 1.0)
+                        .color(StatusTone::Violet.fg())
                         .a11y_hidden(),
                 );
+            }
+            if let Some(unit) = view.occupant(cell) {
+                let mut avatar = unit_token(unit, view, size, kit);
+                if !overlay.reduced_motion {
+                    avatar = avatar
+                        .matched(format!("{key}-piece-{}", unit.id))
+                        .motion(rune::Spring::new(0.15, 0.0));
+                }
+                tile = tile.child(avatar);
+                let acquisition = overlay.recent.iter().rev().find(|event| {
+                    event.turn >= view.turn.saturating_sub(1)
+                        && matches!(&event.kind, EventKind::GhostAcquired { banner, .. } if banner == &unit.id)
+                });
+                if let Some(event) = acquisition {
+                    tile = tile.child(
+                        rune::icon(&icons::GHOST_PLUS, 12.0)
+                            .key(format!("{key}-acquisition-{}", event.seq))
+                            .absolute(0.0, 0.0)
+                            .color(StatusTone::Ok.fg())
+                            .transition(if overlay.reduced_motion {
+                                rune::Transition::none()
+                            } else {
+                                rune::Transition::scale(0.9)
+                            }),
+                    );
+                }
+            } else if let Some(bomb) = view.bombs.iter().find(|bomb| bomb.cell == cell) {
+                tile = tile.child(
+                    rune::icon(&icons::BOMB, (size * 0.48).max(8.0))
+                        .color(team_color(bomb.team).alpha(if bomb.public { 1.0 } else { 0.68 }))
+                        .a11y_hidden(),
+                );
+            } else if let Some(unit) = view
+                .units
+                .iter()
+                .find(|unit| !unit.alive && unit.cell == cell)
+            {
+                tile = tile.child(unit_token(unit, view, size, kit));
             }
             row = row.child(tile);
         }
@@ -267,7 +385,7 @@ pub(crate) fn board(
         .units
         .iter()
         .filter(|unit| unit.alive)
-        .map(|unit| format!("{} at {}, {}", unit.id, unit.cell.x, unit.cell.y))
+        .map(|unit| cell_label(view, unit.cell))
         .collect::<Vec<_>>()
         .join("; ");
     let mut el = rune::col()
@@ -288,7 +406,10 @@ pub(crate) fn board(
         el = el
             .focusable(true)
             .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .on_drag(move |state: &mut State, drag: &mut Drag, _tx| {
+            .on_drag(move |state: &mut State, drag: &mut Drag, tx| {
+                if state.bbk.pending.is_some() {
+                    return;
+                }
                 let cell = cell_at(drag.x, drag.y, size);
                 match drag.phase {
                     Phase::Down => state.bbk_board_down(cell),
@@ -299,11 +420,12 @@ pub(crate) fn board(
                     Phase::Up => {
                         let dragged = drag.dx.abs() + drag.dy.abs() > 4.0;
                         state.bbk_board_up(cell, dragged);
+                        reveal_confirmation(state, tx);
                     }
                 }
             })
-            .on_key(|state: &mut State, event, _tx| {
-                if event.mods != rune::Mods::default() {
+            .on_key(|state: &mut State, event, tx| {
+                if state.bbk.pending.is_some() || event.mods != rune::Mods::default() {
                     return false;
                 }
                 match &event.key {
@@ -315,6 +437,7 @@ pub(crate) fn board(
                     Key::Text(text) if text == " " => state.bbk_board_enter(),
                     _ => return false,
                 }
+                reveal_confirmation(state, tx);
                 true
             });
     }
@@ -429,14 +552,14 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
 }
 
 /// The Apps destination.
-pub(crate) fn apps_page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Vec<El>) -> El {
+pub(crate) fn apps_page(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
     let body = match state.bbk.screen {
         Screen::List => apps_list(state, preferences, kit),
         Screen::Setup => setup(state, cx, preferences, kit),
-        Screen::Game => game(state, cx, preferences, kit, layers),
+        Screen::Game => game(state, cx, preferences, kit),
     };
     crate::views::scroll(body, "apps-scroll")
 }
@@ -542,11 +665,38 @@ fn roster_panel(
                                 .color(kit.c.text_muted),
                         )
                         .child(
+                            class_avatar(entry.kind, team, 28.0, false)
+                                .key(format!("{key}-avatar")),
+                        )
+                        .child(
                             rune::text(entry.kind.title())
                                 .grow(1.0)
                                 .font(kit.ty.body_medium)
                                 .color(team_color(team)),
                         )
+                        .child(match entry.kind {
+                            UnitKind::Knight => bbk_narration::metric(
+                                &icons::SHIELD_CHECK,
+                                Ruleset::current().knight_start_shield,
+                                "Starting shield",
+                                StatusTone::Info,
+                                kit,
+                            ),
+                            UnitKind::Bomber => bbk_narration::metric(
+                                &icons::BOMB,
+                                Ruleset::current().bomber_throw_range,
+                                "Bomb throw range",
+                                StatusTone::Warn,
+                                kit,
+                            ),
+                            UnitKind::Banner => bbk_narration::metric(
+                                &icons::GHOST,
+                                Ruleset::current().ghosts_per_banner,
+                                "Starting ghosts",
+                                StatusTone::Violet,
+                                kit,
+                            ),
+                        })
                         .child(controls),
                 )
                 .child(ui_components::inline_toggle_row(
@@ -569,7 +719,7 @@ fn roster_panel(
         add = add.child(
             ActionButton::new(format!("Add {}", kind.title()))
                 .key(format!("bbk-{}-add-{}", team.label(), kind.letter()))
-                .icon(&icons::PLUS)
+                .icon(class_icon(kind))
                 .finish(MetalFinish::ObsidianPill)
                 .disabled(roster.len() >= max)
                 .on_press(move |state: &mut State| state.bbk_add_unit(team, kind))
@@ -627,18 +777,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .child(back_button(kit, preferences))
                 .child(heading("New BBK game", kit).role("heading")),
         )
-        .child(quiet(
-            format!(
-                "Each player locks a turn order of 1 to 3 units. When you start, one player is \
-                 drawn 50/50 to go first; their first unit moves first, with {} AP on that one \
-                 turn. Players then alternate. From unit turn {}, sudden death shrinks Banner \
-                 fields each round, and {} rounds without damage end the game on total health.",
-                Ruleset::current().first_turn_ap,
-                Ruleset::current().sudden_death_turn,
-                Ruleset::current().sudden_death_quiet_rounds,
-            ),
-            kit,
-        ));
+        .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit));
     if let Some(reason) = autopilot.reason.clone() {
         body = body.child(
             rune::row()
@@ -653,14 +792,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                     StatusTone::Warn,
                     kit,
                 ))
-                .child(quiet(reason, kit).grow(1.0).min_w(0.0))
-                .child(
-                    ActionButton::new("Open Settings")
-                        .key("bbk-open-settings")
-                        .icon(&icons::SETTINGS)
-                        .on_press(State::open_workstation_settings)
-                        .build(kit, preferences, None),
-                ),
+                .child(quiet(reason, kit).grow(1.0).min_w(0.0)),
         );
     }
     body = body.child(rosters);
@@ -678,7 +810,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
     )
 }
 
-fn fright_label(fright: Fright) -> Option<&'static str> {
+pub(crate) fn fright_label(fright: Fright) -> Option<&'static str> {
     match fright {
         Fright::None => None,
         Fright::Pending => Some("Frightened next turn"),
@@ -687,64 +819,11 @@ fn fright_label(fright: Fright) -> Option<&'static str> {
     }
 }
 
-fn unit_line(view: &SessionView, unit: &UnitView, kit: &Kit) -> El {
-    let mut parts = vec![format!(
-        "{} {} · {} HP{}",
-        unit.id,
-        unit.kind.title(),
-        unit.health,
-        if unit.shield > 0 {
-            format!(" · {} shield", unit.shield)
-        } else {
-            String::new()
-        }
-    )];
-    if !unit.alive {
-        parts.push("Defeated".to_owned());
-    }
-    if unit.controller == Controller::Autopilot {
-        parts.push(if view.autopilot.available {
-            "Auto pilot".to_owned()
-        } else {
-            "Auto pilot off: manual".to_owned()
-        });
-    }
-    if let Some(field) = unit.field.as_ref() {
-        let ghosts = field
-            .ghosts
-            .iter()
-            .map(|ghost| {
-                format!(
-                    "ghost {} {}",
-                    ghost.slot + 1,
-                    if ghost.ready { "Ready" } else { "Spent" }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        parts.push(format!(
-            "field {} ({ghosts})",
-            if field.active { "on" } else { "off" }
-        ));
-    }
-    if let Some(fright) = fright_label(unit.fright) {
-        parts.push(fright.to_owned());
-    }
-    rune::text(parts.join(" · "))
-        .key(format!("bbk-unit-{}", unit.id))
-        .font(kit.ty.small)
-        .color(if unit.alive {
-            team_color(unit.team)
-        } else {
-            kit.c.text_muted
-        })
-        .wrap()
-}
-
 fn action_buttons(
     state: &State,
     view: &SessionView,
     unit: &UnitView,
+    compact: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -761,13 +840,49 @@ fn action_buttons(
             }]
         }
     };
-    let mut actions = rune::row().key("bbk-actions").gap(6.0).flex_wrap();
+    let button = |label: &str, glyph: &'static rune::Icon| {
+        if compact {
+            ActionButton::icon_only(label, glyph)
+        } else {
+            ActionButton::new(label).icon(glyph)
+        }
+    };
+    let is_targeting = matches!(state.bbk.mode, BoardMode::Target(_));
+    let can_cancel = is_targeting || state.bbk.trace.is_some();
+    let mut actions = rune::row()
+        .key("bbk-actions")
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .child(
+            button("Move", &icons::ROUTE)
+                .key("bbk-manual-move")
+                .finish(if is_targeting {
+                    MetalFinish::Gunmetal
+                } else {
+                    MetalFinish::GoldCta
+                })
+                .on_press_tx(|state: &mut State, tx| {
+                    state.bbk_board_escape();
+                    tx.focus(BOARD, tx.focus_visible());
+                })
+                .build(kit, preferences, None)
+                .help("Move · click or drag the board, or use arrow keys and Enter"),
+        );
     for kind in kinds {
         let cost = rules.action_cost(kind).unwrap_or(0);
+        let label = format!("{} · {cost} AP", kind.title());
         let selected = state.bbk.mode == BoardMode::Target(kind);
         let capped = kind == ActionKind::Attack && bbk::attacks_left(view, unit) == 0;
+        let glyph = match kind {
+            ActionKind::Attack => &icons::SWORD,
+            ActionKind::PlantBomb | ActionKind::ThrowBomb => &icons::BOMB,
+            ActionKind::FieldOn => &icons::FIELD_ACTIVE,
+            ActionKind::FieldOff => &icons::FIELD,
+            _ => &icons::ROUTE,
+        };
         actions = actions.child(
-            ActionButton::new(format!("{} · {cost} AP", kind.title()))
+            button(&label, glyph)
                 .key(format!("bbk-action-{kind:?}").to_lowercase())
                 .finish(if selected {
                     MetalFinish::GoldCta
@@ -775,8 +890,12 @@ fn action_buttons(
                     MetalFinish::Gunmetal
                 })
                 .disabled(unit.ap < cost || capped)
-                .on_press(move |state: &mut State| state.bbk_choose_action(kind))
-                .build(kit, preferences, None),
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.bbk_choose_action(kind);
+                    reveal_confirmation(state, tx);
+                })
+                .build(kit, preferences, None)
+                .help(label),
         );
     }
     let capped = unit.kind == UnitKind::Knight && bbk::attacks_left(view, unit) == 0;
@@ -787,17 +906,33 @@ fn action_buttons(
                 kit,
             )
             .key("bbk-attack-limit")
+            .wrap()
+        }))
+        .children(can_cancel.then(|| {
+            button("Cancel", &icons::CHEVRON_LEFT)
+                .key("bbk-cancel-input")
+                .on_press_tx(|state: &mut State, tx| {
+                    state.bbk_board_escape();
+                    tx.focus(BOARD, tx.focus_visible());
+                })
+                .build(kit, preferences, None)
+                .help("Cancel current input")
         }))
         .child(
-            ActionButton::new("End turn")
+            button("End turn", &icons::CHECK)
                 .key("bbk-end-turn")
-                .finish(MetalFinish::Fractured)
+                .finish(if compact {
+                    MetalFinish::GoldCta
+                } else {
+                    MetalFinish::Fractured
+                })
                 .on_press(|state: &mut State| state.bbk_end_turn())
-                .build(kit, preferences, None),
+                .build(kit, preferences, None)
+                .help("End turn"),
         )
 }
 
-fn outcome_text(outcome: Outcome) -> String {
+pub(crate) fn outcome_text(outcome: Outcome) -> String {
     match outcome {
         Outcome::Winner { team } => format!("{} wins", team_name(team)),
         Outcome::Draw => "Draw: the last units fell together".to_owned(),
@@ -1155,170 +1290,209 @@ pub(crate) fn autopilot_toggle(key: String, summary: String, expanded: bool, kit
         )
 }
 
-/// The side panel's Auto pilot card: the viewer's side's newest decision, expandable,
-/// plus a hidden line for the other side's.
-fn autopilot_card(state: &State, preferences: ViewPreferences, kit: &Kit) -> Option<El> {
-    let own = state.bbk.autopilot_card();
-    let other = state.bbk.autopilot_opponent();
-    if own.is_none() && other.is_none() {
-        return None;
-    }
-    let mut card = rune::col()
-        .key("bbk-autopilot-card")
+fn turn_order(view: &SessionView, kit: &Kit) -> El {
+    let mut strip = rune::row()
+        .key("bbk-next")
         .role("group")
-        .label("Auto pilot")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .padding(8.0)
-        .radius(8.0)
-        .fill(kit.c.layer_01);
-    if let Some(decision) = own {
-        let open = state.bbk.autopilot_open;
-        card = card.child(
-            autopilot_toggle(
-                "bbk-autopilot-toggle".to_owned(),
-                format!("turn {} · {}", decision.turn, decision_summary(decision)),
-                open,
-                kit,
-            )
-            .on_press(|state: &mut State| state.bbk.autopilot_open = !state.bbk.autopilot_open),
-        );
-        if open {
-            card = card.child(autopilot_detail(
-                decision,
-                "bbk-autopilot",
-                preferences,
-                kit,
-            ));
+        .label("Turn order")
+        .gap(4.0)
+        .center_y();
+    for (index, id) in view
+        .active_unit
+        .iter()
+        .chain(&view.upcoming)
+        .take(6)
+        .enumerate()
+    {
+        if let Some(unit) = view.unit(id) {
+            let label = format!(
+                "{} {} · {}",
+                team_name(unit.team),
+                unit.kind.title(),
+                unit.id
+            );
+            strip = strip.child(
+                rune::row()
+                    .role("group")
+                    .label(label.clone())
+                    .help(if index == 0 {
+                        format!("Active · {label}")
+                    } else {
+                        label
+                    })
+                    .child(class_avatar(unit.kind, unit.team, 23.0, index == 0)),
+            );
         }
     }
-    if let Some(decision) = other {
-        card = card.child(
-            quiet(
-                format!(
-                    "Turn {} · {}: hidden (opponent's Auto pilot)",
-                    decision.turn, decision.unit
-                ),
-                kit,
-            )
-            .key("bbk-autopilot-opponent"),
-        );
+    if view.active().is_some() {
+        strip = strip.child(quiet("Turn order", kit).pl(3.0));
     }
-    Some(card)
+    strip
 }
 
-fn side_panel(state: &State, view: &SessionView, preferences: ViewPreferences, kit: &Kit) -> El {
-    let mut panel = rune::col().key("bbk-side").w_full().min_w(0.0).gap(8.0);
-    if let Some(outcome) = view.outcome {
-        panel = panel.child(
-            ui_components::status_pill(outcome_text(outcome), None, StatusTone::Ok, kit)
-                .key("bbk-outcome"),
-        );
+fn reveal_confirmation(state: &State, tx: &mut rune::Tx) {
+    if state.bbk.pending.is_some() {
+        tx.scroll_into_view("bbk-confirm");
+        tx.focus("bbk-cancel", tx.focus_visible());
     }
-    match view.status {
-        SessionStatus::Paused => {
-            panel =
-                panel.child(quiet("Paused. Resume keeps the current AP.", kit).key("bbk-paused"))
-        }
-        SessionStatus::Finished | SessionStatus::Active => {}
-    }
-    if let Some(active) = view.active() {
-        panel = panel.child(
-            rune::text(format!(
-                "Turn {} · {} {} · {} AP{}",
-                view.turn,
-                team_name(active.team),
-                active.kind.title(),
-                active.ap,
-                if active.free_steps > 0 {
-                    " + free step"
-                } else {
-                    ""
-                }
-            ))
-            .key("bbk-active")
-            .role("status")
-            .font(kit.ty.body_medium)
-            .color(team_color(active.team)),
-        );
-        if view.autopilot_turn() {
-            panel = panel.child(ui_components::async_status_strip(
-                "bbk-deciding",
-                "Auto pilot is deciding",
-                "This unit plays from its own view of the board.",
-                true,
-                StatusTone::Accent,
-                preferences,
-                kit,
-            ));
-        } else if let Some(unit) = state.bbk.manual_unit() {
-            panel = panel.child(action_buttons(state, view, unit, preferences, kit));
-            if let Some(trace) = state.bbk.trace.as_ref() {
-                panel = panel.child(
-                    rune::text(bbk::trace_label(trace, state.bbk.trace_stop))
-                        .key("bbk-trace-label")
-                        .role("status")
-                        .font(kit.ty.small_medium)
-                        .color(theme::hex(theme::ACCENT)),
-                );
-            } else if let BoardMode::Target(kind) = state.bbk.mode {
-                panel = panel.child(quiet(
-                    format!(
-                        "Choose a highlighted cell to {}.",
-                        kind.title().to_lowercase()
-                    ),
-                    kit,
-                ));
-            } else {
-                panel = panel.child(quiet(
-                    "Drag from the unit to trace a path, or click a cell. Arrow keys trace too.",
-                    kit,
-                ));
-            }
-        } else if state.bbk.busy {
-            panel = panel.child(quiet("Resolving…", kit).key("bbk-resolving"));
-        }
-    }
-    if let Some(notice) = &state.bbk.notice {
-        panel = panel.child(line(notice.clone(), kit).key("bbk-notice").role("status"));
-    }
-    if let Some(error) = &state.bbk.error {
-        panel = panel.child(line(error.clone(), kit).key("bbk-error").role("alert"));
-    }
-    if !view.upcoming.is_empty() {
-        panel =
-            panel.child(quiet(format!("Next: {}", view.upcoming.join(", ")), kit).key("bbk-next"));
-    }
-    if let Some(card) = autopilot_card(state, preferences, kit) {
-        panel = panel.child(card);
-    }
-    let mut units = rune::col().role("list").label("Units").gap(4.0);
-    for unit in &view.units {
-        units = units.child(unit_line(view, unit, kit));
-    }
-    panel = panel.child(units);
-    if !state.bbk.recent.is_empty() {
-        let mut log = rune::col()
-            .key("bbk-recent")
-            .role("log")
-            .label("Recent events")
-            .gap(2.0);
-        for event in state.bbk.recent.iter().rev().take(8) {
-            log = log.child(quiet(crate::bbk_timeline::event_text(&event.kind), kit));
-        }
-        panel = panel.child(log);
-    }
-    panel
 }
 
-fn game(
-    state: &State,
-    cx: &Cx<State>,
+fn confirm_controls(
+    pending: &PendingSpend,
+    compact: bool,
     preferences: ViewPreferences,
     kit: &Kit,
-    layers: &mut Vec<El>,
 ) -> El {
+    let summary = if compact {
+        pending.kind.title().to_owned()
+    } else {
+        pending.summary.clone()
+    };
+    let ap = if compact {
+        format!("{} AP · {} left", pending.ap_cost, pending.ap_left)
+    } else {
+        format!("Costs {} AP · {} AP left", pending.ap_cost, pending.ap_left)
+    };
+    rune::col()
+        .key("bbk-confirm-body")
+        .role("group")
+        .label(format!("Confirm {}", pending.kind.title().to_lowercase()))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text(summary)
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base)
+                        .min_w(0.0)
+                        .wrap()
+                        .help(pending.summary.clone()),
+                )
+                .child(
+                    rune::text(ap)
+                        .key("bbk-confirm-cost")
+                        .role("status")
+                        .label(format!(
+                            "Costs {} action points, {} action points left",
+                            pending.ap_cost, pending.ap_left
+                        ))
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::MOLTEN_ACCENT))
+                        .wrap(),
+                ),
+        )
+        .child(
+            rune::row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    ActionButton::new("Cancel")
+                        .key("bbk-cancel")
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.bbk_cancel_spend();
+                            tx.focus(BOARD, tx.focus_visible());
+                        })
+                        .build(kit, preferences, None),
+                )
+                .child(
+                    ActionButton::new("Confirm")
+                        .key("bbk-confirm")
+                        .icon(&icons::CHECK)
+                        .finish(if compact {
+                            MetalFinish::GoldCta
+                        } else {
+                            MetalFinish::FracturedConfirm
+                        })
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.bbk_confirm_spend();
+                            tx.focus(BOARD, tx.focus_visible());
+                        })
+                        .build(kit, preferences, None),
+                ),
+        )
+}
+
+fn manual_controls(
+    state: &State,
+    view: &SessionView,
+    compact: bool,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    let unit = state.bbk.manual_unit()?;
+    let controls = if let Some(pending) = &state.bbk.pending {
+        confirm_controls(pending, compact, preferences, kit)
+    } else {
+        let mut status = rune::row()
+            .gap(5.0)
+            .center_y()
+            .flex_wrap()
+            .child(bbk_narration::metric(
+                &icons::BOLT,
+                format!("{} AP", unit.ap),
+                "Remaining action points",
+                StatusTone::Accent,
+                kit,
+            ));
+        if unit.free_steps > 0 {
+            status = status.child(bbk_narration::metric(
+                &icons::ROUTE,
+                unit.free_steps,
+                "Free steps",
+                StatusTone::Info,
+                kit,
+            ));
+        }
+        if let Some(trace) = state.bbk.trace.as_ref() {
+            status = status.child(
+                rune::text(bbk::trace_label(trace, state.bbk.trace_stop))
+                    .key("bbk-trace-label")
+                    .role("status")
+                    .font(kit.ty.small_medium)
+                    .color(StatusTone::Accent.fg())
+                    .wrap(),
+            );
+        } else if let BoardMode::Target(kind) = state.bbk.mode {
+            status = status
+                .child(quiet(format!("Select a cell · {}", kind.title()), kit).role("status"));
+        }
+        rune::col()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .child(status)
+            .child(action_buttons(state, view, unit, compact, preferences, kit))
+    };
+    Some(material::glass_panel(
+        rune::col()
+            .key("bbk-manual-controls")
+            .role("group")
+            .label("Unit Controls")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .radius(8.0)
+            .gap(6.0)
+            .child(
+                rune::text("Unit Controls")
+                    .key("bbk-unit-controls-title")
+                    .role("heading")
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(controls),
+        preferences,
+    ))
+}
+
+fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let Some(view) = state.bbk.view.as_ref() else {
         let mut body = rune::col()
             .key("bbk-game")
@@ -1332,9 +1506,12 @@ fn game(
         return body;
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
-    let wide = width >= 860.0;
-    let board_room = if wide { width - 360.0 } else { width - 40.0 };
-    let size = cell_size(board_room, height - 160.0);
+    let two_columns = width >= 450.0;
+    let compact = width < 760.0;
+    let panel_room = if compact { 160.0 } else { 280.0 };
+    let board_room = width - 40.0 - if two_columns { panel_room + 12.0 } else { 0.0 };
+    let size = cell_size(board_room, height - if compact { 178.0 } else { 215.0 });
+    let board_width = size * f32::from(bbk::rules_of(view).board_size) + 2.0;
     let perspective_index = match state.bbk.perspective() {
         Team::P1 => 0,
         Team::P2 => 1,
@@ -1344,9 +1521,16 @@ fn game(
         .gap(12.0)
         .center_y()
         .flex_wrap()
-        .child(back_button(kit, preferences))
+        .child(if compact {
+            ActionButton::icon_only("Back to Apps", &icons::CHEVRON_LEFT)
+                .key("bbk-back")
+                .on_press(State::bbk_back_to_list)
+                .build(kit, preferences, None)
+        } else {
+            back_button(kit, preferences)
+        })
         .child(heading(view.name.clone(), kit).role("heading"))
-        .child(rune::spacer())
+        .children((!compact).then(rune::spacer))
         .child(
             SegmentedControl::new(&["P1 view", "P2 view"], Some(perspective_index))
                 .label("Viewing perspective")
@@ -1360,89 +1544,117 @@ fn game(
             let paused = view.status == SessionStatus::Paused;
             ActionButton::new(if paused { "Resume" } else { "Pause" })
                 .key("bbk-pause")
-                .disabled(state.bbk.busy)
                 .on_press(move |state: &mut State| state.bbk_pause(!paused))
                 .build(kit, preferences, None)
         }));
+    let display_view = state.bbk.progress_frame.as_ref().unwrap_or(view);
+    let live_narration = state
+        .bbk
+        .narration
+        .current(view.turn)
+        .filter(|record| record.turn == view.turn && state.bbk.narration.selected.is_none());
+    let mut board_events = state.bbk.recent.clone();
+    if let Some(record) = live_narration {
+        board_events.extend(record.events.iter().cloned());
+    }
+    let route = live_narration
+        .filter(|record| record.stage == Some(bbk_narration::Stage::Route))
+        .and_then(|record| record.decision.as_ref());
+    let preview = route.and_then(|decision| {
+        state
+            .bbk
+            .details
+            .live_preview(view, decision.revision)
+            .or_else(|| {
+                let choice = state
+                    .bbk
+                    .details
+                    .focused_route
+                    .as_deref()?
+                    .strip_prefix("bbk-route-")?;
+                let plan = decision.plans.iter().find(|plan| plan.choice == choice)?;
+                Some((
+                    plan.commands.as_slice(),
+                    decision.choice.as_deref() != Some(choice),
+                ))
+            })
+            .or_else(|| {
+                decision
+                    .chosen()
+                    .map(|plan| (plan.commands.as_slice(), false))
+            })
+    });
     let board_el = board(
         BOARD,
-        view,
+        display_view,
         Overlay {
             trace: state.bbk.trace.as_ref(),
             cursor: state.bbk.cursor,
             mode: Some(state.bbk.mode),
             interactive: state.bbk.manual_unit().is_some(),
-            recent: &state.bbk.recent,
+            recent: &board_events,
+            plan: preview.map(|(plan, _)| plan),
+            alternative: preview.is_some_and(|(_, alternate)| alternate),
+            reduced_motion: preferences.reduced_motion,
         },
         size,
         kit,
     );
-    let side = side_panel(state, view, preferences, kit);
-    let main = if wide {
+    let mut board_column = rune::col()
+        .key("bbk-board-column")
+        .w(board_width)
+        .min_w(0.0)
+        .gap(5.0)
+        .children((!compact).then(|| turn_order(view, kit)))
+        .child(board_el);
+    if let Some(notice) = &state.bbk.notice {
+        board_column =
+            board_column.child(quiet(notice.clone(), kit).key("bbk-notice").role("status"));
+    }
+    if let Some(error) = &state.bbk.error {
+        let session = view.session.clone();
+        board_column = board_column
+            .child(line(error.clone(), kit).key("bbk-error").role("alert"))
+            .child(
+                ActionButton::new("Reload game")
+                    .key("bbk-retry")
+                    .icon(&icons::REFRESH)
+                    .on_press(move |state: &mut State| state.bbk_load_session(session.clone()))
+                    .build(kit, preferences, None),
+            );
+    }
+    let controls = manual_controls(state, view, compact, preferences, kit);
+    let controls_space = if controls.is_some() { 100.0 } else { 0.0 };
+    let narration = bbk_narration::panel(
+        state,
+        display_view,
+        two_columns
+            .then(|| (height - if compact { 235.0 } else { 233.0 } - controls_space).max(105.0)),
+        preferences,
+        kit,
+    );
+    let side = rune::col()
+        .key("bbk-side-column")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .children(compact.then(|| turn_order(view, kit)))
+        .children(controls)
+        .child(narration);
+    let main = if two_columns {
         rune::row()
             .w_full()
-            .gap(16.0)
+            .gap(12.0)
             .items_start()
-            .child(board_el)
-            .child(side.w(320.0))
+            .child(board_column)
+            .child(side.grow(1.0).min_w(0.0))
     } else {
-        rune::col().w_full().gap(12.0).child(board_el).child(side)
-    };
-    if let Some(pending) = state.bbk.pending.as_ref() {
-        let body = rune::col()
-            .key("bbk-confirm-body")
+        rune::col()
             .w_full()
-            .padding(16.0)
             .gap(10.0)
-            .child(line(pending.summary.clone(), kit))
-            .child(
-                rune::text(format!(
-                    "Costs {} AP · {} AP left",
-                    pending.ap_cost, pending.ap_left
-                ))
-                .key("bbk-confirm-cost")
-                .role("status")
-                .font(kit.ty.body_medium)
-                .color(theme::hex(theme::MOLTEN_ACCENT)),
-            )
-            .child(
-                rune::row()
-                    .gap(8.0)
-                    .child(rune::spacer())
-                    .child(
-                        ActionButton::new("Cancel")
-                            .key("bbk-cancel")
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.bbk_cancel_spend();
-                                tx.focus(BOARD, tx.focus_visible());
-                            })
-                            .build(kit, preferences, None),
-                    )
-                    .child(
-                        ActionButton::new("Confirm")
-                            .key("bbk-confirm")
-                            .finish(MetalFinish::FracturedConfirm)
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.bbk_confirm_spend();
-                                tx.focus(BOARD, tx.focus_visible());
-                            })
-                            .build(kit, preferences, None),
-                    ),
-            );
-        layers.extend(ui_components::glass_dialog(
-            "bbk-spend",
-            &format!("Confirm {}", pending.kind.title().to_lowercase()),
-            380.0,
-            body,
-            true,
-            |state: &mut State, tx: &mut rune::Tx| {
-                state.bbk_cancel_spend();
-                tx.focus(BOARD, tx.focus_visible());
-            },
-            preferences,
-            kit,
-        ));
-    }
+            .child(board_column)
+            .child(side)
+    };
     rune::col()
         .key("bbk-game")
         .w_full()

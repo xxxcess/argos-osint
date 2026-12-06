@@ -11,6 +11,7 @@ pub mod assistant;
 pub mod backend;
 mod backend_views;
 mod bbk;
+mod bbk_narration;
 mod bbk_timeline;
 mod bbk_views;
 pub mod brain;

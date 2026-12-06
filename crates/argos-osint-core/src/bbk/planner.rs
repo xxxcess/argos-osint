@@ -23,7 +23,7 @@ use super::rules::GameState;
 use super::rules::Unit;
 
 /// Version of the scoring weights below.
-pub const SCORING_VERSION: u16 = 1;
+pub const SCORING_VERSION: u16 = 2;
 
 const WIN: i64 = 100_000;
 const DRAW: i64 = -1_000;
@@ -31,6 +31,8 @@ const UNIT_ALIVE: i64 = 1_000;
 const HIT_POINT: i64 = 100;
 const BOMB_EXPOSURE: i64 = 150;
 const FIELD_EXPOSURE: i64 = 60;
+const GHOST_EXPOSURE: i64 = 30;
+const GHOST_STRENGTH: i64 = 40;
 const FRIGHT: i64 = 30;
 const DISTANCE: i64 = 10;
 
@@ -117,7 +119,11 @@ struct Node {
 }
 
 /// Legal non-END_TURN commands the planner considers for the active unit.
-fn candidate_commands(state: &GameState, rules: &Ruleset) -> Vec<Command> {
+pub(super) fn candidate_commands(
+    state: &GameState,
+    rules: &Ruleset,
+    include_friendly_throws: bool,
+) -> Vec<Command> {
     let Some(unit) = state.active() else {
         return Vec::new();
     };
@@ -145,13 +151,14 @@ fn candidate_commands(state: &GameState, rules: &Ruleset) -> Vec<Command> {
         UnitKind::Knight => {}
         UnitKind::Bomber => {
             let range = rules.bomber_range;
-            for enemy in state
-                .units
-                .iter()
-                .filter(|other| other.alive && other.team != unit.team)
-            {
-                if unit.cell.distance(enemy.cell) <= rules.bomber_throw_range {
-                    out.push(Command::ThrowBomb { cell: enemy.cell });
+            let targets = state.units.iter().filter(|other| {
+                other.alive
+                    && other.id != unit.id
+                    && (other.team != unit.team || include_friendly_throws)
+            });
+            for target in targets {
+                if unit.cell.distance(target.cell) <= rules.bomber_throw_range {
+                    out.push(Command::ThrowBomb { cell: target.cell });
                 }
             }
             // Plant on cells next to enemies' likely approach: every empty cell in range.
@@ -216,6 +223,13 @@ pub fn evaluate(state: &GameState, team: Team, rules: &Ruleset, frights: u32) ->
         if unit.fright_pending {
             score -= sign * FRIGHT;
         }
+        if rules.acquires_ghosts {
+            let extra_ghosts = unit
+                .ghosts
+                .len()
+                .saturating_sub(usize::from(rules.ghosts_per_banner));
+            score += sign * GHOST_STRENGTH * extra_ghosts as i64;
+        }
         if unit.team != team {
             continue;
         }
@@ -225,15 +239,7 @@ pub fn evaluate(state: &GameState, team: Team, rules: &Ruleset, frights: u32) ->
         if exposed_to_bomb {
             score -= BOMB_EXPOSURE;
         }
-        let in_enemy_field = state.units.iter().any(|other| {
-            other.alive
-                && other.team != team
-                && other.field_active
-                && other.cell.distance(unit.cell) <= state.field_radius(rules)
-        });
-        if in_enemy_field {
-            score -= FIELD_EXPOSURE;
-        }
+        score -= field_exposure(state, rules, unit);
         let nearest = state
             .units
             .iter()
@@ -248,7 +254,13 @@ pub fn evaluate(state: &GameState, team: Team, rules: &Ruleset, frights: u32) ->
         };
         score -= DISTANCE * (nearest - ideal).abs();
     }
-    score + FRIGHT * i64::from(frights)
+    let fright_value = FRIGHT * i64::from(frights);
+    score
+        + if rules.acquires_ghosts {
+            fright_value * i64::from(rules.frighten_percent) / 100
+        } else {
+            fright_value
+        }
 }
 
 fn state_key(state: &GameState) -> String {
@@ -262,6 +274,7 @@ fn search(
     belief: &GameState,
     rules: &Ruleset,
     objective: &dyn Fn(&Node) -> i64,
+    alternate: &[&dyn Fn(&Node) -> i64],
 ) -> Vec<(Plan, GameState)> {
     let Some(unit) = belief
         .active()
@@ -287,7 +300,8 @@ fn search(
             {
                 continue;
             }
-            for command in candidate_commands(&node.state, rules) {
+            let commands = candidate_commands(&node.state, rules, !alternate.is_empty());
+            for command in commands {
                 if expansions >= u32::from(limits.max_expansions) {
                     break 'search;
                 }
@@ -307,10 +321,7 @@ fn search(
             break;
         }
         next.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let mut seen = BTreeSet::new();
-        next.retain(|(_, _, node)| seen.insert(state_key(&node.state)));
-        next.truncate(usize::from(limits.beam_width));
-        beam = next.into_iter().map(|(_, _, node)| node).collect();
+        beam = select_beam(&next, alternate, usize::from(limits.beam_width));
         finished.extend(beam.iter().cloned());
     }
     let mut plans: Vec<(Plan, GameState, String)> = Vec::new();
@@ -348,6 +359,84 @@ fn search(
         .collect()
 }
 
+/// Reserve part of a single beam for each alternate tactical objective. Legality is
+/// checked once per expansion, and the remaining slots preserve the primary ranking.
+fn select_beam(
+    ordered: &[(i64, String, Node)],
+    alternate: &[&dyn Fn(&Node) -> i64],
+    width: usize,
+) -> Vec<Node> {
+    let mut selected = Vec::with_capacity(width);
+    let mut seen = BTreeSet::new();
+    let quota = width / (alternate.len() + 1);
+    for score in alternate {
+        let mut by_score: Vec<_> = ordered
+            .iter()
+            .enumerate()
+            .map(|(index, (_, _, node))| (score(node), index))
+            .collect();
+        by_score.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let limit = selected.len() + quota;
+        for (_, index) in by_score {
+            if selected.len() == limit {
+                break;
+            }
+            let node = &ordered[index].2;
+            if seen.insert(state_key(&node.state)) {
+                selected.push(node.clone());
+            }
+        }
+    }
+    for (_, _, node) in ordered {
+        if selected.len() == width {
+            break;
+        }
+        if seen.insert(state_key(&node.state)) {
+            selected.push(node.clone());
+        }
+    }
+    selected
+}
+
+/// Generate full turns for the numerical policy. Its offensive, defensive and
+/// damage-first beams share the same rule engine and never reject a route solely
+/// because its projected end is dangerous for the acting unit.
+pub(super) fn policy_routes(belief: &GameState, rules: &Ruleset) -> Vec<(Plan, GameState)> {
+    let Some(unit) = belief.active() else {
+        return Vec::new();
+    };
+    let team = unit.team;
+    let initial_enemy_health = enemy_health(belief, team);
+    let tactical = |node: &Node| evaluate(&node.state, team, rules, node.frights);
+    let defensive = |node: &Node| withdrawal_value(&node.state, rules, unit);
+    let sacrifice = |node: &Node| {
+        let dealt = initial_enemy_health - enemy_health(&node.state, team);
+        let distance = node
+            .state
+            .unit(&unit.id)
+            .and_then(|next| nearest(&node.state, next, true))
+            .unwrap_or(0);
+        let spent = node
+            .state
+            .unit(&unit.id)
+            .map_or(0, |next| i64::from(unit.ap.saturating_sub(next.ap)));
+        HIT_POINT * dealt - DISTANCE * distance + spent
+    };
+    search(belief, rules, &tactical, &[&defensive, &sacrifice])
+}
+
+/// Relative safety of a projected position, including counterattack potential.
+pub(super) fn withdrawal_value(state: &GameState, rules: &Ruleset, before: &Unit) -> i64 {
+    let Some(unit) = state.unit(&before.id).filter(|unit| unit.alive) else {
+        return -WIN;
+    };
+    let gap = nearest(state, unit, true).unwrap_or(0);
+    let ally = nearest(state, unit, false).map_or(0, |distance| distance.min(DISTANCE_CAP));
+    HIT_POINT * i64::from(unit.health + unit.shield) - THREAT * threat(state, rules, unit)
+        + SAFE_DISTANCE * gap.min(DISTANCE_CAP)
+        - ALLY_COVER * ally
+}
+
 /// Up to `max_plans` distinct plans for the active unit, best first. Always includes
 /// "End turn".
 #[must_use]
@@ -356,7 +445,7 @@ pub fn shortlist(belief: &GameState, rules: &Ruleset) -> Vec<Plan> {
         return Vec::new();
     };
     let objective = |node: &Node| evaluate(&node.state, team, rules, node.frights);
-    let plans: Vec<Plan> = search(belief, rules, &objective)
+    let plans: Vec<Plan> = search(belief, rules, &objective, &[])
         .into_iter()
         .map(|(plan, _)| plan)
         .collect();
@@ -393,7 +482,7 @@ const DISTANCE_CAP: i64 = 8;
 
 /// Damage `unit` could take before its next turn, from what its team can see: enemy
 /// reach this coming turn. No RNG and no hidden bombs (the belief state has none).
-fn threat(state: &GameState, rules: &Ruleset, unit: &Unit) -> i64 {
+pub(super) fn threat(state: &GameState, rules: &Ruleset, unit: &Unit) -> i64 {
     let reach = |cost: u8, range: u8| rules.turn_ap.saturating_sub(cost) + range;
     let mut damage = 0_i64;
     for enemy in state
@@ -412,7 +501,12 @@ fn threat(state: &GameState, rules: &Ruleset, unit: &Unit) -> i64 {
             }
             UnitKind::Bomber if distance <= bomber_reach => i64::from(rules.throw_damage),
             UnitKind::Banner if enemy.field_active && distance <= state.field_radius(rules) => {
-                i64::from(rules.ghosts_per_banner) * i64::from(rules.ghost_damage)
+                let ghosts = if rules.acquires_ghosts {
+                    enemy.ghosts.len() as i64
+                } else {
+                    i64::from(rules.ghosts_per_banner)
+                };
+                ghosts * i64::from(rules.ghost_damage)
             }
             _ => 0,
         };
@@ -446,13 +540,21 @@ fn enemy_health(state: &GameState, team: Team) -> i64 {
         .sum()
 }
 
-fn in_enemy_field(state: &GameState, rules: &Ruleset, unit: &Unit) -> bool {
-    state.units.iter().any(|other| {
+fn field_exposure(state: &GameState, rules: &Ruleset, unit: &Unit) -> i64 {
+    let mut fields = state.units.iter().filter(|other| {
         other.alive
             && other.team != unit.team
             && other.field_active
             && other.cell.distance(unit.cell) <= state.field_radius(rules)
-    })
+    });
+    if rules.acquires_ghosts {
+        // Pending ghosts are included in future exposure: they mature at that Banner's turn.
+        fields.map(|banner| banner.ghosts.len() as i64).sum::<i64>() * GHOST_EXPOSURE
+    } else if fields.next().is_some() {
+        FIELD_EXPOSURE
+    } else {
+        0
+    }
 }
 
 /// The posture objective of a (partial or final) plan. `None` rejects it.
@@ -499,11 +601,7 @@ fn posture_score(
                 return None;
             }
             let ally = nearest(&node.state, unit, false).map_or(0, |gap| gap.min(DISTANCE_CAP));
-            let field = if in_enemy_field(&node.state, rules, unit) {
-                FIELD_EXPOSURE
-            } else {
-                0
-            };
+            let field = field_exposure(&node.state, rules, unit);
             Some(
                 HIT_POINT * i64::from(unit.health + unit.shield) - THREAT * threat
                     + SAFE_DISTANCE * gap.min(DISTANCE_CAP)
@@ -585,7 +683,7 @@ pub fn routes(belief: &GameState, rules: &Ruleset, posture: Posture) -> Routes {
         .map(|other| other.cell);
     let objective =
         |node: &Node| posture_score(belief, node, rules, &unit.id, posture).unwrap_or(-WIN);
-    let candidates: Vec<(Plan, GameState)> = search(belief, rules, &objective)
+    let candidates: Vec<(Plan, GameState)> = search(belief, rules, &objective, &[])
         .into_iter()
         .filter(|(plan, _)| plan.score > -WIN && plan.commands != [Command::EndTurn])
         .collect();

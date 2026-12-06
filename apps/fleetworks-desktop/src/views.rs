@@ -100,7 +100,7 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
         Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
         Page::Brain => brain(state, cx, kit),
-        Page::Apps => crate::bbk_views::apps_page(state, cx, kit, layers),
+        Page::Apps => crate::bbk_views::apps_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
                 .layout_size("scoped-logs-table")

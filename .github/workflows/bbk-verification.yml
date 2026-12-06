@@ -1,0 +1,114 @@
+name: BBK stacked PR verification
+
+on:
+  pull_request:
+    branches: [crew/od-bot/bbk-app]
+    paths:
+      - '.github/workflows/bbk-verification.yml'
+      - 'apps/fleetworks-desktop/**'
+      - 'crates/argos-osint-api/src/bbk.rs'
+      - 'crates/argos-osint-api/src/local_dispatch.rs'
+      - 'crates/argos-osint-core/src/bbk/**'
+      - 'crates/argos-osint-core/src/storage/bbk.rs'
+      - 'crates/fleetworks-contracts/src/**'
+      - 'services/api-host/src/bbk_service.rs'
+      - 'services/api-host/tests/http_ipc_parity.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbk-verification-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  SOURCE: ${{ github.event.pull_request.head.sha }}
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  desktop:
+    name: Linux Rune tests and BBK captures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Install Linux desktop dependencies and the Rust toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config \
+            libdbus-1-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libvulkan1 libvulkan-dev mesa-vulkan-drivers
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-rune
+          workspaces: . -> target/agents
+      - name: Test BBK contracts and native input
+        run: |
+          set -euo pipefail
+          python3 scripts/agent_cargo.py test --locked --target x86_64-unknown-linux-gnu \
+            -p fleetworks-contracts -p fleetworks-desktop --lib bbk
+      - name: Capture BBK at both viewport sizes
+        run: |
+          set -euo pipefail
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -gt 0
+          export VK_DRIVER_FILES="${icds[0]}" VK_ICD_FILENAMES="${icds[0]}"
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target x86_64-unknown-linux-gnu --revision "$SOURCE" \
+            --output "$RUNNER_TEMP/bbk-rune" \
+            --scene bbk-setup --scene bbk-game --scene bbk-trace --scene bbk-confirm \
+            --scene bbk-autopilot --scene bbk-autopilot-io --scene bbk-autopilot-io-route \
+            --scene bbk-autopilot-execute --scene bbk-autopilot-published \
+            --scene bbk-autopilot-fallback --scene bbk-autopilot-opponent \
+            --scene bbk-turn-transition --scene bbk-autopilot-expanded \
+            --scene bbk-ghost-acquired --scene bbk-hidden-bomb-p2 \
+            --scene bbk-timeline --scene bbk-autopilot-io-timeline --scene bbk-finished \
+            --size 1280x800 --size 640x480 --scale 1
+      - name: Upload screenshots and accessibility trees
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-Rune-${{ env.SOURCE }}
+          path: ${{ runner.temp }}/bbk-rune
+          if-no-files-found: error
+          retention-days: 14
+
+  embedded:
+    name: Embedded BBK service and replay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_JOBS: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Install RocksDB build dependencies and the Rust toolchain
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libclang-dev
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-embedded
+          workspaces: . -> target/agents
+      - name: Test local policy decisions and decision replay with RocksDB
+        run: |
+          set -euo pipefail
+          ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+            python3 scripts/agent_cargo.py test --locked --features embedded \
+              -p argos-osint-api -p argos-osint-core --lib bbk

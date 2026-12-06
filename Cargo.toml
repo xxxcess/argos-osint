@@ -10,6 +10,7 @@ members = [
     "crates/fleetworks-broker",
     "crates/fleetworks-jobs",
     "apps/fleetworks-desktop",
+    "tools/bbk-trainer",
 ]
 
 # Default to the desktop app only. IDE "Run Tests" (F9) builds the entire workspace,

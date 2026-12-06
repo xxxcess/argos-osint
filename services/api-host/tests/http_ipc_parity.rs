@@ -60,11 +60,14 @@ use argos_osint_core::storage::server;
 use argos_osint_core::storage::setup_jobs as core_setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
 use fleetworks_contracts::bbk::AppPhase;
+use fleetworks_contracts::bbk::AutopilotProgressEvent;
+use fleetworks_contracts::bbk::AutopilotProgressQuery;
 use fleetworks_contracts::bbk::AutopilotRequest;
 use fleetworks_contracts::bbk::CandidatesQuery;
 use fleetworks_contracts::bbk::Command as BbkCommand;
 use fleetworks_contracts::bbk::CommandRequest as BbkCommandRequest;
 use fleetworks_contracts::bbk::ControlRequest as BbkControlRequest;
+use fleetworks_contracts::bbk::Controller as BbkController;
 use fleetworks_contracts::bbk::HistoryQuery as BbkHistoryQuery;
 use fleetworks_contracts::bbk::RejectionCode;
 use fleetworks_contracts::bbk::RosterEntry;
@@ -72,6 +75,7 @@ use fleetworks_contracts::bbk::SessionCreateRequest;
 use fleetworks_contracts::bbk::SessionQuery;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionsQuery;
+use fleetworks_contracts::bbk::UnitControl as BbkUnitControl;
 use fleetworks_contracts::bbk::UnitKind;
 use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
@@ -709,7 +713,7 @@ async fn delete_finished_seed(
     }
 }
 
-const BBK_OPERATIONS: [&str; 10] = [
+const BBK_OPERATIONS: [&str; 11] = [
     "apps_list",
     "bbk_session_create",
     "bbk_sessions_list",
@@ -718,20 +722,20 @@ const BBK_OPERATIONS: [&str; 10] = [
     "bbk_candidates",
     "bbk_command",
     "bbk_autopilot",
+    "bbk_autopilot_progress",
     "bbk_pause",
     "bbk_resume",
 ];
 
 /// BBK over IPC: health-gated listing, idempotent create, confirmed command, replayed and
-/// stale requests, history without private state, Auto pilot off with the Assistant, and
-/// pause/resume. Distributed HTTP answers 404 for every Apps route.
+/// stale requests, history without private state, pause/resume and independent Auto pilot. Distributed HTTP answers 404 for every Apps route.
 async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport) {
     let create = SessionCreateRequest {
         request_id: format!("parity-bbk-{transport}"),
         name: Some("Parity".to_owned()),
         p1: vec![
             RosterEntry::new(UnitKind::Knight, false),
-            RosterEntry::new(UnitKind::Knight, true),
+            RosterEntry::new(UnitKind::Knight, false),
         ],
         p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
     };
@@ -766,8 +770,8 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .await
             .expect("read BBK session");
         assert!(
-            !view.autopilot.available,
-            "Auto pilot is off while the Assistant is off"
+            view.autopilot.available,
+            "the ready BBK service admits Auto pilot without the Assistant"
         );
         let command = BbkCommandRequest {
             v: BBK_PROTOCOL_VERSION,
@@ -841,7 +845,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .expect("Auto pilot request");
         assert_eq!(
             autopilot.rejection.map(|rejection| rejection.code),
-            Some(RejectionCode::AutopilotUnavailable)
+            Some(RejectionCode::NotYourController)
         );
         let control = BbkControlRequest {
             session: session.clone(),
@@ -851,9 +855,43 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         };
         let paused = client.bbk_pause(&control).await.expect("pause");
         assert_eq!(paused.status, SessionStatus::Paused);
-        let resumed = client.bbk_resume(&control).await.expect("resume");
+        let unit = current.active().expect("the next unit acts");
+        let resumed = client
+            .bbk_resume(&BbkControlRequest {
+                controllers: vec![BbkUnitControl {
+                    unit: unit.id.clone(),
+                    controller: BbkController::Autopilot,
+                }],
+                ..control
+            })
+            .await
+            .expect("resume");
         assert_eq!(resumed.status, SessionStatus::Active);
         assert!(resumed.controller_epoch > current.controller_epoch);
+        let request = AutopilotRequest {
+            session: session.clone(),
+            perspective: unit.team,
+            expected_revision: resumed.revision,
+            request_id: format!("parity-bbk-run-{transport}"),
+            controller_epoch: resumed.controller_epoch,
+        };
+        let receipt = client
+            .bbk_autopilot(&request)
+            .await
+            .expect("Auto pilot without GPT-2");
+        assert!(receipt.accepted > 0 && receipt.rejection.is_none());
+        let progress = client
+            .bbk_autopilot_progress(&AutopilotProgressQuery {
+                session,
+                perspective: unit.team,
+                revision: resumed.revision,
+            })
+            .await
+            .expect("read Auto pilot progress")
+            .expect("turn progress");
+        assert!(
+            matches!(progress.events.last(), Some(AutopilotProgressEvent::Published { revision, .. }) if *revision == receipt.revision)
+        );
     } else {
         let missing = ClientError::Status(404);
         assert_eq!(client.apps().await.unwrap_err(), missing);
@@ -873,6 +911,15 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             perspective: fleetworks_contracts::bbk::Team::P1,
         };
         assert_eq!(client.bbk_session(&query).await.unwrap_err(), missing);
+        let progress = AutopilotProgressQuery {
+            session: query.session,
+            perspective: query.perspective,
+            revision: 0,
+        };
+        assert_eq!(
+            client.bbk_autopilot_progress(&progress).await.unwrap_err(),
+            missing
+        );
     }
     for operation in BBK_OPERATIONS {
         if transport == "http" {

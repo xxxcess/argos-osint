@@ -12,6 +12,7 @@ use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppsStatus;
 use fleetworks_contracts::bbk::AutopilotAvailability;
 use fleetworks_contracts::bbk::AutopilotDecision;
+use fleetworks_contracts::bbk::AutopilotProgressQuery;
 use fleetworks_contracts::bbk::AutopilotRequest;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
@@ -44,12 +45,14 @@ use fleetworks_contracts::ClientError;
 
 use crate::app::Load;
 use crate::app::State;
+use crate::bbk_narration::Details;
+use crate::bbk_narration::Narration;
+use crate::bbk_narration::TURN_WINDOW;
 use crate::connection::RequestTask;
 
 /// Seconds between Apps health reads while Apps are visible.
 pub(crate) const APPS_REFRESH_SECS: f64 = 5.0;
-/// Pause before an Auto pilot turn runs, so the "Deciding" state is visible.
-pub(crate) const AUTOPILOT_DELAY_SECS: f64 = 0.6;
+const PROGRESS_POLL_SECS: f64 = 0.075;
 /// Seconds per turn during timeline playback at 1×.
 pub(crate) const PLAYBACK_SECS: f64 = 1.2;
 
@@ -208,11 +211,15 @@ pub(crate) struct BbkState {
     pub(crate) notice: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) recent: Vec<EventRecord>,
-    /// The latest Auto pilot decision of each side, as projected for the request's view.
-    pub(crate) autopilot_last: Vec<AutopilotDecision>,
-    /// The side panel's Auto pilot card is expanded.
-    pub(crate) autopilot_open: bool,
-    pub(crate) autopilot_at: Option<f64>,
+    pub(crate) narration: Narration,
+    pub(crate) details: Details,
+    /// Committed actions observed while the final receipt is still in flight.
+    pub(crate) progress_frame: Option<SessionView>,
+    progress: Option<AutopilotProgressQuery>,
+    progress_request: Option<RequestTask>,
+    progress_at: f64,
+    pending_perspective: Option<Team>,
+    pending_pause: Option<bool>,
     request_seq: u64,
     pub(crate) sessions: Load<Vec<SessionSummary>>,
     pub(crate) sessions_cursor: Option<String>,
@@ -239,31 +246,10 @@ impl BbkState {
             .unwrap_or(Team::P1)
     }
 
-    /// Keep each side's newest Auto pilot decision for the side panel card.
-    pub(crate) fn remember_autopilot(&mut self, decisions: Vec<AutopilotDecision>) {
-        for decision in decisions {
-            self.autopilot_last
-                .retain(|kept| kept.team != decision.team);
-            self.autopilot_last.push(decision);
-        }
-    }
-
-    /// The decision the card shows: the viewer's side's newest one.
-    #[must_use]
-    pub(crate) fn autopilot_card(&self) -> Option<&AutopilotDecision> {
-        let viewer = self.perspective();
-        self.autopilot_last
-            .iter()
-            .find(|decision| decision.team == viewer)
-    }
-
-    /// The other side's newest decision, shown only as hidden.
-    #[must_use]
-    pub(crate) fn autopilot_opponent(&self) -> Option<&AutopilotDecision> {
-        let viewer = self.perspective();
-        self.autopilot_last
-            .iter()
-            .find(|decision| decision.team != viewer)
+    fn clear_progress(&mut self) {
+        self.progress = None;
+        self.progress_request = None;
+        self.progress_frame = None;
     }
 
     fn clear_board_input(&mut self) {
@@ -278,12 +264,11 @@ impl BbkState {
     #[must_use]
     pub(crate) fn manual_unit(&self) -> Option<&UnitView> {
         let view = self.view.as_ref()?;
-        if view.status != SessionStatus::Active || self.busy {
+        if view.status != SessionStatus::Active || self.busy || self.narration.selected.is_some() {
             return None;
         }
-        view.active().filter(|unit| {
-            unit.alive && (unit.controller == Controller::Manual || !view.autopilot.available)
-        })
+        view.active()
+            .filter(|unit| unit.alive && unit.controller == Controller::Manual)
     }
 }
 
@@ -472,9 +457,20 @@ impl State {
             && self.permission(Permission::ReadWorkstationActivity)
     }
 
-    /// Auto pilot availability before a game exists, from the Assistant setting.
+    /// A ready Embedded BBK service can play with either the policy or the planner.
     pub(crate) fn bbk_setup_autopilot(&self) -> AutopilotAvailability {
-        AutopilotAvailability::from_assistant(self.inbox_qa_settings())
+        if (self.apps_supported() || self.fixture)
+            && listed_apps(&self.bbk.apps)
+                .iter()
+                .any(|app| app.id == fleetworks_contracts::bbk::BBK_APP_ID)
+        {
+            AutopilotAvailability::ready()
+        } else {
+            AutopilotAvailability {
+                available: false,
+                reason: Some("The Embedded BBK service is unavailable".to_owned()),
+            }
+        }
     }
 
     pub(crate) fn refresh_apps(&mut self) {
@@ -510,6 +506,14 @@ impl State {
     /// Poll Apps health while Apps are visible, and run due Auto pilot turns.
     pub(crate) fn poll_bbk(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let mut changed = false;
+        if let Some(key) = tx.focused().filter(|key| key.starts_with("bbk-route-")) {
+            if self.bbk.details.focused_route.as_deref() != Some(key) {
+                self.bbk.details.focused_route = Some(key.to_owned());
+                changed = true;
+            }
+        } else if self.bbk.details.focused_route.take().is_some() {
+            changed = true;
+        }
         let visible = matches!(
             self.page,
             crate::app::Page::Workstation | crate::app::Page::Apps
@@ -521,30 +525,27 @@ impl State {
             }
             tx.wake_after(std::time::Duration::from_secs_f64(APPS_REFRESH_SECS));
         }
-        let autopilot_turn = self.page == crate::app::Page::Apps
+        let autopilot_turn = !self.fixture
+            && self.apps_supported()
+            && self.page == crate::app::Page::Apps
             && self.bbk.screen == Screen::Game
             && !self.bbk.busy
+            && self.bbk.error.is_none()
             && self
                 .bbk
                 .view
                 .as_ref()
                 .is_some_and(SessionView::autopilot_turn);
         if autopilot_turn {
-            match self.bbk.autopilot_at {
-                None => {
-                    self.bbk.autopilot_at = Some(now + AUTOPILOT_DELAY_SECS);
-                    tx.wake_after(std::time::Duration::from_secs_f64(AUTOPILOT_DELAY_SECS));
-                    changed = true;
-                }
-                Some(at) if now >= at => {
-                    self.bbk.autopilot_at = None;
-                    self.bbk_run_autopilot();
-                    changed = true;
-                }
-                Some(at) => tx.wake_after(std::time::Duration::from_secs_f64((at - now).max(0.05))),
-            }
-        } else if self.bbk.autopilot_at.take().is_some() {
+            self.bbk_run_autopilot();
             changed = true;
+        }
+        if self.bbk.progress.is_some() {
+            if now >= self.bbk.progress_at && self.bbk.progress_request.is_none() {
+                self.bbk_poll_progress();
+                self.bbk.progress_at = now + PROGRESS_POLL_SECS;
+            }
+            tx.wake_after(std::time::Duration::from_secs_f64(PROGRESS_POLL_SECS));
         }
         if let Some(timeline) = self.bbk.timeline.as_mut() {
             if timeline.playing {
@@ -575,7 +576,11 @@ impl State {
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;
-        self.bbk.autopilot_last.clear();
+        self.bbk.clear_progress();
+        self.bbk.narration = Narration::default();
+        self.bbk.details = Details::default();
+        self.bbk.recent.clear();
+        self.bbk.view = None;
         match resume {
             Some(session) => {
                 self.bbk.screen = Screen::Game;
@@ -594,7 +599,9 @@ impl State {
         self.bbk.clear_board_input();
         self.bbk.game_request = None;
         self.bbk.busy = false;
-        self.bbk.autopilot_at = None;
+        self.bbk.clear_progress();
+        self.bbk.pending_perspective = None;
+        self.bbk.pending_pause = None;
     }
 
     /// Change a roster: add a type (capped at the ruleset's maximum) or remove a row.
@@ -665,11 +672,13 @@ impl State {
                         state.bbk.view = Some(view);
                         state.bbk.screen = Screen::Game;
                         state.bbk.recent.clear();
-                        state.bbk.autopilot_last.clear();
+                        state.bbk.narration = Narration::default();
+                        state.bbk.details = Details::default();
                         state.refresh_apps();
                     }
                     Err(error) => state.bbk.error = Some(error),
                 }
+                state.bbk_apply_pending_perspective();
             },
         );
         if self.bbk.game_request.is_none() {
@@ -678,27 +687,60 @@ impl State {
     }
 
     pub(crate) fn bbk_load_session(&mut self, session: String) {
-        let perspective = self.bbk.perspective();
+        self.bbk_load_projected_session(session, self.bbk.perspective());
+    }
+
+    fn bbk_load_projected_session(&mut self, session: String, perspective: Team) {
+        if self.fixture {
+            self.bbk.perspective = Some(perspective);
+            self.bbk.narration = Narration::default();
+            self.bbk.details = Details::default();
+            self.bbk.clear_progress();
+            if let Some(view) = self.bbk.view.as_mut() {
+                view.perspective = perspective;
+                view.bombs
+                    .retain(|bomb| bomb.public || bomb.team == perspective);
+            }
+            return;
+        }
         self.bbk.busy = true;
         self.bbk.game_request = self.bbk_launch(
             move |client| async move {
-                client
+                let view = client
                     .bbk_session(&SessionQuery {
-                        session,
+                        session: session.clone(),
                         perspective,
                     })
+                    .await?;
+                let history = client
+                    .bbk_history(&HistoryQuery {
+                        session,
+                        perspective,
+                        after_turn: Some(view.turn.saturating_sub(TURN_WINDOW as u32)),
+                        limit: Some(TURN_WINDOW as u16),
+                    })
                     .await
+                    .ok();
+                Ok((view, history))
             },
             |state, result| {
                 state.bbk.busy = false;
                 state.bbk.game_request = None;
                 match result {
-                    Ok(view) => {
+                    Ok((view, history)) => {
+                        state.bbk.perspective = Some(view.perspective);
+                        state.bbk.recent.clear();
+                        state.bbk.narration = Narration::default();
+                        state.bbk.details = Details::default();
+                        if let Some(history) = history {
+                            state.bbk.narration.restore(&view, history.turns);
+                        }
                         state.bbk.view = Some(view);
                         state.bbk.error = None;
                     }
                     Err(error) => state.bbk.error = Some(error),
                 }
+                state.bbk_apply_pending_perspective();
             },
         );
         if self.bbk.game_request.is_none() {
@@ -708,10 +750,44 @@ impl State {
 
     /// P1/P2 view switch: changes only what this client shows.
     pub(crate) fn bbk_set_perspective(&mut self, team: Team) {
-        self.bbk.perspective = Some(team);
+        if self.bbk.busy {
+            self.bbk.pending_perspective = Some(team);
+            return;
+        }
+        if self.bbk.perspective() == team {
+            return;
+        }
         self.bbk.clear_board_input();
         if let Some(session) = self.bbk.view.as_ref().map(|view| view.session.clone()) {
-            self.bbk_load_session(session);
+            self.bbk_load_projected_session(session, team);
+        }
+    }
+
+    fn bbk_apply_pending_perspective(&mut self) {
+        if let Some(team) = self.bbk.pending_perspective.take() {
+            self.bbk_set_perspective(team);
+        }
+        if !self.bbk.busy {
+            if let Some(pause) = self.bbk.pending_pause.take() {
+                self.bbk_pause(pause);
+            }
+        }
+    }
+
+    pub(crate) fn bbk_select_narration_turn(&mut self, turn: u32) {
+        let Some(view) = self.bbk.view.as_ref() else {
+            return;
+        };
+        if turn == view.turn
+            || self
+                .bbk
+                .narration
+                .turns
+                .iter()
+                .any(|record| record.turn == turn)
+        {
+            self.bbk.narration.selected = (turn != view.turn).then_some(turn);
+            self.bbk.clear_board_input();
         }
     }
 
@@ -960,6 +1036,11 @@ impl State {
             request_id: self.bbk_next_request_id("bbk-autopilot"),
             ..request
         };
+        let progress = AutopilotProgressQuery {
+            session: request.session.clone(),
+            perspective: request.perspective,
+            revision: request.expected_revision,
+        };
         self.bbk.busy = true;
         self.bbk.game_request = self.bbk_launch(
             move |client| async move { client.bbk_autopilot(&request).await },
@@ -967,30 +1048,72 @@ impl State {
         );
         if self.bbk.game_request.is_none() {
             self.bbk.busy = false;
+            self.bbk.error = Some("The Embedded BBK service is unavailable".to_owned());
+        } else {
+            self.bbk.progress = Some(progress);
+            self.bbk.progress_at = self.clock;
         }
+    }
+
+    fn bbk_poll_progress(&mut self) {
+        let Some(query) = self.bbk.progress.clone() else {
+            return;
+        };
+        let expected = query.clone();
+        self.bbk.progress_request = self.bbk_launch(
+            move |client| async move { client.bbk_autopilot_progress(&query).await },
+            move |state, result| {
+                state.bbk.progress_request = None;
+                if state.bbk.progress.as_ref() != Some(&expected) {
+                    return;
+                }
+                if let (Ok(Some(progress)), Some(view)) = (result, state.bbk.view.as_ref()) {
+                    if let Some(frame) = state.bbk.narration.progress(view, &progress) {
+                        state.bbk.progress_frame = Some(frame);
+                    }
+                }
+            },
+        );
     }
 
     fn bbk_receipt(state: &mut State, result: Result<CommandReceipt, String>) {
         state.bbk.busy = false;
         state.bbk.game_request = None;
+        state.bbk.clear_progress();
         match result {
             Ok(receipt) => {
                 state.bbk.notice = receipt.rejection.as_ref().map(|r| r.message.clone());
+                if let Some(before) = state.bbk.view.as_ref() {
+                    state.bbk.narration.receipt(before, &receipt);
+                }
                 state.bbk.recent.extend(receipt.events);
+                state.bbk.recent.sort_by_key(|event| event.seq);
+                state.bbk.recent.dedup_by_key(|event| event.seq);
                 let excess = state.bbk.recent.len().saturating_sub(40);
                 state.bbk.recent.drain(..excess);
-                state.bbk.remember_autopilot(receipt.autopilot);
+                state
+                    .bbk
+                    .details
+                    .trim_live(&receipt.view, state.bbk.narration.selected);
                 state.bbk.view = Some(receipt.view);
                 state.bbk.error = None;
             }
             Err(error) => state.bbk.error = Some(error),
         }
+        state.bbk_apply_pending_perspective();
     }
 
     pub(crate) fn bbk_pause(&mut self, pause: bool) {
+        if self.bbk.busy {
+            self.bbk.pending_pause = Some(pause);
+            return;
+        }
         let Some(view) = self.bbk.view.as_ref() else {
             return;
         };
+        if view.status == SessionStatus::Finished {
+            return;
+        }
         let request = ControlRequest {
             session: view.session.clone(),
             perspective: self.bbk.perspective(),
@@ -1017,6 +1140,7 @@ impl State {
                     Ok(view) => state.bbk.view = Some(view),
                     Err(error) => state.bbk.error = Some(error),
                 }
+                state.bbk_apply_pending_perspective();
             },
         );
         if self.bbk.game_request.is_none() {
@@ -1078,6 +1202,7 @@ impl State {
     }
 
     pub(crate) fn bbk_open_timeline(&mut self, summary: &SessionSummary) {
+        self.bbk.details = Details::default();
         self.bbk.timeline = Some(Timeline {
             session: summary.session.clone(),
             name: summary.name.clone(),
@@ -1094,11 +1219,13 @@ impl State {
 
     pub(crate) fn bbk_set_timeline_perspective(&mut self, team: Team) {
         self.bbk.timeline_perspective = Some(team);
+        self.bbk.details = Details::default();
         if let Some(timeline) = self.bbk.timeline.as_mut() {
             let selected = timeline.selected;
             timeline.turns.clear();
             timeline.next_after_turn = None;
             timeline.selected = selected;
+            timeline.expanded = None;
         }
         self.bbk_load_history(None);
     }
@@ -1181,16 +1308,11 @@ fn fixture_unit(
         field: (kind == UnitKind::Banner).then(|| fleetworks_contracts::bbk::FieldView {
             active: false,
             radius: Ruleset::current().field_radius,
-            ghosts: vec![
-                fleetworks_contracts::bbk::GhostView {
-                    slot: 0,
-                    ready: true,
-                },
-                fleetworks_contracts::bbk::GhostView {
-                    slot: 1,
-                    ready: true,
-                },
-            ],
+            ghosts: vec![fleetworks_contracts::bbk::GhostView {
+                slot: 0,
+                ready: true,
+                pending: false,
+            }],
         }),
     }
 }
@@ -1243,7 +1365,16 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
     ];
     if let Some(field) = units[5].field.as_mut() {
         field.active = true;
-        field.ghosts[1].ready = false;
+        field.ghosts.push(fleetworks_contracts::bbk::GhostView {
+            slot: 1,
+            ready: false,
+            pending: false,
+        });
+    }
+    if !autopilot {
+        if let Some(unit) = units.iter_mut().find(|unit| unit.id == active) {
+            unit.controller = Controller::Manual;
+        }
     }
     units[3].shield = 0;
     units[3].health = 4;
@@ -1272,7 +1403,7 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
         session: "bbk-fixture".into(),
         name: "Game 2026-12-05 10:30".into(),
         created_at: "2026-12-05T15:30:00Z".into(),
-        ruleset_version: 2,
+        ruleset_version: Ruleset::current().version,
         revision: 21,
         turn: 6,
         status: SessionStatus::Active,
@@ -1288,11 +1419,7 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
         bombs,
         outcome: None,
         controller_epoch: 2,
-        autopilot: AutopilotAvailability {
-            available: autopilot,
-            reason: (!autopilot)
-                .then(|| "Assistant is off. Turn it on in Settings to use Auto pilot".to_owned()),
-        },
+        autopilot: AutopilotAvailability::ready(),
     }
 }
 
@@ -1453,7 +1580,7 @@ pub(crate) fn fixture_decision(
         ),
     ];
     AutopilotDecision {
-        v: fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION,
+        v: 2,
         decision: "D18_2".into(),
         turn: 5,
         revision: 18,
@@ -1472,7 +1599,106 @@ pub(crate) fn fixture_decision(
         reason_missing: (!model).then_some(FallbackReason::Busy),
         reason_ms: model.then_some(640),
         reason_max_tokens: model.then_some(40),
+        policy: None,
     }
+}
+
+fn fixture_policy(fallback: bool) -> AutopilotDecision {
+    use fleetworks_contracts::bbk::DecisionSource;
+    use fleetworks_contracts::bbk::FallbackReason;
+    use fleetworks_contracts::bbk::PolicyDecision;
+    use fleetworks_contracts::bbk::RouteProjection;
+
+    let source = if fallback {
+        DecisionSource::Fallback
+    } else {
+        DecisionSource::Autopilot
+    };
+    let mut decision = fixture_decision(source);
+    for stage in &mut decision.stages {
+        stage.prompt = None;
+        stage.raw_label = None;
+        stage.wrote = None;
+        stage.prompt_tokens = None;
+        stage.token_limit = None;
+        stage.reason = fallback.then_some(FallbackReason::MissingPolicy);
+        for option in &mut stage.options {
+            option.probability_permille = None;
+        }
+        stage.options.sort_by_key(|option| {
+            std::cmp::Reverse(if fallback {
+                option.planner_score
+            } else {
+                option.logit_milli.map(i64::from)
+            })
+        });
+    }
+    decision.v = fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
+    decision.turn = 6;
+    decision.revision = 21;
+    decision.ran = 0;
+    decision.cut_short = false;
+    decision.reason_text = None;
+    decision.reason_missing = None;
+    decision.reason_ms = None;
+    decision.reason_max_tokens = None;
+    decision.policy = Some(PolicyDecision {
+        model_version: (!fallback).then_some(1),
+        checksum: None,
+        feature_schema: 1,
+        ruleset: 3,
+        planner_version: 1,
+        latency_ms: 10,
+        fallback: fallback.then_some(FallbackReason::MissingPolicy),
+        observation: Some(Box::new(fixture_view(Team::P1, "P1-B1", true))),
+        routes: vec![
+            RouteProjection {
+                choice: "A1".into(),
+                ap_cost: 2,
+                enemy_damage: 0,
+                ally_damage: 0,
+                incoming_threat: 1,
+                allied_ghosts: 0,
+                enemy_ghosts: 0,
+                raw_score: None,
+                features: Vec::new(),
+            },
+            RouteProjection {
+                choice: "A2".into(),
+                ap_cost: 4,
+                enemy_damage: 3,
+                ally_damage: 0,
+                incoming_threat: 2,
+                allied_ghosts: 1,
+                enemy_ghosts: 1,
+                raw_score: (!fallback).then(|| "1.7504238".to_owned()),
+                features: vec!["0.3846154".to_owned(), "0.84615386".to_owned()],
+            },
+            RouteProjection {
+                choice: "A3".into(),
+                ap_cost: 2,
+                enemy_damage: 0,
+                ally_damage: 0,
+                incoming_threat: 3,
+                allied_ghosts: 0,
+                enemy_ghosts: 0,
+                raw_score: None,
+                features: Vec::new(),
+            },
+            RouteProjection {
+                choice: "END_TURN".into(),
+                ap_cost: 0,
+                enemy_damage: 0,
+                ally_damage: 0,
+                incoming_threat: 2,
+                allied_ghosts: 0,
+                enemy_ghosts: 0,
+                raw_score: None,
+                features: Vec::new(),
+            },
+        ],
+    });
+    decision
 }
 
 impl State {
@@ -1541,27 +1767,198 @@ impl State {
                 game(self, fixture_view(Team::P1, "P1-B1", false));
                 self.bbk_choose_action(ActionKind::PlantBomb);
             }
-            "autopilot" => game(self, fixture_view(Team::P1, "P1-B1", true)),
-            "autopilot-io" | "autopilot-io-route" => {
-                // P1's Bomber just ran its model-chosen plan; a ghost hit cut it short.
-                game(self, fixture_view(Team::P1, "P2-B1", true));
-                let opponent =
-                    fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot)
-                        .project(Team::P2);
-                self.bbk.remember_autopilot(vec![
-                    AutopilotDecision {
-                        unit: "P2-B1".into(),
-                        team: Team::P2,
-                        turn: 4,
-                        ..opponent
-                    },
-                    fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot),
-                ]);
-                self.bbk.autopilot_open = true;
-                if scene == "autopilot-io-route" {
-                    // Scroll so stage 2's Thought and Wrote are in frame; stage 1 sits above it.
-                    self.reveal_control("bbk-autopilot-route-source");
+            "autopilot"
+            | "autopilot-io"
+            | "autopilot-io-route"
+            | "autopilot-execute"
+            | "autopilot-published"
+            | "autopilot-fallback"
+            | "autopilot-opponent"
+            | "turn-transition"
+            | "autopilot-expanded" => {
+                use fleetworks_contracts::bbk::AutopilotProgress;
+                use fleetworks_contracts::bbk::AutopilotProgressEvent;
+                use fleetworks_contracts::bbk::EventKind;
+                use fleetworks_contracts::bbk::StageKind;
+
+                let opponent = scene == "autopilot-opponent";
+                let unit_id = if opponent { "P2-B1" } else { "P1-B1" };
+                let view = fixture_view(Team::P1, unit_id, true);
+                let mut decision = fixture_policy(scene == "autopilot-fallback");
+                if opponent {
+                    decision.team = Team::P2;
+                    decision.unit = unit_id.to_owned();
                 }
+                let mut events = vec![AutopilotProgressEvent::Observe {
+                    view: (!opponent).then(|| Box::new(view.clone())),
+                }];
+                if scene != "autopilot" {
+                    events.push(AutopilotProgressEvent::Posture {
+                        stage: (!opponent)
+                            .then(|| decision.stage(StageKind::Posture).unwrap().clone()),
+                    });
+                }
+                if !matches!(scene, "autopilot" | "autopilot-io") {
+                    events.push(AutopilotProgressEvent::Route {
+                        decision: (!opponent).then(|| Box::new(decision.clone())),
+                    });
+                }
+                if matches!(
+                    scene,
+                    "autopilot-execute"
+                        | "autopilot-published"
+                        | "autopilot-expanded"
+                        | "turn-transition"
+                ) {
+                    let record = |seq, kind| EventRecord {
+                        seq,
+                        parent: None,
+                        turn: 6,
+                        revision: 22,
+                        kind,
+                    };
+                    events.push(AutopilotProgressEvent::Execute {
+                        revision: 22,
+                        events: vec![
+                            record(
+                                41,
+                                EventKind::Moved {
+                                    unit: unit_id.to_owned(),
+                                    from: Cell::new(8, 11),
+                                    to: Cell::new(7, 11),
+                                    free_step: false,
+                                },
+                            ),
+                            record(
+                                42,
+                                EventKind::Explosion {
+                                    bomb: None,
+                                    cell: Cell::new(5, 6),
+                                    cause: fleetworks_contracts::bbk::ExplosionCause::Throw,
+                                },
+                            ),
+                            record(
+                                43,
+                                EventKind::Damage {
+                                    target: "P2-K1".to_owned(),
+                                    health_loss: 4,
+                                    shield_loss: 0,
+                                    health: 0,
+                                    shield: 0,
+                                },
+                            ),
+                            record(
+                                44,
+                                EventKind::UnitDefeated {
+                                    unit: "P2-K1".to_owned(),
+                                },
+                            ),
+                        ],
+                    });
+                }
+                if matches!(
+                    scene,
+                    "autopilot-published" | "autopilot-expanded" | "turn-transition"
+                ) {
+                    events.push(AutopilotProgressEvent::Published {
+                        revision: 22,
+                        interrupted: true,
+                        rejection: None,
+                    });
+                }
+                let progress = AutopilotProgress {
+                    session: view.session.clone(),
+                    revision: view.revision,
+                    turn: view.turn,
+                    unit: unit_id.to_owned(),
+                    team: if opponent { Team::P2 } else { Team::P1 },
+                    events,
+                };
+                game(self, view.clone());
+                self.bbk.progress_frame = self.bbk.narration.progress(&view, &progress);
+                if matches!(
+                    scene,
+                    "autopilot-published" | "autopilot-expanded" | "turn-transition"
+                ) {
+                    let mut next = self.bbk.progress_frame.take().unwrap_or(view);
+                    next.turn = 7;
+                    next.active_unit = Some("P2-B1".to_owned());
+                    self.bbk.view = Some(next);
+                    if scene != "turn-transition" {
+                        self.bbk.narration.selected = Some(6);
+                    }
+                    if scene == "autopilot-expanded" {
+                        for (row, revision) in [
+                            ("bbk-stage-route", 21),
+                            ("bbk-route-A2", 21),
+                            ("bbk-committed-43", 22),
+                            ("bbk-stage-published", 21),
+                        ] {
+                            crate::bbk_narration::expand_fixture(self, 6, revision, row);
+                        }
+                    }
+                }
+            }
+            "finished" => {
+                let mut view = fixture_view(Team::P1, "P1-K1", false);
+                view.active_unit = None;
+                view.status = SessionStatus::Finished;
+                view.outcome = Some(fleetworks_contracts::bbk::Outcome::Winner { team: Team::P1 });
+                game(self, view);
+            }
+            "ghost-acquired" => {
+                use fleetworks_contracts::bbk::EventKind;
+                let mut view = fixture_view(Team::P1, "P1-F1", false);
+                view.units[2].cell = Cell::new(5, 6);
+                view.units[5].cell = Cell::new(7, 6);
+                view.units[3].cell = Cell::new(6, 6);
+                let field = view.units[2].field.as_mut().expect("Banner fixture");
+                field.active = true;
+                view.units[3].alive = false;
+                view.units[3].health = 0;
+                let acquired = EventRecord {
+                    seq: 48,
+                    parent: Some(47),
+                    turn: 6,
+                    revision: 21,
+                    kind: EventKind::GhostAcquired {
+                        banner: "P1-F1".into(),
+                        defeated: "P2-K1".into(),
+                        ghost: 1,
+                        count: 2,
+                    },
+                };
+                let overlap = EventRecord {
+                    seq: 49,
+                    parent: Some(47),
+                    turn: 6,
+                    revision: 21,
+                    kind: EventKind::GhostAcquired {
+                        banner: "P2-F1".into(),
+                        defeated: "P2-K1".into(),
+                        ghost: 2,
+                        count: 3,
+                    },
+                };
+                for event in [&acquired, &overlap] {
+                    view.apply_recorded(&event.kind);
+                }
+                game(self, view.clone());
+                self.bbk.recent = vec![acquired, overlap];
+                self.bbk.narration.receipt(
+                    &view,
+                    &CommandReceipt {
+                        accepted: 1,
+                        revision: 21,
+                        rejection: None,
+                        interrupted: false,
+                        replayed: false,
+                        source: fleetworks_contracts::bbk::DecisionSource::Manual,
+                        events: self.bbk.recent.clone(),
+                        view: view.clone(),
+                        autopilot: Vec::new(),
+                    },
+                );
             }
             "hidden-bomb-p2" => game(self, fixture_view(Team::P2, "P2-K1", false)),
             "ghost-entry" => {
@@ -1595,8 +1992,8 @@ impl State {
             "showcase" => {
                 use fleetworks_contracts::bbk::EventKind;
                 // Mid-battle: a ghost hits the Knight on entry, P1's thrown bomb has just
-                // burst on P2's Knight, and the Knight traces its escape from the field (the
-                // confirm card itself is the bbk-confirm scene; its scrim would hide the board).
+                // burst on P2's Knight, and the Knight traces its escape from the field.
+                // The bbk-confirm scene captures the controls after that release.
                 let mut view = fixture_view(Team::P1, "P1-K1", false);
                 view.units[3].health = 2;
                 view.units[0].health = 4;
@@ -1662,6 +2059,22 @@ impl State {
                         },
                     ),
                 ];
+                if let Some(view) = self.bbk.view.as_ref() {
+                    self.bbk.narration.receipt(
+                        view,
+                        &CommandReceipt {
+                            accepted: 1,
+                            revision: 21,
+                            rejection: None,
+                            interrupted: false,
+                            replayed: false,
+                            source: fleetworks_contracts::bbk::DecisionSource::Manual,
+                            events: self.bbk.recent.clone(),
+                            view: view.clone(),
+                            autopilot: Vec::new(),
+                        },
+                    );
+                }
                 self.bbk_board_down(Cell::new(5, 10));
                 for cell in [Cell::new(6, 10), Cell::new(7, 10), Cell::new(7, 9)] {
                     self.bbk_board_drag(cell);
@@ -1764,6 +2177,9 @@ impl State {
                 self.reveal_control("bbk-decision-18-route-source");
             }
             "sessions" | "timeline" => {
+                use fleetworks_contracts::bbk::DecisionSource;
+                use fleetworks_contracts::bbk::EventKind;
+
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
                 let summary = SessionSummary {
@@ -1777,25 +2193,62 @@ impl State {
                 };
                 self.bbk.sessions = Load::Ready(vec![summary.clone()]);
                 if scene == "timeline" {
-                    let turns = (0..3)
-                        .map(|turn| TurnRecord {
-                            turn,
-                            unit: (turn > 0).then(|| "P1-K1".to_owned()),
-                            controller: Controller::Manual,
-                            source: fleetworks_contracts::bbk::DecisionSource::Manual,
-                            end: fixture_view(Team::P1, "P2-K1", false),
-                            events: Vec::new(),
-                            autopilot: Vec::new(),
-                        })
-                        .collect();
+                    let mut initial = fixture_policy(false);
+                    initial.decision = "D21_2".into();
+                    initial.ran = 1;
+                    initial.cut_short = true;
+                    let mut replanned = fixture_policy(false);
+                    replanned.decision = "D22_2".into();
+                    replanned.revision = 22;
+                    if let Some(route) = replanned.policy.as_mut().and_then(|policy| {
+                        policy.routes.iter_mut().find(|route| route.choice == "A2")
+                    }) {
+                        route.raw_score = Some("1.2501234".into());
+                    }
+                    let before = fixture_view(Team::P1, "P1-B1", true);
+                    let mut end = fixture_view(Team::P1, "P2-K1", false);
+                    end.turn = 7;
+                    end.revision = 23;
+                    let record = TurnRecord {
+                        turn: initial.turn,
+                        unit: Some(initial.unit.clone()),
+                        controller: Controller::Autopilot,
+                        source: DecisionSource::Autopilot,
+                        end,
+                        events: vec![EventRecord {
+                            seq: 46,
+                            parent: None,
+                            turn: initial.turn,
+                            revision: 23,
+                            kind: EventKind::TurnEnded {
+                                unit: initial.unit.clone(),
+                            },
+                        }],
+                        autopilot: vec![initial, replanned],
+                    };
+                    for row in ["bbk-decision-21", "bbk-route-A2"] {
+                        crate::bbk_narration::expand_recorded_fixture(self, &record, 21, row);
+                    }
                     self.bbk.timeline = Some(Timeline {
                         session: summary.session.clone(),
                         name: summary.name.clone(),
-                        turns,
-                        selected: 2,
+                        turns: vec![
+                            TurnRecord {
+                                turn: 5,
+                                unit: Some("P1-K1".to_owned()),
+                                controller: Controller::Manual,
+                                source: DecisionSource::Manual,
+                                end: before,
+                                events: Vec::new(),
+                                autopilot: Vec::new(),
+                            },
+                            record,
+                        ],
+                        selected: 1,
                         speed: 1.0,
                         ..Timeline::default()
                     });
+                    self.reveal_control("bbk-decision-21-route-A2-score");
                 }
             }
             _ => return false,
@@ -1811,8 +2264,6 @@ mod tests {
     use fleetworks_contracts::bbk::FieldView;
     use fleetworks_contracts::bbk::Fright;
     use fleetworks_contracts::bbk::BBK_APP_ID;
-    use fleetworks_contracts::chat::QaPhase;
-    use fleetworks_contracts::chat::QaSettings;
 
     use super::*;
 
@@ -1881,7 +2332,7 @@ mod tests {
             controller_epoch: 2,
             autopilot: AutopilotAvailability {
                 available,
-                reason: (!available).then(|| "Assistant is off".to_owned()),
+                reason: (!available).then(|| "BBK is unavailable".to_owned()),
             },
         }
     }
@@ -1995,11 +2446,11 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_units_fall_back_to_manual_when_the_assistant_is_off() {
+    fn autopilot_owned_units_never_accept_human_controls() {
         let off = game_state(fixture_view(Controller::Autopilot, false));
         assert!(
-            off.bbk.manual_unit().is_some(),
-            "manual control while Auto pilot is unavailable"
+            off.bbk.manual_unit().is_none(),
+            "Auto pilot ownership stays private even when its service is unavailable"
         );
         let on = game_state(fixture_view(Controller::Autopilot, true));
         assert!(
@@ -2010,7 +2461,7 @@ mod tests {
     }
 
     #[test]
-    fn setup_switches_are_disabled_without_the_assistant_and_rosters_cap_at_three() {
+    fn setup_switches_follow_bbk_readiness_and_rosters_cap_at_three() {
         let mut state = State::fixture();
         state.bbk_toggle_autopilot(Team::P1, 0);
         assert!(!state.bbk.setup.rosters[0][0].autopilot);
@@ -2027,7 +2478,10 @@ mod tests {
             1,
             "a roster keeps one unit"
         );
-        let _ = QaSettings::new(true, QaPhase::Ready, 1, 1, true);
+        assert!(state.seed_bbk_fixture("setup"));
+        state.bbk_toggle_autopilot(Team::P1, 0);
+        assert!(state.bbk.setup.rosters[0][0].autopilot);
+        assert!(state.bbk_setup_autopilot().available);
     }
 
     #[test]
@@ -2095,13 +2549,25 @@ mod tests {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let setup = runtime("setup", size);
             assert!(setup.find("bbk-start").is_some());
-            assert!(setup.find("bbk-autopilot-unavailable").is_some());
+            assert!(setup.find("bbk-autopilot-unavailable").is_none());
             assert!(runtime("game", size).find("bbk-board-cell-13-13").is_some());
             assert!(runtime("trace", size).find("bbk-trace-label").is_some());
             let confirm = runtime("confirm", size);
-            assert!(confirm.find("bbk-confirm").is_some());
+            let board = confirm
+                .find("bbk-board-cell-13-13")
+                .expect("unobscured board");
+            let button = confirm.find("bbk-confirm").expect("confirmation button");
+            assert!(
+                board.0 < button.0 && button.1 < size.1,
+                "confirmation fits to the right of the board at {size:?}"
+            );
+            assert!(confirm.find("bbk-unit-controls-title").is_some());
             assert!(confirm.find("bbk-confirm-cost").is_some());
-            assert!(runtime("autopilot", size).find("bbk-deciding").is_some());
+            assert!(confirm.find("bbk-spend-dialog").is_none());
+            assert!(confirm.find("bbk-end-turn").is_none());
+            assert!(runtime("autopilot", size)
+                .find("bbk-stage-observe")
+                .is_some());
             let showcase = runtime("showcase", size);
             assert!(showcase.find("bbk-trace-label").is_some());
             assert!(showcase.find("bbk-recent").is_some());
@@ -2112,10 +2578,10 @@ mod tests {
                 .find("bbk-replay-board-cell-0-0")
                 .is_some());
             assert!(runtime("autopilot-io", size)
-                .find("bbk-autopilot-card")
+                .find("bbk-stage-posture")
                 .is_some());
             assert!(runtime("autopilot-io-route", size)
-                .find("bbk-autopilot-route")
+                .find("bbk-stage-route")
                 .is_some());
             assert!(runtime("autopilot-io-timeline", size)
                 .find("bbk-decision-18-detail")
@@ -2155,163 +2621,116 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_card_shows_both_stages_received_thought_wrote_and_hides_the_opponents() {
+    fn progressive_narration_reveals_only_observed_stages_and_public_opponent_actions() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let mut runtime = runtime("autopilot-io", size);
-            // Stage 1, posture. Received: the prompt as sent, no move list, a copy action.
-            let posture = text_of(&runtime, "bbk-autopilot-posture-prompt").expect("posture");
-            assert!(posture.contains("Choose a posture for P1-B1"), "{size:?}");
-            assert!(posture.ends_with("Posture:") && !posture.contains("Routes:"));
-            for key in ["bbk-autopilot-posture-copy", "bbk-autopilot-route-copy"] {
-                assert!(runtime.elements().iter().any(|element| {
-                    element.key.as_deref() == Some(key) && element.role == "button"
-                }));
+            for (scene, phase, next) in [
+                ("autopilot", "observe", "posture"),
+                ("autopilot-io", "posture", "route"),
+                ("autopilot-io-route", "route", "execute"),
+                ("autopilot-execute", "execute", "published"),
+            ] {
+                let runtime = runtime(scene, size);
+                assert!(
+                    runtime.find(&format!("bbk-stage-{phase}")).is_some(),
+                    "{scene}"
+                );
+                assert!(
+                    runtime.find(&format!("bbk-stage-{next}")).is_none(),
+                    "{scene}"
+                );
+                assert!(runtime.find("bbk-manual-controls").is_none(), "{scene}");
             }
-            // Thought: options ranked by the model, planner score beside, tokens.
-            let lines: Vec<String> = runtime
-                .elements()
-                .into_iter()
-                .filter_map(|element| element.text)
-                .filter(|text| text.contains("% · logit"))
-                .collect();
-            assert_eq!(
-                &lines[..3],
-                [
-                    "ADVANCE · 54.6% · logit 1.83 · planner -130 (chosen)",
-                    "RETREAT · 29.3% · logit 1.21 · planner -170",
-                    "END_TURN · 16.1% · logit 0.61 · planner -170",
-                ]
-            );
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-posture-tokens").as_deref(),
-                Some("Tokens: 118/1024")
-            );
-            // Wrote: the raw answer and the validated record.
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-posture-raw").as_deref(),
-                Some(
-                    r#"Answer advance -> {"v":2,"decision":"D18_2","stage":"posture","choice":"ADVANCE"}"#
-                )
-            );
-            // Stage 2, route: routes A1..A3 plus END_TURN, the reason, tokens with reason room.
-            let route = text_of(&runtime, "bbk-autopilot-route-prompt").expect("route");
-            assert!(route.contains("3. A3: Plant at [8, 10]\n0. End turn\nBest route number:"));
-            assert_eq!(
-                &lines[3..],
-                [
-                    "A2 · 47.3% · logit 1.75 · planner -65 · Move to [7, 10] (2 steps), then throw at [5, 9] (chosen)",
-                    "A1 · 33.3% · logit 1.40 · planner -30 · Move to [6, 11] (2 steps)",
-                    "A3 · 10.1% · logit 0.40 · planner -100 · Plant at [8, 10]",
-                    "END_TURN · 8.3% · logit 0.20 · End turn",
-                ]
-            );
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-route-reason").as_deref(),
-                Some(
-                    "Reason (model text): The throw hits the enemy Knight while it has no shield."
-                )
-            );
-            assert!(
-                runtime.find("bbk-autopilot-posture-reason").is_none(),
-                "one reason per turn"
-            );
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-route-tokens").as_deref(),
-                Some("Tokens: 164/1024 (+40 for the reason)")
-            );
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-route-latency").as_deref(),
-                Some("Latency: choice 290 ms · reason 640 ms")
-            );
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-route-source").as_deref(),
-                Some("A2 · model · 290 ms")
-            );
-            // Steps that ran.
-            let steps: Vec<String> = runtime
-                .elements()
-                .into_iter()
-                .filter_map(|element| element.text)
-                .filter(|text| text.contains(" · ran") || text.contains(" · cut short"))
-                .collect();
-            assert_eq!(
-                steps,
-                [
-                    "1. MOVE [8, 10] · ran",
-                    "2. MOVE [7, 10] · ran",
-                    "3. THROW [5, 9] · cut short",
-                    "4. END TURN · cut short",
-                ]
-            );
-            assert!(runtime.find("bbk-autopilot-cut").is_some());
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
-                Some("Turn 4 · P2-B1: hidden (opponent's Auto pilot)")
-            );
-            // Keyboard: Space on the focused toggle collapses the card.
-            press_with_keyboard(&mut runtime, "bbk-autopilot-toggle");
-            assert!(!runtime.state.bbk.autopilot_open);
-            assert!(
-                runtime.find("bbk-autopilot-route-prompt").is_none(),
-                "{size:?}"
-            );
-            assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some("bbk-autopilot-toggle")
-                    && element.label.as_deref()
-                        == Some(
-                            "Auto pilot input and output: turn 5 · P1-B1 · ADVANCE · A2 · model",
-                        )
-            }));
+            let opponent = runtime("autopilot-opponent", size);
+            assert!(opponent.find("bbk-autopilot-opponent").is_some());
+            assert!(opponent.find("bbk-stage-route").is_none());
         }
     }
 
     #[test]
-    fn autopilot_card_names_each_stage_fallback_and_follows_the_viewer() {
-        let mut state = crate::tests::registered_fixture();
-        assert!(state.seed_bbk_fixture("autopilot-io"));
-        state.bbk.autopilot_last = vec![fixture_decision(
-            fleetworks_contracts::bbk::DecisionSource::Fallback,
-        )];
-        let mut runtime = rune::Runtime::new(
-            state,
-            crate::app::view,
-            (1280.0, 800.0),
-            rune::Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
-        runtime.frame(0.0);
-        runtime.frame(0.1);
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-posture-source").as_deref(),
-            Some("ADVANCE · fallback (worker busy) · 0 ms")
-        );
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-route-source").as_deref(),
-            Some("A1 · fallback (worker busy) · 0 ms")
-        );
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-posture-prompt").as_deref(),
-            Some("No prompt sent (worker busy).")
-        );
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-route-reason").as_deref(),
-            Some("No reason: worker busy")
-        );
-        assert!(runtime.find("bbk-autopilot-route-scores-only").is_some());
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-route-raw").as_deref(),
-            Some("No model answer.")
-        );
-        // From P2's view, P1's decision is the opponent's: nothing of it shows.
-        runtime.update(|state, _| state.bbk.perspective = Some(Team::P2));
-        runtime.frame(0.2);
-        assert!(runtime.find("bbk-autopilot-route-prompt").is_none());
-        assert_eq!(
-            text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
-            Some("Turn 5 · P1-B1: hidden (opponent's Auto pilot)")
-        );
+    fn live_turn_dots_review_a_completed_turn_without_changing_the_live_view() {
+        let mut runtime = runtime("turn-transition", (1280.0, 800.0));
+        let live = runtime.state.bbk.view.clone();
+        press_with_keyboard(&mut runtime, "bbk-live-turn-6");
+        assert_eq!(runtime.state.bbk.narration.selected, Some(6));
+        assert!(runtime.find("bbk-stage-published").is_some());
+        assert_eq!(runtime.state.bbk.view, live);
+        press_with_keyboard(&mut runtime, "bbk-live-turn-7");
+        assert_eq!(runtime.state.bbk.narration.selected, None);
+        assert_eq!(runtime.state.bbk.view, live);
+    }
+
+    #[test]
+    fn human_unit_controls_fit_to_the_right_of_the_board_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let runtime = runtime("game", size);
+            let board = runtime
+                .find("bbk-board-cell-13-13")
+                .expect("last board cell");
+            let end = runtime.find("bbk-end-turn").expect("manual End Turn");
+            assert!(
+                end.0 > board.0,
+                "controls should be to the right of the board at {size:?}"
+            );
+            assert!(
+                board.0 < size.0 && end.0 < size.0 && board.1 < size.1 && end.1 < size.1,
+                "the board and manual controls fit in the first frame at {size:?}"
+            );
+            assert!(runtime.find("bbk-unit-controls-title").is_some());
+        }
+    }
+
+    #[test]
+    fn below_two_column_width_unit_controls_stack_before_narration() {
+        let runtime = runtime("game", (430.0, 480.0));
+        let last_cell = runtime
+            .find("bbk-board-cell-13-13")
+            .expect("last board cell");
+        let controls = runtime
+            .find("bbk-unit-controls-title")
+            .expect("Unit Controls");
+        let narration = runtime.find("bbk-profile-detail").expect("unit profile");
+        assert!(last_cell.1 < controls.1 && controls.1 < narration.1);
+    }
+
+    #[test]
+    fn route_disclosures_keep_exact_scores_and_do_not_commit_or_leak_a_plan() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("autopilot-io-route", size);
+            let live = runtime.state.bbk.view.clone();
+            assert!(runtime.find("bbk-route-A2-raw").is_none());
+            press_with_keyboard(&mut runtime, "bbk-route-A2");
+            assert_eq!(
+                text_of(&runtime, "bbk-route-A2-score").as_deref(),
+                Some("Raw policy score · 1.7504238")
+            );
+            let raw = text_of(&runtime, "bbk-route-A2-raw").expect("original ordered route");
+            assert!(raw.contains("\"choice\": \"A2\"") && raw.contains("END_TURN"));
+            assert!(runtime.find("bbk-route-A2-copy").is_some());
+            press_with_keyboard(&mut runtime, "bbk-route-A1");
+            assert!(runtime.find("bbk-route-A1-raw").is_some());
+            assert!(
+                runtime.find("bbk-route-A2-raw").is_some(),
+                "independent route disclosures"
+            );
+            assert!(runtime.state.bbk.fixture_sent.is_empty());
+            assert_eq!(runtime.state.bbk.view, live);
+            press_with_keyboard(&mut runtime, "bbk-route-A2");
+            assert!(runtime.find("bbk-route-A2-raw").is_none());
+            runtime.update(|state, _| state.bbk_set_perspective(Team::P2));
+            runtime.frame(1.0);
+            assert!(runtime.find("bbk-route-A1-raw").is_none());
+            assert!(runtime.find("bbk-route-A2-copy").is_none());
+        }
+    }
+
+    #[test]
+    fn published_event_disclosure_provides_the_recorded_event_at_compact_size() {
+        let mut runtime = runtime("autopilot-published", (640.0, 480.0));
+        assert!(runtime.find("bbk-committed-43-raw").is_none());
+        press_with_keyboard(&mut runtime, "bbk-committed-43");
+        let raw = text_of(&runtime, "bbk-committed-43-raw").expect("typed damage event");
+        assert!(raw.contains("\"revision\": 22") && raw.contains("\"health_loss\": 4"));
+        assert!(runtime.find("bbk-committed-43-copy").is_some());
     }
 
     #[test]
@@ -2333,6 +2752,37 @@ mod tests {
         });
         runtime.frame(0.6);
         assert!(runtime.find("bbk-autopilot-not-recorded").is_some());
+    }
+
+    #[test]
+    fn archived_policy_decisions_keep_matching_routes_independent() {
+        let mut runtime = runtime("timeline", (640.0, 480.0));
+        let first_route = "bbk-decision-21-route-A2";
+        let replanned_route = "bbk-decision-22-route-A2";
+        assert_eq!(
+            text_of(&runtime, "bbk-decision-21-route-A2-score").as_deref(),
+            Some("Raw policy score · 1.7504238")
+        );
+        assert!(runtime.find(replanned_route).is_none());
+        press_with_keyboard(&mut runtime, "bbk-decision-22");
+        assert!(runtime.find("bbk-decision-21-stage-route").is_some());
+        assert!(runtime.find("bbk-decision-22-stage-route").is_some());
+        press_with_keyboard(&mut runtime, replanned_route);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(replanned_route) && element.focused }));
+        assert_eq!(
+            text_of(&runtime, "bbk-decision-22-route-A2-score").as_deref(),
+            Some("Raw policy score · 1.2501234")
+        );
+        let payload = text_of(&runtime, "bbk-decision-22-route-A2-raw").expect("ordered route");
+        assert!(payload.contains("\"choice\": \"A2\"") && payload.contains("END_TURN"));
+        assert!(runtime.find("bbk-decision-22-route-A2-copy").is_some());
+        assert!(runtime.find("bbk-decision-22-route-prompt").is_none());
+        press_with_keyboard(&mut runtime, first_route);
+        assert!(runtime.find("bbk-decision-21-route-A2-raw").is_none());
+        assert!(runtime.find("bbk-decision-22-route-A2-raw").is_some());
     }
 
     #[test]
@@ -2395,6 +2845,29 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(0.4);
         assert_eq!(runtime.state.bbk.fixture_sent.len(), 1);
+    }
+
+    #[test]
+    fn board_keyboard_stages_inline_confirmation_and_cancel_restores_focus() {
+        let mut runtime = runtime("game", (640.0, 480.0));
+        runtime.update(|_, tx| tx.focus("bbk-board", true));
+        runtime.frame(0.2);
+        for key in [rune::Key::Up, rune::Key::Enter] {
+            runtime.key(rune::KeyEvent {
+                key,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.2);
+        }
+        assert!(runtime.state.bbk.pending.is_some());
+        assert!(runtime.state.bbk.fixture_sent.is_empty());
+        press_with_keyboard(&mut runtime, "bbk-cancel");
+        assert!(runtime.state.bbk.pending.is_none());
+        assert!(runtime.state.bbk.fixture_sent.is_empty());
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("bbk-board") && element.focused));
     }
 
     #[test]

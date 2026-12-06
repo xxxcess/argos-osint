@@ -142,26 +142,37 @@ pub fn relations(state: &GameState, rules: &Ruleset) -> Vec<Relation> {
                     });
                 }
             }
-            if enemy && unit.kind == UnitKind::Banner && unit.field_active {
+            if (enemy || rules.acquires_ghosts)
+                && unit.kind == UnitKind::Banner
+                && unit.field_active
+            {
                 let distance = unit.cell.distance(other.cell);
                 if distance <= state.field_radius(rules) {
+                    let mut props = json!({"distance": distance});
+                    if rules.acquires_ghosts {
+                        props["enemy"] = json!(enemy);
+                    }
                     out.push(Relation {
                         kind: "inside_field",
                         from: other.id.clone(),
                         to: format!("{}/field", unit.id),
                         visibility: Visibility::Public,
-                        props: json!({"distance": distance}),
+                        props,
                     });
                 }
             }
         }
         for ghost in &unit.ghosts {
+            let mut props = json!({"ready": ghost.ready, "reset_epoch": ghost.reset_epoch});
+            if rules.acquires_ghosts {
+                props["pending"] = json!(ghost.pending);
+            }
             out.push(Relation {
                 kind: "controls_ghost",
                 from: unit.id.clone(),
                 to: format!("{}/ghost{}", unit.id, ghost.slot),
                 visibility: Visibility::Public,
-                props: json!({"ready": ghost.ready, "reset_epoch": ghost.reset_epoch}),
+                props,
             });
         }
     }

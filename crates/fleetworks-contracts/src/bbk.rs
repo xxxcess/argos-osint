@@ -12,9 +12,6 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::chat::QaPhase;
-use crate::chat::QaSettings;
-
 /// Stable app identifier listed by [`APPS_PATH`].
 pub const BBK_APP_ID: &str = "bbk";
 /// Display title of the BBK app.
@@ -40,6 +37,8 @@ pub const BBK_CANDIDATES_PATH: &str = "/api/v1/apps/bbk/candidates";
 pub const BBK_COMMANDS_PATH: &str = "/api/v1/apps/bbk/commands";
 /// Run the active unit's Auto pilot turn.
 pub const BBK_AUTOPILOT_PATH: &str = "/api/v1/apps/bbk/autopilot";
+/// Read progress for a specific Auto pilot turn while it is running.
+pub const BBK_AUTOPILOT_PROGRESS_PATH: &str = "/api/v1/apps/bbk/autopilot/progress";
 /// Pause a session.
 pub const BBK_PAUSE_PATH: &str = "/api/v1/apps/bbk/pause";
 /// Resume a session, optionally changing unit controllers.
@@ -106,6 +105,9 @@ pub struct Ruleset {
     pub field_radius: u8,
     pub ghosts_per_banner: u8,
     pub ghost_damage: u8,
+    /// Surviving Banners gain a ghost for every unit defeated in their active field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acquires_ghosts: bool,
     pub frighten_percent: u8,
     pub frighten_ap_loss: u8,
     /// Global unit turn from which sudden death applies; 0 disables it.
@@ -152,6 +154,7 @@ pub const RULESET_V1: Ruleset = Ruleset {
     field_radius: 3,
     ghosts_per_banner: 2,
     ghost_damage: 1,
+    acquires_ghosts: false,
     frighten_percent: 30,
     frighten_ap_loss: 1,
     sudden_death_turn: 0,
@@ -191,11 +194,20 @@ pub const RULESET_V2: Ruleset = Ruleset {
     ..RULESET_V1
 };
 
+/// Version 3 starts Banners with one ghost and lets active fields gain ghosts on defeat.
+pub const RULESET_V3: Ruleset = Ruleset {
+    version: 3,
+    ghosts_per_banner: 1,
+    acquires_ghosts: true,
+    frighten_percent: 25,
+    ..RULESET_V2
+};
+
 impl Ruleset {
     /// The ruleset new sessions use.
     #[must_use]
     pub fn current() -> &'static Self {
-        &RULESET_V2
+        &RULESET_V3
     }
 
     /// The ruleset a recorded session was created with.
@@ -204,6 +216,7 @@ impl Ruleset {
         match version {
             1 => Some(&RULESET_V1),
             2 => Some(&RULESET_V2),
+            3 => Some(&RULESET_V3),
             _ => None,
         }
     }
@@ -583,6 +596,49 @@ pub struct AutopilotRequest {
     pub controller_epoch: u64,
 }
 
+/// Read the progress produced by the turn starting at `revision`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotProgressQuery {
+    pub session: String,
+    pub perspective: Team,
+    pub revision: u64,
+}
+
+/// Ordered progress for one Auto pilot turn. Polls return the accumulated events.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotProgress {
+    pub session: String,
+    pub revision: u64,
+    pub turn: u32,
+    pub unit: String,
+    pub team: Team,
+    pub events: Vec<AutopilotProgressEvent>,
+}
+
+/// Live turn markers from the engine and the local policy. Execution events have committed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum AutopilotProgressEvent {
+    Observe {
+        view: Option<Box<SessionView>>,
+    },
+    Posture {
+        stage: Option<DecisionStage>,
+    },
+    Route {
+        decision: Option<Box<AutopilotDecision>>,
+    },
+    Execute {
+        revision: u64,
+        events: Vec<EventRecord>,
+    },
+    Published {
+        revision: u64,
+        interrupted: bool,
+        rejection: Option<Rejection>,
+    },
+}
+
 /// Change one unit's controller while resuming.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct UnitControl {
@@ -671,6 +727,9 @@ pub struct GhostView {
     pub slot: u8,
     /// Entry charge available.
     pub ready: bool,
+    /// Cannot attack until the Banner's next own turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// A Banner's field.
@@ -735,7 +794,7 @@ pub enum Outcome {
     Draw,
 }
 
-/// Whether Auto pilot can run, from the existing Assistant inference setting.
+/// Whether the local BBK service accepts Auto pilot turns.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutopilotAvailability {
     pub available: bool,
@@ -744,28 +803,12 @@ pub struct AutopilotAvailability {
 }
 
 impl AutopilotAvailability {
-    /// Derive availability from the Assistant settings the Inbox already reads.
+    /// A healthy BBK service can always use at least its deterministic planner.
     #[must_use]
-    pub fn from_assistant(settings: Option<&QaSettings>) -> Self {
-        let reason = match settings {
-            None => Some("Assistant settings are not available on this backend"),
-            Some(settings) if !settings.enabled => {
-                Some("Assistant is off. Turn it on in Settings to use Auto pilot")
-            }
-            Some(settings) => match settings.phase {
-                QaPhase::Ready => None,
-                QaPhase::Starting => {
-                    Some("Assistant is starting. Auto pilot waits until it is ready")
-                }
-                QaPhase::Off | QaPhase::Stopping => {
-                    Some("Assistant is off. Turn it on in Settings to use Auto pilot")
-                }
-                _ => Some("Assistant is unavailable. Units play manually"),
-            },
-        };
+    pub fn ready() -> Self {
         Self {
-            available: reason.is_none(),
-            reason: reason.map(str::to_owned),
+            available: true,
+            reason: None,
         }
     }
 }
@@ -830,10 +873,18 @@ impl SessionView {
                 frightened,
             } => {
                 self.active_unit = Some(id.clone());
+                let restores_ghosts = Ruleset::for_version(self.ruleset_version)
+                    .is_some_and(|rules| rules.acquires_ghosts);
                 if let Some(unit) = unit_mut(&mut self.units, id) {
                     unit.ap = *ap;
                     if *frightened {
                         unit.fright = Fright::Active;
+                    }
+                    if let Some(field) = unit.field.as_mut().filter(|_| restores_ghosts) {
+                        for ghost in &mut field.ghosts {
+                            ghost.ready = true;
+                            ghost.pending = false;
+                        }
                     }
                 }
             }
@@ -909,6 +960,18 @@ impl SessionView {
                     .and_then(|field| field.ghosts.iter_mut().find(|slot| slot.slot == *ghost))
                 {
                     slot.ready = false;
+                }
+            }
+            EventKind::GhostAcquired { banner, ghost, .. } => {
+                if let Some(field) = unit_mut(&mut self.units, banner)
+                    .and_then(|unit| unit.field.as_mut())
+                    .filter(|field| !field.ghosts.iter().any(|slot| slot.slot == *ghost))
+                {
+                    field.ghosts.push(GhostView {
+                        slot: *ghost,
+                        ready: false,
+                        pending: true,
+                    });
                 }
             }
             EventKind::FrightenRoll {
@@ -1025,6 +1088,13 @@ pub enum EventKind {
         ghost: u8,
         target: String,
         trigger: GhostTrigger,
+    },
+    /// A surviving Banner gained a persistent ghost from a defeat inside its active field.
+    GhostAcquired {
+        banner: String,
+        defeated: String,
+        ghost: u8,
+        count: usize,
     },
     Damage {
         target: String,
@@ -1195,7 +1265,7 @@ pub struct Candidates {
     pub plans: Vec<PlanView>,
 }
 
-/// Auto pilot's first decision each turn: which way to play, before any route.
+/// Tactical posture of a candidate route.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Posture {
@@ -1231,13 +1301,14 @@ impl Posture {
     }
 }
 
-/// Version of the stored [`AutopilotDecision`] record. Records of another version read
-/// as "not recorded".
-pub const AUTOPILOT_RECORD_VERSION: u16 = 2;
+/// Version of the stored [`AutopilotDecision`] numerical policy record.
+pub const AUTOPILOT_RECORD_VERSION: u16 = 3;
+/// Version of the GPT-2 decision records written by earlier builds.
+pub const LEGACY_AUTOPILOT_RECORD_VERSION: u16 = 2;
 /// Cap on the recorded view packet text, so storage and IPC stay small.
 pub const MAX_AUTOPILOT_PACKET_BYTES: usize = 8 * 1024;
 /// Cap on recorded shortlist plans.
-pub const MAX_AUTOPILOT_PLANS: usize = 6;
+pub const MAX_AUTOPILOT_PLANS: usize = 12;
 
 /// Why Auto pilot used the top deterministic plan instead of a model choice.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -1257,6 +1328,12 @@ pub enum FallbackReason {
     SinglePlan,
     /// Any other worker or prompt failure.
     Error,
+    /// No weights have been installed for BBK.
+    MissingPolicy,
+    /// The policy file was unreadable or failed validation.
+    InvalidPolicy,
+    /// The installed policy does not support this ruleset or feature schema.
+    IncompatiblePolicy,
 }
 
 impl FallbackReason {
@@ -1270,6 +1347,9 @@ impl FallbackReason {
             Self::Unavailable => "model unavailable",
             Self::SinglePlan => "single plan",
             Self::Error => "error",
+            Self::MissingPolicy => "policy weights unavailable",
+            Self::InvalidPolicy => "policy weights invalid",
+            Self::IncompatiblePolicy => "policy version incompatible",
         }
     }
 }
@@ -1282,7 +1362,7 @@ impl fmt::Display for FallbackReason {
 
 impl std::error::Error for FallbackReason {}
 
-/// Which of the two Auto pilot model calls a stage is.
+/// Which part of Auto pilot decision-making a stage describes.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StageKind {
@@ -1302,7 +1382,7 @@ pub struct StageOption {
     /// The deterministic planner's score, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner_score: Option<i64>,
-    /// The model's first-token logit × 1000.
+    /// Raw numerical policy score × 1000, or the first-token logit in a legacy record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logit_milli: Option<i32>,
     /// Softmax over this stage's options, in thousandths.
@@ -1345,12 +1425,42 @@ pub struct DecisionStage {
     pub note: Option<String>,
 }
 
-/// One Auto pilot selection in two stages: posture, then route.
-///
-/// Each stage holds what the model received, thought and wrote. The record also holds
-/// the routes with their steps, which steps ran, and the short reason the model wrote
-/// for the route. Stored with the turn's actions and projected per viewer: the other
-/// side gets only `hidden: true` with the unit, turn, revision and source.
+/// Evidence estimated from a single legal candidate in the acting unit's view.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RouteProjection {
+    pub choice: String,
+    pub ap_cost: u8,
+    pub enemy_damage: u16,
+    pub ally_damage: u16,
+    pub incoming_threat: u16,
+    pub allied_ghosts: u8,
+    pub enemy_ghosts: u8,
+    /// Shortest decimal representation that round-trips to the original FP32 score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_score: Option<String>,
+    /// Exact normalized FP32 inputs in feature-schema order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+}
+
+/// Provenance for one local policy or fallback selection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PolicyDecision {
+    pub model_version: Option<u16>,
+    pub checksum: Option<String>,
+    pub feature_schema: u16,
+    pub ruleset: u16,
+    pub planner_version: u16,
+    pub latency_ms: u32,
+    pub fallback: Option<FallbackReason>,
+    pub routes: Vec<RouteProjection>,
+    /// The actual acting-side observation captured for this decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Box<SessionView>>,
+}
+
+/// One Auto pilot selection and its posture and route rankings. The acting side
+/// can review the decision. Opponents receive its public identity and source.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutopilotDecision {
     pub v: u16,
@@ -1394,6 +1504,9 @@ pub struct AutopilotDecision {
     /// Tokens the reason may add after the route prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_max_tokens: Option<u16>,
+    /// Numerical policy provenance. Legacy GPT-2 records omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PolicyDecision>,
 }
 
 impl AutopilotDecision {
@@ -1422,6 +1535,7 @@ impl AutopilotDecision {
             reason_missing: None,
             reason_ms: None,
             reason_max_tokens: None,
+            policy: None,
         }
     }
 
@@ -1769,6 +1883,7 @@ mod tests {
             reason_missing: None,
             reason_ms: Some(640),
             reason_max_tokens: Some(40),
+            policy: None,
         };
         let prompt = record.stages[0].prompt.as_deref().unwrap();
         assert!(prompt.len() <= MAX_AUTOPILOT_PACKET_BYTES && prompt.chars().all(|c| c == 'é'));
@@ -1951,19 +2066,6 @@ mod tests {
         assert!(!frame.unit("P2-B1").unwrap().alive);
         assert_eq!(frame.status, SessionStatus::Finished);
         assert!(frame.active_unit.is_none());
-    }
-
-    #[test]
-    fn autopilot_follows_the_assistant_setting() {
-        assert!(!AutopilotAvailability::from_assistant(None).available);
-        let off = QaSettings::new(false, QaPhase::Off, 1, 1, true);
-        let off = AutopilotAvailability::from_assistant(Some(&off));
-        assert!(!off.available);
-        assert!(off.reason.unwrap().contains("Settings"));
-        let ready = QaSettings::new(true, QaPhase::Ready, 1, 1, true);
-        assert!(AutopilotAvailability::from_assistant(Some(&ready)).available);
-        let starting = QaSettings::new(true, QaPhase::Starting, 1, 1, true);
-        assert!(!AutopilotAvailability::from_assistant(Some(&starting)).available);
     }
 
     #[test]

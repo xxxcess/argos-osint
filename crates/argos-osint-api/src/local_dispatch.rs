@@ -20,7 +20,6 @@ use argos_osint_core::storage::upload_ticket::UploadTicketBinding;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use chrono::Utc;
-use fleetworks_contracts::bbk::AutopilotAvailability;
 use fleetworks_contracts::capabilities::Capabilities;
 use fleetworks_contracts::capabilities::CONNECT_REGISTRY_FEATURE;
 use fleetworks_contracts::chat::QA_GPT2_GENERATORS_FEATURE;
@@ -343,6 +342,7 @@ impl LocalGateway {
             | IpcOperation::BbkCandidates(_)
             | IpcOperation::BbkCommand(_)
             | IpcOperation::BbkAutopilot(_)
+            | IpcOperation::BbkAutopilotProgress(_)
             | IpcOperation::BbkPause(_)
             | IpcOperation::BbkResume(_)) => {
                 Box::pin(self.dispatch_bbk_op(principal, registration, op)).await
@@ -522,6 +522,7 @@ impl LocalGateway {
             | IpcOperation::BbkSessionsList(_)
             | IpcOperation::BbkSessionView(_)
             | IpcOperation::BbkHistory(_)
+            | IpcOperation::BbkAutopilotProgress(_)
             | IpcOperation::BbkCandidates(_) => Permission::ReadWorkstationActivity,
             _ => Permission::SubmitInteractive,
         };
@@ -534,12 +535,7 @@ impl LocalGateway {
             )
             .await?;
         let owner = context.registered()?.workstation_id.clone();
-        // Auto pilot follows the existing Assistant setting; manual play never needs it.
-        let settings =
-            crate::inbox_qa::settings_request(&self.state, &context, Some(&self.qa_availability))
-                .await
-                .ok();
-        let autopilot = AutopilotAvailability::from_assistant(settings.as_ref());
+        let autopilot = bbk.availability();
         match op {
             IpcOperation::AppsList => json_payload(bbk.apps(&owner).await?),
             IpcOperation::BbkSessionCreate(request) => {
@@ -560,6 +556,9 @@ impl LocalGateway {
             }
             IpcOperation::BbkAutopilot(request) => {
                 json_payload(bbk.autopilot(&owner, request, autopilot).await?)
+            }
+            IpcOperation::BbkAutopilotProgress(query) => {
+                json_payload(bbk.autopilot_progress(&owner, &query)?)
             }
             IpcOperation::BbkPause(request) => {
                 json_payload(bbk.pause(&owner, request, autopilot).await?)

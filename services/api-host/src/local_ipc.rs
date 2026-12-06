@@ -527,7 +527,7 @@ mod embedded {
                 jobs_enabled: true,
             };
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
-            let bbk = crate::bbk_service::BbkWorker::new(&repo);
+            let bbk = crate::bbk_service::BbkWorker::new(&repo, &layout.root).await;
             bbk.start().await;
             let mut gateway =
                 LocalGateway::new(state, services, capability_config)?.with_bbk(bbk.service());
@@ -618,8 +618,6 @@ mod embedded {
                 crate::qa_worker::QaWorkerSupervisor::embedded_for_state(self.state_root.clone())
                     .with_model_admission(Arc::clone(&self.model_admission)),
             );
-            // BBK Auto pilot shares this one admitted model owner (isolated choice only).
-            self.bbk.attach_model(Arc::clone(&model));
             let remeasure = self
                 .degraded_startup
                 .take()

@@ -58,6 +58,13 @@ SERVER_STORAGE_PATHS = {
     "services/api-host/src/fleetworks.rs",
     "services/api-host/src/actor_seed.rs",
     "services/api-host/src/atlas_worker.rs",
+    # Modules compiled only with the `embedded` feature: their unit tests run only in the
+    # embedded lane, which only the storage scope selects.
+    "services/api-host/src/inbox_qa_service.rs",
+    "services/api-host/src/local_ipc.rs",
+    "services/api-host/src/qa_model_assets.rs",
+    "services/api-host/src/qa_worker.rs",
+    "services/api-host/src/workstation_context.rs",
 }
 DESKTOP_PACKAGES = ("-p", "fleetworks-desktop", "-p", "fleetworks-workstation", "-p", "fleetworks-contracts")
 EVENTS = ("push", "pull_request", "workflow_dispatch", "schedule")
@@ -185,6 +192,10 @@ def raw_path_scopes(path):
         "crates/argos-osint-core/src/intel_recon/brief_",
         # The seed parser's unit tests run only in the embedded storage lane.
         "crates/argos-osint-core/src/actor_catalog",
+        # Embedded-only integration targets (`#![cfg(feature = "embedded")]`) run in that lane.
+        # shortcut: the whole API crate selects it, not only its embedded-gated files; narrow
+        # this when the lane's cost matters more than catching API changes.
+        "crates/argos-osint-api/", "services/api-host/tests/",
     )):
         return scopes | {"server", "storage", "queue", "local_backend"}
     if path.startswith(SERVER_PREFIXES) or path == "scripts/fleetworks_atlas_smoke.py":

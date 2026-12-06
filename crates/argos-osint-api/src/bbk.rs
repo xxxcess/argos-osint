@@ -191,7 +191,7 @@ impl BbkService {
 }
 
 /// One plan selection: the index that runs, where it came from, and what was sent.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Selection {
     index: usize,
     source: DecisionSource,

@@ -1228,6 +1228,7 @@ mod native {
                 ("bbk-timeline", bbk_scenes::timeline),
                 ("bbk-showcase", bbk_scenes::showcase),
                 ("bbk-autopilot-io", bbk_scenes::autopilot_io),
+                ("bbk-autopilot-io-route", bbk_scenes::autopilot_io_route),
                 (
                     "bbk-autopilot-io-timeline",
                     bbk_scenes::autopilot_io_timeline,

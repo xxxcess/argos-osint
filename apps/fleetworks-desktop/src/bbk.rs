@@ -1542,7 +1542,7 @@ impl State {
                 self.bbk_choose_action(ActionKind::PlantBomb);
             }
             "autopilot" => game(self, fixture_view(Team::P1, "P1-B1", true)),
-            "autopilot-io" => {
+            "autopilot-io" | "autopilot-io-route" => {
                 // P1's Bomber just ran its model-chosen plan; a ghost hit cut it short.
                 game(self, fixture_view(Team::P1, "P2-B1", true));
                 let opponent =
@@ -1558,6 +1558,10 @@ impl State {
                     fixture_decision(fleetworks_contracts::bbk::DecisionSource::Autopilot),
                 ]);
                 self.bbk.autopilot_open = true;
+                if scene == "autopilot-io-route" {
+                    // Scroll so stage 2's Thought and Wrote are in frame; stage 1 sits above it.
+                    self.reveal_control("bbk-autopilot-route-source");
+                }
             }
             "hidden-bomb-p2" => game(self, fixture_view(Team::P2, "P2-K1", false)),
             "ghost-entry" => {
@@ -1757,6 +1761,7 @@ impl State {
                     expanded: Some(decision.revision),
                     ..Timeline::default()
                 });
+                self.reveal_control("bbk-decision-18-route-source");
             }
             "sessions" | "timeline" => {
                 self.page = crate::app::Page::Brain;
@@ -2108,6 +2113,9 @@ mod tests {
                 .is_some());
             assert!(runtime("autopilot-io", size)
                 .find("bbk-autopilot-card")
+                .is_some());
+            assert!(runtime("autopilot-io-route", size)
+                .find("bbk-autopilot-route")
                 .is_some());
             assert!(runtime("autopilot-io-timeline", size)
                 .find("bbk-decision-18-detail")

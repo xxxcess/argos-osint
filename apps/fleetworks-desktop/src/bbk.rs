@@ -2692,7 +2692,7 @@ mod tests {
     }
 
     fn planting_turn(perspective: Team) -> TurnRecord {
-        let mut end = fixture_view(perspective, "P2-B1", false);
+        let mut end = super::fixture_view(perspective, "P2-B1", false);
         let planted = BombView {
             id: "fixture-plant".to_owned(),
             team: Team::P2,

@@ -1323,9 +1323,12 @@ mod tests {
             "no move list"
         );
         let route = record.stage(StageKind::Route).unwrap();
-        assert!(
-            record.plans.len() >= 3,
-            "three distinct advance routes on an open board"
+        // The opening turn has 3 AP, so this board offers 2 advance routes and says why.
+        assert!(record.plans.len() >= 2, "{:?}", route.note);
+        assert_eq!(
+            route.note.is_some(),
+            record.plans.len() < planner::MIN_ROUTES,
+            "a shortage, and only a shortage, carries a note"
         );
         assert_eq!(route.options.len(), record.plans.len() + 1);
         assert_eq!(route.options.last().unwrap().label, "END_TURN");

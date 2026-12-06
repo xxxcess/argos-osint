@@ -594,6 +594,10 @@ pub fn routes(belief: &GameState, rules: &Ruleset, posture: Posture) -> Routes {
         let end = end_cell(plan, unit.cell);
         let class = path_class(unit.cell, end, target);
         let actions = actions_of(plan);
+        // Back on the start cell with no action is END_TURN in disguise.
+        if end == unit.cell && actions.is_empty() {
+            continue;
+        }
         let distinct = chosen
             .iter()
             .all(|(_, _, other_end, other_class, other_actions)| {

@@ -58,8 +58,12 @@ pub use resources::await_bulk_capacity;
 pub(crate) use resources::await_bulk_capacity_claimed;
 pub(super) use resources::check_bulk_capacity_in;
 pub use resources::observe_resources;
+pub use resources::observe_resources_holding;
 pub use resources::persisted_upstream_pressure;
+pub use resources::upstream_in_admission;
 pub use resources::TightResource;
+pub use resources::UpstreamHold;
+pub use resources::UPSTREAM_ADMISSION_GRACE;
 pub use resources::UPSTREAM_PRIORITY;
 
 pub const SCHEMA: &str = concat!(
@@ -771,7 +775,20 @@ pub async fn prepare_with_embedded_policy(
     now: DateTime<Utc>,
     embedded: bool,
 ) -> Result<Preparation, TxError> {
-    delivery::prepare(repo, owner, status, now, embedded).await
+    prepare_with_upstream_hold(repo, owner, status, now, embedded, false).await
+}
+
+/// Prepare a page using the admission hold passed to [`observe_resources_holding`].
+/// During that hold, a fresh upstream priority sample leaves any prepared page pending.
+pub async fn prepare_with_upstream_hold(
+    repo: &Repository,
+    owner: &str,
+    status: &ActorIndexStatus,
+    now: DateTime<Utc>,
+    embedded: bool,
+    hold_upstream: bool,
+) -> Result<Preparation, TxError> {
+    delivery::prepare(repo, owner, status, now, embedded, hold_upstream).await
 }
 
 /// Acknowledge only the exact persisted batch's reader-visible receipt.

@@ -59,6 +59,22 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
 use argos_osint_core::storage::setup_jobs as core_setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
+use fleetworks_contracts::bbk::AppPhase;
+use fleetworks_contracts::bbk::AutopilotRequest;
+use fleetworks_contracts::bbk::CandidatesQuery;
+use fleetworks_contracts::bbk::Command as BbkCommand;
+use fleetworks_contracts::bbk::CommandRequest as BbkCommandRequest;
+use fleetworks_contracts::bbk::ControlRequest as BbkControlRequest;
+use fleetworks_contracts::bbk::HistoryQuery as BbkHistoryQuery;
+use fleetworks_contracts::bbk::RejectionCode;
+use fleetworks_contracts::bbk::RosterEntry;
+use fleetworks_contracts::bbk::SessionCreateRequest;
+use fleetworks_contracts::bbk::SessionQuery;
+use fleetworks_contracts::bbk::SessionStatus;
+use fleetworks_contracts::bbk::SessionsQuery;
+use fleetworks_contracts::bbk::UnitKind;
+use fleetworks_contracts::bbk::BBK_APP_ID;
+use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
 use fleetworks_contracts::capabilities::Capabilities;
 use fleetworks_contracts::chat::ChatSourceKind;
 use fleetworks_contracts::chat::ChatSourceReference;
@@ -690,6 +706,188 @@ async fn delete_finished_seed(
         report.record_http("job_delete", "live_parity", summary);
     } else {
         report.record_ipc("job_delete", "live_parity", summary);
+    }
+}
+
+const BBK_OPERATIONS: [&str; 10] = [
+    "apps_list",
+    "bbk_session_create",
+    "bbk_sessions_list",
+    "bbk_session_view",
+    "bbk_history",
+    "bbk_candidates",
+    "bbk_command",
+    "bbk_autopilot",
+    "bbk_pause",
+    "bbk_resume",
+];
+
+/// BBK over IPC: health-gated listing, idempotent create, confirmed command, replayed and
+/// stale requests, history without private state, Auto pilot off with the Assistant, and
+/// pause/resume. Distributed HTTP answers 404 for every Apps route.
+async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport) {
+    let create = SessionCreateRequest {
+        request_id: format!("parity-bbk-{transport}"),
+        name: Some("Parity".to_owned()),
+        p1: vec![
+            RosterEntry::new(UnitKind::Knight, false),
+            RosterEntry::new(UnitKind::Knight, true),
+        ],
+        p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+    };
+    if transport == "ipc" {
+        let apps = client.apps().await.expect("apps over IPC");
+        let bbk = apps
+            .apps
+            .iter()
+            .find(|app| app.id == BBK_APP_ID)
+            .expect("BBK is installed");
+        assert_eq!(bbk.phase, AppPhase::Ready, "BBK is listed once healthy");
+        let view = client
+            .bbk_create_session(&create)
+            .await
+            .expect("create BBK session");
+        let again = client
+            .bbk_create_session(&create)
+            .await
+            .expect("retry BBK create");
+        assert_eq!(
+            again.session, view.session,
+            "a retried create returns the same game"
+        );
+        let session = view.session.clone();
+        let active = view.active().expect("the first unit acts").clone();
+        let perspective = active.team;
+        let view = client
+            .bbk_session(&SessionQuery {
+                session: session.clone(),
+                perspective,
+            })
+            .await
+            .expect("read BBK session");
+        assert!(
+            !view.autopilot.available,
+            "Auto pilot is off while the Assistant is off"
+        );
+        let command = BbkCommandRequest {
+            v: BBK_PROTOCOL_VERSION,
+            session: session.clone(),
+            perspective,
+            unit: active.id.clone(),
+            expected_revision: view.revision,
+            request_id: format!("parity-bbk-command-{transport}"),
+            controller_epoch: view.controller_epoch,
+            commands: vec![BbkCommand::EndTurn],
+        };
+        let receipt = client.bbk_command(&command).await.expect("end turn");
+        assert_eq!(receipt.accepted, 1);
+        assert!(receipt.rejection.is_none());
+        let replay = client.bbk_command(&command).await.expect("replay end turn");
+        assert!(
+            replay.replayed,
+            "a retried request ID is reconciled, not re-applied"
+        );
+        assert_eq!(replay.revision, receipt.revision);
+        let mut stale = command.clone();
+        stale.request_id = format!("parity-bbk-stale-{transport}");
+        let stale = client.bbk_command(&stale).await.expect("stale end turn");
+        assert_eq!(
+            stale.rejection.map(|rejection| rejection.code),
+            Some(RejectionCode::StaleRevision)
+        );
+        assert_eq!(
+            stale.revision, receipt.revision,
+            "a stale command spends nothing"
+        );
+        let history = client
+            .bbk_history(&BbkHistoryQuery {
+                session: session.clone(),
+                perspective,
+                after_turn: None,
+                limit: None,
+            })
+            .await
+            .expect("BBK history");
+        assert!(history.turns.len() >= 2, "turn 0 and the closed turn");
+        let text = serde_json::to_string(&history).expect("history serializes");
+        for private in ["\"seed\"", "\"draws\"", "state_hash", "state_json"] {
+            assert!(
+                !text.contains(private),
+                "{private} must not leave the companion"
+            );
+        }
+        let page = client
+            .bbk_sessions(&SessionsQuery::default())
+            .await
+            .expect("BBK sessions");
+        assert!(page.sessions.iter().any(|row| row.session == session));
+        let candidates = client
+            .bbk_candidates(&CandidatesQuery {
+                session: session.clone(),
+            })
+            .await
+            .expect("BBK candidates");
+        assert!(!candidates.plans.is_empty() && candidates.plans.len() <= 6);
+        let current = receipt.view;
+        let autopilot = client
+            .bbk_autopilot(&AutopilotRequest {
+                session: session.clone(),
+                perspective,
+                expected_revision: current.revision,
+                request_id: format!("parity-bbk-autopilot-{transport}"),
+                controller_epoch: current.controller_epoch,
+            })
+            .await
+            .expect("Auto pilot request");
+        assert_eq!(
+            autopilot.rejection.map(|rejection| rejection.code),
+            Some(RejectionCode::AutopilotUnavailable)
+        );
+        let control = BbkControlRequest {
+            session: session.clone(),
+            perspective,
+            request_id: format!("parity-bbk-pause-{transport}"),
+            controllers: Vec::new(),
+        };
+        let paused = client.bbk_pause(&control).await.expect("pause");
+        assert_eq!(paused.status, SessionStatus::Paused);
+        let resumed = client.bbk_resume(&control).await.expect("resume");
+        assert_eq!(resumed.status, SessionStatus::Active);
+        assert!(resumed.controller_epoch > current.controller_epoch);
+    } else {
+        let missing = ClientError::Status(404);
+        assert_eq!(client.apps().await.unwrap_err(), missing);
+        assert_eq!(
+            client.bbk_create_session(&create).await.unwrap_err(),
+            missing
+        );
+        assert_eq!(
+            client
+                .bbk_sessions(&SessionsQuery::default())
+                .await
+                .unwrap_err(),
+            missing
+        );
+        let query = SessionQuery {
+            session: "bbk-missing".to_owned(),
+            perspective: fleetworks_contracts::bbk::Team::P1,
+        };
+        assert_eq!(client.bbk_session(&query).await.unwrap_err(), missing);
+    }
+    for operation in BBK_OPERATIONS {
+        if transport == "http" {
+            report.record_http(
+                operation,
+                "intentional_exception",
+                "Embedded BBK app; Distributed HTTP returns 404",
+            );
+        } else {
+            report.record_ipc(
+                operation,
+                "intentional_exception",
+                "Embedded BBK app served over private IPC",
+            );
+        }
     }
 }
 
@@ -1977,6 +2175,8 @@ async fn run_shared_flow(
         );
     }
 
+    bbk_parity(&client, transport, &mut *report).await;
+
     assert_eq!(
         client
             .get_with_query::<serde_json::Value>(
@@ -2295,6 +2495,20 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     )
     .await;
 
+    report.record_exception(IntentionalExceptionRecord {
+        id: "embedded-bbk-app".to_owned(),
+        operations: BBK_OPERATIONS
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect(),
+        reason: "BBK has no distributed backend components; its worker belongs to Embedded."
+            .to_owned(),
+        http_behavior: "Distributed has no Apps routes and answers 404.".to_owned(),
+        ipc_behavior:
+            "Embedded lists BBK once healthy and serves every BBK operation over private IPC."
+                .to_owned(),
+        verified: true,
+    });
     report.record_exception(IntentionalExceptionRecord {
         id: "embedded-inbox-assistant".to_owned(),
         operations: [

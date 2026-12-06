@@ -1,5 +1,9 @@
+#[path = "dialogue/choice.rs"]
+mod choice;
 #[path = "dialogue/gpt2.rs"]
 mod gpt2;
+#[path = "dialogue/reason.rs"]
+mod reason;
 #[path = "dialogue/thinking.rs"]
 mod thinking;
 
@@ -773,6 +777,38 @@ pub(super) fn think(
         .position_tokens()
         .ok_or_else(|| anyhow!("QA Thinking requires a positional model"))?;
     thinking::generate(model, request, profile, positions, stopping)
+}
+
+/// Isolated constrained choice for BBK Auto pilot (GPT-2 checkpoints only).
+pub(super) fn choose(
+    generator: &Generator,
+    target: QaModelTarget,
+    request: &super::protocol::QaChoiceRequest,
+    stopping: &AtomicBool,
+) -> Result<Option<choice::Scored>> {
+    let Model::Gpt2(model) = &generator.model else {
+        return Ok(None);
+    };
+    let positions = target
+        .position_tokens()
+        .ok_or_else(|| anyhow!("QA choice requires a positional model"))?;
+    choice::choose(model, request, positions, stopping)
+}
+
+/// One short greedy reason after a validated BBK choice (GPT-2 checkpoints only).
+pub(super) fn reason(
+    generator: &Generator,
+    target: QaModelTarget,
+    request: &super::protocol::QaReasonRequest,
+    stopping: &AtomicBool,
+) -> Result<Option<(String, u16)>> {
+    let Model::Gpt2(model) = &generator.model else {
+        return Ok(None);
+    };
+    let positions = target
+        .position_tokens()
+        .ok_or_else(|| anyhow!("QA reason requires a positional model"))?;
+    reason::reason(model, request, positions, stopping)
 }
 
 fn recalls_latest_assistant_reply(request: &DecodeRequest<'_>) -> bool {

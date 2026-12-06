@@ -46,6 +46,23 @@ fn requirement(request: &Request) -> Option<(Permission, ContextRequirement)> {
     ) {
         return Some((Permission::MaintainBackend, ContextRequirement::Registered));
     }
+    // Apps (BBK) are registered-workstation scoped, never GlobalRead. Embedded serves them
+    // over IPC with the same requirement; Distributed has no route and answers 404.
+    if path == fleetworks_contracts::bbk::APPS_PATH || path.starts_with("/api/v1/apps/") {
+        let permission = if request.method() == Method::GET
+            || matches!(
+                path,
+                fleetworks_contracts::bbk::BBK_SESSIONS_PATH
+                    | fleetworks_contracts::bbk::BBK_SESSION_PATH
+                    | fleetworks_contracts::bbk::BBK_HISTORY_PATH
+                    | fleetworks_contracts::bbk::BBK_CANDIDATES_PATH
+            ) {
+            Permission::ReadWorkstationActivity
+        } else {
+            Permission::SubmitInteractive
+        };
+        return Some((permission, ContextRequirement::Registered));
+    }
     if (path == fleetworks_contracts::cycle_history::CYCLE_HISTORY_PATH
         && request.method() == Method::GET)
         || path == fleetworks_contracts::cycle_history::CYCLE_HISTORY_DELETE_PATH
@@ -343,6 +360,44 @@ mod tests {
         assert_eq!(
             requirement(&post(JobAction::Retry.route())),
             Some((Permission::RetryJob, ContextRequirement::Registered))
+        );
+    }
+
+    #[test]
+    fn apps_routes_require_registered_context_and_never_fall_back_to_global_read() {
+        let request = |method: Method, path: &str| {
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .expect("valid request")
+        };
+        assert_eq!(
+            requirement(&request(Method::GET, fleetworks_contracts::bbk::APPS_PATH)),
+            Some((
+                Permission::ReadWorkstationActivity,
+                ContextRequirement::Registered
+            ))
+        );
+        assert_eq!(
+            requirement(&request(
+                Method::POST,
+                fleetworks_contracts::bbk::BBK_HISTORY_PATH
+            )),
+            Some((
+                Permission::ReadWorkstationActivity,
+                ContextRequirement::Registered
+            ))
+        );
+        assert_eq!(
+            requirement(&request(
+                Method::POST,
+                fleetworks_contracts::bbk::BBK_COMMANDS_PATH
+            )),
+            Some((
+                Permission::SubmitInteractive,
+                ContextRequirement::Registered
+            ))
         );
     }
 }

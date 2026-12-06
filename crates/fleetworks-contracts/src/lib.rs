@@ -3,6 +3,7 @@
 mod client;
 
 pub mod actor_index;
+pub mod bbk;
 pub mod capabilities;
 pub mod chat;
 pub mod classifier_activation;

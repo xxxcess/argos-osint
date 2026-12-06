@@ -56,6 +56,7 @@ use protocol::QaWorkerPanicSource;
 use protocol::QaWorkerReply;
 use protocol::QaWorkerRequest;
 use protocol::QaWorkerSequence;
+use protocol::QA_CHOICE_ENV;
 use protocol::QA_CONTEXT_USAGE_ENV;
 use protocol::QA_CONTEXT_WINDOW_TOKENS;
 use protocol::QA_DECODED_CLARIFICATION_ENV;
@@ -695,6 +696,7 @@ enum GeneralSupport {
     TwoPass {
         position_tokens: u16,
         model_position_budgets: bool,
+        choice: bool,
     },
 }
 
@@ -713,12 +715,14 @@ fn ready(
             GeneralSupport::TwoPass {
                 position_tokens,
                 model_position_budgets,
+                choice,
             } => {
                 return QaWorkerReply::ReadyWithTwoPass {
                     protocol: QA_WORKER_PROTOCOL,
                     model_revision,
                     position_tokens,
                     model_position_budgets,
+                    choice,
                 }
             }
             GeneralSupport::JobLogs => {
@@ -845,12 +849,14 @@ pub(crate) fn run(
         && env::var_os(QA_TWO_PASS_ENV).as_deref() == Some("1".as_ref());
     let model_position_budgets =
         two_pass && env::var_os(QA_MODEL_POSITION_BUDGETS_ENV).as_deref() == Some("1".as_ref());
+    let choice = two_pass && env::var_os(QA_CHOICE_ENV).as_deref() == Some("1".as_ref());
     let general_support = if two_pass {
         GeneralSupport::TwoPass {
             position_tokens: target
                 .position_tokens()
                 .ok_or_else(|| anyhow!("QA model does not support both inference passes"))?,
             model_position_budgets,
+            choice,
         }
     } else if job_log_context {
         GeneralSupport::JobLogs
@@ -976,6 +982,53 @@ pub(crate) fn run(
                     if !stopping.load(Ordering::Acquire) {
                         answer(extractive, request, report_context, &mut output, &stopping)?;
                     }
+                }
+            }
+            QaWorkerCommand::Choose { request } => {
+                ensure!(choice, "QA choice support was not negotiated");
+                request.validate()?;
+                let ResidentModel::Dialogue(generator) = &model else {
+                    return Err(anyhow!("QA choice requires a resident generator"));
+                };
+                let selected = dialogue::choose(generator, target, &request, &stopping)?;
+                if !stopping.load(Ordering::Acquire) {
+                    let (choice, input_tokens, scores) = match selected {
+                        Some(scored) => (
+                            request.options.get(scored.index).cloned(),
+                            scored.input_tokens,
+                            scored.scores,
+                        ),
+                        None => (None, 0, Vec::new()),
+                    };
+                    send(
+                        QaWorkerReply::Choice {
+                            request_id: request.request_id,
+                            choice,
+                            input_tokens,
+                            scores,
+                        },
+                        None,
+                    )?;
+                }
+            }
+            QaWorkerCommand::Reason { request } => {
+                ensure!(choice, "QA choice support was not negotiated");
+                request.validate()?;
+                let ResidentModel::Dialogue(generator) = &model else {
+                    return Err(anyhow!("QA reason requires a resident generator"));
+                };
+                let written = dialogue::reason(generator, target, &request, &stopping)?;
+                if !stopping.load(Ordering::Acquire) {
+                    let (text, output_tokens) =
+                        written.map_or((None, 0), |(text, tokens)| (Some(text), tokens));
+                    send(
+                        QaWorkerReply::Reason {
+                            request_id: request.request_id,
+                            text,
+                            output_tokens,
+                        },
+                        None,
+                    )?;
                 }
             }
             QaWorkerCommand::Shutdown => return Ok(()),

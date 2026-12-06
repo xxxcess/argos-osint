@@ -156,7 +156,7 @@ pub async fn observe_resources(
 
 /// [`observe_resources`] with the upstream hold: `hold_upstream` puts the index
 /// at the same floor as upstream pressure (`upstream_priority`) without tight
-/// resources, so initial catch-up takes no page while the seed is admitted.
+/// resources. Delivery uses that hold to defer prepared pages during seed admission.
 pub async fn observe_resources_holding(
     repo: &Repository,
     lease: &Lease,
@@ -306,8 +306,8 @@ fn bulk_pause_reason(control: &Control, now: DateTime<Utc>) -> Result<(&str, boo
     Ok((reason, backlog_paused))
 }
 
-/// Whether delivery must take no new page because the upstream seed goes
-/// first. A page already prepared still finishes: only fresh evidence counts.
+/// Whether a fresh upstream priority sample applies to delivery.
+/// A full backlog lifts the floor so the index can drain.
 pub(super) fn upstream_throttled(control: &Control, now: DateTime<Utc>) -> Result<bool, TxError> {
     if !control.pressure_paused
         || control.backlog_paused

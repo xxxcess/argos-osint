@@ -390,12 +390,13 @@ impl ActorIndexWorker {
             Err(error) => return Err(error.into()),
         }
         let prepare_started = Instant::now();
-        let preparation = match actor_search_outbox::prepare_with_embedded_policy(
+        let preparation = match actor_search_outbox::prepare_with_upstream_hold(
             repo,
             &self.owner,
             &status,
             Utc::now(),
             embedded,
+            hold_upstream,
         )
         .await
         {

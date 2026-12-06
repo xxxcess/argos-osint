@@ -2745,7 +2745,7 @@ async fn held_index_turn(
     outbox::observe_resources_holding(repo, &lease, status, at, held)
         .await
         .expect("publish the measured sample");
-    outbox::prepare_with_embedded_policy(repo, "parity-resumed-index", status, at, embedded)
+    outbox::prepare_with_upstream_hold(repo, "parity-resumed-index", status, at, embedded, held)
         .await
         .expect("prepare under the sample")
 }
@@ -2932,21 +2932,48 @@ async fn resumed_seed_flow(embedded: bool) {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A seed that never gets admitted cannot hold the index past the window.
+/// An unsent page persists across the coordinator restart and waits out the admission window.
 async fn unadmitted_seed_flow(embedded: bool) {
     use argos_osint_core::storage::actor_search_outbox as outbox;
+    use fleetworks_contracts::actor_index::ActorIndexReceipt;
 
     let transport = if embedded { "embedded" } else { "distributed" };
     let (root, repo, status) = resumed_seed_fixture("fleetworks-unadmitted-seed").await;
+    let previous_owner = "parity-index-before-restart";
+    let before_restart = chrono::Utc::now() + chrono::Duration::seconds(2);
+    assert!(outbox::claim(&repo, previous_owner, before_restart)
+        .await
+        .expect("elect the original coordinator")
+        .is_some());
+    let outbox::Preparation::Batch {
+        lease: previous_lease,
+        prepared: pending,
+    } = outbox::prepare_with_embedded_policy(
+        &repo,
+        previous_owner,
+        &status,
+        before_restart,
+        embedded,
+    )
+    .await
+    .expect("persist a page before restart")
+    else {
+        panic!("{transport}: the original coordinator must prepare the first page");
+    };
+    assert_eq!(pending.batch.mutations.len(), 2);
+    assert!(outbox::release_lease(&repo, previous_owner)
+        .await
+        .expect("release the original lease without sending the page"));
+
     let mut hold = outbox::UpstreamHold::new(outbox::UPSTREAM_ADMISSION_GRACE);
-    let start = chrono::Utc::now() + chrono::Duration::seconds(2);
+    let start = before_restart + chrono::Duration::seconds(1);
     let grace = chrono::Duration::from_std(outbox::UPSTREAM_ADMISSION_GRACE).expect("grace");
     assert!(
         matches!(
             held_index_turn(&repo, &status, start, embedded, &mut hold).await,
             outbox::Preparation::Waiting
         ),
-        "{transport}: the window opens with the seed in admission"
+        "{transport}: the persisted page waits while the restarted seed is in admission"
     );
     assert!(
         matches!(
@@ -2962,6 +2989,12 @@ async fn unadmitted_seed_flow(embedded: bool) {
         ),
         "{transport}: the index still yields inside the window"
     );
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the held page")
+        .expect("durable source control");
+    assert_eq!(source.pressure_reason, outbox::UPSTREAM_PRIORITY);
+    assert_eq!((source.acknowledged_sequence, source.next_sequence), (0, 3));
 
     // Nobody claimed the seed. When the window ends, catch-up starts.
     let after = start + grace + chrono::Duration::seconds(1);
@@ -2971,12 +3004,18 @@ async fn unadmitted_seed_flow(embedded: bool) {
             .expect("admission"),
         "{transport}: the seed is still waiting for admission"
     );
-    let outbox::Preparation::Batch { prepared, .. } =
+    let outbox::Preparation::Batch { lease, prepared } =
         held_index_turn(&repo, &status, after, embedded, &mut hold).await
     else {
         panic!("{transport}: catch-up starts when the window ends");
     };
-    assert_eq!(prepared.batch.mutations.len(), 2);
+    assert!(lease.epoch > previous_lease.epoch);
+    let mut expected = pending.batch.clone();
+    expected.writer_epoch = lease.epoch;
+    assert_eq!(
+        prepared.batch, expected,
+        "{transport}: resume the same page"
+    );
     assert!(
         !hold
             .holds(&repo, after + chrono::Duration::seconds(1))
@@ -2984,6 +3023,24 @@ async fn unadmitted_seed_flow(embedded: bool) {
             .expect("hold"),
         "{transport}: an attempt that stays in admission does not renew the window"
     );
+
+    let receipt = ActorIndexReceipt {
+        batch_id: prepared.batch.batch_id.clone(),
+        checksum: prepared.batch.content_checksum().expect("page checksum"),
+        index_generation: prepared.batch.index_generation.clone(),
+        committed_checkpoint: prepared.batch.through_checkpoint,
+        visible_checkpoint: prepared.batch.through_checkpoint,
+        writer_epoch: lease.epoch,
+        replayed: false,
+    };
+    outbox::acknowledge_with_retirement(&repo, &lease, &receipt, after, embedded)
+        .await
+        .expect("acknowledge the original page after delivery");
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the acknowledged page")
+        .expect("durable source control");
+    assert_eq!((source.acknowledged_sequence, source.next_sequence), (2, 3));
 
     drop(repo);
     let _ = std::fs::remove_dir_all(&root);

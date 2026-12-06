@@ -79,13 +79,15 @@ COPY apps/fleetworks-desktop/Cargo.toml ./apps/fleetworks-desktop/Cargo.toml
 COPY crates/fleetworks-broker/Cargo.toml ./crates/fleetworks-broker/Cargo.toml
 COPY crates/fleetworks-workstation/Cargo.toml ./crates/fleetworks-workstation/Cargo.toml
 COPY services/search-index/Cargo.toml ./services/search-index/Cargo.toml
+COPY tools/bbk-trainer/Cargo.toml ./tools/bbk-trainer/Cargo.toml
 RUN set -eu; \
     for member in crates/fleetworks-broker crates/fleetworks-workstation services/search-index; do \
       mkdir -p "${member}/src"; \
       printf 'compile_error!("Crate is outside the Distributed runtime graph");\n' > "${member}/src/lib.rs"; \
     done; \
-    mkdir -p apps/fleetworks-desktop/src; \
-    printf 'compile_error!("Desktop is outside the Distributed runtime graph");\n' > apps/fleetworks-desktop/src/main.rs
+    mkdir -p apps/fleetworks-desktop/src tools/bbk-trainer/src; \
+    printf 'compile_error!("Desktop is outside the Distributed runtime graph");\n' > apps/fleetworks-desktop/src/main.rs; \
+    printf 'compile_error!("BBK trainer is outside the Distributed runtime graph");\n' > tools/bbk-trainer/src/main.rs
 RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=fleetworks-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=fleetworks-target-${TARGETARCH},target=/src/target,sharing=locked \
@@ -124,13 +126,16 @@ COPY crates/fleetworks-broker/Cargo.toml ./crates/fleetworks-broker/Cargo.toml
 COPY crates/fleetworks-jobs/Cargo.toml ./crates/fleetworks-jobs/Cargo.toml
 COPY apps/fleetworks-desktop/Cargo.toml ./apps/fleetworks-desktop/Cargo.toml
 COPY services/api-host/Cargo.toml ./services/api-host/Cargo.toml
+COPY tools/bbk-trainer/Cargo.toml ./tools/bbk-trainer/Cargo.toml
 RUN for member in crates/argos-osint-core crates/argos-osint-api \
         crates/fleetworks-workstation crates/fleetworks-broker crates/fleetworks-jobs \
         apps/fleetworks-desktop services/api-host; do \
       mkdir -p "${member}/src"; \
       printf '\n' > "${member}/src/lib.rs"; \
       printf 'fn main() {}\n' > "${member}/src/main.rs"; \
-    done
+    done; \
+    mkdir -p tools/bbk-trainer/src; \
+    printf 'compile_error!("BBK trainer is outside the search-index graph");\n' > tools/bbk-trainer/src/main.rs
 COPY crates/fleetworks-contracts ./crates/fleetworks-contracts
 COPY services/search-index ./services/search-index
 RUN --mount=type=cache,id=fleetworks-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \

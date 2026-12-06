@@ -16,6 +16,9 @@
 !apps/fleetworks-desktop/Cargo.toml
 !apps/web-desktop/
 !apps/web-desktop/**
+!tools/
+!tools/bbk-trainer/
+!tools/bbk-trainer/Cargo.toml
 !packages/
 !packages/**
 !deploy/

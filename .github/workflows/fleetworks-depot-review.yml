@@ -203,6 +203,7 @@ jobs:
           (directory / "depot-review.yml").write_text(envelope + bound, encoding="utf-8")
           PY
       - name: Dispatch the candidate and collect exact-revision evidence
+        id: review
         env:
           DEPOT_REVIEW_CI_ORG_ID: ${{ vars.DEPOT_REVIEW_CI_ORG_ID }}
           DEPOT_CI_TOKEN: ${{ secrets.token }}
@@ -229,6 +230,13 @@ jobs:
           # Only the validated base supplies executable repository code in this job.
           sys.path.insert(0, str(Path.cwd() / "scripts"))
           from depot_native_ci import API, depot_request, download_artifact, interrupt
+          try:
+              from depot_native_ci import report_attempt_failure
+          except ImportError:
+              # A trusted base without the attempt-scoped reporter can still verify the job.
+              def report_attempt_failure(*_arguments):
+                  print("::warning::The trusted base cannot print Depot failure logs yet")
+                  return False
 
           def review_opener(api, organization):
               if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", organization):
@@ -250,12 +258,15 @@ jobs:
 
           def matches_review_run(run, run_id, repository, head, ref, organization):
               # Depot API runs with inline workflows can report the commit as their ref.
-              matches_ref = run["ref"] == ref or (run.get("trigger") == "api" and run["ref"] == head)
+              matches_ref = run.get("ref") == ref or (run.get("trigger") == "api" and run.get("ref") == head)
               return (
-                  run["status"] == "finished" and run["runId"] == run_id
-                  and run["orgId"] == organization and run["repo"].lower() == repository.lower()
-                  and run["sha"] == head and matches_ref
+                  run.get("runId") == run_id and run.get("orgId") == organization
+                  and isinstance(run.get("repo"), str) and run["repo"].lower() == repository.lower()
+                  and run.get("sha") == head and matches_ref
               )
+
+          def valid_depot_id(value):
+              return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
 
           signal.signal(signal.SIGTERM, interrupt)
           organization = os.environ["DEPOT_REVIEW_CI_ORG_ID"]
@@ -269,8 +280,8 @@ jobs:
           directory = Path(temporary)
           workflow = (directory / "depot-review.yml").read_text(encoding="utf-8")
           created = depot_request("Run", token, repo=repo, sha=head, ref=ref, workflowContent=[workflow])
-          if created["orgId"] != organization:
-              raise SystemExit("Depot returned a run from a different review organization")
+          if created.get("orgId") != organization or not valid_depot_id(created.get("runId")):
+              raise SystemExit("Depot returned an invalid review run identity")
           run_id = created["runId"]
           url = f"https://depot.dev/orgs/{organization}/workflows/{run_id}"
           print(f"Depot run for {head} · {url}", flush=True)
@@ -280,7 +291,9 @@ jobs:
               deadline = time.monotonic() + 100 * 60
               while time.monotonic() < deadline:
                   run = depot_request("GetRun", token, runId=run_id)
-                  status = run["status"]
+                  status = run.get("status")
+                  if not isinstance(status, str) or not re.fullmatch(r"[a-z_]{1,32}", status):
+                      raise SystemExit(f"Depot run returned an invalid review status: {url}")
                   if status != previous:
                       print(f"Depot verification: {status}", flush=True)
                       previous = status
@@ -292,16 +305,49 @@ jobs:
                   raise RuntimeError("Depot review timed out")
           finally:
               if not terminal:
-                  depot_request("CancelRun", token, runId=run_id)
+                  try:
+                      depot_request("CancelRun", token, runId=run_id)
+                  except RuntimeError:
+                      print("::warning::Unable to cancel the Depot review run", flush=True)
+
           if not matches_review_run(run, run_id, repo, head, ref, organization):
-              raise SystemExit(f"Depot run failed verification or source identity: {url}")
-          status = depot_request("GetRunStatus", token, runId=run_id)
-          jobs = [job for selected in status["workflows"] for job in selected["jobs"]]
-          if len(jobs) != 1:
-              raise SystemExit(f"Expected one selected Depot job: {url}")
-          job_id = jobs[0]["jobId"]
+              raise SystemExit(f"Depot run failed source identity verification: {url}")
+          run_status = depot_request("GetRunStatus", token, runId=run_id)
+          workflows = run_status.get("workflows", [])
+          jobs = workflows[0].get("jobs", []) if len(workflows) == 1 else []
+          # Use the canonical job key for the selected lane.
+          job_key = {"native": "native_linux", "pack": "linux", "bert": "runtime"}.get(lane, lane)
+          # Inline Depot runs can qualify the key with the workflow and matrix slot.
+          inline_key = f"_inline_0.yaml:{job_key}"
+          job_keys = {job_key, inline_key, f"{inline_key}:matrix-0"}
+          if (run_status.get("runId", run_id) != run_id or len(jobs) != 1
+                  or jobs[0].get("jobKey") not in job_keys or not valid_depot_id(jobs[0].get("jobId"))):
+              raise SystemExit(f"Expected one verified Depot job for the selected lane: {url}")
+          selected = jobs[0]
+          job_id = selected["jobId"]
           job = depot_request("GetJob", token, jobId=job_id)
-          if job["jobConclusion"] != "success" or job["currentAttempt"] != 1:
+          if (job.get("jobId") != job_id or job.get("runId", run_id) != run_id
+                  or job.get("jobKey", job_key) not in job_keys
+                  or type(job.get("currentAttempt")) is not int or job["currentAttempt"] != 1):
+              raise SystemExit(f"Depot review job or attempt failed identity verification: {url}")
+          if status != "finished" or job.get("jobConclusion") != "success":
+              attempts = selected.get("attempts", [])
+              if len(attempts) == 1:
+                  attempt = attempts[0]
+                  attempt_id = attempt.get("attemptId")
+                  attempt_status = attempt.get("status")
+                  job_conclusion = job.get("jobConclusion")
+                  failed_attempt = attempt_status in {"failed", "cancelled"} or (
+                      attempt_status == "finished" and job_conclusion in {"failure", "failed", "cancelled", "canceled"}
+                  )
+                  if (job_conclusion != "success" and failed_attempt
+                          and type(attempt.get("attempt")) is int and attempt["attempt"] == job["currentAttempt"]
+                          and valid_depot_id(attempt_id) and attempt.get("jobId", job_id) == job_id
+                          and job.get("currentAttemptId", attempt_id) == attempt_id
+                          and report_attempt_failure(token, attempt_id, job_key, directory,
+                                                     os.environ["GITHUB_STEP_SUMMARY"])):
+                      with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
+                          print("failure-log=true", file=outputs)
               raise SystemExit(f"Depot review did not pass the selected lane: {url}")
           output = directory / "depot-review"
           output.mkdir()
@@ -379,6 +425,14 @@ jobs:
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               print(f"Verified {lane} ({arch}) at `{head}` on [Depot CI]({url}).", file=summary)
           PY
+      - name: Retain the Depot failure log
+        if: failure() && steps.review.outputs.failure-log == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Depot-Failure-Log-${{ inputs.lane }}-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-failure.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain Depot run identity and verification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

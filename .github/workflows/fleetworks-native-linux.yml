@@ -521,6 +521,14 @@ jobs:
             --scene bbk-showcase \
             --scene bbk-autopilot-io \
             --scene bbk-autopilot-io-route \
+            --scene bbk-autopilot-execute \
+            --scene bbk-autopilot-published \
+            --scene bbk-autopilot-fallback \
+            --scene bbk-autopilot-opponent \
+            --scene bbk-autopilot-expanded \
+            --scene bbk-turn-transition \
+            --scene bbk-ghost-acquired \
+            --scene bbk-finished \
             --scene bbk-autopilot-io-timeline \
             --size 1280x800 --size 640x480 --scale 1
 

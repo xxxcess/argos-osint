@@ -34,6 +34,7 @@ use tokio::sync::oneshot;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::bbk::AutopilotProgressQuery;
 use crate::bbk::AutopilotRequest;
 use crate::bbk::CandidatesQuery;
 use crate::bbk::CommandRequest;
@@ -44,6 +45,7 @@ use crate::bbk::SessionQuery;
 use crate::bbk::SessionsQuery;
 use crate::bbk::APPS_PATH;
 use crate::bbk::BBK_AUTOPILOT_PATH;
+use crate::bbk::BBK_AUTOPILOT_PROGRESS_PATH;
 use crate::bbk::BBK_CANDIDATES_PATH;
 use crate::bbk::BBK_COMMANDS_PATH;
 use crate::bbk::BBK_HISTORY_PATH;
@@ -775,6 +777,7 @@ pub enum IpcOperation {
     BbkCandidates(CandidatesQuery),
     BbkCommand(CommandRequest),
     BbkAutopilot(AutopilotRequest),
+    BbkAutopilotProgress(AutopilotProgressQuery),
     BbkPause(ControlRequest),
     BbkResume(ControlRequest),
 }
@@ -891,6 +894,9 @@ impl fmt::Debug for IpcOperation {
             Self::BbkCandidates(q) => f.debug_tuple("BbkCandidates").field(q).finish(),
             Self::BbkCommand(_) => f.write_str("BbkCommand(..)"),
             Self::BbkAutopilot(_) => f.write_str("BbkAutopilot(..)"),
+            Self::BbkAutopilotProgress(q) => {
+                f.debug_tuple("BbkAutopilotProgress").field(q).finish()
+            }
             Self::BbkPause(_) => f.write_str("BbkPause(..)"),
             Self::BbkResume(_) => f.write_str("BbkResume(..)"),
         }
@@ -972,6 +978,7 @@ impl IpcOperation {
         "bbk_candidates",
         "bbk_command",
         "bbk_autopilot",
+        "bbk_autopilot_progress",
         "bbk_pause",
         "bbk_resume",
     ];
@@ -1092,6 +1099,7 @@ impl IpcOperation {
             Self::BbkCandidates(_) => "bbk_candidates",
             Self::BbkCommand(_) => "bbk_command",
             Self::BbkAutopilot(_) => "bbk_autopilot",
+            Self::BbkAutopilotProgress(_) => "bbk_autopilot_progress",
             Self::BbkPause(_) => "bbk_pause",
             Self::BbkResume(_) => "bbk_resume",
         }
@@ -1175,6 +1183,7 @@ impl IpcOperation {
             Self::BbkCandidates(_) => (IpcMethod::Post, BBK_CANDIDATES_PATH),
             Self::BbkCommand(_) => (IpcMethod::Post, BBK_COMMANDS_PATH),
             Self::BbkAutopilot(_) => (IpcMethod::Post, BBK_AUTOPILOT_PATH),
+            Self::BbkAutopilotProgress(_) => (IpcMethod::Post, BBK_AUTOPILOT_PROGRESS_PATH),
             Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
             Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
         }
@@ -1282,6 +1291,7 @@ impl IpcOperation {
             BBK_CANDIDATES_PATH => decode_body(body_bytes).map(Self::BbkCandidates),
             BBK_COMMANDS_PATH => decode_body(body_bytes).map(Self::BbkCommand),
             BBK_AUTOPILOT_PATH => decode_body(body_bytes).map(Self::BbkAutopilot),
+            BBK_AUTOPILOT_PROGRESS_PATH => decode_body(body_bytes).map(Self::BbkAutopilotProgress),
             BBK_PAUSE_PATH => decode_body(body_bytes).map(Self::BbkPause),
             BBK_RESUME_PATH => decode_body(body_bytes).map(Self::BbkResume),
             PROFILE_EXPORT_PATH => {
@@ -3180,6 +3190,11 @@ mod tests {
                 expected_revision: 5,
                 request_id: "R3".into(),
                 controller_epoch: 1,
+            }),
+            IpcOperation::BbkAutopilotProgress(crate::bbk::AutopilotProgressQuery {
+                session: "S1".into(),
+                perspective: Team::P1,
+                revision: 5,
             }),
             IpcOperation::BbkPause(control.clone()),
             IpcOperation::BbkResume(control),

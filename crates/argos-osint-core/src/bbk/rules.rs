@@ -46,7 +46,7 @@ impl Rng {
         Self { seed, draws: 0 }
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(super) fn next_u64(&mut self) -> u64 {
         let mut z = self.seed.wrapping_add(
             self.draws
                 .wrapping_add(1)
@@ -71,13 +71,15 @@ impl Rng {
     }
 }
 
-/// One ghost slot. Two stable slots per Banner, so reactivating a field cannot create
-/// fresh charges.
+/// One stable ghost slot. Reactivating a field cannot create fresh charges.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Ghost {
     pub slot: u8,
     pub ready: bool,
     pub reset_epoch: u32,
+    /// Newly acquired and unable to attack until its Banner's next own turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// Authoritative unit state.
@@ -181,7 +183,7 @@ pub struct Step {
     pub closed: Option<ClosedTurn>,
     /// The acting unit took damage, was defeated, or the game ended.
     pub interrupted: bool,
-    /// Expected enemy Frighten hits (simulation only; zero in real play).
+    /// Surviving enemy hits eligible for Frighten (simulation only; zero in real play).
     pub expected_frights: u32,
 }
 
@@ -202,6 +204,8 @@ struct Ctx<'r> {
     closed: Option<ClosedTurn>,
     expected_frights: u32,
     acting_team: Team,
+    /// Defeats in the current damage phase, with the event sequence for each cause.
+    defeats: Vec<(usize, u64)>,
 }
 
 impl GameState {
@@ -269,6 +273,7 @@ impl GameState {
                             slot,
                             ready: true,
                             reset_epoch: 0,
+                            pending: false,
                         })
                         .collect(),
                 });
@@ -514,6 +519,7 @@ impl GameState {
             }
         }
         if !matches!(command, Command::EndTurn) && ctx.state.status != SessionStatus::Finished {
+            ctx.acquire_ghosts();
             if let Some(outcome) = ctx.state.evaluate_outcome() {
                 ctx.finish(outcome, action);
             } else if !ctx.state.units[index].alive {
@@ -728,6 +734,7 @@ impl<'r> Ctx<'r> {
             closed: None,
             expected_frights: 0,
             acting_team,
+            defeats: Vec::new(),
         }
     }
 
@@ -770,6 +777,7 @@ impl<'r> Ctx<'r> {
         for bomb in triggered {
             self.explode(bomb.cell, Some(bomb.id), ExplosionCause::Entry, parent);
         }
+        self.acquire_ghosts();
         // Enemy fields crossed outside → inside, in stable Banner ID order.
         let mover_team = self.state.units[mover].team;
         for banner in self.ordered_units() {
@@ -785,7 +793,11 @@ impl<'r> Ctx<'r> {
             if !entered {
                 continue;
             }
-            let Some(ghost) = field.ghosts.iter().position(|ghost| ghost.ready) else {
+            let Some(ghost) = field
+                .ghosts
+                .iter()
+                .position(|ghost| ghost.ready && !ghost.pending)
+            else {
                 continue;
             };
             self.state.units[banner].ghosts[ghost].ready = false;
@@ -921,7 +933,53 @@ impl<'r> Ctx<'r> {
             },
         );
         if defeated {
-            self.emit(Some(damage), EventKind::UnitDefeated { unit: id });
+            let event = self.emit(Some(damage), EventKind::UnitDefeated { unit: id });
+            if self.rules.acquires_ghosts {
+                self.defeats.push((index, event));
+            }
+        }
+    }
+
+    /// Award ghosts after all damage on the same timing boundary has resolved.
+    fn acquire_ghosts(&mut self) {
+        if self.defeats.is_empty() {
+            return;
+        }
+        let radius = self.state.field_radius(self.rules);
+        let banners: Vec<_> = self
+            .ordered_units()
+            .into_iter()
+            .filter(|&index| {
+                let unit = &self.state.units[index];
+                unit.kind == UnitKind::Banner && unit.alive && unit.field_active
+            })
+            .collect();
+        for (defeated, event) in std::mem::take(&mut self.defeats) {
+            let cell = self.state.units[defeated].cell;
+            for &banner in &banners {
+                let unit = &mut self.state.units[banner];
+                if unit.cell.distance(cell) > radius {
+                    continue;
+                }
+                let slot = u8::try_from(unit.ghosts.len()).expect("BBK rosters are small");
+                unit.ghosts.push(Ghost {
+                    slot,
+                    ready: false,
+                    reset_epoch: 0,
+                    pending: true,
+                });
+                let banner_id = unit.id.clone();
+                let count = unit.ghosts.len();
+                self.emit(
+                    Some(event),
+                    EventKind::GhostAcquired {
+                        banner: banner_id,
+                        defeated: self.state.units[defeated].id.clone(),
+                        ghost: slot,
+                        count,
+                    },
+                );
+            }
         }
     }
 
@@ -954,6 +1012,7 @@ impl<'r> Ctx<'r> {
             let slots: Vec<u8> = self.state.units[index]
                 .ghosts
                 .iter()
+                .filter(|ghost| !ghost.pending)
                 .map(|g| g.slot)
                 .collect();
             let radius = self.state.field_radius(rules);
@@ -991,6 +1050,7 @@ impl<'r> Ctx<'r> {
                 self.ghost_hit(target, attack);
             }
         }
+        self.acquire_ghosts();
         let turn = self.state.turn;
         let (expiring, kept): (Vec<Bomb>, Vec<Bomb>) = std::mem::take(&mut self.state.bombs)
             .into_iter()
@@ -999,6 +1059,7 @@ impl<'r> Ctx<'r> {
         for bomb in expiring {
             self.explode(bomb.cell, Some(bomb.id), ExplosionCause::Fuse, parent);
         }
+        self.acquire_ghosts();
         let unit = &mut self.state.units[index];
         if unit.alive
             && unit.kind == UnitKind::Knight
@@ -1118,6 +1179,7 @@ impl<'r> Ctx<'r> {
         };
         for ghost in &mut unit.ghosts {
             ghost.ready = true;
+            ghost.pending = false;
             ghost.reset_epoch += 1;
         }
         let ap = unit.ap;

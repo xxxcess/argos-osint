@@ -6,7 +6,7 @@
 <p>BBK (Bombs, Banners &amp; Knights) is the first Fleetworks app. It runs inside the Embedded companion on the shared datastore and is served to the native app over private IPC. See <a href="../wiki/code/bbk.md">the BBK guide</a>.</p>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 700" role="img" aria-labelledby="bbk-flow-title bbk-flow-desc">
 <title id="bbk-flow-title">BBK app: native client, Embedded service, engine and storage</title>
-<desc id="bbk-flow-desc">The Fleetworks native app lists BBK in the Apps tab and the Workstation Status Apps row only after the Embedded companion reports the BBK service ready. Manual moves are traced cell by cell on the board and priced against the unit's AP; every AP spend opens a confirm card before the typed command batch is sent over private IPC. The companion's BbkService authorizes the registered workstation, serializes each session, applies the pure engine with the state's recorded RNG checkpoint, and commits the action, events, closed-turn snapshot, relations and live head in one revision-guarded transaction on the shared embedded SurrealDB. Auto pilot runs only while the existing Assistant setting is on and ready; otherwise units play manually. Auto pilot decides in two model calls from the unit's own view: a posture (advance, retreat or end turn), then one of at least three distinct planner routes for it or end turn, each falling back to the planner on its own. Each decision records, per call, what the model received (the prompt), thought (per-option scores and a short written reason) and wrote (its answer, the validated choice, source, fallback reason, latency and the steps that ran) in bbk_decision; the live side panel and the timeline show it only to that unit's side. Data, BBK, session and timeline read recorded snapshots and never compute new randomness. Distributed gateways have no Apps routes.</desc>
+<desc id="bbk-flow-desc">The native app renders BBK and confirms human AP spends below the board. Private IPC carries commands and revision-scoped progress to the registered workstation. The Embedded BBK service builds a view for the active unit. Its local policy ranks legal routes, with deterministic planner fallback. The rules engine commits actions, ghost acquisition and other causal events to the shared datastore. The right panel narrates committed actions and Data → BBK replays recorded turns.</desc>
 <defs><marker id="bbk-flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#4f5d75"/></marker></defs>
 <style>text{font-family:Geist,system-ui,sans-serif;fill:#2d3142}.label{font-size:20px;font-weight:600}.note{font-size:16px}.zone{font-size:13px;font-weight:600;letter-spacing:1px}.node{fill:#fff;stroke:#4f5d75}.accent{fill:#fff6ed;stroke:#eb6c36}.edge{fill:none;stroke:#4f5d75;stroke-width:2;marker-end:url(#bbk-flow-arrow)}.minor{fill:#4f5d75;font-size:14px}.code{font-family:'Geist Mono',ui-monospace,monospace;font-size:14px}</style>
 <rect width="1320" height="700" fill="#f5f5f5"/>
@@ -24,7 +24,7 @@
 <text x="64" y="128" class="label">Apps tab and board</text>
 <text x="64" y="158" class="note">Listed only when BBK is Ready</text>
 <text x="64" y="186" class="note">Drag traces a path, priced live in AP</text>
-<text x="64" y="214" class="note">Every AP spend opens a confirm card</text>
+<text x="64" y="214" class="note">Confirm AP spends below the board</text>
 <text x="64" y="242" class="note">End Turn sends directly</text>
 
 <rect x="488" y="96" width="380" height="164" rx="6" class="node"/>
@@ -35,14 +35,14 @@
 <text x="504" y="242" class="note">Retry by request ID is reconciled</text>
 
 <rect x="928" y="96" width="344" height="164" rx="6" class="node"/>
-<text x="944" y="128" class="label">Auto pilot gate</text>
-<text x="944" y="158" class="note">Assistant enabled and Ready</text>
-<text x="944" y="186" class="note">Otherwise units play manually</text>
-<text x="944" y="214" class="note">Posture, then a route; own view</text>
-<text x="944" y="242" class="note">Fallback: top plan + its reason</text>
+<text x="944" y="128" class="label">BBK Auto pilot</text>
+<text x="944" y="158" class="note">Local numerical policy</text>
+<text x="944" y="186" class="note">Rank full routes from own view</text>
+<text x="944" y="214" class="note">Deterministic planner fallback</text>
+<text x="944" y="242" class="note">Emit revision-scoped progress</text>
 
 <rect x="488" y="320" width="380" height="164" rx="6" class="accent"/>
-<text x="504" y="352" class="label">Pure engine (rulesets v1, v2)</text>
+<text x="504" y="352" class="label">Pure engine (rulesets V1–V3)</text>
 <text x="504" y="382" class="note">state + command + RNG checkpoint</text>
 <text x="504" y="410" class="note">→ next state + ordered causal events</text>
 <text x="504" y="438" class="note">Rejections spend no AP, draw no RNG</text>
@@ -52,7 +52,7 @@
 <text x="944" y="352" class="label">Shared embedded SurrealDB</text>
 <text x="944" y="382" class="code">bbk_session · bbk_turn · bbk_event</text>
 <text x="944" y="410" class="code">bbk_action · bbk_entity · bbk_relation</text>
-<text x="944" y="438" class="note">bbk_decision: Auto pilot in/out</text>
+<text x="944" y="438" class="note">bbk_decision · model and routes</text>
 <text x="944" y="466" class="note">One revision-guarded tx per action</text>
 
 <rect x="48" y="320" width="360" height="164" rx="6" class="node"/>
@@ -65,7 +65,7 @@
 
 <rect x="48" y="560" width="1224" height="72" rx="6" class="node"/>
 <text x="64" y="592" class="label">No distributed components</text>
-<text x="64" y="618" class="note">Distributed HTTP gateways have no Apps routes (404). Offline: manual play, history and the timeline need no network and no inference.</text>
+<text x="64" y="618" class="note">Distributed HTTP gateways have no Apps routes (404). Manual play, Auto pilot and replay work offline.</text>
 <text x="48" y="676" class="minor">Source: crates/argos-osint-core/src/bbk, storage/bbk.rs, crates/argos-osint-api/src/bbk.rs, apps/fleetworks-desktop/src/bbk*.rs</text>
 </svg>
 </main></body></html>

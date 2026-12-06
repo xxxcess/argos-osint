@@ -26,16 +26,21 @@ use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_api::inbox_qa::CancellationToken;
 use argos_osint_core::hardware;
+#[cfg(test)]
 use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::qa_worker::qa_frame_len;
+#[cfg(test)]
 use fleetworks_contracts::qa_worker::qa_plain_reason;
+#[cfg(test)]
 use fleetworks_contracts::qa_worker::QaChoiceAnswer;
+#[cfg(test)]
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use fleetworks_contracts::qa_worker::QaInferenceProfile;
+#[cfg(test)]
 use fleetworks_contracts::qa_worker::QaReasonRequest;
 use fleetworks_contracts::qa_worker::QaWorkerCommand;
 use fleetworks_contracts::qa_worker::QaWorkerEvent;
@@ -102,8 +107,10 @@ const WARM_LIMIT: Duration = Duration::from_secs(45);
 pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(25);
 /// Budget for one isolated constrained choice (one forward pass). It stays below the
 /// Inbox heartbeat timeout so a choice can never make Inbox reap a healthy worker.
+#[cfg(test)]
 pub(crate) const CHOICE_LIMIT: Duration = Duration::from_millis(1500);
 /// Backstop for one choice reason: the worker stops itself at the request's budget.
+#[cfg(test)]
 pub(crate) const REASON_LIMIT: Duration = Duration::from_millis(2500);
 const PING_LIMIT: Duration = Duration::from_secs(2);
 const UNLOAD_LIMIT: Duration = Duration::from_secs(3);
@@ -634,12 +641,13 @@ impl QaWorkerSupervisor {
         result
     }
 
-    /// Run one isolated constrained choice on the resident worker (BBK Auto pilot).
+    /// Exercise the legacy isolated choice protocol with the test worker.
     ///
     /// It shares the single admitted worker with Inbox turns but never waits for it: when
     /// an Inbox turn or warmup holds the session, the caller falls back at once. A missing
     /// or unnegotiated worker also returns an error; a failure mid-frame restarts the
     /// worker as an Inbox failure would.
+    #[cfg(test)]
     pub(crate) async fn choose(&self, request: QaChoiceRequest) -> Result<QaChoiceAnswer> {
         request.validate()?;
         let deadline = tokio::time::Instant::now() + CHOICE_LIMIT;
@@ -678,8 +686,9 @@ impl QaWorkerSupervisor {
         result
     }
 
-    /// One short reason for a validated BBK choice. Like [`Self::choose`], it never waits
+    /// One short reason for a validated legacy choice. Like [`Self::choose`], it never waits
     /// for an Inbox turn and reports a typed [`FallbackReason`] when it cannot run.
+    #[cfg(test)]
     pub(crate) async fn reason(&self, request: QaReasonRequest) -> Result<Option<String>> {
         request.validate()?;
         let deadline = tokio::time::Instant::now() + REASON_LIMIT;
@@ -904,7 +913,7 @@ impl WorkerSession {
             .env(QA_JOB_LOG_CONTEXT_ENV, "1")
             .env(QA_TWO_PASS_ENV, "1")
             .env(QA_MODEL_POSITION_BUDGETS_ENV, "1")
-            .env(QA_CHOICE_ENV, "1")
+            .env_remove(QA_CHOICE_ENV)
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -914,6 +923,8 @@ impl WorkerSession {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        #[cfg(test)]
+        command.env(QA_CHOICE_ENV, "1");
         limit_embedded_worker(&mut command);
         let mut child = command
             .spawn()
@@ -1152,6 +1163,7 @@ impl WorkerSession {
         Ok(record)
     }
 
+    #[cfg(test)]
     async fn choose(&mut self, request: &QaChoiceRequest) -> Result<QaChoiceAnswer> {
         ensure!(self.choice, "QA choice support was not negotiated");
         self.send(&QaWorkerCommand::Choose {
@@ -1186,6 +1198,7 @@ impl WorkerSession {
         })
     }
 
+    #[cfg(test)]
     async fn reason(&mut self, request: &QaReasonRequest) -> Result<Option<String>> {
         ensure!(self.choice, "QA choice support was not negotiated");
         self.send(&QaWorkerCommand::Reason {

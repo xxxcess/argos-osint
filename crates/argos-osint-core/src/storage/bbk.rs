@@ -17,6 +17,7 @@ use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionSummary;
 use fleetworks_contracts::bbk::SessionsPage;
 use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
+use fleetworks_contracts::bbk::LEGACY_AUTOPILOT_RECORD_VERSION;
 use surrealdb::types::SurrealValue;
 
 use super::jobs;
@@ -728,14 +729,17 @@ pub async fn history(
         .await?
         .check()?;
     let decisions: Vec<DecisionRow> = result.take(0)?;
-    // Another record version, or one that no longer parses, reads as "not recorded".
+    // Keep the GPT-2 decision records and skip unknown or malformed records.
     let mut decisions: Vec<(i64, AutopilotDecision)> = decisions
         .into_iter()
-        .filter(|row| row.version == i64::from(AUTOPILOT_RECORD_VERSION))
+        .filter(|row| {
+            row.version == i64::from(AUTOPILOT_RECORD_VERSION)
+                || row.version == i64::from(LEGACY_AUTOPILOT_RECORD_VERSION)
+        })
         .filter_map(|row| {
             serde_json::from_str::<AutopilotDecision>(&row.record_json)
                 .ok()
-                .filter(|record| record.v == AUTOPILOT_RECORD_VERSION)
+                .filter(|record| i64::from(record.v) == row.version)
                 .map(|record| (row.turn, record))
         })
         .collect();
@@ -947,11 +951,12 @@ mod tests {
             reason_missing: Some(FallbackReason::Busy),
             reason_ms: None,
             reason_max_tokens: None,
+            policy: None,
         }
     }
 
     #[tokio::test]
-    async fn decision_records_round_trip_with_their_turn_and_other_versions_read_as_not_recorded() {
+    async fn current_and_legacy_decisions_round_trip_and_unknown_versions_are_skipped() {
         let (_root, repo) = repo("bbk_decisions").await;
         let (state, events) = new_game();
         create(&repo, "ws-a", &meta("S1"), &state, &events)
@@ -963,6 +968,9 @@ mod tests {
         record_decision(&repo, "S1", &record).await.unwrap();
         // A retry overwrites the same row instead of adding a second one.
         record_decision(&repo, "S1", &record).await.unwrap();
+        let mut legacy = decision(before.turn, before.revision + 1, &unit);
+        legacy.v = LEGACY_AUTOPILOT_RECORD_VERSION;
+        record_decision(&repo, "S1", &legacy).await.unwrap();
         // A record from a future version is skipped, so the timeline says "not recorded".
         let mut future = decision(before.turn, before.revision + 50, &unit);
         future.v = AUTOPILOT_RECORD_VERSION + 1;
@@ -974,7 +982,7 @@ mod tests {
             .iter()
             .find(|turn| turn.turn == before.turn)
             .expect("the acting unit's closed turn");
-        assert_eq!(closed.decisions, vec![record]);
+        assert_eq!(closed.decisions, vec![record, legacy]);
     }
 
     #[tokio::test]

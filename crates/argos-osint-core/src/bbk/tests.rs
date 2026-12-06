@@ -22,6 +22,7 @@ use super::graph;
 use super::perspective;
 use super::planner;
 use super::rules::Actor;
+use super::rules::Bomb;
 use super::rules::GameState;
 use super::rules::Rng;
 use super::rules::Step;
@@ -37,7 +38,7 @@ fn rules() -> &'static Ruleset {
 }
 
 fn v2() -> &'static Ruleset {
-    Ruleset::for_version(2).expect("v2 is current")
+    Ruleset::for_version(2).expect("v2 stays available for replay")
 }
 
 fn game_v2(p1: &[UnitKind], p2: &[UnitKind]) -> GameState {
@@ -785,6 +786,41 @@ fn replay_of_recorded_commands_reproduces_the_state_hash_and_events() {
 }
 
 #[test]
+fn legacy_ghost_replays_match_v1_and_v2_canonical_hashes() {
+    // Recorded against PR #110 at ab4e4ea, before V3 introduced pending ghosts.
+    let legacy_hashes = [
+        (
+            1,
+            "4bd9a32f7544c37be59e014dad95f04a73560a1a7d4adcec9433ac0d8794a967",
+        ),
+        (
+            2,
+            "796fdce8656a90a8497a012cd6ef72457785b9e1babbc2175c6bd74ec23193fb",
+        ),
+    ];
+    for (version, hash) in legacy_hashes {
+        let (mut state, _) = GameState::new(
+            Ruleset::for_version(version).unwrap(),
+            &roster(&[Banner]),
+            &roster(&[Knight]),
+            seed_for(Team::P1),
+        );
+        place(&mut state, "P1-F1", 5, 5);
+        place(&mut state, "P2-K1", 5, 9);
+        act(&mut state, Command::FieldOn);
+        act(&mut state, Command::EndTurn);
+        mv(&mut state, 5, 8);
+        mv(&mut state, 5, 7);
+        act(&mut state, Command::EndTurn);
+        act(&mut state, Command::EndTurn);
+        let snapshot = serde_json::to_string(&state).unwrap();
+        let restored: GameState = serde_json::from_str(&snapshot).unwrap();
+        assert!(!snapshot.contains("\"pending\""));
+        assert_eq!(restored.canonical_hash(), hash, "ruleset V{version}");
+    }
+}
+
+#[test]
 fn stale_revision_and_controller_epoch_are_rejected_without_effect() {
     let state = game(&[Knight], &[Knight]);
     let stale = state.apply(
@@ -956,88 +992,149 @@ fn relations_stay_bounded_and_scope_bomb_edges_to_the_owner() {
 }
 
 #[test]
-fn decision_records_bind_the_issued_shortlist_and_reject_malformed_or_foreign_choices() {
-    use autopilot::Decision;
-    let id = Decision::id(42, 3);
-    assert_eq!(id, "D42_3");
-    let record = Decision::from_label(&id, "2");
-    assert_eq!(
-        serde_json::to_value(&record).unwrap(),
-        serde_json::json!({"v": 1, "decision": "D42_3", "choice": "C2"})
-    );
-    assert_eq!(record.plan_index(&id, 4), Some(1));
-    assert_eq!(record.plan_index("D41_3", 4), None, "stale decision");
-    assert_eq!(
-        Decision::from_label(&id, "7").plan_index(&id, 4),
-        None,
-        "out of range"
-    );
-    assert_eq!(Decision::from_label(&id, "0").plan_index(&id, 4), None);
-    let parsed = Decision::parse(r#"{"v":1,"decision":"D42_3","choice":"C4"}"#).unwrap();
-    assert_eq!(parsed.plan_index(&id, 4), Some(3));
-    for malformed in [
-        "C2",
-        r#"{"v":1,"decision":"D42_3"}"#,
-        r#"{"v":1,"decision":"D42_3","choice":"C2","extra":true}"#,
-        r#"{"v":2,"decision":"D42_3","choice":"C2"}"#,
-    ] {
-        let index = Decision::parse(malformed).and_then(|record| record.plan_index(&id, 4));
-        assert_eq!(index, None, "{malformed}");
-    }
-}
+fn numerical_candidates_and_teacher_use_only_the_actors_observation() {
+    use super::policy::Policy;
+    use super::policy::PARAMETERS;
+    use super::search;
+    use super::search::SearchConfig;
 
-#[test]
-fn autopilot_prompt_is_the_acting_units_own_view_only() {
-    let base = || {
-        let mut state = game(&[Knight, Bomber], &[Bomber]);
-        place(&mut state, "P1-K1", 5, 8);
-        place(&mut state, "P1-B1", 2, 10);
-        place(&mut state, "P2-B1", 5, 4);
-        state
-    };
-    let clean = base();
-    let mut trapped = base();
-    trapped.bombs.push(super::rules::Bomb {
+    let rules = Ruleset::current();
+    let mut clean = GameState::new(
+        rules,
+        &roster(&[Knight, Banner]),
+        &roster(&[Bomber]),
+        seed_for(Team::P1),
+    )
+    .0;
+    clean.turn = 3;
+    place(&mut clean, "P1-K1", 5, 8);
+    place(&mut clean, "P1-F1", 2, 10);
+    place(&mut clean, "P2-B1", 5, 4);
+    activate(&mut clean, "P1-K1");
+    let mut trapped = clean.clone();
+    trapped.bombs.push(Bomb {
         id: "BM9".into(),
         team: Team::P2,
         planter: "P2-B1".into(),
-        cell: Cell::new(9, 9),
-        planted_turn: 0,
-        fuse_ends_turn: 2,
+        cell: Cell::new(5, 7),
+        planted_turn: 2,
+        fuse_ends_turn: 5,
     });
-    trapped.rng = Rng::new(77);
-    let prompt_for = |state: &GameState| {
-        let belief = perspective::belief_state(state, Team::P1);
-        let plans = planner::shortlist(&belief, rules());
-        autopilot::prompt(&belief, rules(), &plans).expect("prompt fits")
-    };
-    let prompt = prompt_for(&clean);
+    trapped.next_bomb = 10;
+    trapped.rng = Rng { seed: 77, draws: 4 };
+
+    let offered = autopilot::candidates(&clean);
+    let masked = autopilot::candidates(&trapped);
     assert_eq!(
-        prompt,
-        prompt_for(&trapped),
-        "hidden state never changes the prompt"
+        offered, masked,
+        "hidden bombs and live RNG cannot change routes or features"
     );
-    assert!(!prompt.contains("9,9"), "opponent-hidden bomb stays out");
-    assert!(prompt.contains("P1-K1") && prompt.ends_with("Best plan number:"));
+    assert!(offered
+        .iter()
+        .any(|route| route.plan.commands == [Command::EndTurn]));
+    assert!(offered
+        .iter()
+        .flat_map(|route| &route.features)
+        .all(|value| (-1.0..=1.0).contains(value)));
+
+    // An identical neural score retains the deterministic plan order.
+    let equal = Policy::from_parameters(&vec![0.0; PARAMETERS]).unwrap();
+    let neural = autopilot::rank(&offered, Some(&equal));
+    assert_eq!(neural[0].index, 0);
+    assert!(neural.iter().all(|entry| entry.score == Some(0.0)));
+    let fallback = autopilot::rank(&offered, None);
+    assert_eq!(fallback[0].index, 0);
+    assert!(fallback.iter().all(|entry| entry.score.is_none()));
+
+    let config = SearchConfig {
+        rollouts: 12,
+        max_turns: 2,
+    };
+    let clean_scores = search::score_candidates(&clean, &offered, 301, config);
+    let trapped_scores = search::score_candidates(&trapped, &masked, 301, config);
+    assert_eq!(
+        clean_scores, trapped_scores,
+        "same observation and independent search seed"
+    );
+    assert_eq!(
+        clean_scores.len(),
+        offered.len(),
+        "teacher grades every route"
+    );
+    assert!(clean_scores
+        .iter()
+        .all(|score| (-1.0..=1.0).contains(score)));
+}
+
+#[test]
+fn search_teacher_prefers_a_forced_win_to_ending_the_turn() {
+    use super::search;
+    use super::search::SearchConfig;
+
+    let rules = Ruleset::current();
+    let mut state = GameState::new(
+        rules,
+        &roster(&[Knight]),
+        &roster(&[Banner]),
+        seed_for(Team::P1),
+    )
+    .0;
+    place(&mut state, "P1-K1", 5, 5);
+    place(&mut state, "P2-F1", 6, 5);
+    unit_mut(&mut state, "P2-F1").health = 1;
+    let routes = autopilot::candidates(&state);
+    let scores = search::score_candidates(
+        &state,
+        &routes,
+        117,
+        SearchConfig {
+            rollouts: 20,
+            max_turns: 1,
+        },
+    );
+    let win = routes
+        .iter()
+        .position(|route| route.evidence.enemy_deaths == 1)
+        .expect("one attack is a legal immediate win");
+    let idle = routes
+        .iter()
+        .position(|route| route.plan.commands == [Command::EndTurn])
+        .expect("End Turn is offered even when the active unit could win");
+    assert_eq!(scores[win], 1.0);
+    assert!(scores[win] > scores[idle]);
+}
+
+#[test]
+fn numerical_candidates_keep_sacrifices_that_enable_an_allied_banner() {
+    let rules = Ruleset::current();
+    let mut state = GameState::new(
+        rules,
+        &roster(&[Bomber, Knight, Banner]),
+        &roster(&[Knight]),
+        seed_for(Team::P1),
+    )
+    .0;
+    place(&mut state, "P1-B1", 5, 5);
+    place(&mut state, "P1-K1", 5, 7);
+    place(&mut state, "P1-F1", 4, 7);
+    place(&mut state, "P2-K1", 6, 7);
+    unit_mut(&mut state, "P1-K1").health = 1;
+    unit_mut(&mut state, "P1-F1").field_active = true;
+    activate(&mut state, "P1-B1");
+    let offered = autopilot::candidates(&state);
     assert!(
-        !prompt.contains("P1-B1"),
-        "other units appear only by role, never their plans"
+        offered.iter().any(|candidate| {
+            candidate.evidence.ally_deaths == 1
+                && candidate.evidence.allied_ghosts == 1
+                && candidate.evidence.enemy_damage > 0
+        }),
+        "a legal bomber sacrifice that scales the Banner remains scoreable"
     );
-    // Another unit of the same team gets its own prompt.
-    let mut bomber = clean.clone();
-    activate(&mut bomber, "P1-B1");
-    let belief = perspective::belief_state(&bomber, Team::P1);
-    let plans = planner::shortlist(&belief, rules());
-    let other = autopilot::prompt(&belief, rules(), &plans).unwrap();
-    assert!(other.contains("P1-B1") && !other.contains("for P1-K1"));
-    assert_eq!(autopilot::labels(&plans).len(), plans.len());
-    assert!(prompt.len() <= autopilot::MAX_PROMPT_BYTES);
 }
 
 #[test]
 fn ruleset_v2_caps_knight_attacks_at_two_per_own_turn_and_resets_next_turn() {
-    assert_eq!(Ruleset::current().version, 2);
-    assert_eq!(Ruleset::current().knight_max_attacks, 2);
+    assert_eq!(v2().knight_max_attacks, 2);
     let mut state = game_v2(&[Knight], &[Banner]);
     assert_eq!(state.ruleset, 2);
     place(&mut state, "P1-K1", 5, 5);
@@ -1314,6 +1411,265 @@ fn v2_frighten_chance_is_forty_percent_and_field_off_is_free() {
 }
 
 #[test]
+fn v3_banners_start_with_one_ghost_and_frighten_only_below_twenty_five() {
+    let rules = Ruleset::current();
+    assert_eq!(rules.version, 3);
+    assert_eq!(rules.ghost_damage, 1);
+    assert_eq!(rules.field_on_cost, 3);
+    assert_eq!(rules.field_off_cost, 0);
+    assert_eq!(rules.field_radius, 2);
+    for (roll, expected) in [(24, true), (25, false)] {
+        let mut state = GameState::new(rules, &roster(&[Banner]), &roster(&[Knight]), 0).0;
+        place(&mut state, "P1-F1", 5, 9);
+        place(&mut state, "P2-K1", 5, 7);
+        activate(&mut state, "P1-F1");
+        act(&mut state, Command::FieldOn);
+        let ghosts = &unit(&state, "P1-F1").ghosts;
+        assert_eq!(ghosts.len(), 1);
+        assert!(ghosts[0].ready && !ghosts[0].pending);
+        state.rng = (0..10_000)
+            .map(Rng::new)
+            .find(|rng| rng.peek_percent() == roll)
+            .expect("a seed for each boundary roll");
+        let ended = act(&mut state, Command::EndTurn);
+        assert_eq!(
+            count(&ended.events, |kind| matches!(
+                kind,
+                EventKind::FrightenRoll { roll: observed, success, .. }
+                    if *observed == roll && *success == expected
+            )),
+            1,
+        );
+        assert_eq!(unit(&state, "P2-K1").health, rules.start_health - 1);
+        assert_eq!(unit(&state, "P2-K1").fright_active, expected);
+    }
+}
+
+#[test]
+fn v3_overlapping_fields_award_each_simultaneous_defeat_to_surviving_banners() {
+    let rules = Ruleset::current();
+    let (mut state, _) = GameState::new(
+        rules,
+        &roster(&[Bomber, Banner, Banner]),
+        &roster(&[Knight, Banner, Banner]),
+        seed_for(Team::P1),
+    );
+    place(&mut state, "P1-B1", 4, 5);
+    place(&mut state, "P1-F1", 5, 4);
+    place(&mut state, "P1-F2", 5, 6);
+    place(&mut state, "P2-F1", 6, 5);
+    place(&mut state, "P2-F2", 13, 13);
+    place(&mut state, "P2-K1", 5, 5);
+    for banner in ["P1-F1", "P1-F2", "P2-F1", "P2-F2"] {
+        unit_mut(&mut state, banner).field_active = true;
+    }
+    for defeated in ["P1-F1", "P2-K1"] {
+        unit_mut(&mut state, defeated).health = 1;
+    }
+    let meta = perspective::SessionMeta::default();
+    let mut frame = perspective::project(&state, Team::P2, &meta, AutopilotAvailability::default());
+    let throw = act(
+        &mut state,
+        Command::ThrowBomb {
+            cell: Cell::new(5, 5),
+        },
+    );
+    let last_defeat = throw
+        .events
+        .iter()
+        .rfind(|event| matches!(event.kind, EventKind::UnitDefeated { .. }))
+        .expect("both targets were defeated");
+    let awards: Vec<_> = throw
+        .events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::GhostAcquired {
+                banner,
+                defeated,
+                ghost,
+                count,
+            } => {
+                assert!(event.seq > last_defeat.seq);
+                assert!(throw.events.iter().any(|cause| {
+                    Some(cause.seq) == event.parent
+                        && matches!(&cause.kind, EventKind::UnitDefeated { unit } if unit == defeated)
+                }));
+                Some((banner.as_str(), defeated.as_str(), *ghost, *count))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        awards,
+        [
+            ("P1-F2", "P1-F1", 1, 2),
+            ("P2-F1", "P1-F1", 1, 2),
+            ("P1-F2", "P2-K1", 2, 3),
+            ("P2-F1", "P2-K1", 2, 3),
+        ]
+    );
+    assert_eq!(unit(&state, "P1-F1").ghosts.len(), 1);
+    assert_eq!(unit(&state, "P2-F2").ghosts.len(), 1);
+
+    for event in &throw.events {
+        frame.apply_recorded(&event.kind);
+    }
+    let projected = perspective::project(&state, Team::P2, &meta, AutopilotAvailability::default());
+    for banner in ["P1-F2", "P2-F1"] {
+        let field = frame.unit(banner).unwrap().field.as_ref().unwrap();
+        assert_eq!(Some(field), projected.unit(banner).unwrap().field.as_ref());
+        assert!(field.ghosts[1..]
+            .iter()
+            .all(|ghost| ghost.pending && !ghost.ready));
+    }
+    let relations = graph::relations(&state, rules);
+    assert!(relations.iter().any(|edge| {
+        edge.kind == "controls_ghost"
+            && edge.from == "P1-F2"
+            && edge.to == "P1-F2/ghost2"
+            && edge.props["pending"] == true
+    }));
+    assert!(relations.iter().any(|edge| {
+        edge.kind == "inside_field"
+            && edge.from == "P1-B1"
+            && edge.to == "P1-F2/field"
+            && edge.props["enemy"] == false
+    }));
+    assert!(graph::entities(&state)
+        .iter()
+        .any(|entity| entity.id == "P2-F1/ghost2"));
+    assert_eq!(
+        serde_json::from_value::<GameState>(serde_json::to_value(&state).unwrap()).unwrap(),
+        state,
+        "acquired and pending ghosts survive canonical persistence",
+    );
+}
+
+#[test]
+fn v3_acquired_ghosts_cannot_chain_attacks_and_activate_on_their_owners_next_turn() {
+    let (mut state, _) = GameState::new(
+        Ruleset::current(),
+        &roster(&[Banner]),
+        &roster(&[Knight, Knight]),
+        seed_for(Team::P1),
+    );
+    place(&mut state, "P1-F1", 5, 5);
+    place(&mut state, "P2-K1", 5, 6);
+    place(&mut state, "P2-K2", 5, 7);
+    unit_mut(&mut state, "P2-K1").health = 1;
+    act(&mut state, Command::FieldOn);
+    let meta = perspective::SessionMeta::default();
+    let mut frame = perspective::project(&state, Team::P1, &meta, AutopilotAvailability::default());
+
+    let ended = act(&mut state, Command::EndTurn);
+    assert_eq!(
+        count(&ended.events, |kind| matches!(
+            kind,
+            EventKind::GhostAttack { .. }
+        )),
+        1
+    );
+    assert_eq!(
+        count(&ended.events, |kind| matches!(
+            kind,
+            EventKind::GhostAcquired { .. }
+        )),
+        1
+    );
+    assert_eq!(unit(&state, "P2-K2").health, 5);
+    assert!(unit(&state, "P1-F1").ghosts[1].pending);
+    for event in &ended.events {
+        frame.apply_recorded(&event.kind);
+    }
+    assert!(frame.unit("P1-F1").unwrap().field.as_ref().unwrap().ghosts[1].pending);
+
+    mv(&mut state, 5, 8);
+    assert_eq!(
+        count(&mv(&mut state, 5, 7).events, |kind| matches!(
+            kind,
+            EventKind::GhostAttack { ghost: 0, .. }
+        )),
+        1
+    );
+    mv(&mut state, 5, 8);
+    assert_eq!(
+        count(&mv(&mut state, 5, 7).events, |kind| matches!(
+            kind,
+            EventKind::GhostAttack { .. }
+        )),
+        0
+    );
+    let opponent_ended = act(&mut state, Command::EndTurn);
+    for event in &opponent_ended.events {
+        frame.apply_recorded(&event.kind);
+    }
+    assert!(unit(&state, "P1-F1")
+        .ghosts
+        .iter()
+        .all(|ghost| ghost.ready && !ghost.pending));
+    assert!(frame
+        .unit("P1-F1")
+        .unwrap()
+        .field
+        .as_ref()
+        .unwrap()
+        .ghosts
+        .iter()
+        .all(|ghost| ghost.ready && !ghost.pending));
+
+    act(&mut state, Command::FieldOff);
+    assert_eq!(unit(&state, "P1-F1").ghosts.len(), 2);
+    act(&mut state, Command::FieldOn);
+    let attacks = act(&mut state, Command::EndTurn);
+    assert_eq!(
+        count(&attacks.events, |kind| matches!(
+            kind,
+            EventKind::GhostAttack { .. }
+        )),
+        2
+    );
+}
+
+#[test]
+fn v3_banners_killed_by_a_simultaneous_fuse_cannot_gain_earlier_defeats() {
+    let (mut state, _) = GameState::new(
+        Ruleset::current(),
+        &roster(&[Knight, Banner, Bomber]),
+        &roster(&[Knight, Banner]),
+        seed_for(Team::P1),
+    );
+    place(&mut state, "P1-K1", 9, 9);
+    place(&mut state, "P1-F1", 5, 4);
+    place(&mut state, "P2-K1", 5, 6);
+    place(&mut state, "P2-F1", 6, 5);
+    unit_mut(&mut state, "P1-F1").field_active = true;
+    unit_mut(&mut state, "P2-F1").field_active = true;
+    for (index, target) in ["P2-K1", "P1-F1"].into_iter().enumerate() {
+        unit_mut(&mut state, target).health = 1;
+        let cell = unit(&state, target).cell;
+        state.bombs.push(Bomb {
+            id: format!("BM{index}"),
+            team: Team::P1,
+            planter: "P1-B1".into(),
+            cell,
+            planted_turn: 1,
+            fuse_ends_turn: state.turn,
+        });
+    }
+
+    let step = act(&mut state, Command::EndTurn);
+    assert_eq!(
+        count(&step.events, |kind| matches!(
+            kind,
+            EventKind::GhostAcquired { .. }
+        )),
+        2
+    );
+    assert_eq!(unit(&state, "P1-F1").ghosts.len(), 1);
+    assert_eq!(unit(&state, "P2-F1").ghosts.len(), 3);
+}
+
+#[test]
 fn v2_only_the_first_players_first_unit_starts_with_reduced_ap() {
     assert_eq!(v2().first_turn_ap, 3);
     for first in Team::BOTH {
@@ -1486,16 +1842,6 @@ fn each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate
                 "a full turn"
             );
         }
-        let prompt = autopilot::route_prompt(&belief, v2(), posture, &set.routes, None)
-            .expect("prompt fits");
-        assert!(prompt.contains("0. End turn") && prompt.ends_with("Best route number:"));
-        assert!(prompt.contains(&format!("{}1: ", posture.route_prefix())));
-        let labels = autopilot::route_labels(&set.routes);
-        assert_eq!(
-            labels.last().map(String::as_str),
-            Some(autopilot::END_TURN_LABEL)
-        );
-        assert_eq!(labels.len(), set.routes.len() + 1);
     }
     let retreat = planner::routes(&belief, v2(), Posture::Retreat);
     let enemy = unit(&belief, "P2-K1").cell;
@@ -1505,12 +1851,6 @@ fn each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate
             "a retreat never ends closer to the enemy"
         );
     }
-    let posture = autopilot::posture_prompt(&belief, v2()).expect("prompt fits");
-    assert!(
-        !posture.contains("Plans:") && !posture.contains("Routes:"),
-        "no move list"
-    );
-    assert!(posture.contains("- end: end the turn now") && posture.ends_with("Posture:"));
     let again = planner::best_posture(&belief, v2());
     assert_eq!(
         again.0,
@@ -1537,14 +1877,6 @@ fn boxed_in_units_get_fewer_routes_and_the_reason() {
             note.starts_with("no ") || note.starts_with("only "),
             "{note}"
         );
-        let prompt =
-            autopilot::route_prompt(&belief, v2(), posture, &set.routes, Some(note.as_str()))
-                .expect("prompt fits");
-        assert!(
-            prompt.contains(&format!("Note: {note}.")),
-            "the model is told why"
-        );
-        assert!(prompt.contains("0. End turn"), "END_TURN is always offered");
     }
     let (posture, ..) = planner::best_posture(&belief, v2());
     assert_eq!(

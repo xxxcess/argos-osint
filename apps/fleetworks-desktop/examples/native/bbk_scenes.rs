@@ -58,6 +58,31 @@ pub fn autopilot_io(state: &mut State) {
 pub fn autopilot_io_route(state: &mut State) {
     seed(state, "autopilot-io-route");
 }
+
+pub fn autopilot_execute(state: &mut State) {
+    seed(state, "autopilot-execute");
+}
+pub fn autopilot_published(state: &mut State) {
+    seed(state, "autopilot-published");
+}
+pub fn autopilot_fallback(state: &mut State) {
+    seed(state, "autopilot-fallback");
+}
+pub fn autopilot_opponent(state: &mut State) {
+    seed(state, "autopilot-opponent");
+}
+pub fn autopilot_expanded(state: &mut State) {
+    seed(state, "autopilot-expanded");
+}
+pub fn turn_transition(state: &mut State) {
+    seed(state, "turn-transition");
+}
+pub fn ghost_acquired(state: &mut State) {
+    seed(state, "ghost-acquired");
+}
+pub fn finished(state: &mut State) {
+    seed(state, "finished");
+}
 pub fn autopilot_io_timeline(state: &mut State) {
     seed(state, "autopilot-io-timeline");
 }

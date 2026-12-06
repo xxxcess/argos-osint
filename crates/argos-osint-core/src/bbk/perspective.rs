@@ -63,6 +63,7 @@ fn unit_view(unit: &Unit, radius: u8) -> UnitView {
                 .map(|ghost| GhostView {
                     slot: ghost.slot,
                     ready: ghost.ready,
+                    pending: ghost.pending,
                 })
                 .collect(),
         }),

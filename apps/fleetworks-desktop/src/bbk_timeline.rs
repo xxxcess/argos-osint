@@ -9,6 +9,7 @@ use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::Outcome;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionSummary;
+use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::Team;
 use rune::Cx;
 use rune::El;
@@ -18,6 +19,8 @@ use rune_kit::SegmentedControl;
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::State;
+use crate::bbk_narration;
+use crate::bbk_narration::DetailScope;
 use crate::bbk_views;
 use crate::icons;
 use crate::material;
@@ -116,6 +119,14 @@ pub(crate) fn event_text(kind: &EventKind) -> String {
             target,
             ..
         } => format!("{banner} ghost {} hits {target}", ghost + 1),
+        EventKind::GhostAcquired {
+            banner,
+            defeated,
+            count,
+            ..
+        } => {
+            format!("{banner} +1 ghost after {defeated} falls · {count} total")
+        }
         EventKind::Damage {
             target,
             shield_loss,
@@ -156,6 +167,49 @@ pub(crate) fn event_text(kind: &EventKind) -> String {
     }
 }
 
+pub(crate) fn event_caption(kind: &EventKind, view: &SessionView, kit: &Kit) -> El {
+    let (icon, unit, tone) = match kind {
+        EventKind::Moved { unit, .. } => (&icons::ROUTE, Some(unit), StatusTone::Accent),
+        EventKind::Action { unit, .. } => (&icons::BOLT, Some(unit), StatusTone::Accent),
+        EventKind::BombPlanted { unit, .. } => (&icons::BOMB, Some(unit), StatusTone::Warn),
+        EventKind::Explosion { .. } => (&icons::BOMB, None, StatusTone::Err),
+        EventKind::GhostAttack { banner, .. } => (&icons::GHOST, Some(banner), StatusTone::Violet),
+        EventKind::GhostAcquired { banner, .. } => {
+            (&icons::GHOST_PLUS, Some(banner), StatusTone::Ok)
+        }
+        EventKind::Damage { target, .. } => (&icons::HEART, Some(target), StatusTone::Err),
+        EventKind::FrightenRoll { target, .. } => (&icons::ALERT, Some(target), StatusTone::Warn),
+        EventKind::FieldChanged { unit, active } => (
+            if *active {
+                &icons::FIELD_ACTIVE
+            } else {
+                &icons::FIELD
+            },
+            Some(unit),
+            StatusTone::Violet,
+        ),
+        EventKind::ShieldRecovered { unit, .. } => {
+            (&icons::SHIELD_CHECK, Some(unit), StatusTone::Info)
+        }
+        EventKind::UnitDefeated { unit } => (&icons::SKULL, Some(unit), StatusTone::Err),
+        EventKind::FrightExpired { unit }
+        | EventKind::TurnEnded { unit }
+        | EventKind::TurnStarted { unit, .. } => (&icons::CHECK, Some(unit), StatusTone::Ok),
+        _ => (&icons::JOBS, None, StatusTone::Neutral),
+    };
+    rune::row()
+        .center_y()
+        .gap(5.0)
+        .w_full()
+        .min_w(0.0)
+        .child(rune::icon(icon, 13.0).color(tone.fg()).a11y_hidden())
+        .children(
+            unit.and_then(|id| view.unit(id))
+                .map(|unit| bbk_views::class_avatar(unit.kind, unit.team, 19.0, false)),
+        )
+        .child(quiet(event_text(kind), kit).min_w(0.0).wrap())
+}
+
 fn source_text(source: DecisionSource) -> &'static str {
     match source {
         DecisionSource::Manual => "Manual",
@@ -172,10 +226,14 @@ fn is_autopilot(source: DecisionSource) -> bool {
 /// An expandable input/output row for one recorded Auto pilot decision.
 fn decision_row(
     decision: &AutopilotDecision,
+    scope: &DetailScope<'_>,
     expanded: Option<u64>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
+    if decision.policy.is_some() && !decision.hidden {
+        return scope.policy(decision);
+    }
     let revision = decision.revision;
     let open = expanded == Some(revision);
     let key = format!("bbk-decision-{revision}");
@@ -394,12 +452,16 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"));
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
-    let size = ((width.min(height - 200.0) - 40.0) / 14.0).clamp(22.0, 34.0);
+    let size = ((width.min(height - 140.0) - 40.0) / 14.0).clamp(15.0, 34.0);
     let frame = timeline.frame().unwrap_or_else(|| turn.end.clone());
+    let scope = DetailScope::timeline(state, &frame, turn.turn, preferences, kit);
     let board = bbk_views::board(
         "bbk-replay-board",
         &frame,
-        bbk_views::Overlay::default(),
+        bbk_views::Overlay {
+            reduced_motion: preferences.reduced_motion,
+            ..bbk_views::Overlay::default()
+        },
         size,
         kit,
     );
@@ -514,10 +576,24 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     kit.c.layer_01
                 })
                 .child(
-                    rune::text(record.turn.to_string())
-                        .font(kit.ty.small)
-                        .color(kit.c.text_base)
-                        .a11y_hidden(),
+                    rune::row()
+                        .gap(4.0)
+                        .center_y()
+                        .children(
+                            record
+                                .unit
+                                .as_deref()
+                                .and_then(|id| record.end.unit(id))
+                                .map(|unit| {
+                                    bbk_views::class_avatar(unit.kind, unit.team, 17.0, selected)
+                                }),
+                        )
+                        .child(
+                            rune::text(record.turn.to_string())
+                                .font(kit.ty.small)
+                                .color(kit.c.text_base)
+                                .a11y_hidden(),
+                        ),
                 )
                 .on_press(move |state: &mut State| {
                     if let Some(timeline) = state.bbk.timeline.as_mut() {
@@ -548,28 +624,34 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             }
         }
         log = log.child(
-            rune::text(event_text(&event.kind))
-                .key(format!("bbk-event-{}", event.seq))
+            scope
+                .event(&format!("bbk-event-{}", event.seq), event)
                 .pl(indent)
-                .font(if selected {
-                    kit.ty.small_medium
+                .fill(if selected {
+                    StatusTone::Accent.bg()
                 } else {
-                    kit.ty.small
-                })
-                .color(if selected {
-                    StatusTone::Accent.fg()
-                } else {
-                    kit.c.text_muted
-                })
-                .wrap(),
+                    rune::Color::TRANSPARENT
+                }),
         );
         // Decisions issued before this action that have no row yet.
         for decision in caused {
-            log = log.child(decision_row(decision, timeline.expanded, preferences, kit));
+            log = log.child(decision_row(
+                decision,
+                &scope,
+                timeline.expanded,
+                preferences,
+                kit,
+            ));
         }
     }
     for decision in decisions {
-        log = log.child(decision_row(decision, timeline.expanded, preferences, kit));
+        log = log.child(decision_row(
+            decision,
+            &scope,
+            timeline.expanded,
+            preferences,
+            kit,
+        ));
     }
     if is_autopilot(turn.source) && turn.autopilot.is_empty() && turn.turn > 0 {
         log = log.child(
@@ -586,7 +668,18 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .key("bbk-timeline-end"),
         );
     }
-    body.child(
+    body.children(
+        turn.unit
+            .as_deref()
+            .and_then(|unit| frame.unit(unit))
+            .map(|unit| {
+                material::glass_panel(
+                    bbk_narration::profile(&scope, unit, frame.autopilot.available).padding(6.0),
+                    preferences,
+                )
+            }),
+    )
+    .child(
         rune::text(label)
             .key("bbk-timeline-label")
             .role("status")

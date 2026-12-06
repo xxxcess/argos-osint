@@ -3,9 +3,11 @@
 //! See `storage_contracts.rs` for the mode and environment contract.
 #![allow(dead_code)]
 
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -98,7 +100,9 @@ impl Server {
             version.starts_with(PINNED_VERSION),
             "expected SurrealDB {PINNED_VERSION}, got {version:?}"
         );
-        let password = format!("argos-test-{}-{}", std::process::id(), nanos());
+        static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let password = format!("argos-test-{}-{}-{sequence}", std::process::id(), nanos());
         let mut server = Server {
             embedded: false,
             client: Mutex::new(None),
@@ -141,20 +145,14 @@ impl Server {
             command.env(key, value);
         }
         let mut child = command.spawn().expect("spawn surreal");
-        // Ready means *our* child logged that it is listening. A bare TCP
-        // probe is not enough: `free_port` releases its port before the
-        // server binds it, so a parallel test can take the same port, our
-        // server then exits with "Address already in use", and the probe
-        // connects to the other test's server, which goes away when that
-        // test ends ("Connection refused" mid-test).
+        // SurrealDB logs its startup before binding the socket. A parallel
+        // fixture can take the released port and answer a health probe before
+        // our child logs the bind error. Require our own fixture credentials.
         let ready = format!("Started web server on 127.0.0.1:{}", self.port);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let exited = child.try_wait().expect("wait");
             let log = self.log();
-            // SurrealDB logs the ready line before its bind can fail, so a
-            // lost race can show the ready line and then "Address already in
-            // use" while the probe reaches another test's server.
             let lost_race = log.contains("Address already in use");
             if exited.is_some() || lost_race {
                 let _ = child.kill();
@@ -168,11 +166,8 @@ impl Server {
                 self.port = free_port();
                 return self.launch();
             }
-            if log.contains(&ready) && health_ok(self.port) {
-                // The bind error can land after the probe: re-check once.
-                if child.try_wait().expect("wait").is_none()
-                    && !self.log().contains("Address already in use")
-                {
+            if log.contains(&ready) && accepts_fixture_credentials(self.port, &self.password) {
+                if child.try_wait().expect("wait").is_none() {
                     break;
                 }
                 continue;
@@ -312,22 +307,31 @@ pub fn terminate(child: &Child) {
 #[cfg(not(unix))]
 pub fn terminate(_child: &Child) {}
 
-/// Readiness: our server answers `GET /health` with 200, which SurrealDB
-/// only does once the datastore (and with it the root user created from
-/// SURREAL_USER/SURREAL_PASS) is ready. A bare TCP accept is not enough.
-fn health_ok(port: u16) -> bool {
+/// Check readiness and identify this fixture through its loopback root sign-in.
+pub(super) fn accepts_fixture_credentials(port: u16, password: &str) -> bool {
     use std::io::{Read, Write};
-    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+
+    let timeout = Duration::from_secs(2);
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
         return false;
     };
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-    if s.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
     {
         return false;
     }
-    let mut buf = [0u8; 16];
-    matches!(s.read(&mut buf), Ok(n) if n >= 12 && &buf[9..12] == b"200")
+    let body = serde_json::json!({"user": "root", "pass": password}).to_string();
+    let request = format!(
+        "POST /signin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut status = [0u8; 13];
+    stream.read_exact(&mut status).is_ok() && status == *b"HTTP/1.1 200 "
 }
 
 pub fn embedded_compiled() -> bool {

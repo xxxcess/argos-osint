@@ -38,7 +38,10 @@ FAILED = {"failed", "cancelled"}
 LOG_TAIL_LINES = 400
 LOG_SIGNAL_LINES = 100
 LOG_LINE_CHARS = 2000
-LOG_PAGES = 200
+LOG_PAGES = 12
+LOG_PAGE_BYTES = 512 * 1024
+LOG_EXCERPT_BYTES = 64 * 1024
+LOG_READ_SECONDS = 15
 LOG_SIGNAL = re.compile(r"^test .+ FAILED$|panicked at|^test result:|^error(\[|:)|^failures:$")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -86,7 +89,7 @@ def render_workflow(source, sha, pair, phase, *, pack_run_id, pack_run_attempt, 
     )
 
 
-def depot_request(method, token, **fields):
+def depot_request(method, token, *, max_response_bytes=None, **fields):
     request = Request(
         f"{API}/{method}",
         data=json.dumps(fields).encode(),
@@ -101,7 +104,14 @@ def depot_request(method, token, **fields):
     for attempt in range(attempts):
         try:
             with urlopen(request, timeout=30) as response:
-                return json.load(response)
+                if max_response_bytes is None:
+                    return json.load(response)
+                if response.geturl() != request.full_url:
+                    raise RuntimeError("Depot redirected the bounded diagnostic request")
+                body = response.read(max_response_bytes + 1)
+                if len(body) > max_response_bytes:
+                    raise RuntimeError("Depot diagnostic response exceeds its byte limit")
+                return json.loads(body)
         except HTTPError as error:
             status = error.code
             if status not in {429, 500, 502, 503, 504} or attempt == attempts - 1:
@@ -115,10 +125,11 @@ def depot_request(method, token, **fields):
 def clean_log_line(body, token):
     """Return one printable log line with ANSI codes, control bytes and credentials removed."""
     line = ANSI.sub("", body).replace("\r", "")
-    line = "".join(char for char in line if char == "\t" or char >= " ")
+    line = "".join(char for char in line if char == "\t" or char.isprintable())
     if token:
         line = line.replace(token, "***")
-    line = re.sub(r"(?i)(authorization:?\s+)(bearer\s+)?\S+", r"\1***", line)
+    line = re.sub(r"(?i)(\bauthorization:[ \t]*).*", r"\1***", line)
+    line = re.sub(r"(?i)(\bauthorization[ \t]+)(bearer[ \t]+)?\S+", r"\1***", line)
     return re.sub(r"(?i)bearer\s+\S+", "bearer ***", line)[:LOG_LINE_CHARS]
 
 
@@ -130,56 +141,63 @@ def failure_excerpt(lines, tail=LOG_TAIL_LINES, signals=LOG_SIGNAL_LINES):
 
 
 def attempt_logs(token, attempt_id):
-    """Page through one attempt's logs; return its cleaned lines, at most LOG_PAGES pages."""
+    """Collect a bounded window of cleaned log lines for one verified attempt."""
     lines, page = [], ""
     for _ in range(LOG_PAGES):
-        response = depot_request("GetJobAttemptLogs", token, attemptId=attempt_id, pageToken=page)
+        response = depot_request("GetJobAttemptLogs", token, max_response_bytes=LOG_PAGE_BYTES,
+                                 attemptId=attempt_id, pageToken=page)
         lines.extend(clean_log_line(item.get("body", ""), token) for item in response.get("lines", []))
         page = response.get("nextPageToken", "")
         if not page:
-            break
-    return lines
+            return lines, False
+    return lines, True
 
 
-def failed_attempts(status):
-    """Latest attempt of each job that did not succeed; every job's latest if none is marked failed."""
-    latest = [
-        (job.get("jobDisplayName") or job.get("jobKey") or job["jobId"], max(job["attempts"], key=lambda item: item["attempt"]))
-        for workflow in status.get("workflows", []) for job in workflow.get("jobs", []) if job.get("attempts")
-    ]
-    failed = [item for item in latest if item[1].get("status") in FAILED]
-    return failed or latest
+def log_read_timeout(_signum, _frame):
+    # A socket timeout bounds individual operations, including retries.
+    # The broker's process-wide alarm bounds the entire diagnostic read.
+    raise RuntimeError("Depot diagnostic read timed out")
 
 
-def render_failure(name, attempt, lines):
-    found, end = failure_excerpt(lines)
-    text = [f"Depot job {name} (attempt {attempt['attempt']}, {attempt.get('status', 'unknown')}): {len(lines)} log lines"]
-    if found:
-        text += ["", "Test failure lines:", *found]
-    return text + ["", f"Last {len(end)} lines:", *end]
-
-
-def report_failure(token, run_id, directory, summary_path=None):
-    """Print the failing Depot job logs in the GitHub log and summary, and save them to a file.
-
-    Best effort: a missing log permission or API error becomes a warning, so the caller's
-    own failure message still ends the step.
-    """
+def report_attempt_failure(token, attempt_id, job_key, directory, summary_path=None):
+    """Publish a bounded excerpt for the broker's verified failed attempt."""
     try:
-        sections = []
-        for name, attempt in failed_attempts(depot_request("GetRunStatus", token, runId=run_id)):
-            sections += render_failure(name, attempt, attempt_logs(token, attempt["attemptId"])) + [""]
-    except (RuntimeError, KeyError, TypeError, ValueError) as error:
-        print(f"::warning::Unable to fetch Depot failure logs: {error}", flush=True)
-        return
+        previous = signal.signal(signal.SIGALRM, log_read_timeout)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, LOG_READ_SECONDS)
+            lines, page_limit_reached = attempt_logs(token, attempt_id)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+    except (RuntimeError, OSError, AttributeError, KeyError, TypeError, ValueError) as error:
+        status = re.fullmatch(r"Depot GetJobAttemptLogs returned HTTP ([1-5][0-9]{2})", str(error))
+        reason = f"Depot returned HTTP {status[1]}" if status else "diagnostic read failed or exceeded its bounds"
+        print(f"::warning::Unable to fetch Depot failure logs: {reason}", flush=True)
+        return False
+
+    found, end = failure_excerpt(lines)
+    heading = f"Depot job {job_key} (attempt 1): {len(lines)} log lines read"
+    sections = [heading]
+    if found:
+        sections += ["", "Test failure lines:", *found]
+    sections += ["", f"Last {len(end)} collected lines:", *end]
+    if page_limit_reached:
+        sections += ["", "Log collection stopped at its page limit."]
+    excerpt = "\n".join(sections) + "\n"
+    data = excerpt.encode("utf-8")
+    if len(data) > LOG_EXCERPT_BYTES:
+        notice = b"\nLog excerpt shortened to its size limit.\n"
+        excerpt = data[:LOG_EXCERPT_BYTES - len(notice)].decode("utf-8", "ignore") + notice.decode("ascii")
+
     # Log text is untrusted: stop workflow commands while printing it.
     stop = secrets.token_hex(16)
-    print(f"::stop-commands::{stop}\n::group::Depot failure log\n" + "\n".join(sections) + f"\n::endgroup::\n::{stop}::", flush=True)
-    (Path(directory) / "depot-failure.log").write_text("\n".join(sections), encoding="utf-8")
+    print(f"::group::Depot failure log\n::stop-commands::{stop}\n{excerpt}::{stop}::\n::endgroup::", flush=True)
+    (Path(directory) / "depot-failure.log").write_text(excerpt, encoding="utf-8")
     if summary_path:
-        fence = "`" * (max((len(run) for line in sections for run in re.findall("`+", line)), default=0) + 3)
+        fence = "`" * (max((len(run) for run in re.findall("`+", excerpt)), default=0) + 3)
         with Path(summary_path).open("a", encoding="utf-8") as summary:
-            print(f"### Depot failure log\n\n{fence}text\n" + "\n".join(sections) + f"\n{fence}", file=summary)
+            print(f"### Depot failure log\n\n{fence}text\n{excerpt}{fence}", file=summary)
+    return True
 
 
 def wait_for_run(token, run_id):

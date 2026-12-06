@@ -2,16 +2,20 @@
 
 import ast
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.request
 from email.message import Message
 from io import BytesIO, StringIO
 from pathlib import Path
 from textwrap import dedent
+from types import ModuleType
 from unittest.mock import patch
 from urllib.response import addinfourl
 
@@ -261,8 +265,9 @@ class DepotReviewAuthenticationTests(unittest.TestCase):
         expected = ("depot-run", repository, HEAD, REF, "review-org")
         self.assertTrue(matches_review_run(run, *expected))
         self.assertTrue(matches_review_run(dict(run, ref=REF), *expected))
-        for field, value in (("status", "failed"), ("runId", "other-run"), ("orgId", "other-org"),
-                             ("repo", "owner/other"), ("sha", "b" * 40), ("ref", "refs/heads/other"),
+        self.assertTrue(matches_review_run(dict(run, status="failed"), *expected))
+        for field, value in (("runId", "other-run"), ("orgId", "other-org"), ("repo", "owner/other"),
+                             ("sha", "b" * 40), ("ref", "refs/heads/other"),
                              ("trigger", "push")):
             with self.subTest(field=field):
                 self.assertFalse(matches_review_run(dict(run, **{field: value}), *expected))
@@ -335,14 +340,9 @@ class DepotFailureLogTests(unittest.TestCase):
         calls = []
 
         def request(method, token, **fields):
+            self.assertEqual(method, "GetJobAttemptLogs")
+            self.assertEqual(fields["max_response_bytes"], depot_native_ci.LOG_PAGE_BYTES)
             calls.append((method, fields))
-            if method == "GetRunStatus":
-                return {"workflows": [{"jobs": [
-                    {"jobId": "ok", "jobKey": "setup", "attempts": [{"attemptId": "a0", "attempt": 1, "status": "finished"}]},
-                    {"jobId": "j", "jobKey": "test", "jobDisplayName": "Native tests", "attempts": [
-                        {"attemptId": "old", "attempt": 1, "status": "failed"},
-                        {"attemptId": "a1", "attempt": 2, "status": "failed"}]},
-                ]}]}
             start = int(fields["pageToken"] or 0)
             end = start + 2
             return {"lines": [{"body": line} for line in attempt_lines[start:end]],
@@ -359,26 +359,33 @@ class DepotFailureLogTests(unittest.TestCase):
         self.assertEqual(end, lines[-400:])
 
     def test_clean_line_drops_color_control_bytes_and_credentials(self):
-        cleaned = depot_native_ci.clean_log_line(CARGO_LOG[3] + "\x00", "synthetic-token")
+        cleaned = depot_native_ci.clean_log_line(CARGO_LOG[3] + "\x00\x7f\x9b", "synthetic-token")
         self.assertEqual(cleaned, "test seed::admits_resumed_actor ... FAILED")
         cleaned = depot_native_ci.clean_log_line(CARGO_LOG[7], "synthetic-token")
         self.assertNotIn("synthetic-token", cleaned)
         self.assertNotIn("abc123", cleaned)
         self.assertEqual(len(depot_native_ci.clean_log_line("x" * 5000, "")), depot_native_ci.LOG_LINE_CHARS)
 
-    def test_report_prints_the_failing_attempts_log_and_saves_it(self):
+    def test_authorization_headers_redact_the_full_non_bearer_value(self):
+        for separator in ("", " ", "\t"):
+            with self.subTest(separator=separator):
+                line = f"Authorization:{separator}Basic synthetic-value, signature=synthetic-signature"
+                self.assertEqual(depot_native_ci.clean_log_line(line, ""), f"Authorization:{separator}***")
+
+    def test_report_prints_only_the_bound_attempts_log_and_saves_it(self):
         request, calls = self.pages(CARGO_LOG)
         with tempfile.TemporaryDirectory() as temporary, patch.object(depot_native_ci, "depot_request", request):
             summary = Path(temporary) / "summary.md"
             with patch("sys.stdout", new_callable=StringIO) as printed:
-                depot_native_ci.report_failure("synthetic-token", "run", temporary, summary)
+                self.assertTrue(depot_native_ci.report_attempt_failure("synthetic-token", "a1", "embedded",
+                                                                      temporary, summary))
             saved = (Path(temporary) / "depot-failure.log").read_text()
             written = summary.read_text()
         output = printed.getvalue()
         self.assertEqual({fields["attemptId"] for method, fields in calls if method == "GetJobAttemptLogs"}, {"a1"})
         self.assertEqual(len([1 for method, _ in calls if method == "GetJobAttemptLogs"]), 5)
         for text in (output, saved, written):
-            self.assertIn("Native tests (attempt 2, failed)", text)
+            self.assertIn("Depot job embedded (attempt 1)", text)
             self.assertIn("test seed::admits_resumed_actor ... FAILED", text)
             self.assertIn("panicked at crates/api/tests/seed.rs:42:9", text)
             self.assertIn("test result: FAILED. 1 passed; 1 failed", text)
@@ -397,16 +404,184 @@ class DepotFailureLogTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, patch.object(depot_native_ci, "depot_request", denied):
             with patch("sys.stdout", new_callable=StringIO) as printed:
-                depot_native_ci.report_failure("synthetic-token", "run", temporary)
+                self.assertFalse(depot_native_ci.report_attempt_failure("synthetic-token", "a1", "embedded",
+                                                                       temporary))
             self.assertFalse((Path(temporary) / "depot-failure.log").exists())
         self.assertEqual(printed.getvalue().strip(),
-                         "::warning::Unable to fetch Depot failure logs: Depot GetRunStatus returned HTTP 403")
+                         "::warning::Unable to fetch Depot failure logs: Depot returned HTTP 403")
 
-    def test_broker_prints_the_log_before_each_failure_and_keeps_it_as_an_artifact(self):
+    def test_diagnostic_response_reads_at_most_the_byte_limit_plus_one(self):
+        sizes = []
+
+        class OversizeResponse(BytesIO):
+            def geturl(self):
+                return depot_native_ci.API + "/GetJobAttemptLogs"
+
+            def read(self, size=-1):
+                sizes.append(size)
+                return super().read(size)
+
+        with patch.object(depot_native_ci, "urlopen", return_value=OversizeResponse(b"x" * 32)):
+            with self.assertRaisesRegex(RuntimeError, "byte limit"):
+                depot_native_ci.depot_request("GetJobAttemptLogs", "synthetic-token", max_response_bytes=12)
+        self.assertEqual(sizes, [13])
+
+    def test_log_reads_and_emitted_excerpt_are_bounded(self):
+        request, calls = self.pages(["é" * 400] * 10)
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(depot_native_ci, "depot_request", request),
+              patch.object(depot_native_ci, "LOG_PAGES", 2),
+              patch.object(depot_native_ci, "LOG_EXCERPT_BYTES", 384),
+              patch("sys.stdout", new_callable=StringIO)):
+            self.assertTrue(depot_native_ci.report_attempt_failure("synthetic-token", "a1", "embedded", temporary))
+            excerpt = (Path(temporary) / "depot-failure.log").read_bytes()
+        self.assertEqual(len(calls), 2)
+        self.assertLessEqual(len(excerpt), 384)
+        self.assertIn("Log excerpt shortened to its size limit.", excerpt.decode("utf-8"))
+
+    def test_whole_diagnostic_read_deadline_keeps_partial_logs_unpublished(self):
+        original_handler = signal.getsignal(signal.SIGALRM)
+
+        def stalled(method, token, **fields):
+            signal.getsignal(signal.SIGALRM)(signal.SIGALRM, None)
+
+        with (tempfile.TemporaryDirectory() as temporary, patch.object(depot_native_ci, "depot_request", stalled),
+              patch("sys.stdout", new_callable=StringIO) as printed):
+            self.assertFalse(depot_native_ci.report_attempt_failure("synthetic-token", "a1", "embedded", temporary))
+            self.assertFalse((Path(temporary) / "depot-failure.log").exists())
+        self.assertIn("Unable to fetch Depot failure logs", printed.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGALRM), original_handler)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+
+class DepotBrokerFailureTests(unittest.TestCase):
+    attempt = {"attempt": 1, "attemptId": "failed-attempt", "status": "failed"}
+    selected = {"jobId": "depot-job", "jobKey": "_inline_0.yaml:embedded:matrix-0", "attempts": [attempt]}
+
+    def broker(self, changes=None, *, timeout=False, reporter_available=True, early_run=None):
+        repo, org = "owner/repo", "review-org"
+        run_id, job_id = "depot-run", self.selected["jobId"]
+        responses = {
+            "Run": {"runId": run_id, "orgId": org},
+            "GetRun": {"runId": run_id, "orgId": org, "repo": repo, "sha": HEAD,
+                       "ref": REF, "status": "running" if timeout else "failed"},
+            "GetRunStatus": {"workflows": [{"jobs": [self.selected]}]},
+            "GetJob": {"jobId": job_id, "currentAttempt": 1, "jobConclusion": "failure"},
+            "CancelRun": {},
+        }
+        for method, values in (changes or {}).items():
+            responses[method].update(values)
+        run_responses = iter([early_run, responses["GetRun"]] if early_run is not None else [responses["GetRun"]])
+        calls = []
+        module = ModuleType("depot_native_ci")
+        module.API = depot_native_ci.API
+        module.interrupt = depot_native_ci.interrupt
+
+        def request(method, token, **fields):
+            calls.append((method, fields))
+            return next(run_responses) if method == "GetRun" else responses[method]
+
+        def reporter(token, attempt, job, directory, summary):
+            calls.append(("report_attempt_failure", {"attempt": attempt, "job": job}))
+            (directory / "depot-failure.log").write_text("Synthetic diagnostic\n")
+            return True
+
+        module.depot_request = request
+        module.download_artifact = depot_native_ci.download_artifact
+        if reporter_available:
+            module.report_attempt_failure = reporter
+
         script = broker_python("Dispatch the candidate and collect exact-revision evidence")
-        self.assertEqual(script.count("fail(f\""), 3)
-        self.assertEqual(script.count("raise SystemExit(f\"Depot "), 0)
-        self.assertIn('report_failure(token, run_id, directory, os.environ["GITHUB_STEP_SUMMARY"])\n    raise SystemExit(message)', script)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / "depot-review.yml").write_text(depot_review_ci.render("embedded", "amd64", HEAD, RUN, REF))
+            outputs = directory / "outputs.txt"
+            env = {
+                "DEPOT_REVIEW_CI_ORG_ID": org, "DEPOT_CI_TOKEN": "synthetic-token", "GITHUB_REPOSITORY": repo,
+                "EXPECTED_HEAD": HEAD, "SOURCE_REF": REF, "LANE": "embedded", "ARCH": "amd64",
+                "RUNNER_TEMP": temporary, "GITHUB_RUN_ID": RUN, "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_STEP_SUMMARY": str(directory / "summary.md"), "GITHUB_OUTPUT": str(outputs),
+                "LINUX_PROFILE": "debug",
+            }
+            with (patch.dict(os.environ, env, clear=True), patch.dict(sys.modules, {"depot_native_ci": module}),
+                  patch.object(sys, "path", list(sys.path)), patch.object(signal, "signal"),
+                  patch.object(time, "monotonic", side_effect=[0, 1, 6001] if timeout else range(4)),
+                  patch.object(time, "sleep"), patch.object(urllib.request, "install_opener"),
+                  patch("sys.stdout", new_callable=StringIO) as printed):
+                error = None
+                try:
+                    exec(compile(script, str(BROKER), "exec"), {})
+                except (RuntimeError, SystemExit) as raised:
+                    error = str(raised)
+            return (error, calls, outputs.read_text() if outputs.exists() else "",
+                    (directory / "depot-failure.log").exists(), printed.getvalue())
+
+    def test_verified_failed_job_publishes_only_its_selected_attempt(self):
+        error, calls, outputs, published, _ = self.broker()
+        self.assertIn("did not pass the selected lane", error)
+        self.assertEqual([method for method, _ in calls],
+                         ["Run", "GetRun", "GetRunStatus", "GetJob", "report_attempt_failure"])
+        self.assertEqual(calls[-1][1], {"attempt": "failed-attempt", "job": "embedded"})
+        self.assertEqual(outputs, "failure-log=true\n")
+        self.assertTrue(published)
+
+    def test_unverified_source_job_or_attempt_leaves_only_metadata(self):
+        rejection = {
+            "source": {"GetRun": {"sha": "b" * 40}},
+            "lane": {"GetRunStatus": {"workflows": [{"jobs": [dict(self.selected, jobKey="server")]}]}},
+            "extra job": {"GetRunStatus": {"workflows": [{"jobs": [self.selected, self.selected]}]}},
+            "different matrix slot": {"GetRunStatus": {"workflows": [
+                {"jobs": [dict(self.selected, jobKey="_inline_0.yaml:embedded:matrix-1")]}]}},
+            "job lookup": {"GetJob": {"jobId": "different-job"}},
+            "job retry": {"GetJob": {"currentAttempt": 2}},
+            "stale attempt": {"GetRunStatus": {"workflows": [
+                {"jobs": [dict(self.selected, attempts=[dict(self.attempt, attempt=2)])]}]}},
+            "unrelated attempt": {"GetJob": {"currentAttemptId": "other-attempt"}},
+            "unfinished attempt": {"GetRunStatus": {"workflows": [
+                {"jobs": [dict(self.selected, attempts=[dict(self.attempt, status="running")])]}]}},
+        }
+        for scenario, changes in rejection.items():
+            with self.subTest(scenario=scenario):
+                error, calls, outputs, published, _ = self.broker(changes)
+                self.assertIsNotNone(error)
+                self.assertNotIn("report_attempt_failure", [method for method, _ in calls])
+                self.assertFalse(outputs)
+                self.assertFalse(published)
+
+    def test_expired_poll_cancels_without_requesting_diagnostic_data(self):
+        error, calls, outputs, published, _ = self.broker(timeout=True)
+        self.assertEqual(error, "Depot review timed out")
+        self.assertEqual([method for method, _ in calls], ["Run", "GetRun", "CancelRun"])
+        self.assertFalse(outputs)
+        self.assertFalse(published)
+
+    def test_trusted_base_without_scoped_reporter_keeps_the_original_failure(self):
+        error, calls, outputs, published, printed = self.broker(reporter_available=False)
+        self.assertIn("did not pass the selected lane", error)
+        self.assertIn("The trusted base cannot print Depot failure logs yet", printed)
+        self.assertEqual([method for method, _ in calls], ["Run", "GetRun", "GetRunStatus", "GetJob"])
+        self.assertFalse(outputs)
+        self.assertFalse(published)
+
+    def test_successful_job_is_verified_with_an_older_trusted_base(self):
+        changes = {"GetRun": {"status": "finished"}, "GetJob": {"jobConclusion": "success"}}
+        error, calls, outputs, published, _ = self.broker(changes, reporter_available=False)
+        self.assertIsNone(error)
+        self.assertEqual([method for method, _ in calls], ["Run", "GetRun", "GetRunStatus", "GetJob"])
+        self.assertFalse(outputs)
+        self.assertFalse(published)
+
+    def test_early_run_metadata_can_be_incomplete_until_the_terminal_job(self):
+        error, calls, outputs, published, _ = self.broker(
+            early_run={"status": "queued", "repo": None, "ref": None, "sha": None},
+        )
+        self.assertIn("did not pass the selected lane", error)
+        self.assertEqual([method for method, _ in calls],
+                         ["Run", "GetRun", "GetRun", "GetRunStatus", "GetJob", "report_attempt_failure"])
+        self.assertEqual(outputs, "failure-log=true\n")
+        self.assertTrue(published)
+
+    def test_failed_artifact_upload_requires_a_verified_reporter_output(self):
         step = broker_step("Retain the Depot failure log")
-        self.assertIn("if: failure()", step)
+        self.assertIn("if: failure() && steps.review.outputs.failure-log == 'true'", step)
         self.assertIn("depot-failure.log", step)

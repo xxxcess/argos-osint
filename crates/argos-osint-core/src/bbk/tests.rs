@@ -1429,3 +1429,147 @@ fn v2_quiet_sudden_death_ends_on_total_health_or_a_draw() {
     act(&mut state, Command::EndTurn);
     assert!(state.outcome.is_some());
 }
+
+// ---- Two-stage Auto pilot: posture, then distinct routes ---------------------------
+
+fn route_end(route: &planner::Plan, start: Cell) -> Cell {
+    route
+        .commands
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            Command::Move { to } => Some(*to),
+            _ => None,
+        })
+        .unwrap_or(start)
+}
+
+#[test]
+fn each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate() {
+    use fleetworks_contracts::bbk::Posture;
+    let mut state = game_v2(&[Knight], &[Knight]);
+    place(&mut state, "P1-K1", 6, 5);
+    place(&mut state, "P2-K1", 6, 10);
+    activate(&mut state, "P1-K1");
+    let belief = perspective::belief_state(&state, Team::P1);
+    let start = unit(&belief, "P1-K1").cell;
+    for posture in [Posture::Advance, Posture::Retreat] {
+        let set = planner::routes(&belief, v2(), posture);
+        assert!(
+            (planner::MIN_ROUTES..=planner::MAX_ROUTES).contains(&set.routes.len()),
+            "{posture:?}: {:?}",
+            set.note
+        );
+        assert_eq!(set.note, None, "open board: no shortage note");
+        let ends: std::collections::BTreeSet<(u8, u8)> = set
+            .routes
+            .iter()
+            .map(|route| {
+                let end = route_end(route, start);
+                (end.x, end.y)
+            })
+            .collect();
+        assert_eq!(
+            ends.len(),
+            set.routes.len(),
+            "{posture:?}: distinct end cells"
+        );
+        for route in &set.routes {
+            assert_ne!(
+                route.commands,
+                [Command::EndTurn],
+                "END_TURN is never a route"
+            );
+            assert_eq!(
+                route.commands.last(),
+                Some(&Command::EndTurn),
+                "a full turn"
+            );
+        }
+        let prompt = autopilot::route_prompt(&belief, v2(), posture, &set.routes, None)
+            .expect("prompt fits");
+        assert!(prompt.contains("0. End turn") && prompt.ends_with("Best route number:"));
+        assert!(prompt.contains(&format!("{}1: ", posture.route_prefix())));
+        let labels = autopilot::route_labels(&set.routes);
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some(autopilot::END_TURN_LABEL)
+        );
+        assert_eq!(labels.len(), set.routes.len() + 1);
+    }
+    let retreat = planner::routes(&belief, v2(), Posture::Retreat);
+    let enemy = unit(&belief, "P2-K1").cell;
+    for route in &retreat.routes {
+        assert!(
+            route_end(route, start).distance(enemy) >= start.distance(enemy),
+            "a retreat never ends closer to the enemy"
+        );
+    }
+    let posture = autopilot::posture_prompt(&belief, v2()).expect("prompt fits");
+    assert!(
+        !posture.contains("Plans:") && !posture.contains("Routes:"),
+        "no move list"
+    );
+    assert!(posture.contains("- end: end the turn now") && posture.ends_with("Posture:"));
+    let again = planner::best_posture(&belief, v2());
+    assert_eq!(
+        again.0,
+        planner::best_posture(&belief, v2()).0,
+        "deterministic"
+    );
+}
+
+#[test]
+fn boxed_in_units_get_fewer_routes_and_the_reason() {
+    use fleetworks_contracts::bbk::Posture;
+    let mut state = game_v2(&[Knight, Bomber, Banner], &[Knight]);
+    place(&mut state, "P1-K1", 0, 0);
+    place(&mut state, "P1-B1", 1, 0);
+    place(&mut state, "P1-F1", 0, 1);
+    place(&mut state, "P2-K1", 13, 13);
+    activate(&mut state, "P1-K1");
+    let belief = perspective::belief_state(&state, Team::P1);
+    for posture in [Posture::Advance, Posture::Retreat] {
+        let set = planner::routes(&belief, v2(), posture);
+        assert!(set.routes.len() < planner::MIN_ROUTES);
+        let note = set.note.expect("a shortage is explained");
+        assert!(
+            note.starts_with("no ") || note.starts_with("only "),
+            "{note}"
+        );
+        let prompt =
+            autopilot::route_prompt(&belief, v2(), posture, &set.routes, Some(note.as_str()))
+                .expect("prompt fits");
+        assert!(
+            prompt.contains(&format!("Note: {note}.")),
+            "the model is told why"
+        );
+        assert!(prompt.contains("0. End turn"), "END_TURN is always offered");
+    }
+    let (posture, ..) = planner::best_posture(&belief, v2());
+    assert_eq!(
+        posture,
+        Posture::EndTurn,
+        "a unit that cannot move ends its turn"
+    );
+}
+
+#[test]
+fn an_advance_never_ends_at_expected_lethal_risk() {
+    use fleetworks_contracts::bbk::Posture;
+    let mut state = game_v2(&[Bomber], &[Knight]);
+    place(&mut state, "P1-B1", 6, 6);
+    place(&mut state, "P2-K1", 6, 9);
+    activate(&mut state, "P1-B1");
+    unit_mut(&mut state, "P1-B1").health = 1;
+    let belief = perspective::belief_state(&state, Team::P1);
+    let advance = planner::routes(&belief, v2(), Posture::Advance);
+    assert!(advance.routes.is_empty(), "{:?}", advance.routes);
+    assert!(advance
+        .note
+        .as_deref()
+        .is_some_and(|note| note.contains("lethal")));
+    let retreat = planner::routes(&belief, v2(), Posture::Retreat);
+    assert!(!retreat.routes.is_empty(), "the unit can still get away");
+    assert_ne!(planner::best_posture(&belief, v2()).0, Posture::Advance);
+}

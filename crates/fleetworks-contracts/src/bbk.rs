@@ -1195,9 +1195,45 @@ pub struct Candidates {
     pub plans: Vec<PlanView>,
 }
 
+/// Auto pilot's first decision each turn: which way to play, before any route.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Posture {
+    /// Close on the best target, set up or deal damage, never end at expected lethal risk.
+    Advance,
+    /// Maximize the unit's own survival: leave threat ranges, fields and bomb cells.
+    Retreat,
+    /// Do nothing this turn.
+    EndTurn,
+}
+
+impl Posture {
+    pub const ALL: [Self; 3] = [Self::Advance, Self::Retreat, Self::EndTurn];
+
+    /// The label shown and recorded (`ADVANCE`, `RETREAT`, `END_TURN`).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Advance => "ADVANCE",
+            Self::Retreat => "RETREAT",
+            Self::EndTurn => "END_TURN",
+        }
+    }
+
+    /// Route label prefix: `A1`.. for Advance, `R1`.. for Retreat.
+    #[must_use]
+    pub fn route_prefix(self) -> &'static str {
+        match self {
+            Self::Advance => "A",
+            Self::Retreat => "R",
+            Self::EndTurn => "",
+        }
+    }
+}
+
 /// Version of the stored [`AutopilotDecision`] record. Records of another version read
 /// as "not recorded".
-pub const AUTOPILOT_RECORD_VERSION: u16 = 1;
+pub const AUTOPILOT_RECORD_VERSION: u16 = 2;
 /// Cap on the recorded view packet text, so storage and IPC stay small.
 pub const MAX_AUTOPILOT_PACKET_BYTES: usize = 8 * 1024;
 /// Cap on recorded shortlist plans.
@@ -1246,77 +1282,118 @@ impl fmt::Display for FallbackReason {
 
 impl std::error::Error for FallbackReason {}
 
-/// One option's model score from the single choice forward pass.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct LabelScore {
-    /// `C<n>`, matching the shortlist plan.
-    pub choice: String,
-    /// First-token logit × 1000.
-    pub logit_milli: i32,
-    /// Softmax probability over the shortlist, in thousandths.
-    pub probability_permille: u16,
+/// Which of the two Auto pilot model calls a stage is.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageKind {
+    /// Call 1: ADVANCE, RETREAT or END_TURN.
+    Posture,
+    /// Call 2: one of the posture's routes, or END_TURN.
+    Route,
 }
 
-/// One Auto pilot plan selection: what the model received, thought and wrote.
-///
-/// Received: `packet` and `plans`. Thought: `scores`, `latency_ms` and the short
-/// `reason_text` the model wrote after the choice. Wrote: `raw_label`, `wrote`, the
-/// resolved `choice`, `source` and `reason`, and the steps that ran. Stored with the
-/// turn's actions and projected per viewer: the other side gets only `hidden: true`
-/// with the unit, turn, revision and source.
+/// One option a stage offered, with the planner's and the model's view of it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AutopilotDecision {
-    pub v: u16,
-    /// `D<revision>_<epoch>`, the ID the model's choice was bound to.
-    pub decision: String,
-    pub turn: u32,
-    /// Revision the shortlist was issued at; the plan's actions follow it.
-    pub revision: u64,
-    pub unit: String,
-    pub team: Team,
-    /// The view packet exactly as sent to the model, capped at
-    /// [`MAX_AUTOPILOT_PACKET_BYTES`]. `None` when no prompt was sent.
+pub struct StageOption {
+    /// `ADVANCE`, `RETREAT`, `END_TURN`, or a route `A1`.. / `R1`..
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// The deterministic planner's score, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub packet: Option<String>,
-    /// The deterministic shortlist C1..C6.
+    pub planner_score: Option<i64>,
+    /// The model's first-token logit × 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logit_milli: Option<i32>,
+    /// Softmax over this stage's options, in thousandths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability_permille: Option<u16>,
+}
+
+/// One model call: what it received, thought and wrote.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DecisionStage {
+    pub stage: StageKind,
+    /// Received: the prompt exactly as sent, capped at [`MAX_AUTOPILOT_PACKET_BYTES`].
+    /// `None` when no request was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Thought: every option with its planner and model scores.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub plans: Vec<PlanView>,
-    /// The plan that ran (`C<n>`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub choice: Option<String>,
+    pub options: Vec<StageOption>,
+    /// The option that was used (a model pick, or the planner's on fallback).
+    pub choice: String,
     pub source: DecisionSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<FallbackReason>,
-    /// Model round trip, when a request was sent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<u32>,
-    /// Steps of the chosen plan that ran; the rest were cut short.
-    #[serde(default)]
-    pub ran: u16,
-    /// The plan stopped early (interruption, rejection or the unit's turn ended).
-    #[serde(default)]
-    pub cut_short: bool,
-    /// The viewer is the other side: input and output are withheld.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub hidden: bool,
-    /// Per-option model scores, in shortlist order. Empty for a fallback without scores.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scores: Vec<LabelScore>,
-    /// The worker's answer exactly as returned (the option label, e.g. `2`).
+    /// Wrote: the worker's answer exactly as returned (the option label).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_label: Option<String>,
-    /// The validated decision record, e.g. `{"v":1,"decision":"D7_0","choice":"C2"}`.
+    /// Wrote: the validated record, e.g. `{"v":2,"decision":"D7_0","stage":"route","choice":"A2"}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<String>,
-    /// The model's short written reason (plain text, one sentence, capped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
+    /// Prompt tokens as the worker's tokenizer counted them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u16>,
+    /// The model's context limit (positions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u16>,
+    /// Why fewer options than usual exist (told to the model too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// One Auto pilot selection in two stages: posture, then route.
+///
+/// Each stage holds what the model received, thought and wrote. The record also holds
+/// the routes with their steps, which steps ran, and the short reason the model wrote
+/// for the route. Stored with the turn's actions and projected per viewer: the other
+/// side gets only `hidden: true` with the unit, turn, revision and source.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AutopilotDecision {
+    pub v: u16,
+    /// `D<revision>_<epoch>`, the ID both model calls were bound to.
+    pub decision: String,
+    pub turn: u32,
+    /// Revision the decision was taken at; the route's actions follow it.
+    pub revision: u64,
+    pub unit: String,
+    pub team: Team,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub posture: Option<Posture>,
+    /// Posture stage, then the route stage when a posture other than END_TURN won.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<DecisionStage>,
+    /// The posture's routes (`A1`.. or `R1`..) with their steps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<PlanView>,
+    /// The route that ran, or `END_TURN`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    /// `autopilot` when both stages were the model's picks, else `fallback`.
+    pub source: DecisionSource,
+    /// Steps of the chosen route that ran; the rest were cut short.
+    #[serde(default)]
+    pub ran: u16,
+    /// The route stopped early (interruption, rejection or the unit's turn ended).
+    #[serde(default)]
+    pub cut_short: bool,
+    /// The viewer is the other side: everything else is withheld.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
+    /// The model's short written reason for the route (plain text, one sentence).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_text: Option<String>,
     /// Why no reason was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_missing: Option<FallbackReason>,
-    /// Time the reason took, when one was asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_ms: Option<u32>,
+    /// Tokens the reason may add after the route prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_max_tokens: Option<u16>,
 }
 
 impl AutopilotDecision {
@@ -1333,29 +1410,32 @@ impl AutopilotDecision {
             revision: self.revision,
             unit: self.unit.clone(),
             team: self.team,
-            packet: None,
+            posture: None,
+            stages: Vec::new(),
             plans: Vec::new(),
             choice: None,
             source: self.source,
-            reason: None,
-            latency_ms: None,
             ran: 0,
             cut_short: false,
             hidden: true,
-            scores: Vec::new(),
-            raw_label: None,
-            wrote: None,
             reason_text: None,
             reason_missing: None,
             reason_ms: None,
+            reason_max_tokens: None,
         }
     }
 
-    /// The chosen plan, when visible.
+    /// The chosen route, when visible (none for END_TURN).
     #[must_use]
     pub fn chosen(&self) -> Option<&PlanView> {
         let choice = self.choice.as_deref()?;
         self.plans.iter().find(|plan| plan.choice == choice)
+    }
+
+    /// One stage, when it ran and is visible.
+    #[must_use]
+    pub fn stage(&self, kind: StageKind) -> Option<&DecisionStage> {
+        self.stages.iter().find(|stage| stage.stage == kind)
     }
 }
 
@@ -1642,6 +1722,26 @@ mod tests {
 
     #[test]
     fn autopilot_decisions_hide_from_the_other_side_cap_packets_and_round_trip() {
+        let stage = |kind: StageKind, choice: &str| DecisionStage {
+            stage: kind,
+            prompt: Some(cap_packet("é".repeat(MAX_AUTOPILOT_PACKET_BYTES))),
+            options: vec![StageOption {
+                label: choice.to_owned(),
+                summary: String::new(),
+                planner_score: Some(3),
+                logit_milli: Some(2500),
+                probability_permille: Some(1000),
+            }],
+            choice: choice.to_owned(),
+            source: DecisionSource::Autopilot,
+            reason: None,
+            raw_label: Some("1".to_owned()),
+            wrote: Some(r#"{"v":2,"decision":"D18_2","stage":"route","choice":"A1"}"#.to_owned()),
+            latency_ms: Some(300),
+            prompt_tokens: Some(240),
+            token_limit: Some(1024),
+            note: Some("only 1 distinct advance routes: few reachable cells".to_owned()),
+        };
         let record = AutopilotDecision {
             v: AUTOPILOT_RECORD_VERSION,
             decision: "D18_2".to_owned(),
@@ -1649,49 +1749,48 @@ mod tests {
             revision: 18,
             unit: "P1-B1".to_owned(),
             team: Team::P1,
-            packet: Some(cap_packet("é".repeat(MAX_AUTOPILOT_PACKET_BYTES))),
+            posture: Some(Posture::Advance),
+            stages: vec![
+                stage(StageKind::Posture, "ADVANCE"),
+                stage(StageKind::Route, "A1"),
+            ],
             plans: vec![PlanView {
-                choice: "C1".to_owned(),
+                choice: "A1".to_owned(),
                 commands: vec![Command::EndTurn],
                 score: 3,
                 summary: "End turn".to_owned(),
             }],
-            choice: Some("C1".to_owned()),
-            source: DecisionSource::Fallback,
-            reason: Some(FallbackReason::Timeout),
-            latency_ms: Some(1500),
+            choice: Some("A1".to_owned()),
+            source: DecisionSource::Autopilot,
             ran: 1,
             cut_short: false,
             hidden: false,
-            scores: vec![LabelScore {
-                choice: "C1".to_owned(),
-                logit_milli: 2500,
-                probability_permille: 1000,
-            }],
-            raw_label: Some("1".to_owned()),
-            wrote: Some(r#"{"v":1,"decision":"D18_2","choice":"C1"}"#.to_owned()),
             reason_text: Some("It is the only safe cell.".to_owned()),
             reason_missing: None,
             reason_ms: Some(640),
+            reason_max_tokens: Some(40),
         };
-        let packet = record.packet.as_deref().unwrap();
-        assert!(packet.len() <= MAX_AUTOPILOT_PACKET_BYTES && packet.chars().all(|c| c == 'é'));
+        let prompt = record.stages[0].prompt.as_deref().unwrap();
+        assert!(prompt.len() <= MAX_AUTOPILOT_PACKET_BYTES && prompt.chars().all(|c| c == 'é'));
         assert_eq!(record.project(Team::P1), record);
         assert_eq!(record.chosen().map(|plan| plan.score), Some(3));
+        assert_eq!(
+            record
+                .stage(StageKind::Route)
+                .map(|stage| stage.choice.as_str()),
+            Some("A1")
+        );
         let hidden = record.project(Team::P2);
-        assert!(hidden.hidden && hidden.chosen().is_none());
+        assert!(hidden.hidden && hidden.chosen().is_none() && hidden.stages.is_empty());
         let wire = serde_json::to_value(&hidden).unwrap();
         for field in [
-            "packet",
+            "posture",
+            "stages",
             "plans",
             "choice",
-            "reason",
-            "latency_ms",
-            "scores",
-            "raw_label",
-            "wrote",
             "reason_text",
             "reason_ms",
+            "reason_max_tokens",
         ] {
             assert!(wire.get(field).is_none(), "{field} leaks: {wire}");
         }
@@ -1703,6 +1802,8 @@ mod tests {
             serde_json::to_value(FallbackReason::NotNegotiated).unwrap(),
             "not_negotiated"
         );
+        assert_eq!(serde_json::to_value(Posture::EndTurn).unwrap(), "END_TURN");
+        assert_eq!(serde_json::to_value(StageKind::Route).unwrap(), "route");
     }
 
     fn unit(id: &str, team: Team, kind: UnitKind, cell: Cell, ap: u8) -> UnitView {

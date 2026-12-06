@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 
+use fleetworks_contracts::bbk::Posture;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::UnitKind;
 use serde::Deserialize;
@@ -83,11 +84,81 @@ fn kind_name(kind: UnitKind) -> &'static str {
 /// The unit-perspective prompt. `belief` must already be the acting unit's belief state.
 #[must_use]
 pub fn prompt(belief: &GameState, rules: &Ruleset, plans: &[Plan]) -> Option<String> {
+    let mut text = packet(belief, rules, "Pick the best plan")?;
+    text.push_str("Plans:\n");
+    for (index, plan) in plans.iter().enumerate() {
+        let _ = writeln!(text, "{}. {}", index + 1, plan.summary());
+    }
+    text.push_str("Best plan number:");
+    (text.len() <= MAX_PROMPT_BYTES).then_some(text)
+}
+
+/// Model labels for the posture call, in [`Posture::ALL`] order. Each starts with a
+/// distinct word so the worker scores distinct first tokens.
+pub const POSTURE_LABELS: [&str; 3] = ["advance", "retreat", "end"];
+/// Model label for "end the turn now" in the route call.
+pub const END_TURN_LABEL: &str = "0";
+
+/// Call 1: the unit's own view and the three postures; no move list.
+#[must_use]
+pub fn posture_prompt(belief: &GameState, rules: &Ruleset) -> Option<String> {
+    let mut text = packet(belief, rules, "Choose a posture")?;
+    text.push_str(
+        "Postures:\n- advance: close in, set up or deal damage, never end at lethal risk\n\
+         - retreat: get safe, leave threat ranges, fields and bomb cells\n\
+         - end: end the turn now and do nothing\nPosture:",
+    );
+    (text.len() <= MAX_PROMPT_BYTES).then_some(text)
+}
+
+/// Call 2: the same view, the chosen posture and its numbered routes; `0` ends the turn.
+/// `note` says why fewer routes than usual exist.
+#[must_use]
+pub fn route_prompt(
+    belief: &GameState,
+    rules: &Ruleset,
+    posture: Posture,
+    routes: &[Plan],
+    note: Option<&str>,
+) -> Option<String> {
+    let mut text = packet(belief, rules, "Choose a route")?;
+    let _ = writeln!(text, "Posture: {}", posture.label());
+    text.push_str("Routes:\n");
+    for (index, route) in routes.iter().enumerate() {
+        let _ = writeln!(
+            text,
+            "{}. {}{}: {}",
+            index + 1,
+            posture.route_prefix(),
+            index + 1,
+            route.summary()
+        );
+    }
+    let _ = writeln!(text, "{END_TURN_LABEL}. End turn");
+    if let Some(note) = note {
+        let _ = writeln!(text, "Note: {note}.");
+    }
+    text.push_str("Best route number:");
+    (text.len() <= MAX_PROMPT_BYTES).then_some(text)
+}
+
+/// Route-call labels: `1`..`n`, then [`END_TURN_LABEL`].
+#[must_use]
+pub fn route_labels(routes: &[Plan]) -> Vec<String> {
+    (1..=routes.len())
+        .map(|number| number.to_string())
+        .chain(std::iter::once(END_TURN_LABEL.to_owned()))
+        .collect()
+}
+
+/// The acting unit's own view: itself, the other living units by role and the bombs
+/// its team can see. It holds no history, no RNG and no opponent-hidden bomb.
+fn packet(belief: &GameState, rules: &Ruleset, task: &str) -> Option<String> {
     let unit = belief.active()?;
     let mut text = String::new();
     let _ = writeln!(
         text,
-        "BBK tactics on a {0}x{0} grid. Pick the best plan for {1}, a {2} of team {3}.",
+        "BBK tactics on a {0}x{0} grid. {task} for {1}, a {2} of team {3}.",
         rules.board_size,
         unit.id,
         kind_name(unit.kind),
@@ -128,10 +199,5 @@ pub fn prompt(belief: &GameState, rules: &Ruleset, plans: &[Plan]) -> Option<Str
     for bomb in own_bombs {
         let _ = writeln!(text, "- your bomb at {},{}", bomb.cell.x, bomb.cell.y);
     }
-    text.push_str("Plans:\n");
-    for (index, plan) in plans.iter().enumerate() {
-        let _ = writeln!(text, "{}. {}", index + 1, plan.summary());
-    }
-    text.push_str("Best plan number:");
-    (text.len() <= MAX_PROMPT_BYTES).then_some(text)
+    Some(text)
 }

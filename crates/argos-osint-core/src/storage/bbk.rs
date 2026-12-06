@@ -904,8 +904,11 @@ mod tests {
     }
 
     fn decision(turn: u32, revision: u64, unit: &str) -> AutopilotDecision {
+        use fleetworks_contracts::bbk::DecisionStage;
         use fleetworks_contracts::bbk::FallbackReason;
         use fleetworks_contracts::bbk::PlanView;
+        use fleetworks_contracts::bbk::Posture;
+        use fleetworks_contracts::bbk::StageKind;
         use fleetworks_contracts::bbk::Team;
         AutopilotDecision {
             v: AUTOPILOT_RECORD_VERSION,
@@ -914,26 +917,36 @@ mod tests {
             revision,
             unit: unit.to_owned(),
             team: Team::P1,
-            packet: Some("BBK tactics on a 14x14 grid.\nBest plan number:".to_owned()),
+            posture: Some(Posture::Advance),
+            stages: vec![DecisionStage {
+                stage: StageKind::Posture,
+                prompt: Some("BBK tactics on a 14x14 grid.\nPosture:".to_owned()),
+                options: Vec::new(),
+                choice: "ADVANCE".to_owned(),
+                source: DecisionSource::Fallback,
+                reason: Some(FallbackReason::Busy),
+                raw_label: None,
+                wrote: None,
+                latency_ms: Some(3),
+                prompt_tokens: None,
+                token_limit: None,
+                note: None,
+            }],
             plans: vec![PlanView {
-                choice: "C1".to_owned(),
+                choice: "A1".to_owned(),
                 commands: vec![Command::EndTurn],
                 score: 7,
                 summary: "End turn".to_owned(),
             }],
-            choice: Some("C1".to_owned()),
+            choice: Some("A1".to_owned()),
             source: DecisionSource::Fallback,
-            reason: Some(FallbackReason::Busy),
-            latency_ms: Some(3),
             ran: 1,
             cut_short: false,
             hidden: false,
-            scores: Vec::new(),
-            raw_label: None,
-            wrote: None,
             reason_text: None,
             reason_missing: Some(FallbackReason::Busy),
             reason_ms: None,
+            reason_max_tokens: None,
         }
     }
 

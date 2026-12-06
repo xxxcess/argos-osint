@@ -1162,7 +1162,7 @@ impl WorkerSession {
             request_id,
             choice,
             scores,
-            ..
+            input_tokens,
         } = self.receive().await?
         else {
             return Err(anyhow!("QA worker did not return a choice"));
@@ -1181,6 +1181,8 @@ impl WorkerSession {
         Ok(QaChoiceAnswer {
             choice: choice.filter(|choice| request.accepts(choice)),
             scores,
+            input_tokens,
+            position_tokens: self.model_target.position_tokens().unwrap_or(0),
         })
     }
 
@@ -2190,6 +2192,7 @@ mod tests {
         let answer = supervisor.choose(choice_request()).await.unwrap();
         assert_eq!(answer.choice.as_deref(), Some("2"));
         assert_eq!(answer.scores, [0.5, 2.0], "every option's score comes back");
+        assert_eq!((answer.input_tokens, answer.position_tokens), (20, 1024));
         assert_eq!(
             supervisor.choose(choice_request()).await.unwrap().choice,
             None,

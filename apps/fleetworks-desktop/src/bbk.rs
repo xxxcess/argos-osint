@@ -1302,9 +1302,13 @@ pub(crate) fn fixture_decision(
     source: fleetworks_contracts::bbk::DecisionSource,
 ) -> AutopilotDecision {
     use fleetworks_contracts::bbk::DecisionSource;
+    use fleetworks_contracts::bbk::DecisionStage;
     use fleetworks_contracts::bbk::FallbackReason;
-    use fleetworks_contracts::bbk::LabelScore;
     use fleetworks_contracts::bbk::PlanView;
+    use fleetworks_contracts::bbk::Posture;
+    use fleetworks_contracts::bbk::StageKind;
+    use fleetworks_contracts::bbk::StageOption;
+    let model = source == DecisionSource::Autopilot;
     let plan = |choice: &str, score: i64, summary: &str, commands: Vec<Command>| PlanView {
         choice: choice.into(),
         commands,
@@ -1313,8 +1317,8 @@ pub(crate) fn fixture_decision(
     };
     let plans = vec![
         plan(
-            "C1",
-            1840,
+            "A1",
+            -30,
             "Move to [6, 11] (2 steps)",
             vec![
                 Command::Move {
@@ -1327,8 +1331,8 @@ pub(crate) fn fixture_decision(
             ],
         ),
         plan(
-            "C2",
-            1795,
+            "A2",
+            -65,
             "Move to [7, 10] (2 steps), then throw at [5, 9]",
             vec![
                 Command::Move {
@@ -1344,8 +1348,8 @@ pub(crate) fn fixture_decision(
             ],
         ),
         plan(
-            "C3",
-            1620,
+            "A3",
+            -100,
             "Plant at [8, 10]",
             vec![
                 Command::PlantBomb {
@@ -1355,8 +1359,7 @@ pub(crate) fn fixture_decision(
             ],
         ),
     ];
-    let packet =
-        "BBK tactics on a 14x14 grid. Pick the best plan for P1-B1, a bomber of team P1.\n\
+    let view = "BBK tactics on a 14x14 grid. TASK for P1-B1, a bomber of team P1.\n\
         You: cell 8,11 health 5 shield 0 AP 5.\n\
         Units:\n\
         - ally knight at 5,10 health 5 shield 1\n\
@@ -1364,13 +1367,91 @@ pub(crate) fn fixture_decision(
         - enemy knight at 5,6 health 4 shield 0\n\
         - enemy bomber at 9,3 health 5 shield 0\n\
         - enemy banner at 11,2 health 5 shield 0 field on\n\
-        - your bomb at 6,7\n\
-        Plans:\n\
-        1. Move to [6, 11] (2 steps)\n\
-        2. Move to [7, 10] (2 steps), then throw at [5, 9]\n\
-        3. Plant at [8, 10]\n\
-        Best plan number:";
-    let model = source == DecisionSource::Autopilot;
+        - your bomb at 6,7\n";
+    let posture_prompt = format!(
+        "{}Postures:\n\
+         - advance: close in, set up or deal damage, never end at lethal risk\n\
+         - retreat: get safe, leave threat ranges, fields and bomb cells\n\
+         - end: end the turn now and do nothing\nPosture:",
+        view.replace("TASK", "Choose a posture")
+    );
+    let route_prompt = format!(
+        "{}Posture: ADVANCE\nRoutes:\n\
+         1. A1: Move to [6, 11] (2 steps)\n\
+         2. A2: Move to [7, 10] (2 steps), then throw at [5, 9]\n\
+         3. A3: Plant at [8, 10]\n\
+         0. End turn\nBest route number:",
+        view.replace("TASK", "Choose a route")
+    );
+    let option = |label: &str, summary: &str, planner: Option<i64>, scored: Option<(i32, u16)>| {
+        StageOption {
+            label: label.into(),
+            summary: summary.into(),
+            planner_score: planner,
+            logit_milli: scored.map(|(logit, _)| logit),
+            probability_permille: scored.map(|(_, share)| share),
+        }
+    };
+    let scored = |logit: i32, share: u16| model.then_some((logit, share));
+    let stage =
+        |kind: StageKind, prompt: String, options: Vec<StageOption>, choice: &str, raw: &str| {
+            DecisionStage {
+                stage: kind,
+                prompt: model.then_some(prompt),
+                options,
+                choice: choice.into(),
+                source,
+                reason: (!model).then_some(FallbackReason::Busy),
+                raw_label: model.then(|| raw.into()),
+                wrote: model.then(|| {
+                    let name = if kind == StageKind::Posture {
+                        "posture"
+                    } else {
+                        "route"
+                    };
+                    format!(r#"{{"v":2,"decision":"D18_2","stage":"{name}","choice":"{choice}"}}"#)
+                }),
+                latency_ms: Some(if model { 290 } else { 0 }),
+                prompt_tokens: model.then_some(if kind == StageKind::Posture { 118 } else { 164 }),
+                token_limit: model.then_some(1024),
+                note: None,
+            }
+        };
+    let stages = vec![
+        stage(
+            StageKind::Posture,
+            posture_prompt,
+            vec![
+                option("ADVANCE", "", Some(-130), scored(1830, 546)),
+                option("RETREAT", "", Some(-170), scored(1210, 293)),
+                option("END_TURN", "", Some(-170), scored(610, 161)),
+            ],
+            "ADVANCE",
+            "advance",
+        ),
+        stage(
+            StageKind::Route,
+            route_prompt,
+            vec![
+                option(
+                    "A1",
+                    "Move to [6, 11] (2 steps)",
+                    Some(-30),
+                    scored(1400, 333),
+                ),
+                option(
+                    "A2",
+                    "Move to [7, 10] (2 steps), then throw at [5, 9]",
+                    Some(-65),
+                    scored(1750, 473),
+                ),
+                option("A3", "Plant at [8, 10]", Some(-100), scored(400, 101)),
+                option("END_TURN", "End turn", None, scored(200, 83)),
+            ],
+            if model { "A2" } else { "A1" },
+            "2",
+        ),
+    ];
     AutopilotDecision {
         v: fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION,
         decision: "D18_2".into(),
@@ -1378,33 +1459,19 @@ pub(crate) fn fixture_decision(
         revision: 18,
         unit: "P1-B1".into(),
         team: Team::P1,
-        packet: Some(packet.into()),
+        posture: Some(Posture::Advance),
+        stages,
         plans,
-        choice: Some(if model { "C2" } else { "C1" }.into()),
+        choice: Some(if model { "A2" } else { "A1" }.into()),
         source,
-        reason: (!model).then_some(FallbackReason::Busy),
-        latency_ms: Some(if model { 312 } else { 0 }),
         ran: if model { 2 } else { 3 },
         cut_short: model,
         hidden: false,
-        scores: if model {
-            [("C1", 1210, 293), ("C2", 1830, 546), ("C3", 610, 161)]
-                .into_iter()
-                .map(|(choice, logit_milli, probability_permille)| LabelScore {
-                    choice: choice.into(),
-                    logit_milli,
-                    probability_permille,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        },
-        raw_label: model.then(|| "2".into()),
-        wrote: model.then(|| r#"{"v":1,"decision":"D18_2","choice":"C2"}"#.into()),
         reason_text: model
             .then(|| "The throw hits the enemy Knight while it has no shield.".into()),
         reason_missing: (!model).then_some(FallbackReason::Busy),
         reason_ms: model.then_some(640),
+        reason_max_tokens: model.then_some(40),
     }
 }
 
@@ -2080,61 +2147,79 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_card_shows_input_and_output_and_hides_the_opponents() {
+    fn autopilot_card_shows_both_stages_received_thought_wrote_and_hides_the_opponents() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let mut runtime = runtime("autopilot-io", size);
-            // Input: the packet as sent and every candidate plan with its steps and score.
-            let packet = text_of(&runtime, "bbk-autopilot-packet").expect("packet");
-            assert!(
-                packet.starts_with("BBK tactics on a 14x14 grid."),
-                "{size:?}"
-            );
-            assert!(packet.contains("your bomb at 6,7"));
-            assert!(runtime.find("bbk-autopilot-plans").is_some());
-            let chosen =
-                "C2 · score 1795 · MOVE [8, 10], MOVE [7, 10], THROW [5, 9], END TURN (chosen)";
-            assert!(runtime
-                .elements()
-                .iter()
-                .any(|element| element.text.as_deref() == Some(chosen)));
-            assert!(runtime.elements().iter().any(|element| {
-                element.key.as_deref() == Some("bbk-autopilot-copy") && element.role == "button"
-            }));
-            // Thought: the model's written reason, then its scores ranked, planner beside.
-            assert_eq!(
-                text_of(&runtime, "bbk-autopilot-reason").as_deref(),
-                Some(
-                    "Reason (model text): The throw hits the enemy Knight while it has no shield."
-                )
-            );
-            assert!(runtime.find("bbk-autopilot-scores-only").is_none());
-            let scores: Vec<String> = runtime
+            // Stage 1, posture. Received: the prompt as sent, no move list, a copy action.
+            let posture = text_of(&runtime, "bbk-autopilot-posture-prompt").expect("posture");
+            assert!(posture.contains("Choose a posture for P1-B1"), "{size:?}");
+            assert!(posture.ends_with("Posture:") && !posture.contains("Routes:"));
+            for key in ["bbk-autopilot-posture-copy", "bbk-autopilot-route-copy"] {
+                assert!(runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some(key) && element.role == "button"
+                }));
+            }
+            // Thought: options ranked by the model, planner score beside, tokens.
+            let lines: Vec<String> = runtime
                 .elements()
                 .into_iter()
                 .filter_map(|element| element.text)
                 .filter(|text| text.contains("% · logit"))
                 .collect();
             assert_eq!(
-                scores,
+                &lines[..3],
                 [
-                    "C2 · 54.6% · logit 1.83 · planner 1795",
-                    "C1 · 29.3% · logit 1.21 · planner 1840",
-                    "C3 · 16.1% · logit 0.61 · planner 1620",
+                    "ADVANCE · 54.6% · logit 1.83 · planner -130 (chosen)",
+                    "RETREAT · 29.3% · logit 1.21 · planner -170",
+                    "END_TURN · 16.1% · logit 0.61 · planner -170",
                 ]
             );
             assert_eq!(
-                text_of(&runtime, "bbk-autopilot-latency").as_deref(),
-                Some("Latency: choice 312 ms · reason 640 ms")
+                text_of(&runtime, "bbk-autopilot-posture-tokens").as_deref(),
+                Some("Tokens: 118/1024")
             );
-            // Wrote: the raw answer, the choice, its source and which steps ran.
+            // Wrote: the raw answer and the validated record.
             assert_eq!(
-                text_of(&runtime, "bbk-autopilot-raw").as_deref(),
-                Some(r#"Answer 2 -> {"v":1,"decision":"D18_2","choice":"C2"}"#)
+                text_of(&runtime, "bbk-autopilot-posture-raw").as_deref(),
+                Some(
+                    r#"Answer advance -> {"v":2,"decision":"D18_2","stage":"posture","choice":"ADVANCE"}"#
+                )
+            );
+            // Stage 2, route: routes A1..A3 plus END_TURN, the reason, tokens with reason room.
+            let route = text_of(&runtime, "bbk-autopilot-route-prompt").expect("route");
+            assert!(route.contains("3. A3: Plant at [8, 10]\n0. End turn\nBest route number:"));
+            assert_eq!(
+                &lines[3..],
+                [
+                    "A2 · 47.3% · logit 1.75 · planner -65 · Move to [7, 10] (2 steps), then throw at [5, 9] (chosen)",
+                    "A1 · 33.3% · logit 1.40 · planner -30 · Move to [6, 11] (2 steps)",
+                    "A3 · 10.1% · logit 0.40 · planner -100 · Plant at [8, 10]",
+                    "END_TURN · 8.3% · logit 0.20 · End turn",
+                ]
             );
             assert_eq!(
-                text_of(&runtime, "bbk-autopilot-source").as_deref(),
-                Some("C2 · model · 312 ms")
+                text_of(&runtime, "bbk-autopilot-route-reason").as_deref(),
+                Some(
+                    "Reason (model text): The throw hits the enemy Knight while it has no shield."
+                )
             );
+            assert!(
+                runtime.find("bbk-autopilot-posture-reason").is_none(),
+                "one reason per turn"
+            );
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-route-tokens").as_deref(),
+                Some("Tokens: 164/1024 (+40 for the reason)")
+            );
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-route-latency").as_deref(),
+                Some("Latency: choice 290 ms · reason 640 ms")
+            );
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-route-source").as_deref(),
+                Some("A2 · model · 290 ms")
+            );
+            // Steps that ran.
             let steps: Vec<String> = runtime
                 .elements()
                 .into_iter()
@@ -2151,7 +2236,6 @@ mod tests {
                 ]
             );
             assert!(runtime.find("bbk-autopilot-cut").is_some());
-            // The opponent's decision is only named, never shown.
             assert_eq!(
                 text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
                 Some("Turn 4 · P2-B1: hidden (opponent's Auto pilot)")
@@ -2159,17 +2243,22 @@ mod tests {
             // Keyboard: Space on the focused toggle collapses the card.
             press_with_keyboard(&mut runtime, "bbk-autopilot-toggle");
             assert!(!runtime.state.bbk.autopilot_open);
-            assert!(runtime.find("bbk-autopilot-packet").is_none(), "{size:?}");
+            assert!(
+                runtime.find("bbk-autopilot-route-prompt").is_none(),
+                "{size:?}"
+            );
             assert!(runtime.elements().iter().any(|element| {
                 element.key.as_deref() == Some("bbk-autopilot-toggle")
                     && element.label.as_deref()
-                        == Some("Auto pilot input and output: turn 5 · P1-B1 · C2 · model · 312 ms")
+                        == Some(
+                            "Auto pilot input and output: turn 5 · P1-B1 · ADVANCE · A2 · model",
+                        )
             }));
         }
     }
 
     #[test]
-    fn autopilot_card_names_the_fallback_reason_and_follows_the_viewer() {
+    fn autopilot_card_names_each_stage_fallback_and_follows_the_viewer() {
         let mut state = crate::tests::registered_fixture();
         assert!(state.seed_bbk_fixture("autopilot-io"));
         state.bbk.autopilot_last = vec![fixture_decision(
@@ -2187,22 +2276,30 @@ mod tests {
         runtime.frame(0.0);
         runtime.frame(0.1);
         assert_eq!(
-            text_of(&runtime, "bbk-autopilot-source").as_deref(),
-            Some("C1 · fallback (worker busy) · 0 ms")
+            text_of(&runtime, "bbk-autopilot-posture-source").as_deref(),
+            Some("ADVANCE · fallback (worker busy) · 0 ms")
         );
         assert_eq!(
-            text_of(&runtime, "bbk-autopilot-reason").as_deref(),
+            text_of(&runtime, "bbk-autopilot-route-source").as_deref(),
+            Some("A1 · fallback (worker busy) · 0 ms")
+        );
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-posture-prompt").as_deref(),
+            Some("No prompt sent (worker busy).")
+        );
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-route-reason").as_deref(),
             Some("No reason: worker busy")
         );
-        assert!(runtime.find("bbk-autopilot-scores-only").is_some());
+        assert!(runtime.find("bbk-autopilot-route-scores-only").is_some());
         assert_eq!(
-            text_of(&runtime, "bbk-autopilot-raw").as_deref(),
+            text_of(&runtime, "bbk-autopilot-route-raw").as_deref(),
             Some("No model answer.")
         );
-        // From P2's view, P1's decision is the opponent's: no packet, no plans.
+        // From P2's view, P1's decision is the opponent's: nothing of it shows.
         runtime.update(|state, _| state.bbk.perspective = Some(Team::P2));
         runtime.frame(0.2);
-        assert!(runtime.find("bbk-autopilot-packet").is_none());
+        assert!(runtime.find("bbk-autopilot-route-prompt").is_none());
         assert_eq!(
             text_of(&runtime, "bbk-autopilot-opponent").as_deref(),
             Some("Turn 5 · P1-B1: hidden (opponent's Auto pilot)")
@@ -2212,13 +2309,13 @@ mod tests {
     #[test]
     fn timeline_expands_recorded_decisions_and_marks_older_turns_not_recorded() {
         let mut runtime = runtime("autopilot-io-timeline", (1280.0, 800.0));
-        assert!(runtime.find("bbk-decision-18-packet").is_some());
+        assert!(runtime.find("bbk-decision-18-posture-prompt").is_some());
         assert_eq!(
-            text_of(&runtime, "bbk-decision-18-source").as_deref(),
-            Some("C2 · model · 312 ms")
+            text_of(&runtime, "bbk-decision-18-route-source").as_deref(),
+            Some("A2 · model · 290 ms")
         );
         press_with_keyboard(&mut runtime, "bbk-decision-18");
-        assert!(runtime.find("bbk-decision-18-packet").is_none());
+        assert!(runtime.find("bbk-decision-18-route-prompt").is_none());
         assert!(runtime.find("bbk-decision-18").is_some(), "the row stays");
         assert!(runtime.find("bbk-autopilot-not-recorded").is_none());
         runtime.update(|state, _| {
@@ -2251,8 +2348,8 @@ mod tests {
         runtime.frame(0.0);
         runtime.frame(0.1);
         assert!(runtime.find("bbk-decision-18-hidden").is_some());
-        assert!(runtime.find("bbk-decision-18-packet").is_none());
-        assert!(runtime.find("bbk-decision-18-plans").is_none());
+        assert!(runtime.find("bbk-decision-18-posture-prompt").is_none());
+        assert!(runtime.find("bbk-decision-18-route-scores").is_none());
     }
 
     #[test]

@@ -63,34 +63,46 @@ A third Knight attack is rejected with `attack_limit` and spends nothing. The cl
 
 Each roster row has its own **Auto pilot** switch, off by default, bound to the unit ID. Auto pilot runs only while the existing Assistant setting is on and its phase is `ready` (`AutopilotAvailability::from_assistant`). Otherwise the switches are disabled with the reason and an **Open Settings** action, and Auto pilot units play manually.
 
-On an Auto pilot turn the companion:
+### Two decisions per turn: posture, then route
 
-1. Builds the deterministic shortlist (up to 6 plans) from the unit's own belief state (opponent-hidden bombs removed, no RNG).
-2. Builds a BBK-only prompt from the same view (`bbk::autopilot::prompt`): the unit, the public board by role, its team's bombs and the numbered plans. Other units' plans and hidden state never enter it.
-3. Sends an isolated `choose` command to the one admitted Inbox model owner (`QaWorkerSupervisor::choose`). The worker scores one token per plan number in a single forward pass and returns a label; it never generates free text.
-4. Turns the label into `{"v":1,"decision":"D<revision>_<epoch>","choice":"C<n>"}` and validates it against the issued shortlist. The plan runs as `autopilot`.
-5. Falls back to the top plan, recorded as `fallback`, when the worker is busy with an Inbox turn (BBK never waits for Inbox), the choice is not negotiated, the reply is malformed or out of range, or 1.5 s pass.
+Everything below comes from the acting unit's own belief state (opponent-hidden bombs removed, no RNG, no future rolls). Rulesets v1 and v2 are unchanged, so recorded sessions replay as before; the new planner logic is versioned as `planner::ROUTE_VERSION` 1.
 
-The worker negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `choice: true` in its two-pass ready reply, so older packs never receive it.
+1. **Posture (model call 1).** The prompt (`autopilot::posture_prompt`) is the unit's view: itself, the other living units by role and its team's bombs, with no move list. The model picks `advance`, `retreat` or `end`, shown as `ADVANCE`, `RETREAT`, `END_TURN`.
+2. **Route (model call 2).** The planner computes up to 4 distinct routes for that posture (`planner::routes`, at least 3 when the board allows). The prompt (`autopilot::route_prompt`) lists them as `1. A1: …` (or `R1`) plus `0. End turn`. When fewer than 3 exist, it says how many and why, e.g. `Note: only 2 distinct retreat routes: few reachable cells (blocked by units, the board edge or AP).` END_TURN is an option in both calls. A posture of END_TURN skips call 2.
+
+| | ADVANCE | RETREAT |
+| --- | --- | --- |
+| Objective | Team value (the existing integer scoring) + 25 per cell closer to the nearest enemy − 120 per point of damage the unit could take before its next turn | 100 per own health and shield point − 120 per threat point + 40 per cell from the nearest enemy (cap 8) − 15 per cell from the nearest ally (cap 8) − field exposure |
+| Rejected | Any route ending at expected lethal risk (threat ≥ health + shield), and routes that neither close in, deal damage nor act | Routes that end closer to the nearest enemy, and routes that do not move or act |
+
+Threat is what the unit's team can see: enemy Knights within one turn's reach (2 attacks), enemy Bombers within move plus throw range 3, active enemy fields, and known enemy bombs. **Distinct** means a different end cell and either a different path class (left, right or straight of the line to the nearest enemy) or different actions. Each route is a full turn (moves and actions within AP, the attack cap and the free step) ending in END_TURN, found with the same beam and expansion limits as before, ranked by the posture's objective. The planner's own posture (`planner::best_posture`) is the one whose top route leaves the team best off, with ending the turn as the bar.
+
+**Fallback per stage.** Call 1 fails: the planner's posture, then call 2 still asks the model. Call 2 fails: that posture's top route (END_TURN when it has none). Each stage records its own `fallback` reason: `busy`, `timeout`, `malformed`, `not_negotiated`, `unavailable` (no model attached), `single_plan`, `error`. The record's `source` is `autopilot` only when both stages were the model's picks.
+
+The worker scores one first token per label in a single forward pass (`choose`); it never generates free text for a choice. It negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `choice: true` in its two-pass ready reply, so older packs never receive it.
+
+**Context.** The packed model is GPT-2 small: `n_positions` 1024 (`QA_GPT2_POSITIONS`). The worker counts prompt tokens with its own tokenizer and returns the count with each choice; the card shows `Tokens: <prompt>/<limit>` and, on the route stage, `(+40 for the reason)`. The prompts hold no history, only current tactical facts; prompts over 4096 bytes are refused before they reach the model.
 
 ### What Auto pilot received, thought and wrote
 
-Every plan selection writes one versioned `AutopilotDecision` record (`v: 1`), and the client shows it in two places:
+Every selection writes one versioned `AutopilotDecision` record (`v: 2`; records of another version read as "not recorded"), and the client shows it in two places:
 
-- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab to it, then Space) expands three sections. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
+- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab to it, then Space) expands both stages. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
 - **Data → BBK timeline:** each recorded decision gets an expandable row right after the first Auto pilot action it caused. An Auto pilot turn recorded before these records existed shows `Auto pilot input and output: not recorded.`
 
-| Section | Fields | Shown as |
-| --- | --- | --- |
-| **Received** | `packet` | The prompt exactly as sent to the worker: the unit, the public board by role, its team's bombs and the numbered plans 1..6 (C1..C6), capped at 8 KB, with **Copy prompt**. When no request was sent, the reason. |
-| **Thought** | `reason_text`, `reason_missing`, `scores`, `latency_ms`, `reason_ms` | `Reason (model text): …`, or `No reason: <cause>` plus `Scores only (no written reasoning).` Then each option ranked by its first-token logit: `C2 · 54.6% · logit 1.83 · planner 1795` (softmax over the shortlist, the deterministic planner score beside it). Then `Latency: choice 312 ms · reason 640 ms`. |
-| **Wrote** | `raw_label`, `wrote`, `choice`, `source`, `reason`, `plans`, `ran`, `cut_short` | The worker's answer and the validated record, e.g. `Answer 2 -> {"v":1,"decision":"D18_2","choice":"C2"}`; `C2 · model · 312 ms` or `C1 · fallback (worker busy) · 0 ms`; the C1..C6 plans with steps and scores; each step of the chosen plan marked `ran` or `cut short`. |
+Each stage (`DecisionStage`) shows:
 
-Fallback reasons: `busy`, `timeout`, `malformed`, `not_negotiated`, `unavailable` (no model attached), `single_plan`, `error`. A plan is cut short when an interruption (damage, defeat, game end) or a rejection stops it; the replan after an interruption is its own record.
+| Section | Shown as |
+| --- | --- |
+| **Received** | The prompt exactly as sent, capped at 8 KB, with **Copy prompt**. When nothing was sent, the reason. |
+| **Thought** | On the route stage, the written reason first: `Reason (model text): …`, or `No reason: <cause>` plus `Scores only (no written reasoning).` Then every option ranked by its first-token logit with the planner score beside it: `ADVANCE · 54.6% · logit 1.83 · planner -130`. Then `Tokens: 164/1024 (+40 for the reason)` and `Latency: choice 290 ms · reason 640 ms`. |
+| **Wrote** | The worker's answer and the validated record, e.g. `Answer 2 -> {"v":2,"decision":"D18_2","stage":"route","choice":"A2"}`; then `A2 · model · 290 ms` or `A1 · fallback (worker busy) · 0 ms`. |
 
-**The written reason.** After a model choice is validated, the companion sends the same worker an isolated `reason` command: the same prompt, the chosen number and `Reason for C<n>:`. The worker writes greedily up to 40 tokens and stops at the first sentence end or its 2 s budget (`QaReasonRequest`); the companion backstop is 3 s. The command uses `try_lock` like `choose`, so a busy worker means `No reason: worker busy` and never a wait on an Inbox turn. It runs alongside the plan: the plan's actions commit while the reason is written, and the reason never changes the choice or the plan. The text is reduced to plain one-sentence text of at most 320 bytes (`qa_plain_reason`). Fallback choices ask for no reason. The receipt returns once the reason is in or its budget ends, so a live Auto pilot turn can take up to about 2 s longer. The `reason` command ships with `choose` and uses the same `choice` negotiation.
+Then **Steps that ran**: each step of the chosen route marked `ran` or `cut short`. A route is cut short when an interruption (damage, defeat, game end) or a rejection stops it; the replan after an interruption is its own record.
 
-Privacy: the record is the acting unit's own view. The companion projects it before serialization (`AutopilotDecision::project`): the other side's copy keeps only the unit, turn, revision and source, with `hidden: true`. The packet is built from the unit's belief state, so it never holds the RNG checkpoint or an opponent-hidden bomb. The worker's typed failure (`FallbackReason`) travels inside its error, so the reason survives the companion boundary.
+**The written reason.** After the route is picked by the model (or END_TURN at the posture), the companion sends the same worker an isolated `reason` command: that stage's prompt, the model's answer and `Reason for <choice>:`. The worker writes greedily up to 40 tokens and stops at the first sentence end or its 2 s budget (`QaReasonRequest`); the companion backstop is 3 s. It uses `try_lock` like `choose`, so a busy worker means `No reason: worker busy` and never a wait on an Inbox turn. It runs alongside the route: the actions commit while the reason is written, and the reason never changes the choice. The text is reduced to plain one-sentence text of at most 320 bytes (`qa_plain_reason`). Fallback picks ask for no reason. The receipt returns once the reason is in or its budget ends, so a live Auto pilot turn can take up to about 2 s longer. The `reason` command ships with `choose` and uses the same `choice` negotiation.
+
+Privacy: the record is the acting unit's own view. The companion projects it before serialization (`AutopilotDecision::project`): the other side's copy keeps only the unit, turn, revision and source, with `hidden: true`. The prompts are built from the unit's belief state, so they never hold the RNG checkpoint or an opponent-hidden bomb. The worker's typed failure (`FallbackReason`) travels inside its error, so the reason survives the companion boundary.
 
 ## Service and storage
 
@@ -105,10 +117,10 @@ The timeline shows each turn's end snapshot and an **event n of m** label. Stepp
 
 ## Tests
 
-- `argos-osint-core` lib: `bbk::tests` (rules, timing, visibility, replay, planner determinism, v2 rulings: attack cap, shield strip, recovery, ranges, costs, first-turn AP, sudden-death shrink and health count, v1 replay unchanged) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging, decision record round trip and version skip).
+- `argos-osint-core` lib: `bbk::tests` (two-stage planner: `each_posture_offers_three_or_more_distinct_routes_and_end_turn_stays_separate`, `boxed_in_units_get_fewer_routes_and_the_reason`, `an_advance_never_ends_at_expected_lethal_risk`; rules, timing, visibility, replay, planner determinism, v2 rulings: attack cap, shield strip, recovery, ranges, costs, first-turn AP, sudden-death shrink and health count, v1 replay unchanged) and `storage::bbk::tests` (embedded commit, stale writer, owner isolation, paging, decision record round trip and version skip).
 - `fleetworks-contracts` lib: `bbk::tests` (including `autopilot_decisions_hide_from_the_other_side_cap_packets_and_round_trip`), `ipc::tests::bbk_operations_round_trip_through_typed_routes`.
 - `argos-osint-api` lib: `context_boundary::tests::apps_routes_require_registered_context_and_never_fall_back_to_global_read`.
 - `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, attack cap, Auto pilot fallback, Auto pilot card and timeline rows with input, output, fallback reason, hidden opponent and keyboard toggle, health-gated listing, timeline frames, headless Runtime scenes at 1280×800 and 640×480).
-- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*`, `decision_records_*`, `reasons_attach_text_or_why_not_and_never_change_the_choice` (validated choice, fallback reasons, reason text, busy, timeout and malformed reasons, the record and its projection) and, with `embedded`, `the_reason_is_written_after_the_move_commits_and_lands_in_the_record_and_history`. `argos-api-host` bin also runs `qa_worker::tests::reason_*` (plain text, no waiting on Inbox, negotiation).
+- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::two_stages_pick_a_posture_then_a_route_and_record_both`, `each_stage_falls_back_on_its_own_and_end_turn_is_always_offered`, `the_route_reason_attaches_text_or_why_not_and_never_changes_the_choice` (both stages, per-stage fallback, END_TURN in both calls, reason text, busy, timeout and malformed reasons, tokens, the record and its projection) and, with `embedded`, `the_reason_is_written_after_the_move_commits_and_lands_in_the_record_and_history`. `argos-api-host` bin also runs `qa_worker::tests::reason_*` (plain text, no waiting on Inbox, negotiation).
 - `services/api-host/tests/http_ipc_parity.rs`: BBK over IPC, 404 over Distributed HTTP.
-- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path), `bbk-autopilot-io` (the live Auto pilot card expanded: Received, Thought, Wrote) and `bbk-autopilot-io-timeline` (a recorded decision expanded in the timeline log). The live board tints this turn's blast cells and ghost-hit units from the recent events.
+- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path), `bbk-autopilot-io` (the live Auto pilot card expanded: posture and route stages, each with Received, Thought, Wrote) and `bbk-autopilot-io-timeline` (a recorded decision expanded in the timeline log). The live board tints this turn's blast cells and ghost-hit units from the recent events.

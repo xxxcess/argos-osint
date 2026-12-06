@@ -7,14 +7,17 @@ use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
+use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::Fright;
 use fleetworks_contracts::bbk::Outcome;
-use fleetworks_contracts::bbk::PlanView;
+use fleetworks_contracts::bbk::Posture;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionView;
+use fleetworks_contracts::bbk::StageKind;
+use fleetworks_contracts::bbk::StageOption;
 use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::Trace;
 use fleetworks_contracts::bbk::UnitKind;
@@ -814,24 +817,14 @@ fn step_text(command: &Command) -> String {
     }
 }
 
-fn plan_text(plan: &PlanView) -> String {
-    let steps: Vec<String> = plan.commands.iter().map(step_text).collect();
-    format!(
-        "{} · score {} · {}",
-        plan.choice,
-        plan.score,
-        steps.join(", ")
-    )
-}
-
-/// Where the chosen plan came from: the model, or the fallback and why.
-pub(crate) fn decision_source_text(decision: &AutopilotDecision) -> String {
-    let mut text = match (decision.source, decision.reason) {
+/// Where a stage's pick came from: the model, or the fallback and why.
+fn stage_source_text(stage: &DecisionStage) -> String {
+    let mut text = match (stage.source, stage.reason) {
         (DecisionSource::Autopilot, _) => "model".to_owned(),
         (_, Some(reason)) => format!("fallback ({})", reason.text()),
         _ => "fallback".to_owned(),
     };
-    if let Some(ms) = decision.latency_ms {
+    if let Some(ms) = stage.latency_ms {
         text.push_str(&format!(" · {ms} ms"));
     }
     text
@@ -842,11 +835,16 @@ pub(crate) fn decision_summary(decision: &AutopilotDecision) -> String {
     if decision.hidden {
         return format!("{} · hidden (opponent's Auto pilot)", decision.unit);
     }
+    let source = if decision.source == DecisionSource::Autopilot {
+        "model"
+    } else {
+        "fallback"
+    };
     format!(
-        "{} · {} · {}",
+        "{} · {} · {} · {source}",
         decision.unit,
-        decision.choice.as_deref().unwrap_or("no plan"),
-        decision_source_text(decision)
+        decision.posture.map_or("no posture", Posture::label),
+        decision.choice.as_deref().unwrap_or("no route"),
     )
 }
 
@@ -861,31 +859,66 @@ fn milli(value: i32) -> String {
     format!("{:.2}", f64::from(value) / 1000.0)
 }
 
-/// What the model received, thought and wrote for one Auto pilot decision. `key`
-/// prefixes every element key.
-pub(crate) fn autopilot_detail(
-    decision: &AutopilotDecision,
+fn option_line(option: &StageOption, chosen: bool, kit: &Kit) -> El {
+    let mut parts = vec![option.label.clone()];
+    if let Some(share) = option.probability_permille {
+        parts.push(format!("{:.1}%", f64::from(share) / 10.0));
+    }
+    if let Some(logit) = option.logit_milli {
+        parts.push(format!("logit {}", milli(logit)));
+    }
+    if let Some(score) = option.planner_score {
+        parts.push(format!("planner {score}"));
+    }
+    if !option.summary.is_empty() {
+        parts.push(option.summary.clone());
+    }
+    let mut text = parts.join(" · ");
+    if chosen {
+        text.push_str(" (chosen)");
+    }
+    rune::text(text)
+        .font(if chosen {
+            kit.ty.small_medium
+        } else {
+            kit.ty.small
+        })
+        .color(if chosen {
+            StatusTone::Accent.fg()
+        } else {
+            kit.c.text_muted
+        })
+        .wrap()
+}
+
+/// One model call's Received, Thought and Wrote. `reason` is the turn's written reason,
+/// shown under Thought on the last stage.
+fn stage_detail(
+    stage: &DecisionStage,
     key: &str,
+    reason: Option<&AutopilotDecision>,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    if decision.hidden {
-        return quiet("Hidden (opponent's Auto pilot)", kit).key(format!("{key}-hidden"));
-    }
-    // Received: the prompt exactly as sent (it lists C1..C6 as numbered plans).
+    let (name, title) = match stage.stage {
+        StageKind::Posture => ("posture", "Stage 1 · Posture"),
+        StageKind::Route => ("route", "Stage 2 · Route"),
+    };
+    let key = format!("{key}-{name}");
+    // Received: the prompt exactly as sent.
     let mut received = rune::col()
         .key(format!("{key}-received"))
         .role("group")
-        .label("Received")
+        .label(format!("{title}: received"))
         .w_full()
         .gap(4.0)
         .child(section_title("Received", kit));
-    match decision.packet.clone() {
-        Some(packet) => {
+    match stage.prompt.clone() {
+        Some(prompt) => {
             received = received
                 .child(
-                    rune::text(packet.clone())
-                        .key(format!("{key}-packet"))
+                    rune::text(prompt.clone())
+                        .key(format!("{key}-prompt"))
                         .label("Prompt as sent")
                         .font(kit.ty.mono)
                         .color(kit.c.text_muted)
@@ -895,7 +928,7 @@ pub(crate) fn autopilot_detail(
                 .child(
                     ActionButton::new("Copy prompt")
                         .key(format!("{key}-copy"))
-                        .on_press_tx(move |_state: &mut State, tx| tx.copy(packet.clone()))
+                        .on_press_tx(move |_state: &mut State, tx| tx.copy(prompt.clone()))
                         .build(kit, preferences, None),
                 );
         }
@@ -904,154 +937,89 @@ pub(crate) fn autopilot_detail(
                 quiet(
                     format!(
                         "No prompt sent ({}).",
-                        decision
+                        stage
                             .reason
                             .map_or("no model request", |reason| reason.text())
                     ),
                     kit,
                 )
-                .key(format!("{key}-packet")),
+                .key(format!("{key}-prompt")),
             );
         }
     }
-    // Thought: the written reason, then each option's score beside its planner score.
-    let reason = match (&decision.reason_text, decision.reason_missing) {
-        (Some(text), _) => format!("Reason (model text): {text}"),
-        (None, Some(missing)) => format!("No reason: {}", missing.text()),
-        (None, None) => "No reason recorded.".to_owned(),
-    };
+    // Thought: the reason (last stage), then every option ranked by the model's logit,
+    // the planner's score beside it, then tokens and latency.
     let mut thought = rune::col()
         .key(format!("{key}-thought"))
         .role("group")
-        .label("Thought")
+        .label(format!("{title}: thought"))
         .w_full()
         .gap(4.0)
-        .child(section_title("Thought", kit))
-        .child(
-            rune::text(reason)
+        .child(section_title("Thought", kit));
+    if let Some(decision) = reason {
+        let text = match (&decision.reason_text, decision.reason_missing) {
+            (Some(text), _) => format!("Reason (model text): {text}"),
+            (None, Some(missing)) => format!("No reason: {}", missing.text()),
+            (None, None) => "No reason recorded.".to_owned(),
+        };
+        thought = thought.child(
+            rune::text(text)
                 .key(format!("{key}-reason"))
                 .font(kit.ty.small)
                 .color(kit.c.text_base)
                 .wrap()
                 .selectable(true),
         );
-    if decision.reason_text.is_none() {
-        thought = thought.child(
-            quiet("Scores only (no written reasoning).", kit).key(format!("{key}-scores-only")),
-        );
+        if decision.reason_text.is_none() {
+            thought = thought.child(
+                quiet("Scores only (no written reasoning).", kit).key(format!("{key}-scores-only")),
+            );
+        }
     }
-    let mut ranked: Vec<_> = decision.scores.iter().collect();
-    ranked.sort_by_key(|score| std::cmp::Reverse(score.logit_milli));
+    let mut ranked: Vec<&StageOption> = stage.options.iter().collect();
+    ranked.sort_by_key(|option| std::cmp::Reverse(option.logit_milli.unwrap_or(i32::MIN)));
     let mut scores = rune::col()
         .key(format!("{key}-scores"))
         .role("list")
-        .label("Model scores")
+        .label("Options")
         .gap(2.0);
-    for score in &ranked {
-        let planner = decision
-            .plans
-            .iter()
-            .find(|plan| plan.choice == score.choice)
-            .map_or_else(String::new, |plan| format!(" · planner {}", plan.score));
-        let chosen = decision.choice.as_deref() == Some(score.choice.as_str());
-        scores = scores.child(
-            rune::text(format!(
-                "{} · {:.1}% · logit {}{planner}",
-                score.choice,
-                f64::from(score.probability_permille) / 10.0,
-                milli(score.logit_milli)
-            ))
-            .font(if chosen {
-                kit.ty.small_medium
-            } else {
-                kit.ty.small
-            })
-            .color(if chosen {
-                StatusTone::Accent.fg()
-            } else {
-                kit.c.text_muted
-            })
-            .wrap(),
-        );
-    }
-    if ranked.is_empty() {
-        scores = scores.child(quiet("No model scores.", kit));
-    }
-    let mut timing = Vec::new();
-    if let Some(ms) = decision.latency_ms {
-        timing.push(format!("choice {ms} ms"));
-    }
-    if let Some(ms) = decision.reason_ms {
-        timing.push(format!("reason {ms} ms"));
+    for option in ranked {
+        scores = scores.child(option_line(option, option.label == stage.choice, kit));
     }
     thought = thought.child(scores);
+    if let Some(note) = &stage.note {
+        thought = thought.child(quiet(format!("Note: {note}."), kit).key(format!("{key}-note")));
+    }
+    if let (Some(used), Some(limit)) = (stage.prompt_tokens, stage.token_limit) {
+        let extra = reason
+            .and_then(|decision| decision.reason_max_tokens)
+            .map_or_else(String::new, |max| format!(" (+{max} for the reason)"));
+        thought = thought.child(
+            quiet(format!("Tokens: {used}/{limit}{extra}"), kit).key(format!("{key}-tokens")),
+        );
+    }
+    let mut timing = Vec::new();
+    if let Some(ms) = stage.latency_ms {
+        timing.push(format!("choice {ms} ms"));
+    }
+    if let Some(ms) = reason.and_then(|decision| decision.reason_ms) {
+        timing.push(format!("reason {ms} ms"));
+    }
     if !timing.is_empty() {
         thought = thought.child(
             quiet(format!("Latency: {}", timing.join(" · ")), kit).key(format!("{key}-latency")),
         );
     }
-    // Wrote: the raw answer, the resolved plan, its source and which steps ran.
-    let raw = match (&decision.raw_label, &decision.wrote) {
+    // Wrote: the raw answer, then the pick and where it came from.
+    let raw = match (&stage.raw_label, &stage.wrote) {
         (Some(label), Some(wrote)) => format!("Answer {label} -> {wrote}"),
-        (Some(label), None) => format!("Answer {label} (not a valid plan)"),
+        (Some(label), None) => format!("Answer {label} (not one of the options)"),
         (None, _) => "No model answer.".to_owned(),
     };
-    let mut plans = rune::col()
-        .key(format!("{key}-plans"))
-        .role("list")
-        .label("Candidate plans")
-        .gap(2.0);
-    for plan in &decision.plans {
-        let chosen = decision.choice.as_deref() == Some(plan.choice.as_str());
-        let text = if chosen {
-            format!("{} (chosen)", plan_text(plan))
-        } else {
-            plan_text(plan)
-        };
-        plans = plans.child(
-            rune::text(text)
-                .font(if chosen {
-                    kit.ty.small_medium
-                } else {
-                    kit.ty.small
-                })
-                .color(if chosen {
-                    StatusTone::Accent.fg()
-                } else {
-                    kit.c.text_muted
-                })
-                .wrap(),
-        );
-    }
-    let mut steps = rune::col()
-        .key(format!("{key}-steps"))
-        .role("list")
-        .label("Plan steps")
-        .gap(2.0);
-    if let Some(plan) = decision.chosen() {
-        for (index, command) in plan.commands.iter().enumerate() {
-            let ran = index < usize::from(decision.ran);
-            steps = steps.child(
-                rune::text(format!(
-                    "{}. {} · {}",
-                    index + 1,
-                    step_text(command),
-                    if ran { "ran" } else { "cut short" }
-                ))
-                .font(kit.ty.small)
-                .color(if ran {
-                    kit.c.text_base
-                } else {
-                    StatusTone::Warn.fg()
-                })
-                .wrap(),
-            );
-        }
-    }
-    let mut wrote = rune::col()
+    let wrote = rune::col()
         .key(format!("{key}-wrote"))
         .role("group")
-        .label("Wrote")
+        .label(format!("{title}: wrote"))
         .w_full()
         .gap(4.0)
         .child(section_title("Wrote", kit))
@@ -1064,33 +1032,86 @@ pub(crate) fn autopilot_detail(
                 .selectable(true),
         )
         .child(
-            rune::text(format!(
-                "{} · {}",
-                decision.choice.as_deref().unwrap_or("no plan"),
-                decision_source_text(decision)
-            ))
-            .key(format!("{key}-source"))
-            .role("status")
-            .font(kit.ty.small_medium)
-            .color(kit.c.text_base)
-            .wrap(),
-        )
-        .child(plans)
-        .child(steps);
-    if decision.cut_short {
-        wrote = wrote.child(
-            quiet("The plan stopped early: an interruption or a replan.", kit)
-                .key(format!("{key}-cut")),
+            rune::text(format!("{} · {}", stage.choice, stage_source_text(stage)))
+                .key(format!("{key}-source"))
+                .role("status")
+                .font(kit.ty.small_medium)
+                .color(kit.c.text_base)
+                .wrap(),
         );
-    }
     rune::col()
-        .key(format!("{key}-detail"))
+        .key(key)
+        .role("group")
+        .label(title)
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(6.0)
+        .child(section_title(title, kit).font(kit.ty.body_medium))
         .child(received)
         .child(thought)
         .child(wrote)
+}
+
+/// Both stages of one Auto pilot decision, then the steps that ran. `key` prefixes
+/// every element key.
+pub(crate) fn autopilot_detail(
+    decision: &AutopilotDecision,
+    key: &str,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    if decision.hidden {
+        return quiet("Hidden (opponent's Auto pilot)", kit).key(format!("{key}-hidden"));
+    }
+    let mut detail = rune::col()
+        .key(format!("{key}-detail"))
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0);
+    let last = decision.stages.len().saturating_sub(1);
+    for (index, stage) in decision.stages.iter().enumerate() {
+        let reason = (index == last).then_some(decision);
+        detail = detail.child(stage_detail(stage, key, reason, preferences, kit));
+    }
+    if decision.stages.is_empty() {
+        detail = detail.child(quiet("No stages recorded.", kit));
+    }
+    let mut steps = rune::col()
+        .key(format!("{key}-steps"))
+        .role("list")
+        .label("Steps that ran")
+        .gap(2.0);
+    let commands = decision
+        .chosen()
+        .map_or_else(|| vec![Command::EndTurn], |plan| plan.commands.clone());
+    for (index, command) in commands.iter().enumerate() {
+        let ran = index < usize::from(decision.ran);
+        steps = steps.child(
+            rune::text(format!(
+                "{}. {} · {}",
+                index + 1,
+                step_text(command),
+                if ran { "ran" } else { "cut short" }
+            ))
+            .font(kit.ty.small)
+            .color(if ran {
+                kit.c.text_base
+            } else {
+                StatusTone::Warn.fg()
+            })
+            .wrap(),
+        );
+    }
+    detail = detail
+        .child(section_title("Steps that ran", kit))
+        .child(steps);
+    if decision.cut_short {
+        detail = detail.child(
+            quiet("The route stopped early: an interruption or a replan.", kit)
+                .key(format!("{key}-cut")),
+        );
+    }
+    detail
 }
 
 /// Expandable row header shared by the side panel card and the timeline log.

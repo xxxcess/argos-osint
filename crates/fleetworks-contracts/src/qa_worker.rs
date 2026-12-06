@@ -1438,6 +1438,10 @@ pub struct QaChoiceAnswer {
     pub choice: Option<String>,
     /// First-token logits in request option order; empty when the worker did not score.
     pub scores: Vec<f32>,
+    /// Prompt tokens as the worker's tokenizer counted them (0 when unscored).
+    pub input_tokens: u16,
+    /// The model's context limit in positions (0 when unknown).
+    pub position_tokens: u16,
 }
 
 /// One short reason for an already validated choice. The choice never depends on it.

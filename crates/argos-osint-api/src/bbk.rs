@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use argos_osint_core::bbk::autopilot;
 use argos_osint_core::bbk::autopilot::Decision;
 use argos_osint_core::bbk::perspective;
 use argos_osint_core::bbk::planner;
@@ -40,11 +41,13 @@ use fleetworks_contracts::bbk::CommandRequest;
 use fleetworks_contracts::bbk::ControlRequest;
 use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
+use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
-use fleetworks_contracts::bbk::LabelScore;
+use fleetworks_contracts::bbk::PlanView;
+use fleetworks_contracts::bbk::Posture;
 use fleetworks_contracts::bbk::Rejection;
 use fleetworks_contracts::bbk::RejectionCode;
 use fleetworks_contracts::bbk::Ruleset;
@@ -54,17 +57,18 @@ use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::SessionsPage;
 use fleetworks_contracts::bbk::SessionsQuery;
+use fleetworks_contracts::bbk::StageKind;
+use fleetworks_contracts::bbk::StageOption;
 use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
 use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
-use fleetworks_contracts::bbk::MAX_AUTOPILOT_PLANS;
 use fleetworks_contracts::qa_worker::qa_plain_reason;
-use fleetworks_contracts::qa_worker::QaChoiceAnswer;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use fleetworks_contracts::qa_worker::QaReasonRequest;
+use fleetworks_contracts::qa_worker::QA_MAX_REASON_TOKENS;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -184,103 +188,272 @@ impl BbkService {
             .expect("BBK chooser lock is never poisoned")
             .clone()
     }
-
-    async fn select(&self, state: &GameState, plans: &[planner::Plan]) -> Selection {
-        select_plan(self.chooser(), state, plans).await
-    }
 }
 
-/// One plan selection: the index that runs, where it came from, and what was sent.
-#[derive(Clone, Debug, PartialEq)]
-struct Selection {
-    index: usize,
-    source: DecisionSource,
-    reason: Option<FallbackReason>,
-    latency_ms: Option<u32>,
-    /// The prompt exactly as sent to the model, when one was sent.
-    packet: Option<String>,
-    /// The worker's label exactly as returned.
-    raw_label: Option<String>,
-    /// First-token logits per option, in shortlist order.
-    scores: Vec<f32>,
+/// What a stage offers: the model's labels, the labels shown and recorded, and the
+/// planner's view of each option.
+struct StageAsk {
+    kind: StageKind,
+    prompt: Option<String>,
+    /// Labels the worker scores (distinct first tokens), e.g. `advance` or `1`.
+    model: Vec<String>,
+    /// Labels shown and recorded, e.g. `ADVANCE` or `A1`.
+    shown: Vec<String>,
+    summaries: Vec<String>,
+    planner: Vec<Option<i64>>,
+    /// The planner's pick, used on fallback.
+    fallback: usize,
+    note: Option<String>,
 }
 
-impl Selection {
-    fn fallback(reason: FallbackReason) -> Self {
-        Self {
-            index: 0,
-            source: DecisionSource::Fallback,
-            reason: Some(reason),
-            latency_ms: None,
-            packet: None,
-            raw_label: None,
-            scores: Vec::new(),
-        }
+/// Softmax probabilities in thousandths for finite scores; `None` when any is not finite.
+fn probabilities(scores: &[f32]) -> Option<Vec<u16>> {
+    let finite: Vec<f64> = scores.iter().map(|score| f64::from(*score)).collect();
+    if finite.iter().any(|score| !score.is_finite()) {
+        return None;
     }
-
-    /// Each option's logit and softmax probability over the shortlist.
-    fn label_scores(&self) -> Vec<LabelScore> {
-        let finite: Vec<f64> = self
-            .scores
-            .iter()
-            .map(|score| f64::from(*score))
-            .filter(|score| score.is_finite())
-            .collect();
-        if finite.len() != self.scores.len() {
-            return Vec::new();
-        }
-        let top = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let total: f64 = finite.iter().map(|score| (score - top).exp()).sum();
+    let top = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let total: f64 = finite.iter().map(|score| (score - top).exp()).sum();
+    Some(
         finite
             .iter()
-            .enumerate()
-            .map(|(index, score)| LabelScore {
-                choice: format!("C{}", index + 1),
-                logit_milli: (score * 1000.0).round() as i32,
-                probability_permille: ((score - top).exp() / total * 1000.0).round() as u16,
-            })
-            .collect()
-    }
+            .map(|score| ((score - top).exp() / total * 1000.0).round() as u16)
+            .collect(),
+    )
+}
 
-    /// The versioned record for this selection, before its plan runs.
-    fn record(&self, state: &GameState, plans: &[planner::Plan]) -> Option<AutopilotDecision> {
-        let unit = state.active()?;
-        Some(AutopilotDecision {
+/// Run one model stage: the model's validated pick, else the planner's (fallback).
+async fn ask_stage(
+    chooser: Option<&Arc<dyn PlanChooser>>,
+    decision: &str,
+    ask: StageAsk,
+) -> (usize, DecisionStage) {
+    let stage_name = match ask.kind {
+        StageKind::Posture => "posture",
+        StageKind::Route => "route",
+    };
+    let mut stage = DecisionStage {
+        stage: ask.kind,
+        prompt: None,
+        options: ask
+            .shown
+            .iter()
+            .enumerate()
+            .map(|(index, label)| StageOption {
+                label: label.clone(),
+                summary: ask.summaries.get(index).cloned().unwrap_or_default(),
+                planner_score: ask.planner.get(index).copied().flatten(),
+                logit_milli: None,
+                probability_permille: None,
+            })
+            .collect(),
+        choice: ask.shown.get(ask.fallback).cloned().unwrap_or_default(),
+        source: DecisionSource::Fallback,
+        reason: None,
+        raw_label: None,
+        wrote: None,
+        latency_ms: None,
+        prompt_tokens: None,
+        token_limit: None,
+        note: ask.note,
+    };
+    let fallback = |mut stage: DecisionStage, reason: FallbackReason| {
+        stage.reason = Some(reason);
+        (ask.fallback, stage)
+    };
+    if ask.model.len() < 2 {
+        return fallback(stage, FallbackReason::SinglePlan);
+    }
+    let Some(chooser) = chooser else {
+        return fallback(stage, FallbackReason::Unavailable);
+    };
+    let Some(prompt) = ask.prompt else {
+        return fallback(stage, FallbackReason::Error);
+    };
+    stage.prompt = Some(fleetworks_contracts::bbk::cap_packet(prompt.clone()));
+    let request = QaChoiceRequest::new(
+        format!("{decision}_{stage_name}"),
+        prompt,
+        ask.model.clone(),
+    );
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(CHOICE_TIMEOUT, chooser.choose(request)).await;
+    stage.latency_ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    let answer = match outcome {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(reason)) => return fallback(stage, reason),
+        Err(_) => return fallback(stage, FallbackReason::Timeout),
+    };
+    if answer.input_tokens > 0 {
+        stage.prompt_tokens = Some(answer.input_tokens);
+    }
+    if answer.position_tokens > 0 {
+        stage.token_limit = Some(answer.position_tokens);
+    }
+    if answer.scores.len() == stage.options.len() {
+        let shares = probabilities(&answer.scores);
+        for (index, option) in stage.options.iter_mut().enumerate() {
+            option.logit_milli = Some((f64::from(answer.scores[index]) * 1000.0).round() as i32);
+            option.probability_permille = shares.as_ref().map(|shares| shares[index]);
+        }
+    }
+    stage.raw_label = answer.choice.clone();
+    let picked = answer
+        .choice
+        .and_then(|label| ask.model.iter().position(|model| *model == label));
+    tracing::info!(
+        target: "bbk",
+        stage = stage_name,
+        latency_ms = ?stage.latency_ms,
+        prompt_tokens = ?stage.prompt_tokens,
+        model_choice = picked.is_some(),
+        "Auto pilot stage"
+    );
+    let Some(index) = picked else {
+        return fallback(stage, FallbackReason::Malformed);
+    };
+    stage.choice = ask.shown[index].clone();
+    stage.source = DecisionSource::Autopilot;
+    stage.wrote = Some(
+        serde_json::json!({
+            "v": AUTOPILOT_RECORD_VERSION,
+            "decision": decision,
+            "stage": stage_name,
+            "choice": stage.choice,
+        })
+        .to_string(),
+    );
+    (index, stage)
+}
+
+/// Both stages of one Auto pilot selection and the commands they chose.
+struct TwoStage {
+    record: AutopilotDecision,
+    commands: Vec<Command>,
+}
+
+/// Posture, then route, from the acting unit's own view. Each stage falls back to the
+/// planner's pick on its own; END_TURN is an option in both.
+async fn decide(chooser: Option<Arc<dyn PlanChooser>>, state: &GameState) -> Option<TwoStage> {
+    let unit = state.active()?.clone();
+    let belief = perspective::belief_state(state, unit.team);
+    let rules = Ruleset::for_version(state.ruleset).unwrap_or(Ruleset::current());
+    let planned = {
+        let belief = belief.clone();
+        tokio::task::spawn_blocking(move || planner::best_posture(&belief, rules))
+            .await
+            .ok()?
+    };
+    let (best, advance, retreat, idle) = planned;
+    let decision = Decision::id(state.revision, state.controller_epoch);
+    let (posture_index, posture_stage) = ask_stage(
+        chooser.as_ref(),
+        &decision,
+        StageAsk {
+            kind: StageKind::Posture,
+            prompt: autopilot::posture_prompt(&belief, rules),
+            model: autopilot::POSTURE_LABELS.map(str::to_owned).to_vec(),
+            shown: Posture::ALL
+                .map(|posture| posture.label().to_owned())
+                .to_vec(),
+            summaries: Vec::new(),
+            planner: vec![advance.value, retreat.value, idle],
+            fallback: Posture::ALL
+                .iter()
+                .position(|posture| *posture == best)
+                .unwrap_or(2),
+            note: None,
+        },
+    )
+    .await;
+    let posture = Posture::ALL[posture_index];
+    let mut stages = vec![posture_stage];
+    let mut plans = Vec::new();
+    let mut choice = Posture::EndTurn.label().to_owned();
+    let mut commands = vec![Command::EndTurn];
+    if posture != Posture::EndTurn {
+        let set = if posture == Posture::Advance {
+            advance
+        } else {
+            retreat
+        };
+        plans = set
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(index, route)| PlanView {
+                choice: format!("{}{}", posture.route_prefix(), index + 1),
+                commands: route.commands.clone(),
+                score: route.score,
+                summary: route.summary(),
+            })
+            .collect();
+        let mut shown: Vec<String> = plans.iter().map(|plan| plan.choice.clone()).collect();
+        shown.push(Posture::EndTurn.label().to_owned());
+        let mut summaries: Vec<String> = plans.iter().map(|plan| plan.summary.clone()).collect();
+        summaries.push("End turn".to_owned());
+        let mut planner_scores: Vec<Option<i64>> =
+            set.routes.iter().map(|route| Some(route.score)).collect();
+        planner_scores.push(None);
+        let (route_index, route_stage) = ask_stage(
+            chooser.as_ref(),
+            &decision,
+            StageAsk {
+                kind: StageKind::Route,
+                prompt: autopilot::route_prompt(
+                    &belief,
+                    rules,
+                    posture,
+                    &set.routes,
+                    set.note.as_deref(),
+                ),
+                model: autopilot::route_labels(&set.routes),
+                shown,
+                summaries,
+                planner: planner_scores,
+                // The posture's top route, or END_TURN when it has none.
+                fallback: 0,
+                note: set.note.clone(),
+            },
+        )
+        .await;
+        choice = route_stage.choice.clone();
+        if let Some(route) = set.routes.get(route_index) {
+            commands = route.commands.clone();
+        }
+        stages.push(route_stage);
+    }
+    let source = if stages
+        .iter()
+        .all(|stage| stage.source == DecisionSource::Autopilot)
+    {
+        DecisionSource::Autopilot
+    } else {
+        DecisionSource::Fallback
+    };
+    Some(TwoStage {
+        record: AutopilotDecision {
             v: AUTOPILOT_RECORD_VERSION,
-            decision: Decision::id(state.revision, state.controller_epoch),
+            decision,
             turn: state.turn,
             revision: state.revision,
-            unit: unit.id.clone(),
+            unit: unit.id,
             team: unit.team,
-            packet: self
-                .packet
-                .clone()
-                .map(fleetworks_contracts::bbk::cap_packet),
-            plans: plans
-                .iter()
-                .take(MAX_AUTOPILOT_PLANS)
-                .enumerate()
-                .map(|(index, plan)| plan.to_view(index))
-                .collect(),
-            choice: Some(format!("C{}", self.index + 1)),
-            source: self.source,
-            reason: self.reason,
-            latency_ms: self.latency_ms,
+            posture: Some(posture),
+            stages,
+            plans,
+            choice: Some(choice),
+            source,
             ran: 0,
             cut_short: false,
             hidden: false,
-            scores: self.label_scores(),
-            raw_label: self.raw_label.clone(),
-            wrote: (self.source == DecisionSource::Autopilot).then(|| {
-                let decision = Decision::id(state.revision, state.controller_epoch);
-                let label = (self.index + 1).to_string();
-                serde_json::to_string(&Decision::from_label(&decision, &label)).unwrap_or_default()
-            }),
             reason_text: None,
             reason_missing: None,
             reason_ms: None,
-        })
-    }
+            reason_max_tokens: None,
+        },
+        commands,
+    })
 }
 
 /// The written reason for a selection, or why there is none.
@@ -289,14 +462,16 @@ struct Explained {
     text: Option<String>,
     missing: Option<FallbackReason>,
     ms: Option<u32>,
+    asked: bool,
 }
 
 impl Explained {
-    fn missing(reason: FallbackReason, ms: Option<u32>) -> Self {
+    fn missing(reason: FallbackReason, ms: Option<u32>, asked: bool) -> Self {
         Self {
             text: None,
             missing: Some(reason),
             ms,
+            asked,
         }
     }
 
@@ -304,24 +479,33 @@ impl Explained {
         record.reason_text = self.text;
         record.reason_missing = self.missing;
         record.reason_ms = self.ms;
+        record.reason_max_tokens = self.asked.then_some(QA_MAX_REASON_TOKENS);
     }
 }
 
-/// Ask the shared worker why it picked a validated choice. The choice and the plan never
-/// depend on the answer; it runs alongside the plan and never waits for an Inbox turn.
+/// Ask the shared worker why it made its last pick (the route, or END_TURN at the
+/// posture). The choice and the plan never depend on the answer; it runs alongside the
+/// plan and never waits for an Inbox turn.
 async fn explain(
     chooser: Option<Arc<dyn PlanChooser>>,
-    picked: &Selection,
+    stage: Option<&DecisionStage>,
     decision: String,
 ) -> Explained {
-    if picked.source != DecisionSource::Autopilot {
-        return Explained::missing(picked.reason.unwrap_or(FallbackReason::Error), None);
-    }
-    let (Some(chooser), Some(packet)) = (chooser, picked.packet.as_deref()) else {
-        return Explained::missing(FallbackReason::Unavailable, None);
+    let Some(stage) = stage else {
+        return Explained::missing(FallbackReason::Error, None, false);
     };
-    let label = picked.index + 1;
-    let request = QaReasonRequest::new(decision, format!("{packet} {label}\nReason for C{label}:"));
+    if stage.source != DecisionSource::Autopilot {
+        return Explained::missing(stage.reason.unwrap_or(FallbackReason::Error), None, false);
+    }
+    let (Some(chooser), Some(prompt), Some(raw)) =
+        (chooser, stage.prompt.as_deref(), stage.raw_label.as_deref())
+    else {
+        return Explained::missing(FallbackReason::Unavailable, None, false);
+    };
+    let request = QaReasonRequest::new(
+        format!("{decision}_reason"),
+        format!("{prompt} {raw}\nReason for {}:", stage.choice),
+    );
     let started = Instant::now();
     let outcome = tokio::time::timeout(REASON_TIMEOUT, chooser.reason(request)).await;
     let ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
@@ -337,81 +521,13 @@ async fn explain(
                 text: Some(text),
                 missing: None,
                 ms,
+                asked: true,
             },
-            None => Explained::missing(FallbackReason::Malformed, ms),
+            None => Explained::missing(FallbackReason::Malformed, ms, true),
         },
-        Ok(Ok(None)) => Explained::missing(FallbackReason::Malformed, ms),
-        Ok(Err(reason)) => Explained::missing(reason, ms),
-        Err(_) => Explained::missing(FallbackReason::Timeout, ms),
-    }
-}
-
-/// Pick a plan index: the model's validated choice, else the top plan (fallback).
-async fn select_plan(
-    chooser: Option<Arc<dyn PlanChooser>>,
-    state: &GameState,
-    plans: &[planner::Plan],
-) -> Selection {
-    if plans.len() < 2 {
-        return Selection::fallback(FallbackReason::SinglePlan);
-    }
-    let Some(chooser) = chooser else {
-        return Selection::fallback(FallbackReason::Unavailable);
-    };
-    let Some(team) = state.active().map(|unit| unit.team) else {
-        return Selection::fallback(FallbackReason::Error);
-    };
-    let belief = perspective::belief_state(state, team);
-    let rules = Ruleset::for_version(state.ruleset).unwrap_or(Ruleset::current());
-    let Some(prompt) = argos_osint_core::bbk::autopilot::prompt(&belief, rules, plans) else {
-        return Selection::fallback(FallbackReason::Error);
-    };
-    let decision = Decision::id(state.revision, state.controller_epoch);
-    let request = QaChoiceRequest::new(
-        decision.clone(),
-        prompt.clone(),
-        argos_osint_core::bbk::autopilot::labels(plans),
-    );
-    let started = Instant::now();
-    let outcome = tokio::time::timeout(CHOICE_TIMEOUT, chooser.choose(request)).await;
-    let chosen_ms = started.elapsed().as_millis();
-    let (raw_label, scores) = match &outcome {
-        Ok(Ok(answer)) => (answer.choice.clone(), answer.scores.clone()),
-        _ => (None, Vec::new()),
-    };
-    let chosen = match outcome {
-        Ok(Ok(QaChoiceAnswer {
-            choice: Some(label),
-            ..
-        })) => Decision::from_label(&decision, &label)
-            .plan_index(&decision, plans.len())
-            .ok_or(FallbackReason::Malformed),
-        Ok(Ok(_)) => Err(FallbackReason::Malformed),
-        Ok(Err(reason)) => Err(reason),
-        Err(_) => Err(FallbackReason::Timeout),
-    };
-    tracing::info!(
-        target: "bbk",
-        chosen_ms,
-        model_choice = chosen.is_ok(),
-        "Auto pilot choice"
-    );
-    let (index, source, reason) = match chosen {
-        Ok(index) => (index, DecisionSource::Autopilot, None),
-        Err(reason) => (0, DecisionSource::Fallback, Some(reason)),
-    };
-    Selection {
-        index,
-        source,
-        reason,
-        latency_ms: Some(u32::try_from(chosen_ms).unwrap_or(u32::MAX)),
-        packet: Some(prompt),
-        raw_label,
-        scores: if plans.len() == scores.len() {
-            scores
-        } else {
-            Vec::new()
-        },
+        Ok(Ok(None)) => Explained::missing(FallbackReason::Malformed, ms, true),
+        Ok(Err(reason)) => Explained::missing(reason, ms, true),
+        Err(_) => Explained::missing(FallbackReason::Timeout, ms, true),
     }
 }
 
@@ -736,50 +852,45 @@ impl BbkService {
         let mut sources = Vec::new();
         for selection in 0..MAX_SELECTIONS {
             let started = Instant::now();
-            let plans = shortlist(&current).await?;
-            let planned_ms = started.elapsed().as_millis();
-            if plans.is_empty() {
-                break;
-            }
-            // The model only picks among the deterministic shortlist; anything else falls back.
-            let picked = self.select(&current, &plans).await;
-            run.source = picked.source;
-            sources.push(picked.source);
-            let record = picked.record(&current, &plans);
-            let decision = Decision::id(current.revision, current.controller_epoch);
-            let Some(plan) = plans.into_iter().nth(picked.index) else {
+            // Posture, then route; each stage falls back to the planner's pick on its own.
+            let Some(TwoStage {
+                mut record,
+                commands,
+            }) = decide(self.chooser(), &current).await
+            else {
                 break;
             };
+            run.source = record.source;
+            sources.push(record.source);
             tracing::info!(
                 target: "bbk",
                 session = %request.session,
                 unit = %unit,
-                planned_ms,
-                steps = plan.commands.len(),
-                "Auto pilot plan selected"
+                decided_ms = started.elapsed().as_millis(),
+                steps = commands.len(),
+                "Auto pilot route selected"
             );
             let offset = total.accepted;
-            // The plan runs and commits while the worker writes its reason; the reason is
+            // The route runs and commits while the worker writes its reason; the reason is
             // attached to the record afterwards and never changes the move.
             // shortcut: the receipt waits for the reason (at most REASON_TIMEOUT); a detached
             // record update would return sooner if that wait shows in play.
+            let last = record.stages.last().cloned();
             let (step, explained) = tokio::join!(
-                run.execute(current.clone(), current.revision, &plan.commands, offset),
-                explain(self.chooser(), &picked, decision),
+                run.execute(current.clone(), current.revision, &commands, offset),
+                explain(self.chooser(), last.as_ref(), record.decision.clone()),
             );
             let step = step?;
-            if let Some(mut record) = record {
-                explained.attach(&mut record);
-                record.ran = u16::try_from(step.accepted).unwrap_or(u16::MAX);
-                record.cut_short = step.accepted < plan.commands.len();
-                // The actions are committed; a lost record only reads as "not recorded".
-                if let Err(error) =
-                    store::record_decision(&self.inner.repo, &request.session, &record).await
-                {
-                    tracing::warn!(target: "bbk", %error, "Auto pilot decision not recorded");
-                }
-                total.autopilot.push(record);
+            explained.attach(&mut record);
+            record.ran = u16::try_from(step.accepted).unwrap_or(u16::MAX);
+            record.cut_short = step.accepted < commands.len();
+            // The actions are committed; a lost record only reads as "not recorded".
+            if let Err(error) =
+                store::record_decision(&self.inner.repo, &request.session, &record).await
+            {
+                tracing::warn!(target: "bbk", %error, "Auto pilot decision not recorded");
             }
+            total.autopilot.push(record);
             current = step.state.clone();
             total.absorb(step);
             let still_acting = current.status == SessionStatus::Active
@@ -1088,72 +1199,74 @@ impl Run<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::session_id;
     use super::ChoiceFuture;
     use super::PlanChooser;
     use super::ReasonFuture;
+    use argos_osint_core::bbk::planner;
+    use fleetworks_contracts::bbk::Command;
+    use fleetworks_contracts::bbk::DecisionSource;
     use fleetworks_contracts::bbk::FallbackReason;
+    use fleetworks_contracts::bbk::Posture;
+    use fleetworks_contracts::bbk::StageKind;
     use fleetworks_contracts::qa_worker::QaChoiceAnswer;
     use fleetworks_contracts::qa_worker::QaChoiceRequest;
     use fleetworks_contracts::qa_worker::QaReasonRequest;
 
-    /// Records each request and answers with a fixed label; writes no reason.
-    struct Fixed(&'static str, std::sync::Mutex<Vec<QaChoiceRequest>>);
+    /// Answers each stage with a fixed label (`None` = the worker is busy) and every
+    /// option scored; its reason is fixed text, an error, or never arrives.
+    struct Scripted {
+        posture: Option<&'static str>,
+        route: Option<&'static str>,
+        reason: Result<&'static str, FallbackReason>,
+        hang: bool,
+        requests: std::sync::Mutex<Vec<QaChoiceRequest>>,
+    }
 
-    impl PlanChooser for Fixed {
+    impl Scripted {
+        fn new(posture: Option<&'static str>, route: Option<&'static str>) -> Self {
+            Self {
+                posture,
+                route,
+                reason: Err(FallbackReason::Busy),
+                hang: false,
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl PlanChooser for Scripted {
         fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            let answer = if request.request_id.ends_with("_posture") {
+                self.posture
+            } else {
+                self.route
+            };
             let scores = (0..request.options.len()).map(|n| n as f32).collect();
-            self.1.lock().unwrap().push(request);
-            let label = self.0.to_owned();
+            self.requests.lock().unwrap().push(request);
             Box::pin(async move {
+                let label = answer.ok_or(FallbackReason::Busy)?;
                 Ok(QaChoiceAnswer {
-                    choice: Some(label),
+                    choice: Some(label.to_owned()),
                     scores,
-                })
-            })
-        }
-
-        fn reason(&self, _request: QaReasonRequest) -> ReasonFuture<'_> {
-            Box::pin(async { Err(FallbackReason::Busy) })
-        }
-    }
-
-    struct Broken;
-
-    impl PlanChooser for Broken {
-        fn choose(&self, _request: QaChoiceRequest) -> ChoiceFuture<'_> {
-            Box::pin(async { Err(FallbackReason::Busy) })
-        }
-
-        fn reason(&self, _request: QaReasonRequest) -> ReasonFuture<'_> {
-            Box::pin(async { Err(FallbackReason::Busy) })
-        }
-    }
-
-    /// Picks label "2"; its reason is fixed text, an error, or never arrives.
-    struct Explaining(Result<&'static str, FallbackReason>, bool);
-
-    impl PlanChooser for Explaining {
-        fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
-            let scores = vec![0.5; request.options.len()];
-            Box::pin(async move {
-                Ok(QaChoiceAnswer {
-                    choice: Some("2".to_owned()),
-                    scores,
+                    input_tokens: 150,
+                    position_tokens: 1024,
                 })
             })
         }
 
         fn reason(&self, request: QaReasonRequest) -> ReasonFuture<'_> {
-            let answer = self.0.map(|text| Some(text.to_owned()));
-            let hang = self.1;
+            let answer = self.reason.map(|text| Some(text.to_owned()));
+            let hang = self.hang;
             Box::pin(async move {
+                request.validate().unwrap();
                 assert!(
-                    request.prompt.ends_with("Reason for C2:"),
+                    request.prompt.contains("\nReason for "),
                     "{}",
                     request.prompt
                 );
-                request.validate().unwrap();
                 if hang {
                     std::future::pending::<()>().await;
                 }
@@ -1175,189 +1288,180 @@ mod tests {
         .0
     }
 
-    #[tokio::test]
-    async fn model_choice_selects_a_shortlisted_plan_and_labels_it_autopilot() {
-        let state = board();
-        let plans = super::shortlist(&state).await.unwrap();
-        assert!(plans.len() >= 2);
-        let fixed = std::sync::Arc::new(Fixed("2", std::sync::Mutex::new(Vec::new())));
-        let chooser: std::sync::Arc<dyn PlanChooser> = fixed.clone();
-        let selection = super::select_plan(Some(chooser), &state, &plans).await;
-        assert_eq!(
-            (selection.index, selection.source, selection.reason),
-            (
-                1,
-                fleetworks_contracts::bbk::DecisionSource::Autopilot,
-                None
-            )
-        );
-        let requests = fixed.1.lock().unwrap();
-        let request = &requests[0];
-        assert_eq!(
-            selection.packet.as_deref(),
-            Some(request.prompt.as_str()),
-            "the recorded packet is the prompt as sent"
-        );
-        request.validate().unwrap();
-        assert_eq!(request.options.len(), plans.len());
-        assert_eq!(
-            request.request_id,
-            format!("D{}_{}", state.revision, state.controller_epoch)
-        );
-        let active = state.active().unwrap();
-        assert!(request.prompt.contains(&active.id));
+    fn chooser(scripted: Scripted) -> Option<Arc<dyn PlanChooser>> {
+        Some(Arc::new(scripted))
     }
 
     #[tokio::test]
-    async fn malformed_out_of_range_or_failed_choices_fall_back_to_the_top_plan() {
-        use fleetworks_contracts::bbk::DecisionSource;
+    async fn two_stages_pick_a_posture_then_a_route_and_record_both() {
         let state = board();
-        let plans = super::shortlist(&state).await.unwrap();
-        for (chooser, reason) in [
-            (
-                std::sync::Arc::new(Fixed("9", std::sync::Mutex::new(Vec::new())))
-                    as std::sync::Arc<dyn PlanChooser>,
-                FallbackReason::Malformed,
-            ),
-            (
-                std::sync::Arc::new(Fixed("C2", std::sync::Mutex::new(Vec::new()))),
-                FallbackReason::Malformed,
-            ),
-            (std::sync::Arc::new(Broken), FallbackReason::Busy),
-        ] {
-            let selection = super::select_plan(Some(chooser), &state, &plans).await;
-            assert_eq!(
-                (selection.index, selection.source, selection.reason),
-                (0, DecisionSource::Fallback, Some(reason))
-            );
-            assert!(selection.packet.is_some(), "a sent prompt is recorded");
-        }
-        let none = super::select_plan(None, &state, &plans).await;
-        assert_eq!(
-            (none.index, none.source, none.reason, none.packet),
-            (
-                0,
-                DecisionSource::Fallback,
-                Some(FallbackReason::Unavailable),
-                None
-            ),
-            "no model attached"
-        );
-        let single = super::select_plan(None, &state, &plans[..1]).await;
-        assert_eq!(single.reason, Some(FallbackReason::SinglePlan));
-    }
-
-    #[tokio::test]
-    async fn decision_records_carry_the_input_and_output_and_hide_from_the_other_side() {
-        use fleetworks_contracts::bbk::DecisionSource;
-        let state = board();
-        let plans = super::shortlist(&state).await.unwrap();
-        let selection = super::select_plan(Some(std::sync::Arc::new(Broken)), &state, &plans).await;
-        let record = selection.record(&state, &plans).expect("an acting unit");
-        let unit = state.active().unwrap();
-        assert_eq!(record.unit, unit.id);
-        assert_eq!(record.team, unit.team);
-        assert_eq!(record.revision, state.revision);
-        assert_eq!(record.choice.as_deref(), Some("C1"));
-        assert_eq!(record.source, DecisionSource::Fallback);
-        assert_eq!(record.reason, Some(FallbackReason::Busy));
-        assert_eq!(record.plans.len(), plans.len().min(6));
-        assert_eq!(record.plans[0].commands, plans[0].commands);
-        assert!(record
-            .packet
+        let decided = super::decide(chooser(Scripted::new(Some("advance"), Some("2"))), &state)
+            .await
+            .expect("an acting unit");
+        let record = &decided.record;
+        assert_eq!(record.posture, Some(Posture::Advance));
+        assert_eq!(record.source, DecisionSource::Autopilot);
+        let posture = record.stage(StageKind::Posture).unwrap();
+        let labels: Vec<&str> = posture.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["ADVANCE", "RETREAT", "END_TURN"]);
+        assert!(posture.options.iter().all(|o| o.logit_milli.is_some()));
+        assert_eq!(posture.choice, "ADVANCE");
+        assert_eq!(posture.raw_label.as_deref(), Some("advance"));
+        assert!(posture
+            .wrote
             .as_deref()
-            .is_some_and(|packet| packet.contains(&unit.id)
-                && packet.len() <= fleetworks_contracts::bbk::MAX_AUTOPILOT_PACKET_BYTES));
-        // The acting side sees everything; the other side only that a decision happened.
-        assert_eq!(record.project(unit.team), record);
-        let other = record.project(unit.team.other());
-        assert!(other.hidden);
-        assert!(other.packet.is_none() && other.plans.is_empty() && other.choice.is_none());
-        assert_eq!(other.reason, None);
+            .unwrap()
+            .contains(r#""stage":"posture""#));
         assert_eq!(
-            (other.unit.as_str(), other.source),
-            (unit.id.as_str(), record.source)
+            (posture.prompt_tokens, posture.token_limit),
+            (Some(150), Some(1024))
         );
+        let prompt = posture.prompt.as_deref().unwrap();
+        assert!(
+            !prompt.contains("Routes:") && !prompt.contains("Plans:"),
+            "no move list"
+        );
+        let route = record.stage(StageKind::Route).unwrap();
+        assert!(
+            record.plans.len() >= 3,
+            "three distinct advance routes on an open board"
+        );
+        assert_eq!(route.options.len(), record.plans.len() + 1);
+        assert_eq!(route.options.last().unwrap().label, "END_TURN");
+        assert_eq!(
+            (route.choice.as_str(), record.choice.as_deref()),
+            ("A2", Some("A2"))
+        );
+        assert_eq!(decided.commands, record.plans[1].commands);
+        assert!(route.prompt.as_deref().unwrap().contains("0. End turn"));
+        let total: u32 = route
+            .options
+            .iter()
+            .filter_map(|o| o.probability_permille.map(u32::from))
+            .sum();
+        assert!((995..=1005).contains(&total), "{total}");
+        // The other side sees only that a decision happened.
+        let unit = state.active().unwrap();
+        let other = record.project(unit.team.other());
+        assert!(other.hidden && other.stages.is_empty() && other.plans.is_empty());
         let wire = serde_json::to_string(&other).unwrap();
         assert!(
-            !wire.contains("packet") && !wire.contains("plans"),
+            !wire.contains("stages") && !wire.contains("prompt"),
             "{wire}"
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn reasons_attach_text_or_why_not_and_never_change_the_choice() {
-        use fleetworks_contracts::bbk::DecisionSource;
-        use std::sync::Arc;
+    #[tokio::test]
+    async fn each_stage_falls_back_on_its_own_and_end_turn_is_always_offered() {
         let state = board();
-        let plans = super::shortlist(&state).await.unwrap();
-        let decision = format!("D{}_{}", state.revision, state.controller_epoch);
-        for (chooser, text, missing) in [
+        let rules = fleetworks_contracts::bbk::Ruleset::current();
+        let belief =
+            argos_osint_core::bbk::perspective::belief_state(&state, state.active().unwrap().team);
+        let (planned, ..) = planner::best_posture(&belief, rules);
+        // Call 1 busy: the planner's posture, then the model still picks the route.
+        let busy = super::decide(chooser(Scripted::new(None, Some("1"))), &state)
+            .await
+            .unwrap();
+        let posture = busy.record.stage(StageKind::Posture).unwrap();
+        assert_eq!(posture.source, DecisionSource::Fallback);
+        assert_eq!(posture.reason, Some(FallbackReason::Busy));
+        assert_eq!(posture.choice, planned.label());
+        assert_eq!(busy.record.source, DecisionSource::Fallback);
+        if let Some(route) = busy.record.stage(StageKind::Route) {
+            assert_eq!(
+                route.source,
+                DecisionSource::Autopilot,
+                "stage 2 still asks"
+            );
+        }
+        // Call 2 answers outside its labels: the posture's top route.
+        let odd = super::decide(chooser(Scripted::new(Some("advance"), Some("9"))), &state)
+            .await
+            .unwrap();
+        let route = odd.record.stage(StageKind::Route).unwrap();
+        assert_eq!(
+            (route.source, route.reason, route.choice.as_str()),
             (
-                Explaining(Ok(" It <i>hits</i> first. Then"), false),
+                DecisionSource::Fallback,
+                Some(FallbackReason::Malformed),
+                "A1"
+            )
+        );
+        assert_eq!(odd.commands, odd.record.plans[0].commands);
+        // No model: both stages fall back and nothing is sent.
+        let alone = super::decide(None, &state).await.unwrap();
+        assert!(alone.record.stages.iter().all(|stage| stage.reason
+            == Some(FallbackReason::Unavailable)
+            && stage.prompt.is_none()));
+        // END_TURN at the posture: one stage, and the turn just ends.
+        let rest = super::decide(chooser(Scripted::new(Some("end"), None)), &state)
+            .await
+            .unwrap();
+        assert_eq!(rest.record.stages.len(), 1);
+        assert_eq!(rest.record.choice.as_deref(), Some("END_TURN"));
+        assert_eq!(rest.commands, [Command::EndTurn]);
+        // END_TURN at the route stage is the model's own pick.
+        let stop = super::decide(chooser(Scripted::new(Some("advance"), Some("0"))), &state)
+            .await
+            .unwrap();
+        assert_eq!(stop.record.choice.as_deref(), Some("END_TURN"));
+        assert_eq!(stop.commands, [Command::EndTurn]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_route_reason_attaches_text_or_why_not_and_never_changes_the_choice() {
+        let state = board();
+        for (reason, hang, text, missing) in [
+            (
+                Ok(" It <i>hits</i> first. Then"),
+                false,
                 Some("It ihits/i first."),
                 None,
             ),
             (
-                Explaining(Err(FallbackReason::Busy), false),
+                Err(FallbackReason::Busy),
+                false,
                 None,
                 Some(FallbackReason::Busy),
             ),
-            (
-                Explaining(Ok("late"), true),
-                None,
-                Some(FallbackReason::Timeout),
-            ),
-            (
-                Explaining(Ok(" <> "), false),
-                None,
-                Some(FallbackReason::Malformed),
-            ),
+            (Ok("late"), true, None, Some(FallbackReason::Timeout)),
+            (Ok(" <> "), false, None, Some(FallbackReason::Malformed)),
         ] {
-            let chooser: Arc<dyn PlanChooser> = Arc::new(chooser);
-            let picked = super::select_plan(Some(chooser.clone()), &state, &plans).await;
+            let scripted = Scripted {
+                reason,
+                hang,
+                ..Scripted::new(Some("advance"), Some("2"))
+            };
+            let chooser = chooser(scripted);
+            let mut decided = super::decide(chooser.clone(), &state).await.unwrap();
+            let last = decided.record.stages.last().cloned();
+            let explained =
+                super::explain(chooser, last.as_ref(), decided.record.decision.clone()).await;
+            explained.attach(&mut decided.record);
             assert_eq!(
-                (picked.index, picked.source),
-                (1, DecisionSource::Autopilot),
-                "the reason never decides the plan"
+                decided.record.choice.as_deref(),
+                Some("A2"),
+                "the reason never decides"
             );
-            let explained = super::explain(Some(chooser), &picked, decision.clone()).await;
-            assert_eq!(explained.text.as_deref(), text);
-            assert_eq!(explained.missing, missing);
-            let mut record = picked.record(&state, &plans).unwrap();
-            explained.attach(&mut record);
-            assert_eq!(record.choice.as_deref(), Some("C2"));
-            assert_eq!(record.raw_label.as_deref(), Some("2"));
-            assert_eq!(
-                record.wrote,
-                Some(format!(
-                    r#"{{"v":1,"decision":"{decision}","choice":"C2"}}"#
-                ))
-            );
-            assert_eq!(record.reason_text.as_deref(), text);
-            assert_eq!(record.reason_missing, missing);
-            assert_eq!(record.scores.len(), plans.len());
-            let total: u32 = record
-                .scores
-                .iter()
-                .map(|score| u32::from(score.probability_permille))
-                .sum();
-            assert!((995..=1005).contains(&total), "{total}");
+            assert_eq!(decided.record.reason_text.as_deref(), text);
+            assert_eq!(decided.record.reason_missing, missing);
+            assert_eq!(decided.record.reason_max_tokens, Some(40));
         }
-        // A fallback asks for no reason and says why.
-        let fallback = super::select_plan(Some(Arc::new(Broken)), &state, &plans).await;
+        // A fallback route asks for no reason and says why.
+        let fallback = super::decide(chooser(Scripted::new(Some("advance"), None)), &state)
+            .await
+            .unwrap();
+        let last = fallback.record.stages.last().cloned();
         let explained = super::explain(
-            Some(Arc::new(Explaining(Ok("never asked"), false))),
-            &fallback,
-            decision,
+            chooser(Scripted::new(None, None)),
+            last.as_ref(),
+            fallback.record.decision.clone(),
         )
         .await;
         assert_eq!(
-            (explained.text, explained.missing),
-            (None, Some(FallbackReason::Busy))
+            (explained.text, explained.missing, explained.asked),
+            (None, Some(FallbackReason::Busy), false)
         );
-        let record = fallback.record(&state, &plans).unwrap();
-        assert!(record.wrote.is_none() && record.raw_label.is_none() && record.scores.is_empty());
     }
 
     /// Writes its reason only once the move's first action has committed.
@@ -1371,11 +1475,15 @@ mod tests {
     #[cfg(feature = "embedded")]
     impl PlanChooser for AfterMove {
         fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            // The first offered option at each stage: a posture, then its top route.
             let scores = vec![1.0; request.options.len()];
+            let choice = request.options.first().cloned();
             Box::pin(async move {
                 Ok(QaChoiceAnswer {
-                    choice: Some("1".to_owned()),
+                    choice,
                     scores,
+                    input_tokens: 120,
+                    position_tokens: 1024,
                 })
             })
         }
@@ -1464,8 +1572,19 @@ mod tests {
             first.reason_text.as_deref(),
             Some("Written after the move.")
         );
-        assert_eq!(first.raw_label.as_deref(), Some("1"));
-        assert!(first.packet.is_some() && !first.hidden);
+        assert_eq!(first.posture, Some(Posture::Advance));
+        assert_eq!(first.stages.len(), 2, "posture, then route");
+        let route = first.stage(StageKind::Route).expect("route stage");
+        assert_eq!(
+            (route.raw_label.as_deref(), route.choice.as_str()),
+            (Some("1"), "A1")
+        );
+        assert_eq!(
+            (route.prompt_tokens, route.token_limit),
+            (Some(120), Some(1024))
+        );
+        assert_eq!(first.reason_max_tokens, Some(40));
+        assert!(!first.hidden);
         let history = service
             .history(
                 "ws-a",
@@ -1503,7 +1622,7 @@ mod tests {
             .flat_map(|turn| turn.autopilot.iter())
             .next()
             .unwrap();
-        assert!(hidden.hidden && hidden.packet.is_none() && hidden.reason_text.is_none());
+        assert!(hidden.hidden && hidden.stages.is_empty() && hidden.reason_text.is_none());
     }
 
     #[test]

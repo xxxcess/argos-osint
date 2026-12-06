@@ -941,7 +941,7 @@ pub(crate) fn autopilot_detail(
         );
     }
     let mut ranked: Vec<_> = decision.scores.iter().collect();
-    ranked.sort_by(|a, b| b.logit_milli.cmp(&a.logit_milli));
+    ranked.sort_by_key(|score| std::cmp::Reverse(score.logit_milli));
     let mut scores = rune::col()
         .key(format!("{key}-scores"))
         .role("list")

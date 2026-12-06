@@ -2177,6 +2177,9 @@ impl State {
                 self.reveal_control("bbk-decision-18-route-source");
             }
             "sessions" | "timeline" => {
+                use fleetworks_contracts::bbk::DecisionSource;
+                use fleetworks_contracts::bbk::EventKind;
+
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
                 let summary = SessionSummary {
@@ -2190,25 +2193,62 @@ impl State {
                 };
                 self.bbk.sessions = Load::Ready(vec![summary.clone()]);
                 if scene == "timeline" {
-                    let turns = (0..3)
-                        .map(|turn| TurnRecord {
-                            turn,
-                            unit: (turn > 0).then(|| "P1-K1".to_owned()),
-                            controller: Controller::Manual,
-                            source: fleetworks_contracts::bbk::DecisionSource::Manual,
-                            end: fixture_view(Team::P1, "P2-K1", false),
-                            events: Vec::new(),
-                            autopilot: Vec::new(),
-                        })
-                        .collect();
+                    let mut initial = fixture_policy(false);
+                    initial.decision = "D21_2".into();
+                    initial.ran = 1;
+                    initial.cut_short = true;
+                    let mut replanned = fixture_policy(false);
+                    replanned.decision = "D22_2".into();
+                    replanned.revision = 22;
+                    if let Some(route) = replanned.policy.as_mut().and_then(|policy| {
+                        policy.routes.iter_mut().find(|route| route.choice == "A2")
+                    }) {
+                        route.raw_score = Some("1.2501234".into());
+                    }
+                    let before = fixture_view(Team::P1, "P1-B1", true);
+                    let mut end = fixture_view(Team::P1, "P2-K1", false);
+                    end.turn = 7;
+                    end.revision = 23;
+                    let record = TurnRecord {
+                        turn: initial.turn,
+                        unit: Some(initial.unit.clone()),
+                        controller: Controller::Autopilot,
+                        source: DecisionSource::Autopilot,
+                        end,
+                        events: vec![EventRecord {
+                            seq: 46,
+                            parent: None,
+                            turn: initial.turn,
+                            revision: 23,
+                            kind: EventKind::TurnEnded {
+                                unit: initial.unit.clone(),
+                            },
+                        }],
+                        autopilot: vec![initial, replanned],
+                    };
+                    for row in ["bbk-decision-21", "bbk-route-A2"] {
+                        crate::bbk_narration::expand_recorded_fixture(self, &record, 21, row);
+                    }
                     self.bbk.timeline = Some(Timeline {
                         session: summary.session.clone(),
                         name: summary.name.clone(),
-                        turns,
-                        selected: 2,
+                        turns: vec![
+                            TurnRecord {
+                                turn: 5,
+                                unit: Some("P1-K1".to_owned()),
+                                controller: Controller::Manual,
+                                source: DecisionSource::Manual,
+                                end: before,
+                                events: Vec::new(),
+                                autopilot: Vec::new(),
+                            },
+                            record,
+                        ],
+                        selected: 1,
                         speed: 1.0,
                         ..Timeline::default()
                     });
+                    self.reveal_control("bbk-decision-21-route-A2-score");
                 }
             }
             _ => return false,
@@ -2712,6 +2752,37 @@ mod tests {
         });
         runtime.frame(0.6);
         assert!(runtime.find("bbk-autopilot-not-recorded").is_some());
+    }
+
+    #[test]
+    fn archived_policy_decisions_keep_matching_routes_independent() {
+        let mut runtime = runtime("timeline", (640.0, 480.0));
+        let first_route = "bbk-decision-21-route-A2";
+        let replanned_route = "bbk-decision-22-route-A2";
+        assert_eq!(
+            text_of(&runtime, "bbk-decision-21-route-A2-score").as_deref(),
+            Some("Raw policy score · 1.7504238")
+        );
+        assert!(runtime.find(replanned_route).is_none());
+        press_with_keyboard(&mut runtime, "bbk-decision-22");
+        assert!(runtime.find("bbk-decision-21-stage-route").is_some());
+        assert!(runtime.find("bbk-decision-22-stage-route").is_some());
+        press_with_keyboard(&mut runtime, replanned_route);
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| { element.key.as_deref() == Some(replanned_route) && element.focused }));
+        assert_eq!(
+            text_of(&runtime, "bbk-decision-22-route-A2-score").as_deref(),
+            Some("Raw policy score · 1.2501234")
+        );
+        let payload = text_of(&runtime, "bbk-decision-22-route-A2-raw").expect("ordered route");
+        assert!(payload.contains("\"choice\": \"A2\"") && payload.contains("END_TURN"));
+        assert!(runtime.find("bbk-decision-22-route-A2-copy").is_some());
+        assert!(runtime.find("bbk-decision-22-route-prompt").is_none());
+        press_with_keyboard(&mut runtime, first_route);
+        assert!(runtime.find("bbk-decision-21-route-A2-raw").is_none());
+        assert!(runtime.find("bbk-decision-22-route-A2-raw").is_some());
     }
 
     #[test]

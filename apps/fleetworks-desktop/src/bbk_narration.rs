@@ -309,6 +309,18 @@ struct DisclosureKey {
     row: String,
 }
 
+impl DisclosureKey {
+    fn new(view: &SessionView, turn: u32, revision: u64, prefix: &str, row: &str) -> Self {
+        Self {
+            session: view.session.clone(),
+            perspective: view.perspective,
+            turn,
+            revision,
+            row: format!("{prefix}{row}"),
+        }
+    }
+}
+
 struct RoutePreview {
     scope: DisclosureKey,
     commands: Vec<Command>,
@@ -356,6 +368,7 @@ pub(crate) struct DetailScope<'a> {
     turn: u32,
     revision: u64,
     prefix: &'static str,
+    recorded_revision: Option<u64>,
     preferences: ViewPreferences,
     kit: &'a Kit,
 }
@@ -374,26 +387,33 @@ impl<'a> DetailScope<'a> {
             turn,
             revision: view.revision,
             prefix: "history-",
+            recorded_revision: None,
             preferences,
             kit,
         }
     }
 
     fn key(&self, element: &str, revision: u64) -> DisclosureKey {
-        DisclosureKey {
-            session: self.view.session.clone(),
-            perspective: self.view.perspective,
-            turn: self.turn,
-            revision,
-            row: format!("{}{element}", self.prefix),
+        DisclosureKey::new(self.view, self.turn, revision, self.prefix, element)
+    }
+
+    fn element_key(&self, id: &str) -> String {
+        match self.recorded_revision {
+            Some(revision) => {
+                let suffix = id.strip_prefix("bbk-").unwrap_or(id);
+                format!("bbk-decision-{revision}-{suffix}")
+            }
+            None => id.to_owned(),
         }
     }
 
     fn heading(&self, key: DisclosureKey, element: &str, label: &str, summary: El) -> (bool, El) {
         let open = self.state.bbk.details.expanded.contains(&key);
         let activate = key.clone();
+        let element = self.element_key(element);
+        let activate_element = element.clone();
         let heading = rune::row()
-            .key(element.to_owned())
+            .key(element.clone())
             .role("button")
             .label(label.to_owned())
             .expanded(open)
@@ -422,21 +442,12 @@ impl<'a> DetailScope<'a> {
             )
             .on_press_tx(move |state: &mut State, tx| {
                 state.bbk.details.toggle(&activate);
-                tx.keep_on_screen(
-                    activate
-                        .row
-                        .trim_start_matches("live-")
-                        .trim_start_matches("history-"),
-                );
+                tx.keep_on_screen(activate_element.as_str());
             })
             .on_key(move |state: &mut State, event, tx| {
                 if event.key == rune::Key::Enter && event.mods == rune::Mods::default() {
                     state.bbk.details.toggle(&key);
-                    tx.keep_on_screen(
-                        key.row
-                            .trim_start_matches("live-")
-                            .trim_start_matches("history-"),
-                    );
+                    tx.keep_on_screen(element.as_str());
                     return true;
                 }
                 false
@@ -451,7 +462,7 @@ impl<'a> DetailScope<'a> {
         }
         wrapper.children(body.map(|body| {
             rune::col()
-                .key(format!("{id}-inline"))
+                .key(self.element_key(&format!("{id}-inline")))
                 .w_full()
                 .min_w(0.0)
                 .padding(5.0)
@@ -479,6 +490,7 @@ impl<'a> DetailScope<'a> {
         let Some(raw) = value.and_then(|value| serde_json::to_string_pretty(value).ok()) else {
             return quiet("Not recorded", self.kit);
         };
+        let id = self.element_key(id);
         rune::col()
             .w_full()
             .min_w(0.0)
@@ -526,12 +538,16 @@ impl<'a> DetailScope<'a> {
     pub(crate) fn policy(&self, decision: &AutopilotDecision) -> El {
         let id = format!("bbk-decision-{}", decision.revision);
         let caption = bbk_views::decision_summary(decision);
+        let recorded = Self {
+            recorded_revision: Some(decision.revision),
+            ..*self
+        };
         self.row(
             &id,
             decision.revision,
             &caption,
             quiet(caption.clone(), self.kit),
-            || recorded_policy(self, decision),
+            || recorded_policy(&recorded, decision),
         )
     }
 }
@@ -540,13 +556,22 @@ pub(crate) fn expand_fixture(state: &mut State, turn: u32, revision: u64, row: &
     let Some(view) = state.bbk.view.as_ref() else {
         return;
     };
-    state.bbk.details.expanded.insert(DisclosureKey {
-        session: view.session.clone(),
-        perspective: view.perspective,
-        turn,
-        revision,
-        row: format!("live-{row}"),
-    });
+    state
+        .bbk
+        .details
+        .expanded
+        .insert(DisclosureKey::new(view, turn, revision, "live-", row));
+}
+
+pub(crate) fn expand_recorded_fixture(
+    state: &mut State,
+    turn: &TurnRecord,
+    revision: u64,
+    row: &str,
+) {
+    state.bbk.details.expanded.insert(DisclosureKey::new(
+        &turn.end, turn.turn, revision, "history-", row,
+    ));
 }
 
 fn motion(preferences: ViewPreferences, effect: Transition) -> Transition {
@@ -1091,7 +1116,7 @@ fn route_view(scope: &DetailScope<'_>, decision: &AutopilotDecision, previewable
                     .min_w(0.0)
                     .child(
                         quiet(format!("Raw policy score · {score}"), kit)
-                            .key(format!("{row_id}-score"))
+                            .key(scope.element_key(&format!("{row_id}-score")))
                             .selectable(true),
                     )
                     .child(quiet(format!("Raw planner score · {planner}"), kit))
@@ -1456,6 +1481,7 @@ pub(crate) fn panel(
         turn,
         revision: record.map_or(view.revision, |record| record.revision),
         prefix: "live-",
+        recorded_revision: None,
         preferences,
         kit,
     };

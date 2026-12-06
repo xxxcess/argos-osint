@@ -17,6 +17,8 @@ use argos_osint_api::actor_search::ActorSearchBackend;
 use argos_osint_api::actor_search::SearchFuture;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::actor_search_outbox::Preparation;
+use argos_osint_core::storage::actor_search_outbox::UpstreamHold;
+use argos_osint_core::storage::actor_search_outbox::UPSTREAM_ADMISSION_GRACE;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use chrono::Utc;
@@ -106,6 +108,9 @@ pub struct ActorIndexWorker {
     owner: String,
     status: Option<(Instant, ActorIndexStatus)>,
     deferred_initial_seed: bool,
+    upstream_hold: UpstreamHold,
+    upstream_hold_logged: bool,
+    upstream_hold_failed: bool,
 }
 
 fn validate_owner(owner: &str) -> anyhow::Result<()> {
@@ -147,6 +152,9 @@ impl ActorIndexWorker {
             owner,
             status: None,
             deferred_initial_seed: false,
+            upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
+            upstream_hold_logged: false,
+            upstream_hold_failed: false,
         })
     }
 
@@ -159,6 +167,9 @@ impl ActorIndexWorker {
             owner,
             status: None,
             deferred_initial_seed: false,
+            upstream_hold: UpstreamHold::new(UPSTREAM_ADMISSION_GRACE),
+            upstream_hold_logged: false,
+            upstream_hold_failed: false,
         })
     }
 
@@ -279,7 +290,53 @@ impl ActorIndexWorker {
                 });
             }
         };
-        actor_search_outbox::observe_resources(repo, &claim, &status, Utc::now()).await?;
+        // After a restart the resumed seed is admitted before initial catch-up
+        // takes its first page; the index yields for a bounded window. Only
+        // initial catch-up yields, and the check fails open: an unreadable seed
+        // state must never keep the pressure sample from being published.
+        let catching_up = status
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.source_complete);
+        let hold_upstream = if catching_up {
+            match self.upstream_hold.holds(repo, Utc::now()).await {
+                Ok(held) => {
+                    self.upstream_hold_failed = false;
+                    held
+                }
+                Err(error) => {
+                    if !self.upstream_hold_failed {
+                        self.upstream_hold_failed = true;
+                        tracing::warn!(
+                            code = "actor_index_hold_check_failed",
+                            error = %error,
+                            "Actor index catch-up is not held: the seed admission state is unreadable"
+                        );
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if hold_upstream != self.upstream_hold_logged {
+            self.upstream_hold_logged = hold_upstream;
+            if hold_upstream {
+                tracing::info!(
+                    code = "actor_index_catch_up_held",
+                    grace_secs = UPSTREAM_ADMISSION_GRACE.as_secs(),
+                    "Holding actor index catch-up while the upstream seed is admitted"
+                );
+            }
+        }
+        actor_search_outbox::observe_resources_holding(
+            repo,
+            &claim,
+            &status,
+            Utc::now(),
+            hold_upstream,
+        )
+        .await?;
         let embedded = self.transport.is_local();
         if embedded
             && status
@@ -333,12 +390,13 @@ impl ActorIndexWorker {
             Err(error) => return Err(error.into()),
         }
         let prepare_started = Instant::now();
-        let preparation = match actor_search_outbox::prepare_with_embedded_policy(
+        let preparation = match actor_search_outbox::prepare_with_upstream_hold(
             repo,
             &self.owner,
             &status,
             Utc::now(),
             embedded,
+            hold_upstream,
         )
         .await
         {

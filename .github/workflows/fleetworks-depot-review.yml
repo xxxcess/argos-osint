@@ -229,6 +229,12 @@ jobs:
           # Only the validated base supplies executable repository code in this job.
           sys.path.insert(0, str(Path.cwd() / "scripts"))
           from depot_native_ci import API, depot_request, download_artifact, interrupt
+          try:
+              from depot_native_ci import report_failure
+          except ImportError:
+              # shortcut: a trusted base from before failure logs has no reporter; drop this once every base has it.
+              def report_failure(*_arguments, **_options):
+                  print("::warning::The trusted base cannot print Depot failure logs yet")
 
           def review_opener(api, organization):
               if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", organization):
@@ -289,20 +295,26 @@ jobs:
                       break
                   time.sleep(15)
               if not terminal:
+                  report_failure(token, run_id, directory, os.environ["GITHUB_STEP_SUMMARY"])
                   raise RuntimeError("Depot review timed out")
           finally:
               if not terminal:
                   depot_request("CancelRun", token, runId=run_id)
+          def fail(message):
+              # Depot logs need a Depot sign-in; print the failing job's log here instead.
+              report_failure(token, run_id, directory, os.environ["GITHUB_STEP_SUMMARY"])
+              raise SystemExit(message)
+
           if not matches_review_run(run, run_id, repo, head, ref, organization):
-              raise SystemExit(f"Depot run failed verification or source identity: {url}")
+              fail(f"Depot run failed verification or source identity: {url}")
           status = depot_request("GetRunStatus", token, runId=run_id)
           jobs = [job for selected in status["workflows"] for job in selected["jobs"]]
           if len(jobs) != 1:
-              raise SystemExit(f"Expected one selected Depot job: {url}")
+              fail(f"Expected one selected Depot job: {url}")
           job_id = jobs[0]["jobId"]
           job = depot_request("GetJob", token, jobId=job_id)
           if job["jobConclusion"] != "success" or job["currentAttempt"] != 1:
-              raise SystemExit(f"Depot review did not pass the selected lane: {url}")
+              fail(f"Depot review did not pass the selected lane: {url}")
           output = directory / "depot-review"
           output.mkdir()
           receipt = {
@@ -379,6 +391,14 @@ jobs:
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
               print(f"Verified {lane} ({arch}) at `{head}` on [Depot CI]({url}).", file=summary)
           PY
+      - name: Retain the Depot failure log
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-Depot-Failure-Log-${{ inputs.lane }}-${{ inputs.arch }}-${{ inputs.head }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/depot-failure.log
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Retain Depot run identity and verification evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

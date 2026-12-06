@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run the canonical Linux native verification job on Depot and collect its evidence."""
 import argparse
+from collections import deque
 from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import sys
@@ -33,6 +35,12 @@ TIMED_PHASES = (
     ("linux-native-http-ipc-parity", "HTTP/IPC parity"),
 )
 FAILED = {"failed", "cancelled"}
+LOG_TAIL_LINES = 400
+LOG_SIGNAL_LINES = 100
+LOG_LINE_CHARS = 2000
+LOG_PAGES = 200
+LOG_SIGNAL = re.compile(r"^test .+ FAILED$|panicked at|^test result:|^error(\[|:)|^failures:$")
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 
 def render_workflow(source, sha, pair, phase, *, pack_run_id, pack_run_attempt, release_version=""):
@@ -102,6 +110,76 @@ def depot_request(method, token, **fields):
             if attempt == attempts - 1:
                 raise RuntimeError(f"Depot {method} failed to connect") from None
         time.sleep(5)
+
+
+def clean_log_line(body, token):
+    """Return one printable log line with ANSI codes, control bytes and credentials removed."""
+    line = ANSI.sub("", body).replace("\r", "")
+    line = "".join(char for char in line if char == "\t" or char >= " ")
+    if token:
+        line = line.replace(token, "***")
+    line = re.sub(r"(?i)(authorization:?\s+)(bearer\s+)?\S+", r"\1***", line)
+    return re.sub(r"(?i)bearer\s+\S+", "bearer ***", line)[:LOG_LINE_CHARS]
+
+
+def failure_excerpt(lines, tail=LOG_TAIL_LINES, signals=LOG_SIGNAL_LINES):
+    """Pick the test-failure lines and the last lines of a job log, bounded in size."""
+    end = deque(lines, maxlen=tail)
+    found = [line for line in lines if LOG_SIGNAL.search(line)][:signals]
+    return found, list(end)
+
+
+def attempt_logs(token, attempt_id):
+    """Page through one attempt's logs; return its cleaned lines, at most LOG_PAGES pages."""
+    lines, page = [], ""
+    for _ in range(LOG_PAGES):
+        response = depot_request("GetJobAttemptLogs", token, attemptId=attempt_id, pageToken=page)
+        lines.extend(clean_log_line(item.get("body", ""), token) for item in response.get("lines", []))
+        page = response.get("nextPageToken", "")
+        if not page:
+            break
+    return lines
+
+
+def failed_attempts(status):
+    """Latest attempt of each job that did not succeed; every job's latest if none is marked failed."""
+    latest = [
+        (job.get("jobDisplayName") or job.get("jobKey") or job["jobId"], max(job["attempts"], key=lambda item: item["attempt"]))
+        for workflow in status.get("workflows", []) for job in workflow.get("jobs", []) if job.get("attempts")
+    ]
+    failed = [item for item in latest if item[1].get("status") in FAILED]
+    return failed or latest
+
+
+def render_failure(name, attempt, lines):
+    found, end = failure_excerpt(lines)
+    text = [f"Depot job {name} (attempt {attempt['attempt']}, {attempt.get('status', 'unknown')}): {len(lines)} log lines"]
+    if found:
+        text += ["", "Test failure lines:", *found]
+    return text + ["", f"Last {len(end)} lines:", *end]
+
+
+def report_failure(token, run_id, directory, summary_path=None):
+    """Print the failing Depot job logs in the GitHub log and summary, and save them to a file.
+
+    Best effort: a missing log permission or API error becomes a warning, so the caller's
+    own failure message still ends the step.
+    """
+    try:
+        sections = []
+        for name, attempt in failed_attempts(depot_request("GetRunStatus", token, runId=run_id)):
+            sections += render_failure(name, attempt, attempt_logs(token, attempt["attemptId"])) + [""]
+    except (RuntimeError, KeyError, TypeError, ValueError) as error:
+        print(f"::warning::Unable to fetch Depot failure logs: {error}", flush=True)
+        return
+    # Log text is untrusted: stop workflow commands while printing it.
+    stop = secrets.token_hex(16)
+    print(f"::stop-commands::{stop}\n::group::Depot failure log\n" + "\n".join(sections) + f"\n::endgroup::\n::{stop}::", flush=True)
+    (Path(directory) / "depot-failure.log").write_text("\n".join(sections), encoding="utf-8")
+    if summary_path:
+        fence = "`" * (max((len(run) for line in sections for run in re.findall("`+", line)), default=0) + 3)
+        with Path(summary_path).open("a", encoding="utf-8") as summary:
+            print(f"### Depot failure log\n\n{fence}text\n" + "\n".join(sections) + f"\n{fence}", file=summary)
 
 
 def wait_for_run(token, run_id):

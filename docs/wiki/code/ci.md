@@ -99,6 +99,8 @@ Depot CI uses Ubuntu 24.04 x86_64 and Arm64 sandboxes for the canonical Linux jo
 
 When a failed-jobs rerun keeps the successful preparation job, the broker downloads that job's definition by artifact ID and verifies its Actions run, branch ref and source SHA. The native package records the retry attempt and the attempt that supplied its verified Assistant pack. Packaged Assistant smoke uses the stream gate from the same pack attempt. The review receipt records the Depot run and job IDs.
 
+When a Depot lane fails or times out, the broker reads the failing job attempt's log with the same organization token through the Depot CI `GetJobAttemptLogs` call. It prints the `test ... FAILED`, `panicked at` and `test result:` lines plus the last 400 log lines in a `Depot failure log` group, appends them to the job summary and keeps them in the 7-day `Fleetworks-Depot-Failure-Log-*` artifact. Credentials and terminal codes are removed first. If Depot refuses the log request, the job prints a warning with the HTTP status and fails as before, and the log stays in Depot. The broker imports this reporter from the verified base, so a PR gets it once its base contains it.
+
 This personally owned repository uses Depot CI's Linux sandboxes and GitHub-hosted `macos-15-intel` and `macos-15` runners for Intel and Apple Silicon. Depot's GitHub Actions runners require an organization-owned repository, and its macOS offerings use Apple Silicon. [Depot runner requirements](https://depot.dev/docs/github-actions/overview) · [Depot runner types](https://depot.dev/docs/github-actions/runner-types#macos-runners)
 
 ### Standard dispatches and release builds

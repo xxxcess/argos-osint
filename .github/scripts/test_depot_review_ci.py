@@ -9,7 +9,7 @@ import tempfile
 import unittest
 import urllib.request
 from email.message import Message
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import patch
@@ -314,3 +314,99 @@ class DepotReviewAuthenticationTests(unittest.TestCase):
         self.assertEqual(requests[-1].full_url, storage_url)
         self.assertNotIn("authorization", {key.lower() for key, _ in requests[-1].header_items()})
         self.assertNotIn("x-depot-org", {key.lower() for key, _ in requests[-1].header_items()})
+
+
+CARGO_LOG = [
+    "   Compiling argos-osint-api v0.5.1",
+    "running 3 tests",
+    "test seed::resumes ... ok",
+    "\x1b[31mtest seed::admits_resumed_actor ... FAILED\x1b[0m",
+    "failures:",
+    "thread 'seed::admits_resumed_actor' panicked at crates/api/tests/seed.rs:42:9:",
+    "::set-output name=owned::yes",
+    "token=synthetic-token Authorization: Bearer abc123",
+    "test result: FAILED. 1 passed; 1 failed; 0 ignored",
+]
+
+
+class DepotFailureLogTests(unittest.TestCase):
+    def pages(self, attempt_lines):
+        """Serve attempt logs two lines per page, as GetJobAttemptLogs does."""
+        calls = []
+
+        def request(method, token, **fields):
+            calls.append((method, fields))
+            if method == "GetRunStatus":
+                return {"workflows": [{"jobs": [
+                    {"jobId": "ok", "jobKey": "setup", "attempts": [{"attemptId": "a0", "attempt": 1, "status": "finished"}]},
+                    {"jobId": "j", "jobKey": "test", "jobDisplayName": "Native tests", "attempts": [
+                        {"attemptId": "old", "attempt": 1, "status": "failed"},
+                        {"attemptId": "a1", "attempt": 2, "status": "failed"}]},
+                ]}]}
+            start = int(fields["pageToken"] or 0)
+            end = start + 2
+            return {"lines": [{"body": line} for line in attempt_lines[start:end]],
+                    "nextPageToken": str(end) if end < len(attempt_lines) else ""}
+
+        return request, calls
+
+    def test_excerpt_keeps_test_failure_lines_and_a_bounded_tail(self):
+        lines = [f"line {number}" for number in range(1000)]
+        lines[10] = "test early::case ... FAILED"
+        lines[500] = "thread 'x' panicked at src/lib.rs:1:1:"
+        found, end = depot_native_ci.failure_excerpt(lines, tail=400)
+        self.assertEqual(found, [lines[10], lines[500]])
+        self.assertEqual(end, lines[-400:])
+
+    def test_clean_line_drops_color_control_bytes_and_credentials(self):
+        cleaned = depot_native_ci.clean_log_line(CARGO_LOG[3] + "\x00", "synthetic-token")
+        self.assertEqual(cleaned, "test seed::admits_resumed_actor ... FAILED")
+        cleaned = depot_native_ci.clean_log_line(CARGO_LOG[7], "synthetic-token")
+        self.assertNotIn("synthetic-token", cleaned)
+        self.assertNotIn("abc123", cleaned)
+        self.assertEqual(len(depot_native_ci.clean_log_line("x" * 5000, "")), depot_native_ci.LOG_LINE_CHARS)
+
+    def test_report_prints_the_failing_attempts_log_and_saves_it(self):
+        request, calls = self.pages(CARGO_LOG)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(depot_native_ci, "depot_request", request):
+            summary = Path(temporary) / "summary.md"
+            with patch("sys.stdout", new_callable=StringIO) as printed:
+                depot_native_ci.report_failure("synthetic-token", "run", temporary, summary)
+            saved = (Path(temporary) / "depot-failure.log").read_text()
+            written = summary.read_text()
+        output = printed.getvalue()
+        self.assertEqual({fields["attemptId"] for method, fields in calls if method == "GetJobAttemptLogs"}, {"a1"})
+        self.assertEqual(len([1 for method, _ in calls if method == "GetJobAttemptLogs"]), 5)
+        for text in (output, saved, written):
+            self.assertIn("Native tests (attempt 2, failed)", text)
+            self.assertIn("test seed::admits_resumed_actor ... FAILED", text)
+            self.assertIn("panicked at crates/api/tests/seed.rs:42:9", text)
+            self.assertIn("test result: FAILED. 1 passed; 1 failed", text)
+            self.assertNotIn("synthetic-token", text)
+            self.assertNotIn("abc123", text)
+        self.assertIn("::group::Depot failure log", output)
+        self.assertIn("### Depot failure log", written)
+        # The log's own workflow command is printed between stop-commands markers.
+        stop = re.search(r"^::stop-commands::(\w+)$", output, re.M).group(1)
+        self.assertLess(output.index(f"::stop-commands::{stop}"), output.index("::set-output"))
+        self.assertGreater(output.index(f"::{stop}::"), output.index("::set-output"))
+
+    def test_report_falls_back_to_a_warning_when_logs_are_unavailable(self):
+        def denied(method, token, **fields):
+            raise RuntimeError(f"Depot {method} returned HTTP 403")
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(depot_native_ci, "depot_request", denied):
+            with patch("sys.stdout", new_callable=StringIO) as printed:
+                depot_native_ci.report_failure("synthetic-token", "run", temporary)
+            self.assertFalse((Path(temporary) / "depot-failure.log").exists())
+        self.assertEqual(printed.getvalue().strip(),
+                         "::warning::Unable to fetch Depot failure logs: Depot GetRunStatus returned HTTP 403")
+
+    def test_broker_prints_the_log_before_each_failure_and_keeps_it_as_an_artifact(self):
+        script = broker_python("Dispatch the candidate and collect exact-revision evidence")
+        self.assertEqual(script.count("fail(f\""), 3)
+        self.assertEqual(script.count("raise SystemExit(f\"Depot "), 0)
+        self.assertIn('report_failure(token, run_id, directory, os.environ["GITHUB_STEP_SUMMARY"])\n    raise SystemExit(message)', script)
+        step = broker_step("Retain the Depot failure log")
+        self.assertIn("if: failure()", step)
+        self.assertIn("depot-failure.log", step)

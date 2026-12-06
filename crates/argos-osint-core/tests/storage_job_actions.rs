@@ -34,6 +34,25 @@ use fleetworks_contracts::readiness::MaintenanceOperation;
 use fleetworks_contracts::readiness::MaintenanceRequest;
 use support::Server;
 
+#[test]
+fn readiness_requires_this_servers_fixture_credentials() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    if server.embedded {
+        return;
+    }
+
+    assert!(support::accepts_fixture_credentials(
+        server.port,
+        &server.password
+    ));
+    assert!(!support::accepts_fixture_credentials(
+        server.port,
+        "other-fixture-password"
+    ));
+}
+
 fn authority(credential: &str) -> RegistryAuthority {
     RegistryAuthority::new("fixture-scope", credential, "fixture-access")
         .expect("fixture authority")

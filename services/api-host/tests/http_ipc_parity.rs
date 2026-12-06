@@ -2961,6 +2961,12 @@ async fn unadmitted_seed_flow(embedded: bool) {
         panic!("{transport}: the original coordinator must prepare the first page");
     };
     assert_eq!(pending.batch.mutations.len(), 2);
+    // The first preparation can enqueue backfill rows alongside the seed events.
+    let queued_through = outbox::observe(&repo)
+        .await
+        .expect("observe the prepared page")
+        .expect("durable source control")
+        .next_sequence;
     assert!(outbox::release_lease(&repo, previous_owner)
         .await
         .expect("release the original lease without sending the page"));
@@ -2994,7 +3000,11 @@ async fn unadmitted_seed_flow(embedded: bool) {
         .expect("observe the held page")
         .expect("durable source control");
     assert_eq!(source.pressure_reason, outbox::UPSTREAM_PRIORITY);
-    assert_eq!((source.acknowledged_sequence, source.next_sequence), (0, 3));
+    assert_eq!(
+        u64::try_from(source.acknowledged_sequence).expect("nonnegative source checkpoint"),
+        pending.batch.from_checkpoint
+    );
+    assert_eq!(source.next_sequence, queued_through);
 
     // Nobody claimed the seed. When the window ends, catch-up starts.
     let after = start + grace + chrono::Duration::seconds(1);
@@ -3040,7 +3050,11 @@ async fn unadmitted_seed_flow(embedded: bool) {
         .await
         .expect("observe the acknowledged page")
         .expect("durable source control");
-    assert_eq!((source.acknowledged_sequence, source.next_sequence), (2, 3));
+    assert_eq!(
+        u64::try_from(source.acknowledged_sequence).expect("nonnegative source checkpoint"),
+        prepared.batch.through_checkpoint
+    );
+    assert_eq!(source.next_sequence, queued_through);
 
     drop(repo);
     let _ = std::fs::remove_dir_all(&root);

@@ -1353,75 +1353,70 @@ fn confirm_controls(
     } else {
         format!("Costs {} AP · {} AP left", pending.ap_cost, pending.ap_left)
     };
-    material::glass_panel(
-        rune::col()
-            .key("bbk-confirm-body")
-            .role("group")
-            .label(format!("Confirm {}", pending.kind.title().to_lowercase()))
-            .w_full()
-            .min_w(0.0)
-            .padding(if compact { 5.0 } else { 8.0 })
-            .gap(4.0)
-            .radius(8.0)
-            .child(
-                rune::row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        rune::text(summary)
-                            .font(kit.ty.body_medium)
-                            .color(kit.c.text_base)
-                            .min_w(0.0)
-                            .wrap()
-                            .help(pending.summary.clone()),
-                    )
-                    .child(
-                        rune::text(ap)
-                            .key("bbk-confirm-cost")
-                            .role("status")
-                            .label(format!(
-                                "Costs {} action points, {} action points left",
-                                pending.ap_cost, pending.ap_left
-                            ))
-                            .font(kit.ty.small_medium)
-                            .color(theme::hex(theme::MOLTEN_ACCENT))
-                            .wrap(),
-                    ),
-            )
-            .child(
-                rune::row()
-                    .gap(6.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(
-                        ActionButton::new("Cancel")
-                            .key("bbk-cancel")
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.bbk_cancel_spend();
-                                tx.focus(BOARD, tx.focus_visible());
-                            })
-                            .build(kit, preferences, None),
-                    )
-                    .child(
-                        ActionButton::new("Confirm")
-                            .key("bbk-confirm")
-                            .icon(&icons::CHECK)
-                            .finish(if compact {
-                                MetalFinish::GoldCta
-                            } else {
-                                MetalFinish::FracturedConfirm
-                            })
-                            .on_press_tx(|state: &mut State, tx| {
-                                state.bbk_confirm_spend();
-                                tx.focus(BOARD, tx.focus_visible());
-                            })
-                            .build(kit, preferences, None),
-                    ),
-            ),
-        preferences,
-    )
+    rune::col()
+        .key("bbk-confirm-body")
+        .role("group")
+        .label(format!("Confirm {}", pending.kind.title().to_lowercase()))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            rune::row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text(summary)
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base)
+                        .min_w(0.0)
+                        .wrap()
+                        .help(pending.summary.clone()),
+                )
+                .child(
+                    rune::text(ap)
+                        .key("bbk-confirm-cost")
+                        .role("status")
+                        .label(format!(
+                            "Costs {} action points, {} action points left",
+                            pending.ap_cost, pending.ap_left
+                        ))
+                        .font(kit.ty.small_medium)
+                        .color(theme::hex(theme::MOLTEN_ACCENT))
+                        .wrap(),
+                ),
+        )
+        .child(
+            rune::row()
+                .gap(6.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    ActionButton::new("Cancel")
+                        .key("bbk-cancel")
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.bbk_cancel_spend();
+                            tx.focus(BOARD, tx.focus_visible());
+                        })
+                        .build(kit, preferences, None),
+                )
+                .child(
+                    ActionButton::new("Confirm")
+                        .key("bbk-confirm")
+                        .icon(&icons::CHECK)
+                        .finish(if compact {
+                            MetalFinish::GoldCta
+                        } else {
+                            MetalFinish::FracturedConfirm
+                        })
+                        .on_press_tx(|state: &mut State, tx| {
+                            state.bbk_confirm_spend();
+                            tx.focus(BOARD, tx.focus_visible());
+                        })
+                        .build(kit, preferences, None),
+                ),
+        )
 }
 
 fn manual_controls(
@@ -1432,52 +1427,69 @@ fn manual_controls(
     kit: &Kit,
 ) -> Option<El> {
     let unit = state.bbk.manual_unit()?;
-    if let Some(pending) = &state.bbk.pending {
-        return Some(confirm_controls(pending, compact, preferences, kit));
-    }
-    let controls = rune::col()
-        .key("bbk-manual-controls")
-        .gap(5.0)
-        .w_full()
-        .min_w(0.0);
-    let mut status = rune::row()
-        .gap(5.0)
-        .center_y()
-        .flex_wrap()
-        .child(bbk_narration::metric(
-            &icons::BOLT,
-            format!("{} AP", unit.ap),
-            "Remaining action points",
-            StatusTone::Accent,
-            kit,
-        ));
-    if unit.free_steps > 0 {
-        status = status.child(bbk_narration::metric(
-            &icons::ROUTE,
-            unit.free_steps,
-            "Free steps",
-            StatusTone::Info,
-            kit,
-        ));
-    }
-    if let Some(trace) = state.bbk.trace.as_ref() {
-        status = status.child(
-            rune::text(bbk::trace_label(trace, state.bbk.trace_stop))
-                .key("bbk-trace-label")
-                .role("status")
-                .font(kit.ty.small_medium)
-                .color(StatusTone::Accent.fg())
-                .wrap(),
-        );
-    } else if let BoardMode::Target(kind) = state.bbk.mode {
-        status =
-            status.child(quiet(format!("Select a cell · {}", kind.title()), kit).role("status"));
-    }
-    Some(
-        controls
+    let controls = if let Some(pending) = &state.bbk.pending {
+        confirm_controls(pending, compact, preferences, kit)
+    } else {
+        let mut status = rune::row()
+            .gap(5.0)
+            .center_y()
+            .flex_wrap()
+            .child(bbk_narration::metric(
+                &icons::BOLT,
+                format!("{} AP", unit.ap),
+                "Remaining action points",
+                StatusTone::Accent,
+                kit,
+            ));
+        if unit.free_steps > 0 {
+            status = status.child(bbk_narration::metric(
+                &icons::ROUTE,
+                unit.free_steps,
+                "Free steps",
+                StatusTone::Info,
+                kit,
+            ));
+        }
+        if let Some(trace) = state.bbk.trace.as_ref() {
+            status = status.child(
+                rune::text(bbk::trace_label(trace, state.bbk.trace_stop))
+                    .key("bbk-trace-label")
+                    .role("status")
+                    .font(kit.ty.small_medium)
+                    .color(StatusTone::Accent.fg())
+                    .wrap(),
+            );
+        } else if let BoardMode::Target(kind) = state.bbk.mode {
+            status = status
+                .child(quiet(format!("Select a cell · {}", kind.title()), kit).role("status"));
+        }
+        rune::col()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
             .child(status)
-            .child(action_buttons(state, view, unit, compact, preferences, kit)),
-    )
+            .child(action_buttons(state, view, unit, compact, preferences, kit))
+    };
+    Some(material::glass_panel(
+        rune::col()
+            .key("bbk-manual-controls")
+            .role("group")
+            .label("Unit Controls")
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .radius(8.0)
+            .gap(6.0)
+            .child(
+                rune::text("Unit Controls")
+                    .key("bbk-unit-controls-title")
+                    .role("heading")
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(controls),
+        preferences,
+    ))
 }
 
 fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1594,8 +1606,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .min_w(0.0)
         .gap(5.0)
         .children((!compact).then(|| turn_order(view, kit)))
-        .child(board_el)
-        .children(manual_controls(state, view, compact, preferences, kit));
+        .child(board_el);
     if let Some(notice) = &state.bbk.notice {
         board_column =
             board_column.child(quiet(notice.clone(), kit).key("bbk-notice").role("status"));
@@ -1612,23 +1623,24 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
                     .build(kit, preferences, None),
             );
     }
+    let controls = manual_controls(state, view, compact, preferences, kit);
+    let controls_space = if controls.is_some() { 100.0 } else { 0.0 };
     let narration = bbk_narration::panel(
         state,
         display_view,
-        two_columns.then(|| (height - if compact { 235.0 } else { 233.0 }).max(105.0)),
+        two_columns
+            .then(|| (height - if compact { 235.0 } else { 233.0 } - controls_space).max(105.0)),
         preferences,
         kit,
     );
-    let side = if compact {
-        rune::col()
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(turn_order(view, kit))
-            .child(narration)
-    } else {
-        narration
-    };
+    let side = rune::col()
+        .key("bbk-side-column")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .children(compact.then(|| turn_order(view, kit)))
+        .children(controls)
+        .child(narration);
     let main = if two_columns {
         rune::row()
             .w_full()

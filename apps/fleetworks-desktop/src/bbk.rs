@@ -2518,9 +2518,10 @@ mod tests {
                 .expect("unobscured board");
             let button = confirm.find("bbk-confirm").expect("confirmation button");
             assert!(
-                board.1 < button.1 && button.1 < size.1,
-                "confirmation fits below the board at {size:?}"
+                board.0 < button.0 && button.1 < size.1,
+                "confirmation fits to the right of the board at {size:?}"
             );
+            assert!(confirm.find("bbk-unit-controls-title").is_some());
             assert!(confirm.find("bbk-confirm-cost").is_some());
             assert!(confirm.find("bbk-spend-dialog").is_none());
             assert!(confirm.find("bbk-end-turn").is_none());
@@ -2619,7 +2620,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_controls_follow_the_board_at_both_sizes() {
+    fn human_unit_controls_fit_to_the_right_of_the_board_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
             let runtime = runtime("game", size);
             let board = runtime
@@ -2627,14 +2628,28 @@ mod tests {
                 .expect("last board cell");
             let end = runtime.find("bbk-end-turn").expect("manual End Turn");
             assert!(
-                end.1 > board.1,
-                "controls should be directly below the board at {size:?}"
+                end.0 > board.0,
+                "controls should be to the right of the board at {size:?}"
             );
             assert!(
                 board.0 < size.0 && end.0 < size.0 && board.1 < size.1 && end.1 < size.1,
                 "the board and manual controls fit in the first frame at {size:?}"
             );
+            assert!(runtime.find("bbk-unit-controls-title").is_some());
         }
+    }
+
+    #[test]
+    fn below_two_column_width_unit_controls_stack_before_narration() {
+        let runtime = runtime("game", (430.0, 480.0));
+        let last_cell = runtime
+            .find("bbk-board-cell-13-13")
+            .expect("last board cell");
+        let controls = runtime
+            .find("bbk-unit-controls-title")
+            .expect("Unit Controls");
+        let narration = runtime.find("bbk-profile-detail").expect("unit profile");
+        assert!(last_cell.1 < controls.1 && controls.1 < narration.1);
     }
 
     #[test]

@@ -680,16 +680,21 @@ impl BbkService {
         let lock = self.session_lock(&request.session);
         let _guard = lock.lock().await;
         let record = self.load(owner, &request.session).await?;
-        let replayed = store::batch_steps(&self.inner.repo, &request.session, &request.request_id)
-            .await
-            .map_err(storage)?;
-        if replayed > 0 {
-            return Ok(replay_receipt(
-                &record,
-                request.perspective,
-                replayed,
-                autopilot,
-            ));
+        let replay =
+            store::autopilot_replay(&self.inner.repo, &request.session, &request.request_id)
+                .await
+                .map_err(storage)?;
+        if let Some(replay) = replay {
+            let mut receipt =
+                replay_receipt(&record, request.perspective, replay.accepted, autopilot);
+            receipt.source = replay.source;
+            receipt.interrupted = replay.decisions.iter().any(|decision| decision.cut_short);
+            receipt.autopilot = replay
+                .decisions
+                .iter()
+                .map(|decision| decision.project(request.perspective))
+                .collect();
+            return Ok(receipt);
         }
         if !autopilot.available {
             return Ok(rejected(
@@ -1197,7 +1202,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let service = super::BbkService::new(repo);
+        let service = super::BbkService::new(repo.clone());
         assert!(service.start().await);
         assert!(service.availability().available);
         let view = service
@@ -1232,12 +1237,37 @@ mod tests {
             first.policy.as_ref().unwrap().fallback,
             Some(FallbackReason::MissingPolicy)
         );
-        let replay = service
-            .autopilot("ws-a", request, service.availability())
+        // Recreate the service to recover from storage without its live progress cache.
+        let reopened = super::BbkService::new(repo);
+        assert!(reopened.start().await);
+        let replay = reopened
+            .autopilot("ws-a", request.clone(), reopened.availability())
             .await
             .unwrap();
         assert_eq!(replay.revision, receipt.revision);
         assert!(replay.replayed);
+        assert_eq!(replay.accepted, receipt.accepted);
+        assert_eq!(replay.source, receipt.source);
+        assert_eq!(replay.autopilot, receipt.autopilot);
+        let opponent_replay = reopened
+            .autopilot(
+                "ws-a",
+                AutopilotRequest {
+                    perspective: team.other(),
+                    ..request
+                },
+                reopened.availability(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            opponent_replay.autopilot,
+            receipt
+                .autopilot
+                .iter()
+                .map(|decision| decision.project(team.other()))
+                .collect::<Vec<_>>()
+        );
 
         let query = AutopilotProgressQuery {
             session: view.session.clone(),

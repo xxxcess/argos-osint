@@ -108,6 +108,10 @@ fn parse_state(text: &str) -> Result<GameState, TxError> {
     serde_json::from_str(text).map_err(|_| abort("bbk:decode"))
 }
 
+fn decision_id(session: &str, revision: u64) -> surrealdb::types::RecordId {
+    jobs::rid("bbk_decision", &format!("{session}/{revision:012}"))
+}
+
 /// A loaded session: metadata and the private live head.
 #[derive(Clone, Debug)]
 pub struct SessionRecord {
@@ -156,6 +160,25 @@ struct DecisionRow {
     version: i64,
     record_json: String,
     revision: i64,
+}
+
+impl DecisionRow {
+    fn decode(&self) -> Option<AutopilotDecision> {
+        if self.version != i64::from(AUTOPILOT_RECORD_VERSION)
+            && self.version != i64::from(LEGACY_AUTOPILOT_RECORD_VERSION)
+        {
+            return None;
+        }
+        serde_json::from_str::<AutopilotDecision>(&self.record_json)
+            .ok()
+            .filter(|record| i64::from(record.v) == self.version)
+    }
+}
+
+#[derive(SurrealValue)]
+struct BatchActionRow {
+    revision_before: i64,
+    source: String,
 }
 
 #[derive(SurrealValue)]
@@ -470,6 +493,58 @@ pub async fn batch_steps(repo: &Repository, session: &str, batch: &str) -> Resul
     Ok(rows.len())
 }
 
+/// Committed steps and saved selections for a retried Auto pilot batch.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct AutopilotReplay {
+    pub accepted: usize,
+    pub source: DecisionSource,
+    pub decisions: Vec<AutopilotDecision>,
+}
+
+/// Recover saved decisions using the starting revisions of this batch's committed actions.
+pub async fn autopilot_replay(
+    repo: &Repository,
+    session: &str,
+    batch: &str,
+) -> Result<Option<AutopilotReplay>, TxError> {
+    let mut result = repo
+        .db()
+        .query("SELECT revision_before, source FROM bbk_action WHERE session=$sid AND batch=$batch")
+        .bind(("sid", session.to_owned()))
+        .bind(("batch", batch.to_owned()))
+        .await?
+        .check()?;
+    let actions: Vec<BatchActionRow> = result.take(0)?;
+    if actions.is_empty() {
+        return Ok(None);
+    }
+    let ids: Vec<_> = actions
+        .iter()
+        .map(|action| decision_id(session, to_u64(action.revision_before)))
+        .collect();
+    let mut result = repo
+        .db()
+        .query("SELECT turn, version, record_json, revision FROM $ids ORDER BY revision ASC")
+        .bind(("ids", ids))
+        .await?
+        .check()?;
+    let rows: Vec<DecisionRow> = result.take(0)?;
+    let source = if actions
+        .iter()
+        .all(|action| source_from(&action.source) == DecisionSource::Autopilot)
+    {
+        DecisionSource::Autopilot
+    } else {
+        DecisionSource::Fallback
+    };
+    Ok(Some(AutopilotReplay {
+        accepted: actions.len(),
+        source,
+        decisions: rows.iter().filter_map(DecisionRow::decode).collect(),
+    }))
+}
+
 /// Commit one accepted action atomically. Aborts with [`STALE`] when another writer moved
 /// the head first; nothing is written then.
 pub async fn commit(repo: &Repository, owner: &str, commit: &Commit<'_>) -> Result<(), TxError> {
@@ -545,13 +620,7 @@ pub async fn record_decision(
             "UPSERT $row SET session=$sid, turn=$turn, revision=$revision, unit=$unit, \
              version=$version, record_json=$record, created_ms=$now RETURN NONE",
         )
-        .bind((
-            "row",
-            jobs::rid(
-                "bbk_decision",
-                &format!("{session}/{:012}", record.revision),
-            ),
-        ))
+        .bind(("row", decision_id(session, record.revision)))
         .bind(("sid", session.to_owned()))
         .bind(("turn", i64::from(record.turn)))
         .bind(("revision", to_i64(record.revision)))
@@ -729,19 +798,10 @@ pub async fn history(
         .await?
         .check()?;
     let decisions: Vec<DecisionRow> = result.take(0)?;
-    // Keep the GPT-2 decision records and skip unknown or malformed records.
+    // Keep supported decision records and skip unknown or malformed records.
     let mut decisions: Vec<(i64, AutopilotDecision)> = decisions
         .into_iter()
-        .filter(|row| {
-            row.version == i64::from(AUTOPILOT_RECORD_VERSION)
-                || row.version == i64::from(LEGACY_AUTOPILOT_RECORD_VERSION)
-        })
-        .filter_map(|row| {
-            serde_json::from_str::<AutopilotDecision>(&row.record_json)
-                .ok()
-                .filter(|record| i64::from(record.v) == row.version)
-                .map(|record| (row.turn, record))
-        })
+        .filter_map(|row| row.decode().map(|record| (row.turn, record)))
         .collect();
     let mut turns = Vec::with_capacity(rows.len());
     for row in rows {

@@ -490,11 +490,20 @@ impl HttpHarness {
         jobs_client::install_local(jobs_store).expect("install local jobs store");
         jobs_client::install_queue((*jobs_queue).clone()).expect("install local jobs queue");
 
+        // This harness runs the worker and index inside the shared test binary,
+        // so their RSS gates measure every concurrent test, not this backend.
+        // One sample over the default 384 MiB line starts a 60 s seed cooldown.
+        // The IPC side runs in its own process and keeps the defaults.
+        let limits = ActorIndexLimits {
+            memory_resume_bytes: 2 * 1024 * 1024 * 1024,
+            memory_pause_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
         let engine_config = LocalEngineConfig::for_identity(
             search_dir,
             deployment.deployment_id.clone(),
             "local-source-1".to_owned(),
-            ActorIndexLimits::default(),
+            limits,
         )
         .expect("search config");
         let engine = Engine::open(engine_config.engine.clone()).expect("open tantivy engine");
@@ -1196,11 +1205,20 @@ async fn run_shared_flow(
         if matches[0].state == "completed" {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < seed_deadline,
-            "{transport}: timed out waiting for seed job {} completion",
-            seed_receipt.job_id
-        );
+        if tokio::time::Instant::now() >= seed_deadline {
+            // Name the wait (admission pressure, cooldown, index pause) in the failure.
+            let logs: serde_json::Value = client
+                .get_with_query(
+                    LOGS_PATH,
+                    &json!({"id": seed_receipt.job_id.as_str(), "limit": 20}),
+                )
+                .await
+                .unwrap_or_default();
+            panic!(
+                "{transport}: timed out waiting for seed job {} completion: {:?}; logs: {logs}",
+                seed_receipt.job_id, matches[0]
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     record(
@@ -2529,16 +2547,19 @@ async fn index_turn(
         .expect("prepare under the sample")
 }
 
-/// The seed-first control flag lives in `actor_search_control`, which Embedded
-/// and Distributed share. Both delivery policies must read it the same way.
-async fn upstream_priority_flow(embedded: bool) {
-    use argos_osint_core::storage::actor_search_outbox as outbox;
+/// An empty source with one incomplete index generation, in a private store.
+async fn upstream_fixture(
+    prefix: &str,
+) -> (
+    PathBuf,
+    Repository,
+    fleetworks_contracts::actor_index::ActorIndexStatus,
+) {
     use fleetworks_contracts::actor_index::ActorIndexGeneration;
     use fleetworks_contracts::actor_index::ActorIndexPressure;
     use fleetworks_contracts::actor_index::ActorIndexStatus;
 
-    let transport = if embedded { "embedded" } else { "distributed" };
-    let root = create_private_dir("fleetworks-upstream-priority");
+    let root = create_private_dir(prefix);
     let repo = Repository::connect(
         &Target::Embedded {
             path: root.join("surreal"),
@@ -2559,7 +2580,7 @@ async fn upstream_priority_flow(embedded: bool) {
         .check()
         .expect("identity statement");
     let deployment: Option<String> = identity.take(0).expect("deployment");
-    let mut status = ActorIndexStatus {
+    let status = ActorIndexStatus {
         protocol: 1,
         deployment_id: deployment.expect("bootstrapped deployment"),
         source_epoch: "parity-source".into(),
@@ -2593,6 +2614,15 @@ async fn upstream_priority_flow(embedded: bool) {
         state: "not_built".into(),
         reason_code: None,
     };
+    (root, repo, status)
+}
+
+/// The seed-first control flag lives in `actor_search_control`, which Embedded
+/// and Distributed share. Both delivery policies must read it the same way.
+async fn upstream_priority_flow(embedded: bool) {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    let transport = if embedded { "embedded" } else { "distributed" };
+    let (root, repo, mut status) = upstream_fixture("fleetworks-upstream-priority").await;
     status.limits.batch_documents = 2;
     let over_memory = status.limits.memory_resume_bytes + 1;
     let mut at = chrono::Utc::now();
@@ -2695,4 +2725,349 @@ async fn upstream_priority_flow(embedded: bool) {
 async fn upstream_priority_flag_has_one_contract_for_embedded_and_distributed_delivery() {
     upstream_priority_flow(true).await;
     upstream_priority_flow(false).await;
+}
+
+/// One coordinator turn in the worker's order with the upstream hold: decide
+/// the hold, elect, publish the sample, then prepare a page.
+async fn held_index_turn(
+    repo: &Repository,
+    status: &fleetworks_contracts::actor_index::ActorIndexStatus,
+    at: chrono::DateTime<chrono::Utc>,
+    embedded: bool,
+    hold: &mut argos_osint_core::storage::actor_search_outbox::UpstreamHold,
+) -> argos_osint_core::storage::actor_search_outbox::Preparation {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    let held = hold.holds(repo, at).await.expect("decide the hold");
+    let lease = outbox::claim(repo, "parity-resumed-index", at)
+        .await
+        .expect("elect the coordinator")
+        .expect("coordinator lease");
+    outbox::observe_resources_holding(repo, &lease, status, at, held)
+        .await
+        .expect("publish the measured sample");
+    outbox::prepare_with_upstream_hold(repo, "parity-resumed-index", status, at, embedded, held)
+        .await
+        .expect("prepare under the sample")
+}
+
+/// A restarted companion: three actors sit in the outbox, the seed checkpoint
+/// is paused, and the seed task is queued again after a clean shutdown.
+async fn resumed_seed_fixture(
+    prefix: &str,
+) -> (
+    PathBuf,
+    Repository,
+    fleetworks_contracts::actor_index::ActorIndexStatus,
+) {
+    use argos_osint_core::storage::job_dispatch;
+    use argos_osint_core::storage::jobs::NewJob;
+    use argos_osint_core::storage::jobs::NewTask;
+
+    let (root, repo, mut status) = upstream_fixture(prefix).await;
+    status.limits.batch_documents = 2;
+    let actors = (0..3)
+        .map(|number| argos_osint_core::actor_catalog::Actor {
+            id: format!("parity-resumed-{number:04}"),
+            source_id: format!("parity:{number}"),
+            name: format!("Harbor Union {number}"),
+            subtype: "organization".into(),
+            aliases: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+        })
+        .collect();
+    argos_osint_core::storage::actor_catalog::seed_actors_pinned(
+        &repo,
+        actors,
+        "parity-resumed-seed",
+        &std::sync::atomic::AtomicBool::new(false),
+        |_| {},
+    )
+    .await
+    .expect("seed commits before the restart");
+    repo.db()
+        .query("UPDATE brain_actor_seed:catalog SET status='paused',lease_until='' RETURN NONE")
+        .await
+        .expect("pause the checkpoint")
+        .check()
+        .expect("pause statement");
+
+    let now = chrono::Utc::now();
+    let job = NewJob {
+        id: "parity-resumed-seed-job",
+        kind: "task",
+        operation: "actor_seed",
+        parent: None,
+        created_at: now,
+    };
+    let task = NewTask {
+        id: "parity-resumed-seed-task",
+        job: job.id,
+        pool: "actor_seed",
+        operation: job.operation,
+        priority: 100,
+        deps: vec![],
+        input_hash: "parity-resumed-seed",
+        created_at: now,
+    };
+    job_dispatch::enable_pool(repo.db(), "actor_seed")
+        .await
+        .expect("enable the seed pool");
+    assert!(job_dispatch::submit(repo.db(), &job, &task)
+        .await
+        .expect("submit the seed"));
+    repo.db()
+        .query("UPSERT setup_resource:actor_catalog SET job_id=$job RETURN NONE")
+        .bind(("job", job.id))
+        .await
+        .expect("link the seed job")
+        .check()
+        .expect("link statement");
+    // The first run claims the task, then a clean shutdown puts it back in the queue.
+    let claimed = job_dispatch::claim_ready(repo.db(), "actor_seed", "parity-relay", now)
+        .await
+        .expect("relay claim")
+        .expect("queued seed delivery");
+    let job_dispatch::DeliveryClaim::Claimed(lease) = job_dispatch::claim_delivery(
+        repo.db(),
+        &claimed.envelope,
+        "parity-worker-0",
+        30,
+        now,
+        "parity-claim-0",
+    )
+    .await
+    .expect("worker claim") else {
+        panic!("the seed delivery is claimable");
+    };
+    job_dispatch::finish_delivery(
+        repo.db(),
+        &lease,
+        job_dispatch::DeliveryOutcome::Relinquish {
+            reason: "local_shutdown",
+        },
+        now + chrono::Duration::seconds(1),
+    )
+    .await
+    .expect("relinquish on shutdown");
+    (root, repo, status)
+}
+
+/// After a restart the resumed seed is admitted before the index takes its
+/// first page, under both delivery policies and the one control flag.
+async fn resumed_seed_flow(embedded: bool) {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    use argos_osint_core::storage::job_dispatch;
+
+    let transport = if embedded { "embedded" } else { "distributed" };
+    let (root, repo, status) = resumed_seed_fixture("fleetworks-resumed-seed").await;
+    let mut hold = outbox::UpstreamHold::new(outbox::UPSTREAM_ADMISSION_GRACE);
+    let mut at = chrono::Utc::now() + chrono::Duration::seconds(2);
+    assert!(
+        outbox::upstream_in_admission(&repo, at)
+            .await
+            .expect("admission"),
+        "{transport}: a queued resumed seed is in admission"
+    );
+
+    // The restarted index sees the seed first and takes no page.
+    assert!(
+        matches!(
+            held_index_turn(&repo, &status, at, embedded, &mut hold).await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: initial catch-up yields to the resumed seed"
+    );
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the source")
+        .expect("durable source control");
+    assert_eq!(source.pressure_reason, outbox::UPSTREAM_PRIORITY);
+    assert_eq!((source.acknowledged_sequence, source.next_sequence), (0, 3));
+
+    // The seed is claimed again and waits for admission. The index still yields.
+    let claimed = job_dispatch::claim_ready(repo.db(), "actor_seed", "parity-relay-1", at)
+        .await
+        .expect("relay claim after the restart")
+        .expect("resumed seed delivery");
+    let job_dispatch::DeliveryClaim::Claimed(_lease) = job_dispatch::claim_delivery(
+        repo.db(),
+        &claimed.envelope,
+        "parity-worker-1",
+        30,
+        at,
+        "parity-claim-1",
+    )
+    .await
+    .expect("worker claim after the restart") else {
+        panic!("{transport}: the resumed seed is claimed");
+    };
+    at += chrono::Duration::seconds(1);
+    assert!(
+        matches!(
+            held_index_turn(&repo, &status, at, embedded, &mut hold).await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: the index yields while the claimed seed waits for admission"
+    );
+
+    // Admission is ready: the seed takes the source lease. The index starts.
+    repo.db()
+        .query(
+            "UPDATE brain_actor_seed:catalog SET status='running',lease_until=$until RETURN NONE",
+        )
+        .bind(("until", (at + chrono::Duration::minutes(5)).to_rfc3339()))
+        .await
+        .expect("take the source lease")
+        .check()
+        .expect("lease statement");
+    at += chrono::Duration::seconds(1);
+    let outbox::Preparation::Batch { prepared, .. } =
+        held_index_turn(&repo, &status, at, embedded, &mut hold).await
+    else {
+        panic!("{transport}: the first page follows the seed's admission");
+    };
+    assert_eq!(prepared.batch.mutations.len(), 2);
+
+    drop(repo);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An unsent page persists across the coordinator restart and waits out the admission window.
+async fn unadmitted_seed_flow(embedded: bool) {
+    use argos_osint_core::storage::actor_search_outbox as outbox;
+    use fleetworks_contracts::actor_index::ActorIndexReceipt;
+
+    let transport = if embedded { "embedded" } else { "distributed" };
+    let (root, repo, status) = resumed_seed_fixture("fleetworks-unadmitted-seed").await;
+    let previous_owner = "parity-index-before-restart";
+    let before_restart = chrono::Utc::now() + chrono::Duration::seconds(2);
+    assert!(outbox::claim(&repo, previous_owner, before_restart)
+        .await
+        .expect("elect the original coordinator")
+        .is_some());
+    let outbox::Preparation::Batch {
+        lease: previous_lease,
+        prepared: pending,
+    } = outbox::prepare_with_embedded_policy(
+        &repo,
+        previous_owner,
+        &status,
+        before_restart,
+        embedded,
+    )
+    .await
+    .expect("persist a page before restart")
+    else {
+        panic!("{transport}: the original coordinator must prepare the first page");
+    };
+    assert_eq!(pending.batch.mutations.len(), 2);
+    // The first preparation can enqueue backfill rows alongside the seed events.
+    let queued_through = outbox::observe(&repo)
+        .await
+        .expect("observe the prepared page")
+        .expect("durable source control")
+        .next_sequence;
+    assert!(outbox::release_lease(&repo, previous_owner)
+        .await
+        .expect("release the original lease without sending the page"));
+
+    let mut hold = outbox::UpstreamHold::new(outbox::UPSTREAM_ADMISSION_GRACE);
+    let start = before_restart + chrono::Duration::seconds(1);
+    let grace = chrono::Duration::from_std(outbox::UPSTREAM_ADMISSION_GRACE).expect("grace");
+    assert!(
+        matches!(
+            held_index_turn(&repo, &status, start, embedded, &mut hold).await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: the persisted page waits while the restarted seed is in admission"
+    );
+    assert!(
+        matches!(
+            held_index_turn(
+                &repo,
+                &status,
+                start + grace - chrono::Duration::seconds(1),
+                embedded,
+                &mut hold
+            )
+            .await,
+            outbox::Preparation::Waiting
+        ),
+        "{transport}: the index still yields inside the window"
+    );
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the held page")
+        .expect("durable source control");
+    assert_eq!(source.pressure_reason, outbox::UPSTREAM_PRIORITY);
+    assert_eq!(
+        u64::try_from(source.acknowledged_sequence).expect("nonnegative source checkpoint"),
+        pending.batch.from_checkpoint
+    );
+    assert_eq!(source.next_sequence, queued_through);
+
+    // Nobody claimed the seed. When the window ends, catch-up starts.
+    let after = start + grace + chrono::Duration::seconds(1);
+    assert!(
+        outbox::upstream_in_admission(&repo, after)
+            .await
+            .expect("admission"),
+        "{transport}: the seed is still waiting for admission"
+    );
+    let outbox::Preparation::Batch { lease, prepared } =
+        held_index_turn(&repo, &status, after, embedded, &mut hold).await
+    else {
+        panic!("{transport}: catch-up starts when the window ends");
+    };
+    assert!(lease.epoch > previous_lease.epoch);
+    let mut expected = pending.batch.clone();
+    expected.writer_epoch = lease.epoch;
+    assert_eq!(
+        prepared.batch, expected,
+        "{transport}: resume the same page"
+    );
+    assert!(
+        !hold
+            .holds(&repo, after + chrono::Duration::seconds(1))
+            .await
+            .expect("hold"),
+        "{transport}: an attempt that stays in admission does not renew the window"
+    );
+
+    let receipt = ActorIndexReceipt {
+        batch_id: prepared.batch.batch_id.clone(),
+        checksum: prepared.batch.content_checksum().expect("page checksum"),
+        index_generation: prepared.batch.index_generation.clone(),
+        committed_checkpoint: prepared.batch.through_checkpoint,
+        visible_checkpoint: prepared.batch.through_checkpoint,
+        writer_epoch: lease.epoch,
+        replayed: false,
+    };
+    outbox::acknowledge_with_retirement(&repo, &lease, &receipt, after, embedded)
+        .await
+        .expect("acknowledge the original page after delivery");
+    let source = outbox::observe(&repo)
+        .await
+        .expect("observe the acknowledged page")
+        .expect("durable source control");
+    assert_eq!(
+        u64::try_from(source.acknowledged_sequence).expect("nonnegative source checkpoint"),
+        prepared.batch.through_checkpoint
+    );
+    assert_eq!(source.next_sequence, queued_through);
+
+    drop(repo);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn resumed_seed_is_admitted_before_the_first_index_page_in_both_runtimes() {
+    resumed_seed_flow(true).await;
+    resumed_seed_flow(false).await;
+}
+
+#[tokio::test]
+async fn index_catch_up_starts_when_the_admission_window_ends_in_both_runtimes() {
+    unadmitted_seed_flow(true).await;
+    unadmitted_seed_flow(false).await;
 }

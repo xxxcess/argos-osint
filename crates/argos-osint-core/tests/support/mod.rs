@@ -150,19 +150,32 @@ impl Server {
         let ready = format!("Started web server on 127.0.0.1:{}", self.port);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Some(status) = child.try_wait().expect("wait") {
-                let log = self.log();
+            let exited = child.try_wait().expect("wait");
+            let log = self.log();
+            // SurrealDB logs the ready line before its bind can fail, so a
+            // lost race can show the ready line and then "Address already in
+            // use" while the probe reaches another test's server.
+            let lost_race = log.contains("Address already in use");
+            if exited.is_some() || lost_race {
+                let _ = child.kill();
+                let _ = child.wait();
                 assert!(
-                    log.contains("Address already in use") && self.port_retries < 5,
-                    "server exited ({status}):\n{log}"
+                    lost_race && self.port_retries < 5,
+                    "server exited ({exited:?}):\n{log}"
                 );
                 // Lost the port race: take a new port and start again.
                 self.port_retries += 1;
                 self.port = free_port();
                 return self.launch();
             }
-            if self.log().contains(&ready) && health_ok(self.port) {
-                break;
+            if log.contains(&ready) && health_ok(self.port) {
+                // The bind error can land after the probe: re-check once.
+                if child.try_wait().expect("wait").is_none()
+                    && !self.log().contains("Address already in use")
+                {
+                    break;
+                }
+                continue;
             }
             if Instant::now() >= deadline {
                 // Kill it before failing: the child is not yet in

@@ -66,6 +66,7 @@ use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
 use fleetworks_contracts::qa_worker::qa_plain_reason;
+use fleetworks_contracts::qa_worker::QaChoiceAnswer;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use fleetworks_contracts::qa_worker::QaReasonRequest;
 use fleetworks_contracts::qa_worker::QA_MAX_REASON_TOKENS;

@@ -33,6 +33,14 @@ pub const QA_CHOICE_ENV: &str = "FLEETWORKS_QA_CHOICE";
 pub const QA_MAX_CHOICE_PROMPT_BYTES: usize = 4096;
 /// Most option labels in one constrained choice.
 pub const QA_MAX_CHOICE_OPTIONS: usize = 6;
+/// Largest prompt a choice reason may carry: the choice prompt plus its label line.
+pub const QA_MAX_REASON_PROMPT_BYTES: usize = QA_MAX_CHOICE_PROMPT_BYTES + 64;
+/// Most tokens a choice reason may write (about one sentence).
+pub const QA_MAX_REASON_TOKENS: u16 = 40;
+/// Largest worker-side time budget for a choice reason.
+pub const QA_MAX_REASON_BUDGET_MS: u32 = 2_000;
+/// Largest reason text the worker may return.
+pub const QA_MAX_REASON_BYTES: usize = 320;
 pub const QA_REPORTED_INBOX_PREFIX: &str = "Inbox notification groups reported by the desktop.";
 pub const QA_MODEL_PINS: &str = include_str!("qa_models.json");
 pub const QA_MODEL_TARGET_ENV: &str = "FLEETWORKS_QA_MODEL_TARGET";
@@ -1036,6 +1044,11 @@ pub enum QaWorkerCommand {
     Choose {
         request: Box<QaChoiceRequest>,
     },
+    /// Write one short greedy sentence after an already validated choice. Negotiated
+    /// together with [`QaWorkerCommand::Choose`].
+    Reason {
+        request: Box<QaReasonRequest>,
+    },
     Shutdown,
 }
 
@@ -1104,6 +1117,16 @@ pub enum QaWorkerReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         choice: Option<String>,
         input_tokens: u16,
+        /// The first-token logit of each option, in request order. Empty when unscored.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scores: Vec<f32>,
+    },
+    /// The short reason written for a choice, or none when nothing was written in budget.
+    Reason {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        output_tokens: u16,
     },
     StartupFailed {
         source: QaWorkerPanicSource,
@@ -1409,6 +1432,80 @@ impl QaChoiceRequest {
     }
 }
 
+/// A constrained choice's answer: the label and the score of every option.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QaChoiceAnswer {
+    pub choice: Option<String>,
+    /// First-token logits in request option order; empty when the worker did not score.
+    pub scores: Vec<f32>,
+}
+
+/// One short reason for an already validated choice. The choice never depends on it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct QaReasonRequest {
+    pub request_id: String,
+    /// The choice prompt, the chosen label and the reason cue, as plain data.
+    pub prompt: String,
+    pub max_tokens: u16,
+    /// Worker-side budget; generation stops at it and returns what it has.
+    pub budget_ms: u32,
+}
+
+impl QaReasonRequest {
+    #[must_use]
+    pub fn new(request_id: String, prompt: String) -> Self {
+        Self {
+            request_id,
+            prompt,
+            max_tokens: QA_MAX_REASON_TOKENS,
+            budget_ms: QA_MAX_REASON_BUDGET_MS,
+        }
+    }
+
+    /// Validate identifiers, size and budgets before work can enter the model.
+    pub fn validate(&self) -> io::Result<()> {
+        if !opaque_id(&self.request_id)
+            || !bounded_text(&self.prompt, QA_MAX_REASON_PROMPT_BYTES)
+            || self.prompt.ends_with(char::is_whitespace)
+            || !(1..=QA_MAX_REASON_TOKENS).contains(&self.max_tokens)
+            || !(1..=QA_MAX_REASON_BUDGET_MS).contains(&self.budget_ms)
+        {
+            return Err(invalid("invalid QA reason request"));
+        }
+        Ok(())
+    }
+}
+
+/// Plain one-line reason text: control and markup characters dropped, whitespace
+/// collapsed, cut after the first sentence and at [`QA_MAX_REASON_BYTES`].
+#[must_use]
+pub fn qa_plain_reason(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for word in text
+        .split_whitespace()
+        .map(|word| {
+            word.chars()
+                .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | '`' | '*' | '#' | '|'))
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty())
+    {
+        if out.len() + word.len() + 1 > QA_MAX_REASON_BYTES {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&word);
+        if word.ends_with(['.', '!', '?']) {
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 fn opaque_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= MAX_OPAQUE_ID_BYTES
@@ -1606,6 +1703,40 @@ mod tests {
                 ..
             }
         ));
+        let scored = serde_json::json!({"reply": "choice", "request_id": "bbk_7_2",
+            "choice": "2", "input_tokens": 40, "scores": [1.5, 2.25]});
+        assert!(matches!(
+            serde_json::from_value::<QaWorkerReply>(scored).unwrap(),
+            QaWorkerReply::Choice { scores, .. } if scores == [1.5, 2.25]
+        ));
+    }
+
+    #[test]
+    fn reason_requests_are_bounded_and_reason_text_is_plain_one_sentence() {
+        let request =
+            QaReasonRequest::new("D9_2".into(), "Best plan number: 2\nReason for C2:".into());
+        request.validate().unwrap();
+        let mut long = request.clone();
+        long.max_tokens = QA_MAX_REASON_TOKENS + 1;
+        assert!(long.validate().is_err());
+        let mut slow = request.clone();
+        slow.budget_ms = QA_MAX_REASON_BUDGET_MS + 1;
+        assert!(slow.validate().is_err());
+        let mut big = request.clone();
+        big.prompt = "x".repeat(QA_MAX_REASON_PROMPT_BYTES + 1);
+        assert!(big.validate().is_err());
+        let wire = serde_json::json!({"command": "reason", "request": {"request_id": "D9_2",
+            "prompt": "Reason for C2:", "max_tokens": 40, "budget_ms": 2000}});
+        assert!(matches!(
+            serde_json::from_value::<QaWorkerCommand>(wire).unwrap(),
+            QaWorkerCommand::Reason { .. }
+        ));
+        assert_eq!(
+            qa_plain_reason(" It <b>hits</b>\tthe   Knight.\u{7} Then more.").as_deref(),
+            Some("It bhits/b the Knight.")
+        );
+        assert_eq!(qa_plain_reason(" \n<>` "), None);
+        assert!(qa_plain_reason(&"word ".repeat(200)).unwrap().len() <= QA_MAX_REASON_BYTES);
     }
 
     #[test]

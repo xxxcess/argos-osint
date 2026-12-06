@@ -992,15 +992,40 @@ pub(crate) fn run(
                 };
                 let selected = dialogue::choose(generator, target, &request, &stopping)?;
                 if !stopping.load(Ordering::Acquire) {
-                    let (choice, input_tokens) = match selected {
-                        Some((index, tokens)) => (request.options.get(index).cloned(), tokens),
-                        None => (None, 0),
+                    let (choice, input_tokens, scores) = match selected {
+                        Some(scored) => (
+                            request.options.get(scored.index).cloned(),
+                            scored.input_tokens,
+                            scored.scores,
+                        ),
+                        None => (None, 0, Vec::new()),
                     };
                     send(
                         QaWorkerReply::Choice {
                             request_id: request.request_id,
                             choice,
                             input_tokens,
+                            scores,
+                        },
+                        None,
+                    )?;
+                }
+            }
+            QaWorkerCommand::Reason { request } => {
+                ensure!(choice, "QA choice support was not negotiated");
+                request.validate()?;
+                let ResidentModel::Dialogue(generator) = &model else {
+                    return Err(anyhow!("QA reason requires a resident generator"));
+                };
+                let written = dialogue::reason(generator, target, &request, &stopping)?;
+                if !stopping.load(Ordering::Acquire) {
+                    let (text, output_tokens) =
+                        written.map_or((None, 0), |(text, tokens)| (Some(text), tokens));
+                    send(
+                        QaWorkerReply::Reason {
+                            request_id: request.request_id,
+                            text,
+                            output_tokens,
                         },
                         None,
                     )?;

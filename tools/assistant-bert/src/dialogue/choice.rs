@@ -14,14 +14,22 @@ use tch::Tensor;
 use super::super::protocol::QaChoiceRequest;
 use super::gpt2;
 
-/// The best option index and the prompt token count, or `None` when the prompt does
-/// not fit or the labels do not tokenize to distinct first tokens after it.
+/// One scored choice: the best option index, the prompt token count and every
+/// option's first-token logit in request order.
+pub(crate) struct Scored {
+    pub(crate) index: usize,
+    pub(crate) input_tokens: u16,
+    pub(crate) scores: Vec<f32>,
+}
+
+/// The scored choice, or `None` when the prompt does not fit or the labels do not
+/// tokenize to distinct first tokens after it.
 pub(super) fn choose(
     model: &gpt2::Model,
     request: &QaChoiceRequest,
     positions: u16,
     stopping: &AtomicBool,
-) -> Result<Option<(usize, u16)>> {
+) -> Result<Option<Scored>> {
     let tokenizer = &model.tokenizer;
     let Some(ids) = super::bounded_ids(
         tokenizer,
@@ -51,11 +59,17 @@ pub(super) fn choose(
         return Ok(None);
     }
     let mut best: Option<(f64, usize)> = None;
+    let mut scores = Vec::with_capacity(firsts.len());
     for (index, token) in firsts.into_iter().enumerate() {
         let score = logits.f_double_value(&[0, 0, token])?;
+        scores.push(score as f32);
         if score.is_finite() && best.is_none_or(|(value, _)| score > value) {
             best = Some((score, index));
         }
     }
-    Ok(best.map(|(_, index)| (index, u16::try_from(ids.len()).unwrap_or(u16::MAX))))
+    Ok(best.map(|(_, index)| Scored {
+        index,
+        input_tokens: u16::try_from(ids.len()).unwrap_or(u16::MAX),
+        scores,
+    }))
 }

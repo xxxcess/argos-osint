@@ -928,6 +928,12 @@ mod tests {
             ran: 1,
             cut_short: false,
             hidden: false,
+            scores: Vec::new(),
+            raw_label: None,
+            wrote: None,
+            reason_text: None,
+            reason_missing: Some(FallbackReason::Busy),
+            reason_ms: None,
         }
     }
 

@@ -10,25 +10,42 @@ use std::sync::Arc;
 use argos_osint_api::bbk::BbkService;
 use argos_osint_api::bbk::ChoiceFuture;
 use argos_osint_api::bbk::PlanChooser;
+use argos_osint_api::bbk::ReasonFuture;
 use argos_osint_core::storage::repo::Repository;
 use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
+use fleetworks_contracts::qa_worker::QaReasonRequest;
 
 use crate::qa_worker::QaWorkerSupervisor;
 
 /// BBK Auto pilot's view of the one admitted Inbox model owner: the isolated
-/// constrained-choice command only, never Inbox turns or their evidence.
+/// constrained-choice and reason commands only, never Inbox turns or their evidence.
 pub(crate) struct ModelChooser(pub(crate) Arc<QaWorkerSupervisor>);
+
+/// The typed reason a worker failure carries, else a plain error.
+fn fallback_reason(error: &anyhow::Error) -> FallbackReason {
+    error
+        .downcast_ref::<FallbackReason>()
+        .copied()
+        .unwrap_or(FallbackReason::Error)
+}
 
 impl PlanChooser for ModelChooser {
     fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
         Box::pin(async move {
-            self.0.choose(request).await.map_err(|error| {
-                error
-                    .downcast_ref::<FallbackReason>()
-                    .copied()
-                    .unwrap_or(FallbackReason::Error)
-            })
+            self.0
+                .choose(request)
+                .await
+                .map_err(|error| fallback_reason(&error))
+        })
+    }
+
+    fn reason(&self, request: QaReasonRequest) -> ReasonFuture<'_> {
+        Box::pin(async move {
+            self.0
+                .reason(request)
+                .await
+                .map_err(|error| fallback_reason(&error))
         })
     }
 }

@@ -1246,10 +1246,24 @@ impl fmt::Display for FallbackReason {
 
 impl std::error::Error for FallbackReason {}
 
-/// One Auto pilot plan selection: what the unit saw (input) and what it did (output).
+/// One option's model score from the single choice forward pass.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LabelScore {
+    /// `C<n>`, matching the shortlist plan.
+    pub choice: String,
+    /// First-token logit × 1000.
+    pub logit_milli: i32,
+    /// Softmax probability over the shortlist, in thousandths.
+    pub probability_permille: u16,
+}
+
+/// One Auto pilot plan selection: what the model received, thought and wrote.
 ///
-/// Stored with the turn's actions and projected per viewer: the other side gets only
-/// `hidden: true` with the unit, turn, revision and source.
+/// Received: `packet` and `plans`. Thought: `scores`, `latency_ms` and the short
+/// `reason_text` the model wrote after the choice. Wrote: `raw_label`, `wrote`, the
+/// resolved `choice`, `source` and `reason`, and the steps that ran. Stored with the
+/// turn's actions and projected per viewer: the other side gets only `hidden: true`
+/// with the unit, turn, revision and source.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutopilotDecision {
     pub v: u16,
@@ -1285,6 +1299,24 @@ pub struct AutopilotDecision {
     /// The viewer is the other side: input and output are withheld.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Per-option model scores, in shortlist order. Empty for a fallback without scores.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<LabelScore>,
+    /// The worker's answer exactly as returned (the option label, e.g. `2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_label: Option<String>,
+    /// The validated decision record, e.g. `{"v":1,"decision":"D7_0","choice":"C2"}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<String>,
+    /// The model's short written reason (plain text, one sentence, capped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_text: Option<String>,
+    /// Why no reason was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_missing: Option<FallbackReason>,
+    /// Time the reason took, when one was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_ms: Option<u32>,
 }
 
 impl AutopilotDecision {
@@ -1310,6 +1342,12 @@ impl AutopilotDecision {
             ran: 0,
             cut_short: false,
             hidden: true,
+            scores: Vec::new(),
+            raw_label: None,
+            wrote: None,
+            reason_text: None,
+            reason_missing: None,
+            reason_ms: None,
         }
     }
 
@@ -1625,6 +1663,16 @@ mod tests {
             ran: 1,
             cut_short: false,
             hidden: false,
+            scores: vec![LabelScore {
+                choice: "C1".to_owned(),
+                logit_milli: 2500,
+                probability_permille: 1000,
+            }],
+            raw_label: Some("1".to_owned()),
+            wrote: Some(r#"{"v":1,"decision":"D18_2","choice":"C1"}"#.to_owned()),
+            reason_text: Some("It is the only safe cell.".to_owned()),
+            reason_missing: None,
+            reason_ms: Some(640),
         };
         let packet = record.packet.as_deref().unwrap();
         assert!(packet.len() <= MAX_AUTOPILOT_PACKET_BYTES && packet.chars().all(|c| c == 'é'));
@@ -1633,7 +1681,18 @@ mod tests {
         let hidden = record.project(Team::P2);
         assert!(hidden.hidden && hidden.chosen().is_none());
         let wire = serde_json::to_value(&hidden).unwrap();
-        for field in ["packet", "plans", "choice", "reason", "latency_ms"] {
+        for field in [
+            "packet",
+            "plans",
+            "choice",
+            "reason",
+            "latency_ms",
+            "scores",
+            "raw_label",
+            "wrote",
+            "reason_text",
+            "reason_ms",
+        ] {
             assert!(wire.get(field).is_none(), "{field} leaks: {wire}");
         }
         assert_eq!(hidden.project(Team::P1), hidden, "hidden stays hidden");

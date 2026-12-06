@@ -170,7 +170,12 @@ fn is_autopilot(source: DecisionSource) -> bool {
 }
 
 /// An expandable input/output row for one recorded Auto pilot decision.
-fn decision_row(decision: &AutopilotDecision, expanded: Option<u64>, kit: &Kit) -> El {
+fn decision_row(
+    decision: &AutopilotDecision,
+    expanded: Option<u64>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     let revision = decision.revision;
     let open = expanded == Some(revision);
     let key = format!("bbk-decision-{revision}");
@@ -188,7 +193,12 @@ fn decision_row(decision: &AutopilotDecision, expanded: Option<u64>, kit: &Kit) 
         }),
     );
     if open {
-        row = row.child(bbk_views::autopilot_detail(decision, &key, kit));
+        row = row.child(bbk_views::autopilot_detail(
+            decision,
+            &key,
+            preferences,
+            kit,
+        ));
     }
     row
 }
@@ -555,11 +565,11 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         );
         // Decisions issued before this action that have no row yet.
         for decision in caused {
-            log = log.child(decision_row(decision, timeline.expanded, kit));
+            log = log.child(decision_row(decision, timeline.expanded, preferences, kit));
         }
     }
     for decision in decisions {
-        log = log.child(decision_row(decision, timeline.expanded, kit));
+        log = log.child(decision_row(decision, timeline.expanded, preferences, kit));
     }
     if is_autopilot(turn.source) && turn.autopilot.is_empty() && turn.turn > 0 {
         log = log.child(

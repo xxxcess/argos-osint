@@ -44,6 +44,7 @@ use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
+use fleetworks_contracts::bbk::LabelScore;
 use fleetworks_contracts::bbk::Rejection;
 use fleetworks_contracts::bbk::RejectionCode;
 use fleetworks_contracts::bbk::Ruleset;
@@ -60,7 +61,10 @@ use fleetworks_contracts::bbk::BBK_APP_ID;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
 use fleetworks_contracts::bbk::MAX_AUTOPILOT_PLANS;
+use fleetworks_contracts::qa_worker::qa_plain_reason;
+use fleetworks_contracts::qa_worker::QaChoiceAnswer;
 use fleetworks_contracts::qa_worker::QaChoiceRequest;
+use fleetworks_contracts::qa_worker::QaReasonRequest;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -74,18 +78,25 @@ const PHASE_UNAVAILABLE: u8 = 2;
 const MAX_SELECTIONS: usize = 2;
 /// Upper bound on one model choice, including waiting for the shared worker.
 const CHOICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+/// Upper bound on one written reason (the worker stops itself at 2 s).
+const REASON_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Future returned by a [`PlanChooser`].
+/// Future returned by [`PlanChooser::choose`].
 pub type ChoiceFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<QaChoiceAnswer, FallbackReason>> + Send + 'a>>;
+/// Future returned by [`PlanChooser::reason`].
+pub type ReasonFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<String>, FallbackReason>> + Send + 'a>>;
 
-/// The shared admitted model, seen only through an isolated constrained choice.
+/// The shared admitted model, seen only through isolated BBK commands.
 ///
-/// The Embedded companion implements this over the Inbox model owner. It returns the
-/// selected option label, `None` when the model could not score the options, or the
-/// reason it could not answer (busy, not negotiated, timeout, error).
+/// The Embedded companion implements this over the Inbox model owner. `choose` returns
+/// the selected option label (`None` when the model could not score the options) with
+/// every option's score; `reason` writes one short sentence for a choice already made.
+/// Both report why they could not answer (busy, not negotiated, timeout, error).
 pub trait PlanChooser: Send + Sync + 'static {
     fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_>;
+    fn reason(&self, request: QaReasonRequest) -> ReasonFuture<'_>;
 }
 
 fn not_found() -> ApiError {
@@ -188,6 +199,10 @@ struct Selection {
     latency_ms: Option<u32>,
     /// The prompt exactly as sent to the model, when one was sent.
     packet: Option<String>,
+    /// The worker's label exactly as returned.
+    raw_label: Option<String>,
+    /// First-token logits per option, in shortlist order.
+    scores: Vec<f32>,
 }
 
 impl Selection {
@@ -198,7 +213,33 @@ impl Selection {
             reason: Some(reason),
             latency_ms: None,
             packet: None,
+            raw_label: None,
+            scores: Vec::new(),
         }
+    }
+
+    /// Each option's logit and softmax probability over the shortlist.
+    fn label_scores(&self) -> Vec<LabelScore> {
+        let finite: Vec<f64> = self
+            .scores
+            .iter()
+            .map(|score| f64::from(*score))
+            .filter(|score| score.is_finite())
+            .collect();
+        if finite.len() != self.scores.len() {
+            return Vec::new();
+        }
+        let top = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let total: f64 = finite.iter().map(|score| (score - top).exp()).sum();
+        finite
+            .iter()
+            .enumerate()
+            .map(|(index, score)| LabelScore {
+                choice: format!("C{}", index + 1),
+                logit_milli: (score * 1000.0).round() as i32,
+                probability_permille: ((score - top).exp() / total * 1000.0).round() as u16,
+            })
+            .collect()
     }
 
     /// The versioned record for this selection, before its plan runs.
@@ -228,7 +269,80 @@ impl Selection {
             ran: 0,
             cut_short: false,
             hidden: false,
+            scores: self.label_scores(),
+            raw_label: self.raw_label.clone(),
+            wrote: (self.source == DecisionSource::Autopilot).then(|| {
+                let decision = Decision::id(state.revision, state.controller_epoch);
+                let label = (self.index + 1).to_string();
+                serde_json::to_string(&Decision::from_label(&decision, &label)).unwrap_or_default()
+            }),
+            reason_text: None,
+            reason_missing: None,
+            reason_ms: None,
         })
+    }
+}
+
+/// The written reason for a selection, or why there is none.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Explained {
+    text: Option<String>,
+    missing: Option<FallbackReason>,
+    ms: Option<u32>,
+}
+
+impl Explained {
+    fn missing(reason: FallbackReason, ms: Option<u32>) -> Self {
+        Self {
+            text: None,
+            missing: Some(reason),
+            ms,
+        }
+    }
+
+    fn attach(self, record: &mut AutopilotDecision) {
+        record.reason_text = self.text;
+        record.reason_missing = self.missing;
+        record.reason_ms = self.ms;
+    }
+}
+
+/// Ask the shared worker why it picked a validated choice. The choice and the plan never
+/// depend on the answer; it runs alongside the plan and never waits for an Inbox turn.
+async fn explain(
+    chooser: Option<Arc<dyn PlanChooser>>,
+    picked: &Selection,
+    decision: String,
+) -> Explained {
+    if picked.source != DecisionSource::Autopilot {
+        return Explained::missing(picked.reason.unwrap_or(FallbackReason::Error), None);
+    }
+    let (Some(chooser), Some(packet)) = (chooser, picked.packet.as_deref()) else {
+        return Explained::missing(FallbackReason::Unavailable, None);
+    };
+    let label = picked.index + 1;
+    let request = QaReasonRequest::new(decision, format!("{packet} {label}\nReason for C{label}:"));
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(REASON_TIMEOUT, chooser.reason(request)).await;
+    let ms = Some(u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX));
+    tracing::info!(
+        target: "bbk",
+        reason_ms = ?ms,
+        written = matches!(outcome, Ok(Ok(Some(_)))),
+        "Auto pilot reason"
+    );
+    match outcome {
+        Ok(Ok(Some(text))) => match qa_plain_reason(&text) {
+            Some(text) => Explained {
+                text: Some(text),
+                missing: None,
+                ms,
+            },
+            None => Explained::missing(FallbackReason::Malformed, ms),
+        },
+        Ok(Ok(None)) => Explained::missing(FallbackReason::Malformed, ms),
+        Ok(Err(reason)) => Explained::missing(reason, ms),
+        Err(_) => Explained::missing(FallbackReason::Timeout, ms),
     }
 }
 
@@ -261,11 +375,18 @@ async fn select_plan(
     let started = Instant::now();
     let outcome = tokio::time::timeout(CHOICE_TIMEOUT, chooser.choose(request)).await;
     let chosen_ms = started.elapsed().as_millis();
+    let (raw_label, scores) = match &outcome {
+        Ok(Ok(answer)) => (answer.choice.clone(), answer.scores.clone()),
+        _ => (None, Vec::new()),
+    };
     let chosen = match outcome {
-        Ok(Ok(Some(label))) => Decision::from_label(&decision, &label)
+        Ok(Ok(QaChoiceAnswer {
+            choice: Some(label),
+            ..
+        })) => Decision::from_label(&decision, &label)
             .plan_index(&decision, plans.len())
             .ok_or(FallbackReason::Malformed),
-        Ok(Ok(None)) => Err(FallbackReason::Malformed),
+        Ok(Ok(_)) => Err(FallbackReason::Malformed),
         Ok(Err(reason)) => Err(reason),
         Err(_) => Err(FallbackReason::Timeout),
     };
@@ -285,6 +406,12 @@ async fn select_plan(
         reason,
         latency_ms: Some(u32::try_from(chosen_ms).unwrap_or(u32::MAX)),
         packet: Some(prompt),
+        raw_label,
+        scores: if plans.len() == scores.len() {
+            scores
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -619,6 +746,7 @@ impl BbkService {
             run.source = picked.source;
             sources.push(picked.source);
             let record = picked.record(&current, &plans);
+            let decision = Decision::id(current.revision, current.controller_epoch);
             let Some(plan) = plans.into_iter().nth(picked.index) else {
                 break;
             };
@@ -631,10 +759,17 @@ impl BbkService {
                 "Auto pilot plan selected"
             );
             let offset = total.accepted;
-            let step = run
-                .execute(current.clone(), current.revision, &plan.commands, offset)
-                .await?;
+            // The plan runs and commits while the worker writes its reason; the reason is
+            // attached to the record afterwards and never changes the move.
+            // shortcut: the receipt waits for the reason (at most REASON_TIMEOUT); a detached
+            // record update would return sooner if that wait shows in play.
+            let (step, explained) = tokio::join!(
+                run.execute(current.clone(), current.revision, &plan.commands, offset),
+                explain(self.chooser(), &picked, decision),
+            );
+            let step = step?;
             if let Some(mut record) = record {
+                explained.attach(&mut record);
                 record.ran = u16::try_from(step.accepted).unwrap_or(u16::MAX);
                 record.cut_short = step.accepted < plan.commands.len();
                 // The actions are committed; a lost record only reads as "not recorded".
@@ -956,16 +1091,30 @@ mod tests {
     use super::session_id;
     use super::ChoiceFuture;
     use super::PlanChooser;
+    use super::ReasonFuture;
+    use fleetworks_contracts::bbk::FallbackReason;
+    use fleetworks_contracts::qa_worker::QaChoiceAnswer;
     use fleetworks_contracts::qa_worker::QaChoiceRequest;
+    use fleetworks_contracts::qa_worker::QaReasonRequest;
 
-    /// Records each request and answers with a fixed label.
+    /// Records each request and answers with a fixed label; writes no reason.
     struct Fixed(&'static str, std::sync::Mutex<Vec<QaChoiceRequest>>);
 
     impl PlanChooser for Fixed {
         fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            let scores = (0..request.options.len()).map(|n| n as f32).collect();
             self.1.lock().unwrap().push(request);
             let label = self.0.to_owned();
-            Box::pin(async move { Ok(Some(label)) })
+            Box::pin(async move {
+                Ok(QaChoiceAnswer {
+                    choice: Some(label),
+                    scores,
+                })
+            })
+        }
+
+        fn reason(&self, _request: QaReasonRequest) -> ReasonFuture<'_> {
+            Box::pin(async { Err(FallbackReason::Busy) })
         }
     }
 
@@ -973,7 +1122,43 @@ mod tests {
 
     impl PlanChooser for Broken {
         fn choose(&self, _request: QaChoiceRequest) -> ChoiceFuture<'_> {
-            Box::pin(async { Err(fleetworks_contracts::bbk::FallbackReason::Busy) })
+            Box::pin(async { Err(FallbackReason::Busy) })
+        }
+
+        fn reason(&self, _request: QaReasonRequest) -> ReasonFuture<'_> {
+            Box::pin(async { Err(FallbackReason::Busy) })
+        }
+    }
+
+    /// Picks label "2"; its reason is fixed text, an error, or never arrives.
+    struct Explaining(Result<&'static str, FallbackReason>, bool);
+
+    impl PlanChooser for Explaining {
+        fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            let scores = vec![0.5; request.options.len()];
+            Box::pin(async move {
+                Ok(QaChoiceAnswer {
+                    choice: Some("2".to_owned()),
+                    scores,
+                })
+            })
+        }
+
+        fn reason(&self, request: QaReasonRequest) -> ReasonFuture<'_> {
+            let answer = self.0.map(|text| Some(text.to_owned()));
+            let hang = self.1;
+            Box::pin(async move {
+                assert!(
+                    request.prompt.ends_with("Reason for C2:"),
+                    "{}",
+                    request.prompt
+                );
+                request.validate().unwrap();
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                answer
+            })
         }
     }
 
@@ -1026,7 +1211,6 @@ mod tests {
     #[tokio::test]
     async fn malformed_out_of_range_or_failed_choices_fall_back_to_the_top_plan() {
         use fleetworks_contracts::bbk::DecisionSource;
-        use fleetworks_contracts::bbk::FallbackReason;
         let state = board();
         let plans = super::shortlist(&state).await.unwrap();
         for (chooser, reason) in [
@@ -1066,7 +1250,6 @@ mod tests {
     #[tokio::test]
     async fn decision_records_carry_the_input_and_output_and_hide_from_the_other_side() {
         use fleetworks_contracts::bbk::DecisionSource;
-        use fleetworks_contracts::bbk::FallbackReason;
         let state = board();
         let plans = super::shortlist(&state).await.unwrap();
         let selection = super::select_plan(Some(std::sync::Arc::new(Broken)), &state, &plans).await;
@@ -1100,6 +1283,227 @@ mod tests {
             !wire.contains("packet") && !wire.contains("plans"),
             "{wire}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasons_attach_text_or_why_not_and_never_change_the_choice() {
+        use fleetworks_contracts::bbk::DecisionSource;
+        use std::sync::Arc;
+        let state = board();
+        let plans = super::shortlist(&state).await.unwrap();
+        let decision = format!("D{}_{}", state.revision, state.controller_epoch);
+        for (chooser, text, missing) in [
+            (
+                Explaining(Ok(" It <i>hits</i> first. Then"), false),
+                Some("It ihits/i first."),
+                None,
+            ),
+            (
+                Explaining(Err(FallbackReason::Busy), false),
+                None,
+                Some(FallbackReason::Busy),
+            ),
+            (
+                Explaining(Ok("late"), true),
+                None,
+                Some(FallbackReason::Timeout),
+            ),
+            (
+                Explaining(Ok(" <> "), false),
+                None,
+                Some(FallbackReason::Malformed),
+            ),
+        ] {
+            let chooser: Arc<dyn PlanChooser> = Arc::new(chooser);
+            let picked = super::select_plan(Some(chooser.clone()), &state, &plans).await;
+            assert_eq!(
+                (picked.index, picked.source),
+                (1, DecisionSource::Autopilot),
+                "the reason never decides the plan"
+            );
+            let explained = super::explain(Some(chooser), &picked, decision.clone()).await;
+            assert_eq!(explained.text.as_deref(), text);
+            assert_eq!(explained.missing, missing);
+            let mut record = picked.record(&state, &plans).unwrap();
+            explained.attach(&mut record);
+            assert_eq!(record.choice.as_deref(), Some("C2"));
+            assert_eq!(record.raw_label.as_deref(), Some("2"));
+            assert_eq!(
+                record.wrote,
+                Some(format!(
+                    r#"{{"v":1,"decision":"{decision}","choice":"C2"}}"#
+                ))
+            );
+            assert_eq!(record.reason_text.as_deref(), text);
+            assert_eq!(record.reason_missing, missing);
+            assert_eq!(record.scores.len(), plans.len());
+            let total: u32 = record
+                .scores
+                .iter()
+                .map(|score| u32::from(score.probability_permille))
+                .sum();
+            assert!((995..=1005).contains(&total), "{total}");
+        }
+        // A fallback asks for no reason and says why.
+        let fallback = super::select_plan(Some(Arc::new(Broken)), &state, &plans).await;
+        let explained = super::explain(
+            Some(Arc::new(Explaining(Ok("never asked"), false))),
+            &fallback,
+            decision,
+        )
+        .await;
+        assert_eq!(
+            (explained.text, explained.missing),
+            (None, Some(FallbackReason::Busy))
+        );
+        let record = fallback.record(&state, &plans).unwrap();
+        assert!(record.wrote.is_none() && record.raw_label.is_none() && record.scores.is_empty());
+    }
+
+    /// Writes its reason only once the move's first action has committed.
+    #[cfg(feature = "embedded")]
+    struct AfterMove {
+        repo: argos_osint_core::storage::repo::Repository,
+        session: String,
+        batch: String,
+    }
+
+    #[cfg(feature = "embedded")]
+    impl PlanChooser for AfterMove {
+        fn choose(&self, request: QaChoiceRequest) -> ChoiceFuture<'_> {
+            let scores = vec![1.0; request.options.len()];
+            Box::pin(async move {
+                Ok(QaChoiceAnswer {
+                    choice: Some("1".to_owned()),
+                    scores,
+                })
+            })
+        }
+
+        fn reason(&self, _request: QaReasonRequest) -> ReasonFuture<'_> {
+            Box::pin(async move {
+                for _ in 0..200 {
+                    let steps = argos_osint_core::storage::bbk::batch_steps(
+                        &self.repo,
+                        &self.session,
+                        &self.batch,
+                    )
+                    .await
+                    .map_err(|_| FallbackReason::Error)?;
+                    if steps > 0 {
+                        return Ok(Some("Written after the move.".to_owned()));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(FallbackReason::Error)
+            })
+        }
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn the_reason_is_written_after_the_move_commits_and_lands_in_the_record_and_history() {
+        use fleetworks_contracts::bbk::AutopilotAvailability;
+        use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::HistoryQuery;
+        use fleetworks_contracts::bbk::RosterEntry;
+        use fleetworks_contracts::bbk::SessionCreateRequest;
+        use fleetworks_contracts::bbk::UnitKind;
+        let root = tempfile::tempdir().unwrap();
+        let repo = argos_osint_core::storage::repo::Repository::connect(
+            &argos_osint_core::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "bbk_reason",
+        )
+        .await
+        .unwrap();
+        let service = super::BbkService::new(repo.clone());
+        assert!(service.start().await);
+        let ready = AutopilotAvailability {
+            available: true,
+            reason: None,
+        };
+        let view = service
+            .create(
+                "ws-a",
+                SessionCreateRequest {
+                    request_id: "create-1".into(),
+                    name: None,
+                    p1: vec![RosterEntry::new(UnitKind::Knight, true)],
+                    p2: vec![RosterEntry::new(UnitKind::Bomber, true)],
+                },
+                ready.clone(),
+            )
+            .await
+            .unwrap();
+        let team = view.active().unwrap().team;
+        service.set_chooser(Some(std::sync::Arc::new(AfterMove {
+            repo: repo.clone(),
+            session: view.session.clone(),
+            batch: "auto-1".into(),
+        })));
+        let receipt = service
+            .autopilot(
+                "ws-a",
+                AutopilotRequest {
+                    session: view.session.clone(),
+                    perspective: team,
+                    expected_revision: view.revision,
+                    request_id: "auto-1".into(),
+                    controller_epoch: view.controller_epoch,
+                },
+                ready,
+            )
+            .await
+            .unwrap();
+        assert!(receipt.accepted > 0, "the move committed");
+        let first = receipt.autopilot.first().expect("a decision record");
+        assert_eq!(
+            first.reason_text.as_deref(),
+            Some("Written after the move.")
+        );
+        assert_eq!(first.raw_label.as_deref(), Some("1"));
+        assert!(first.packet.is_some() && !first.hidden);
+        let history = service
+            .history(
+                "ws-a",
+                HistoryQuery {
+                    session: view.session.clone(),
+                    perspective: team,
+                    after_turn: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let recorded = history
+            .turns
+            .iter()
+            .flat_map(|turn| turn.autopilot.iter())
+            .next()
+            .expect("the record is stored with its turn");
+        assert_eq!(recorded, first);
+        let other = service
+            .history(
+                "ws-a",
+                HistoryQuery {
+                    session: view.session.clone(),
+                    perspective: team.other(),
+                    after_turn: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let hidden = other
+            .turns
+            .iter()
+            .flat_map(|turn| turn.autopilot.iter())
+            .next()
+            .unwrap();
+        assert!(hidden.hidden && hidden.packet.is_none() && hidden.reason_text.is_none());
     }
 
     #[test]

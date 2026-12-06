@@ -73,19 +73,22 @@ On an Auto pilot turn the companion:
 
 The worker negotiates the command with `FLEETWORKS_QA_CHOICE=1` and reports `choice: true` in its two-pass ready reply, so older packs never receive it.
 
-### Auto pilot input and output
+### What Auto pilot received, thought and wrote
 
 Every plan selection writes one versioned `AutopilotDecision` record (`v: 1`), and the client shows it in two places:
 
-- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab to it, then Space) expands input and output. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
+- **Live game:** an **Auto pilot** card in the side panel holds the newest decision of the viewer's side. Its toggle (keyboard: Tab to it, then Space) expands three sections. The other side's newest decision appears only as one line: `hidden (opponent's Auto pilot)`.
 - **Data → BBK timeline:** each recorded decision gets an expandable row right after the first Auto pilot action it caused. An Auto pilot turn recorded before these records existed shows `Auto pilot input and output: not recorded.`
 
-| Part | Field | Shown as |
+| Section | Fields | Shown as |
 | --- | --- | --- |
-| Input | `packet` | The prompt exactly as sent to the model (the unit, the public board by role, its team's bombs, the numbered plans), capped at 8 KB. Empty when no request was sent, with the reason. |
-| Input | `plans` | C1..C6, each with its score and steps, e.g. `C2 · score 1795 · MOVE [8, 10], MOVE [7, 10], THROW [5, 9], END TURN`. |
-| Output | `choice`, `source`, `reason`, `latency_ms` | `C2 · model · 312 ms`, or `C1 · fallback (worker busy) · 0 ms`. Reasons: `busy`, `timeout`, `malformed`, `not_negotiated`, `unavailable` (no model attached), `single_plan`, `error`. |
-| Output | `ran`, `cut_short` | Each step of the chosen plan marked `ran` or `cut short`. A plan is cut short when an interruption (damage, defeat, game end) or a rejection stops it; the replan after an interruption is its own record. |
+| **Received** | `packet` | The prompt exactly as sent to the worker: the unit, the public board by role, its team's bombs and the numbered plans 1..6 (C1..C6), capped at 8 KB, with **Copy prompt**. When no request was sent, the reason. |
+| **Thought** | `reason_text`, `reason_missing`, `scores`, `latency_ms`, `reason_ms` | `Reason (model text): …`, or `No reason: <cause>` plus `Scores only (no written reasoning).` Then each option ranked by its first-token logit: `C2 · 54.6% · logit 1.83 · planner 1795` (softmax over the shortlist, the deterministic planner score beside it). Then `Latency: choice 312 ms · reason 640 ms`. |
+| **Wrote** | `raw_label`, `wrote`, `choice`, `source`, `reason`, `plans`, `ran`, `cut_short` | The worker's answer and the validated record, e.g. `Answer 2 -> {"v":1,"decision":"D18_2","choice":"C2"}`; `C2 · model · 312 ms` or `C1 · fallback (worker busy) · 0 ms`; the C1..C6 plans with steps and scores; each step of the chosen plan marked `ran` or `cut short`. |
+
+Fallback reasons: `busy`, `timeout`, `malformed`, `not_negotiated`, `unavailable` (no model attached), `single_plan`, `error`. A plan is cut short when an interruption (damage, defeat, game end) or a rejection stops it; the replan after an interruption is its own record.
+
+**The written reason.** After a model choice is validated, the companion sends the same worker an isolated `reason` command: the same prompt, the chosen number and `Reason for C<n>:`. The worker writes greedily up to 40 tokens and stops at the first sentence end or its 2 s budget (`QaReasonRequest`); the companion backstop is 3 s. The command uses `try_lock` like `choose`, so a busy worker means `No reason: worker busy` and never a wait on an Inbox turn. It runs alongside the plan: the plan's actions commit while the reason is written, and the reason never changes the choice or the plan. The text is reduced to plain one-sentence text of at most 320 bytes (`qa_plain_reason`). Fallback choices ask for no reason. The receipt returns once the reason is in or its budget ends, so a live Auto pilot turn can take up to about 2 s longer. The `reason` command ships with `choose` and uses the same `choice` negotiation.
 
 Privacy: the record is the acting unit's own view. The companion projects it before serialization (`AutopilotDecision::project`): the other side's copy keeps only the unit, turn, revision and source, with `hidden: true`. The packet is built from the unit's belief state, so it never holds the RNG checkpoint or an opponent-hidden bomb. The worker's typed failure (`FallbackReason`) travels inside its error, so the reason survives the companion boundary.
 
@@ -106,6 +109,6 @@ The timeline shows each turn's end snapshot and an **event n of m** label. Stepp
 - `fleetworks-contracts` lib: `bbk::tests` (including `autopilot_decisions_hide_from_the_other_side_cap_packets_and_round_trip`), `ipc::tests::bbk_operations_round_trip_through_typed_routes`.
 - `argos-osint-api` lib: `context_boundary::tests::apps_routes_require_registered_context_and_never_fall_back_to_global_read`.
 - `fleetworks-desktop` lib: `bbk::tests` (drag trace, confirm gate, attack cap, Auto pilot fallback, Auto pilot card and timeline rows with input, output, fallback reason, hidden opponent and keyboard toggle, health-gated listing, timeline frames, headless Runtime scenes at 1280×800 and 640×480).
-- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*`, `decision_records_*` (validated choice, fallback reasons, the record and its projection).
+- `argos-api-host` bin: `qa_worker::tests::choice_*` (choice protocol on a fake worker, no waiting on Inbox, negotiation). `argos-osint-api` lib: `bbk::tests::model_choice_*`, `malformed_*`, `decision_records_*`, `reasons_attach_text_or_why_not_and_never_change_the_choice` (validated choice, fallback reasons, reason text, busy, timeout and malformed reasons, the record and its projection) and, with `embedded`, `the_reason_is_written_after_the_move_commits_and_lands_in_the_record_and_history`. `argos-api-host` bin also runs `qa_worker::tests::reason_*` (plain text, no waiting on Inbox, negotiation).
 - `services/api-host/tests/http_ipc_parity.rs`: BBK over IPC, 404 over Distributed HTTP.
-- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path), `bbk-autopilot-io` (the live Auto pilot card expanded) and `bbk-autopilot-io-timeline` (a recorded decision expanded in the timeline log). The live board tints this turn's blast cells and ghost-hit units from the recent events.
+- Fixture scenes: `bbk-workstation-apps`, `bbk-apps`, `bbk-apps-starting`, `bbk-setup`, `bbk-game`, `bbk-trace`, `bbk-confirm`, `bbk-target`, `bbk-autopilot`, `bbk-hidden-bomb-p2`, `bbk-ghost-entry`, `bbk-sessions`, `bbk-timeline`, `bbk-showcase` (mid-battle: a ghost hit, a thrown-bomb blast and a live traced path), `bbk-autopilot-io` (the live Auto pilot card expanded: Received, Thought, Wrote) and `bbk-autopilot-io-timeline` (a recorded decision expanded in the timeline log). The live board tints this turn's blast cells and ghost-hit units from the recent events.

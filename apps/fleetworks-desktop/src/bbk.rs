@@ -1303,6 +1303,7 @@ pub(crate) fn fixture_decision(
 ) -> AutopilotDecision {
     use fleetworks_contracts::bbk::DecisionSource;
     use fleetworks_contracts::bbk::FallbackReason;
+    use fleetworks_contracts::bbk::LabelScore;
     use fleetworks_contracts::bbk::PlanView;
     let plan = |choice: &str, score: i64, summary: &str, commands: Vec<Command>| PlanView {
         choice: choice.into(),
@@ -1386,6 +1387,24 @@ pub(crate) fn fixture_decision(
         ran: if model { 2 } else { 3 },
         cut_short: model,
         hidden: false,
+        scores: if model {
+            [("C1", 1210, 293), ("C2", 1830, 546), ("C3", 610, 161)]
+                .into_iter()
+                .map(|(choice, logit_milli, probability_permille)| LabelScore {
+                    choice: choice.into(),
+                    logit_milli,
+                    probability_permille,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        raw_label: model.then(|| "2".into()),
+        wrote: model.then(|| r#"{"v":1,"decision":"D18_2","choice":"C2"}"#.into()),
+        reason_text: model
+            .then(|| "The throw hits the enemy Knight while it has no shield.".into()),
+        reason_missing: (!model).then_some(FallbackReason::Busy),
+        reason_ms: model.then_some(640),
     }
 }
 
@@ -2078,7 +2097,40 @@ mod tests {
                 .elements()
                 .iter()
                 .any(|element| element.text.as_deref() == Some(chosen)));
-            // Output: the choice, its source and latency, and which steps ran.
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-autopilot-copy") && element.role == "button"
+            }));
+            // Thought: the model's written reason, then its scores ranked, planner beside.
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-reason").as_deref(),
+                Some(
+                    "Reason (model text): The throw hits the enemy Knight while it has no shield."
+                )
+            );
+            assert!(runtime.find("bbk-autopilot-scores-only").is_none());
+            let scores: Vec<String> = runtime
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.text)
+                .filter(|text| text.contains("% · logit"))
+                .collect();
+            assert_eq!(
+                scores,
+                [
+                    "C2 · 54.6% · logit 1.83 · planner 1795",
+                    "C1 · 29.3% · logit 1.21 · planner 1840",
+                    "C3 · 16.1% · logit 0.61 · planner 1620",
+                ]
+            );
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-latency").as_deref(),
+                Some("Latency: choice 312 ms · reason 640 ms")
+            );
+            // Wrote: the raw answer, the choice, its source and which steps ran.
+            assert_eq!(
+                text_of(&runtime, "bbk-autopilot-raw").as_deref(),
+                Some(r#"Answer 2 -> {"v":1,"decision":"D18_2","choice":"C2"}"#)
+            );
             assert_eq!(
                 text_of(&runtime, "bbk-autopilot-source").as_deref(),
                 Some("C2 · model · 312 ms")
@@ -2137,6 +2189,15 @@ mod tests {
         assert_eq!(
             text_of(&runtime, "bbk-autopilot-source").as_deref(),
             Some("C1 · fallback (worker busy) · 0 ms")
+        );
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-reason").as_deref(),
+            Some("No reason: worker busy")
+        );
+        assert!(runtime.find("bbk-autopilot-scores-only").is_some());
+        assert_eq!(
+            text_of(&runtime, "bbk-autopilot-raw").as_deref(),
+            Some("No model answer.")
         );
         // From P2's view, P1's decision is the opponent's: no packet, no plans.
         runtime.update(|state, _| state.bbk.perspective = Some(Team::P2));

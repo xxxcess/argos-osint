@@ -34,6 +34,26 @@ use tokio::sync::oneshot;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::bbk::AutopilotProgressQuery;
+use crate::bbk::AutopilotRequest;
+use crate::bbk::CandidatesQuery;
+use crate::bbk::CommandRequest;
+use crate::bbk::ControlRequest;
+use crate::bbk::HistoryQuery;
+use crate::bbk::SessionCreateRequest;
+use crate::bbk::SessionQuery;
+use crate::bbk::SessionsQuery;
+use crate::bbk::APPS_PATH;
+use crate::bbk::BBK_AUTOPILOT_PATH;
+use crate::bbk::BBK_AUTOPILOT_PROGRESS_PATH;
+use crate::bbk::BBK_CANDIDATES_PATH;
+use crate::bbk::BBK_COMMANDS_PATH;
+use crate::bbk::BBK_HISTORY_PATH;
+use crate::bbk::BBK_PAUSE_PATH;
+use crate::bbk::BBK_RESUME_PATH;
+use crate::bbk::BBK_SESSIONS_PATH;
+use crate::bbk::BBK_SESSION_CREATE_PATH;
+use crate::bbk::BBK_SESSION_PATH;
 use crate::capabilities::Capabilities;
 use crate::chat::ChatTurnRequest;
 use crate::chat::QaCancelRequest;
@@ -749,6 +769,17 @@ pub enum IpcOperation {
         expected_revision: u64,
         bytes_b64: String,
     },
+    AppsList,
+    BbkSessionCreate(SessionCreateRequest),
+    BbkSessionsList(SessionsQuery),
+    BbkSessionView(SessionQuery),
+    BbkHistory(HistoryQuery),
+    BbkCandidates(CandidatesQuery),
+    BbkCommand(CommandRequest),
+    BbkAutopilot(AutopilotRequest),
+    BbkAutopilotProgress(AutopilotProgressQuery),
+    BbkPause(ControlRequest),
+    BbkResume(ControlRequest),
 }
 
 impl fmt::Debug for IpcOperation {
@@ -855,6 +886,19 @@ impl fmt::Debug for IpcOperation {
                 .field("expected_revision", expected_revision)
                 .field("encoded_len", &bytes_b64.len())
                 .finish(),
+            Self::AppsList => f.write_str("AppsList"),
+            Self::BbkSessionCreate(_) => f.write_str("BbkSessionCreate(..)"),
+            Self::BbkSessionsList(q) => f.debug_tuple("BbkSessionsList").field(q).finish(),
+            Self::BbkSessionView(q) => f.debug_tuple("BbkSessionView").field(q).finish(),
+            Self::BbkHistory(q) => f.debug_tuple("BbkHistory").field(q).finish(),
+            Self::BbkCandidates(q) => f.debug_tuple("BbkCandidates").field(q).finish(),
+            Self::BbkCommand(_) => f.write_str("BbkCommand(..)"),
+            Self::BbkAutopilot(_) => f.write_str("BbkAutopilot(..)"),
+            Self::BbkAutopilotProgress(q) => {
+                f.debug_tuple("BbkAutopilotProgress").field(q).finish()
+            }
+            Self::BbkPause(_) => f.write_str("BbkPause(..)"),
+            Self::BbkResume(_) => f.write_str("BbkResume(..)"),
         }
     }
 }
@@ -926,6 +970,17 @@ impl IpcOperation {
         "profile_tools_set",
         "configuration_export",
         "configuration_import",
+        "apps_list",
+        "bbk_session_create",
+        "bbk_sessions_list",
+        "bbk_session_view",
+        "bbk_history",
+        "bbk_candidates",
+        "bbk_command",
+        "bbk_autopilot",
+        "bbk_autopilot_progress",
+        "bbk_pause",
+        "bbk_resume",
     ];
 
     /// If this operation is one of the guarded job lifecycle actions, return its
@@ -1036,6 +1091,17 @@ impl IpcOperation {
             Self::ProfileToolsSet(_) => "profile_tools_set",
             Self::ConfigurationExport { .. } => "configuration_export",
             Self::ConfigurationImport { .. } => "configuration_import",
+            Self::AppsList => "apps_list",
+            Self::BbkSessionCreate(_) => "bbk_session_create",
+            Self::BbkSessionsList(_) => "bbk_sessions_list",
+            Self::BbkSessionView(_) => "bbk_session_view",
+            Self::BbkHistory(_) => "bbk_history",
+            Self::BbkCandidates(_) => "bbk_candidates",
+            Self::BbkCommand(_) => "bbk_command",
+            Self::BbkAutopilot(_) => "bbk_autopilot",
+            Self::BbkAutopilotProgress(_) => "bbk_autopilot_progress",
+            Self::BbkPause(_) => "bbk_pause",
+            Self::BbkResume(_) => "bbk_resume",
         }
     }
 
@@ -1109,6 +1175,17 @@ impl IpcOperation {
             Self::ProfileToolsSet(_) => (IpcMethod::Post, PROFILE_TOOLS_SET_PATH),
             Self::ConfigurationExport { .. } => (IpcMethod::Post, PROFILE_EXPORT_PATH),
             Self::ConfigurationImport { .. } => (IpcMethod::Post, PROFILE_IMPORT_PATH),
+            Self::AppsList => (IpcMethod::Get, APPS_PATH),
+            Self::BbkSessionCreate(_) => (IpcMethod::Post, BBK_SESSION_CREATE_PATH),
+            Self::BbkSessionsList(_) => (IpcMethod::Post, BBK_SESSIONS_PATH),
+            Self::BbkSessionView(_) => (IpcMethod::Post, BBK_SESSION_PATH),
+            Self::BbkHistory(_) => (IpcMethod::Post, BBK_HISTORY_PATH),
+            Self::BbkCandidates(_) => (IpcMethod::Post, BBK_CANDIDATES_PATH),
+            Self::BbkCommand(_) => (IpcMethod::Post, BBK_COMMANDS_PATH),
+            Self::BbkAutopilot(_) => (IpcMethod::Post, BBK_AUTOPILOT_PATH),
+            Self::BbkAutopilotProgress(_) => (IpcMethod::Post, BBK_AUTOPILOT_PROGRESS_PATH),
+            Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
+            Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
         }
     }
 
@@ -1131,6 +1208,7 @@ impl IpcOperation {
             QA_LATEST_PATH => Ok(Self::QaLatest),
             QA_HISTORY_PATH => Ok(Self::QaHistory),
             QA_THREADS_PATH => Ok(Self::QaThreads),
+            APPS_PATH => Ok(Self::AppsList),
             _ => Err(ClientError::InvalidRoute),
         }
     }
@@ -1206,6 +1284,16 @@ impl IpcOperation {
             PROFILE_ACCOUNTS_UPSERT_PATH => decode_body(body_bytes).map(Self::ProfileAccountUpsert),
             PROFILE_ACCOUNTS_DELETE_PATH => decode_body(body_bytes).map(Self::ProfileAccountDelete),
             PROFILE_TOOLS_SET_PATH => decode_body(body_bytes).map(Self::ProfileToolsSet),
+            BBK_SESSION_CREATE_PATH => decode_body(body_bytes).map(Self::BbkSessionCreate),
+            BBK_SESSIONS_PATH => decode_body(body_bytes).map(Self::BbkSessionsList),
+            BBK_SESSION_PATH => decode_body(body_bytes).map(Self::BbkSessionView),
+            BBK_HISTORY_PATH => decode_body(body_bytes).map(Self::BbkHistory),
+            BBK_CANDIDATES_PATH => decode_body(body_bytes).map(Self::BbkCandidates),
+            BBK_COMMANDS_PATH => decode_body(body_bytes).map(Self::BbkCommand),
+            BBK_AUTOPILOT_PATH => decode_body(body_bytes).map(Self::BbkAutopilot),
+            BBK_AUTOPILOT_PROGRESS_PATH => decode_body(body_bytes).map(Self::BbkAutopilotProgress),
+            BBK_PAUSE_PATH => decode_body(body_bytes).map(Self::BbkPause),
+            BBK_RESUME_PATH => decode_body(body_bytes).map(Self::BbkResume),
             PROFILE_EXPORT_PATH => {
                 let req: ConfigurationExportRequest = decode_body(body_bytes)?;
                 Ok(Self::ConfigurationExport {
@@ -3032,11 +3120,96 @@ mod tests {
             "qa_open_thread",
             "qa_thread_history",
             "dataset_upload_cancel",
+            "apps_list",
+            "bbk_command",
         ] {
             assert!(
                 IpcOperation::ALL_OPERATION_NAMES.contains(&expected),
                 "ALL_OPERATION_NAMES must include {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn bbk_operations_round_trip_through_typed_routes() {
+        use crate::bbk::Command;
+        use crate::bbk::RosterEntry;
+        use crate::bbk::Team;
+        use crate::bbk::UnitControl;
+        use crate::bbk::UnitKind;
+
+        let control = ControlRequest {
+            session: "S1".into(),
+            perspective: Team::P1,
+            request_id: "R1".into(),
+            controllers: vec![UnitControl {
+                unit: "P1-K1".into(),
+                controller: crate::bbk::Controller::Autopilot,
+            }],
+        };
+        let operations = vec![
+            IpcOperation::AppsList,
+            IpcOperation::BbkSessionCreate(SessionCreateRequest {
+                request_id: "R0".into(),
+                name: Some("Game".into()),
+                p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+                p2: vec![RosterEntry::new(UnitKind::Banner, true)],
+            }),
+            IpcOperation::BbkSessionsList(SessionsQuery {
+                cursor: Some("k".into()),
+                limit: Some(5),
+            }),
+            IpcOperation::BbkSessionView(SessionQuery {
+                session: "S1".into(),
+                perspective: Team::P2,
+            }),
+            IpcOperation::BbkHistory(HistoryQuery {
+                session: "S1".into(),
+                perspective: Team::P1,
+                after_turn: Some(3),
+                limit: None,
+            }),
+            IpcOperation::BbkCandidates(CandidatesQuery {
+                session: "S1".into(),
+            }),
+            IpcOperation::BbkCommand(CommandRequest {
+                v: 1,
+                session: "S1".into(),
+                perspective: Team::P2,
+                unit: "P1-K1".into(),
+                expected_revision: 4,
+                request_id: "R2".into(),
+                controller_epoch: 1,
+                commands: vec![Command::Move {
+                    to: crate::bbk::Cell::new(6, 7),
+                }],
+            }),
+            IpcOperation::BbkAutopilot(AutopilotRequest {
+                session: "S1".into(),
+                perspective: Team::P1,
+                expected_revision: 5,
+                request_id: "R3".into(),
+                controller_epoch: 1,
+            }),
+            IpcOperation::BbkAutopilotProgress(crate::bbk::AutopilotProgressQuery {
+                session: "S1".into(),
+                perspective: Team::P1,
+                revision: 5,
+            }),
+            IpcOperation::BbkPause(control.clone()),
+            IpcOperation::BbkResume(control),
+        ];
+        for operation in operations {
+            assert!(IpcOperation::ALL_OPERATION_NAMES.contains(&operation.operation_name()));
+            let (method, route) = operation.into_typed_route();
+            let decoded = match method {
+                IpcMethod::Get => IpcOperation::from_get(route),
+                IpcMethod::Post => {
+                    let wire = serde_json::to_value(&operation).expect("operation serializes");
+                    IpcOperation::from_post(route, &wire["args"])
+                }
+            };
+            assert_eq!(decoded.as_ref(), Ok(&operation), "{route}");
         }
     }
 

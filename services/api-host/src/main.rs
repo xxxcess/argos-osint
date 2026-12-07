@@ -2,6 +2,8 @@ mod actor_index_worker;
 mod actor_seed;
 mod atlas_bert_admin;
 mod atlas_worker;
+#[cfg(all(unix, feature = "embedded"))]
+mod bbk_service;
 mod classifier_service;
 mod execution_service;
 mod fleetworks;

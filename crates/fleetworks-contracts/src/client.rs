@@ -24,6 +24,7 @@ pub use log_transfer::LogExportPage;
 mod configuration_transfer;
 pub use configuration_transfer::ConfigurationTransferReceipt;
 
+mod bbk;
 mod inbox_qa;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;

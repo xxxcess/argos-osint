@@ -52,7 +52,8 @@ const WARM_RETRY: Duration = Duration::from_secs(10);
 struct Executor {
     repo: Repository,
     broker: Client,
-    model: QaWorkerSupervisor,
+    /// Shared with BBK Auto pilot, which only uses the isolated choice command.
+    model: std::sync::Arc<QaWorkerSupervisor>,
     owner: String,
     placement: String,
     availability: Option<QaRuntimeAvailability>,
@@ -158,7 +159,7 @@ impl ReplicaLease {
 pub(crate) async fn run(
     repo: Repository,
     broker: Client,
-    model: QaWorkerSupervisor,
+    model: std::sync::Arc<QaWorkerSupervisor>,
     placement: String,
     availability: Option<QaRuntimeAvailability>,
     history_available: bool,
@@ -1716,7 +1717,9 @@ mod tests {
         let executor = Executor {
             repo: repo.clone(),
             broker: Client::local(queue, crate::queue_client::QA_QUEUE.to_owned()),
-            model: QaWorkerSupervisor::embedded_for_state(dir.path().join("qa")),
+            model: std::sync::Arc::new(QaWorkerSupervisor::embedded_for_state(
+                dir.path().join("qa"),
+            )),
             owner: "assistant-qa-relay-test".to_owned(),
             placement: "relay-test".to_owned(),
             availability: None,

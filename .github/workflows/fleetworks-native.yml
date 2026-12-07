@@ -218,6 +218,18 @@ jobs:
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/pairing-local-review" \
             --scene pairing-waiting --local-review-fixture \
             --size 1440x860 --size 640x480 --scale 1
+      - name: Capture BBK confirmation, visibility, and replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f apps/fleetworks-desktop/examples/native/bbk_scenes.rs ]]; then
+            printf '%s\n' 'The selected revision predates the BBK fixtures.'
+            exit 0
+          fi
+          python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/bbk" \
+            --scene bbk-confirm --scene bbk-hidden-bomb-p2 --scene bbk-timeline \
+            --size 1280x800 --size 640x480 --scale 1
       - name: Capture Inbox QA production views
         if: inputs.inbox-qa
         shell: bash

@@ -26,18 +26,29 @@ use anyhow::ensure;
 use anyhow::Result;
 use argos_osint_api::inbox_qa::CancellationToken;
 use argos_osint_core::hardware;
+#[cfg(test)]
+use fleetworks_contracts::bbk::FallbackReason;
 use fleetworks_contracts::chat::QaAvailabilityReason;
 use fleetworks_contracts::chat::QaGeneratorPreference;
 use fleetworks_contracts::chat::QaModelTarget;
 use fleetworks_contracts::chat::QaStartupStage;
 use fleetworks_contracts::qa_worker::qa_frame_len;
+#[cfg(test)]
+use fleetworks_contracts::qa_worker::qa_plain_reason;
+#[cfg(test)]
+use fleetworks_contracts::qa_worker::QaChoiceAnswer;
+#[cfg(test)]
+use fleetworks_contracts::qa_worker::QaChoiceRequest;
 use fleetworks_contracts::qa_worker::QaInferenceProfile;
+#[cfg(test)]
+use fleetworks_contracts::qa_worker::QaReasonRequest;
 use fleetworks_contracts::qa_worker::QaWorkerCommand;
 use fleetworks_contracts::qa_worker::QaWorkerEvent;
 use fleetworks_contracts::qa_worker::QaWorkerReply;
 use fleetworks_contracts::qa_worker::QaWorkerRequest;
 use fleetworks_contracts::qa_worker::QaWorkerSequence;
 use fleetworks_contracts::qa_worker::QaWorkerThinking;
+use fleetworks_contracts::qa_worker::QA_CHOICE_ENV;
 use fleetworks_contracts::qa_worker::QA_CONTEXT_USAGE_ENV;
 use fleetworks_contracts::qa_worker::QA_DECODED_CLARIFICATION_ENV;
 use fleetworks_contracts::qa_worker::QA_DIALOGUE_ENV;
@@ -94,6 +105,13 @@ const MAX_PACK_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_PACK_FILES: usize = 32;
 const WARM_LIMIT: Duration = Duration::from_secs(45);
 pub(crate) const TURN_LIMIT: Duration = Duration::from_secs(25);
+/// Budget for one isolated constrained choice (one forward pass). It stays below the
+/// Inbox heartbeat timeout so a choice can never make Inbox reap a healthy worker.
+#[cfg(test)]
+pub(crate) const CHOICE_LIMIT: Duration = Duration::from_millis(1500);
+/// Backstop for one choice reason: the worker stops itself at the request's budget.
+#[cfg(test)]
+pub(crate) const REASON_LIMIT: Duration = Duration::from_millis(2500);
 const PING_LIMIT: Duration = Duration::from_secs(2);
 const UNLOAD_LIMIT: Duration = Duration::from_secs(3);
 const MIB: u64 = 1024 * 1024;
@@ -623,6 +641,91 @@ impl QaWorkerSupervisor {
         result
     }
 
+    /// Exercise the legacy isolated choice protocol with the test worker.
+    ///
+    /// It shares the single admitted worker with Inbox turns but never waits for it: when
+    /// an Inbox turn or warmup holds the session, the caller falls back at once. A missing
+    /// or unnegotiated worker also returns an error; a failure mid-frame restarts the
+    /// worker as an Inbox failure would.
+    #[cfg(test)]
+    pub(crate) async fn choose(&self, request: QaChoiceRequest) -> Result<QaChoiceAnswer> {
+        request.validate()?;
+        let deadline = tokio::time::Instant::now() + CHOICE_LIMIT;
+        // Failures carry a typed BBK fallback reason so Auto pilot can record why.
+        let mut slot = self
+            .session
+            .try_lock()
+            .map_err(|_| anyhow::Error::new(FallbackReason::Busy).context("QA worker is busy"))?;
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| {
+                anyhow::Error::new(FallbackReason::Unavailable).context("QA choice is unavailable")
+            })?;
+        if !session.choice {
+            return Err(anyhow::Error::new(FallbackReason::NotNegotiated)
+                .context("QA choice support was not negotiated"));
+        }
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        session.lifecycle = WorkerLifecycle::Busy;
+        let result = tokio::select! {
+            biased;
+            error = guard_resident(child_pid, resident_limit) => Err(error),
+            result = timeout_at(deadline, session.choose(&request)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::Error::new(FallbackReason::Timeout)
+                    .context("QA choice exceeded its budget")),
+            },
+        };
+        if result.is_ok() {
+            session.lifecycle = WorkerLifecycle::Ready;
+        } else {
+            let _ = stop_worker(&mut slot).await;
+        }
+        result
+    }
+
+    /// One short reason for a validated legacy choice. Like [`Self::choose`], it never waits
+    /// for an Inbox turn and reports a typed [`FallbackReason`] when it cannot run.
+    #[cfg(test)]
+    pub(crate) async fn reason(&self, request: QaReasonRequest) -> Result<Option<String>> {
+        request.validate()?;
+        let deadline = tokio::time::Instant::now() + REASON_LIMIT;
+        let mut slot = self
+            .session
+            .try_lock()
+            .map_err(|_| anyhow::Error::new(FallbackReason::Busy).context("QA worker is busy"))?;
+        let session = slot
+            .as_mut()
+            .filter(|session| session.lifecycle == WorkerLifecycle::Ready)
+            .ok_or_else(|| {
+                anyhow::Error::new(FallbackReason::Unavailable).context("QA reason is unavailable")
+            })?;
+        if !session.choice {
+            return Err(anyhow::Error::new(FallbackReason::NotNegotiated)
+                .context("QA choice support was not negotiated"));
+        }
+        let child_pid = session.child_id();
+        let resident_limit = session.resident_limit;
+        session.lifecycle = WorkerLifecycle::Busy;
+        let result = tokio::select! {
+            biased;
+            error = guard_resident(child_pid, resident_limit) => Err(error),
+            result = timeout_at(deadline, session.reason(&request)) => match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::Error::new(FallbackReason::Timeout)
+                    .context("QA reason exceeded its budget")),
+            },
+        };
+        if result.is_ok() {
+            session.lifecycle = WorkerLifecycle::Ready;
+        } else {
+            let _ = stop_worker(&mut slot).await;
+        }
+        result
+    }
+
     pub(crate) async fn check_ready(&self) -> Result<()> {
         let mut slot = self.session.lock().await;
         let session = slot
@@ -784,6 +887,8 @@ struct WorkerSession {
     child: Option<Child>,
     streaming_window: Option<u16>,
     response_plan: ResponsePlanSupport,
+    /// The isolated constrained-choice command was negotiated.
+    choice: bool,
     model_target: QaModelTarget,
     resident_limit: u64,
 }
@@ -808,6 +913,7 @@ impl WorkerSession {
             .env(QA_JOB_LOG_CONTEXT_ENV, "1")
             .env(QA_TWO_PASS_ENV, "1")
             .env(QA_MODEL_POSITION_BUDGETS_ENV, "1")
+            .env_remove(QA_CHOICE_ENV)
             .env(QA_MODEL_TARGET_ENV, target.slug())
             .env("OMP_NUM_THREADS", &threads)
             .env("MKL_NUM_THREADS", &threads)
@@ -817,6 +923,8 @@ impl WorkerSession {
             .stderr(Stdio::null())
             .process_group(0)
             .kill_on_drop(true);
+        #[cfg(test)]
+        command.env(QA_CHOICE_ENV, "1");
         limit_embedded_worker(&mut command);
         let mut child = command
             .spawn()
@@ -836,6 +944,7 @@ impl WorkerSession {
             child: Some(child),
             streaming_window: None,
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: limits.resident_bytes,
         })
@@ -874,6 +983,7 @@ impl WorkerSession {
     }
 
     fn validate_ready(&mut self, reply: QaWorkerReply) -> Result<()> {
+        let choice = matches!(reply, QaWorkerReply::ReadyWithTwoPass { choice: true, .. });
         let (streaming_window, response_plan) = match reply {
             QaWorkerReply::ReadyWithDialogue {
                 protocol,
@@ -955,6 +1065,7 @@ impl WorkerSession {
                 model_revision,
                 position_tokens,
                 model_position_budgets,
+                ..
             } if protocol == QA_WORKER_PROTOCOL
                 && model_revision == self.model_target.revision()
                 && Some(position_tokens) == self.model_target.position_tokens() =>
@@ -989,11 +1100,13 @@ impl WorkerSession {
         ensure!(
             self.lifecycle != WorkerLifecycle::Ready
                 || (self.streaming_window == streaming_window
-                    && self.response_plan == response_plan),
+                    && self.response_plan == response_plan
+                    && self.choice == choice),
             "QA worker changed its negotiated context"
         );
         self.streaming_window = streaming_window;
         self.response_plan = response_plan;
+        self.choice = choice;
         Ok(())
     }
 
@@ -1048,6 +1161,62 @@ impl WorkerSession {
             record.validate_for(&request)?;
         }
         Ok(record)
+    }
+
+    #[cfg(test)]
+    async fn choose(&mut self, request: &QaChoiceRequest) -> Result<QaChoiceAnswer> {
+        ensure!(self.choice, "QA choice support was not negotiated");
+        self.send(&QaWorkerCommand::Choose {
+            request: Box::new(request.clone()),
+        })
+        .await?;
+        let QaWorkerReply::Choice {
+            request_id,
+            choice,
+            scores,
+            input_tokens,
+        } = self.receive().await?
+        else {
+            return Err(anyhow!("QA worker did not return a choice"));
+        };
+        ensure!(
+            request_id == request.request_id,
+            "QA worker changed the choice request binding"
+        );
+        // A label outside the request is malformed output, never a choice. Scores that do
+        // not match the options one to one are dropped.
+        let scores = if scores.len() == request.options.len() {
+            scores
+        } else {
+            Vec::new()
+        };
+        Ok(QaChoiceAnswer {
+            choice: choice.filter(|choice| request.accepts(choice)),
+            scores,
+            input_tokens,
+            position_tokens: self.model_target.position_tokens().unwrap_or(0),
+        })
+    }
+
+    #[cfg(test)]
+    async fn reason(&mut self, request: &QaReasonRequest) -> Result<Option<String>> {
+        ensure!(self.choice, "QA choice support was not negotiated");
+        self.send(&QaWorkerCommand::Reason {
+            request: Box::new(request.clone()),
+        })
+        .await?;
+        let QaWorkerReply::Reason {
+            request_id, text, ..
+        } = self.receive().await?
+        else {
+            return Err(anyhow!("QA worker did not return a reason"));
+        };
+        ensure!(
+            request_id == request.request_id,
+            "QA worker changed the reason request binding"
+        );
+        // Plain text only, whatever the worker sent.
+        Ok(text.as_deref().and_then(qa_plain_reason))
     }
 
     async fn ask(
@@ -1979,6 +2148,200 @@ mod tests {
         );
     }
 
+    fn choice_session(
+        writer: tokio::net::unix::OwnedWriteHalf,
+        reader: tokio::net::unix::OwnedReadHalf,
+        choice: bool,
+    ) -> WorkerSession {
+        let target = QaModelTarget::Gpt2Small;
+        WorkerSession {
+            lifecycle: WorkerLifecycle::Ready,
+            input: Box::new(writer),
+            output: Box::new(reader),
+            child: None,
+            streaming_window: Some(target.input_tokens()),
+            response_plan: ResponsePlanSupport::TwoPass {
+                model_position_budgets: true,
+            },
+            choice,
+            model_target: target,
+            resident_limit: WorkerLimits::for_target(target).resident_bytes,
+        }
+    }
+
+    fn choice_request() -> QaChoiceRequest {
+        QaChoiceRequest::new(
+            "D9_2".into(),
+            "Plans:\n1. End turn\n2. Attack\nBest plan number:".into(),
+            vec!["1".into(), "2".into()],
+        )
+    }
+
+    #[tokio::test]
+    async fn choice_returns_only_a_requested_label_and_keeps_the_worker_ready() {
+        let (io, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, true));
+        let worker = tokio::spawn(async move {
+            for answer in [Some("2"), Some("7")] {
+                let QaWorkerCommand::Choose { request } = read_command(&mut peer).await else {
+                    panic!("expected an isolated choice command");
+                };
+                assert_eq!(request.request_id, "D9_2");
+                write_reply(
+                    &mut peer,
+                    QaWorkerReply::Choice {
+                        request_id: request.request_id,
+                        choice: answer.map(str::to_owned),
+                        input_tokens: 20,
+                        scores: vec![0.5, 2.0],
+                    },
+                )
+                .await;
+            }
+            peer
+        });
+        let answer = supervisor.choose(choice_request()).await.unwrap();
+        assert_eq!(answer.choice.as_deref(), Some("2"));
+        assert_eq!(answer.scores, [0.5, 2.0], "every option's score comes back");
+        assert_eq!((answer.input_tokens, answer.position_tokens), (20, 1024));
+        assert_eq!(
+            supervisor.choose(choice_request()).await.unwrap().choice,
+            None,
+            "a label outside the request is malformed output"
+        );
+        let _peer = worker.await.unwrap();
+        assert!(
+            supervisor
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .map(|session| session.lifecycle)
+                == Some(WorkerLifecycle::Ready),
+            "Inbox keeps the same ready worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn choice_never_waits_for_inbox_and_needs_negotiation() {
+        let (io, _peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, false));
+        let reason = |error: anyhow::Error| error.downcast_ref::<FallbackReason>().copied();
+        assert_eq!(
+            supervisor
+                .choose(choice_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::NotNegotiated),
+            "an older worker without the choice command is never sent one"
+        );
+        let held = supervisor.session.lock().await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            supervisor
+                .choose(choice_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::Busy)
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "busy worker: immediate fallback"
+        );
+        drop(held);
+        let mut invalid = choice_request();
+        invalid.options = vec!["1".into()];
+        assert!(supervisor.choose(invalid).await.is_err());
+    }
+
+    fn reason_request() -> QaReasonRequest {
+        QaReasonRequest::new(
+            "D9_2".into(),
+            "Plans:\n1. End turn\n2. Attack\nBest plan number: 2\nReason for C2:".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn reason_returns_plain_text_and_keeps_the_worker_ready() {
+        let (io, mut peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, true));
+        let worker = tokio::spawn(async move {
+            let QaWorkerCommand::Reason { request } = read_command(&mut peer).await else {
+                panic!("expected an isolated reason command");
+            };
+            assert_eq!(request.request_id, "D9_2");
+            assert!(request.max_tokens <= 40 && request.budget_ms <= 2_000);
+            write_reply(
+                &mut peer,
+                QaWorkerReply::Reason {
+                    request_id: request.request_id,
+                    text: Some(" It <b>hits</b> the Knight.\n```rm```".into()),
+                    output_tokens: 9,
+                },
+            )
+            .await;
+            peer
+        });
+        assert_eq!(
+            supervisor
+                .reason(reason_request())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("It bhits/b the Knight."),
+            "only plain text up to the first sentence end comes back"
+        );
+        let _peer = worker.await.unwrap();
+        assert!(
+            supervisor
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .map(|session| session.lifecycle)
+                == Some(WorkerLifecycle::Ready),
+            "Inbox keeps the same ready worker"
+        );
+    }
+
+    #[tokio::test]
+    async fn reason_never_waits_for_inbox_and_needs_negotiation() {
+        let (io, _peer) = UnixStream::pair().unwrap();
+        let (reader, writer) = io.into_split();
+        let supervisor = QaWorkerSupervisor::embedded_for_state(PathBuf::new());
+        *supervisor.session.lock().await = Some(choice_session(writer, reader, false));
+        let reason = |error: anyhow::Error| error.downcast_ref::<FallbackReason>().copied();
+        assert_eq!(
+            supervisor
+                .reason(reason_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::NotNegotiated)
+        );
+        let held = supervisor.session.lock().await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            supervisor
+                .reason(reason_request())
+                .await
+                .map_err(reason)
+                .unwrap_err(),
+            Some(FallbackReason::Busy),
+            "an Inbox turn holds the worker: no reason, no wait"
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(held);
+    }
+
     #[tokio::test]
     async fn retry_reaps_an_interrupted_shutdown_without_reusing_the_worker() {
         let (io, mut peer) = UnixStream::pair().unwrap();
@@ -2002,6 +2365,7 @@ mod tests {
             child: Some(child),
             streaming_window: Some(QA_LEGACY_STREAMING_WINDOW_TOKENS),
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         });
@@ -2063,6 +2427,7 @@ mod tests {
                     child: None,
                     streaming_window: None,
                     response_plan: ResponsePlanSupport::Unavailable,
+                    choice: false,
                     model_target: target,
                     resident_limit: WorkerLimits::for_target(target).resident_bytes,
                 };
@@ -2149,6 +2514,7 @@ mod tests {
                 child: None,
                 streaming_window: None,
                 response_plan: ResponsePlanSupport::Unavailable,
+                choice: false,
                 model_target: target,
                 resident_limit: WorkerLimits::for_target(target).resident_bytes,
             };
@@ -2231,6 +2597,7 @@ mod tests {
                     model_revision: target.revision().into(),
                     position_tokens,
                     model_position_budgets,
+                    choice: false,
                 };
             assert!(session.validate_ready(two_pass(512, true)).is_err());
             let compatible = session.validate_ready(two_pass(1_024, false));
@@ -2293,6 +2660,7 @@ mod tests {
             child: None,
             streaming_window: None,
             response_plan: ResponsePlanSupport::Unavailable,
+            choice: false,
             model_target: target,
             resident_limit: WorkerLimits::for_target(target).resident_bytes,
         };

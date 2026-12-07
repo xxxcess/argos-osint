@@ -97,6 +97,8 @@ pub enum Page {
     Workstation,
     Workspaces,
     Jobs,
+    /// Installed apps (BBK first). Listed in navigation only when the backend serves apps.
+    Apps,
 }
 
 impl Page {
@@ -120,6 +122,7 @@ impl Page {
             Self::Workstation => "Workstation Status",
             Self::Workspaces => "Workspaces",
             Self::Jobs => "Jobs",
+            Self::Apps => "Apps",
         }
     }
 
@@ -134,6 +137,7 @@ impl Page {
             Self::Workstation => "workstation",
             Self::Workspaces => "workspaces",
             Self::Jobs => "jobs",
+            Self::Apps => "apps",
         }
     }
 
@@ -147,6 +151,7 @@ impl Page {
             Self::Models => &icons::ROLES,
             Self::Profile | Self::Workstation | Self::Workspaces => &icons::WORKSTATION,
             Self::Jobs => &icons::JOBS,
+            Self::Apps => &icons::APPS,
         }
     }
 
@@ -158,6 +163,7 @@ impl Page {
             Self::Models => Some('4'),
             Self::Jobs => Some('5'),
             Self::Vault => Some('6'),
+            Self::Apps => Some('7'),
             Self::Profile | Self::Workstation | Self::Workspaces => None,
         }
     }
@@ -178,6 +184,18 @@ impl Page {
             Self::Seed | Self::Brain | Self::Tools | Self::Vault | Self::Models | Self::Profile
         )
     }
+}
+
+/// Primary destinations in navigation order: [`Page::ALL`], then Apps when the backend serves them.
+pub(crate) fn destinations(state: &State) -> Vec<Page> {
+    let mut pages: Vec<Page> = Page::ALL
+        .into_iter()
+        .filter(|page| *page != Page::Seed)
+        .collect();
+    if state.apps_supported() {
+        pages.push(Page::Apps);
+    }
+    pages
 }
 
 /// Active progressive disclosure stage on `Actor Maintenance`.
@@ -265,6 +283,8 @@ pub struct State {
     /// Observed job, readiness and connection transitions for this authority.
     pub inbox: crate::inbox::Inbox,
     pub(crate) inbox_qa: crate::inbox_qa::InboxQa,
+    /// Installed apps and the BBK game.
+    pub(crate) bbk: crate::bbk::BbkState,
     /// Cmd/Ctrl+K command panel over a fixed list of known actions.
     pub commands: crate::command_panel::CommandPanel,
     pub page: Page,
@@ -356,6 +376,7 @@ impl Default for State {
             fixture_catalog: false,
             inbox: crate::inbox::Inbox::default(),
             inbox_qa: crate::inbox_qa::InboxQa::default(),
+            bbk: crate::bbk::BbkState::default(),
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
             setup_gateway: false,
@@ -511,6 +532,9 @@ impl State {
         self.backend.animate_jobs_pane = false;
         if self.actor_catalog_open {
             self.close_actor_catalog();
+        }
+        if self.page != Page::Brain && self.bbk.data_open {
+            self.close_bbk_data();
         }
         self.sync_jobs_binding();
         self.sync_log_visibility();
@@ -1375,6 +1399,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_secs(2));
     }
     changed |= poll_jobs(state, now, tx);
+    changed |= state.poll_bbk(now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
     changed |= state.poll_workstation_folder_size(now, tx);
     if state.page == Page::Workstation
@@ -1464,6 +1489,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             state.dismiss_maintenance_confirmation(tx);
             return true;
         }
+        if state.page == Page::Apps && state.bbk_board_escape() {
+            tx.focus("bbk-board", false);
+            return true;
+        }
         if state.settings_open {
             state.close_workstation_settings();
             tx.focus("open-workstation-settings", false);
@@ -1491,6 +1520,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.connected() {
         if let Some(page) = Page::ALL
             .into_iter()
+            .chain(state.apps_supported().then_some(Page::Apps))
             .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
         {
             state.navigate_destination(page, tx);
@@ -1612,7 +1642,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             );
 
         if state.connected() {
-            for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
+            for page in destinations(state) {
                 let selected = !gateway_page && state.page == page;
                 let mut row_builder = SidebarRow::new(page.title())
                     .icon(page.icon())
@@ -2155,7 +2185,7 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
         .center_y()
         .radius(12.0);
 
-    for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
+    for page in destinations(state) {
         let label = page.title();
         let active = state.page == page;
         let tab = rune::row()
@@ -2291,7 +2321,7 @@ fn compact_icon_rail(
                 .child(ui_components::status_dot(connection_tone, preferences)),
         );
     if state.connected() {
-        for page in Page::ALL.into_iter().filter(|page| *page != Page::Seed) {
+        for page in destinations(state) {
             rail = rail.child(
                 nav_icon(
                     page.icon(),
@@ -2332,6 +2362,7 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
         }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
+        Page::Apps => state.bbk.busy,
         Page::Profile | Page::Workstation | Page::Workspaces => false,
     };
     if busy {

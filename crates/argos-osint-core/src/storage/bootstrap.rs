@@ -43,7 +43,9 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// v15 adds `actor_search_control.upstream_priority_since`, backfilled to `''`
 /// on the existing control row so a v14 store reads after explicit bootstrap.
 /// v16 adds optional pressure-retry evidence to job attempts.
-pub const SCHEMA_VERSION: i64 = 16;
+/// v17 adds the additive BBK app tables (sessions, turn snapshots, actions, Auto pilot
+/// decisions, events, entities and relations); existing records are untouched.
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its
@@ -51,7 +53,7 @@ pub const SCHEMA_VERSION: i64 = 16;
 /// before refresh. The event logs (`argos_event`, `investigation_event`)
 /// stand alone; telemetry writes use `profile_view`'s tables, with
 /// `telemetry_meta` after them.
-pub fn schemas() -> [(&'static str, &'static str); 59] {
+pub fn schemas() -> [(&'static str, &'static str); 60] {
     [
         ("counters", super::counters::SCHEMA),
         ("native_pairing", super::native_pairing::SCHEMA),
@@ -127,6 +129,7 @@ pub fn schemas() -> [(&'static str, &'static str); 59] {
             super::classifier_activation::SCHEMA,
         ),
         ("actor_search_outbox", super::actor_search_outbox::SCHEMA),
+        ("bbk", super::bbk::SCHEMA),
     ]
 }
 

@@ -3,6 +3,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native {
     mod appearance_scenes;
+    mod bbk_scenes;
     mod connection_profile_scenes;
     mod job_action_scenes;
     mod jobs_scenes;
@@ -1212,6 +1213,34 @@ mod native {
         rune::run(AppSpec {
             init,
             scenes: &[
+                ("bbk-workstation-apps", bbk_scenes::workstation_apps),
+                ("bbk-apps", bbk_scenes::apps_tab),
+                ("bbk-apps-starting", bbk_scenes::apps_starting),
+                ("bbk-setup", bbk_scenes::setup),
+                ("bbk-game", bbk_scenes::game),
+                ("bbk-trace", bbk_scenes::trace),
+                ("bbk-confirm", bbk_scenes::confirm),
+                ("bbk-target", bbk_scenes::target),
+                ("bbk-autopilot", bbk_scenes::autopilot),
+                ("bbk-hidden-bomb-p2", bbk_scenes::hidden_bomb_p2),
+                ("bbk-ghost-entry", bbk_scenes::ghost_entry),
+                ("bbk-sessions", bbk_scenes::sessions),
+                ("bbk-timeline", bbk_scenes::timeline),
+                ("bbk-showcase", bbk_scenes::showcase),
+                ("bbk-autopilot-io", bbk_scenes::autopilot_io),
+                ("bbk-autopilot-io-route", bbk_scenes::autopilot_io_route),
+                ("bbk-autopilot-execute", bbk_scenes::autopilot_execute),
+                ("bbk-autopilot-published", bbk_scenes::autopilot_published),
+                ("bbk-autopilot-fallback", bbk_scenes::autopilot_fallback),
+                ("bbk-autopilot-opponent", bbk_scenes::autopilot_opponent),
+                ("bbk-autopilot-expanded", bbk_scenes::autopilot_expanded),
+                ("bbk-turn-transition", bbk_scenes::turn_transition),
+                ("bbk-ghost-acquired", bbk_scenes::ghost_acquired),
+                ("bbk-finished", bbk_scenes::finished),
+                (
+                    "bbk-autopilot-io-timeline",
+                    bbk_scenes::autopilot_io_timeline,
+                ),
                 ("backend-choice", startup_scenes::folders),
                 ("backend-choice-opening", |state| {
                     state.fixture_show_backend_choice();

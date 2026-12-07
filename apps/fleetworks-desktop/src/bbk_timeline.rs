@@ -1,0 +1,702 @@
+//! Data → BBK: the session list and the read-only session timeline.
+//!
+//! Playback reads recorded end-of-turn snapshots and events only. It never computes
+//! randomness, spends AP or runs Auto pilot. "Resume current game" opens the live head.
+
+use fleetworks_contracts::bbk::AutopilotDecision;
+use fleetworks_contracts::bbk::DecisionSource;
+use fleetworks_contracts::bbk::EventKind;
+use fleetworks_contracts::bbk::Outcome;
+use fleetworks_contracts::bbk::SessionStatus;
+use fleetworks_contracts::bbk::SessionSummary;
+use fleetworks_contracts::bbk::SessionView;
+use fleetworks_contracts::bbk::Team;
+use rune::Cx;
+use rune::El;
+use rune_kit::Kit;
+use rune_kit::SegmentedControl;
+
+use crate::accessibility::ViewPreferences;
+use crate::app::Load;
+use crate::app::State;
+use crate::bbk_narration;
+use crate::bbk_narration::DetailScope;
+use crate::bbk_views;
+use crate::icons;
+use crate::material;
+use crate::material::MetalFinish;
+use crate::theme::StatusTone;
+use crate::ui_components;
+use crate::ui_components::ActionButton;
+use crate::views::heading;
+use crate::views::line;
+use crate::views::quiet;
+
+/// Data collection trigger next to Actors.
+pub(crate) const BBK_COLLECTION_TRIGGER: &str = "bbk-collection";
+
+/// BBK avatar beside the Actors avatar on the Data landing.
+pub(crate) fn collection_avatar(kit: &Kit) -> El {
+    rune::col()
+        .key(BBK_COLLECTION_TRIGGER)
+        .role("button")
+        .label("BBK games")
+        .focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .items_center()
+        .w(86.0)
+        .gap(6.0)
+        .padding(6.0)
+        .radius(8.0)
+        .hover(kit.c.layer_02)
+        .child(
+            rune::row()
+                .size(46.0, 46.0)
+                .radius(23.0)
+                .center()
+                .fill(kit.c.layer_01)
+                .border(1.0, StatusTone::Accent.border())
+                .child(
+                    rune::icon(&icons::BBK, 20.0)
+                        .color(StatusTone::Accent.fg())
+                        .a11y_hidden(),
+                ),
+        )
+        .child(heading("BBK", kit).a11y_hidden())
+        .on_press_tx(|state: &mut State, tx| {
+            state.open_bbk_data();
+            tx.focus("bbk-data-back", tx.focus_visible());
+        })
+}
+
+fn team_name(team: Team) -> &'static str {
+    match team {
+        Team::P1 => "P1",
+        Team::P2 => "P2",
+    }
+}
+
+/// One line for a recorded event.
+pub(crate) fn event_text(kind: &EventKind) -> String {
+    match kind {
+        EventKind::SessionCreated { first_team, .. } => {
+            format!("{} drawn to go first", team_name(*first_team))
+        }
+        EventKind::TurnStarted {
+            unit,
+            ap,
+            frightened,
+        } => format!(
+            "{unit} starts with {ap} AP{}",
+            if *frightened { " (frightened)" } else { "" }
+        ),
+        EventKind::Action {
+            unit,
+            action,
+            ap_cost,
+            ap_left,
+            source,
+            ..
+        } => format!(
+            "{unit}: {} ({ap_cost} AP, {ap_left} left) · {}",
+            action.title(),
+            source_text(*source)
+        ),
+        EventKind::Moved {
+            unit,
+            to,
+            free_step,
+            ..
+        } => format!(
+            "{unit} moves to {to}{}",
+            if *free_step { " (free step)" } else { "" }
+        ),
+        EventKind::BombPlanted { unit, cell, .. } => format!("{unit} plants a bomb at {cell}"),
+        EventKind::Explosion { cell, .. } => format!("Explosion at {cell}"),
+        EventKind::GhostAttack {
+            banner,
+            ghost,
+            target,
+            ..
+        } => format!("{banner} ghost {} hits {target}", ghost + 1),
+        EventKind::GhostAcquired {
+            banner,
+            defeated,
+            count,
+            ..
+        } => {
+            format!("{banner} +1 ghost after {defeated} falls · {count} total")
+        }
+        EventKind::Damage {
+            target,
+            shield_loss,
+            health_loss,
+            health,
+            ..
+        } => format!("{target} loses {shield_loss} shield, {health_loss} HP ({health} HP left)"),
+        EventKind::FrightenRoll {
+            target, success, ..
+        } => format!(
+            "{target} {}",
+            if *success {
+                "is frightened for its next turn"
+            } else {
+                "resists fright"
+            }
+        ),
+        EventKind::FieldChanged { unit, active } => {
+            format!("{unit} field {}", if *active { "on" } else { "off" })
+        }
+        EventKind::ShieldRecovered { unit, shield } => format!("{unit} shield {shield}"),
+        EventKind::FrightExpired { unit } => format!("{unit} is no longer frightened"),
+        EventKind::UnitDefeated { unit } => format!("{unit} is defeated"),
+        EventKind::TurnEnded { unit } => format!("{unit} ends its turn"),
+        EventKind::GameOver { outcome } => outcome_text(*outcome),
+        EventKind::SuddenDeath { field_radius } => {
+            format!("Sudden death: Banner fields shrink to radius {field_radius}")
+        }
+        EventKind::Paused => "Paused".to_owned(),
+        EventKind::Resumed { .. } => "Resumed".to_owned(),
+        EventKind::ControllerChanged { unit, controller } => format!(
+            "{unit} now {}",
+            match controller {
+                fleetworks_contracts::bbk::Controller::Manual => "manual",
+                fleetworks_contracts::bbk::Controller::Autopilot => "on Auto pilot",
+            }
+        ),
+    }
+}
+
+pub(crate) fn event_caption(kind: &EventKind, view: &SessionView, kit: &Kit) -> El {
+    let (icon, unit, tone) = match kind {
+        EventKind::Moved { unit, .. } => (&icons::ROUTE, Some(unit), StatusTone::Accent),
+        EventKind::Action { unit, .. } => (&icons::BOLT, Some(unit), StatusTone::Accent),
+        EventKind::BombPlanted { unit, .. } => (&icons::BOMB, Some(unit), StatusTone::Warn),
+        EventKind::Explosion { .. } => (&icons::BOMB, None, StatusTone::Err),
+        EventKind::GhostAttack { banner, .. } => (&icons::GHOST, Some(banner), StatusTone::Violet),
+        EventKind::GhostAcquired { banner, .. } => {
+            (&icons::GHOST_PLUS, Some(banner), StatusTone::Ok)
+        }
+        EventKind::Damage { target, .. } => (&icons::HEART, Some(target), StatusTone::Err),
+        EventKind::FrightenRoll { target, .. } => (&icons::ALERT, Some(target), StatusTone::Warn),
+        EventKind::FieldChanged { unit, active } => (
+            if *active {
+                &icons::FIELD_ACTIVE
+            } else {
+                &icons::FIELD
+            },
+            Some(unit),
+            StatusTone::Violet,
+        ),
+        EventKind::ShieldRecovered { unit, .. } => {
+            (&icons::SHIELD_CHECK, Some(unit), StatusTone::Info)
+        }
+        EventKind::UnitDefeated { unit } => (&icons::SKULL, Some(unit), StatusTone::Err),
+        EventKind::FrightExpired { unit }
+        | EventKind::TurnEnded { unit }
+        | EventKind::TurnStarted { unit, .. } => (&icons::CHECK, Some(unit), StatusTone::Ok),
+        _ => (&icons::JOBS, None, StatusTone::Neutral),
+    };
+    rune::row()
+        .center_y()
+        .gap(5.0)
+        .w_full()
+        .min_w(0.0)
+        .child(rune::icon(icon, 13.0).color(tone.fg()).a11y_hidden())
+        .children(
+            unit.and_then(|id| view.unit(id))
+                .map(|unit| bbk_views::class_avatar(unit.kind, unit.team, 19.0, false)),
+        )
+        .child(quiet(event_text(kind), kit).min_w(0.0).wrap())
+}
+
+fn source_text(source: DecisionSource) -> &'static str {
+    match source {
+        DecisionSource::Manual => "Manual",
+        DecisionSource::Autopilot => "Auto pilot",
+        DecisionSource::Fallback => "Auto pilot (fallback)",
+        DecisionSource::Engine => "Engine",
+    }
+}
+
+fn is_autopilot(source: DecisionSource) -> bool {
+    matches!(source, DecisionSource::Autopilot | DecisionSource::Fallback)
+}
+
+/// An expandable input/output row for one recorded Auto pilot decision.
+fn decision_row(
+    decision: &AutopilotDecision,
+    scope: &DetailScope<'_>,
+    expanded: Option<u64>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    if decision.policy.is_some() && !decision.hidden {
+        return scope.policy(decision);
+    }
+    let revision = decision.revision;
+    let open = expanded == Some(revision);
+    let key = format!("bbk-decision-{revision}");
+    let mut row = rune::col().w_full().min_w(0.0).gap(4.0).pl(16.0).child(
+        bbk_views::autopilot_toggle(
+            key.clone(),
+            bbk_views::decision_summary(decision),
+            open,
+            kit,
+        )
+        .on_press(move |state: &mut State| {
+            if let Some(timeline) = state.bbk.timeline.as_mut() {
+                timeline.expanded = if open { None } else { Some(revision) };
+            }
+        }),
+    );
+    if open {
+        row = row.child(bbk_views::autopilot_detail(
+            decision,
+            &key,
+            preferences,
+            kit,
+        ));
+    }
+    row
+}
+
+fn outcome_text(outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Winner { team } => format!("{} wins", team_name(team)),
+        Outcome::Draw => "Draw".to_owned(),
+    }
+}
+
+fn status_text(summary: &SessionSummary) -> String {
+    match (summary.status, summary.outcome) {
+        (_, Some(outcome)) => outcome_text(outcome),
+        (SessionStatus::Paused, None) => "Paused".to_owned(),
+        (SessionStatus::Finished, None) => "Finished".to_owned(),
+        (SessionStatus::Active, None) => "In progress".to_owned(),
+    }
+}
+
+fn back(label: &str, key: &str, kit: &Kit, preferences: ViewPreferences) -> El {
+    let to_list = key == "bbk-timeline-back";
+    ActionButton::new(label)
+        .key(key)
+        .icon(&icons::CHEVRON_LEFT)
+        .finish(MetalFinish::Gunmetal)
+        .on_press_tx(move |state: &mut State, tx| {
+            if to_list {
+                let session = state.bbk.timeline.take().map(|timeline| timeline.session);
+                if let Some(session) = session {
+                    tx.focus(format!("bbk-session-{session}"), tx.focus_visible());
+                }
+            } else {
+                state.close_bbk_data();
+                tx.focus(BBK_COLLECTION_TRIGGER, tx.focus_visible());
+            }
+        })
+        .build(kit, preferences, None)
+}
+
+/// Data → BBK view: the sessions list, or one session's timeline.
+pub(crate) fn view(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
+    let preferences = state
+        .accessibility
+        .for_view(state.fixture, cx.is_reduced_motion());
+    let body = if state.bbk.timeline.is_some() {
+        timeline(state, cx, preferences, kit)
+    } else {
+        sessions(state, preferences, kit)
+    };
+    crate::views::scroll(body, "bbk-data-scroll")
+}
+
+fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+    let mut body = rune::col().key("bbk-sessions").w_full().gap(10.0).child(
+        rune::row()
+            .gap(12.0)
+            .center_y()
+            .child(back("Back to Data", "bbk-data-back", kit, preferences))
+            .child(heading("BBK games", kit).role("heading")),
+    );
+    match &state.bbk.sessions {
+        Load::Idle | Load::Pending | Load::Loading => {
+            body = body.child(quiet("Loading games…", kit).key("bbk-sessions-loading"));
+        }
+        Load::Failed(error) => {
+            body = body
+                .child(
+                    line(error.clone(), kit)
+                        .key("bbk-sessions-error")
+                        .role("alert"),
+                )
+                .child(
+                    ActionButton::new("Retry")
+                        .key("bbk-sessions-retry")
+                        .icon(&icons::REFRESH)
+                        .on_press(|state: &mut State| state.open_bbk_data())
+                        .build(kit, preferences, None),
+                );
+        }
+        Load::Ready(rows) if rows.is_empty() => {
+            body = body.child(
+                quiet("No BBK games yet. Start one from Apps.", kit).key("bbk-sessions-empty"),
+            );
+        }
+        Load::Ready(rows) => {
+            let mut list = rune::col()
+                .role("list")
+                .label("BBK games")
+                .w_full()
+                .gap(6.0);
+            for row in rows {
+                let summary = row.clone();
+                let autopilot = if row.autopilot_units > 0 {
+                    format!(" · {} on Auto pilot", row.autopilot_units)
+                } else {
+                    String::new()
+                };
+                let date = row
+                    .created_at
+                    .get(..16)
+                    .unwrap_or(&row.created_at)
+                    .replace('T', " ");
+                list = list.child(
+                    rune::col()
+                        .key(format!("bbk-session-{}", row.session))
+                        .role("button")
+                        .label(format!("{}, {}", row.name, status_text(row)))
+                        .focusable(true)
+                        .focus_ring(2.0, 2.0, kit.c.border_focus)
+                        .w_full()
+                        .padding(10.0)
+                        .gap(2.0)
+                        .radius(8.0)
+                        .hover(kit.c.layer_02)
+                        .child(heading(row.name.clone(), kit).a11y_hidden())
+                        .child(
+                            quiet(
+                                format!(
+                                    "{date} · {} · {} turns{autopilot}",
+                                    status_text(row),
+                                    row.turns
+                                ),
+                                kit,
+                            )
+                            .a11y_hidden(),
+                        )
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.bbk_open_timeline(&summary);
+                            tx.focus("bbk-timeline-back", tx.focus_visible());
+                        }),
+                );
+            }
+            body = body.child(list);
+            if state.bbk.sessions_cursor.is_some() {
+                body = body.child(
+                    ActionButton::new("Load more")
+                        .key("bbk-sessions-more")
+                        .on_press(|state: &mut State| state.bbk_load_sessions())
+                        .build(kit, preferences, None),
+                );
+            }
+        }
+    }
+    body
+}
+
+fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let Some(timeline) = state.bbk.timeline.as_ref() else {
+        return rune::col();
+    };
+    let perspective_index = match state.bbk_timeline_perspective() {
+        Team::P1 => 0,
+        Team::P2 => 1,
+    };
+    let header = rune::row()
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .flex_wrap()
+        .child(back("Back to games", "bbk-timeline-back", kit, preferences))
+        .child(heading(timeline.name.clone(), kit).role("heading"))
+        .child(rune::spacer())
+        .child(
+            SegmentedControl::new(&["P1 view", "P2 view"], Some(perspective_index))
+                .label("Timeline perspective")
+                .fit()
+                .on_pick(|state: &mut State, index, _| {
+                    state.bbk_set_timeline_perspective(if index == 1 { Team::P2 } else { Team::P1 })
+                })
+                .build(kit),
+        )
+        .child(
+            ActionButton::new("Resume current game")
+                .key("bbk-timeline-resume")
+                .finish(MetalFinish::Fractured)
+                .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
+                .build(kit, preferences, None),
+        );
+    let mut body = rune::col()
+        .key("bbk-timeline")
+        .w_full()
+        .gap(12.0)
+        .child(header);
+    if let Some(error) = &state.bbk.timeline_error {
+        body = body.child(
+            line(error.clone(), kit)
+                .key("bbk-timeline-error")
+                .role("alert"),
+        );
+    }
+    let (Some(turn), Some(frame)) = (timeline.current(), timeline.frame()) else {
+        return body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"));
+    };
+    let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
+    let size = ((width.min(height - 140.0) - 40.0) / 14.0).clamp(15.0, 34.0);
+    let scope = DetailScope::timeline(
+        state,
+        &frame,
+        turn.turn,
+        timeline.is_finished(),
+        preferences,
+        kit,
+    );
+    let board = bbk_views::board(
+        "bbk-replay-board",
+        &frame,
+        bbk_views::Overlay {
+            reduced_motion: preferences.reduced_motion,
+            ..bbk_views::Overlay::default()
+        },
+        size,
+        kit,
+    );
+    let label = match (&turn.unit, turn.turn) {
+        (_, 0) => "Turn 0 · deployed board".to_owned(),
+        (Some(unit), number) => format!("Turn {number} · {unit} · {}", source_text(turn.source)),
+        (None, number) => format!("Turn {number}"),
+    };
+    let label = match timeline.event {
+        Some(event) => format!("{label} · event {} of {}", event + 1, turn.events.len()),
+        None => label,
+    };
+    let last = timeline.turns.len().saturating_sub(1);
+    let controls = rune::row()
+        .key("bbk-timeline-controls")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            ActionButton::new("Previous turn")
+                .key("bbk-timeline-prev")
+                .icon(&icons::CHEVRON_LEFT)
+                .disabled(timeline.selected == 0)
+                .on_press(|state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.step(-1);
+                    }
+                })
+                .build(kit, preferences, None),
+        )
+        .child(
+            ActionButton::new(if timeline.playing { "Pause" } else { "Play" })
+                .key("bbk-timeline-play")
+                .on_press(|state: &mut State| {
+                    let now = state.clock;
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.playing = !timeline.playing;
+                        timeline.next_step_at = now;
+                    }
+                })
+                .build(kit, preferences, None),
+        )
+        .child(
+            ActionButton::new("Next turn")
+                .key("bbk-timeline-next")
+                .icon(&icons::CHEVRON_RIGHT)
+                .disabled(timeline.selected >= last)
+                .on_press(|state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.step(1);
+                    }
+                })
+                .build(kit, preferences, None),
+        )
+        .child(
+            ActionButton::new(format!("Speed {}×", timeline.speed))
+                .key("bbk-timeline-speed")
+                .on_press(|state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.speed = if timeline.speed >= 4.0 {
+                            1.0
+                        } else {
+                            timeline.speed * 2.0
+                        };
+                    }
+                })
+                .build(kit, preferences, None),
+        )
+        .child(
+            ActionButton::new("Previous event")
+                .key("bbk-timeline-prev-event")
+                .on_press(|state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.step_event(-1);
+                    }
+                })
+                .build(kit, preferences, None),
+        )
+        .child(
+            ActionButton::new("Next event")
+                .key("bbk-timeline-next-event")
+                .on_press(|state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.step_event(1);
+                    }
+                })
+                .build(kit, preferences, None),
+        );
+    // Turn strip: one chip per recorded turn.
+    let mut strip = rune::row()
+        .key("bbk-turn-strip")
+        .role("list")
+        .label("Recorded turns")
+        .gap(4.0)
+        .flex_wrap();
+    for (index, record) in timeline.turns.iter().enumerate() {
+        let selected = index == timeline.selected;
+        strip = strip.child(
+            rune::row()
+                .key(format!("bbk-turn-{}", record.turn))
+                .role("button")
+                .label(format!("Turn {}", record.turn))
+                .focusable(true)
+                .focus_selected(selected)
+                .focus_ring(2.0, 2.0, kit.c.border_focus)
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(if selected {
+                    crate::theme::hex(crate::theme::MOLTEN_SELECTION)
+                } else {
+                    kit.c.layer_01
+                })
+                .child(
+                    rune::row()
+                        .gap(4.0)
+                        .center_y()
+                        .children(
+                            record
+                                .unit
+                                .as_deref()
+                                .and_then(|id| record.end.unit(id))
+                                .map(|unit| {
+                                    bbk_views::class_avatar(unit.kind, unit.team, 17.0, selected)
+                                }),
+                        )
+                        .child(
+                            rune::text(record.turn.to_string())
+                                .font(kit.ty.small)
+                                .color(kit.c.text_base)
+                                .a11y_hidden(),
+                        ),
+                )
+                .on_press(move |state: &mut State| {
+                    if let Some(timeline) = state.bbk.timeline.as_mut() {
+                        timeline.selected = index;
+                        timeline.event = None;
+                        timeline.playing = false;
+                    }
+                }),
+        );
+    }
+    let mut log = rune::col()
+        .key("bbk-event-log")
+        .role("log")
+        .label("Action log")
+        .w_full()
+        .gap(3.0);
+    // Each recorded decision gets its row right after the first Auto pilot action it caused.
+    let mut decisions = turn.autopilot.iter().peekable();
+    for (index, event) in turn.events.iter().enumerate() {
+        let selected = timeline.event == Some(index);
+        let indent = if event.parent.is_some() { 16.0 } else { 0.0 };
+        let mut caused = Vec::new();
+        if matches!(&event.kind, EventKind::Action { source, .. } if is_autopilot(*source)) {
+            while let Some(decision) =
+                decisions.next_if(|decision| decision.revision < event.revision)
+            {
+                caused.push(decision);
+            }
+        }
+        log = log.child(
+            scope
+                .event(&format!("bbk-event-{}", event.seq), event)
+                .pl(indent)
+                .fill(if selected {
+                    StatusTone::Accent.bg()
+                } else {
+                    rune::Color::TRANSPARENT
+                }),
+        );
+        // Decisions issued before this action that have no row yet.
+        for decision in caused {
+            log = log.child(decision_row(
+                decision,
+                &scope,
+                timeline.expanded,
+                preferences,
+                kit,
+            ));
+        }
+    }
+    for decision in decisions {
+        log = log.child(decision_row(
+            decision,
+            &scope,
+            timeline.expanded,
+            preferences,
+            kit,
+        ));
+    }
+    if is_autopilot(turn.source) && turn.autopilot.is_empty() && turn.turn > 0 {
+        log = log.child(
+            quiet("Auto pilot input and output: not recorded.", kit)
+                .key("bbk-autopilot-not-recorded"),
+        );
+    }
+    if turn.events.is_empty() {
+        log = log.child(quiet("No events in this turn.", kit));
+    }
+    if timeline.at_end() && timeline.selected == last {
+        body = body.child(
+            ui_components::status_pill("Latest recorded turn", None, StatusTone::Neutral, kit)
+                .key("bbk-timeline-end"),
+        );
+    }
+    body.children(
+        turn.unit
+            .as_deref()
+            .and_then(|unit| frame.unit(unit))
+            .map(|unit| {
+                material::glass_panel(
+                    bbk_narration::profile(&scope, unit, frame.autopilot.available).padding(6.0),
+                    preferences,
+                )
+            }),
+    )
+    .child(
+        rune::text(label)
+            .key("bbk-timeline-label")
+            .role("status")
+            .font(kit.ty.body_medium)
+            .color(kit.c.text_base),
+    )
+    .child(board)
+    .child(controls)
+    .child(strip)
+    .child(material::glass_panel(
+        log.padding(10.0).radius(10.0),
+        preferences,
+    ))
+}

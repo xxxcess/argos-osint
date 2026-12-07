@@ -50,6 +50,7 @@ use crate::activity_actions;
 use crate::activity_paging;
 use crate::actor_dossier;
 use crate::base64;
+use crate::bbk::BbkService;
 use crate::chat;
 use crate::classifier_activation;
 use crate::configuration;
@@ -167,6 +168,7 @@ pub struct LocalGateway {
     host_sampler: host_metrics::SharedSampler,
     tools: Arc<Tools>,
     upload_sessions: Arc<Mutex<HashMap<String, UploadSessionEntry>>>,
+    bbk: Option<BbkService>,
 }
 
 impl LocalGateway {
@@ -204,7 +206,15 @@ impl LocalGateway {
             host_sampler,
             tools: Arc::new(Tools::default()),
             upload_sessions: Arc::new(Mutex::new(HashMap::new())),
+            bbk: None,
         })
+    }
+
+    /// Serve the Embedded BBK app through this gateway.
+    #[must_use]
+    pub fn with_bbk(mut self, service: BbkService) -> Self {
+        self.bbk = Some(service);
+        self
     }
 
     /// Attach the optional Embedded observation journal shared with assistant admission.
@@ -323,6 +333,19 @@ impl LocalGateway {
             | IpcOperation::QaEvents(_)
             | IpcOperation::QaCancel(_)) => {
                 Box::pin(self.dispatch_qa_op(principal, registration, op)).await
+            }
+            op @ (IpcOperation::AppsList
+            | IpcOperation::BbkSessionCreate(_)
+            | IpcOperation::BbkSessionsList(_)
+            | IpcOperation::BbkSessionView(_)
+            | IpcOperation::BbkHistory(_)
+            | IpcOperation::BbkCandidates(_)
+            | IpcOperation::BbkCommand(_)
+            | IpcOperation::BbkAutopilot(_)
+            | IpcOperation::BbkAutopilotProgress(_)
+            | IpcOperation::BbkPause(_)
+            | IpcOperation::BbkResume(_)) => {
+                Box::pin(self.dispatch_bbk_op(principal, registration, op)).await
             }
             op @ (IpcOperation::Ready
             | IpcOperation::Capabilities
@@ -475,6 +498,75 @@ impl LocalGateway {
                 json_payload(inbox_qa::cancel_request(&self.state, &context, request).await?)
             }
             _ => Err(DispatchError::bad_request("Invalid Inbox operation")),
+        }
+    }
+
+    /// BBK runs only in the Embedded companion, for the registered native workstation.
+    async fn dispatch_bbk_op(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        registration: Option<&RegisteredContext>,
+        op: IpcOperation,
+    ) -> Result<IpcPayload, DispatchError> {
+        if principal.purpose() != CredentialPurpose::Native {
+            return Err(ContextFailure::forbidden().into());
+        }
+        let Some(bbk) = self.bbk.as_ref() else {
+            return Err(DispatchError::new(
+                StatusCode::NOT_FOUND,
+                "Apps are not available on this backend",
+            ));
+        };
+        let permission = match &op {
+            IpcOperation::AppsList
+            | IpcOperation::BbkSessionsList(_)
+            | IpcOperation::BbkSessionView(_)
+            | IpcOperation::BbkHistory(_)
+            | IpcOperation::BbkAutopilotProgress(_)
+            | IpcOperation::BbkCandidates(_) => Permission::ReadWorkstationActivity,
+            _ => Permission::SubmitInteractive,
+        };
+        let context = self
+            .resolve(
+                principal,
+                registration,
+                permission,
+                ContextRequirement::Registered,
+            )
+            .await?;
+        let owner = context.registered()?.workstation_id.clone();
+        let autopilot = bbk.availability();
+        match op {
+            IpcOperation::AppsList => json_payload(bbk.apps(&owner).await?),
+            IpcOperation::BbkSessionCreate(request) => {
+                json_payload(bbk.create(&owner, request, autopilot).await?)
+            }
+            IpcOperation::BbkSessionsList(query) => {
+                json_payload(bbk.sessions(&owner, query).await?)
+            }
+            IpcOperation::BbkSessionView(query) => {
+                json_payload(bbk.view(&owner, query, autopilot).await?)
+            }
+            IpcOperation::BbkHistory(query) => json_payload(bbk.history(&owner, query).await?),
+            IpcOperation::BbkCandidates(query) => {
+                json_payload(bbk.candidates(&owner, query).await?)
+            }
+            IpcOperation::BbkCommand(request) => {
+                json_payload(bbk.command(&owner, request, autopilot).await?)
+            }
+            IpcOperation::BbkAutopilot(request) => {
+                json_payload(bbk.autopilot(&owner, request, autopilot).await?)
+            }
+            IpcOperation::BbkAutopilotProgress(query) => {
+                json_payload(bbk.autopilot_progress(&owner, &query)?)
+            }
+            IpcOperation::BbkPause(request) => {
+                json_payload(bbk.pause(&owner, request, autopilot).await?)
+            }
+            IpcOperation::BbkResume(request) => {
+                json_payload(bbk.resume(&owner, request, autopilot).await?)
+            }
+            _ => Err(DispatchError::bad_request("Invalid BBK operation")),
         }
     }
 

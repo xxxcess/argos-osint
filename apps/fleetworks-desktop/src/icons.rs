@@ -253,3 +253,113 @@ pub static COMMAND: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M5.5 5.5h5v5h-5zM5.5 5.5H3.75A1.75 1.75 0 1 1 5.5 3.75v1.75Zm5 0V3.75a1.75 1.75 0 1 1 1.75 1.75H10.5Zm0 5h1.75a1.75 1.75 0 1 1-1.75 1.75V10.5Zm-5 0v1.75a1.75 1.75 0 1 1-1.75-1.75H5.5Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// Installed apps: a two-by-two tile grid.
+pub static APPS: Icon = Icon {
+    name: "fw-apps",
+    view: 16.0,
+    body: r#"<rect x="2.3" y="2.3" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><rect x="9.1" y="2.3" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><rect x="2.3" y="9.1" width="4.6" height="4.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M11.4 9.1v4.6M9.1 11.4h4.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// BBK: a banner on a pole beside a bomb.
+pub static BBK: Icon = Icon {
+    name: "fw-bbk",
+    view: 16.0,
+    body: r#"<path d="M3.2 14V2.4m0 .4h6.4l-1.6 2.3 1.6 2.3H3.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="11.2" cy="11.4" r="2.6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M12.9 9.4l1-1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+pub static KNIGHT_AVATAR: Icon = Icon {
+    name: "fw-knight-avatar",
+    view: 16.0,
+    body: r#"<path d="M4.2 14h7.6l1.5-2.4-2.2-2.3V4.6C11.1 2.7 9.8 1.5 8 1.5S4.9 2.7 4.9 4.6v4.7l-2.2 2.3Z" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5 6.2h6M6.3 9.3h3.4M6.5 11.4h3" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+
+pub static BOMBER_AVATAR: Icon = Icon {
+    name: "fw-bomber-avatar",
+    view: 16.0,
+    body: r#"<path d="M2.2 13.6c.2-2 1.3-3.4 3.2-4.2l.4-1.1A3.5 3.5 0 1 1 10.9 6v1.2M4.5 6h6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><path d="m4 12.5 2 1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="10.6" cy="11.7" r="2.5" fill="currentColor" fill-opacity=".25" stroke="currentColor" stroke-width="1.3"/><path d="m11.6 9.2 1.5-1.7 1 .2" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/>"#,
+};
+
+pub static BANNER_AVATAR: Icon = Icon {
+    name: "fw-banner-avatar",
+    view: 16.0,
+    body: r#"<path d="M8.8 14V2.1m.1.5h5.3l-1.3 2 1.3 2H9" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="5" cy="5.6" r="1.85" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.2"/><path d="M2 13.8c0-2.6 1-4.2 3-4.2s3 1.6 3 4.2zm8.9-3.6c1.6.3 2 .8 2.8 1.6" fill="currentColor" fill-opacity=".18" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>"#,
+};
+
+pub static SWORD: Icon = Icon {
+    name: "fw-sword",
+    view: 16.0,
+    body: r#"<path d="m6.4 9.6 6-6 1.6-1.6-.4 4.1-5.3 5.4M4.6 8l3.5 3.5M6.2 10.4l-3.5 3.5-1.1-1.1 3.5-3.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static BOMB: Icon = Icon {
+    name: "fw-bomb",
+    view: 16.0,
+    body: r#"<circle cx="6.8" cy="9.5" r="4.2" stroke="currentColor" stroke-width="1.45" fill="none"/><path d="m8.7 5.6 1.3-1.3 1.4 1.4-1.3 1.3m.6-2c1.1-1 .3-2.8 2.1-2.8m.2 3.3h1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+pub static HEART: Icon = Icon {
+    name: "fw-heart",
+    view: 16.0,
+    body: r#"<path d="M8 13.4 2.9 8.7a3.4 3.4 0 0 1 4.7-4.9l.4.4.4-.4a3.4 3.4 0 0 1 4.7 4.9Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
+};
+
+pub static BOLT: Icon = Icon {
+    name: "fw-bolt",
+    view: 16.0,
+    body: r#"<path d="M9.3 1.8 3.9 8.9h3.4l-.6 5.3 5.4-7.1H8.7Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>"#,
+};
+
+pub static GHOST: Icon = Icon {
+    name: "fw-ghost",
+    view: 16.0,
+    body: r#"<path d="M3 13.4V7.2a5 5 0 0 1 10 0v6.2l-2.5-1.5L8 13.5l-2.5-1.6Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><circle cx="6.3" cy="7.1" r=".8" fill="currentColor"/><circle cx="9.7" cy="7.1" r=".8" fill="currentColor"/>"#,
+};
+
+pub static GHOST_PLUS: Icon = Icon {
+    name: "fw-ghost-plus",
+    view: 16.0,
+    body: r#"<path d="M2.4 12.9v-6a4.1 4.1 0 1 1 8.2 0v1.4m-1.1 4.7-2.9-1.5-1.8 1.4-2.4-1.3m9.2-2.9v5.1m-2.55-2.55h5.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" stroke-linecap="round"/><circle cx="5.1" cy="6.8" r=".75" fill="currentColor"/><circle cx="8" cy="6.8" r=".75" fill="currentColor"/>"#,
+};
+
+pub static FIELD: Icon = Icon {
+    name: "fw-field",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/>"#,
+};
+
+pub static FIELD_ACTIVE: Icon = Icon {
+    name: "fw-field-active",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" fill="currentColor" fill-opacity=".35" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="2.25" fill="currentColor"/>"#,
+};
+
+pub static HUMAN: Icon = Icon {
+    name: "fw-human",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="5.2" r="2.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M2.8 13.4a5.2 5.2 0 0 1 10.4 0" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+pub static SKULL: Icon = Icon {
+    name: "fw-skull",
+    view: 16.0,
+    body: r#"<path d="M2.6 7.3a5.4 5.4 0 1 1 10.8 0c0 2.1-1.1 3.4-2.6 3.8v2.2H5.2v-2.2c-1.5-.4-2.6-1.7-2.6-3.8Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><circle cx="5.8" cy="7" r="1.05" fill="currentColor"/><circle cx="10.2" cy="7" r="1.05" fill="currentColor"/>"#,
+};
+
+pub static OBSERVE: Icon = Icon {
+    name: "fw-observe",
+    view: 16.0,
+    body: r#"<path d="M1.7 8c1.8-2.7 3.9-4.1 6.3-4.1s4.5 1.4 6.3 4.1c-1.8 2.7-3.9 4.1-6.3 4.1S3.5 10.7 1.7 8Z" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="8" cy="8" r="1.9" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+pub static ROUTE: Icon = Icon {
+    name: "fw-route",
+    view: 16.0,
+    body: r#"<circle cx="3.8" cy="11.9" r="1.6" fill="none" stroke="currentColor" stroke-width="1.35"/><circle cx="12.2" cy="4.1" r="1.6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 11.9H10a1.95 1.95 0 0 0 0-3.9H6a1.95 1.95 0 0 1 0-3.9h4.6" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+pub static CHECK: Icon = Icon {
+    name: "fw-check",
+    view: 16.0,
+    body: r#"<path d="m3.6 8.4 2.8 2.8 6-6.4" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};

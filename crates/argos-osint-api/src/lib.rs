@@ -6,6 +6,7 @@ mod actor_dossier;
 pub mod actor_search;
 mod admission;
 mod base64;
+pub mod bbk;
 mod brain;
 mod chat;
 pub mod classifier_activation;

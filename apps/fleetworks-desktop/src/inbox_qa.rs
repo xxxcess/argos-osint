@@ -1356,7 +1356,7 @@ impl State {
                 })
     }
 
-    fn inbox_qa_settings(&self) -> Option<&QaSettings> {
+    pub(crate) fn inbox_qa_settings(&self) -> Option<&QaSettings> {
         (self.supports_inbox_qa()
             && self.inbox_qa.settings_loaded
             && (self.fixture

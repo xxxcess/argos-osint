@@ -1462,6 +1462,15 @@ mod tests {
         press(&mut runtime, "analysis-run-full");
         assert!(runtime.find("analysis-full-confirmation").is_some());
         assert!(runtime.state.analysis.last_request.is_none());
+        assert!(runtime
+            .state
+            .analysis
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.target_field.is_none()));
+        runtime.update(|state, _| {
+            state.set_analysis_role(FieldRole::Target, scope.target_field.clone());
+        });
         press(&mut runtime, "analysis-full-confirm");
         assert!(matches!(
             &runtime.state.analysis.last_request,

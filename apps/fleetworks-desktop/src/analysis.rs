@@ -1436,7 +1436,11 @@ mod tests {
             assert_eq!(runtime.state.page, Page::Brain);
             assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
             assert!(runtime.find("analysis-product-dialog").is_some());
-            assert!(runtime.find("analysis-product-coverage").is_some());
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("analysis-product-coverage")
+                    && element.rect[3] > 0.0
+                    && element.visible == element.rect
+            }));
             assert!(runtime.find("analysis-finding-0-evidence-0").is_some());
             assert!(runtime.state.analysis.last_request.is_none());
             runtime.key(rune::KeyEvent {

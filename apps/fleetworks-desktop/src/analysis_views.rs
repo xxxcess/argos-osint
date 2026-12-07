@@ -21,7 +21,6 @@ use fleetworks_contracts::analysis::Verification;
 use rune::Cx;
 use rune::El;
 use rune::Icon;
-use rune_kit::Dialog;
 use rune_kit::Kit;
 use rune_kit::SegmentedControl;
 use rune_kit::Select;
@@ -911,9 +910,12 @@ pub(crate) fn published_dialog(
     if !state.analysis_supported() {
         return;
     }
-    let width = cx
-        .layout_size("app-shell")
-        .map_or(620.0, |size| (size[0] - 36.0).clamp(240.0, 760.0));
+    let (width, body_height) = cx.layout_size("app-shell").map_or((620.0, 328.0), |size| {
+        (
+            (size[0] - 36.0).clamp(240.0, 760.0),
+            (size[1] - 100.0).clamp(120.0, 568.0),
+        )
+    });
     let mut body = rune::col()
         .key("analysis-product-modal-body")
         .gap(7.0)
@@ -972,12 +974,16 @@ pub(crate) fn published_dialog(
         }
         _ => body = body.child(quiet("Loading saved findings…", kit).role("status")),
     }
-    Dialog::new("analysis-product", modal.title.clone())
-        .open(true)
-        .width(width)
-        .on_close(State::close_analysis_output)
-        .child(crate::views::scroll(body, "analysis-product-modal-scroll"))
-        .build(kit, layers);
+    layers.extend(ui_components::glass_dialog(
+        "analysis-product",
+        &modal.title,
+        width,
+        crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height),
+        true,
+        |state: &mut State, _| state.close_analysis_output(),
+        preferences,
+        kit,
+    ));
 }
 
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {

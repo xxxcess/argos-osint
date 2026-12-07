@@ -69,7 +69,7 @@ pub(crate) fn scroll(body: El, key: &str) -> El {
     scroll_contents(body, key).grow(1.0)
 }
 
-fn scroll_contents(body: El, key: &str) -> El {
+pub(crate) fn scroll_contents(body: El, key: &str) -> El {
     rune::col()
         .key(key.to_owned())
         .w_full()

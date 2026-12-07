@@ -1021,7 +1021,6 @@ async fn verify_analysis_ipc(
     base: &Client,
     registration: &RegisteredContext,
     fixture_dir: &Path,
-    report: &mut ParityReport,
 ) -> AnalysisRun {
     let client = base
         .with_registered_context(registration)
@@ -1169,11 +1168,6 @@ async fn verify_analysis_ipc(
     verify_analysis_latest(&client, &published).await;
     let bbk_key = verify_bbk_analysis_projection(&client).await;
     verify_analysis_workstation_isolation(base, registration, &published, evidence, bbk_key).await;
-    report.record_ipc(
-        "analysis",
-        "intentional_exception",
-        "Registered IPC imports, profiles, continues and verifies evidence without the Assistant",
-    );
     published
 }
 
@@ -1247,30 +1241,15 @@ async fn verify_analysis_workstation_isolation(
     evidence: AnalysisRequest,
     bbk_key: DatasetKey,
 ) {
-    let receipt: RegistrationReceipt = base
-        .post(
-            REGISTRATION_ENSURE_PATH,
-            &RegistrationEnsureRequest::new(
-                "parity-analysis-other-registration".to_owned(),
-                None,
-                "install-analysis-other-0002".to_owned(),
-            ),
-        )
-        .await
-        .expect("register another workstation");
-    let context: RegistrationContextBody = base
-        .post(
-            REGISTRATION_CONTEXT_PATH,
-            &json!({
-                "registration_id": receipt.registration_id,
-                "expected_revision": receipt.revision,
-            }),
-        )
-        .await
-        .expect("read other workstation context");
-    assert_ne!(context.context.workstation_id, registration.workstation_id);
+    let context = register_analysis_workstation(
+        base,
+        "parity-analysis-other-registration",
+        "install-analysis-other-0002",
+    )
+    .await;
+    assert_ne!(context.workstation_id, registration.workstation_id);
     let other = base
-        .with_registered_context(&context.context)
+        .with_registered_context(&context)
         .expect("second workstation client");
     let AnalysisResponse::Datasets(datasets) = other
         .analysis(AnalysisRequest::List)
@@ -1292,6 +1271,92 @@ async fn verify_analysis_workstation_isolation(
     ] {
         assert_eq!(other.analysis(request).await, Err(ClientError::Status(404)));
     }
+}
+
+async fn register_analysis_workstation(
+    base: &Client,
+    request_id: &str,
+    marker: &str,
+) -> RegisteredContext {
+    let receipt: RegistrationReceipt = base
+        .post(
+            REGISTRATION_ENSURE_PATH,
+            &RegistrationEnsureRequest::new(request_id.to_owned(), None, marker.to_owned()),
+        )
+        .await
+        .expect("register analysis fixture workstation");
+    let context: RegistrationContextBody = base
+        .post(
+            REGISTRATION_CONTEXT_PATH,
+            &json!({
+                "registration_id": receipt.registration_id,
+                "expected_revision": receipt.revision,
+            }),
+        )
+        .await
+        .expect("read analysis fixture workstation context");
+    context.context
+}
+
+#[tokio::test]
+async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
+    let home = tempfile::tempdir().expect("analysis companion home");
+    let fixtures = tempfile::tempdir().expect("analysis fixture directory");
+    let state_dir = home.path().join("state");
+    let start = || async {
+        Arc::new(
+            LocalIpcClient::spawn_command(
+                spawn_local_ipc_command(&state_dir),
+                "analysis-ipc-integration",
+                "1.0.0",
+            )
+            .await
+            .expect("start Embedded analysis companion"),
+        )
+    };
+    let ipc = start().await;
+    let base = Client::from_local_ipc(Arc::clone(&ipc));
+    let registration = register_analysis_workstation(
+        &base,
+        "parity-analysis-fixture-registration",
+        "install-analysis-fixture-0001",
+    )
+    .await;
+    let registered = base
+        .with_registered_context(&registration)
+        .expect("registered analysis client");
+    registered
+        .bbk_create_session(&SessionCreateRequest {
+            request_id: "parity-analysis-fixture-bbk".to_owned(),
+            name: Some("Analysis fixture".to_owned()),
+            p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+            p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+        })
+        .await
+        .expect("create BBK analysis source");
+    let published = Box::pin(verify_analysis_ipc(&base, &registration, fixtures.path())).await;
+    drop(registered);
+    drop(base);
+    assert!(
+        ipc.shutdown("analysis-restart")
+            .await
+            .expect("graceful analysis shutdown")
+            .checkpointed
+    );
+
+    let restarted = start().await;
+    let client = Client::from_local_ipc(Arc::clone(&restarted))
+        .with_registered_context(&registration)
+        .expect("reattach Embedded analysis workstation");
+    verify_analysis_latest(&client, &published).await;
+    drop(client);
+    assert!(
+        restarted
+            .shutdown("analysis-verified")
+            .await
+            .expect("graceful final shutdown")
+            .checkpointed
+    );
 }
 
 async fn run_shared_flow(
@@ -2908,19 +2973,31 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     )
     .await;
 
-    let published_analysis = verify_analysis_ipc(
-        &ipc_client1,
-        &ipc_res.registered_context,
-        &fixture_dir,
-        &mut report,
-    )
-    .await;
+    let analysis_client = ipc_client1
+        .with_registered_context(&ipc_res.registered_context)
+        .expect("registered IPC analysis client");
+    let AnalysisResponse::Datasets(datasets) = analysis_client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("registered IPC analysis list")
+    else {
+        panic!("expected a typed IPC dataset list");
+    };
+    assert!(datasets
+        .iter()
+        .any(|dataset| dataset.key == DatasetKey::Actors));
+    drop(analysis_client);
+    report.record_ipc(
+        "analysis",
+        "intentional_exception",
+        "Registered Embedded IPC returns its typed dataset catalog",
+    );
     report.record_exception(IntentionalExceptionRecord {
         id: "embedded-dataset-analysis".to_owned(),
         operations: vec!["analysis".to_owned()],
         reason: "Dataset Intelligence runs in the registered Embedded workstation.".to_owned(),
         http_behavior: "Distributed omits the feature and returns 404.".to_owned(),
-        ipc_behavior: "Private IPC imports CSV and runs durable, evidence-linked Jobs.".to_owned(),
+        ipc_behavior: "Registered IPC serves the typed analysis catalog.".to_owned(),
         verified: true,
     });
 
@@ -3085,7 +3162,6 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         http_res.canonical_actor_id, ipc_res.canonical_actor_id,
         "HTTP and IPC must derive identical deterministic canonical actor IDs for the same CSV input"
     );
-    verify_analysis_latest(&ipc_client2, &published_analysis).await;
     delete_finished_seed(&ipc_client2, &ipc_res, "ipc", &mut report).await;
 
     // Record executable intentional-exception scenarios.

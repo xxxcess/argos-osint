@@ -41,41 +41,17 @@ use crate::views::quiet;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
     match lens {
-        Lens::Spectrum => (
-            &icons::MODELS,
-            "Column profile and features",
-            "Tabular records",
-        ),
+        Lens::Spectrum => (&icons::MODELS, "Column profiles", "Tabular records"),
         Lens::Sentinel => (
             &icons::SHIELD_CHECK,
-            "Missing values, duplicates and anomalies",
-            "Comparable records",
+            "Data quality",
+            "Gaps, duplicates, outliers",
         ),
-        Lens::Resolve => (
-            &icons::SOURCES,
-            "Compare and rank related records",
-            "Comparable attributes",
-        ),
-        Lens::Nexus => (
-            &icons::BRAIN,
-            "Relationships, neighbors and paths",
-            "Recorded or shared attributes",
-        ),
-        Lens::Ensemble => (
-            &icons::ROLES,
-            "Compare groups and their composition",
-            "Group field",
-        ),
-        Lens::Pulse => (
-            &icons::STOPWATCH,
-            "Sequence changes and temporal patterns",
-            "Ordered observations",
-        ),
-        Lens::Oracle => (
-            &icons::OBSERVE,
-            "Evaluate a prediction against a baseline",
-            "Labeled target",
-        ),
+        Lens::Resolve => (&icons::SOURCES, "Record matching", "Shared attributes"),
+        Lens::Nexus => (&icons::BRAIN, "Relationships", "Links, neighbors, paths"),
+        Lens::Ensemble => (&icons::ROLES, "Group comparisons", "Group field"),
+        Lens::Pulse => (&icons::STOPWATCH, "Sequence patterns", "Ordered field"),
+        Lens::Oracle => (&icons::OBSERVE, "Prediction checks", "Labeled target"),
         _ => (&icons::APPS, "Dataset analysis", "Dataset"),
     }
 }
@@ -101,13 +77,13 @@ fn avatar(icon: &'static Icon, kit: &Kit) -> El {
         )
 }
 
-fn glyph_label(icon: &'static Icon, label: &str, kit: &Kit) -> El {
+fn glyph_label(icon: &'static Icon, label: El, kit: &Kit) -> El {
     rune::row()
         .gap(6.0)
         .center_y()
         .min_w(0.0)
         .child(rune::icon(icon, 15.0).color(kit.c.text_muted).a11y_hidden())
-        .child(heading(label, kit).wrap())
+        .child(label.min_w(0.0))
 }
 
 fn lens_row(
@@ -145,6 +121,7 @@ fn lens_row(
             .child(
                 ActionButton::new(if resuming { "Resume" } else { "Open" })
                     .key(format!("{prefix}-{}-open", lens.id()))
+                    .icon(&icons::CHEVRON_RIGHT)
                     .on_press_tx(move |state: &mut State, tx| {
                         state.open_analysis_apps(Some(lens), tx)
                     })
@@ -210,7 +187,7 @@ pub(crate) fn import_button(
 ) -> El {
     ActionButton::new("Import CSV")
         .key(key)
-        .icon(&icons::PLUS)
+        .icon(&icons::PAPERCLIP)
         .disabled(!state.analysis_can_import())
         .on_press_tx(State::open_analysis_import)
         .build(kit, preferences, None)
@@ -241,7 +218,11 @@ fn status_retry(
         .key(id)
         .gap(6.0)
         .w_full()
-        .child(line(error.to_owned(), kit).role("alert").wrap())
+        .child(glyph_label(
+            &icons::ALERT,
+            line(error, kit).role("alert").wrap(),
+            kit,
+        ))
         .child(
             ActionButton::new(label)
                 .icon(&icons::REFRESH)
@@ -277,7 +258,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit) -> El {
     crate::views::scroll(content, "analysis-data-scroll")
 }
 
-fn data_header(title: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+fn data_header(title: &str, icon: &'static Icon, preferences: ViewPreferences, kit: &Kit) -> El {
     rune::row()
         .gap(10.0)
         .center_y()
@@ -290,18 +271,18 @@ fn data_header(title: &str, preferences: ViewPreferences, kit: &Kit) -> El {
             preferences,
             kit,
         ))
-        .child(heading(title, kit).role("heading"))
+        .child(glyph_label(icon, heading(title, kit).role("heading"), kit))
 }
 
-fn source_kind(profile: &DatasetRef) -> &'static str {
-    match profile.key {
-        DatasetKey::Actors => "Actor catalog",
-        DatasetKey::Bbk { session_id: None } => "BBK sessions",
+fn source_kind(key: &DatasetKey) -> (&'static Icon, &'static str) {
+    match key {
+        DatasetKey::Actors => (&icons::ROLES, "Actor catalog"),
+        DatasetKey::Bbk { session_id: None } => (&icons::BBK, "BBK sessions"),
         DatasetKey::Bbk {
             session_id: Some(_),
-        } => "BBK game",
-        DatasetKey::Csv { .. } => "CSV",
-        _ => "Dataset",
+        } => (&icons::BBK, "BBK game"),
+        DatasetKey::Csv { .. } => (&icons::PAPERCLIP, "CSV"),
+        _ => (&icons::DATA, "Dataset"),
     }
 }
 
@@ -311,7 +292,7 @@ fn profile_summary(profile: &DatasetRef) -> String {
         .map_or_else(String::new, |count| format!(" · {count} records"));
     format!(
         "{} · {} fields{count}",
-        source_kind(profile),
+        source_kind(&profile.key).1,
         profile.fields.len()
     )
 }
@@ -321,7 +302,7 @@ fn datasets_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-datasets")
         .w_full()
         .gap(8.0)
-        .child(data_header("Datasets", preferences, kit))
+        .child(data_header("Datasets", &icons::DATA, preferences, kit))
         .child(import_button(
             state,
             "analysis-import-entry",
@@ -343,7 +324,7 @@ fn datasets_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         .center_y()
                         .role("listitem")
                         .min_w(0.0)
-                        .child(avatar(&icons::DATA, kit))
+                        .child(avatar(source_kind(&dataset.key).0, kit))
                         .child(
                             rune::col()
                                 .grow(1.0)
@@ -410,13 +391,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-import-options")
         .min_w(0.0)
         .gap(10.0)
-        .child(
-            quiet(
-                "Select a UTF-8 CSV or TSV with a header row. Maximum file size is 1 GB.",
-                kit,
-            )
-            .wrap(),
-        )
+        .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GB max", kit).wrap())
         .child(
             rune::row()
                 .gap(8.0)
@@ -442,7 +417,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
-                .child(quiet("Delimiter", kit))
+                .child(glyph_label(&icons::COMMAND, quiet("Delimiter", kit), kit))
                 .child(
                     SegmentedControl::new(&["Auto", "Comma", "Tab", "Semicolon"], Some(selected))
                         .label("CSV delimiter")
@@ -467,32 +442,36 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
     if csv.uploading {
         options = options.child(
-            quiet("Reading and validating the selected file…", kit)
-                .role("status")
-                .key("analysis-import-progress"),
+            glyph_label(
+                &icons::STOPWATCH,
+                quiet("Validating file…", kit).role("status"),
+                kit,
+            )
+            .key("analysis-import-progress"),
         );
     }
     if let Some(error) = &csv.error {
         options = options
-            .child(
+            .child(glyph_label(
+                &icons::ALERT,
                 line(error, kit)
                     .role("alert")
                     .key("analysis-import-error")
                     .wrap(),
-            )
-            .child(
-                quiet(
-                    "Choose the file again or specify its delimiter and retry.",
-                    kit,
-                )
-                .wrap(),
-            );
+                kit,
+            ))
+            .child(quiet("Reselect the file or set its delimiter.", kit).wrap());
     }
     rune::col()
         .key("analysis-import")
         .w_full()
         .gap(9.0)
-        .child(data_header("Import CSV", preferences, kit))
+        .child(data_header(
+            "Import CSV",
+            &icons::PAPERCLIP,
+            preferences,
+            kit,
+        ))
         .child(panel(options, preferences))
 }
 
@@ -501,7 +480,12 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-profile")
         .w_full()
         .gap(8.0)
-        .child(data_header("Dataset profile", preferences, kit));
+        .child(data_header(
+            "Dataset profile",
+            &icons::DATA,
+            preferences,
+            kit,
+        ));
     match &state.analysis.profile {
         Load::Ready(profile) => {
             body = body.child(panel(
@@ -512,7 +496,7 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                             .gap(10.0)
                             .center_y()
                             .flex_wrap()
-                            .child(avatar(&icons::DATA, kit))
+                            .child(avatar(source_kind(&profile.key).0, kit))
                             .child(
                                 rune::col()
                                     .min_w(0.0)
@@ -538,6 +522,7 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                             .child(
                                 ActionButton::new("Run full analysis")
                                     .key("analysis-profile-full")
+                                    .icon(&icons::APPS)
                                     .disabled(!state.analysis_can_run())
                                     .on_press_tx(|state: &mut State, tx| {
                                         state.open_analysis_apps(Some(Lens::Spectrum), tx);
@@ -551,7 +536,7 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                             .key("analysis-profile-revision")
                             .wrap(),
                     )
-                    .child(quiet("Available fields", kit))
+                    .child(glyph_label(&icons::MODELS, quiet("Fields", kit), kit))
                     .child(profile.fields.iter().fold(
                         rune::row().gap(5.0).flex_wrap().w_full(),
                         |row, field| {
@@ -604,7 +589,13 @@ pub(crate) fn apps_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     crate::views::scroll(body, "analysis-app-scroll")
 }
 
-fn app_header(title: &str, preferences: ViewPreferences, kit: &Kit) -> El {
+fn app_header(
+    title: &str,
+    icon: &'static Icon,
+    purpose: Option<&str>,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
     rune::row()
         .gap(10.0)
         .center_y()
@@ -616,22 +607,39 @@ fn app_header(title: &str, preferences: ViewPreferences, kit: &Kit) -> El {
             preferences,
             kit,
         ))
-        .child(heading(title, kit).role("heading"))
+        .child(
+            rune::row()
+                .gap(8.0)
+                .center_y()
+                .min_w(0.0)
+                .child(avatar(icon, kit).key("analysis-app-avatar"))
+                .child(
+                    rune::col()
+                        .gap(2.0)
+                        .min_w(0.0)
+                        .child(heading(title, kit).role("heading").wrap())
+                        .children(purpose.map(|purpose| quiet(purpose, kit).wrap())),
+                ),
+        )
 }
 
 fn chooser(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    let title = if let Load::Ready(profile) = &state.analysis.profile {
-        profile.title.as_str()
+    let (title, icon) = if let Load::Ready(profile) = &state.analysis.profile {
+        (profile.title.as_str(), source_kind(&profile.key).0)
     } else {
-        "Analyze dataset"
+        ("Analyze dataset", &icons::APPS)
     };
     let mut body = rune::col()
         .key("analysis-choose-app")
         .w_full()
         .gap(8.0)
-        .child(app_header(title, preferences, kit));
+        .child(app_header(title, icon, None, preferences, kit));
     if state.analysis.job_reading {
-        return body.child(quiet("Opening the recorded analysis job…", kit).role("status"));
+        return body.child(glyph_label(
+            &icons::STOPWATCH,
+            quiet("Opening analysis job…", kit).role("status"),
+            kit,
+        ));
     }
     if let Some(error) = &state.analysis.error {
         body = body.child(line(error, kit).role("alert").wrap());
@@ -647,16 +655,16 @@ fn chooser(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
 
 fn picker(
     state: &State,
-    identity: (&str, &str),
+    identity: (&str, &str, &'static Icon),
     options: &[String],
     current: Option<&str>,
     choose: impl Fn(&mut State, &str) + Clone + 'static,
     kit: &Kit,
     layers: &mut Vec<El>,
 ) -> El {
-    let (id, label) = identity;
+    let (id, label, icon) = identity;
     let toggle = id.to_owned();
-    Select::new(id, options)
+    let select = Select::new(id, options)
         .label(label)
         .placeholder(label)
         .width(242.0)
@@ -673,6 +681,8 @@ fn picker(
         .on_close(|state: &mut State| state.analysis.picker = None)
         .on_choose(move |state: &mut State, value, _| choose(state, value))
         .build(kit, layers)
+        .help(label);
+    glyph_label(icon, select, kit)
 }
 
 fn dataset_picker(state: &State, kit: &Kit, layers: &mut Vec<El>) -> El {
@@ -709,7 +719,7 @@ fn dataset_picker(state: &State, kit: &Kit, layers: &mut Vec<El>) -> El {
     let options: Vec<String> = choices.iter().map(|(label, _)| label.clone()).collect();
     picker(
         state,
-        ("analysis-dataset-picker", "Choose dataset"),
+        ("analysis-dataset-picker", "Choose dataset", &icons::DATA),
         &options,
         current.as_deref(),
         move |state, label| {
@@ -729,24 +739,24 @@ fn field_picker(
     kit: &Kit,
     layers: &mut Vec<El>,
 ) -> Option<El> {
-    let (role, label) = match lens {
-        Lens::Ensemble => (FieldRole::Group, "Group field"),
-        Lens::Nexus => (FieldRole::Group, "Relationship field"),
-        Lens::Pulse => (FieldRole::Order, "Ordered field"),
-        Lens::Oracle => (FieldRole::Target, "Target field"),
+    let field = match lens {
+        Lens::Ensemble => (FieldRole::Group, "Group field", &icons::ROLES),
+        Lens::Nexus => (FieldRole::Group, "Relationship field", &icons::BRAIN),
+        Lens::Pulse => (FieldRole::Order, "Ordered field", &icons::STOPWATCH),
+        Lens::Oracle => (FieldRole::Target, "Target field", &icons::OBSERVE),
         _ => return None,
     };
-    scope_field_picker(state, role, label, profile, kit, layers)
+    scope_field_picker(state, field, profile, kit, layers)
 }
 
 fn scope_field_picker(
     state: &State,
-    role: FieldRole,
-    label: &str,
+    field: (FieldRole, &str, &'static Icon),
     profile: &DatasetRef,
     kit: &Kit,
     layers: &mut Vec<El>,
 ) -> Option<El> {
+    let (role, label, icon) = field;
     let scope = state.analysis.scope.as_ref()?;
     let (key, selected) = match role {
         FieldRole::Group => ("analysis-group-field", &scope.group_field),
@@ -762,7 +772,7 @@ fn scope_field_picker(
     options.extend(profile.fields.iter().cloned());
     Some(picker(
         state,
-        (key, label),
+        (key, label, icon),
         &options,
         selected.as_deref(),
         move |state, value| {
@@ -787,6 +797,7 @@ fn fields_picker(state: &State, profile: &DatasetRef, kit: &Kit) -> El {
         .gap(4.0)
         .child(disclosure_header(
             "analysis-fields",
+            &icons::MODELS,
             format!("Fields · {count}"),
             state.analysis.fields_open,
             |state: &mut State| state.analysis.fields_open = !state.analysis.fields_open,
@@ -834,12 +845,26 @@ fn stage_tone(status: StageStatus) -> StatusTone {
     }
 }
 
-fn stage_icon(status: StageStatus) -> &'static Icon {
+fn stage_glyph(stage: Stage) -> &'static Icon {
+    match stage {
+        Stage::Ingest => &icons::DATA,
+        Stage::Extract => &icons::MODELS,
+        Stage::Vet => &icons::SHIELD_CHECK,
+        Stage::Organize => &icons::CONNECT,
+        Stage::Analyze => &icons::OBSERVE,
+        Stage::Verify => &icons::CHECK,
+        Stage::Publish => &icons::SOURCES,
+        _ => &icons::APPS,
+    }
+}
+
+fn stage_icon(stage: Stage, status: StageStatus) -> &'static Icon {
     match status {
         StageStatus::Running => &icons::BOLT,
         StageStatus::Complete => &icons::CHECK,
         StageStatus::Failed | StageStatus::Skipped => &icons::ALERT,
-        _ => &icons::STOPWATCH,
+        StageStatus::Cancelled => &icons::CHEVRON_LEFT,
+        _ => stage_glyph(stage),
     }
 }
 
@@ -864,22 +889,29 @@ fn stage_ribbon(lens: Lens, run: Option<&AnalysisRun>, kit: &Kit) -> El {
                 stage_tone(status)
             };
             ribbon.child(
-                ui_components::status_pill(stage.label(), Some(stage_icon(status)), tone, kit)
-                    .key(format!("analysis-stage-{}", stage.id()))
-                    .label(caption.clone())
-                    .help(caption),
+                ui_components::status_pill(
+                    stage.label(),
+                    Some(stage_icon(stage, status)),
+                    tone,
+                    kit,
+                )
+                .key(format!("analysis-stage-{}", stage.id()))
+                .label(caption.clone())
+                .help(caption),
             )
         },
     )
 }
 
-fn run_tone(status: RunStatus) -> StatusTone {
-    match status {
-        RunStatus::Queued | RunStatus::Running => StatusTone::Accent,
-        RunStatus::Completed => StatusTone::Ok,
-        RunStatus::Failed => StatusTone::Err,
-        _ => StatusTone::Neutral,
-    }
+fn run_status(status: RunStatus, kit: &Kit) -> El {
+    let (icon, tone) = match status {
+        RunStatus::Queued => (&icons::STOPWATCH, StatusTone::Accent),
+        RunStatus::Running => (&icons::BOLT, StatusTone::Accent),
+        RunStatus::Completed => (&icons::CHECK, StatusTone::Ok),
+        RunStatus::Failed => (&icons::ALERT, StatusTone::Err),
+        _ => (&icons::CHEVRON_LEFT, StatusTone::Neutral),
+    };
+    ui_components::status_pill(status.label(), Some(icon), tone, kit)
 }
 
 fn run_commands(
@@ -905,9 +937,8 @@ fn run_commands(
     let mut panel = rune::col().key("analysis-run-actions").w_full().gap(6.0);
     if let Some(reason) = missing {
         panel = panel.child(
-            quiet(reason, kit)
-                .key("analysis-prerequisite")
-                .role("status"),
+            ui_components::status_pill(reason, Some(&icons::ALERT), StatusTone::Warn, kit)
+                .key("analysis-prerequisite"),
         );
     }
     if let Some(active) = state
@@ -922,12 +953,7 @@ fn run_commands(
                 .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .child(ui_components::status_pill(
-                    active.status.label(),
-                    Some(&icons::BOLT),
-                    StatusTone::Accent,
-                    kit,
-                ))
+                .child(run_status(active.status, kit))
                 .child(
                     ActionButton::new("View job")
                         .key("analysis-view-job")
@@ -938,6 +964,7 @@ fn run_commands(
                 .child(
                     ActionButton::new("Cancel analysis")
                         .key("analysis-cancel-run")
+                        .icon(&icons::CHEVRON_LEFT)
                         .disabled(
                             state.analysis.submitting || !state.analysis_can_cancel(active.status),
                         )
@@ -955,32 +982,34 @@ fn run_commands(
         } else {
             format!("{} selected fields", scope.fields.len())
         };
-        let mut detail = rune::col().key("analysis-full-confirmation").role("group").label("Confirm full analysis").w_full().gap(6.0)
-            .child(heading("Run full analysis?", kit))
-            .child(quiet(format!("Revision {} · {fields}. Unsupported analyses report why they were skipped.", scope.revision), kit).wrap());
+        let mut detail = rune::col()
+            .key("analysis-full-confirmation")
+            .role("group")
+            .label("Confirm full analysis")
+            .w_full()
+            .gap(6.0)
+            .child(glyph_label(
+                &icons::APPS,
+                heading("Run full analysis?", kit),
+                kit,
+            ));
+        let mut source = format!("Revision {} · {fields}", scope.revision);
         if let Load::Ready(profile) = &state.analysis.profile {
             let mut choices = rune::row().w_full().min_w(0.0).gap(6.0).flex_wrap();
-            for (role, label) in [
-                (FieldRole::Group, "Group field"),
-                (FieldRole::Order, "Ordered field"),
-                (FieldRole::Target, "Target field"),
+            for field in [
+                (FieldRole::Group, "Group field", &icons::ROLES),
+                (FieldRole::Order, "Ordered field", &icons::STOPWATCH),
+                (FieldRole::Target, "Target field", &icons::OBSERVE),
             ] {
-                choices =
-                    choices.children(scope_field_picker(state, role, label, profile, kit, layers));
+                choices = choices.children(scope_field_picker(state, field, profile, kit, layers));
+            }
+            if let Some(count) = profile.row_count {
+                source.push_str(&format!(" · {count} source records"));
             }
             detail = detail.child(choices);
-            if let Some(count) = profile.row_count {
-                detail = detail.child(
-                    quiet(
-                        format!(
-                            "{count} source records. Results include actual coverage and limits."
-                        ),
-                        kit,
-                    )
-                    .wrap(),
-                );
-            }
         }
+        detail = detail.child(glyph_label(&icons::DATA, quiet(source, kit).wrap(), kit));
+        detail = detail.child(quiet("Skipped stages include a reason.", kit).wrap());
         return panel.child(
             detail.child(
                 rune::row()
@@ -998,29 +1027,36 @@ fn run_commands(
                     .child(
                         ActionButton::new("Cancel")
                             .key("analysis-full-cancel")
+                            .icon(&icons::CHEVRON_LEFT)
                             .on_press(|state: &mut State| state.analysis.confirmation = false)
                             .build(kit, preferences, None),
                     ),
             ),
         );
     }
+    let stage_help = format!(
+        "{} · Includes required earlier stages for this revision",
+        stage.label()
+    );
     let mut actions = rune::row()
         .gap(6.0)
         .center_y()
         .flex_wrap()
         .child(
-            ActionButton::new("Run this stage")
+            ActionButton::new("Run stage")
                 .key("analysis-run-stage")
-                .icon(&icons::BOLT)
+                .icon(identity(lens).0)
                 .finish(MetalFinish::GoldCta)
                 .disabled(!ready || busy || missing.is_some())
                 .on_press(move |state: &mut State| state.submit_analysis_run(RunMode::Stage(stage)))
-                .build(kit, preferences, None),
+                .build(kit, preferences, None)
+                .description(stage_help.clone())
+                .help(stage_help),
         )
         .child(
             ActionButton::new("Continue pipeline")
                 .key("analysis-run-continue")
-                .icon(&icons::CHEVRON_RIGHT)
+                .icon(&icons::ROUTE)
                 .disabled(!ready || busy)
                 .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Continue))
                 .build(kit, preferences, None),
@@ -1028,6 +1064,7 @@ fn run_commands(
         .child(
             ActionButton::new("Run full analysis")
                 .key("analysis-run-full")
+                .icon(&icons::APPS)
                 .disabled(!ready || busy)
                 .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Full))
                 .build(kit, preferences, None),
@@ -1071,30 +1108,32 @@ fn lens_page(
         .w_full()
         .min_w(0.0)
         .gap(10.0)
-        .child(app_header(lens.label(), preferences, kit))
+        .child(app_header(
+            lens.label(),
+            icon,
+            Some(purpose),
+            preferences,
+            kit,
+        ))
         .child(stage_ribbon(lens, run, kit));
-    let mut form = rune::col()
-        .gap(8.0)
-        .w_full()
-        .min_w(0.0)
-        .child(glyph_label(icon, purpose, kit))
-        .child(
-            rune::row()
-                .gap(7.0)
-                .center_y()
-                .flex_wrap()
-                .child(dataset_picker(state, kit, layers))
-                .child(import_button(
-                    state,
-                    "analysis-app-import",
-                    preferences,
-                    kit,
-                )),
-        );
+    let mut form = rune::col().gap(8.0).w_full().min_w(0.0).child(
+        rune::row()
+            .gap(7.0)
+            .center_y()
+            .flex_wrap()
+            .child(dataset_picker(state, kit, layers))
+            .child(import_button(
+                state,
+                "analysis-app-import",
+                preferences,
+                kit,
+            )),
+    );
     match &state.analysis.profile {
         Load::Ready(profile) => {
             form = form
-                .child(
+                .child(glyph_label(
+                    source_kind(&profile.key).0,
                     quiet(
                         format!(
                             "{} · Revision {}",
@@ -1104,7 +1143,8 @@ fn lens_page(
                         kit,
                     )
                     .wrap(),
-                )
+                    kit,
+                ))
                 .children(if state.analysis.confirmation {
                     None
                 } else {
@@ -1112,7 +1152,13 @@ fn lens_page(
                 })
                 .child(fields_picker(state, profile, kit));
         }
-        Load::Loading => form = form.child(quiet("Loading dataset…", kit).role("status")),
+        Load::Loading => {
+            form = form.child(glyph_label(
+                &icons::STOPWATCH,
+                quiet("Loading dataset…", kit).role("status"),
+                kit,
+            ))
+        }
         Load::Failed(error) => {
             form = form.child(status_retry(
                 "analysis-profile-error",
@@ -1123,24 +1169,24 @@ fn lens_page(
                 kit,
             ))
         }
-        _ if state.analysis.scope.is_none() => {
-            form = form.child(quiet("Choose a dataset to begin.", kit))
-        }
         _ => {}
     }
     if let Some(error) = &state.analysis.error {
-        form = form.child(line(error, kit).key("analysis-error").role("alert").wrap());
+        form = form.child(glyph_label(
+            &icons::ALERT,
+            line(error, kit).key("analysis-error").role("alert").wrap(),
+            kit,
+        ));
     }
     if state.analysis.job_reading && run.is_none() {
-        form = form.child(quiet("Checking previous analysis…", kit).role("status"));
+        form = form.child(glyph_label(
+            &icons::STOPWATCH,
+            quiet("Checking previous analysis…", kit).role("status"),
+            kit,
+        ));
     }
     if state.analysis.scope.is_some() {
-        form = form
-            .child(quiet(
-                "Stage runs include required earlier work for this revision.",
-                kit,
-            ))
-            .child(run_commands(state, lens, run, preferences, kit, layers));
+        form = form.child(run_commands(state, lens, run, preferences, kit, layers));
     }
     body = body.child(panel(form, preferences));
     if let Some(run) = run {
@@ -1166,13 +1212,12 @@ pub(crate) fn run_panel(run: &AnalysisRun, preferences: ViewPreferences, kit: &K
                 .gap(6.0)
                 .center_y()
                 .flex_wrap()
-                .child(heading("Stage receipts", kit).role("heading"))
-                .child(ui_components::status_pill(
-                    run.status.label(),
-                    None,
-                    run_tone(run.status),
+                .child(glyph_label(
+                    &icons::ROUTE,
+                    heading("Stage receipts", kit).role("heading"),
                     kit,
-                )),
+                ))
+                .child(run_status(run.status, kit)),
         );
     for receipt in &run.receipts {
         let rows = if let Some(total) = receipt.rows_total {
@@ -1196,7 +1241,7 @@ pub(crate) fn run_panel(run: &AnalysisRun, preferences: ViewPreferences, kit: &K
                         .child(
                             ui_components::status_pill(
                                 receipt.stage.label(),
-                                Some(stage_icon(receipt.status)),
+                                Some(stage_icon(receipt.stage, receipt.status)),
                                 stage_tone(receipt.status),
                                 kit,
                             )
@@ -1220,20 +1265,21 @@ pub(crate) fn run_panel(run: &AnalysisRun, preferences: ViewPreferences, kit: &K
     panel(body, preferences)
 }
 
-fn verification_tone(verification: Verification) -> StatusTone {
+fn verification_signal(verification: Verification) -> (&'static Icon, StatusTone) {
     match verification {
-        Verification::Verified => StatusTone::Ok,
-        Verification::Observed => StatusTone::Info,
-        Verification::Estimated | Verification::Inferred | Verification::Unsupported => {
-            StatusTone::Warn
-        }
-        Verification::Rejected => StatusTone::Err,
-        _ => StatusTone::Neutral,
+        Verification::Verified => (&icons::CHECK, StatusTone::Ok),
+        Verification::Observed => (&icons::OBSERVE, StatusTone::Info),
+        Verification::Estimated => (&icons::MODELS, StatusTone::Warn),
+        Verification::Inferred => (&icons::CONNECT, StatusTone::Warn),
+        Verification::Unsupported => (&icons::ALERT, StatusTone::Warn),
+        Verification::Rejected => (&icons::ALERT, StatusTone::Err),
+        _ => (&icons::SHIELD_CHECK, StatusTone::Neutral),
     }
 }
 
 fn disclosure_header(
     id: &str,
+    glyph: &'static Icon,
     title: String,
     expanded: bool,
     toggle: impl Fn(&mut State) + Clone + 'static,
@@ -1266,6 +1312,11 @@ fn disclosure_header(
             )
             .color(kit.c.text_muted)
             .a11y_hidden(),
+        )
+        .child(
+            rune::icon(glyph, 14.0)
+                .color(StatusTone::Accent.fg())
+                .a11y_hidden(),
         )
         .child(
             rune::text(title)
@@ -1304,30 +1355,39 @@ fn findings_view(
         Verification::Unsupported,
         Verification::Rejected,
     ];
-    let options: Vec<String> = std::iter::once("All verification states".to_owned())
+    let options: Vec<String> = std::iter::once("All states".to_owned())
         .chain(FILTERS.iter().map(|status| status.label().to_owned()))
         .collect();
-    let current = state.analysis.verification_filter.map(Verification::label);
-    let lens_options: Vec<String> = std::iter::once("All analysis apps".to_owned())
+    let verification = state.analysis.verification_filter;
+    let verification_icon =
+        verification.map_or(&icons::SHIELD_CHECK, |status| verification_signal(status).0);
+    let lens_filter = state.analysis.lens_filter;
+    let lens_icon = lens_filter.map_or(&icons::APPS, |lens| identity(lens).0);
+    let lens_options: Vec<String> = std::iter::once("All apps".to_owned())
         .chain(Lens::ALL.into_iter().map(|lens| lens.label().to_owned()))
         .collect();
     let mut findings = rune::col()
-        .key("analysis-findings")
+        .key("analysis-findings-panel")
         .w_full()
         .min_w(0.0)
         .gap(7.0)
         .child(
             rune::row()
+                .key("analysis-findings")
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
-                .child(heading("Findings", kit).role("heading"))
+                .child(glyph_label(
+                    &icons::SOURCES,
+                    heading("Findings", kit).role("heading"),
+                    kit,
+                ))
                 .children((!run.findings.is_empty()).then(|| {
                     picker(
                         state,
-                        ("analysis-finding-filter", "Verification filter"),
+                        ("analysis-finding-filter", "Verification", verification_icon),
                         &options,
-                        current,
+                        verification.map(Verification::label),
                         |state, label| {
                             state.analysis.verification_filter =
                                 FILTERS.into_iter().find(|status| status.label() == label);
@@ -1342,9 +1402,9 @@ fn findings_view(
                     .then(|| {
                         picker(
                             state,
-                            ("analysis-lens-filter", "Filter by app"),
+                            ("analysis-lens-filter", "Filter by app", lens_icon),
                             &lens_options,
-                            state.analysis.lens_filter.map(Lens::label),
+                            lens_filter.map(Lens::label),
                             |state, label| {
                                 state.analysis.lens_filter =
                                     Lens::ALL.into_iter().find(|lens| lens.label() == label);
@@ -1381,11 +1441,11 @@ fn findings_view(
     }
     if shown == 0 {
         let empty = if !run.findings.is_empty() {
-            "No findings match this verification filter."
+            "No matching findings"
         } else if analysis::active(run) {
-            "Findings will appear as stages report results."
+            "Awaiting findings…"
         } else {
-            "No findings were recorded. Check the stage receipts for qualifications and limits."
+            "No findings · See stage receipts"
         };
         findings = findings.child(quiet(empty, kit).key("analysis-no-findings").wrap());
     }
@@ -1407,6 +1467,10 @@ fn finding_row(
         || finding.title.clone(),
         |lens| format!("{} · {}", lens.label(), finding.title),
     );
+    let glyph = finding
+        .lens
+        .map_or_else(|| stage_glyph(finding.stage), |lens| identity(lens).0);
+    let (verification_icon, tone) = verification_signal(finding.verification);
     let mut item = rune::col()
         .w_full()
         .min_w(0.0)
@@ -1422,6 +1486,7 @@ fn finding_row(
                 .child(
                     disclosure_header(
                         &id,
+                        glyph,
                         title,
                         expanded,
                         move |state: &mut State| {
@@ -1435,8 +1500,8 @@ fn finding_row(
                 )
                 .child(ui_components::status_pill(
                     finding.verification.label(),
-                    None,
-                    verification_tone(finding.verification),
+                    Some(verification_icon),
+                    tone,
                     kit,
                 )),
         );
@@ -1454,7 +1519,8 @@ fn finding_row(
         } else {
             rune::Transition::opacity()
         })
-        .child(
+        .child(glyph_label(
+            stage_glyph(finding.stage),
             quiet(
                 format!(
                     "{} · {} · Revision {}",
@@ -1465,18 +1531,19 @@ fn finding_row(
                 kit,
             )
             .wrap(),
-        );
+            kit,
+        ));
     if let Some(count) = finding.denominator {
         details = details.child(quiet(format!("{count} records in scope"), kit));
     }
     for reason in &finding.limitations {
-        details = details.child(quiet(reason, kit).wrap());
+        details = details.child(glyph_label(&icons::ALERT, quiet(reason, kit).wrap(), kit));
     }
     if let Some(data) = &finding.data {
         details = details.child(match data {
             FindingData::Table { columns, rows } => value_table(columns, rows, compact, kit),
             FindingData::Graph { nodes, edges } => graph(nodes, edges, kit),
-            _ => quiet("This result format is unavailable in this client.", kit),
+            _ => quiet("Result format unavailable", kit),
         });
     }
     for (row_index, row_id) in finding.evidence.iter().enumerate() {
@@ -1502,16 +1569,31 @@ fn finding_row(
                     .map(|value| value.clone().unwrap_or_else(|| "Missing".to_owned()))
                     .collect();
                 evidence = evidence
-                    .child(heading(format!("Source row {}", row.id), kit).key(format!("{key}-row")))
+                    .child(glyph_label(
+                        &icons::SOURCES,
+                        heading(format!("Source row {}", row.id), kit)
+                            .key(format!("{key}-row"))
+                            .wrap(),
+                        kit,
+                    ))
                     .child(value_table(&fields, &[values], true, kit));
             }
             Some(Load::Loading) => {
-                evidence = evidence
-                    .child(quiet(format!("Loading source row {row_id}…"), kit).role("status"))
+                evidence = evidence.child(glyph_label(
+                    &icons::STOPWATCH,
+                    quiet(format!("Loading row {row_id}…"), kit)
+                        .role("status")
+                        .wrap(),
+                    kit,
+                ));
             }
             previous => {
                 if let Some(Load::Failed(error)) = previous {
-                    evidence = evidence.child(line(error, kit).role("alert").wrap());
+                    evidence = evidence.child(glyph_label(
+                        &icons::ALERT,
+                        line(error, kit).role("alert").wrap(),
+                        kit,
+                    ));
                 }
                 evidence = evidence.child(
                     ActionButton::new(format!(
@@ -1523,7 +1605,11 @@ fn finding_row(
                         }
                     ))
                     .key(key)
-                    .icon(&icons::SOURCES)
+                    .icon(if previous.is_some() {
+                        &icons::REFRESH
+                    } else {
+                        &icons::SOURCES
+                    })
                     .on_press(move |state: &mut State| state.read_analysis_evidence(read.clone()))
                     .build(kit, preferences, None),
                 );
@@ -1605,11 +1691,11 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], kit: &Kit) -> El {
         .min_w(0.0)
         .gap(5.0);
     for edge in edges {
-        let (label, tone) = match edge.kind {
-            GraphEdgeKind::Recorded => ("Recorded", StatusTone::Accent),
-            GraphEdgeKind::SharedAttribute => ("Shared attribute", StatusTone::Info),
-            GraphEdgeKind::Candidate => ("Candidate", StatusTone::Warn),
-            _ => ("Relationship", StatusTone::Neutral),
+        let (icon, label, tone) = match edge.kind {
+            GraphEdgeKind::Recorded => (&icons::CONNECT, "Recorded", StatusTone::Accent),
+            GraphEdgeKind::SharedAttribute => (&icons::ROLES, "Shared attribute", StatusTone::Info),
+            GraphEdgeKind::Candidate => (&icons::OBSERVE, "Candidate", StatusTone::Warn),
+            _ => (&icons::BRAIN, "Relationship", StatusTone::Neutral),
         };
         let from = node_name(&edge.from);
         let to = node_name(&edge.to);
@@ -1634,11 +1720,11 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], kit: &Kit) -> El {
                     connector
                 })
                 .child(quiet(to, kit).wrap())
-                .child(ui_components::status_pill(label, None, tone, kit)),
+                .child(ui_components::status_pill(label, Some(icon), tone, kit)),
         );
     }
     if edges.is_empty() {
-        graph = graph.child(quiet("No eligible relationships in this scope.", kit));
+        graph = graph.child(quiet("No relationships in scope", kit));
     }
     graph
 }

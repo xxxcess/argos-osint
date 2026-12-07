@@ -581,10 +581,10 @@ async fn bbk_turns_page(
     let mut output = run(
         tx,
         tx.query(format!(
-            "{BBK_TURN_SELECT} FROM bbk_turn WHERE session=$session AND turn>$after
+            "{BBK_TURN_SELECT} FROM bbk_turn WHERE session=$session_key AND turn>$after
              AND turn<=$last ORDER BY turn ASC LIMIT $limit"
         ))
-        .bind(("session", session.to_owned()))
+        .bind(("session_key", session.to_owned()))
         .bind(("after", numeric_bound(after)))
         .bind(("last", max_turn))
         .bind(("limit", limit)),

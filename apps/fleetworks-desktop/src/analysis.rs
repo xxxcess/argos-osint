@@ -88,6 +88,7 @@ pub(crate) struct AnalysisState {
     profile_key: Option<DatasetKey>,
     import_request: Option<RequestTask>,
     command_request: Option<RequestTask>,
+    retry_run: Option<AnalysisRequest>,
     status_request: Option<RequestTask>,
     evidence_requests: HashMap<String, RequestTask>,
     profile_generation: u64,
@@ -123,6 +124,7 @@ impl AnalysisState {
 
     pub(crate) fn close_apps(&mut self) {
         self.app = None;
+        self.retry_run = None;
         self.stage();
     }
 
@@ -132,6 +134,7 @@ impl AnalysisState {
             .as_ref()
             .is_none_or(|scope| scope.dataset != profile.key || scope.revision != profile.revision)
         {
+            self.retry_run = None;
             self.scope = Some(AnalysisScope::new(
                 profile.key.clone(),
                 profile.revision.clone(),
@@ -243,10 +246,11 @@ impl State {
         }
         let services = self.services.as_ref()?;
         let ui = services.ui.get().cloned()?;
+        let context = self.registration.context.clone()?;
         let client = self
             .client
             .as_ref()?
-            .with_registered_context(self.registration.context.as_ref()?)
+            .with_registered_context(&context)
             .ok()?;
         let epoch = self.connection.epoch;
         let origin = self.origin_revision();
@@ -254,7 +258,14 @@ impl State {
         let task = services.runtime.spawn(async move {
             let result = call.await;
             ui.update(move |state, _| {
-                if state.connection.epoch == epoch && state.origin_revision() == origin {
+                if state.connection.epoch == epoch
+                    && state.origin_revision() == origin
+                    && state
+                        .registration
+                        .context
+                        .as_ref()
+                        .is_some_and(|current| current.same_request_context(&context))
+                {
                     apply(state, result);
                 }
             });
@@ -458,6 +469,7 @@ impl State {
             .as_ref()
             .is_some_and(|scope| scope.dataset != key)
         {
+            self.analysis.retry_run = None;
             self.analysis.scope = None;
         }
         self.analysis.profile_key = Some(key.clone());
@@ -505,7 +517,11 @@ impl State {
         }
         self.navigate_destination(Page::Apps, tx);
         self.bbk_back_to_list();
-        self.analysis.app = Some(lens.map_or(AppPage::Choose, AppPage::Lens));
+        let app = Some(lens.map_or(AppPage::Choose, AppPage::Lens));
+        if self.analysis.app != app {
+            self.analysis.retry_run = None;
+        }
+        self.analysis.app = app;
         self.analysis.stage();
         if !matches!(self.analysis.datasets, Load::Ready(_)) {
             self.refresh_analysis_catalog();
@@ -525,6 +541,7 @@ impl State {
         };
         if *slot != field {
             *slot = field;
+            self.analysis.retry_run = None;
             self.load_latest_analysis();
         }
         self.analysis.picker = None;
@@ -537,13 +554,17 @@ impl State {
             return;
         };
         if scope.fields.is_empty() {
+            if profile.fields.len() <= 1 {
+                return;
+            }
             scope.fields.clone_from(&profile.fields);
         }
         if let Some(index) = scope.fields.iter().position(|name| name == &field) {
             // The wire contract uses an empty selection for all fields.
-            if scope.fields.len() > 1 {
-                scope.fields.remove(index);
+            if scope.fields.len() == 1 {
+                return;
             }
+            scope.fields.remove(index);
         } else {
             scope.fields.push(field);
             scope
@@ -553,6 +574,7 @@ impl State {
                 scope.fields.clear();
             }
         }
+        self.analysis.retry_run = None;
         self.analysis.confirmation = false;
         self.load_latest_analysis();
     }
@@ -601,6 +623,7 @@ impl State {
     pub(crate) fn submit_analysis_run(&mut self, mode: RunMode) {
         if !self.analysis_can_run()
             || self.analysis.submitting
+            || self.analysis.job_reading
             || self.analysis.run.as_ref().is_some_and(active)
         {
             return;
@@ -615,42 +638,62 @@ impl State {
         if matches!(mode, RunMode::Stage(_)) && prerequisite(lens, &scope).is_some() {
             return;
         }
+        if self.analysis.retry_run.as_ref().is_some_and(|request| {
+            !matches!(request, AnalysisRequest::Run {
+                scope: previous_scope,
+                lens: previous_lens,
+                mode: previous_mode,
+                ..
+            } if *previous_scope == scope && *previous_lens == lens && *previous_mode == mode)
+        }) {
+            self.analysis.retry_run = None;
+        }
         if mode == RunMode::Full && !self.analysis.confirmation {
             self.analysis.confirmation = true;
             self.reveal_control("analysis-full-confirmation");
             return;
         }
-        if self.analysis.job_reading {
-            return;
-        }
         self.analysis.confirmation = false;
-        let request_id = match crate::platform::request_id() {
-            Ok(id) => id,
-            Err(error) => {
-                self.analysis.error = Some(error.to_string());
-                return;
+        let request = match &self.analysis.retry_run {
+            Some(request) => request.clone(),
+            None => {
+                let request_id = match crate::platform::request_id() {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.analysis.error = Some(error.to_string());
+                        return;
+                    }
+                };
+                AnalysisRequest::Run {
+                    scope,
+                    lens,
+                    mode,
+                    request_id,
+                }
             }
         };
+        // The companion may have admitted the job before its reply was lost.
+        self.analysis.retry_run = Some(request.clone());
         self.analysis.run_generation = self.analysis.run_generation.wrapping_add(1);
         self.analysis.status_request = None;
         self.analysis.job_reading = false;
         self.analysis.submitting = true;
         self.analysis.error = None;
-        self.analysis.command_request = self.analysis_request(
-            AnalysisRequest::Run {
-                scope,
-                lens,
-                mode,
-                request_id,
-            },
-            State::receive_analysis_command,
-        );
+        self.analysis.command_request =
+            self.analysis_request(request, State::receive_analysis_submission);
         if self.analysis.command_request.is_none() {
             self.analysis.submitting = false;
             if !self.fixture {
                 self.analysis.error = Some("Could not start analysis".to_owned());
             }
         }
+    }
+
+    fn receive_analysis_submission(state: &mut State, result: Result<AnalysisResponse, String>) {
+        if matches!(&result, Ok(AnalysisResponse::Run(_))) {
+            state.analysis.retry_run = None;
+        }
+        Self::receive_analysis_command(state, result);
     }
 
     fn receive_analysis_command(state: &mut State, result: Result<AnalysisResponse, String>) {
@@ -829,12 +872,15 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use fleetworks_contracts::analysis::AnalysisRequest;
+    use fleetworks_contracts::analysis::AnalysisResponse;
     use fleetworks_contracts::analysis::DatasetKey;
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::Stage;
 
     use crate::app::State;
+
+    use super::FieldRole;
 
     fn runtime(scene: &str, size: (f32, f32)) -> rune::Runtime<State> {
         let mut state = crate::tests::registered_fixture();
@@ -915,6 +961,30 @@ mod tests {
             &runtime.state.analysis.last_request,
             Some(AnalysisRequest::Run { scope: sent, lens: Lens::Spectrum, mode: RunMode::Full, .. }) if sent == &scope
         ));
+    }
+
+    #[test]
+    fn lost_submission_reply_reuses_the_request_until_success_or_scope_change() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_analysis_fixture("spectrum"));
+        let mode = RunMode::Stage(Stage::Extract);
+        state.submit_analysis_run(mode);
+        let first = state.analysis.last_request.clone();
+        assert!(matches!(first, Some(AnalysisRequest::Run { .. })));
+        State::receive_analysis_submission(&mut state, Err("Reply was lost".to_owned()));
+
+        state.submit_analysis_run(mode);
+        assert_eq!(state.analysis.last_request, first);
+        let completed = state.analysis.run.clone().expect("completed fixture job");
+        State::receive_analysis_submission(&mut state, Ok(AnalysisResponse::Run(completed)));
+        state.submit_analysis_run(mode);
+        let next = state.analysis.last_request.clone();
+        assert_ne!(next, first);
+
+        state.set_analysis_role(FieldRole::Group, None);
+        state.set_analysis_role(FieldRole::Group, Some("Region".to_owned()));
+        state.submit_analysis_run(mode);
+        assert_ne!(state.analysis.last_request, next);
     }
 
     #[test]

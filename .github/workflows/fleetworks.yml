@@ -1,7 +1,9 @@
 name: Fleetworks
 run-name: >-
   ${{ github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
-    format('Fleetworks second pass #{0}', inputs.pr) || github.event.pull_request.title ||
+    format('Fleetworks second pass #{0}', inputs.pr) ||
+    github.event_name == 'workflow_dispatch' && inputs.components == 'macos' && inputs.pr &&
+    format('Fleetworks early Mac preview #{0}', inputs.pr) || github.event.pull_request.title ||
     github.event.head_commit.message || 'Fleetworks' }}
 
 # Nightly PRs start selected Mac packages alongside the Linux first pass.
@@ -21,7 +23,7 @@ on:
         options: [standard, second]
         default: standard
       pr:
-        description: Open pull request number for second pass or early Mac packages
+        description: Open pull request number for second pass, early Mac packages, or review labels
         type: string
       mode:
         description: Run every hosted check or compare an exact base
@@ -35,10 +37,14 @@ on:
         description: Expected checked-out commit for an exact dispatch
         type: string
       components:
-        description: Standard dispatch component selection (macos starts early Mac package verification)
+        description: Standard dispatch component selection
         type: choice
-        options: [auto, native, backend, intel-web, all, macos]
+        options: [auto, native, backend, intel-web, all, macos, review-labels]
         default: auto
+      review_labels_dry_run:
+        description: Show eligible native review packages without updating labels
+        type: boolean
+        default: false
       image_builder:
         description: Use the repository CI provider, or override image builds for this exact-head dispatch
         type: choice
@@ -63,7 +69,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
+  group: fleetworks-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref != 'refs/heads/nightly' && 'stable' || github.event.pull_request.number || github.ref }}-${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && format('inbox-qa-{0}', inputs.inbox_qa_evaluation) || inputs.depot_linux_native_pilot && 'depot-linux-native-pilot' || (inputs.stage == 'standard' && inputs.components == 'macos' && format('macos-preview-{0}', inputs.pr || inputs.head)) || (inputs.stage == 'standard' && inputs.components == 'review-labels' && format('review-labels-{0}', inputs.pr)) || (inputs.stage == 'standard' && inputs.components == 'intel-web' && 'intel-web') || inputs.stage || 'standard' }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
@@ -76,6 +82,25 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  review_labels:
+    name: Check current native review labels
+    if: >-
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'workflow_dispatch' && inputs.stage == 'standard' &&
+        inputs.components == 'review-labels' && !inputs.depot_linux_native_pilot &&
+        (inputs.inbox_qa_evaluation == '' || inputs.inbox_qa_evaluation == 'none'))
+    uses: ./.github/workflows/fleetworks-review-labels.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ github.event_name == 'pull_request' && format('{0}', github.event.pull_request.number) || inputs.pr }}
+      head: ${{ github.event.pull_request.head.sha || inputs.head }}
+      advisory: ${{ github.event_name == 'pull_request' }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.review_labels_dry_run }}
+
   inbox_qa_evaluation:
     name: Compare Inbox reply candidates
     if: github.event_name == 'workflow_dispatch' && inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'
@@ -106,12 +131,15 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.source.outputs.head }}
+      review_pr: ${{ inputs.pr || steps.review_pr.outputs.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           lfs: false
-      - name: Pin the candidate independently of the Linux first pass
+      - name: >-
+          ${{ inputs.pr && format('Pin nightly PR #{0} at {1} for early Mac review', inputs.pr, inputs.head)
+            || 'Pin the candidate independently of the Linux first pass' }}
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -128,6 +156,18 @@ jobs:
             exit 1
           fi
           python3 .github/scripts/fleetworks_ci.py macos-preview --output "$GITHUB_OUTPUT"
+      - name: Find the open nightly PR for a branch preview
+        if: inputs.pr == ''
+        id: review_pr
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          number="$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open \
+            -f base=nightly -f head="$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')"
+          printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
 
   macos_preview:
     name: Early Mac package / ${{ matrix.target }}
@@ -141,15 +181,20 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
     uses: ./.github/workflows/fleetworks-native.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       expected-head: ${{ needs.macos_preview_scope.outputs.head }}
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       inbox-qa: true
+      review-pr: ${{ needs.macos_preview_scope.outputs.review_pr }}
 
   scope:
     name: Select verification scopes
-    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
+    if: ${{ !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -158,6 +203,12 @@ jobs:
       pull-requests: read
     outputs:
       head: ${{ steps.release.outputs.head }}
+      review_pr: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'nightly' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          format('{0}', github.event.pull_request.number) ||
+          github.event_name == 'workflow_dispatch' && inputs.stage == 'second' &&
+          steps.promotion.outputs.base_ref == 'nightly' && inputs.pr || '' }}
       promotion_base: ${{ steps.promotion.outputs.base }}
       promotion_base_ref: ${{ steps.promotion.outputs.base_ref }}
       first_run_id: ${{ steps.promotion.outputs.first_run_id }}
@@ -578,10 +629,15 @@ jobs:
       needs.scope.outputs.core_native_linux == 'true' || needs.scope.outputs.server == 'true' ||
       needs.scope.outputs.storage == 'true' || needs.scope.outputs.bert == 'true'
     uses: ./.github/workflows/gsd-nightly-core.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       review-runner: ${{ needs.scope.outputs.review_runner }}
       review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
       full: ${{ needs.scope.outputs.full == 'true' }}
       publish: ${{ needs.scope.outputs.publish == 'true' }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
@@ -604,10 +660,15 @@ jobs:
         ((needs.scope.outputs.desktop_linux == 'true' && needs.scope.outputs.core_native_linux != 'true') ||
          needs.scope.outputs.web == 'true') }}
     uses: ./.github/workflows/gsd-nightly-ui.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       review-runner: ${{ needs.scope.outputs.review_runner }}
       review-base: ${{ needs.scope.outputs.review_base }}
       head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
       full: ${{ needs.scope.outputs.full == 'true' }}
       publish: ${{ needs.scope.outputs.publish == 'true' }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
@@ -632,8 +693,13 @@ jobs:
       fail-fast: false
       matrix: *macos_matrix
     uses: ./.github/workflows/fleetworks-native.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       expected-head: ${{ needs.scope.outputs.head }}
+      review-pr: ${{ needs.scope.outputs.review_pr }}
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       release-version: ${{ needs.scope.outputs.publish == 'true' && needs.scope.outputs.release_version || '' }}
@@ -861,7 +927,7 @@ jobs:
   source_checks:
     name: ${{ inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none' && 'Regular source checks' || inputs.stage == 'second' && 'Fleetworks second pass source checks' || github.event_name == 'workflow_dispatch' && 'Fleetworks manual source checks' || 'Fleetworks source checks' }}
     needs: [scope, gsd_core, gsd_ui, images_buildx, images_depot, native_embedded_image, inbox_qa_embedded_linux]
-    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && inputs.components == 'macos') || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
+    if: always() && !(github.event_name == 'workflow_dispatch' && ((inputs.stage == 'standard' && contains(fromJSON('["macos","review-labels"]'), inputs.components)) || inputs.depot_linux_native_pilot || (inputs.inbox_qa_evaluation && inputs.inbox_qa_evaluation != 'none')))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

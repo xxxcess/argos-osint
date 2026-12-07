@@ -34,6 +34,9 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      review-pr:
+        type: string
+        default: ''
     secrets:
       depot-review-ci-token:
         required: false
@@ -62,17 +65,26 @@ jobs:
           - target: aarch64-apple-darwin
             runner: macos-15
     uses: ./.github/workflows/fleetworks-native.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       expected-head: ${{ inputs.head }}
       target: ${{ matrix.target }}
       runner: ${{ matrix.runner }}
       release-version: ${{ inputs.release-version }}
       inbox-qa: ${{ inputs.inbox-qa }}
+      review-pr: ${{ inputs.review-pr }}
 
   desktop_linux:
     name: Linux app / x86_64-unknown-linux-gnu
     if: inputs.linux-native
     uses: ./.github/workflows/fleetworks-native-linux-route.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       expected-head: ${{ inputs.head }}
       provider: ${{ inputs.review-runner }}
@@ -81,6 +93,7 @@ jobs:
       profile: ${{ inputs.publish && 'release' || 'debug' }}
       release-version: ${{ inputs.release-version }}
       inbox-qa: ${{ inputs.inbox-qa }}
+      review-pr: ${{ inputs.review-pr }}
     secrets:
       depot-ci-token: ${{ inputs.review-runner == 'depot' && secrets.depot-review-ci-token || '' }}
 

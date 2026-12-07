@@ -19,6 +19,9 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      review-pr:
+        type: string
+        default: ''
     outputs:
       artifact-id:
         value: ${{ jobs.package.outputs.artifact-id }}
@@ -29,7 +32,7 @@ on:
       evidence-url:
         value: ${{ jobs.package.outputs.evidence-url }}
 
-# No signing, publication, PR-comment or package-write credentials are available.
+# Build jobs have read-only credentials.
 # Native build/fixture jobs never install Docker, Node or backend engines.
 permissions:
   contents: read
@@ -468,6 +471,19 @@ jobs:
           path: ${{ runner.temp }}/fleetworks-native-evidence/
           if-no-files-found: ignore
           retention-days: 14
+
+  review_labels:
+    name: Synchronize this Mac review package
+    needs: package
+    if: ${{ !cancelled() && inputs.review-pr != '' && inputs.release-version == '' }}
+    uses: ./.github/workflows/fleetworks-review-labels.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ inputs.review-pr }}
+      head: ${{ inputs.expected-head }}
 
   verify:
     name: Verify exact downloaded app bytes

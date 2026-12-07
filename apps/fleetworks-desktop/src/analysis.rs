@@ -14,8 +14,11 @@ use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProduct;
+use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
@@ -41,11 +44,7 @@ pub(crate) enum DataPage {
     Datasets,
     Import,
     Profile,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AppPage {
-    Choose,
+    OpeningJob,
     Lens(Lens),
 }
 
@@ -62,20 +61,34 @@ pub(crate) struct CsvImport {
     pub(crate) delimiter: CsvDelimiter,
     pub(crate) uploading: bool,
     pub(crate) error: Option<String>,
+    pub(crate) headers: Load<Vec<String>>,
+}
+
+pub(crate) struct ProductModal {
+    pub(crate) title: String,
+    pub(crate) run: Load<AnalysisRun>,
+    job_id: String,
+    scope: Option<AnalysisScope>,
+    lens: Option<Lens>,
+    opener: String,
 }
 
 #[derive(Default)]
 pub(crate) struct AnalysisState {
     pub(crate) data: Option<DataPage>,
-    pub(crate) app: Option<AppPage>,
     pub(crate) datasets: Load<Vec<DatasetRef>>,
     pub(crate) profile: Load<DatasetRef>,
+    pub(crate) workspace: Load<DatasetProfile>,
+    pub(crate) workspace_error: Option<String>,
+    pub(crate) show_all_products: bool,
+    pub(crate) product_modal: Option<ProductModal>,
     pub(crate) scope: Option<AnalysisScope>,
     pub(crate) run: Option<AnalysisRun>,
     pub(crate) csv: CsvImport,
     pub(crate) picker: Option<String>,
     pub(crate) fields_open: bool,
     pub(crate) confirmation: bool,
+    target_confirmed: bool,
     pub(crate) error: Option<String>,
     pub(crate) job_reading: bool,
     pub(crate) submitting: bool,
@@ -87,21 +100,29 @@ pub(crate) struct AnalysisState {
     profile_request: Option<RequestTask>,
     profile_key: Option<DatasetKey>,
     import_request: Option<RequestTask>,
+    preview_request: Option<RequestTask>,
+    workspace_request: Option<RequestTask>,
+    product_request: Option<RequestTask>,
+    product_generation: u64,
+    restore_product_focus: Option<String>,
     command_request: Option<RequestTask>,
     retry_run: Option<AnalysisRequest>,
     status_request: Option<RequestTask>,
     evidence_requests: HashMap<String, RequestTask>,
     profile_generation: u64,
+    workspace_generation: u64,
     run_generation: u64,
     import_generation: u64,
+    preview_generation: u64,
     next_status_at: f64,
+    next_profile_at: f64,
     #[cfg(test)]
     pub(crate) last_request: Option<AnalysisRequest>,
 }
 
 impl AnalysisState {
     pub(crate) fn current_lens(&self) -> Option<Lens> {
-        if let Some(AppPage::Lens(lens)) = self.app {
+        if let Some(DataPage::Lens(lens)) = self.data {
             Some(lens)
         } else {
             None
@@ -122,10 +143,44 @@ impl AnalysisState {
         self.fields_open = false;
     }
 
-    pub(crate) fn close_apps(&mut self) {
-        self.app = None;
-        self.retry_run = None;
-        self.stage();
+    pub(crate) fn product(&self, lens: Lens) -> Option<&DatasetProduct> {
+        let Load::Ready(profile) = &self.workspace else {
+            return None;
+        };
+        profile.products.iter().find(|product| product.lens == lens)
+    }
+
+    pub(crate) fn profile_completed(&self) -> bool {
+        matches!(&self.workspace, Load::Ready(profile) if profile.status == RunStatus::Completed)
+    }
+
+    pub(crate) fn published_product(&self, lens: Lens) -> Option<&str> {
+        let scope = self.scope.as_ref()?;
+        // A just-completed local run is visible before the background catalog refresh.
+        if let Some(run) = self.run.as_ref().filter(|run| {
+            run.lens == lens
+                && run.scope.dataset == scope.dataset
+                && run.scope.revision == scope.revision
+                && published(run)
+        }) {
+            return Some(&run.job_id);
+        }
+        let Load::Ready(profile) = &self.workspace else {
+            return None;
+        };
+        profile
+            .published
+            .iter()
+            .find(|product| product.lens == lens)
+            .map(|product| product.job_id.as_str())
+    }
+
+    fn clear_workspace(&mut self) {
+        self.workspace_generation = self.workspace_generation.wrapping_add(1);
+        self.workspace_request = None;
+        self.workspace = Load::Idle;
+        self.workspace_error = None;
+        self.show_all_products = false;
     }
 
     fn use_profile(&mut self, profile: DatasetRef) {
@@ -134,7 +189,9 @@ impl AnalysisState {
             .as_ref()
             .is_none_or(|scope| scope.dataset != profile.key || scope.revision != profile.revision)
         {
+            self.clear_workspace();
             self.retry_run = None;
+            self.target_confirmed = false;
             self.scope = Some(AnalysisScope::new(
                 profile.key.clone(),
                 profile.revision.clone(),
@@ -145,19 +202,46 @@ impl AnalysisState {
     }
 
     fn set_run(&mut self, run: AnalysisRun) {
-        if self.run.as_ref().is_none_or(|old| old.job_id != run.job_id) {
-            self.expanded.clear();
-            self.evidence.clear();
-            self.evidence_requests.clear();
-            self.verification_filter = None;
-            self.lens_filter = None;
+        if self.product_modal.is_none()
+            && self.run.as_ref().is_none_or(|old| old.job_id != run.job_id)
+        {
+            self.clear_findings();
         }
         self.run = Some(run);
+    }
+
+    fn clear_findings(&mut self) {
+        self.expanded.clear();
+        self.evidence.clear();
+        self.evidence_requests.clear();
+        self.verification_filter = None;
+        self.lens_filter = None;
+    }
+
+    fn displayed_run(&self) -> Option<&AnalysisRun> {
+        if let Some(modal) = &self.product_modal {
+            match &modal.run {
+                Load::Ready(run) => Some(run),
+                _ => None,
+            }
+        } else {
+            self.run.as_ref()
+        }
     }
 }
 
 pub(crate) fn active(run: &AnalysisRun) -> bool {
     matches!(run.status, RunStatus::Queued | RunStatus::Running)
+}
+
+pub(crate) fn published(run: &AnalysisRun) -> bool {
+    run.status == RunStatus::Completed
+        && [Stage::Verify, Stage::Publish].into_iter().all(|stage| {
+            run.receipts.iter().any(|receipt| {
+                receipt.stage == stage
+                    && receipt.status == fleetworks_contracts::analysis::StageStatus::Complete
+            })
+        })
 }
 
 pub(crate) fn lens_stage(lens: Lens) -> Stage {
@@ -179,7 +263,7 @@ pub(crate) fn prerequisite(lens: Lens, scope: &AnalysisScope) -> Option<&'static
 }
 
 fn imported_title(path: &Path) -> String {
-    let source = path.file_stem().and_then(|value| value.to_str());
+    let source = path.file_name().and_then(|value| value.to_str());
     let mut title = String::new();
     for ch in source
         .into_iter()
@@ -333,10 +417,20 @@ impl State {
     }
 
     pub(crate) fn close_analysis_data(&mut self, tx: &mut Tx) {
-        self.analysis.data = None;
+        let returning_to_catalog = !matches!(self.analysis.data, None | Some(DataPage::Datasets));
+        self.analysis.data = returning_to_catalog.then_some(DataPage::Datasets);
+        self.analysis.stage();
         self.analysis.csv.path = None;
+        self.analysis.csv.headers = Load::Idle;
+        self.analysis.preview_request = None;
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
-        tx.focus("analysis-data-collection", tx.focus_visible());
+        let focus = if returning_to_catalog {
+            self.refresh_analysis_catalog();
+            "analysis-data-back"
+        } else {
+            "analysis-data-collection"
+        };
+        tx.focus(focus, tx.focus_visible());
     }
 
     pub(crate) fn open_analysis_import(&mut self, tx: &mut Tx) {
@@ -382,6 +476,7 @@ impl State {
                     Ok(Some(path)) => {
                         state.analysis.csv.path = Some(path);
                         state.analysis.csv.error = None;
+                        state.preview_analysis_csv();
                         tx.focus("analysis-import-submit", tx.focus_visible());
                     }
                     Ok(None) => {}
@@ -394,8 +489,49 @@ impl State {
         );
     }
 
+    pub(crate) fn set_analysis_delimiter(&mut self, delimiter: CsvDelimiter) {
+        if !self.analysis.csv.uploading && self.analysis.csv.delimiter != delimiter {
+            self.analysis.csv.delimiter = delimiter;
+            self.preview_analysis_csv();
+        }
+    }
+
+    fn preview_analysis_csv(&mut self) {
+        self.analysis.preview_request = None;
+        self.analysis.preview_generation = self.analysis.preview_generation.wrapping_add(1);
+        let Some(path) = self.analysis.csv.path.clone() else {
+            self.analysis.csv.headers = Load::Idle;
+            return;
+        };
+        let delimiter = self.analysis.csv.delimiter;
+        let generation = self.analysis.preview_generation;
+        self.analysis.csv.headers = Load::Loading;
+        self.analysis.preview_request = self.analysis_launch(
+            |_| import_preview::read(path, delimiter),
+            move |state, result| {
+                if state.analysis.preview_generation != generation
+                    || state.analysis.data != Some(DataPage::Import)
+                {
+                    return;
+                }
+                state.analysis.preview_request = None;
+                state.analysis.csv.headers = match result {
+                    Ok(headers) => Load::Ready(headers),
+                    Err(error) => Load::Failed(error),
+                };
+            },
+        );
+        if self.analysis.preview_request.is_none() {
+            self.analysis.csv.headers = Load::Idle;
+        }
+    }
+
     pub(crate) fn submit_analysis_csv(&mut self) {
-        if !self.analysis_can_import() || self.analysis.csv.uploading || self.fixture {
+        if !self.analysis_can_import()
+            || self.analysis.data != Some(DataPage::Import)
+            || self.analysis.csv.uploading
+            || self.fixture
+        {
             return;
         }
         let Some(path) = self.analysis.csv.path.clone() else {
@@ -403,6 +539,7 @@ impl State {
         };
         let title = imported_title(&path);
         let delimiter = self.analysis.csv.delimiter;
+        let generation = self.analysis.import_generation;
         self.analysis.csv.uploading = true;
         self.analysis.csv.error = None;
         self.analysis.import_request = self.analysis_launch(
@@ -419,19 +556,23 @@ impl State {
                     .await
                     .map_err(|error| error.to_string())
             },
-            |state, result| {
+            move |state, result| {
                 state.analysis.csv.uploading = false;
                 state.analysis.import_request = None;
                 match result {
                     Ok(profile) => {
                         if state.page == Page::Brain
                             && state.analysis.data == Some(DataPage::Import)
+                            && state.analysis.import_generation == generation
                         {
+                            state.analysis.profile_key = Some(profile.key.clone());
                             state.analysis.use_profile(profile);
                             state.analysis.data = Some(DataPage::Profile);
+                            state.refresh_dataset_profile();
                             state.reveal_control("analysis-profile-title");
                         }
                         state.analysis.csv.path = None;
+                        state.analysis.csv.headers = Load::Idle;
                         state.refresh_analysis_catalog();
                     }
                     Err(error) => state.analysis.csv.error = Some(error),
@@ -456,7 +597,7 @@ impl State {
     }
 
     pub(crate) fn select_analysis_dataset(&mut self, key: DatasetKey) {
-        if !self.analysis_supported() || self.analysis.submitting {
+        if !self.analysis_supported() {
             return;
         }
         self.analysis.stage();
@@ -491,7 +632,7 @@ impl State {
                 match result {
                     Ok(AnalysisResponse::Dataset(profile)) => {
                         state.analysis.use_profile(profile);
-                        state.load_latest_analysis();
+                        state.refresh_dataset_profile();
                     }
                     Err(error) => state.analysis.profile = Load::Failed(error),
                     _ => {
@@ -511,26 +652,224 @@ impl State {
         }
     }
 
-    pub(crate) fn open_analysis_apps(&mut self, lens: Option<Lens>, tx: &mut Tx) {
-        if !self.analysis_supported() {
+    /// Read the persisted profile or admit its single durable job on first access.
+    pub(crate) fn refresh_dataset_profile(&mut self) {
+        if self.analysis.workspace_request.is_some() || self.fixture {
             return;
         }
-        self.navigate_destination(Page::Apps, tx);
-        self.bbk_back_to_list();
-        let app = Some(lens.map_or(AppPage::Choose, AppPage::Lens));
-        if self.analysis.app != app {
-            self.analysis.retry_run = None;
+        let Load::Ready(dataset) = &self.analysis.profile else {
+            return;
+        };
+        let retain = matches!(self.analysis.workspace, Load::Ready(_));
+        if !retain {
+            self.analysis.workspace = Load::Loading;
         }
-        self.analysis.app = app;
+        let generation = self.analysis.workspace_generation;
+        let scope = AnalysisScope::new(dataset.key.clone(), dataset.revision.clone());
+        self.analysis.workspace_request =
+            self.analysis_request(AnalysisRequest::Profile { scope }, move |state, result| {
+                if state.analysis.workspace_generation != generation {
+                    return;
+                }
+                state.analysis.workspace_request = None;
+                match result {
+                    Ok(AnalysisResponse::Profile(profile)) => {
+                        state.analysis.workspace = Load::Ready(profile);
+                        state.analysis.workspace_error = None;
+                    }
+                    result => {
+                        let error = match result {
+                            Err(error) => error,
+                            _ => "Stored dataset profile unavailable".to_owned(),
+                        };
+                        if retain {
+                            state.analysis.workspace_error = Some(error);
+                        } else {
+                            state.analysis.workspace = Load::Failed(error);
+                        }
+                    }
+                }
+            });
+        if self.analysis.workspace_request.is_none() && !retain {
+            self.analysis.workspace = Load::Failed("Stored dataset profile unavailable".to_owned());
+        }
+    }
+
+    pub(crate) fn open_analysis_product(
+        &mut self,
+        lens: Lens,
+        use_suggestion: bool,
+        build: bool,
+        tx: &mut Tx,
+    ) {
+        if !self.analysis_supported()
+            || self.analysis.data != Some(DataPage::Profile)
+            || self.analysis.scope.is_none()
+        {
+            return;
+        }
+        let suggestion = self.analysis.product(lens).cloned().filter(|product| {
+            matches!(
+                product.status,
+                ProductStatus::Recommended | ProductStatus::Available
+            )
+        });
+        if build && (suggestion.is_none() || !self.analysis.profile_completed()) {
+            return;
+        }
+        if use_suggestion {
+            if let (Some(product), Some(scope)) = (suggestion, &mut self.analysis.scope) {
+                scope.fields = product.fields;
+                scope.group_field = product.group_field;
+                scope.order_field = product.order_field;
+                if matches!(lens, Lens::Pulse | Lens::Ensemble) {
+                    scope.target_field = product.measure_field;
+                } else {
+                    scope.target_field = None;
+                }
+                self.analysis.target_confirmed = false;
+            }
+        }
+        if lens == Lens::Oracle && !self.analysis.target_confirmed {
+            if let Some(scope) = &mut self.analysis.scope {
+                scope.target_field = None;
+            }
+        }
+        self.analysis.data = Some(DataPage::Lens(lens));
         self.analysis.stage();
-        if !matches!(self.analysis.datasets, Load::Ready(_)) {
-            self.refresh_analysis_catalog();
+        if build {
+            self.submit_analysis_run(RunMode::Continue);
+        } else {
+            self.load_latest_analysis();
         }
-        self.load_latest_analysis();
         tx.focus("analysis-app-back", tx.focus_visible());
     }
 
+    pub(crate) fn close_analysis_product(&mut self, tx: &mut Tx) {
+        self.analysis.data = Some(match self.analysis.profile {
+            Load::Ready(_) => DataPage::Profile,
+            _ => DataPage::Datasets,
+        });
+        self.analysis.stage();
+        self.analysis.retry_run = None;
+        self.refresh_dataset_profile();
+        tx.focus("analysis-data-back", tx.focus_visible());
+    }
+
+    pub(crate) fn open_published_product(&mut self, lens: Lens, tx: &mut Tx) {
+        if !self.analysis_supported() || self.analysis.data != Some(DataPage::Profile) {
+            return;
+        }
+        let Some(job_id) = self.analysis.published_product(lens).map(str::to_owned) else {
+            return;
+        };
+        let title = self
+            .analysis
+            .product(lens)
+            .map_or_else(|| lens.label().to_owned(), |product| product.title.clone());
+        self.show_analysis_output(
+            ProductModal {
+                title,
+                run: Load::Loading,
+                job_id,
+                scope: self.analysis.scope.clone(),
+                lens: Some(lens),
+                opener: format!("analysis-product-{}-open", lens.id()),
+            },
+            tx,
+        );
+    }
+
+    pub(crate) fn open_completed_analysis_job(&mut self, job_id: String, tx: &mut Tx) {
+        if self.analysis_supported() && self.page == Page::Jobs {
+            self.show_analysis_output(
+                ProductModal {
+                    title: "Analysis findings".to_owned(),
+                    run: Load::Loading,
+                    job_id,
+                    scope: None,
+                    lens: None,
+                    opener: "analysis-job-findings".to_owned(),
+                },
+                tx,
+            );
+        }
+    }
+
+    fn show_analysis_output(&mut self, mut modal: ProductModal, tx: &mut Tx) {
+        self.analysis.clear_findings();
+        self.analysis.picker = None;
+        self.analysis.restore_product_focus = None;
+        self.analysis.product_request = None;
+        self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
+        tx.focus(modal.opener.clone(), tx.focus_visible());
+        if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
+            modal.run = Load::Ready(run.clone());
+            self.analysis.expanded.insert(0);
+            self.analysis.product_modal = Some(modal);
+        } else {
+            self.analysis.product_modal = Some(modal);
+            self.refresh_analysis_output();
+        }
+    }
+
+    pub(crate) fn refresh_analysis_output(&mut self) {
+        if self.analysis.product_request.is_some() {
+            return;
+        }
+        let Some(modal) = &mut self.analysis.product_modal else {
+            return;
+        };
+        modal.run = Load::Loading;
+        let job_id = modal.job_id.clone();
+        let generation = self.analysis.product_generation;
+        self.analysis.product_request =
+            self.analysis_request(AnalysisRequest::Status { job_id }, move |state, result| {
+                if state.analysis.product_generation != generation {
+                    return;
+                }
+                state.analysis.product_request = None;
+                let Some(modal) = &mut state.analysis.product_modal else {
+                    return;
+                };
+                modal.run = match result {
+                    Ok(AnalysisResponse::Run(run)) if modal.accepts(&run) => {
+                        state.analysis.expanded.insert(0);
+                        Load::Ready(run)
+                    }
+                    Err(error) => Load::Failed(error),
+                    _ => Load::Failed("This saved analysis is unavailable.".to_owned()),
+                };
+            });
+        if self.analysis.product_request.is_none() {
+            if let Some(modal) = &mut self.analysis.product_modal {
+                modal.run = Load::Failed("Could not load the saved analysis.".to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn close_analysis_output(&mut self) {
+        if let Some(modal) = self.analysis.product_modal.take() {
+            self.analysis.product_generation = self.analysis.product_generation.wrapping_add(1);
+            self.analysis.product_request = None;
+            self.analysis.restore_product_focus = Some(modal.opener);
+            self.analysis.clear_findings();
+            if let Some(ui) = self
+                .services
+                .as_ref()
+                .and_then(|services| services.ui.get())
+            {
+                ui.wake();
+            }
+        }
+    }
+
     pub(crate) fn set_analysis_role(&mut self, role: FieldRole, field: Option<String>) {
+        if matches!(role, FieldRole::Target) {
+            self.analysis.target_confirmed = field.is_some()
+                && (self.analysis.current_lens() == Some(Lens::Oracle)
+                    || self.analysis.confirmation);
+        }
         let Some(scope) = &mut self.analysis.scope else {
             return;
         };
@@ -628,14 +967,16 @@ impl State {
         {
             return;
         }
-        if matches!(self.analysis.profile, Load::Loading | Load::Failed(_)) {
+        if matches!(self.analysis.profile, Load::Loading | Load::Failed(_))
+            || !self.analysis.profile_completed()
+        {
             return;
         }
         let (Some(lens), Some(scope)) = (self.analysis.current_lens(), self.analysis.scope.clone())
         else {
             return;
         };
-        if matches!(mode, RunMode::Stage(_)) && prerequisite(lens, &scope).is_some() {
+        if mode != RunMode::Full && prerequisite(lens, &scope).is_some() {
             return;
         }
         if self.analysis.retry_run.as_ref().is_some_and(|request| {
@@ -649,6 +990,12 @@ impl State {
             self.analysis.retry_run = None;
         }
         if mode == RunMode::Full && !self.analysis.confirmation {
+            if !self.analysis.target_confirmed {
+                // The measure for these lenses never implies an Oracle target.
+                if let Some(scope) = &mut self.analysis.scope {
+                    scope.target_field = None;
+                }
+            }
             self.analysis.confirmation = true;
             self.reveal_control("analysis-full-confirmation");
             return;
@@ -746,7 +1093,12 @@ impl State {
         if !self.analysis_supported() || self.analysis.submitting {
             return;
         }
-        self.open_analysis_apps(None, tx);
+        self.navigate_destination(Page::Brain, tx);
+        self.close_bbk_data();
+        self.analysis.data = Some(DataPage::OpeningJob);
+        self.analysis.clear_workspace();
+        self.analysis.stage();
+        self.refresh_analysis_catalog();
         self.request_analysis_status(job_id, true);
     }
 
@@ -765,25 +1117,23 @@ impl State {
                 match result {
                     Ok(AnalysisResponse::Run(run)) => {
                         if open
-                            && state.page == Page::Apps
-                            && state.analysis.app == Some(AppPage::Choose)
+                            && state.page == Page::Brain
+                            && state.analysis.data == Some(DataPage::OpeningJob)
                         {
-                            state.analysis.app = Some(AppPage::Lens(run.lens));
+                            state.analysis.data = Some(DataPage::Lens(run.lens));
                             state.analysis.scope = Some(run.scope.clone());
-                            if let Load::Ready(datasets) = &state.analysis.datasets {
-                                if let Some(profile) = datasets
-                                    .iter()
-                                    .find(|item| {
-                                        item.key == run.scope.dataset
-                                            && item.revision == run.scope.revision
-                                    })
-                                    .cloned()
-                                {
-                                    state.analysis.profile = Load::Ready(profile);
-                                } else {
-                                    state.analysis.profile = Load::Idle;
-                                }
-                            }
+                            state.analysis.target_confirmed = run.scope.target_field.is_some()
+                                && (run.lens == Lens::Oracle || run.mode == RunMode::Full);
+                            let descriptor = match &state.analysis.datasets {
+                                Load::Ready(datasets) => datasets.iter().find(|item| {
+                                    item.key == run.scope.dataset
+                                        && item.revision == run.scope.revision
+                                }),
+                                _ => None,
+                            };
+                            state.analysis.profile =
+                                descriptor.cloned().map_or(Load::Idle, Load::Ready);
+                            state.bind_analysis_job_dataset();
                             state.reveal_control("analysis-findings");
                         }
                         state.analysis.set_run(run);
@@ -798,16 +1148,80 @@ impl State {
         }
     }
 
-    pub(crate) fn poll_analysis(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if !self.analysis_supported() || self.fixture {
-            return false;
+    fn bind_analysis_job_dataset(&mut self) {
+        if matches!(self.analysis.profile, Load::Ready(_)) {
+            self.refresh_dataset_profile();
+            return;
         }
-        let mut changed = false;
-        if matches!(self.page, Page::Apps | Page::Workstation)
-            && matches!(self.analysis.datasets, Load::Idle)
-        {
+        let Some(scope) = self.analysis.scope.as_ref() else {
+            return;
+        };
+        let key = scope.dataset.clone();
+        let revision = scope.revision.clone();
+        self.analysis.profile_key = Some(key.clone());
+        self.analysis.profile = Load::Loading;
+        self.analysis.profile_generation = self.analysis.profile_generation.wrapping_add(1);
+        let generation = self.analysis.profile_generation;
+        self.analysis.profile_request = self.analysis_request(
+            AnalysisRequest::Dataset(key.clone()),
+            move |state, result| {
+                if state.analysis.profile_generation != generation
+                    || state
+                        .analysis
+                        .scope
+                        .as_ref()
+                        .is_none_or(|scope| scope.dataset != key || scope.revision != revision)
+                {
+                    return;
+                }
+                state.analysis.profile_request = None;
+                match result {
+                    Ok(AnalysisResponse::Dataset(dataset)) if dataset.revision == revision => {
+                        state.analysis.profile = Load::Ready(dataset);
+                        state.refresh_dataset_profile();
+                    }
+                    _ => {
+                        state.analysis.profile = Load::Failed(
+                            "The dataset revision for this run is unavailable".to_owned(),
+                        );
+                    }
+                }
+            },
+        );
+        if self.analysis.profile_request.is_none() {
+            self.analysis.profile = Load::Idle;
+        }
+    }
+
+    pub(crate) fn poll_analysis(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let restore_focus = self.analysis.restore_product_focus.take();
+        if let Some(key) = restore_focus.as_ref() {
+            tx.focus(key.clone(), tx.focus_visible());
+            tx.scroll_into_view(key.clone());
+        }
+        if !self.analysis_supported() || self.fixture {
+            return restore_focus.is_some();
+        }
+        let mut changed = restore_focus.is_some();
+        if self.page == Page::Brain && matches!(self.analysis.datasets, Load::Idle) {
             self.refresh_analysis_catalog();
             changed = true;
+        }
+        let profiling = matches!(&self.analysis.workspace, Load::Ready(profile)
+            if matches!(profile.status, RunStatus::Queued | RunStatus::Running));
+        if self.page == Page::Brain
+            && matches!(
+                self.analysis.data,
+                Some(DataPage::Profile | DataPage::Lens(_))
+            )
+            && profiling
+        {
+            if now >= self.analysis.next_profile_at && self.analysis.workspace_request.is_none() {
+                self.analysis.next_profile_at = now + POLL_SECONDS;
+                self.refresh_dataset_profile();
+                changed = true;
+            }
+            tx.wake_after(Duration::from_secs_f64(POLL_SECONDS));
         }
         if let Some(run) = self.analysis.run.as_ref().filter(|run| active(run)) {
             if now >= self.analysis.next_status_at
@@ -831,7 +1245,7 @@ impl State {
         {
             return;
         }
-        let Some(run) = self.analysis.run.as_ref() else {
+        let Some(run) = self.analysis.displayed_run() else {
             return;
         };
         let job_id = run.job_id.clone();
@@ -843,8 +1257,7 @@ impl State {
             move |state, result| {
                 if state
                     .analysis
-                    .run
-                    .as_ref()
+                    .displayed_run()
                     .is_none_or(|run| run.job_id != job_id)
                 {
                     return;
@@ -867,7 +1280,20 @@ impl State {
     }
 }
 
+impl ProductModal {
+    fn accepts(&self, run: &AnalysisRun) -> bool {
+        run.job_id == self.job_id
+            && self.lens.is_none_or(|lens| lens == run.lens)
+            && self.scope.as_ref().is_none_or(|scope| {
+                run.scope.dataset == scope.dataset
+                    && run.scope.revision == scope.revision
+                    && published(run)
+            })
+    }
+}
+
 mod fixtures;
+mod import_preview;
 
 #[cfg(test)]
 mod tests {
@@ -878,8 +1304,10 @@ mod tests {
     use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::Stage;
 
+    use crate::app::Page;
     use crate::app::State;
 
+    use super::DataPage;
     use super::FieldRole;
 
     fn runtime(scene: &str, size: (f32, f32)) -> rune::Runtime<State> {
@@ -930,7 +1358,7 @@ mod tests {
             for lens in Lens::ALL {
                 assert!(catalog
                     .find(&format!("analysis-app-{}-open", lens.id()))
-                    .is_some());
+                    .is_none());
             }
             let live = runtime("assistant-off", size);
             assert!(live
@@ -946,6 +1374,84 @@ mod tests {
             let blocked = runtime("stage-blocked", size);
             assert!(blocked.find("analysis-prerequisite").is_some());
             assert!(blocked.find("analysis-receipt-analyze").is_some());
+        }
+    }
+
+    #[test]
+    fn clean_import_shows_tentative_products_and_profile_confirms_build() {
+        let size = (1280.0, 800.0);
+        let preflight = runtime("import", size);
+        assert!(preflight.find("analysis-selected-csv").is_some());
+        assert!(preflight.find("analysis-product-pulse-status").is_some());
+        assert!(preflight.find("analysis-product-pulse-open").is_none());
+
+        let profiling = runtime("profiling", size);
+        assert!(profiling.find("analysis-profile-count").is_some());
+        assert!(profiling.find("analysis-product-pulse-open").is_none());
+        assert!(profiling.find("analysis-product-oracle").is_none());
+
+        let mut ready = runtime("profile", size);
+        assert!(ready.find("analysis-product-plan").is_some());
+        assert!(ready.find("analysis-product-oracle").is_some());
+        press(&mut ready, "analysis-product-pulse-open");
+        assert_eq!(ready.state.page, Page::Brain);
+        assert_eq!(ready.state.analysis.data, Some(DataPage::Lens(Lens::Pulse)));
+        assert!(matches!(
+            &ready.state.analysis.last_request,
+            Some(AnalysisRequest::Run {
+                scope,
+                lens: Lens::Pulse,
+                mode: RunMode::Continue,
+                ..
+            }) if scope.revision == "delivery-20260907"
+                && scope.order_field.as_deref() == Some("event_time")
+                && scope.target_field.as_deref() == Some("delivery_minutes")
+        ));
+        press(&mut ready, "analysis-app-back");
+        assert_eq!(ready.state.analysis.data, Some(DataPage::Profile));
+    }
+
+    #[test]
+    fn choosing_a_model_product_does_not_inherit_a_prior_measure_as_the_target() {
+        let mut runtime = runtime("profile-model", (1280.0, 800.0));
+        runtime.update(|state, _| {
+            // As if a previous temporal product had chosen a numeric measure.
+            state.set_analysis_role(FieldRole::Target, Some("delivery_minutes".to_owned()));
+        });
+        press(&mut runtime, "analysis-product-oracle-open");
+        assert_eq!(
+            runtime.state.analysis.data,
+            Some(DataPage::Lens(Lens::Oracle))
+        );
+        assert!(runtime.find("analysis-prerequisite").is_some());
+        assert!(runtime.state.analysis.last_request.is_none());
+    }
+
+    #[test]
+    fn ready_product_opens_and_dismisses_saved_findings_in_data() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("published-option", size);
+            assert!(runtime.find("analysis-product-dialog").is_none());
+            press(&mut runtime, "analysis-product-pulse-open");
+            assert_eq!(runtime.state.page, Page::Brain);
+            assert_eq!(runtime.state.analysis.data, Some(DataPage::Profile));
+            assert!(runtime.find("analysis-product-dialog").is_some());
+            assert!(runtime.find("analysis-product-coverage").is_some());
+            assert!(runtime.find("analysis-finding-0-evidence-0").is_some());
+            assert!(runtime.state.analysis.last_request.is_none());
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(0.6);
+            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(runtime
+                .elements()
+                .iter()
+                .any(
+                    |element| element.key.as_deref() == Some("analysis-product-pulse-open")
+                        && element.focused
+                ));
         }
     }
 

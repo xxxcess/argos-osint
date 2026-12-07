@@ -1,4 +1,4 @@
-//! Bounded deterministic analysis over an owner-authorized dataset revision.
+//! Deterministic analysis over an owner-authorized dataset revision.
 
 use std::collections::BTreeSet;
 
@@ -20,13 +20,19 @@ mod pca;
 mod profile;
 mod qualified_mlp;
 mod relations;
+mod stream;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use history::date_time;
+pub use stream::FullSource;
 
 /// Hard cap applied to the ordered source window before computation.
 pub const MAX_ANALYSIS_ROWS: usize = 4_096;
 /// Hard cap on the aggregate raw values read into an analysis window.
 pub const MAX_ANALYSIS_BYTES: usize = 16 * 1024 * 1024;
+/// Marks receipts produced by the full revision reducer instead of a window.
+pub const FULL_SOURCE_RECEIPT: &str = "Scanned the complete stored revision.";
 const EVIDENCE_LIMIT: usize = 8;
 const TABLE_LIMIT: usize = 12;
 
@@ -424,7 +430,7 @@ fn cell(row: &AnalysisRow, field: usize) -> Option<&str> {
         .filter(|value| !value.is_empty())
 }
 
-fn numeric(value: &str) -> Option<f64> {
+pub(crate) fn numeric(value: &str) -> Option<f64> {
     // A finite magnitude bound leaves room to compute squared distances and sums.
     value
         .parse::<f64>()

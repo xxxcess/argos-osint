@@ -1,22 +1,45 @@
 //! Analysis receipts live on the same transactional fence as their Jobs task.
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::PublishedProduct;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::{AnalysisRun, AnalysisScope, Lens, RunStatus, StageStatus};
+use fleetworks_contracts::context::ActivityScope;
 use surrealdb::types::{RecordId, SurrealValue};
 
 use super::super::job_dispatch::{self, DeliveryLease};
 use super::super::jobs::{self, rid, run as query, take};
+use super::super::jobs_view;
 use super::super::repo::Repository;
 use super::super::tx::{run_tx, RetryPolicy, Tx, TxError};
-use super::{hash, scoped_dataset_in, SOURCE_CHANGED};
+use super::{graph, hash, scoped_dataset_in, SOURCE_CHANGED};
 
-const ALGORITHM_VERSION: &str = "deterministic-v1";
+const ALGORITHM_VERSION: &str = "deterministic-v2";
+const PRIOR_ALGORITHM_VERSION: &str = "deterministic-v1";
 const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 
 fn scope_key(scope: &AnalysisScope) -> Result<String, TxError> {
+    scope_key_for(scope, ALGORITHM_VERSION)
+}
+
+fn scope_key_for(scope: &AnalysisScope, version: &str) -> Result<String, TxError> {
     let encoded = serde_json::to_string(scope).map_err(|_| invalid("analysis_scope_invalid"))?;
-    Ok(hash(&[ALGORITHM_VERSION, &encoded]))
+    Ok(hash(&[version, &encoded]))
+}
+
+fn compatible_scope_keys(scope: &AnalysisScope) -> Result<Vec<String>, TxError> {
+    Ok(vec![
+        scope_key(scope)?,
+        scope_key_for(scope, PRIOR_ALGORITHM_VERSION)?,
+    ])
+}
+
+fn source_key(scope: &AnalysisScope) -> Result<String, TxError> {
+    let source =
+        serde_json::to_string(&scope.dataset).map_err(|_| invalid("analysis_scope_invalid"))?;
+    Ok(hash(&["analysis-source-v1", &source, &scope.revision]))
 }
 
 fn invalid(reason: &str) -> TxError {
@@ -42,14 +65,42 @@ fn covered_stages(run: &AnalysisRun) -> i64 {
 
 /// Create the initial checkpoint in the transaction admitting its Jobs task.
 pub async fn insert_run_in(tx: &Tx, owner: &str, run: &AnalysisRun) -> Result<(), TxError> {
-    jobs::bump(tx, "job_guard", &format!("analysis-admission-{owner}")).await?;
+    lock_admission_in(tx, owner).await?;
     if scoped_dataset_in(tx, owner, &run.scope).await?.is_none() {
         return Err(invalid(SOURCE_CHANGED));
     }
+    check_admission_in(tx, owner).await?;
+    query(
+        tx,
+        tx.query(
+            "CREATE $row SET owner=$owner, scope_hash=$scope, source_hash=$source,
+             lens=$lens, covered=$covered, published=false,
+             saved_at=time::now(), payload=$payload RETURN NONE",
+        )
+        .bind(("row", rid("analysis_run", &run.job_id)))
+        .bind(("owner", owner.to_owned()))
+        .bind(("scope", scope_key(&run.scope)?))
+        .bind(("source", source_key(&run.scope)?))
+        .bind(("lens", run.lens.id()))
+        .bind(("covered", covered_stages(run)))
+        .bind(("payload", encode(run)?)),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn lock_admission_in(tx: &Tx, owner: &str) -> Result<(), TxError> {
+    jobs::bump(tx, "job_guard", &format!("analysis-admission-{owner}")).await
+}
+
+pub(super) async fn check_admission_in(tx: &Tx, owner: &str) -> Result<(), TxError> {
     let mut active = query(
         tx,
         tx.query(
             "SELECT VALUE id FROM analysis_run WHERE owner=$owner AND
+             type::record('job', record::id(id)).state IN ['queued','running','reconciling']
+             LIMIT $limit;
+             SELECT VALUE id FROM analysis_profile WHERE owner=$owner AND
              type::record('job', record::id(id)).state IN ['queued','running','reconciling']
              LIMIT $limit",
         )
@@ -57,23 +108,11 @@ pub async fn insert_run_in(tx: &Tx, owner: &str, run: &AnalysisRun) -> Result<()
         .bind(("limit", MAX_ACTIVE_RUNS)),
     )
     .await?;
-    if take::<Vec<RecordId>>(&mut active, 0)?.len() >= MAX_ACTIVE_RUNS as usize {
+    let running =
+        take::<Vec<RecordId>>(&mut active, 0)?.len() + take::<Vec<RecordId>>(&mut active, 1)?.len();
+    if running >= MAX_ACTIVE_RUNS as usize {
         return Err(invalid("analysis_admission_busy"));
     }
-    query(
-        tx,
-        tx.query(
-            "CREATE $row SET owner=$owner, scope_hash=$scope, lens=$lens, covered=$covered,
-             saved_at=time::now(), payload=$payload RETURN NONE",
-        )
-        .bind(("row", rid("analysis_run", &run.job_id)))
-        .bind(("owner", owner.to_owned()))
-        .bind(("scope", scope_key(&run.scope)?))
-        .bind(("lens", run.lens.id()))
-        .bind(("covered", covered_stages(run)))
-        .bind(("payload", encode(run)?)),
-    )
-    .await?;
     Ok(())
 }
 
@@ -149,17 +188,22 @@ async fn find_run(
     } else {
         "saved_at DESC, id ASC"
     };
+    let scopes = if reusable {
+        vec![scope_key(scope)?]
+    } else {
+        compatible_scope_keys(scope)?
+    };
     let mut output = repo
         .db()
         .query(format!(
             "SELECT id, covered, saved_at, payload, type::record('job',record::id(id)).state AS state
-             FROM analysis_run WHERE owner=$owner AND scope_hash=$scope AND lens=$lens
+             FROM analysis_run WHERE owner=$owner AND scope_hash IN $scopes AND lens=$lens
              AND record::exists(type::record('job',record::id(id)))
              AND !record::exists(type::record('job_retirement',record::id(id)))
              ORDER BY {ordering} LIMIT 1"
         ))
         .bind(("owner", owner.to_owned()))
-        .bind(("scope", scope_key(scope)?))
+        .bind(("scopes", scopes))
         .bind(("lens", lens.id()))
         .await?
         .check()?;
@@ -175,6 +219,56 @@ pub async fn latest_run(
     lens: Lens,
 ) -> Result<Option<AnalysisRun>> {
     find_run(repo, owner, scope, lens, false).await
+}
+
+/// Find at most one authorized verified publication per lens without loading
+/// run payloads or constraining the field choices used to produce a result.
+pub async fn latest_publications(
+    repo: &Repository,
+    authority_scope: &str,
+    activity_scope: &ActivityScope,
+    scope: &AnalysisScope,
+) -> Result<Vec<PublishedProduct>> {
+    use std::fmt::Write;
+
+    scope.validate()?;
+    jobs_view::validate_activity_scope(authority_scope, activity_scope)?;
+    let membership = jobs_view::activity_membership();
+    let private = jobs_view::activity_private();
+    let mut script = String::new();
+    for index in 0..Lens::ALL.len() {
+        write!(
+            script,
+            "SELECT id, saved_at, record::id(id) AS job_id FROM analysis_run
+             WHERE owner=$activity_node AND source_hash=$source AND lens=$lens{index} AND published=true
+             AND type::record('job', record::id(id)).state='completed'
+             AND !record::exists(type::record('job_retirement', record::id(id)))
+             AND ({membership}) AND ({private}) ORDER BY saved_at DESC, id ASC LIMIT 1;"
+        )?;
+    }
+    let mut lookup = repo
+        .db()
+        .query(script)
+        .bind(("source", source_key(scope)?))
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", activity_scope.deployment_id.clone()))
+        .bind(("activity_node", activity_scope.workstation_id.clone()));
+    for (index, lens) in Lens::ALL.into_iter().enumerate() {
+        lookup = lookup.bind((format!("lens{index}"), lens.id()));
+    }
+    #[derive(SurrealValue)]
+    struct ProductRow {
+        job_id: String,
+    }
+    let mut output = lookup.await?.check()?;
+    let mut published = Vec::new();
+    for (index, lens) in Lens::ALL.into_iter().enumerate() {
+        let rows: Vec<ProductRow> = output.take(index)?;
+        if let Some(row) = rows.into_iter().next() {
+            published.push(PublishedProduct::new(lens, row.job_id));
+        }
+    }
+    Ok(published)
 }
 
 /// Find the longest reusable stage prefix, including interrupted checkpoints.
@@ -236,10 +330,28 @@ pub async fn save_run_for_worker(
         return Err(invalid("analysis_lease_mismatch"));
     }
     let payload = encode(run)?;
-    let scope = scope_key(&run.scope)?;
+    let scopes = compatible_scope_keys(&run.scope)?;
+    let source = source_key(&run.scope)?;
+    let product_stage = match run.lens {
+        Lens::Spectrum => Stage::Extract,
+        Lens::Sentinel => Stage::Vet,
+        Lens::Nexus => Stage::Organize,
+        _ => Stage::Analyze,
+    };
+    let published = complete
+        && run.receipts.iter().any(|receipt| {
+            receipt.stage == product_stage && receipt.status == StageStatus::Complete
+        })
+        && run.receipts.iter().any(|receipt| {
+            receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+        })
+        && run.findings.iter().any(|finding| {
+            finding.stage == Stage::Verify && finding.verification == Verification::Verified
+        });
     run_tx(repo.db(), RetryPolicy::default(), |tx| {
-        let payload = payload.clone();
-        let scope = scope.clone();
+        let mut payload = payload.clone();
+        let scopes = scopes.clone();
+        let source = source.clone();
         async move {
             let now = jobs::ts(chrono::Utc::now());
             jobs::bump(&tx, "job_guard", &lease.task.root_id).await?;
@@ -259,17 +371,30 @@ pub async fn save_run_for_worker(
                 if scoped_dataset_in(&tx, &owner, &run.scope).await?.is_none() {
                     return Err(invalid(SOURCE_CHANGED));
                 }
+                if run.receipts.iter().any(|receipt| {
+                    receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+                }) {
+                    let findings = Box::pin(graph::publish_in(&tx, &owner, run)).await?;
+                    if !findings.is_empty() {
+                        let mut published = run.clone();
+                        published.findings.extend(findings);
+                        payload = encode(&published)?;
+                    }
+                }
             }
             let mut changed = query(
                 &tx,
                 tx.query(
-                    "UPDATE $row SET payload=$payload, covered=$covered, saved_at=<datetime>$now
-                     WHERE scope_hash=$scope AND lens=$lens RETURN VALUE id",
+                    "UPDATE $row SET payload=$payload, covered=$covered, source_hash=$source,
+                     published=$published, saved_at=<datetime>$now
+                     WHERE scope_hash IN $scopes AND lens=$lens RETURN VALUE id",
                 )
                 .bind(("row", row))
                 .bind(("payload", payload))
                 .bind(("covered", covered_stages(run)))
-                .bind(("scope", scope))
+                .bind(("source", source))
+                .bind(("published", published))
+                .bind(("scopes", scopes))
                 .bind(("lens", run.lens.id()))
                 .bind(("now", now.clone())),
             )

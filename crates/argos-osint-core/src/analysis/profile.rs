@@ -506,9 +506,15 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
     let group_field = source
         .field(source.scope.group_field.as_deref())
         .ok_or("Select a group field to compare record composition.")?;
-    let measure = compare
-        .then(|| numeric_fields(source).find(|field| *field != group_field))
-        .flatten();
+    let measure = if !compare {
+        None
+    } else if let Some(field) = source.scope.target_field.as_deref() {
+        source
+            .field(Some(field))
+            .filter(|field| *field != group_field)
+    } else {
+        numeric_fields(source).find(|field| *field != group_field)
+    };
     let mut groups: BTreeMap<&str, Group<'_>> = BTreeMap::new();
     let mut missing = 0;
     for row in source.rows {

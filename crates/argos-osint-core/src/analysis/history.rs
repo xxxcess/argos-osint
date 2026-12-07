@@ -11,6 +11,7 @@ use super::cell;
 use super::number;
 use super::numeric;
 use super::preview;
+use super::stream;
 use super::table;
 use super::Source;
 use super::EVIDENCE_LIMIT;
@@ -18,7 +19,7 @@ use super::TABLE_LIMIT;
 
 const MAX_SERIES: usize = 128;
 
-pub(super) fn date_time(value: &str) -> Option<i64> {
+pub(crate) fn date_time(value: &str) -> Option<i64> {
     if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
         return Some(parsed.timestamp_micros());
     }
@@ -149,6 +150,9 @@ pub(super) fn sequence(source: &Source<'_>, analyze: bool) -> Result<Vec<Finding
         return Ok(vec![history]);
     }
     let mut findings = vec![history];
+    if let Some(trend) = stream::complete_weekly_trend(source) {
+        findings.push(trend);
+    }
     if measure.is_none() {
         findings.push(Finding::new(
             "Forecast eligibility".to_owned(),

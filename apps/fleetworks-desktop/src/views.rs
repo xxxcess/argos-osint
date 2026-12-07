@@ -99,13 +99,10 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     match state.page {
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
         Page::Brain if state.analysis_supported() && state.analysis.data.is_some() => {
-            crate::analysis_views::data_page(state, cx, kit)
+            crate::analysis_views::data_page(state, cx, kit, layers)
         }
         Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
         Page::Brain => brain(state, cx, kit),
-        Page::Apps if state.analysis_supported() && state.analysis.app.is_some() => {
-            crate::analysis_views::apps_page(state, cx, kit, layers)
-        }
         Page::Apps => crate::bbk_views::apps_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
@@ -2010,6 +2007,12 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .child(heading("Actors", kit).role("heading"))
                 .child(actor_search_results(state, preferences, kit)),
         );
+    } else if state.analysis_supported() {
+        results = results.child(crate::analysis_views::imported_datasets(
+            state,
+            preferences,
+            kit,
+        ));
     }
     let offset = Rc::clone(&state.brain.results_scroll);
     rune::col()

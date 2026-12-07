@@ -17,16 +17,27 @@ use super::repo::Repository;
 use super::tx::{run_tx, RetryPolicy, Tx, TxError};
 
 mod csv;
+mod graph;
+mod profile;
 mod runs;
 #[cfg(all(test, feature = "embedded"))]
 mod tests;
 
 pub use csv::{import_csv, CsvImportError};
+pub use profile::{
+    execute_profile, insert_profile_in, prepare_profile_in, profile_key, read_profile,
+    ProfileAdmission, PROFILE_OPERATION,
+};
 pub use runs::{
-    insert_run_in, latest_run, read_run, reusable_run, run_for_worker, save_run_for_worker,
+    insert_run_in, latest_publications, latest_run, read_run, reusable_run, run_for_worker,
+    save_run_for_worker,
 };
 
-pub const SCHEMA: &str = include_str!("schema/analysis.surql");
+pub const SCHEMA: &str = concat!(
+    include_str!("schema/analysis.surql"),
+    "\n",
+    include_str!("schema/analysis-graph.surql")
+);
 /// Existing Jobs delivery receives this Embedded-only operation.
 pub const POOL: &str = "dataset_analysis";
 

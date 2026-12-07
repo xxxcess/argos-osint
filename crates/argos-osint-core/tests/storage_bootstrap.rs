@@ -124,6 +124,9 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "bbk_relation",
         "analysis_dataset",
         "analysis_csv_row",
+        "analysis_profile",
+        "analysis_graph_node",
+        "analysis_graph_edge",
         "analysis_bbk_head",
         "analysis_run",
     ] {
@@ -379,7 +382,7 @@ async fn ensure_schema_upgrades_v17_without_rewriting_actor_or_bbk_records() {
 
     let upgrade = ensure_schema(&db).await.unwrap();
     assert_eq!(upgrade.previous, 17);
-    assert_eq!(upgrade.version, 18);
+    assert_eq!(upgrade.version, SCHEMA_VERSION);
     let mut result = db
         .query(
             "SELECT VALUE fingerprint FROM ONLY brain_actor_seed:catalog;

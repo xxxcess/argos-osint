@@ -17,6 +17,7 @@ use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
@@ -30,6 +31,11 @@ struct SourceWindow {
     rows: Vec<AnalysisRow>,
     total_rows: Option<u64>,
     limit: Option<&'static str>,
+}
+
+enum ComputeSource {
+    Window(SourceWindow),
+    Full(Box<engine::FullSource>),
 }
 
 fn interrupted() -> DurableToolOutcome {
@@ -133,6 +139,102 @@ async fn read_window(
     Ok(Some(window))
 }
 
+async fn read_full(
+    repo: &Repository,
+    owner: &str,
+    scope: &AnalysisScope,
+    dataset: DatasetRef,
+    cancel: &AtomicBool,
+) -> Result<Option<ComputeSource>> {
+    let mut total_rows = dataset.row_count;
+    let mut source = Box::new(engine::FullSource::new(scope, dataset).map_err(anyhow::Error::msg)?);
+    let mut cursor = None;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let page = analysis::rows(
+            repo,
+            owner,
+            scope,
+            cursor.as_deref(),
+            analysis::MAX_ANALYSIS_PAGE_ROWS,
+        )
+        .await?;
+        if let Some(total) = page.total_rows {
+            anyhow::ensure!(
+                total_rows.is_none_or(|known| total == known),
+                "analysis_source_count_changed"
+            );
+            total_rows = Some(total);
+        }
+        let next = page.next_cursor;
+        anyhow::ensure!(
+            page.rows.len() <= analysis::MAX_ANALYSIS_PAGE_ROWS
+                && next
+                    .as_ref()
+                    .is_none_or(|next| { !page.rows.is_empty() && cursor.as_ref() != Some(next) }),
+            "invalid_analysis_source_page"
+        );
+        source = tokio::task::spawn_blocking(move || -> Result<_> {
+            source
+                .observe_page(&page.rows)
+                .map_err(anyhow::Error::msg)?;
+            Ok(source)
+        })
+        .await??;
+        if let Some(next) = next {
+            cursor = Some(next);
+        } else {
+            anyhow::ensure!(
+                total_rows.is_none_or(|total| total == source.rows_read()),
+                "analysis_source_count_changed"
+            );
+            return Ok(Some(ComputeSource::Full(source)));
+        }
+    }
+}
+
+fn can_scan(run: &AnalysisRun) -> bool {
+    run.mode != RunMode::Full
+        && matches!(
+            run.lens,
+            Lens::Spectrum | Lens::Sentinel | Lens::Ensemble | Lens::Pulse
+        )
+        // Resume an unfinished older staged run using its original method.
+        && !run.receipts.iter().any(|receipt| {
+            matches!(receipt.status, StageStatus::Complete | StageStatus::Skipped)
+                && (receipt.rows_total.is_some_and(|total| total > receipt.rows_read)
+                    || receipt.detail.as_deref().is_some_and(|detail| {
+                        detail.contains("source window limit") || detail.contains("analysis window limit")
+                    }))
+        })
+}
+
+async fn read_source(
+    repo: &Repository,
+    owner: &str,
+    run: &AnalysisRun,
+    dataset: DatasetRef,
+    cancel: &AtomicBool,
+) -> Result<Option<ComputeSource>> {
+    let can_scan = can_scan(run);
+    if can_scan
+        && dataset
+            .row_count
+            .is_some_and(|total| total > engine::MAX_ANALYSIS_ROWS as u64)
+    {
+        return read_full(repo, owner, &run.scope, dataset, cancel).await;
+    }
+    match read_window(repo, owner, &run.scope, dataset, cancel).await? {
+        Some(window) if can_scan && window.limit.is_some() => {
+            read_full(repo, owner, &run.scope, window.dataset, cancel).await
+        }
+        Some(window) => Ok(Some(ComputeSource::Window(window))),
+        None => Ok(None),
+    }
+}
+
 fn complete(lease: &DeliveryLease) -> DurableToolOutcome {
     DurableToolOutcome::Complete {
         result_ref: format!("analysis:{}", lease.task.job_id),
@@ -220,10 +322,9 @@ pub(super) async fn execute(
         };
     }
 
-    // One pinned window per delivery attempt. Every stage, including
-    // verification, sees the same deterministic prefix of authorized rows.
-    let mut dataset = Some(dataset);
-    let mut source: Option<Arc<SourceWindow>> = None;
+    // Reuse the pinned reduction across stages, then verify it against a
+    // fresh pass. Detailed windowed algorithms retain their explicit scope.
+    let mut source: Option<Arc<ComputeSource>> = None;
     for (position, &index) in work.iter().enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Ok(interrupted());
@@ -235,9 +336,13 @@ pub(super) async fn execute(
         if !analysis::save_run_for_worker(repo, lease, &run, false).await? {
             return Ok(DurableToolOutcome::Stale);
         }
-        if let Some(dataset) = dataset.take() {
-            let window = match read_window(repo, &owner, &run.scope, dataset, cancel).await {
-                Ok(Some(window)) => window,
+        let fresh_scan =
+            stage == Stage::Verify && matches!(source.as_deref(), Some(ComputeSource::Full(_)));
+        if source.is_none() || fresh_scan {
+            // Drop the first reduction before allocating a second one.
+            drop(source.take());
+            let input = match read_source(repo, &owner, &run, dataset.clone(), cancel).await {
+                Ok(Some(input)) => input,
                 Ok(None) => return Ok(interrupted()),
                 Err(error) if error.downcast_ref::<analysis::ScopeError>().is_some() => {
                     return fail_stage(
@@ -252,7 +357,7 @@ pub(super) async fn execute(
                 }
                 Err(error) => return Err(error),
             };
-            source = Some(Arc::new(window));
+            source = Some(Arc::new(input));
         }
         let input = Arc::clone(source.as_ref().expect("the first stage loads its source"));
         let scope = run.scope.clone();
@@ -265,6 +370,10 @@ pub(super) async fn execute(
             .cloned()
             .collect();
         let task = tokio::task::spawn_blocking(move || {
+            let input = match input.as_ref() {
+                ComputeSource::Window(window) => window,
+                ComputeSource::Full(source) => return source.run_stage(stage, lens, &upstream),
+            };
             let mut output = if full {
                 engine::run_full_stage(
                     stage,

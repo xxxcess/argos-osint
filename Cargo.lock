@@ -2580,6 +2580,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "csv",
  "dirs",
  "fleetworks-contracts",
  "fleetworks-workstation",

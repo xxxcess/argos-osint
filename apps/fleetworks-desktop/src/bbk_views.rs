@@ -524,13 +524,6 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
         return None;
     }
     let apps = bbk::listed_apps(&state.bbk.apps);
-    let analytical = crate::analysis_views::catalog_rows(
-        state,
-        "workstation-analysis-app",
-        false,
-        preferences,
-        kit,
-    );
     let mut body = rune::col()
         .key("workstation-apps")
         .role("region")
@@ -548,17 +541,14 @@ pub(crate) fn apps_row(state: &State, preferences: ViewPreferences, kit: &Kit) -
             None,
             kit,
         ));
-    if apps.is_empty() && analytical.is_empty() {
+    if apps.is_empty() {
         body = body.child(quiet(not_ready_text(state), kit).key("workstation-apps-empty"));
     }
     let mut list = rune::col().role("list").w_full().gap(8.0);
     for app in &apps {
         list = list.child(app_tile(app, "workstation-app", preferences, kit));
     }
-    Some(material::glass_panel(
-        body.child(list.children(analytical)),
-        preferences,
-    ))
+    Some(material::glass_panel(body.child(list), preferences))
 }
 
 /// The Apps destination.
@@ -587,9 +577,7 @@ fn apps_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         ));
     }
     let apps = bbk::listed_apps(&state.bbk.apps);
-    let analytical =
-        crate::analysis_views::catalog_rows(state, "analysis-app", true, preferences, kit);
-    if apps.is_empty() && analytical.is_empty() {
+    if apps.is_empty() {
         body = body.child(quiet(not_ready_text(state), kit).key("apps-empty"));
         if matches!(state.bbk.apps, Load::Failed(_)) {
             body = body.child(
@@ -605,7 +593,7 @@ fn apps_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     for app in &apps {
         list = list.child(app_tile(app, "apps-app", preferences, kit));
     }
-    body.child(list.children(analytical))
+    body.child(list)
 }
 
 fn back_button(kit: &Kit, preferences: ViewPreferences) -> El {

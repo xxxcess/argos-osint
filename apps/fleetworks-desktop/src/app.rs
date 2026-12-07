@@ -501,6 +501,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, page: Page) {
+        let previous = self.page;
         self.discard_actor_seed_wizard();
         if self.connection_setup_active() && (self.pairing.busy() || self.pairing.paused) {
             self.disconnect();
@@ -523,6 +524,7 @@ impl State {
         self.selected_readiness = None;
         self.confirm_maintenance_dialog = false;
         self.inbox.clear_focus_return();
+        self.close_analysis_output();
         self.page = if self.connected() || page == Page::Workstation {
             page
         } else {
@@ -545,6 +547,15 @@ impl State {
         self.sync_log_visibility();
         if self.connected() {
             self.refresh_page();
+            if previous == Page::Jobs
+                && self.page == Page::Brain
+                && matches!(
+                    self.analysis.data,
+                    Some(crate::analysis::DataPage::Profile | crate::analysis::DataPage::Lens(_))
+                )
+            {
+                self.refresh_dataset_profile();
+            }
         }
     }
 
@@ -1834,6 +1845,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         format!("screen-{}", state.page.key())
     };
     let page_body = views::page(state, cx, &kit, &mut layers);
+    crate::analysis_views::published_dialog(state, cx, preferences, &kit, &mut layers);
     // Keep the shell chrome's tint and rim without continuously blurring the backdrop.
     let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 

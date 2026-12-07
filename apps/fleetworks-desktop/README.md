@@ -154,7 +154,7 @@ After updating maintenance code, close an already running Fleetworks app, then r
 
 **Data** searches the actor index and opens dossiers. Select the **Actors** avatar to browse the catalog. Vault filters tool-provider key slots and opens a masked key editor from each authorized provider avatar. Roles opens model assignments and ordered fallbacks from a role avatar grid. Tools filters the advertised tool grid. Jobs shows server-enforced workstation activity and the selected job's authorized actions above its operational logs.
 
-On Embedded, use **Data → Import CSV** for a custom dataset or open Analyze from Actors or a BBK game. The seven analysis apps share field selection, an analysis pipeline, evidence and Jobs. [Dataset Intelligence](../../docs/wiki/code/dataset-analysis.md)
+On Embedded, use **Data → Datasets** to import a CSV or open a stored dataset. The dataset workspace profiles the stored revision, suggests products, and opens the selected analysis and its evidence. Actors and BBK offer authorized dataset projections through Data. Launch BBK from **Workstation Status → Apps**. [Dataset Intelligence](../../docs/wiki/code/dataset-analysis.md)
 
 Durable acceptance is queued, not completed. Uncertain requests retain the exact request/body/context and original registration for read-only reconciliation. Changing a gateway fences old responses, caches and confirmations. Missing optional services disable only affected actions. Unknown values remain unavailable; app navigation never submits backend work.
 

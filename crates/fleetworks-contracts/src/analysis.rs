@@ -4,6 +4,15 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+mod products;
+
+pub use products::tentative_products;
+pub use products::DatasetProduct;
+pub use products::DatasetProfile;
+pub use products::ProductStatus;
+pub use products::ProfileColumn;
+pub use products::PublishedProduct;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -605,6 +614,9 @@ impl CsvUploadRequest {
 pub enum AnalysisRequest {
     List,
     Dataset(DatasetKey),
+    Profile {
+        scope: AnalysisScope,
+    },
     Run {
         scope: AnalysisScope,
         lens: Lens,
@@ -635,6 +647,17 @@ impl AnalysisRequest {
         match self {
             Self::List => Ok(()),
             Self::Dataset(key) => key.validate(),
+            Self::Profile { scope } => {
+                scope.validate()?;
+                if !scope.fields.is_empty()
+                    || scope.group_field.is_some()
+                    || scope.order_field.is_some()
+                    || scope.target_field.is_some()
+                {
+                    return Err(AnalysisContractError);
+                }
+                Ok(())
+            }
             Self::Run {
                 scope, request_id, ..
             } => {
@@ -668,6 +691,7 @@ impl AnalysisRequest {
 pub enum AnalysisResponse {
     Datasets(Vec<DatasetRef>),
     Dataset(DatasetRef),
+    Profile(DatasetProfile),
     Run(AnalysisRun),
     Latest(Option<AnalysisRun>),
     Evidence(AnalysisRow),

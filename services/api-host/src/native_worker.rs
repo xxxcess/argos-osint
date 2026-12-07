@@ -578,6 +578,8 @@ async fn handle(
                     .await
             } else if lease.task.pool == setup_jobs::REINDEX_POOL {
                 reindex_job::execute(repo, &lease.task, &cancel).await
+            } else if analysis_delivery && lease.task.operation == analysis::PROFILE_OPERATION {
+                analysis::execute_profile(repo, &lease, &cancel).await
             } else if analysis_delivery {
                 analysis_job::execute(repo, &lease, &cancel).await
             } else {

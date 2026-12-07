@@ -8,10 +8,87 @@ use super::AnalysisScope;
 use super::DatasetRef;
 use super::Finding;
 use super::FindingData;
+use super::FullSource;
 use super::Lens;
 use super::Stage;
 use super::StageStatus;
 use super::Verification;
+
+#[test]
+fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
+    let (dataset, scope, _) = fixture();
+    let scan = |page_size| {
+        let mut scan = FullSource::new(&scope, dataset.clone()).expect("valid pinned scope");
+        for start in (0..5_000).step_by(page_size) {
+            let page: Vec<_> = (start..(start + page_size).min(5_000))
+                .map(|index| {
+                    let (day, amount) = if index < 4_096 {
+                        ("2026-08-17", "10")
+                    } else {
+                        ("2026-08-24", "50")
+                    };
+                    AnalysisRow::new(
+                        format!("csv/{index}"),
+                        ["North", day, amount, "delivered"]
+                            .map(|value| Some(value.to_owned()))
+                            .into(),
+                    )
+                })
+                .collect();
+            scan.observe_page(&page).expect("valid stored page");
+        }
+        scan
+    };
+    let source = scan(64);
+    let replay = scan(47);
+    for (lens, title, expected_row) in [
+        (
+            Lens::Pulse,
+            "Weekly trend",
+            vec!["North", "2026-08-24", "904", "904", "50.000"],
+        ),
+        (
+            Lens::Ensemble,
+            "Group comparison",
+            vec!["North", "5000", "5000", "17.232"],
+        ),
+    ] {
+        let mut findings = Vec::new();
+        for stage in Stage::ALL
+            .into_iter()
+            .take_while(|stage| *stage < Stage::Verify)
+        {
+            let output = source.run_stage(stage, lens, &findings);
+            assert_eq!(output.receipt.rows_read, 5_000);
+            assert_eq!(output.receipt.rows_total, Some(5_000));
+            findings.extend(output.findings);
+        }
+        let result = findings
+            .iter()
+            .find(|finding| finding.title == title)
+            .expect("full-source product");
+        let Some(FindingData::Table { rows, .. }) = &result.data else {
+            panic!("expected a product table");
+        };
+        assert_eq!(rows[0], expected_row);
+        let verified = replay.run_stage(Stage::Verify, lens, &findings);
+        assert_eq!(verified.receipt.status, StageStatus::Complete);
+        assert_eq!(verified.findings[0].verification, Verification::Verified);
+        findings
+            .iter_mut()
+            .find(|finding| finding.title == title)
+            .expect("stored product")
+            .evidence
+            .push("another-revision/row".to_owned());
+        assert_eq!(
+            replay
+                .run_stage(Stage::Verify, lens, &findings)
+                .receipt
+                .status,
+            StageStatus::Failed,
+        );
+    }
+}
 
 fn fixture() -> (DatasetRef, AnalysisScope, Vec<AnalysisRow>) {
     let key = DatasetKey::Csv {

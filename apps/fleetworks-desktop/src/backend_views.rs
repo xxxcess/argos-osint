@@ -1448,12 +1448,17 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             if state.analysis_supported() && detail.job.operation == crate::analysis::JOB_OPERATION
             {
                 let id = detail.job.id.clone();
+                let completed = matches!(detail.job.state.as_str(), "completed" | "succeeded");
                 actions = actions.child(
                     ActionButton::new("View findings")
                         .key("analysis-job-findings")
                         .icon(&icons::OBSERVE)
                         .on_press_tx(move |state: &mut State, tx| {
-                            state.open_analysis_job(id.clone(), tx)
+                            if completed {
+                                state.open_completed_analysis_job(id.clone(), tx);
+                            } else {
+                                state.open_analysis_job(id.clone(), tx);
+                            }
                         })
                         .build(kit, preferences, pointer_ref),
                 );

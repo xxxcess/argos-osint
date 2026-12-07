@@ -31,6 +31,7 @@ mod tests {
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 #[cfg(unix)]
 use std::io::Read;
 use std::net::SocketAddr;
@@ -65,8 +66,10 @@ use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
@@ -1184,6 +1187,181 @@ async fn verify_analysis_latest(client: &Client, expected: &AnalysisRun) {
     );
 }
 
+async fn dataset_profile(client: &Client, scope: &AnalysisScope) -> DatasetProfile {
+    let AnalysisResponse::Profile(profile) = client
+        .analysis(AnalysisRequest::Profile {
+            scope: scope.clone(),
+        })
+        .await
+        .expect("read the profile of the stored dataset")
+    else {
+        panic!("expected a dataset profile checkpoint");
+    };
+    profile
+}
+
+async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> DatasetProfile {
+    let initial = dataset_profile(client, scope).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut checkpoint = initial;
+        loop {
+            match checkpoint.status {
+                RunStatus::Completed => return checkpoint,
+                RunStatus::Queued | RunStatus::Running => {}
+                other => panic!(
+                    "profile ended as {other:?}: {:?}",
+                    checkpoint.failure_reason
+                ),
+            }
+            assert!(checkpoint.rows_profiled <= checkpoint.total_rows.expect("stored row count"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let next = dataset_profile(client, scope).await;
+            assert_eq!(next.job_id, checkpoint.job_id);
+            assert!(next.rows_profiled >= checkpoint.rows_profiled);
+            checkpoint = next;
+        }
+    })
+    .await
+    .expect("dataset profile to complete")
+}
+
+async fn verify_data_first_workspace(
+    client: &Client,
+    fixture_dir: &Path,
+) -> (AnalysisScope, DatasetProfile, AnalysisRun) {
+    let clean = client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list datasets on the clean workstation");
+    let AnalysisResponse::Datasets(datasets) = clean else {
+        panic!("expected the clean dataset catalog");
+    };
+    assert!(datasets
+        .iter()
+        .all(|item| !matches!(item.key, DatasetKey::Csv { .. })));
+
+    let csv = fixture_dir.join("delivery_events.csv");
+    let mut contents =
+        String::from("event_time,region,carrier,shipment_id,delivery_minutes,final_status\n");
+    for (week, starting) in [
+        "2026-06-08",
+        "2026-06-15",
+        "2026-06-22",
+        "2026-06-29",
+        "2026-07-06",
+        "2026-07-13",
+        "2026-07-20",
+        "2026-07-27",
+        "2026-08-03",
+        "2026-08-10",
+        "2026-08-17",
+        "2026-08-24",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let minutes = if week == 11 { 72 } else { 54 };
+        for row in 0..400 {
+            let carrier = row % 4;
+            writeln!(
+                contents,
+                "{starting},North,carrier-{carrier},shipment-{week}-{row},{minutes},delivered"
+            )
+            .expect("write synthetic row");
+        }
+    }
+    tokio::fs::write(&csv, contents)
+        .await
+        .expect("write the clean-profile fixture");
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&csv).await.expect("open fixture"),
+            "delivery_events.csv".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .expect("import the dataset into the clean workstation");
+    assert_eq!(dataset.row_count, Some(4_800));
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    tokio::fs::remove_file(csv)
+        .await
+        .expect("remove the source file after commit");
+
+    let profile = await_dataset_profile(client, &scope).await;
+    assert_eq!(profile.rows_profiled, 4_800);
+    assert_eq!(profile.total_rows, Some(4_800));
+    assert_eq!(profile, dataset_profile(client, &scope).await);
+    let product = |lens| {
+        profile
+            .products
+            .iter()
+            .find(|candidate| candidate.lens == lens)
+            .expect("listed product")
+    };
+    let trend = product(Lens::Pulse);
+    assert_eq!(trend.status, ProductStatus::Recommended);
+    assert_eq!(trend.order_field.as_deref(), Some("event_time"));
+    assert_eq!(trend.measure_field.as_deref(), Some("delivery_minutes"));
+    assert_eq!(product(Lens::Ensemble).status, ProductStatus::Available);
+    assert_eq!(product(Lens::Oracle).status, ProductStatus::Unsupported);
+
+    let mut trend_scope = scope.clone();
+    trend_scope.fields.clone_from(&trend.fields);
+    trend_scope.order_field.clone_from(&trend.order_field);
+    trend_scope.target_field.clone_from(&trend.measure_field);
+    let submitted = analysis_run(
+        client,
+        AnalysisRequest::Run {
+            scope: trend_scope,
+            lens: Lens::Pulse,
+            mode: RunMode::Continue,
+            request_id: "clean-workstation-weekly-trend".to_owned(),
+        },
+    )
+    .await;
+    let published = await_analysis_completion(client, &submitted.job_id).await;
+    for stage in [Stage::Analyze, Stage::Verify, Stage::Publish] {
+        let receipt = published
+            .receipts
+            .iter()
+            .find(|receipt| receipt.stage == stage)
+            .expect("product receipt");
+        assert_eq!(receipt.status, StageStatus::Complete);
+        assert_eq!(receipt.rows_read, 4_800);
+        assert_eq!(receipt.rows_total, Some(4_800));
+    }
+    let weekly = published
+        .findings
+        .iter()
+        .find(|finding| finding.title == "Weekly trend")
+        .expect("weekly trend finding");
+    assert_eq!(weekly.verification, Verification::Verified);
+    let Some(FindingData::Table { columns, rows }) = weekly.data.as_ref() else {
+        panic!("expected the verified trend table");
+    };
+    let week = columns
+        .iter()
+        .position(|label| label == "Week starting")
+        .expect("weekly index");
+    let mean = columns
+        .iter()
+        .position(|label| label == "Mean delivery_minutes")
+        .expect("numeric measure");
+    let last = rows
+        .iter()
+        .find(|row| row[week] == "2026-08-24")
+        .expect("week past the old prefix");
+    assert_eq!(last[mean].parse::<f64>().expect("mean delivery time"), 72.0);
+    verify_analysis_latest(client, &published).await;
+    let ready = dataset_profile(client, &scope).await;
+    assert_eq!(ready.job_id, profile.job_id);
+    assert!(ready
+        .published
+        .iter()
+        .any(|product| product.lens == Lens::Pulse && product.job_id == published.job_id));
+    (scope, ready, published)
+}
+
 async fn verify_bbk_analysis_projection(client: &Client) -> DatasetKey {
     let sessions = client
         .bbk_sessions(&SessionsQuery::default())
@@ -1264,6 +1442,9 @@ async fn verify_analysis_workstation_isolation(
     for request in [
         AnalysisRequest::Dataset(published.scope.dataset.clone()),
         AnalysisRequest::Dataset(bbk_key),
+        AnalysisRequest::Profile {
+            scope: published.scope.clone(),
+        },
         AnalysisRequest::Status {
             job_id: published.job_id.clone(),
         },
@@ -1325,6 +1506,8 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     let registered = base
         .with_registered_context(&registration)
         .expect("registered analysis client");
+    let (profile_scope, persisted_profile, delivered_trend) =
+        Box::pin(verify_data_first_workspace(&registered, fixtures.path())).await;
     registered
         .bbk_create_session(&SessionCreateRequest {
             request_id: "parity-analysis-fixture-bbk".to_owned(),
@@ -1349,6 +1532,11 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
         .with_registered_context(&registration)
         .expect("reattach Embedded analysis workstation");
     verify_analysis_latest(&client, &published).await;
+    verify_analysis_latest(&client, &delivered_trend).await;
+    assert_eq!(
+        dataset_profile(&client, &profile_scope).await,
+        persisted_profile
+    );
     drop(client);
     assert!(
         restarted

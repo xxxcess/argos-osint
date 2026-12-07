@@ -549,7 +549,6 @@ impl State {
         let autopilot_turn = !self.fixture
             && self.apps_supported()
             && self.page == crate::app::Page::Apps
-            && self.analysis.app.is_none()
             && self.bbk.screen == Screen::Game
             && !self.bbk.busy
             && self.bbk.error.is_none()
@@ -595,7 +594,6 @@ impl State {
             return;
         }
         self.navigate_destination(crate::app::Page::Apps, tx);
-        self.analysis.close_apps();
         self.bbk.clear_board_input();
         self.bbk.notice = None;
         self.bbk.error = None;

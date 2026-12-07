@@ -44,8 +44,21 @@ DEFINE FIELD IF NOT EXISTS lens ON analysis_run TYPE string;
 DEFINE FIELD IF NOT EXISTS covered ON analysis_run TYPE int;
 DEFINE FIELD IF NOT EXISTS saved_at ON analysis_run TYPE datetime;
 DEFINE FIELD IF NOT EXISTS payload ON analysis_run TYPE string;
+DEFINE FIELD IF NOT EXISTS source_hash ON analysis_run TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS published ON analysis_run TYPE option<bool>;
 DEFINE INDEX IF NOT EXISTS analysis_run_scope ON analysis_run FIELDS owner, scope_hash, lens, saved_at;
 DEFINE INDEX IF NOT EXISTS analysis_run_owner ON analysis_run FIELDS owner;
+DEFINE INDEX IF NOT EXISTS analysis_run_product ON analysis_run FIELDS owner, source_hash, lens, published, saved_at;
 DEFINE EVENT IF NOT EXISTS analysis_run_retired ON job WHEN $event = 'DELETE' THEN {
     DELETE type::record('analysis_run', record::id($before.id)) RETURN NONE;
+};
+
+-- Incremental column evidence and cursor are committed with the profile job.
+DEFINE TABLE IF NOT EXISTS analysis_profile SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS owner ON analysis_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_hash ON analysis_profile TYPE string;
+DEFINE FIELD IF NOT EXISTS payload ON analysis_profile TYPE string;
+DEFINE INDEX IF NOT EXISTS analysis_profile_scope ON analysis_profile FIELDS owner, scope_hash;
+DEFINE EVENT IF NOT EXISTS analysis_profile_retired ON job WHEN $event = 'DELETE' THEN {
+    DELETE type::record('analysis_profile', record::id($before.id)) RETURN NONE;
 };

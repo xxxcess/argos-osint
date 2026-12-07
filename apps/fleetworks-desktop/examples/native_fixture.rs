@@ -1225,7 +1225,13 @@ mod native {
                     analysis_scene(state, "data-collections")
                 }),
                 ("analysis-import", |state| analysis_scene(state, "import")),
+                ("analysis-profiling", |state| {
+                    analysis_scene(state, "profiling")
+                }),
                 ("analysis-profile", |state| analysis_scene(state, "profile")),
+                ("analysis-product-modal", |state| {
+                    analysis_scene(state, "product-modal")
+                }),
                 ("analysis-apps", |state| analysis_scene(state, "apps")),
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")

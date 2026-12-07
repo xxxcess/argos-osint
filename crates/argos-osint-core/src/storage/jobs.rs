@@ -217,7 +217,7 @@ pub fn job_app(operation: &str) -> &'static str {
             "brain"
         }
         "summaries" | "summary" => "intel",
-        super::analysis::POOL => "analysis",
+        super::analysis::POOL | super::analysis::PROFILE_OPERATION => "analysis",
         _ => "jobs",
     }
 }

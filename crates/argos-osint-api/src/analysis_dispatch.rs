@@ -22,6 +22,7 @@ use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvUploadRequest;
+use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
@@ -98,6 +99,9 @@ impl LocalGateway {
                     .map_err(analysis_error)?
                     .ok_or_else(crate::missing)?,
             ),
+            AnalysisRequest::Profile { scope } => {
+                AnalysisResponse::Profile(self.ensure_profile(&context, &scope).await?)
+            }
             AnalysisRequest::Run {
                 scope,
                 lens,
@@ -118,7 +122,8 @@ impl LocalGateway {
                     .await
                     .map_err(analysis_error)?;
                 if let Some(run) = latest.as_ref() {
-                    self.authorize_analysis_job(&context, &run.job_id).await?;
+                    self.authorize_dataset_job(&context, &run.job_id, analysis::POOL)
+                        .await?;
                 }
                 AnalysisResponse::Latest(latest)
             }
@@ -137,18 +142,132 @@ impl LocalGateway {
         Ok(IpcPayload::Analysis(response))
     }
 
-    async fn authorize_analysis_job(
+    async fn authorize_dataset_job(
         &self,
         context: &ResolvedRequest,
         job_id: &str,
+        operation: &str,
     ) -> Result<(), DispatchError> {
         let repo = &self.state.repo;
         let scope = activity::scope_for_request(repo, context, None).await?;
         let row = activity::authorized_job(repo, context, &scope, job_id).await?;
-        if row.job.operation != analysis::POOL || !row.private_details_available {
+        if row.job.operation != operation || !row.private_details_available {
             return Err(crate::missing().into());
         }
         Ok(())
+    }
+
+    async fn ensure_profile(
+        &self,
+        context: &ResolvedRequest,
+        scope: &AnalysisScope,
+    ) -> Result<DatasetProfile, DispatchError> {
+        let repo = &self.state.repo;
+        let registration = context.registered()?;
+        let owner = &registration.workstation_id;
+        let key = analysis::profile_key(
+            context.scope_id(),
+            &registration.deployment_id,
+            owner,
+            scope,
+        )
+        .map_err(crate::internal)?;
+        if let Some(profile) = analysis::read_profile(repo, owner, &key, scope)
+            .await
+            .map_err(analysis_error)?
+        {
+            return self.present_profile(context, scope, profile).await;
+        }
+        if !context.permits(Permission::SubmitInteractive) {
+            return Err(ContextFailure::forbidden().into());
+        }
+
+        // The revision key fences deduplication. A new identity after an
+        // intentional Jobs history retirement cannot replay an old job.
+        let now = Utc::now();
+        let identity = format!("{key}:{}", now.to_rfc3339());
+        let job_id = format!("profile-{:x}", Sha256::digest(identity.as_bytes()));
+        let admission = crate::admission::capture(&self.state, context, &job_id).await?;
+        let operation = analysis::PROFILE_OPERATION;
+        let task_id = format!("{job_id}-scan");
+        let job = NewJob {
+            id: &job_id,
+            kind: "analysis",
+            operation,
+            parent: None,
+            created_at: now,
+        };
+        let task = NewTask {
+            id: &task_id,
+            job: &job_id,
+            pool: analysis::POOL,
+            operation,
+            priority: 50,
+            deps: Vec::new(),
+            input_hash: &key,
+            created_at: now,
+        };
+        run_tx(repo.db(), RetryPolicy::default(), |tx| {
+            let (key, job, task, admission) = (&key, &job, &task, &admission);
+            async move {
+                let prepared = analysis::prepare_profile_in(&tx, owner, key, scope).await?;
+                if let analysis::ProfileAdmission::New(dataset) = prepared {
+                    let created = job_dispatch::submit_in(&tx, job, task).await?;
+                    admission.record_in(&tx, job.id, operation, created).await?;
+                    if created {
+                        analysis::insert_profile_in(
+                            &tx,
+                            owner,
+                            key,
+                            scope.clone(),
+                            &dataset,
+                            job.id,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|error| match &error {
+            TxError::Abort(code) if code == "dataset_profile_source_missing" => {
+                crate::missing().into()
+            }
+            TxError::Abort(code) if code == analysis::SOURCE_CHANGED => DispatchError::new(
+                StatusCode::CONFLICT,
+                "Source revision changed. Reselect the dataset.",
+            ),
+            TxError::Abort(code) if code == "analysis_admission_busy" => DispatchError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Analysis queue is full. Finish or cancel a queued analysis.",
+            ),
+            _ => crate::internal(error).into(),
+        })?;
+        let profile = analysis::read_profile(repo, owner, &key, scope)
+            .await
+            .map_err(analysis_error)?
+            .ok_or_else(crate::missing)?;
+        self.present_profile(context, scope, profile).await
+    }
+
+    async fn present_profile(
+        &self,
+        context: &ResolvedRequest,
+        scope: &AnalysisScope,
+        mut profile: DatasetProfile,
+    ) -> Result<DatasetProfile, DispatchError> {
+        self.authorize_dataset_job(context, &profile.job_id, analysis::PROFILE_OPERATION)
+            .await?;
+        if profile.status == RunStatus::Completed {
+            let repo = &self.state.repo;
+            let activity = activity::scope_for_request(repo, context, None).await?;
+            profile.published =
+                analysis::latest_publications(repo, context.scope_id(), &activity, scope)
+                    .await
+                    .map_err(analysis_error)?;
+        }
+        Ok(profile)
     }
 
     async fn analysis_status(
@@ -156,7 +275,8 @@ impl LocalGateway {
         context: &ResolvedRequest,
         job_id: &str,
     ) -> Result<AnalysisRun, DispatchError> {
-        self.authorize_analysis_job(context, job_id).await?;
+        self.authorize_dataset_job(context, job_id, analysis::POOL)
+            .await?;
         analysis::read_run(
             &self.state.repo,
             &context.registered()?.workstation_id,
@@ -193,7 +313,8 @@ impl LocalGateway {
             .await
             .map_err(analysis_error)?;
         if let Some(previous) = present {
-            self.authorize_analysis_job(context, &job_id).await?;
+            self.authorize_dataset_job(context, &job_id, analysis::POOL)
+                .await?;
             return if previous.scope == scope && previous.lens == lens && previous.mode == mode {
                 Ok(previous)
             } else {
@@ -211,7 +332,7 @@ impl LocalGateway {
             .map_err(analysis_error)?;
         if let Some(candidate) = prior.as_ref() {
             if let Err(error) = self
-                .authorize_analysis_job(context, &candidate.job_id)
+                .authorize_dataset_job(context, &candidate.job_id, analysis::POOL)
                 .await
             {
                 if !matches!(error.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
@@ -415,11 +536,22 @@ fn plan_stages(run: &mut AnalysisRun, prior: Option<&AnalysisRun>) -> Result<(),
         RunMode::Continue | RunMode::Full => Stage::Publish,
         _ => return Err(DispatchError::bad_request("Unsupported analysis mode")),
     };
+    let shared_window = prior.is_none_or(|prior| {
+        prior.receipts.iter().all(|receipt| {
+            receipt
+                .rows_total
+                .is_none_or(|total| total <= receipt.rows_read)
+                && receipt.detail.as_deref().is_none_or(|detail| {
+                    detail != argos_osint_core::analysis::FULL_SOURCE_RECEIPT
+                        && !detail.contains("window limit")
+                })
+        })
+    });
     let mut contiguous = true;
     for stage in Stage::ALL {
         let reused = prior
             .filter(|prior| {
-                matches!(stage, Stage::Ingest | Stage::Extract | Stage::Vet)
+                (shared_window && matches!(stage, Stage::Ingest | Stage::Extract | Stage::Vet))
                     || (prior.mode == RunMode::Full) == (run.mode == RunMode::Full)
             })
             .and_then(|prior| {

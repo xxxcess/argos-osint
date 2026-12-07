@@ -1,0 +1,369 @@
+//! Bounded synthetic replies for the production native views and input tests.
+
+use fleetworks_contracts::analysis::AnalysisRow;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::CsvDelimiter;
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::GraphEdge;
+use fleetworks_contracts::analysis::GraphEdgeKind;
+use fleetworks_contracts::analysis::GraphNode;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageReceipt;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+
+use crate::analysis::AppPage;
+use crate::analysis::DataPage;
+use crate::analysis::JOB_OPERATION;
+use crate::app::Load;
+use crate::app::Page;
+use crate::app::State;
+use crate::backend::ActivityJob;
+use crate::backend::JobDetail;
+
+fn dataset(
+    key: DatasetKey,
+    title: &str,
+    revision: &str,
+    fields: &[&str],
+    count: u64,
+) -> DatasetRef {
+    let mut profile = DatasetRef::new(
+        key,
+        title.to_owned(),
+        revision.to_owned(),
+        fields.iter().map(|field| (*field).to_owned()).collect(),
+    );
+    profile.row_count = Some(count);
+    profile
+}
+
+fn table(columns: &[&str], rows: &[&[&str]]) -> FindingData {
+    FindingData::Table {
+        columns: columns.iter().map(|value| (*value).to_owned()).collect(),
+        rows: rows
+            .iter()
+            .map(|row| row.iter().map(|value| (*value).to_owned()).collect())
+            .collect(),
+    }
+}
+
+fn finding(lens: Lens) -> Finding {
+    let (title, detail, method, status, data) = match lens {
+        Lens::Spectrum => ("Transit time profile", "Transit time is present in 11 of 12 records.", "Exact column counts", Verification::Verified,
+            table(&["Field", "Present", "Missing"], &[&["Transit days", "11", "1"], &["Region", "12", "0"]])),
+        Lens::Sentinel => ("One missing transit time", "Record CSV-7 has no transit time. Its other source values are present.", "Missing-value audit", Verification::Verified,
+            table(&["Source row", "Field", "State"], &[&["csv-7", "Transit days", "Missing"]])),
+        Lens::Resolve => ("Similar order records", "Two rows share the same region and product. Review the IDs before using them as a match.", "Attribute overlap", Verification::Inferred,
+            table(&["First row", "Second row", "Shared attributes"], &[&["csv-7", "csv-9", "Region, Product"]])),
+        Lens::Nexus => ("Orders by warehouse", "Connections represent a shared warehouse field in the source rows.", "Shared-attribute relationships", Verification::Observed,
+            FindingData::Graph {
+                nodes: [("csv-7", "Order 7"), ("csv-9", "Order 9"), ("west", "West depot")].into_iter()
+                    .map(|(id, label)| GraphNode::new(id.to_owned(), label.to_owned())).collect(),
+                edges: [("csv-7", "west"), ("csv-9", "west")].into_iter()
+                    .map(|(from, to)| GraphEdge::new(from.to_owned(), to.to_owned(), GraphEdgeKind::SharedAttribute)).collect(),
+            }),
+        Lens::Ensemble => ("Orders by region", "Seven orders are in West and five are in East.", "Exact group counts", Verification::Verified,
+            table(&["Region", "Orders"], &[&["West", "7"], &["East", "5"]])),
+        Lens::Pulse => ("Changes across shipment dates", "The three observed dates contain three, four, and five orders.", "Grouped temporal observations", Verification::Verified,
+            table(&["Date", "Orders"], &[&["2026-11-12", "3"], &["2026-11-13", "4"], &["2026-11-14", "5"]])),
+        _ => ("Delay prediction prerequisites", "Only two labeled delays are available. The sample cannot support a held-out estimate.", "Target eligibility check", Verification::Unsupported,
+            table(&["Outcome", "Labeled rows"], &[&["Late", "2"], &["On time", "10"]])),
+    };
+    let mut result = Finding::new(
+        title.to_owned(),
+        detail.to_owned(),
+        method.to_owned(),
+        status,
+    );
+    result.stage = super::lens_stage(lens);
+    result.lens = Some(lens);
+    result.denominator = Some(12);
+    result.evidence = vec!["csv-7".to_owned()];
+    result.data = Some(data);
+    if lens == Lens::Oracle {
+        result
+            .limitations
+            .push("A larger labeled revision is needed before evaluating a model.".to_owned());
+    }
+    result
+}
+
+fn job(run: &AnalysisRun, status: &str) -> ActivityJob {
+    let failed = status == "failed";
+    ActivityJob {
+        id: run.job_id.clone(),
+        app: "analysis".to_owned(),
+        title: "Warehouse orders analysis".to_owned(),
+        operation: JOB_OPERATION.to_owned(),
+        state: status.to_owned(),
+        phase: if failed { "Vet" } else { "Analyze" }.to_owned(),
+        active_since: "2026-11-14T10:25:00Z".to_owned(),
+        finished_at: if failed { "2026-11-14T10:25:12Z" } else { "" }.to_owned(),
+        progress_done: Some(if failed { 2 } else { 4 }),
+        progress_total: Some(7),
+        error_summary: if failed {
+            "The source revision is no longer available."
+        } else {
+            ""
+        }
+        .to_owned(),
+        private_details_available: true,
+        activity_actions_available: false,
+        status_only: false,
+        can_cancel: false,
+        can_retry: false,
+        can_stop: false,
+        stop_pauses: false,
+        can_resume: false,
+        can_delete: false,
+        action_reason_code: String::new(),
+    }
+}
+
+impl State {
+    /// Install one synthetic analysis reply in the normal App, Data or Job view.
+    pub fn seed_analysis_fixture(&mut self, scene: &str) -> bool {
+        if !self.fixture {
+            return false;
+        }
+        self.backend_kind = fleetworks_workstation::native::BackendKind::Local;
+        let capabilities = self
+            .connection
+            .capabilities
+            .get_or_insert_with(Default::default);
+        if !capabilities
+            .features
+            .iter()
+            .any(|feature| feature == DATASET_ANALYSIS_FEATURE)
+        {
+            capabilities
+                .features
+                .push(DATASET_ANALYSIS_FEATURE.to_owned());
+        }
+
+        for permission in [
+            fleetworks_contracts::context::Permission::SubmitInteractive,
+            fleetworks_contracts::context::Permission::MaintainBackend,
+            fleetworks_contracts::context::Permission::CancelJob,
+            fleetworks_contracts::context::Permission::StopJob,
+        ] {
+            if !capabilities.permissions.contains(&permission) {
+                capabilities.permissions.push(permission);
+            }
+        }
+
+        let csv = dataset(
+            DatasetKey::Csv {
+                id: "fixture-csv".to_owned(),
+            },
+            "Warehouse orders",
+            "warehouse-20261114",
+            &[
+                "Order",
+                "Region",
+                "Product",
+                "Ship date",
+                "Transit days",
+                "Late",
+            ],
+            12,
+        );
+        let actors = dataset(
+            DatasetKey::Actors,
+            "Actors",
+            "actors-fixture",
+            &["Actor", "Category", "Region"],
+            3,
+        );
+        let bbk = dataset(
+            DatasetKey::Bbk { session_id: None },
+            "BBK games",
+            "bbk-games-fixture",
+            &["Game", "Ruleset", "Turns"],
+            6,
+        );
+        let bbk_session = dataset(
+            DatasetKey::Bbk {
+                session_id: Some("bbk-fixture".to_owned()),
+            },
+            "Game 2026-12-05 10:30",
+            "bbk-fixture-public",
+            &["Game", "Turn", "Ruleset"],
+            6,
+        );
+        self.analysis.datasets = Load::Ready(vec![actors.clone(), bbk, csv.clone(), bbk_session]);
+        match scene {
+            "data-collections" => {
+                self.page = Page::Brain;
+                return true;
+            }
+            "import" => {
+                self.page = Page::Brain;
+                self.analysis.data = Some(DataPage::Import);
+                self.analysis.csv.path = Some("warehouse-orders.csv".into());
+                self.analysis.csv.delimiter = CsvDelimiter::Auto;
+                return true;
+            }
+            "profile" => {
+                self.page = Page::Brain;
+                self.analysis.data = Some(DataPage::Profile);
+                self.analysis.use_profile(csv);
+                return true;
+            }
+            "apps" => return self.seed_bbk_fixture("apps"),
+            _ => {}
+        }
+
+        let blocked = scene == "stage-blocked";
+        let lens = match scene {
+            "sentinel" => Lens::Sentinel,
+            "resolve" => Lens::Resolve,
+            "nexus" => Lens::Nexus,
+            "ensemble" => Lens::Ensemble,
+            "pulse" | "stage-blocked" => Lens::Pulse,
+            "oracle" => Lens::Oracle,
+            "spectrum" | "inline-evidence" | "jobs-running" | "jobs-failed" | "published"
+            | "workstation-status" | "assistant-off" => Lens::Spectrum,
+            _ => return false,
+        };
+        self.analysis
+            .use_profile(if blocked { actors } else { csv });
+        if let Some(scope) = &mut self.analysis.scope {
+            if !blocked {
+                scope.group_field = Some("Region".to_owned());
+                scope.order_field = Some("Ship date".to_owned());
+                scope.target_field = Some("Late".to_owned());
+            }
+        }
+
+        let Some(scope) = self.analysis.scope.clone() else {
+            return false;
+        };
+        let full = matches!(
+            scene,
+            "published" | "jobs-running" | "jobs-failed" | "workstation-status"
+        );
+        let mode = if full {
+            RunMode::Full
+        } else {
+            RunMode::Stage(super::lens_stage(lens))
+        };
+        let mut run = AnalysisRun::new("analysis-fixture-job".to_owned(), scope, lens, mode);
+        run.status = match scene {
+            "jobs-running" | "workstation-status" => RunStatus::Running,
+            "jobs-failed" => RunStatus::Failed,
+            _ => RunStatus::Completed,
+        };
+        for stage in Stage::ALL {
+            let status = if blocked && stage >= Stage::Analyze {
+                StageStatus::Skipped
+            } else if run.status == RunStatus::Running && stage == Stage::Analyze {
+                StageStatus::Running
+            } else if run.status == RunStatus::Failed && stage == Stage::Vet {
+                StageStatus::Failed
+            } else if (run.status == RunStatus::Running && stage > Stage::Analyze)
+                || (run.status == RunStatus::Failed && stage > Stage::Vet)
+                || (!full && stage > super::lens_stage(lens))
+            {
+                StageStatus::Pending
+            } else {
+                StageStatus::Complete
+            };
+            let mut receipt = StageReceipt::new(stage, status);
+            if status == StageStatus::Complete {
+                receipt.rows_read = if blocked { 3 } else { 12 };
+                receipt.rows_total = Some(receipt.rows_read);
+            }
+            if status == StageStatus::Running {
+                receipt.rows_read = 7;
+                receipt.rows_total = Some(12);
+            }
+            receipt.detail = match status {
+                StageStatus::Failed => Some("The pinned revision could not be read. Select the dataset again before retrying.".to_owned()),
+                StageStatus::Skipped => Some("No ordered observations are present in this Actor dataset.".to_owned()),
+                _ => None,
+            };
+            run.receipts.push(receipt);
+        }
+        if full && run.status == RunStatus::Completed {
+            run.findings = Lens::ALL.into_iter().map(finding).collect();
+        } else if !blocked {
+            run.findings = vec![finding(lens)];
+        }
+        self.analysis.set_run(run.clone());
+        if matches!(scene, "inline-evidence" | "nexus" | "published") {
+            self.analysis.expanded.insert(0);
+        }
+        if scene == "published" {
+            self.reveal_control("analysis-findings");
+        }
+        if scene == "inline-evidence" {
+            self.analysis.evidence.insert(
+                "csv-7".to_owned(),
+                Load::Ready(AnalysisRow::new(
+                    "csv-7".to_owned(),
+                    [
+                        Some("Order 7"),
+                        Some("West"),
+                        Some("Fasteners"),
+                        Some("2026-11-14"),
+                        None,
+                        Some("yes"),
+                    ]
+                    .into_iter()
+                    .map(|value| value.map(str::to_owned))
+                    .collect(),
+                )),
+            );
+            self.reveal_control("analysis-finding-0-details");
+        }
+        if scene == "assistant-off" {
+            let settings = fleetworks_contracts::chat::QaSettings::new(
+                false,
+                fleetworks_contracts::chat::QaPhase::Off,
+                1,
+                1,
+                false,
+            );
+            self.seed_inbox_qa_fixture(settings, None);
+        }
+        match scene {
+            "jobs-running" | "jobs-failed" => {
+                self.page = Page::Jobs;
+                let job = job(
+                    &run,
+                    if scene == "jobs-running" {
+                        "running"
+                    } else {
+                        "failed"
+                    },
+                );
+                self.backend.selected_job = Some(job.id.clone());
+                self.backend.detail = Load::Ready(JobDetail {
+                    job,
+                    stages: Vec::new(),
+                    private_details_available: true,
+                    activity_actions_available: false,
+                    maintenance_result: None,
+                });
+            }
+            "workstation-status" => {
+                self.seed_bbk_fixture("workstation");
+                self.fixture_workstation_active_jobs(vec![job(&run, "running")]);
+            }
+            _ => {
+                self.page = Page::Apps;
+                self.analysis.app = Some(AppPage::Lens(lens));
+            }
+        }
+        true
+    }
+}

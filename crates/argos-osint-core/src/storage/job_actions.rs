@@ -297,6 +297,7 @@ fn pool_for_operation(operation: &str) -> Option<&'static str> {
         "classifier_train" => Some("classifier_train"),
         "actor_reindex" => Some("actor_reindex"),
         "manual_tool" => Some("manual_tools"),
+        super::analysis::POOL => Some(super::analysis::POOL),
         _ => None,
     }
 }
@@ -320,7 +321,7 @@ fn available(head: &Head, registration_id: &str) -> ActionAvailability {
         && !head.children
         && head.state == "queued"
         && head.task_state == "queued"
-        && head.attempts == 0;
+        && (head.attempts == 0 || head.operation == super::analysis::POOL);
     let can_cancel = queued_cancel || checkpoint_cancel.is_some();
     let can_resume =
         matches!(checkpoint_cancel, Some(SeedCancelSource::Paused)) && head.retry_enabled;
@@ -803,7 +804,11 @@ pub async fn perform(
                             .bind(("now", at.clone())),
                         )
                         .await?;
-                        "Cancelled before first execution"
+                        if head.attempts == 0 {
+                            "Cancelled before first execution"
+                        } else {
+                            "Cancelled before next attempt"
+                        }
                     };
                     ("cancelled", message.to_owned(), 1)
                 }

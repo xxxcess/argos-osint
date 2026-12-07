@@ -483,6 +483,12 @@ mod embedded {
                 }
             })
             .await??;
+            if let Err(error) = dataset_store.clear_abandoned_analysis_parts().await {
+                tracing::warn!(
+                    error = %argos_osint_core::provider_diag::sanitize(&error.to_string()),
+                    "Could not clear abandoned CSV transfers"
+                );
+            }
             let degraded_startup = startup.degraded.then(|| DegradedStartup {
                 allocation: resources,
                 preferences: startup.preferences,
@@ -529,8 +535,9 @@ mod embedded {
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
             let bbk = crate::bbk_service::BbkWorker::new(&repo, &layout.root).await;
             bbk.start().await;
-            let mut gateway =
-                LocalGateway::new(state, services, capability_config)?.with_bbk(bbk.service());
+            let mut gateway = LocalGateway::new(state, services, capability_config)?
+                .with_bbk(bbk.service())
+                .with_dataset_analysis();
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(

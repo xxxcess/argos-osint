@@ -1,5 +1,6 @@
 //! Authenticated Inbox QA admission and reads over private Embedded IPC.
 
+mod analysis_evidence;
 mod comparison;
 pub mod context;
 mod conversation;

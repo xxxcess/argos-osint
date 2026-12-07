@@ -57,6 +57,7 @@ use crate::ApiState;
 use crate::AuthenticatedPrincipal;
 
 const LOCAL_PART_ID_PREFIX: &str = "dataset-ipc-";
+const ANALYSIS_PART_ID_PREFIX: &str = "analysis-csv-";
 const MIB: u64 = 1024 * 1024;
 // Covers the actor parser's bounded uniqueness set, current row and scratch space.
 const ACTOR_VALIDATION_MEMORY: u64 = 48 * MIB;
@@ -221,6 +222,11 @@ impl LocalDatasetPart {
         } else {
             self.file.write_all(bytes).await
         }
+    }
+
+    pub(crate) async fn verified_path(&self, size: u64) -> anyhow::Result<&Path> {
+        verify_staged_file(&self.path, &self.file, size).await?;
+        Ok(&self.path)
     }
 }
 
@@ -469,12 +475,42 @@ impl DatasetStore {
         authority: &RegistryAuthority,
         kind: DatasetKind,
     ) -> anyhow::Result<LocalDatasetPart> {
-        self.verify_root().await?;
         let id = format!(
             "{LOCAL_PART_ID_PREFIX}{}",
             argos_osint_core::store::new_id()
         );
+        self.verify_root().await?;
         setup_jobs::begin_upload(repo, authority, &id, kind).await?;
+        self.create_local_part(id).await
+    }
+
+    /// Open a generic CSV transfer under a companion-generated opaque identity.
+    pub(crate) async fn begin_analysis_part(&self) -> anyhow::Result<(String, LocalDatasetPart)> {
+        let id = format!(
+            "{ANALYSIS_PART_ID_PREFIX}{}",
+            argos_osint_core::store::new_id()
+        );
+        let part = self.create_local_part(id.clone()).await?;
+        Ok((id, part))
+    }
+
+    /// Clear abandoned generic CSV transfer files while the companion owns the state lock.
+    pub async fn clear_abandoned_analysis_parts(&self) -> anyhow::Result<()> {
+        self.verify_root().await?;
+        let mut entries = tokio::fs::read_dir(self.root.as_ref()).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| {
+                name.starts_with(ANALYSIS_PART_ID_PREFIX) && name.ends_with(".part")
+            }) && entry.file_type().await?.is_file()
+            {
+                remove_staged_file(&entry.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_local_part(&self, id: String) -> anyhow::Result<LocalDatasetPart> {
         let path = self.path(&id, "part")?;
         self.verify_root().await?;
         let resources = self.embedded.clone();

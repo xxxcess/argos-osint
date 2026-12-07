@@ -285,6 +285,7 @@ pub struct State {
     pub(crate) inbox_qa: crate::inbox_qa::InboxQa,
     /// Installed apps and the BBK game.
     pub(crate) bbk: crate::bbk::BbkState,
+    pub(crate) analysis: crate::analysis::AnalysisState,
     /// Cmd/Ctrl+K command panel over a fixed list of known actions.
     pub commands: crate::command_panel::CommandPanel,
     pub page: Page,
@@ -377,6 +378,7 @@ impl Default for State {
             inbox: crate::inbox::Inbox::default(),
             inbox_qa: crate::inbox_qa::InboxQa::default(),
             bbk: crate::bbk::BbkState::default(),
+            analysis: crate::analysis::AnalysisState::default(),
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
             setup_gateway: false,
@@ -536,6 +538,9 @@ impl State {
         if self.page != Page::Brain && self.bbk.data_open {
             self.close_bbk_data();
         }
+        if self.page != Page::Brain {
+            self.analysis.data = None;
+        }
         self.sync_jobs_binding();
         self.sync_log_visibility();
         if self.connected() {
@@ -561,6 +566,7 @@ impl State {
         self.search_request = None;
         self.actor_catalog.reset();
         self.actor_catalog_open = false;
+        self.analysis = crate::analysis::AnalysisState::default();
         self.dossier_request = None;
         self.registration.request = None;
         self.registration.interface_request = None;
@@ -1400,6 +1406,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_jobs(state, now, tx);
     changed |= state.poll_bbk(now, tx);
+    changed |= state.poll_analysis(now, tx);
     changed |= state.poll_workstation_active_jobs(now, tx);
     changed |= state.poll_workstation_folder_size(now, tx);
     if state.page == Page::Workstation
@@ -2362,7 +2369,7 @@ fn sidebar_row_status(state: &State, page: Page) -> Option<RowStatus> {
         }
         Page::Models => state.configuration.request.is_some(),
         Page::Jobs => state.scoped_jobs.busy() || state.backend.busy(),
-        Page::Apps => state.bbk.busy,
+        Page::Apps => state.bbk.busy || state.analysis.submitting || state.analysis.job_reading,
         Page::Profile | Page::Workstation | Page::Workspaces => false,
     };
     if busy {

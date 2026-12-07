@@ -59,6 +59,20 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
 use argos_osint_core::storage::setup_jobs as core_setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
+use fleetworks_contracts::analysis::AnalysisRequest;
+use fleetworks_contracts::analysis::AnalysisResponse;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::CsvDelimiter;
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::bbk::AppPhase;
 use fleetworks_contracts::bbk::AutopilotProgressEvent;
 use fleetworks_contracts::bbk::AutopilotProgressQuery;
@@ -944,6 +958,339 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
                 "Embedded BBK app served over private IPC",
             );
         }
+    }
+}
+
+async fn verify_analysis_http(client: &Client, report: &mut ParityReport) {
+    let capabilities: Capabilities = client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("HTTP capabilities");
+    assert!(!capabilities
+        .features
+        .iter()
+        .any(|feature| feature == DATASET_ANALYSIS_FEATURE));
+    assert_eq!(
+        client
+            .post::<serde_json::Value>("/api/v1/apps/analysis", &AnalysisRequest::List)
+            .await,
+        Err(ClientError::Status(404)),
+        "Distributed does not route analysis"
+    );
+    report.record_http(
+        "analysis",
+        "intentional_exception",
+        "Distributed omits the capability and returns 404",
+    );
+}
+
+async fn analysis_run(client: &Client, request: AnalysisRequest) -> AnalysisRun {
+    let AnalysisResponse::Run(run) = client.analysis(request).await.expect("read analysis run")
+    else {
+        panic!("expected a typed analysis run");
+    };
+    run
+}
+
+async fn await_analysis_completion(client: &Client, job_id: &str) -> AnalysisRun {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let run = analysis_run(
+                client,
+                AnalysisRequest::Status {
+                    job_id: job_id.to_owned(),
+                },
+            )
+            .await;
+            match run.status {
+                RunStatus::Completed => return run,
+                RunStatus::Queued | RunStatus::Running => {}
+                other => panic!(
+                    "analysis job {job_id} ended as {other:?}: {:?}",
+                    run.receipts
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("analysis job {job_id} did not finish within 30 seconds"))
+}
+
+async fn verify_analysis_ipc(
+    base: &Client,
+    registration: &RegisteredContext,
+    fixture_dir: &Path,
+    report: &mut ParityReport,
+) -> AnalysisRun {
+    let client = base
+        .with_registered_context(registration)
+        .expect("registered analysis client");
+    let capabilities: Capabilities = client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("IPC capabilities");
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == DATASET_ANALYSIS_FEATURE));
+
+    let csv = fixture_dir.join("analysis.csv");
+    tokio::fs::write(
+        &csv,
+        b"region,value\nNorth,2\nSouth,10\nNorth,6\nSouth,14\n",
+    )
+    .await
+    .expect("write synthetic analysis CSV");
+    let import = || async {
+        client
+            .upload_analysis_csv(
+                tokio::fs::File::open(&csv)
+                    .await
+                    .expect("open analysis CSV"),
+                "Parity observations".to_owned(),
+                CsvDelimiter::Comma,
+            )
+            .await
+            .expect("import analysis CSV over IPC")
+    };
+    let dataset = import().await;
+    assert_eq!(dataset.fields, ["region", "value"]);
+    assert_eq!(dataset.row_count, Some(4));
+    assert!(matches!(dataset.key, DatasetKey::Csv { .. }));
+    assert_eq!(
+        import().await,
+        dataset,
+        "identical imports reuse the same revision"
+    );
+
+    let AnalysisResponse::Datasets(datasets) = client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list analysis datasets")
+    else {
+        panic!("expected dataset list");
+    };
+    assert_eq!(
+        datasets
+            .iter()
+            .filter(|item| item.key == dataset.key)
+            .count(),
+        1
+    );
+    assert!(datasets.iter().any(|item| item.key == DatasetKey::Actors));
+    assert!(datasets
+        .iter()
+        .any(|item| item.key == DatasetKey::Bbk { session_id: None }));
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Dataset(dataset.key.clone()))
+            .await,
+        Ok(AnalysisResponse::Dataset(dataset.clone()))
+    );
+
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let extract = AnalysisRequest::Run {
+        scope: scope.clone(),
+        lens: Lens::Spectrum,
+        mode: RunMode::Stage(Stage::Extract),
+        request_id: "parity-analysis-extract".to_owned(),
+    };
+    let submitted = analysis_run(&client, extract.clone()).await;
+    let replayed = analysis_run(&client, extract).await;
+    assert_eq!(
+        replayed.job_id, submitted.job_id,
+        "replayed admission has one durable job"
+    );
+    let extracted = await_analysis_completion(&client, &submitted.job_id).await;
+    let receipt = extracted
+        .receipts
+        .iter()
+        .find(|receipt| receipt.stage == Stage::Extract)
+        .expect("extraction receipt");
+    assert_eq!(receipt.status, StageStatus::Complete);
+    assert_eq!(receipt.rows_read, 4);
+    assert_eq!(receipt.rows_total, Some(4));
+    let profile = extracted
+        .findings
+        .iter()
+        .find(|finding| finding.stage == Stage::Extract)
+        .expect("column profile");
+    assert_eq!(profile.denominator, Some(4));
+    let Some(FindingData::Table { rows, .. }) = profile.data.as_ref() else {
+        panic!("expected a typed column profile table");
+    };
+    assert!(rows
+        .iter()
+        .any(|row| row.first().is_some_and(|field| field == "value")));
+    let row_id = profile
+        .evidence
+        .first()
+        .expect("profile cites a source row")
+        .clone();
+    let evidence = AnalysisRequest::Evidence {
+        scope: scope.clone(),
+        row_id: row_id.clone(),
+    };
+    let AnalysisResponse::Evidence(row) = client
+        .analysis(evidence.clone())
+        .await
+        .expect("read evidence")
+    else {
+        panic!("expected source row evidence");
+    };
+    assert_eq!(row.id, row_id);
+    assert_eq!(row.values, [Some("North".to_owned()), Some("2".to_owned())]);
+
+    let continued = analysis_run(
+        &client,
+        AnalysisRequest::Run {
+            scope: scope.clone(),
+            lens: Lens::Spectrum,
+            mode: RunMode::Continue,
+            request_id: "parity-analysis-continue".to_owned(),
+        },
+    )
+    .await;
+    assert_ne!(continued.job_id, extracted.job_id);
+    let published = await_analysis_completion(&client, &continued.job_id).await;
+    assert!(
+        published.receipts.contains(receipt),
+        "Continue reuses the completed Extract receipt"
+    );
+    assert!(published.findings.contains(profile));
+    assert!(published.findings.iter().any(|item| {
+        item.stage == Stage::Verify && item.verification == Verification::Verified
+    }));
+    assert!(published.receipts.iter().any(|receipt| {
+        receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+    }));
+
+    verify_analysis_latest(&client, &published).await;
+    let bbk_key = verify_bbk_analysis_projection(&client).await;
+    verify_analysis_workstation_isolation(base, registration, &published, evidence, bbk_key).await;
+    report.record_ipc(
+        "analysis",
+        "intentional_exception",
+        "Registered IPC imports, profiles, continues and verifies evidence without the Assistant",
+    );
+    published
+}
+
+async fn verify_analysis_latest(client: &Client, expected: &AnalysisRun) {
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Latest {
+                scope: expected.scope.clone(),
+                lens: expected.lens
+            })
+            .await
+            .expect("read latest published analysis"),
+        AnalysisResponse::Latest(Some(expected.clone()))
+    );
+}
+
+async fn verify_bbk_analysis_projection(client: &Client) -> DatasetKey {
+    let sessions = client
+        .bbk_sessions(&SessionsQuery::default())
+        .await
+        .expect("existing BBK sessions");
+    let session = sessions
+        .sessions
+        .first()
+        .expect("the fixture has a BBK session")
+        .session
+        .clone();
+    let key = DatasetKey::Bbk {
+        session_id: Some(session.clone()),
+    };
+    let AnalysisResponse::Dataset(dataset) = client
+        .analysis(AnalysisRequest::Dataset(key.clone()))
+        .await
+        .expect("select BBK analysis source")
+    else {
+        panic!("expected a BBK source descriptor");
+    };
+    assert_eq!(
+        dataset.fields,
+        [
+            "session_id",
+            "turn",
+            "unit",
+            "controller",
+            "decision_source",
+            "ruleset",
+            "engine"
+        ],
+        "BBK Analysis exposes only explicitly allowed turn columns"
+    );
+    let AnalysisResponse::Evidence(turn) = client
+        .analysis(AnalysisRequest::Evidence {
+            scope: AnalysisScope::new(key.clone(), dataset.revision),
+            row_id: "0".to_owned(),
+        })
+        .await
+        .expect("read projected initial turn")
+    else {
+        panic!("expected a BBK turn");
+    };
+    assert_eq!(turn.values.len(), dataset.fields.len());
+    assert_eq!(turn.values[0].as_deref(), Some(session.as_str()));
+    assert_eq!(turn.values[1].as_deref(), Some("0"));
+    key
+}
+
+async fn verify_analysis_workstation_isolation(
+    base: &Client,
+    registration: &RegisteredContext,
+    published: &AnalysisRun,
+    evidence: AnalysisRequest,
+    bbk_key: DatasetKey,
+) {
+    let receipt: RegistrationReceipt = base
+        .post(
+            REGISTRATION_ENSURE_PATH,
+            &RegistrationEnsureRequest::new(
+                "parity-analysis-other-registration".to_owned(),
+                None,
+                "install-analysis-other-0002".to_owned(),
+            ),
+        )
+        .await
+        .expect("register another workstation");
+    let context: RegistrationContextBody = base
+        .post(
+            REGISTRATION_CONTEXT_PATH,
+            &json!({
+                "registration_id": receipt.registration_id,
+                "expected_revision": receipt.revision,
+            }),
+        )
+        .await
+        .expect("read other workstation context");
+    assert_ne!(context.context.workstation_id, registration.workstation_id);
+    let other = base
+        .with_registered_context(&context.context)
+        .expect("second workstation client");
+    let AnalysisResponse::Datasets(datasets) = other
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list other workstation datasets")
+    else {
+        panic!("expected other workstation dataset list");
+    };
+    assert!(datasets
+        .iter()
+        .all(|item| item.key != published.scope.dataset));
+    for request in [
+        AnalysisRequest::Dataset(published.scope.dataset.clone()),
+        AnalysisRequest::Dataset(bbk_key),
+        AnalysisRequest::Status {
+            job_id: published.job_id.clone(),
+        },
+        evidence,
+    ] {
+        assert_eq!(other.analysis(request).await, Err(ClientError::Status(404)));
     }
 }
 
@@ -2530,6 +2877,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     let registered_http_client = http_client
         .with_registered_context(&http_res.registered_context)
         .expect("bind HTTP delete to the original registration");
+    verify_analysis_http(&registered_http_client, &mut report).await;
     delete_finished_seed(&registered_http_client, &http_res, "http", &mut report).await;
     let context_db = Path::new("context").join("workstation-context.sqlite3");
     assert!(
@@ -2559,6 +2907,22 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         &mut report,
     )
     .await;
+
+    let published_analysis = verify_analysis_ipc(
+        &ipc_client1,
+        &ipc_res.registered_context,
+        &fixture_dir,
+        &mut report,
+    )
+    .await;
+    report.record_exception(IntentionalExceptionRecord {
+        id: "embedded-dataset-analysis".to_owned(),
+        operations: vec!["analysis".to_owned()],
+        reason: "Dataset Intelligence runs in the registered Embedded workstation.".to_owned(),
+        http_behavior: "Distributed omits the feature and returns 404.".to_owned(),
+        ipc_behavior: "Private IPC imports CSV and runs durable, evidence-linked Jobs.".to_owned(),
+        verified: true,
+    });
 
     report.record_exception(IntentionalExceptionRecord {
         id: "embedded-bbk-app".to_owned(),
@@ -2721,6 +3085,7 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         http_res.canonical_actor_id, ipc_res.canonical_actor_id,
         "HTTP and IPC must derive identical deterministic canonical actor IDs for the same CSV input"
     );
+    verify_analysis_latest(&ipc_client2, &published_analysis).await;
     delete_finished_seed(&ipc_client2, &ipc_res, "ipc", &mut report).await;
 
     // Record executable intentional-exception scenarios.

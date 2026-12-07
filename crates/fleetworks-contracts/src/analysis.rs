@@ -1,0 +1,761 @@
+//! Embedded-only dataset intelligence contracts. Dataset and row keys are opaque
+//! references whose authority is checked by the companion on every request.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+/// Capability advertised only by companions with analysis enabled.
+pub const DATASET_ANALYSIS_FEATURE: &str = "dataset-analysis-v1";
+
+/// The exact byte ceiling for an uploaded analysis CSV.
+pub const MAX_ANALYSIS_CSV_BYTES: u64 = 1024 * 1024 * 1024;
+/// The maximum display name or column header length.
+pub const MAX_ANALYSIS_FIELD_BYTES: usize = 128;
+/// The maximum number of columns admitted to the analysis pipeline.
+pub const MAX_ANALYSIS_FIELDS: usize = 64;
+/// The maximum UTF-8 value length exposed by the CSV adapter.
+pub const MAX_ANALYSIS_VALUE_BYTES: usize = 4096;
+
+const MAX_IDENTIFIER_BYTES: usize = 192;
+
+/// An analysis request exceeded its structural and byte limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct AnalysisContractError;
+
+impl fmt::Display for AnalysisContractError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("invalid dataset analysis request")
+    }
+}
+
+impl std::error::Error for AnalysisContractError {}
+
+/// A source in the registered workstation's dataset catalog.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum DatasetKey {
+    Actors,
+    Bbk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    Csv {
+        id: String,
+    },
+}
+
+impl DatasetKey {
+    /// Validate the key shape without establishing access to the source.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        match self {
+            Self::Bbk {
+                session_id: Some(id),
+            }
+            | Self::Csv { id }
+                if !valid_identifier(id) =>
+            {
+                Err(AnalysisContractError)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A source descriptor. Revisions pin the view used for a run.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct DatasetRef {
+    pub key: DatasetKey,
+    pub title: String,
+    pub revision: String,
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<u64>,
+}
+
+impl DatasetRef {
+    #[must_use]
+    pub fn new(key: DatasetKey, title: String, revision: String, fields: Vec<String>) -> Self {
+        Self {
+            key,
+            title,
+            revision,
+            fields,
+            row_count: None,
+        }
+    }
+
+    /// Check an advertised source descriptor before presenting or using it.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        self.key.validate()?;
+        if valid_identifier(&self.revision)
+            && valid_label(&self.title)
+            && !self.fields.is_empty()
+            && valid_fields(&self.fields)
+        {
+            Ok(())
+        } else {
+            Err(AnalysisContractError)
+        }
+    }
+}
+
+/// Select a revision and optionally narrow its analysis fields. A blank field
+/// list retains the source columns. Group, order, and target choices are explicit.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AnalysisScope {
+    pub dataset: DatasetKey,
+    pub revision: String,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_field: Option<String>,
+}
+
+impl AnalysisScope {
+    #[must_use]
+    pub fn new(dataset: DatasetKey, revision: String) -> Self {
+        Self {
+            dataset,
+            revision,
+            fields: Vec::new(),
+            group_field: None,
+            order_field: None,
+            target_field: None,
+        }
+    }
+
+    /// Check shape before the companion resolves revision and field membership.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        self.dataset.validate()?;
+        if !valid_identifier(&self.revision)
+            || !valid_fields(&self.fields)
+            || [&self.group_field, &self.order_field, &self.target_field]
+                .into_iter()
+                .filter_map(Option::as_deref)
+                .any(|field| !valid_label(field))
+        {
+            return Err(AnalysisContractError);
+        }
+        Ok(())
+    }
+}
+
+/// One authorized source row. Values appear in the source descriptor's field order.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AnalysisRow {
+    pub id: String,
+    pub values: Vec<Option<String>>,
+}
+
+impl AnalysisRow {
+    #[must_use]
+    pub fn new(id: String, values: Vec<Option<String>>) -> Self {
+        Self { id, values }
+    }
+}
+
+/// App views over the reusable dataset analysis stages.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Lens {
+    Spectrum,
+    Sentinel,
+    Resolve,
+    Nexus,
+    Ensemble,
+    Pulse,
+    Oracle,
+}
+
+impl Lens {
+    pub const ALL: [Self; 7] = [
+        Self::Spectrum,
+        Self::Sentinel,
+        Self::Resolve,
+        Self::Nexus,
+        Self::Ensemble,
+        Self::Pulse,
+        Self::Oracle,
+    ];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Spectrum => "spectrum",
+            Self::Sentinel => "sentinel",
+            Self::Resolve => "resolve",
+            Self::Nexus => "nexus",
+            Self::Ensemble => "ensemble",
+            Self::Pulse => "pulse",
+            Self::Oracle => "oracle",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spectrum => "Spectrum",
+            Self::Sentinel => "Sentinel",
+            Self::Resolve => "Resolve",
+            Self::Nexus => "Nexus",
+            Self::Ensemble => "Ensemble",
+            Self::Pulse => "Pulse",
+            Self::Oracle => "Oracle",
+        }
+    }
+}
+
+/// The ordered pipeline. Stages use receipts from the same pinned scope.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Stage {
+    Ingest,
+    Extract,
+    Vet,
+    Organize,
+    Analyze,
+    Verify,
+    Publish,
+}
+
+impl Stage {
+    pub const ALL: [Self; 7] = [
+        Self::Ingest,
+        Self::Extract,
+        Self::Vet,
+        Self::Organize,
+        Self::Analyze,
+        Self::Verify,
+        Self::Publish,
+    ];
+
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Ingest => "ingest",
+            Self::Extract => "extract",
+            Self::Vet => "vet",
+            Self::Organize => "organize",
+            Self::Analyze => "analyze",
+            Self::Verify => "verify",
+            Self::Publish => "publish",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ingest => "Ingest",
+            Self::Extract => "Extract",
+            Self::Vet => "Vet",
+            Self::Organize => "Organize",
+            Self::Analyze => "Analyze",
+            Self::Verify => "Verify",
+            Self::Publish => "Publish",
+        }
+    }
+}
+
+/// Execution scope for one submitted job.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunMode {
+    Stage(Stage),
+    Continue,
+    Full,
+}
+
+/// Current state of a stage for the run's exact source revision.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StageStatus {
+    Pending,
+    Running,
+    Complete,
+    Skipped,
+    Failed,
+    Cancelled,
+}
+
+impl StageStatus {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "Pending",
+            Self::Running => "Running",
+            Self::Complete => "Complete",
+            Self::Skipped => "Skipped",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+/// A durable stage receipt with counts from the actual computation.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct StageReceipt {
+    pub stage: Stage,
+    pub status: StageStatus,
+    pub rows_read: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_millis: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StageReceipt {
+    #[must_use]
+    pub const fn new(stage: Stage, status: StageStatus) -> Self {
+        Self {
+            stage,
+            status,
+            rows_read: 0,
+            rows_total: None,
+            elapsed_millis: None,
+            detail: None,
+        }
+    }
+}
+
+/// The nature or verification state of a reported finding.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Verification {
+    Observed,
+    Estimated,
+    Inferred,
+    Verified,
+    Unsupported,
+    Rejected,
+}
+
+impl Verification {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Observed => "Observed",
+            Self::Estimated => "Estimated",
+            Self::Inferred => "Inferred",
+            Self::Verified => "Verified",
+            Self::Unsupported => "Unsupported",
+            Self::Rejected => "Rejected",
+        }
+    }
+}
+
+/// One deterministic result and its evidence within the job's pinned scope.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Finding {
+    pub stage: Stage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<Lens>,
+    pub title: String,
+    pub detail: String,
+    pub method: String,
+    pub verification: Verification,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<FindingData>,
+}
+
+impl Finding {
+    #[must_use]
+    pub fn new(title: String, detail: String, method: String, verification: Verification) -> Self {
+        Self {
+            stage: Stage::Analyze,
+            lens: None,
+            title,
+            detail,
+            method,
+            verification,
+            denominator: None,
+            evidence: Vec::new(),
+            limitations: Vec::new(),
+            data: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_stage(mut self, stage: Stage) -> Self {
+        self.stage = stage;
+        self
+    }
+}
+
+/// Compact chart, table, or graph inputs retained with a finding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum FindingData {
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    Graph {
+        nodes: Vec<GraphNode>,
+        edges: Vec<GraphEdge>,
+    },
+}
+
+/// A bounded graph node appears at most once per graph finding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+}
+
+impl GraphNode {
+    #[must_use]
+    pub fn new(id: String, label: String) -> Self {
+        Self { id, label }
+    }
+}
+
+/// Recorded, shared attribute, and candidate relationships remain distinguishable.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GraphEdgeKind {
+    Recorded,
+    SharedAttribute,
+    Candidate,
+}
+
+/// A relationship between nodes in this finding's bounded graph.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub kind: GraphEdgeKind,
+}
+
+impl GraphEdge {
+    #[must_use]
+    pub fn new(from: String, to: String, kind: GraphEdgeKind) -> Self {
+        Self { from, to, kind }
+    }
+}
+
+/// State of the durable job that owns an analysis run.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl RunStatus {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Running => "Running",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
+/// The public snapshot of one registered workstation's durable analysis job.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AnalysisRun {
+    pub job_id: String,
+    pub scope: AnalysisScope,
+    pub lens: Lens,
+    pub mode: RunMode,
+    pub status: RunStatus,
+    pub receipts: Vec<StageReceipt>,
+    pub findings: Vec<Finding>,
+}
+
+impl AnalysisRun {
+    #[must_use]
+    pub fn new(job_id: String, scope: AnalysisScope, lens: Lens, mode: RunMode) -> Self {
+        Self {
+            job_id,
+            scope,
+            lens,
+            mode,
+            status: RunStatus::Queued,
+            receipts: Vec::new(),
+            findings: Vec::new(),
+        }
+    }
+}
+
+/// The user can resolve ambiguous automatic delimiter detection explicitly.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum CsvDelimiter {
+    #[default]
+    Auto,
+    Comma,
+    Tab,
+    Semicolon,
+}
+
+impl CsvDelimiter {
+    #[must_use]
+    pub const fn byte(self) -> Option<u8> {
+        match self {
+            Self::Auto => None,
+            Self::Comma => Some(b','),
+            Self::Tab => Some(b'\t'),
+            Self::Semicolon => Some(b';'),
+        }
+    }
+}
+
+/// Declare and stage exact bytes from a file without sending its path.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CsvUploadRequest {
+    pub title: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub delimiter: CsvDelimiter,
+}
+
+impl CsvUploadRequest {
+    /// Construct a validated upload declaration for an open file.
+    pub fn new(
+        title: String,
+        sha256: String,
+        size_bytes: u64,
+        delimiter: CsvDelimiter,
+    ) -> Result<Self, AnalysisContractError> {
+        let request = Self {
+            title,
+            sha256: sha256.to_ascii_lowercase(),
+            size_bytes,
+            delimiter,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+
+    /// Validate the declaration. The companion hashes the bytes independently.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        if !valid_label(&self.title)
+            || self.size_bytes == 0
+            || self.size_bytes > MAX_ANALYSIS_CSV_BYTES
+            || self.sha256.len() != 64
+            || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(AnalysisContractError);
+        }
+        Ok(())
+    }
+}
+
+/// Typed local requests. Availability and registration are checked at dispatch.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "request",
+    content = "args",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[non_exhaustive]
+pub enum AnalysisRequest {
+    List,
+    Dataset(DatasetKey),
+    Run {
+        scope: AnalysisScope,
+        lens: Lens,
+        mode: RunMode,
+        request_id: String,
+    },
+    Latest {
+        scope: AnalysisScope,
+        lens: Lens,
+    },
+    Status {
+        job_id: String,
+    },
+    Cancel {
+        job_id: String,
+        request_id: String,
+    },
+    Evidence {
+        scope: AnalysisScope,
+        row_id: String,
+    },
+    UploadStart(CsvUploadRequest),
+}
+
+impl AnalysisRequest {
+    /// Validate shape. This never substitutes for backend authorization.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        match self {
+            Self::List => Ok(()),
+            Self::Dataset(key) => key.validate(),
+            Self::Run {
+                scope, request_id, ..
+            } => {
+                scope.validate()?;
+                validate_request_id(request_id)
+            }
+            Self::Latest { scope, .. } => scope.validate(),
+            Self::Status { job_id } => validate_identifier(job_id),
+            Self::Cancel { job_id, request_id } => {
+                validate_identifier(job_id)?;
+                validate_request_id(request_id)
+            }
+            Self::Evidence { scope, row_id } => {
+                scope.validate()?;
+                validate_identifier(row_id)
+            }
+            Self::UploadStart(request) => request.validate(),
+        }
+    }
+}
+
+/// The local companion response contains no machine paths or remote upload routes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "response",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+#[non_exhaustive]
+pub enum AnalysisResponse {
+    Datasets(Vec<DatasetRef>),
+    Dataset(DatasetRef),
+    Run(AnalysisRun),
+    Latest(Option<AnalysisRun>),
+    Evidence(AnalysisRow),
+    UploadTicket { upload_id: String },
+}
+
+fn valid_fields(fields: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    fields.len() <= MAX_ANALYSIS_FIELDS
+        && fields
+            .iter()
+            .all(|field| valid_label(field) && seen.insert(field))
+}
+
+fn valid_label(value: &str) -> bool {
+    value.len() <= MAX_ANALYSIS_FIELD_BYTES
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+}
+
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_IDENTIFIER_BYTES
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.'))
+}
+
+fn validate_identifier(value: &str) -> Result<(), AnalysisContractError> {
+    if valid_identifier(value) {
+        Ok(())
+    } else {
+        Err(AnalysisContractError)
+    }
+}
+
+fn validate_request_id(value: &str) -> Result<(), AnalysisContractError> {
+    if (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(AnalysisContractError)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnalysisRequest;
+    use super::AnalysisScope;
+    use super::CsvDelimiter;
+    use super::CsvUploadRequest;
+    use super::DatasetKey;
+    use super::Lens;
+    use super::RunMode;
+    use super::MAX_ANALYSIS_CSV_BYTES;
+
+    #[test]
+    fn scope_keys_columns_and_request_ids_are_bounded() {
+        let mut scope = AnalysisScope::new(DatasetKey::Actors, "rev-1".into());
+        let make_request = |scope, request_id| AnalysisRequest::Run {
+            scope,
+            lens: Lens::Spectrum,
+            mode: RunMode::Full,
+            request_id,
+        };
+        assert!(make_request(scope.clone(), "req_1".into())
+            .validate()
+            .is_ok());
+        assert!(make_request(scope.clone(), "parent/child".into())
+            .validate()
+            .is_err());
+
+        scope.fields = vec!["category".into(), "category".into()];
+        assert!(scope.validate().is_err());
+        scope.fields.clear();
+        scope.dataset = DatasetKey::Csv {
+            id: "../other".into(),
+        };
+        assert!(scope.validate().is_err());
+        assert!(CsvUploadRequest::new(
+            "Synthetic".into(),
+            "a".repeat(64),
+            MAX_ANALYSIS_CSV_BYTES + 1,
+            CsvDelimiter::Auto,
+        )
+        .is_err());
+    }
+}

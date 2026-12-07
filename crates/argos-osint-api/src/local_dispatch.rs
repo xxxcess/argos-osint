@@ -80,6 +80,9 @@ const MAX_LOCAL_UPLOAD_SESSIONS: usize = 16;
 const MAX_CONFIGURATION_IMPORT_BYTES: usize = 2 * 1024 * 1024;
 const RETRY_AFTER_CAPACITY_SECONDS: u64 = 60;
 
+#[path = "analysis_dispatch.rs"]
+mod analysis_dispatch;
+
 /// Host capability flags exposed and enforced by [`LocalGateway`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LocalCapabilityConfig {
@@ -136,8 +139,14 @@ impl From<(StatusCode, &'static str)> for DispatchError {
     }
 }
 
+#[derive(Clone)]
+enum UploadKind {
+    Maintenance(DatasetKind),
+    Analysis(fleetworks_contracts::analysis::CsvUploadRequest),
+}
+
 struct UploadSession {
-    kind: DatasetKind,
+    kind: UploadKind,
     expected_sha256: String,
     expected_size_bytes: u64,
     written_bytes: u64,
@@ -149,6 +158,7 @@ struct UploadSession {
 #[derive(Clone)]
 struct UploadSessionEntry {
     binding: UploadTicketBinding,
+    analysis: bool,
     cancelled: Arc<AtomicBool>,
     expires_at: Instant,
     session: Arc<Mutex<UploadSession>>,
@@ -169,6 +179,7 @@ pub struct LocalGateway {
     tools: Arc<Tools>,
     upload_sessions: Arc<Mutex<HashMap<String, UploadSessionEntry>>>,
     bbk: Option<BbkService>,
+    dataset_analysis: bool,
 }
 
 impl LocalGateway {
@@ -207,6 +218,7 @@ impl LocalGateway {
             tools: Arc::new(Tools::default()),
             upload_sessions: Arc::new(Mutex::new(HashMap::new())),
             bbk: None,
+            dataset_analysis: false,
         })
     }
 
@@ -214,6 +226,14 @@ impl LocalGateway {
     #[must_use]
     pub fn with_bbk(mut self, service: BbkService) -> Self {
         self.bbk = Some(service);
+        self
+    }
+
+    /// Register CSV and dataset analysis operations on the Embedded gateway.
+    #[must_use]
+    pub fn with_dataset_analysis(mut self) -> Self {
+        self.dataset_analysis =
+            self.capability_config.jobs_enabled && self.services.datasets.is_some();
         self
     }
 
@@ -255,6 +275,10 @@ impl LocalGateway {
             .await
             .map_err(crate::internal)?;
         let mut extra_features = Vec::new();
+        if self.dataset_analysis && permissions.contains(&Permission::ReadWorkstationActivity) {
+            extra_features
+                .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
+        }
         if self.capability_config.jobs_enabled {
             for (pool, feature) in [
                 (storage::job_dispatch::ATLAS_POOL, "atlas-cycles"),
@@ -320,6 +344,9 @@ impl LocalGateway {
         self.enforce_reset_fence(principal).await?;
 
         match op {
+            IpcOperation::Analysis(request) => {
+                Box::pin(self.dispatch_analysis(principal, registration, request)).await
+            }
             op @ (IpcOperation::QaSettings
             | IpcOperation::QaSettingsUpdate(_)
             | IpcOperation::QaTurnSubmit(_)
@@ -1518,10 +1545,11 @@ impl LocalGateway {
         let expires_at = started_at + Duration::from_secs(ticket.expires_in_seconds);
         let entry = UploadSessionEntry {
             binding,
+            analysis: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             expires_at,
             session: Arc::new(Mutex::new(UploadSession {
-                kind: request.kind,
+                kind: UploadKind::Maintenance(request.kind),
                 expected_sha256: request.sha256.to_ascii_lowercase(),
                 expected_size_bytes: request.size_bytes,
                 written_bytes: 0,
@@ -1734,10 +1762,20 @@ impl LocalGateway {
         let transfer_ms = session.started_at.elapsed().as_millis() as u64;
         let validation_started = Instant::now();
         let written_sha256 = format!("{:x}", std::mem::take(&mut session.digest).finalize());
-        let expected_kind = session.kind;
+        let kind = session.kind.clone();
         let expected_size = session.expected_size_bytes;
         let expected_sha256 = session.expected_sha256.clone();
         drop(session);
+        let expected_kind = match kind {
+            UploadKind::Maintenance(kind) => kind,
+            UploadKind::Analysis(request) => {
+                let result = self
+                    .finish_analysis_upload(&context, &entry, &request, &part, &written_sha256)
+                    .await;
+                self.upload_sessions.lock().await.remove(&upload_id);
+                return result;
+            }
+        };
         let staged = async {
             let lease = upload_ticket::claim(&self.state.repo, &binding, &upload_id)
                 .await

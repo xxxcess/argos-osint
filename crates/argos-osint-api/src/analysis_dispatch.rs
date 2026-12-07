@@ -1,0 +1,531 @@
+//! Dataset analysis is available only over registered Embedded IPC.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+
+use argos_osint_core::analysis::validate_scope;
+use argos_osint_core::storage::analysis;
+use argos_osint_core::storage::job_actions::Action;
+use argos_osint_core::storage::job_dispatch;
+use argos_osint_core::storage::jobs::NewJob;
+use argos_osint_core::storage::jobs::NewTask;
+use argos_osint_core::storage::tx::run_tx;
+use argos_osint_core::storage::tx::RetryPolicy;
+use argos_osint_core::storage::tx::TxError;
+use axum::http::StatusCode;
+use chrono::Utc;
+use fleetworks_contracts::analysis::AnalysisRequest;
+use fleetworks_contracts::analysis::AnalysisResponse;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::CsvUploadRequest;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageReceipt;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::context::CredentialPurpose;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::context::RegisteredContext;
+use fleetworks_contracts::ipc::IpcPayload;
+use fleetworks_contracts::ipc::JobActionRequest;
+use sha2::Digest;
+use sha2::Sha256;
+use tokio::sync::Mutex;
+
+use super::check_upload_live;
+use super::DispatchError;
+use super::LocalGateway;
+use super::UploadKind;
+use super::UploadSession;
+use super::UploadSessionEntry;
+use super::MAX_LOCAL_UPLOAD_SESSIONS;
+use crate::activity;
+use crate::activity_actions;
+use crate::datasets;
+use crate::request_context::ContextFailure;
+use crate::request_context::ContextRequirement;
+use crate::request_context::ResolvedRequest;
+use crate::AuthenticatedPrincipal;
+
+const UPLOAD_LIFETIME: Duration = Duration::from_secs(60 * 60);
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(29 * 60);
+
+impl LocalGateway {
+    pub(super) async fn dispatch_analysis(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        registration: Option<&RegisteredContext>,
+        request: AnalysisRequest,
+    ) -> Result<IpcPayload, DispatchError> {
+        if principal.purpose() != CredentialPurpose::Native {
+            return Err(ContextFailure::forbidden().into());
+        }
+        if !self.dataset_analysis {
+            return Err(crate::missing().into());
+        }
+        request
+            .validate()
+            .map_err(|_| DispatchError::bad_request("Invalid analysis request"))?;
+        let permission = match request {
+            AnalysisRequest::Run { .. } => Permission::SubmitInteractive,
+            AnalysisRequest::UploadStart(_) => Permission::MaintainBackend,
+            _ => Permission::ReadWorkstationActivity,
+        };
+        let context = self
+            .resolve(
+                principal,
+                registration,
+                permission,
+                ContextRequirement::Registered,
+            )
+            .await?;
+        let owner = &context.registered()?.workstation_id;
+        let repo = &self.state.repo;
+        let response = match request {
+            AnalysisRequest::List => AnalysisResponse::Datasets(
+                analysis::datasets(repo, owner)
+                    .await
+                    .map_err(analysis_error)?,
+            ),
+            AnalysisRequest::Dataset(key) => AnalysisResponse::Dataset(
+                analysis::dataset(repo, owner, &key)
+                    .await
+                    .map_err(analysis_error)?
+                    .ok_or_else(crate::missing)?,
+            ),
+            AnalysisRequest::Run {
+                scope,
+                lens,
+                mode,
+                request_id,
+            } => AnalysisResponse::Run(
+                self.submit_analysis(&context, scope, lens, mode, &request_id)
+                    .await?,
+            ),
+            AnalysisRequest::Status { job_id } => {
+                AnalysisResponse::Run(self.analysis_status(&context, &job_id).await?)
+            }
+            AnalysisRequest::Cancel { job_id, request_id } => {
+                AnalysisResponse::Run(self.cancel_analysis(&context, &job_id, &request_id).await?)
+            }
+            AnalysisRequest::Latest { scope, lens } => {
+                let latest = analysis::latest_run(repo, owner, &scope, lens)
+                    .await
+                    .map_err(analysis_error)?;
+                if let Some(run) = latest.as_ref() {
+                    self.authorize_analysis_job(&context, &run.job_id).await?;
+                }
+                AnalysisResponse::Latest(latest)
+            }
+            AnalysisRequest::Evidence { scope, row_id } => AnalysisResponse::Evidence(
+                analysis::evidence(repo, owner, &scope, &row_id)
+                    .await
+                    .map_err(analysis_error)?
+                    .ok_or_else(crate::missing)?,
+            ),
+            AnalysisRequest::UploadStart(request) => {
+                self.begin_analysis_upload(&context, request).await?
+            }
+            _ => return Err(DispatchError::bad_request("Unsupported analysis operation")),
+        };
+        context.revalidate(repo).await?;
+        Ok(IpcPayload::Analysis(response))
+    }
+
+    async fn authorize_analysis_job(
+        &self,
+        context: &ResolvedRequest,
+        job_id: &str,
+    ) -> Result<(), DispatchError> {
+        let repo = &self.state.repo;
+        let scope = activity::scope_for_request(repo, context, None).await?;
+        let row = activity::authorized_job(repo, context, &scope, job_id).await?;
+        if row.job.operation != analysis::POOL || !row.private_details_available {
+            return Err(crate::missing().into());
+        }
+        Ok(())
+    }
+
+    async fn analysis_status(
+        &self,
+        context: &ResolvedRequest,
+        job_id: &str,
+    ) -> Result<AnalysisRun, DispatchError> {
+        self.authorize_analysis_job(context, job_id).await?;
+        analysis::read_run(
+            &self.state.repo,
+            &context.registered()?.workstation_id,
+            job_id,
+        )
+        .await
+        .map_err(analysis_error)?
+        .ok_or_else(|| crate::missing().into())
+    }
+
+    async fn submit_analysis(
+        &self,
+        context: &ResolvedRequest,
+        scope: AnalysisScope,
+        lens: Lens,
+        mode: RunMode,
+        request_id: &str,
+    ) -> Result<AnalysisRun, DispatchError> {
+        if !context.permits(Permission::ReadWorkstationActivity) {
+            return Err(ContextFailure::forbidden().into());
+        }
+        let repo = &self.state.repo;
+        let registration = context.registered()?;
+        let owner = &registration.workstation_id;
+        let origin = serde_json::to_vec(&(
+            context.scope_id(),
+            &registration.deployment_id,
+            &registration.registration_id,
+            request_id,
+        ))
+        .map_err(crate::internal)?;
+        let job_id = format!("analysis-{:x}", Sha256::digest(origin));
+        let present = analysis::read_run(repo, owner, &job_id)
+            .await
+            .map_err(analysis_error)?;
+        if let Some(previous) = present {
+            self.authorize_analysis_job(context, &job_id).await?;
+            return if previous.scope == scope && previous.lens == lens && previous.mode == mode {
+                Ok(previous)
+            } else {
+                Err(request_conflict())
+            };
+        }
+
+        let dataset = analysis::dataset_for_scope(repo, owner, &scope)
+            .await
+            .map_err(analysis_error)?
+            .ok_or_else(crate::missing)?;
+        validate_scope(&scope, &dataset).map_err(DispatchError::bad_request)?;
+        let mut prior = analysis::reusable_run(repo, owner, &scope, lens)
+            .await
+            .map_err(analysis_error)?;
+        if let Some(candidate) = prior.as_ref() {
+            if let Err(error) = self
+                .authorize_analysis_job(context, &candidate.job_id)
+                .await
+            {
+                if !matches!(error.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
+                    return Err(error);
+                }
+                prior = None;
+            }
+        }
+        let input = serde_json::to_vec(&(&scope, lens, mode)).map_err(crate::internal)?;
+        let input_hash = format!("{:x}", Sha256::digest(input));
+        let mut run = AnalysisRun::new(job_id.clone(), scope, lens, mode);
+        plan_stages(&mut run, prior.as_ref())?;
+        let admission = crate::admission::capture(&self.state, context, request_id).await?;
+        let now = Utc::now();
+        let task_id = format!("{job_id}-pipeline");
+        let job = NewJob {
+            id: &job_id,
+            kind: "analysis",
+            operation: analysis::POOL,
+            parent: None,
+            created_at: now,
+        };
+        let task = NewTask {
+            id: &task_id,
+            job: &job_id,
+            pool: analysis::POOL,
+            operation: analysis::POOL,
+            priority: 50,
+            deps: Vec::new(),
+            input_hash: &input_hash,
+            created_at: now,
+        };
+        run_tx(repo.db(), RetryPolicy::default(), |tx| {
+            let (job, task, run, admission) = (&job, &task, &run, &admission);
+            async move {
+                let created = job_dispatch::submit_in(&tx, job, task).await?;
+                admission
+                    .record_in(&tx, job.id, job.operation, created)
+                    .await?;
+                if created {
+                    analysis::insert_run_in(&tx, owner, run).await?;
+                }
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|error| match &error {
+            TxError::Abort(code)
+                if matches!(
+                    code.as_str(),
+                    "dispatch_submission_conflict" | "dispatch_submission_retired"
+                ) =>
+            {
+                request_conflict()
+            }
+            TxError::Abort(code) if code == "analysis_admission_busy" => DispatchError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Analysis queue is full. Finish or cancel a queued analysis.",
+            ),
+            TxError::Abort(code) if code == analysis::SOURCE_CHANGED => DispatchError::new(
+                StatusCode::CONFLICT,
+                "Source revision changed. Reselect the dataset.",
+            ),
+            _ => crate::internal(error).into(),
+        })?;
+        self.analysis_status(context, &job_id).await
+    }
+
+    async fn cancel_analysis(
+        &self,
+        context: &ResolvedRequest,
+        job_id: &str,
+        request_id: &str,
+    ) -> Result<AnalysisRun, DispatchError> {
+        let mut run = self.analysis_status(context, job_id).await?;
+        for _ in 0..2 {
+            let action = match run.status {
+                RunStatus::Queued => Action::Cancel,
+                RunStatus::Running => Action::Stop,
+                _ => return Ok(run),
+            };
+            if !context.permits(action.permission()) {
+                return Err(ContextFailure::forbidden().into());
+            }
+            let request = JobActionRequest::new(job_id.to_owned(), request_id.to_owned());
+            let result =
+                activity_actions::perform_request(&self.state, context, request, action).await;
+            run = self.analysis_status(context, job_id).await?;
+            if result.is_ok()
+                || matches!(
+                    run.status,
+                    RunStatus::Completed | RunStatus::Failed | RunStatus::Cancelled
+                )
+            {
+                return Ok(run);
+            }
+            if let Err(error) = result {
+                if error.0 != StatusCode::CONFLICT {
+                    return Err(error.into());
+                }
+            }
+        }
+        Err(DispatchError::new(
+            StatusCode::CONFLICT,
+            "Analysis changed while cancelling. Refresh the job and retry.",
+        ))
+    }
+
+    async fn begin_analysis_upload(
+        &self,
+        context: &ResolvedRequest,
+        request: CsvUploadRequest,
+    ) -> Result<AnalysisResponse, DispatchError> {
+        let store =
+            self.services.datasets.as_ref().ok_or_else(|| {
+                DispatchError::unavailable("Dataset staging store is unavailable")
+            })?;
+        let binding = datasets::upload_binding(context).ok_or_else(ContextFailure::forbidden)?;
+        let (upload_id, part) = store.begin_analysis_part().await.map_err(crate::internal)?;
+        let started_at = Instant::now();
+        let entry = UploadSessionEntry {
+            binding,
+            analysis: true,
+            expires_at: started_at + UPLOAD_LIFETIME,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            session: Arc::new(Mutex::new(UploadSession {
+                expected_sha256: request.sha256.to_ascii_lowercase(),
+                expected_size_bytes: request.size_bytes,
+                kind: UploadKind::Analysis(request),
+                digest: Sha256::new(),
+                written_bytes: 0,
+                started_at,
+                part: Some(part),
+            })),
+        };
+        let mut sessions = self.upload_sessions.lock().await;
+        sessions.retain(|_, transfer| transfer.expires_at > Instant::now());
+        if sessions.len() >= MAX_LOCAL_UPLOAD_SESSIONS
+            || sessions.values().any(|transfer| transfer.analysis)
+        {
+            return Err(DispatchError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Finish or cancel the current CSV import first",
+            ));
+        }
+        sessions.insert(upload_id.clone(), entry);
+        Ok(AnalysisResponse::UploadTicket { upload_id })
+    }
+
+    pub(super) async fn finish_analysis_upload(
+        &self,
+        context: &ResolvedRequest,
+        entry: &UploadSessionEntry,
+        request: &CsvUploadRequest,
+        part: &datasets::LocalDatasetPart,
+        written_sha256: &str,
+    ) -> Result<IpcPayload, DispatchError> {
+        check_upload_live(entry)?;
+        if context.purpose() != CredentialPurpose::Native {
+            return Err(ContextFailure::forbidden().into());
+        }
+        if !written_sha256.eq_ignore_ascii_case(&request.sha256) {
+            return Err(DispatchError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "CSV checksum mismatch. Select the file again.",
+            ));
+        }
+        let path = part
+            .verified_path(request.size_bytes)
+            .await
+            .map_err(crate::internal)?;
+        let repo = &self.state.repo;
+        let registration = context.registered()?;
+        let import = analysis::import_csv(
+            repo,
+            &registration.workstation_id,
+            request,
+            path,
+            Arc::clone(&entry.cancelled),
+            Some((context.authority(), registration)),
+        );
+        tokio::pin!(import);
+        let dataset = tokio::select! {
+            result = &mut import => result.map_err(analysis_error)?,
+            () = tokio::time::sleep(IMPORT_TIMEOUT) => {
+                entry.cancelled.store(true, Ordering::Release);
+                // Let the importer settle its active batch transaction and join the parser.
+                import.await.map_err(|_| {
+                    DispatchError::new(StatusCode::REQUEST_TIMEOUT, "CSV import timed out")
+                })?
+            }
+        };
+        context.revalidate(repo).await?;
+        Ok(IpcPayload::Analysis(AnalysisResponse::Dataset(dataset)))
+    }
+}
+
+fn plan_stages(run: &mut AnalysisRun, prior: Option<&AnalysisRun>) -> Result<(), DispatchError> {
+    let target = match run.mode {
+        RunMode::Stage(stage) => stage,
+        RunMode::Continue | RunMode::Full => Stage::Publish,
+        _ => return Err(DispatchError::bad_request("Unsupported analysis mode")),
+    };
+    let mut contiguous = true;
+    for stage in Stage::ALL {
+        let reused = prior
+            .filter(|prior| {
+                matches!(stage, Stage::Ingest | Stage::Extract | Stage::Vet)
+                    || (prior.mode == RunMode::Full) == (run.mode == RunMode::Full)
+            })
+            .and_then(|prior| {
+                prior.receipts.iter().find(|receipt| {
+                    receipt.stage == stage
+                        && matches!(receipt.status, StageStatus::Complete | StageStatus::Skipped)
+                })
+            });
+        if let Some(receipt) = reused.filter(|_| contiguous) {
+            run.receipts.push(receipt.clone());
+            if let Some(prior) = prior {
+                run.findings.extend(
+                    prior
+                        .findings
+                        .iter()
+                        .filter(|value| value.stage == stage)
+                        .cloned(),
+                );
+            }
+        } else if stage == Stage::Ingest
+            && matches!(run.mode, RunMode::Stage(other) if other != Stage::Ingest)
+        {
+            let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
+            receipt.detail = Some("Source revision selected and validated".to_owned());
+            run.receipts.push(receipt);
+        } else if matches!(run.mode, RunMode::Stage(_)) && stage != target {
+            return Err(DispatchError::new(
+                StatusCode::CONFLICT,
+                format!("Run {} first, or continue the pipeline.", stage.label()),
+            ));
+        } else {
+            run.receipts
+                .push(StageReceipt::new(stage, StageStatus::Pending));
+            contiguous = false;
+        }
+        if stage == target {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn request_conflict() -> DispatchError {
+    DispatchError::new(
+        StatusCode::CONFLICT,
+        "Analysis request ID is already in use",
+    )
+}
+
+fn analysis_error(error: anyhow::Error) -> DispatchError {
+    match error.downcast_ref::<analysis::ScopeError>() {
+        Some(analysis::ScopeError::SourceChanged) => {
+            return DispatchError::new(
+                StatusCode::CONFLICT,
+                "Source revision changed. Reselect the dataset.",
+            );
+        }
+        Some(analysis::ScopeError::Missing) => return crate::missing().into(),
+        Some(analysis::ScopeError::UnknownField) => {
+            return DispatchError::bad_request("Analysis field is unavailable in this dataset");
+        }
+        _ => {}
+    }
+    if let Some(error) = error.downcast_ref::<analysis::CsvImportError>() {
+        let status = match error {
+            analysis::CsvImportError::AccessChanged => StatusCode::UNAUTHORIZED,
+            analysis::CsvImportError::Capacity => StatusCode::TOO_MANY_REQUESTS,
+            analysis::CsvImportError::Cancelled => StatusCode::CONFLICT,
+            _ => StatusCode::UNPROCESSABLE_ENTITY,
+        };
+        return DispatchError::new(status, error.to_string());
+    }
+    crate::internal(error).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use fleetworks_contracts::analysis::DatasetKey;
+
+    use super::*;
+
+    #[test]
+    fn scopes_gate_stages_and_continue_preserves_only_the_completed_prefix() {
+        let scope = AnalysisScope::new(DatasetKey::Actors, "rev-1".to_owned());
+        let make = |mode| AnalysisRun::new("test".to_owned(), scope.clone(), Lens::Spectrum, mode);
+        let mut vet = make(RunMode::Stage(Stage::Vet));
+        assert_eq!(
+            plan_stages(&mut vet, None).unwrap_err().status,
+            StatusCode::CONFLICT
+        );
+        let mut extract = make(RunMode::Stage(Stage::Extract));
+        plan_stages(&mut extract, None).unwrap();
+        assert_eq!(extract.receipts.len(), 2);
+        assert_eq!(extract.receipts[0].status, StageStatus::Complete);
+        assert_eq!(extract.receipts[1].status, StageStatus::Pending);
+        extract.receipts[1].status = StageStatus::Complete;
+        extract
+            .receipts
+            .push(StageReceipt::new(Stage::Analyze, StageStatus::Complete));
+
+        let mut continued = make(RunMode::Continue);
+        plan_stages(&mut continued, Some(&extract)).unwrap();
+        assert_eq!(continued.receipts.len(), Stage::ALL.len());
+        assert_eq!(continued.receipts[1].status, StageStatus::Complete);
+        assert!(continued.receipts[2..]
+            .iter()
+            .all(|receipt| receipt.status == StageStatus::Pending));
+    }
+}

@@ -13,6 +13,7 @@ use argos_osint_api::datasets::DatasetStore;
 use argos_osint_core::events::Severity;
 use argos_osint_core::osint::manual;
 use argos_osint_core::osint::manual::DurableToolOutcome;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::classifier_activation;
 use argos_osint_core::storage::job_dispatch;
 use argos_osint_core::storage::job_dispatch::DeliveryClaim;
@@ -107,6 +108,8 @@ fn pressure_retry(
     PressureRetry::After { delay_secs, streak }
 }
 
+#[path = "analysis_job.rs"]
+mod analysis_job;
 #[path = "native_pool.rs"]
 mod lanes;
 #[path = "actor_reindex_job.rs"]
@@ -184,12 +187,11 @@ pub(crate) async fn run_with_config(
         relinquish_on_shutdown,
     } = config;
     let reindex = index.is_some();
-    let pools: Vec<&'static str> = lanes::Lane::ALL
-        .into_iter()
-        .filter(|lane| reindex || *lane != lanes::Lane::Reindex)
-        .filter(|lane| !matches!(lane, lanes::Lane::Train | lanes::Lane::Activate))
-        .map(lanes::Lane::pool)
-        .collect();
+    // This configuration flag already selects the Embedded runtime and its
+    // checkpoint-preserving shutdown behavior. Distributed receives no analysis lane.
+    let (routes, receivers) =
+        lanes::bounded_for_capabilities::<Received>(reindex, false, relinquish_on_shutdown);
+    let pools: Vec<_> = receivers.iter().map(|(lane, _)| lane.pool()).collect();
     job_dispatch::configure_pool(repo.db(), setup_jobs::TRAIN_POOL, false).await?;
     classifier_activation::configure_consumer(&repo, false).await?;
     setup_jobs::enable_operation(repo.db(), MaintenanceOperation::TrainClassifier, false).await?;
@@ -202,7 +204,6 @@ pub(crate) async fn run_with_config(
         setup_jobs::enable_operation(repo.db(), MaintenanceOperation::ReindexActors, true).await?;
     }
     let (stop, receive) = watch::channel(false);
-    let (routes, receivers) = lanes::bounded_for_capabilities::<Received>(reindex, false);
     let tools = Arc::new(manual::Tools::default());
     let relinquished = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
@@ -477,7 +478,9 @@ struct DeliveryLane<'a> {
 
 enum WorkerOutcome {
     Complete { result_ref: String },
+    AnalysisCommitted,
     Failed { reason: &'static str },
+    RetryAnalysisStorage,
     RetrySeedPressure { reason: &'static str },
     Relinquish { reason: &'static str },
     Stale,
@@ -542,6 +545,7 @@ async fn handle(
         },
     };
     let embedded_seed = relinquish_on_shutdown && lease.task.pool == setup_jobs::SEED_POOL;
+    let analysis_delivery = lease.task.pool == analysis::POOL;
     let already_stopping = *stop.borrow();
     let previous_pressure = if embedded_seed && !already_stopping && lease.task.attempts > 1 {
         let now = Utc::now();
@@ -574,6 +578,8 @@ async fn handle(
                     .await
             } else if lease.task.pool == setup_jobs::REINDEX_POOL {
                 reindex_job::execute(repo, &lease.task, &cancel).await
+            } else if analysis_delivery {
+                analysis_job::execute(repo, &lease, &cancel).await
             } else {
                 match crate::setup_jobs::execute(
                     repo,
@@ -612,9 +618,12 @@ async fn handle(
                 biased;
                 _ = wait_stop(stop) => {
                     argos_osint_core::cancellation::cancel_with_notify(&cancel);
-                    // Retain the operation until its cancellation is observed; a
-                    // detached trainer/seed must not outlive its claimed lease.
-                    let _ = operation.await;
+                    // Retain bulk work until cancellation is observed so it
+                    // cannot outlive the delivery's lease.
+                    let result = operation.await;
+                    if analysis_delivery && matches!(result, Ok(DurableToolOutcome::Complete { .. })) {
+                        break WorkerOutcome::AnalysisCommitted;
+                    }
                     break shutdown_outcome();
                 }
                 _ = heartbeat.tick() => {
@@ -628,18 +637,25 @@ async fn handle(
                         last_renewed = tokio::time::Instant::now();
                     } else if lost || last_renewed.elapsed() >= max_renew_gap {
                         argos_osint_core::cancellation::cancel_with_notify(&cancel);
-                        let _ = operation.await;
+                        let result = operation.await;
+                        if analysis_delivery && matches!(result, Ok(DurableToolOutcome::Complete { .. })) {
+                            break WorkerOutcome::AnalysisCommitted;
+                        }
                         break WorkerOutcome::Stale;
                     }
                 }
                 result = &mut operation => {
                     let durable = match result {
                         Ok(outcome) => outcome,
+                        Err(_) if analysis_delivery => break WorkerOutcome::RetryAnalysisStorage,
                         Err(error) => DurableToolOutcome::Failed {
                             reason: crate::setup_jobs::safe_failure_reason(&error),
                         },
                     };
                     break match durable {
+                        DurableToolOutcome::Complete { .. } if analysis_delivery => {
+                            WorkerOutcome::AnalysisCommitted
+                        }
                         DurableToolOutcome::Complete { result_ref } => {
                             WorkerOutcome::Complete { result_ref }
                         }
@@ -648,7 +664,7 @@ async fn handle(
                                 && (*stop.borrow()
                                     || matches!(
                                         reason,
-                                        "setup_interrupted" | "actor_reindex_interrupted"
+                                        "setup_interrupted" | "actor_reindex_interrupted" | "analysis_interrupted"
                                     )) =>
                         {
                             shutdown_outcome()
@@ -668,6 +684,36 @@ async fn handle(
         }
     };
     let finish = match &outcome {
+        // The final analysis receipt, findings and Jobs terminal state commit
+        // together. No second close of the same lease is required.
+        WorkerOutcome::AnalysisCommitted => DeliveryFinish::Completed,
+        WorkerOutcome::RetryAnalysisStorage => {
+            let finish = job_dispatch::finish_delivery(
+                repo.db(),
+                &lease,
+                DeliveryOutcome::Retry {
+                    reason: "analysis_storage_unavailable",
+                    delay_secs: 5,
+                },
+                Utc::now(),
+            )
+            .await?;
+            if matches!(finish, DeliveryFinish::Requeued | DeliveryFinish::Failed) {
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Warn,
+                    "analysis.storage_unavailable",
+                    if finish == DeliveryFinish::Requeued {
+                        "Analysis storage was unavailable. The job will retry from its saved stages."
+                    } else {
+                        "Analysis storage was unavailable when the job exhausted its retries."
+                    },
+                )
+                .await;
+            }
+            finish
+        }
         WorkerOutcome::Complete { result_ref } => {
             let finish = job_dispatch::finish_delivery(
                 repo.db(),

@@ -45,6 +45,7 @@ struct Inner {
     publisher: std::sync::OnceLock<super::publisher::Publisher>,
     matcher: MatcherCache,
     inbox_qa_writer: tokio::sync::Mutex<()>,
+    analysis_csv_import: tokio::sync::Mutex<()>,
     scheduler_lease: tokio::sync::Mutex<Option<SchedulerLeaseRenewal>>,
     _hold: Option<Hold>,
 }
@@ -114,6 +115,7 @@ impl Repository {
                     rebuild: tokio::sync::Mutex::new(()),
                 },
                 inbox_qa_writer: tokio::sync::Mutex::new(()),
+                analysis_csv_import: tokio::sync::Mutex::new(()),
                 scheduler_lease: tokio::sync::Mutex::new(None),
                 _hold: hold,
             }),
@@ -128,6 +130,11 @@ impl Repository {
     /// Queue Inbox writes across clones of this repository.
     pub(super) async fn lock_inbox_qa_writer(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.inbox_qa_writer.lock().await
+    }
+
+    /// Bound competing import I/O across clones of this Embedded repository.
+    pub(super) fn try_lock_analysis_import(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.inner.analysis_csv_import.try_lock().ok()
     }
 
     /// Whether `owner` holds this repository's scheduler lease.

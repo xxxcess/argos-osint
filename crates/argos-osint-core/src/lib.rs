@@ -27,6 +27,7 @@ extern crate self as argos_osint_core;
 mod storage_fixture;
 
 pub mod actor_catalog;
+pub mod analysis;
 pub mod async_bridge;
 pub mod atlas;
 pub mod atlas_actor_index;

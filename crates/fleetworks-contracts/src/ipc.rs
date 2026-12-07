@@ -34,6 +34,9 @@ use tokio::sync::oneshot;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use crate::analysis::AnalysisRequest;
+use crate::analysis::AnalysisResponse;
+use crate::apps::APPS_PATH;
 use crate::bbk::AutopilotProgressQuery;
 use crate::bbk::AutopilotRequest;
 use crate::bbk::CandidatesQuery;
@@ -43,7 +46,6 @@ use crate::bbk::HistoryQuery;
 use crate::bbk::SessionCreateRequest;
 use crate::bbk::SessionQuery;
 use crate::bbk::SessionsQuery;
-use crate::bbk::APPS_PATH;
 use crate::bbk::BBK_AUTOPILOT_PATH;
 use crate::bbk::BBK_AUTOPILOT_PROGRESS_PATH;
 use crate::bbk::BBK_CANDIDATES_PATH;
@@ -145,6 +147,10 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(50);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+// A diagnostic route label for the IPC inventory. Route-to-operation parsing
+// intentionally has no inverse for this private operation.
+const ANALYSIS_ROUTE_LABEL: &str = "/internal/ipc/analysis";
 
 const DATASET_UPLOAD_CHUNK_PATH: &str = "/api/v1/workstation/datasets/uploads/chunk";
 const DATASET_UPLOAD_CANCEL_PATH: &str = "/api/v1/workstation/datasets/uploads/cancel";
@@ -780,6 +786,7 @@ pub enum IpcOperation {
     BbkAutopilotProgress(AutopilotProgressQuery),
     BbkPause(ControlRequest),
     BbkResume(ControlRequest),
+    Analysis(AnalysisRequest),
 }
 
 impl fmt::Debug for IpcOperation {
@@ -899,6 +906,7 @@ impl fmt::Debug for IpcOperation {
             }
             Self::BbkPause(_) => f.write_str("BbkPause(..)"),
             Self::BbkResume(_) => f.write_str("BbkResume(..)"),
+            Self::Analysis(_) => f.write_str("Analysis(..)"),
         }
     }
 }
@@ -981,6 +989,7 @@ impl IpcOperation {
         "bbk_autopilot_progress",
         "bbk_pause",
         "bbk_resume",
+        "analysis",
     ];
 
     /// If this operation is one of the guarded job lifecycle actions, return its
@@ -1102,6 +1111,7 @@ impl IpcOperation {
             Self::BbkAutopilotProgress(_) => "bbk_autopilot_progress",
             Self::BbkPause(_) => "bbk_pause",
             Self::BbkResume(_) => "bbk_resume",
+            Self::Analysis(_) => "analysis",
         }
     }
 
@@ -1186,6 +1196,7 @@ impl IpcOperation {
             Self::BbkAutopilotProgress(_) => (IpcMethod::Post, BBK_AUTOPILOT_PROGRESS_PATH),
             Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
             Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
+            Self::Analysis(_) => (IpcMethod::Post, ANALYSIS_ROUTE_LABEL),
         }
     }
 
@@ -1320,6 +1331,7 @@ pub enum IpcPayload {
     Empty,
     Json(serde_json::Value),
     DatasetUpload(DatasetUpload),
+    Analysis(AnalysisResponse),
     DatasetUploadProgress {
         received_bytes: u64,
     },
@@ -1340,6 +1352,7 @@ impl fmt::Debug for IpcPayload {
             Self::Empty => f.write_str("Empty"),
             Self::Json(value) => f.debug_tuple("Json").field(value).finish(),
             Self::DatasetUpload(upload) => f.debug_tuple("DatasetUpload").field(upload).finish(),
+            Self::Analysis(_) => f.write_str("Analysis(..)"),
             Self::DatasetUploadProgress { received_bytes } => f
                 .debug_struct("DatasetUploadProgress")
                 .field("received_bytes", received_bytes)
@@ -2208,6 +2221,7 @@ impl LocalIpcClient {
             }
             IpcPayload::Empty => serde_json::Value::Null,
             IpcPayload::DatasetUploadProgress { .. }
+            | IpcPayload::Analysis(_)
             | IpcPayload::ConfigurationExport { .. }
             | IpcPayload::LogExport { .. } => {
                 return Err(ClientError::InvalidResponse);
@@ -2919,6 +2933,132 @@ mod tests {
         assert_eq!(uploaded.dataset.id, "dataset-ipc-1");
         server_task.await.unwrap();
         tokio::fs::remove_file(&path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn analysis_csv_is_private_and_streamed_with_the_current_registration() {
+        use crate::analysis::CsvDelimiter;
+        use crate::analysis::DatasetKey;
+        use crate::analysis::DatasetRef;
+        use sha2::Digest;
+
+        let op = IpcOperation::Analysis(AnalysisRequest::List);
+        let (_, diagnostic_label) = op.into_typed_route();
+        assert_eq!(
+            IpcOperation::from_post(diagnostic_label, &AnalysisRequest::List),
+            Err(ClientError::InvalidRoute)
+        );
+        let (ipc, mut server) = connected_pair().await;
+        let receipt =
+            RegistrationReceipt::new("dep-1".into(), "node-1".into(), "reg-1".into(), None, 3);
+        let context =
+            RegisteredContext::new(receipt, 4, 5, "cfg-1".into(), "acc-1".into()).unwrap();
+        let local = Client::from_local_ipc(Arc::new(ipc));
+        assert_eq!(
+            local.analysis(AnalysisRequest::List).await,
+            Err(ClientError::InvalidRequest)
+        );
+        let http = Client::new("http://127.0.0.1:1", None)
+            .unwrap()
+            .with_registered_context(&context)
+            .unwrap();
+        assert_eq!(
+            http.analysis(AnalysisRequest::List).await,
+            Err(ClientError::InvalidRoute)
+        );
+        let local = local.with_registered_context(&context).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "fleetworks-analysis-csv-{}.csv",
+            std::process::id()
+        ));
+        let mut bytes = b"year,value\n".to_vec();
+        while bytes.len() <= MAX_IPC_CHUNK_BYTES {
+            bytes.extend_from_slice(b"2026,42\n");
+        }
+        tokio::fs::write(&path, &bytes).await.unwrap();
+        let file = tokio::fs::File::open(&path).await.unwrap();
+        let expected_dataset = DatasetRef::new(
+            DatasetKey::Csv { id: "test".into() },
+            "Synthetic".into(),
+            "revision-1".into(),
+            vec!["year".into(), "value".into()],
+        );
+        let dataset = expected_dataset.clone();
+        let fixture = tokio::spawn(async move {
+            let mut offset = 0;
+            let mut chunks = 0;
+            loop {
+                let Some(IpcEnvelope::Request {
+                    request_id,
+                    registration: Some(registration),
+                    op,
+                }) = read_frame(&mut server).await.unwrap()
+                else {
+                    panic!("expected registered analysis upload request");
+                };
+                assert_eq!(registration, context);
+                let (payload, finished) = match op {
+                    IpcOperation::Analysis(AnalysisRequest::UploadStart(upload)) => {
+                        assert_eq!(upload.title, "Synthetic");
+                        assert_eq!(upload.delimiter, CsvDelimiter::Comma);
+                        assert_eq!(upload.size_bytes, bytes.len() as u64);
+                        assert_eq!(upload.sha256, format!("{:x}", sha2::Sha256::digest(&bytes)));
+                        (
+                            IpcPayload::Analysis(AnalysisResponse::UploadTicket {
+                                upload_id: "analysis-1".into(),
+                            }),
+                            false,
+                        )
+                    }
+                    IpcOperation::DatasetUploadChunk {
+                        upload_id,
+                        offset: start,
+                        data,
+                    } => {
+                        assert_eq!(upload_id, "analysis-1");
+                        assert_eq!(start as usize, offset);
+                        assert!(data.len() <= MAX_IPC_CHUNK_BYTES && !data.is_empty());
+                        assert_eq!(data, &bytes[offset..offset + data.len()]);
+                        offset += data.len();
+                        chunks += 1;
+                        (
+                            IpcPayload::DatasetUploadProgress {
+                                received_bytes: offset as u64,
+                            },
+                            false,
+                        )
+                    }
+                    IpcOperation::DatasetUploadFinish { upload_id } => {
+                        assert_eq!(upload_id, "analysis-1");
+                        assert_eq!(offset, bytes.len());
+                        assert!(chunks >= 2);
+                        (
+                            IpcPayload::Analysis(AnalysisResponse::Dataset(dataset.clone())),
+                            true,
+                        )
+                    }
+                    other => panic!("unexpected analysis operation {other:?}"),
+                };
+                write_frame(
+                    &mut server,
+                    &IpcEnvelope::Response {
+                        request_id,
+                        outcome: IpcOutcome::Ok(payload),
+                    },
+                )
+                .await
+                .unwrap();
+                if finished {
+                    break;
+                }
+            }
+        });
+        let imported = local
+            .upload_analysis_csv(file, "Synthetic".into(), CsvDelimiter::Comma)
+            .await;
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert_eq!(imported, Ok(expected_dataset));
+        fixture.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]

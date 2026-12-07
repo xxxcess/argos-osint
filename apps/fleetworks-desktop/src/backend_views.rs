@@ -1445,6 +1445,30 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             if !error_summary.is_empty() {
                 details = details.child(line(error_summary, kit).role("alert"));
             }
+            if state.analysis_supported() && detail.job.operation == crate::analysis::JOB_OPERATION
+            {
+                let id = detail.job.id.clone();
+                actions = actions.child(
+                    ActionButton::new("View findings")
+                        .key("analysis-job-findings")
+                        .icon(&icons::OBSERVE)
+                        .on_press_tx(move |state: &mut State, tx| {
+                            state.open_analysis_job(id.clone(), tx)
+                        })
+                        .build(kit, preferences, pointer_ref),
+                );
+                if detail.stages.is_empty() {
+                    if let Some(run) = state
+                        .analysis
+                        .run
+                        .as_ref()
+                        .filter(|run| run.job_id == detail.job.id)
+                    {
+                        details =
+                            details.child(crate::analysis_views::run_panel(run, preferences, kit));
+                    }
+                }
+            }
             let confirmation = state
                 .job_actions
                 .confirmation

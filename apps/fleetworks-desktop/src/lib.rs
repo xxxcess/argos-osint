@@ -6,6 +6,8 @@
 
 pub mod accessibility;
 mod activity_triage;
+mod analysis;
+mod analysis_views;
 pub mod app;
 pub mod assistant;
 pub mod backend;

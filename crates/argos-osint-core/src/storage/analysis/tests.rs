@@ -1,0 +1,457 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use fleetworks_contracts::analysis::{
+    AnalysisRequest, AnalysisRun, CsvDelimiter, CsvUploadRequest, Lens, RunMode, RunStatus, Stage,
+    StageReceipt, StageStatus,
+};
+use fleetworks_contracts::bbk::{Command, DecisionSource, RosterEntry, Ruleset, UnitKind};
+
+use super::*;
+use crate::bbk::perspective::SessionMeta;
+use crate::bbk::rules::{Actor, GameState};
+use crate::storage::{actor_catalog, bbk, bootstrap, job_dispatch, jobs, open::Target};
+
+async fn repo(root: &std::path::Path) -> Repository {
+    Repository::connect(
+        &Target::Embedded {
+            path: root.join("db"),
+        },
+        "fixture",
+        "analysis",
+    )
+    .await
+    .unwrap()
+}
+
+fn request(bytes: &[u8], delimiter: CsvDelimiter) -> CsvUploadRequest {
+    CsvUploadRequest::new(
+        "Synthetic shipments".to_owned(),
+        format!("{:x}", Sha256::digest(bytes)),
+        bytes.len() as u64,
+        delimiter,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn csv_upload_is_owner_scoped_idempotent_and_keyset_paged() {
+    use std::fmt::Write;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("synthetic.csv");
+    let repo = repo(root.path()).await;
+    let mut data = "item;amount;note\n".to_owned();
+    for number in 1..=260 {
+        writeln!(data, "box-{number};{number};").unwrap();
+    }
+    std::fs::write(&path, &data).unwrap();
+    let mut request = request(data.as_bytes(), CsvDelimiter::Auto);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let first = import_csv(&repo, "owner-a", &request, &path, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(first.row_count, Some(260));
+    assert_eq!(first.fields, ["item", "amount", "note"]);
+    assert!(dataset(&repo, "owner-b", &first.key)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(datasets(&repo, "owner-b").await.unwrap().len(), 2);
+
+    request.delimiter = CsvDelimiter::Semicolon;
+    let repeated = import_csv(&repo, "owner-a", &request, &path, cancel.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(first, repeated);
+    let another = import_csv(&repo, "owner-b", &request, &path, cancel, None)
+        .await
+        .unwrap();
+    assert_ne!(first.key, another.key);
+    assert_eq!(first.revision, another.revision);
+
+    let scope = AnalysisScope::new(first.key, first.revision);
+    let mut cursor = None;
+    let mut count = 0;
+    loop {
+        let page = rows(&repo, "owner-a", &scope, cursor.as_deref(), 11)
+            .await
+            .unwrap();
+        assert_eq!(page.total_rows, Some(260));
+        for row in page.rows {
+            count += 1;
+            assert_eq!(row.id, count.to_string());
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(count, 260);
+    assert!(evidence(&repo, "owner-b", &scope, "255")
+        .await
+        .unwrap()
+        .is_none());
+    let row = evidence(&repo, "owner-a", &scope, "255")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.values[0].as_deref(), Some("box-255"));
+    assert_eq!(row.values[2].as_deref(), Some(""));
+    assert!(evidence(&repo, "owner-a", &scope, "0260")
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn actor_projection_uses_the_seeded_catalog_and_fences_obsolete_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo(root.path()).await;
+    let data = b"actor_id,actor_name,actor_type,aliases,name_normalized,country_of_origin\nfixture:island,Test Island,country,[],test island,ZZ\n";
+    let expected = crate::actor_catalog::read(&data[..]).unwrap();
+    let id = expected[0].id.clone();
+    actor_catalog::seed_actors(
+        &repo,
+        expected,
+        "actor-fixture-1",
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    let view = dataset(&repo, "operator", &DatasetKey::Actors)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = AnalysisScope::new(view.key, view.revision);
+    assert!(view.fields.contains(&"source_urls".to_owned()));
+    let page = rows(&repo, "operator", &scope, None, 8).await.unwrap();
+    assert_eq!(page.rows.len(), 1);
+    assert!(page.next_cursor.is_none());
+    assert_eq!(page.rows[0].id, id);
+    assert_eq!(page.rows[0].values[3].as_deref(), Some("ZZ"));
+    assert_eq!(
+        evidence(&repo, "operator", &scope, &id)
+            .await
+            .unwrap()
+            .as_ref(),
+        page.rows.first()
+    );
+
+    repo.db()
+        .query("UPDATE brain_actor_seed:catalog SET fingerprint='actor-fixture-2' RETURN NONE")
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(
+        evidence(&repo, "operator", &scope, &id)
+            .await
+            .unwrap_err()
+            .downcast_ref::<ScopeError>(),
+        Some(&ScopeError::SourceChanged)
+    );
+}
+
+#[tokio::test]
+async fn bbk_source_is_owner_bound_and_keeps_only_public_turn_projection_at_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo(root.path()).await;
+    let rules = Ruleset::current();
+    let (state, events) = GameState::new(
+        rules,
+        &[RosterEntry::new(UnitKind::Knight, false)],
+        &[RosterEntry::new(UnitKind::Bomber, true)],
+        91,
+    );
+    let session = "game1";
+    let meta = SessionMeta {
+        session: session.to_owned(),
+        name: "Synthetic game".to_owned(),
+        created_at: "2026-12-06T19:30:00Z".to_owned(),
+    };
+    bbk::create(&repo, "owner-a", &meta, &state, &events)
+        .await
+        .unwrap();
+    let key = DatasetKey::Bbk {
+        session_id: Some(session.to_owned()),
+    };
+    assert!(dataset(&repo, "other-owner", &key).await.unwrap().is_none());
+    let view = dataset(&repo, "owner-a", &key).await.unwrap().unwrap();
+    assert_eq!(view.row_count, Some(1));
+
+    let collection = dataset(&repo, "owner-a", &DatasetKey::Bbk { session_id: None })
+        .await
+        .unwrap()
+        .unwrap();
+    let collection_scope = AnalysisScope::new(collection.key, collection.revision);
+    let summary = rows(&repo, "owner-a", &collection_scope, None, 8)
+        .await
+        .unwrap();
+    assert_eq!(summary.rows[0].values[0].as_deref(), Some(session));
+    assert!(
+        summary.rows[0].values[5].is_none(),
+        "active game has no outcome"
+    );
+
+    let unit = state.active_unit.clone().unwrap();
+    let step = state
+        .apply(
+            rules,
+            &Actor {
+                unit: &unit,
+                expected_revision: state.revision,
+                controller_epoch: state.controller_epoch,
+                source: DecisionSource::Manual,
+            },
+            &Command::EndTurn,
+        )
+        .unwrap();
+    bbk::commit(
+        &repo,
+        "owner-a",
+        &bbk::Commit {
+            session,
+            request_id: "end-turn",
+            batch: "end-turn",
+            unit: &unit,
+            command: "END_TURN",
+            source: DecisionSource::Manual,
+            before_revision: state.revision,
+            state: &step.state,
+            events: &step.events,
+            closed: step.closed.as_ref(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let scope = AnalysisScope::new(view.key.clone(), view.revision);
+    assert!(dataset_for_scope(&repo, "other-owner", &scope)
+        .await
+        .unwrap()
+        .is_none());
+    let initial = rows(&repo, "owner-a", &scope, None, 8).await.unwrap();
+    assert_eq!(initial.total_rows, Some(1));
+    assert!(evidence(&repo, "owner-a", &scope, "1")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(initial.rows[0].values.len(), BBK_TURN_FIELDS.len());
+    assert_eq!(initial.rows[0].values[4].as_deref(), Some("engine"));
+    assert_eq!(
+        rows(&repo, "owner-a", &collection_scope, None, 8)
+            .await
+            .unwrap_err()
+            .downcast_ref::<ScopeError>(),
+        Some(&ScopeError::SourceChanged)
+    );
+
+    let current = dataset(&repo, "owner-a", &view.key).await.unwrap().unwrap();
+    let scope = AnalysisScope::new(current.key, current.revision);
+    let pinned = rows(&repo, "owner-a", &scope, None, 8).await.unwrap();
+    assert_eq!(pinned.total_rows, Some(2));
+    assert_eq!(pinned.rows[1].values[2].as_deref(), Some(unit.as_str()));
+    assert_eq!(pinned.rows[1].values[4].as_deref(), Some("manual"));
+    assert_eq!(
+        BBK_TURN_FIELDS,
+        [
+            "session_id",
+            "turn",
+            "unit",
+            "controller",
+            "decision_source",
+            "ruleset",
+            "engine"
+        ]
+    );
+    for row in pinned.rows {
+        let expected_values = row.values.clone();
+        let encoded = serde_json::to_string(&row).unwrap();
+        assert!(!encoded.contains("state_json") && !encoded.contains("rng"));
+        assert!(AnalysisRequest::Evidence {
+            scope: scope.clone(),
+            row_id: row.id.clone(),
+        }
+        .validate()
+        .is_ok());
+        assert_eq!(
+            evidence(&repo, "owner-a", &scope, &row.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .values,
+            expected_values
+        );
+    }
+}
+
+#[tokio::test]
+async fn analysis_job_checkpoint_and_completion_share_the_delivery_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo(root.path()).await;
+    let db = repo.db();
+    bootstrap::ensure_network_identity(db).await.unwrap();
+    job_dispatch::enable_pool(db, POOL).await.unwrap();
+    let current = dataset(&repo, "owner", &DatasetKey::Actors)
+        .await
+        .unwrap()
+        .unwrap();
+    let scope = AnalysisScope::new(current.key, current.revision);
+    let mut plan = AnalysisRun::new(
+        "analysis-job".to_owned(),
+        scope.clone(),
+        Lens::Spectrum,
+        RunMode::Stage(Stage::Extract),
+    );
+    plan.receipts
+        .push(StageReceipt::new(Stage::Ingest, StageStatus::Complete));
+    plan.receipts
+        .push(StageReceipt::new(Stage::Extract, StageStatus::Pending));
+    let now = chrono::Utc::now();
+    let job = jobs::NewJob {
+        id: &plan.job_id,
+        kind: "analysis",
+        operation: POOL,
+        parent: None,
+        created_at: now,
+    };
+    let task = jobs::NewTask {
+        id: "analysis-task",
+        job: &plan.job_id,
+        pool: POOL,
+        operation: POOL,
+        priority: 50,
+        deps: Vec::new(),
+        input_hash: "fixture",
+        created_at: now,
+    };
+    run_tx(db, RetryPolicy::default(), |tx| {
+        let (job, task, plan) = (&job, &task, &plan);
+        async move {
+            assert!(job_dispatch::submit_in(&tx, job, task).await?);
+            insert_run_in(&tx, "owner", plan).await
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(read_run(&repo, "other", &plan.job_id)
+        .await
+        .unwrap()
+        .is_none());
+    let latest = latest_run(&repo, "owner", &scope, Lens::Spectrum)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.status, RunStatus::Queued);
+    let delivery = job_dispatch::claim_ready(db, POOL, "relay", now)
+        .await
+        .unwrap()
+        .unwrap();
+    let job_dispatch::DeliveryClaim::Claimed(lease) =
+        job_dispatch::claim_delivery(db, &delivery.envelope, "worker", 60, now, "claim-analysis")
+            .await
+            .unwrap()
+    else {
+        panic!("expected the analysis delivery to be claimable");
+    };
+    plan.receipts[1].status = StageStatus::Running;
+    assert!(save_run_for_worker(&repo, &lease, &plan, false)
+        .await
+        .unwrap());
+    assert_eq!(
+        read_run(&repo, "owner", &plan.job_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RunStatus::Running
+    );
+    plan.receipts[1].status = StageStatus::Complete;
+    assert!(save_run_for_worker(&repo, &lease, &plan, true)
+        .await
+        .unwrap());
+    assert!(!save_run_for_worker(&repo, &lease, &plan, true)
+        .await
+        .unwrap());
+    let reusable = reusable_run(&repo, "owner", &scope, Lens::Spectrum)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reusable.status, RunStatus::Completed);
+    assert_eq!(reusable.receipts[1].status, StageStatus::Complete);
+}
+
+#[tokio::test]
+#[ignore = "opt-in isolated effort and resident-memory measurement for CSV import"]
+async fn csv_import_resource_measurement() {
+    use std::io::{BufWriter, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use fleetworks_contracts::analysis::MAX_ANALYSIS_CSV_BYTES;
+
+    let budget_bytes = std::env::var("FLEETWORKS_ANALYSIS_BENCH_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(32 * 1024 * 1024_u64);
+    assert!((1024..=MAX_ANALYSIS_CSV_BYTES).contains(&budget_bytes));
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("synthetic.csv");
+    let repo = repo(root.path()).await;
+    let header = b"region,month,value,padding\n";
+    let row = format!("south,2025-10,40,{}\n", "a".repeat(448));
+    let rows = (budget_bytes - header.len() as u64) / row.len() as u64;
+    let bytes = header.len() as u64 + rows * row.len() as u64;
+    let mut digest = Sha256::new();
+    let mut file = BufWriter::new(std::fs::File::create(&path).unwrap());
+    file.write_all(header).unwrap();
+    digest.update(header);
+    for _ in 0..rows {
+        file.write_all(row.as_bytes()).unwrap();
+        digest.update(row.as_bytes());
+    }
+    file.flush().unwrap();
+    drop(file);
+    let request = CsvUploadRequest::new(
+        "Resource fixture".to_owned(),
+        format!("{:x}", digest.finalize()),
+        bytes,
+        CsvDelimiter::Comma,
+    )
+    .unwrap();
+    let before = crate::hardware::process_resident_bytes().unwrap_or(0);
+    let peak = Arc::new(AtomicU64::new(before));
+    let sampling = tokio::spawn({
+        let peak = peak.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Some(rss) = crate::hardware::process_resident_bytes() {
+                    peak.fetch_max(rss, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+    let started = Instant::now();
+    let imported = import_csv(
+        &repo,
+        "benchmark",
+        &request,
+        &path,
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+    .await;
+    let elapsed = started.elapsed();
+    sampling.abort();
+    let imported = imported.unwrap();
+    assert_eq!(imported.row_count, Some(rows));
+    eprintln!(
+        "CSV import bytes={bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
+        elapsed.as_millis(),
+        peak.load(Ordering::Relaxed)
+    );
+}

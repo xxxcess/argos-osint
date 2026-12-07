@@ -98,8 +98,14 @@ pub(crate) fn page(state: &State, cx: &mut Cx<State>, kit: &Kit, layers: &mut Ve
     }
     match state.page {
         Page::Workstation | Page::Workspaces | Page::Profile => workstation(state, cx, kit, layers),
+        Page::Brain if state.analysis_supported() && state.analysis.data.is_some() => {
+            crate::analysis_views::data_page(state, cx, kit)
+        }
         Page::Brain if state.bbk.data_open => crate::bbk_timeline::view(state, cx, kit),
         Page::Brain => brain(state, cx, kit),
+        Page::Apps if state.analysis_supported() && state.analysis.app.is_some() => {
+            crate::analysis_views::apps_page(state, cx, kit, layers)
+        }
         Page::Apps => crate::bbk_views::apps_page(state, cx, kit),
         Page::Seed | Page::Jobs | Page::Tools | Page::Vault | Page::Models => {
             let log_width = cx
@@ -1934,8 +1940,17 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 rune::row()
                     .center_y()
                     .gap(12.0)
+                    .flex_wrap()
                     .child(back)
-                    .child(heading("Actors", kit).role("heading")),
+                    .child(heading("Actors", kit).role("heading"))
+                    .children(state.analysis_supported().then(|| {
+                        crate::analysis_views::source_analyze(
+                            fleetworks_contracts::analysis::DatasetKey::Actors,
+                            "analysis-actors-analyze",
+                            preferences,
+                            kit,
+                        )
+                    })),
             )
             .child(actor_catalog_records(state, preferences, kit));
         let scrolled = Rc::new(Cell::new(false));
@@ -1970,13 +1985,22 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .role("list")
                 .label("Data collections")
                 .gap(8.0)
+                .flex_wrap()
                 .child(actor_catalog_avatar(kit))
                 .children(
                     state
                         .apps_supported()
                         .then(|| crate::bbk_timeline::collection_avatar(kit)),
+                )
+                .children(
+                    state
+                        .analysis_supported()
+                        .then(|| crate::analysis_views::collection_avatar(kit)),
                 ),
-        );
+        )
+        .children(state.analysis_supported().then(|| {
+            crate::analysis_views::import_button(state, "analysis-data-import", preferences, kit)
+        }));
     let mut results = rune::col();
     if !matches!(state.brain.results, Load::Idle) {
         results = results.child(

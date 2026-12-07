@@ -315,8 +315,17 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         rune::row()
             .gap(12.0)
             .center_y()
+            .flex_wrap()
             .child(back("Back to Data", "bbk-data-back", kit, preferences))
-            .child(heading("BBK games", kit).role("heading")),
+            .child(heading("BBK games", kit).role("heading"))
+            .children(state.analysis_supported().then(|| {
+                crate::analysis_views::source_analyze(
+                    fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
+                    "analysis-bbk-collection",
+                    preferences,
+                    kit,
+                )
+            })),
     );
     match &state.bbk.sessions {
         Load::Idle | Load::Pending | Load::Loading => {
@@ -435,7 +444,17 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
                 .build(kit, preferences, None),
-        );
+        )
+        .children(state.analysis_supported().then(|| {
+            crate::analysis_views::source_analyze(
+                fleetworks_contracts::analysis::DatasetKey::Bbk {
+                    session_id: Some(timeline.session.clone()),
+                },
+                "analysis-bbk-session",
+                preferences,
+                kit,
+            )
+        }));
     let mut body = rune::col()
         .key("bbk-timeline")
         .w_full()

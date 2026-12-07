@@ -21,6 +21,7 @@ pub mod actor_catalog;
 pub mod actor_dedup;
 pub mod actor_dossier;
 pub mod actor_search_outbox;
+pub mod analysis;
 pub mod app_jobs;
 pub mod article_body;
 pub mod article_discovery;

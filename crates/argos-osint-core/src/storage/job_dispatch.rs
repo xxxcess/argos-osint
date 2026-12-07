@@ -615,7 +615,11 @@ pub async fn claim_delivery(
     .value)
 }
 
-async fn holds_delivery(tx: &Tx, lease: &DeliveryLease, now: &str) -> Result<bool, TxError> {
+pub(super) async fn holds_delivery(
+    tx: &Tx,
+    lease: &DeliveryLease,
+    now: &str,
+) -> Result<bool, TxError> {
     let task = &lease.task;
     let envelope = &lease.envelope;
     if task.id != envelope.task_id
@@ -728,19 +732,7 @@ pub async fn finish_delivery(
         }
         match outcome {
             DeliveryOutcome::Complete { result_ref } => {
-                jobs::complete_in(&tx, task, result_ref, &at).await?;
-                jobs::settle_finished_job_in(&tx, &task.job_id).await?;
-                super::setup_jobs::record_completed_input_in(&tx, task).await?;
-                jobs::run(
-                    &tx,
-                    tx.query(
-                        "UPDATE $job SET result_ref=$result, phase='Completed', error_category='',
-                         error_summary='' WHERE state='completed' RETURN NONE",
-                    )
-                    .bind(("job", jobs::rid("job", &task.job_id)))
-                    .bind(("result", result_ref.to_owned())),
-                )
-                .await?;
+                complete_delivery_in(&tx, task, result_ref, &at).await?;
                 Ok(DeliveryFinish::Completed)
             }
             DeliveryOutcome::Retry { reason, delay_secs } => {
@@ -761,6 +753,33 @@ pub async fn finish_delivery(
     })
     .await?
     .value)
+}
+
+/// Close the delivery in the caller's transaction after it verifies the held
+/// lease and records any service-owned output that must commit atomically.
+pub(super) async fn complete_delivery_in(
+    tx: &Tx,
+    task: &ClaimedTask,
+    result_ref: &str,
+    now: &str,
+) -> Result<(), TxError> {
+    if !valid_identity(result_ref) {
+        return Err(invalid("invalid_dispatch_result"));
+    }
+    jobs::complete_in(tx, task, result_ref, now).await?;
+    jobs::settle_finished_job_in(tx, &task.job_id).await?;
+    super::setup_jobs::record_completed_input_in(tx, task).await?;
+    jobs::run(
+        tx,
+        tx.query(
+            "UPDATE $job SET result_ref=$result, phase='Completed', error_category='',
+             error_summary='' WHERE state='completed' RETURN NONE",
+        )
+        .bind(("job", jobs::rid("job", &task.job_id)))
+        .bind(("result", result_ref.to_owned())),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn finish_relinquish(

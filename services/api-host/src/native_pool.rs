@@ -2,6 +2,7 @@
 //! blocked bulk lane cannot hold another lane's execution future or channel.
 
 use argos_osint_core::osint::manual;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::classifier_activation;
 use argos_osint_core::storage::setup_jobs;
 use std::sync::Arc;
@@ -21,15 +22,17 @@ pub enum Lane {
     Train,
     Activate,
     Reindex,
+    Analysis,
 }
 
 impl Lane {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Tools,
         Self::Seed,
         Self::Train,
         Self::Activate,
         Self::Reindex,
+        Self::Analysis,
     ];
 
     pub fn pool(self) -> &'static str {
@@ -39,6 +42,7 @@ impl Lane {
             Self::Train => setup_jobs::TRAIN_POOL,
             Self::Activate => classifier_activation::POOL,
             Self::Reindex => setup_jobs::REINDEX_POOL,
+            Self::Analysis => analysis::POOL,
         }
     }
 }
@@ -69,12 +73,13 @@ pub type LaneReceiver<T> = (Lane, mpsc::Receiver<Routed<T>>);
 
 #[cfg(test)]
 pub fn bounded<T>(reindex: bool) -> (Routes<T>, Vec<LaneReceiver<T>>) {
-    bounded_for_capabilities(reindex, true)
+    bounded_for_capabilities(reindex, true, false)
 }
 
 pub fn bounded_for_capabilities<T>(
     reindex: bool,
     classifier: bool,
+    analysis: bool,
 ) -> (Routes<T>, Vec<LaneReceiver<T>>) {
     let mut senders = Vec::new();
     let mut receivers = Vec::new();
@@ -83,6 +88,9 @@ pub fn bounded_for_capabilities<T>(
             continue;
         }
         if !classifier && matches!(lane, Lane::Train | Lane::Activate) {
+            continue;
+        }
+        if lane == Lane::Analysis && !analysis {
             continue;
         }
         let (sender, receiver) = mpsc::channel(CAPACITY_PER_POOL);
@@ -108,9 +116,12 @@ impl<T> Routes<T> {
         let Ok(permit) = Arc::clone(capacity).try_acquire_owned() else {
             return Err(RouteError::Full(value));
         };
-        // Seed, Natural training and activation share the bulk-memory lane;
-        // neither can hold the independent interactive Tools slot.
-        let bulk = if matches!(lane, Lane::Seed | Lane::Train | Lane::Activate) {
+        // Seed, training, activation and analysis share the bulk-memory slot.
+        // Tools retain their own independent slot.
+        let bulk = if matches!(
+            lane,
+            Lane::Seed | Lane::Train | Lane::Activate | Lane::Analysis
+        ) {
             match Arc::clone(&self.bulk).try_acquire_owned() {
                 Ok(permit) => Some(permit),
                 Err(_) => return Err(RouteError::Full(value)),
@@ -180,7 +191,7 @@ mod capability_tests {
 
     #[test]
     fn unavailable_classifier_preserves_queued_work_without_execution_lanes() {
-        let (routes, receivers) = bounded_for_capabilities::<()>(true, false);
+        let (routes, receivers) = bounded_for_capabilities::<()>(true, false, false);
         assert!(receivers
             .iter()
             .all(|(lane, _)| !matches!(lane, Lane::Train | Lane::Activate)));
@@ -194,5 +205,38 @@ mod capability_tests {
         ));
         assert!(routes.try_send(Lane::Seed.pool(), ()).is_ok());
         assert!(routes.try_send(Lane::Tools.pool(), ()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn embedded_analysis_shares_bulk_capacity_but_keeps_tools_available() {
+        let (distributed, _) = bounded_for_capabilities::<()>(true, false, false);
+        assert!(matches!(
+            distributed.try_send(Lane::Analysis.pool(), ()),
+            Err(RouteError::Unknown(()))
+        ));
+
+        let (embedded, mut receivers) = bounded_for_capabilities::<()>(true, false, true);
+        assert!(embedded.try_send(Lane::Analysis.pool(), ()).is_ok());
+        assert!(matches!(
+            embedded.try_send(Lane::Analysis.pool(), ()),
+            Err(RouteError::Full(()))
+        ));
+        assert!(matches!(
+            embedded.try_send(Lane::Seed.pool(), ()),
+            Err(RouteError::Full(()))
+        ));
+        assert!(embedded.try_send(Lane::Tools.pool(), ()).is_ok());
+
+        let (_, analysis) = receivers
+            .iter_mut()
+            .find(|(lane, _)| *lane == Lane::Analysis)
+            .expect("embedded analysis receiver");
+        let (_, slots) = analysis
+            .recv()
+            .await
+            .expect("analysis delivery")
+            .into_parts();
+        drop(slots);
+        assert!(embedded.try_send(Lane::Seed.pool(), ()).is_ok());
     }
 }

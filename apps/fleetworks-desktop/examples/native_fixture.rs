@@ -149,6 +149,14 @@ mod native {
         state.page = Page::Workspaces;
     }
 
+    fn analysis_scene(state: &mut State, scene: &str) {
+        readiness_scenes::embedded_status_checks(state);
+        assert!(
+            state.seed_analysis_fixture(scene),
+            "known analysis fixture {scene}"
+        );
+    }
+
     fn registered(state: &mut State) {
         workspaces_ready(state);
         let interface = NativeInterface {
@@ -1213,6 +1221,46 @@ mod native {
         rune::run(AppSpec {
             init,
             scenes: &[
+                ("analysis-data-collections", |state| {
+                    analysis_scene(state, "data-collections")
+                }),
+                ("analysis-import", |state| analysis_scene(state, "import")),
+                ("analysis-profile", |state| analysis_scene(state, "profile")),
+                ("analysis-apps", |state| analysis_scene(state, "apps")),
+                ("analysis-spectrum", |state| {
+                    analysis_scene(state, "spectrum")
+                }),
+                ("analysis-sentinel", |state| {
+                    analysis_scene(state, "sentinel")
+                }),
+                ("analysis-resolve", |state| analysis_scene(state, "resolve")),
+                ("analysis-nexus", |state| analysis_scene(state, "nexus")),
+                ("analysis-ensemble", |state| {
+                    analysis_scene(state, "ensemble")
+                }),
+                ("analysis-pulse", |state| analysis_scene(state, "pulse")),
+                ("analysis-oracle", |state| analysis_scene(state, "oracle")),
+                ("analysis-stage-blocked", |state| {
+                    analysis_scene(state, "stage-blocked")
+                }),
+                ("analysis-inline-evidence", |state| {
+                    analysis_scene(state, "inline-evidence")
+                }),
+                ("analysis-jobs-running", |state| {
+                    analysis_scene(state, "jobs-running")
+                }),
+                ("analysis-jobs-failed", |state| {
+                    analysis_scene(state, "jobs-failed")
+                }),
+                ("analysis-published", |state| {
+                    analysis_scene(state, "published")
+                }),
+                ("analysis-workstation-status", |state| {
+                    analysis_scene(state, "workstation-status")
+                }),
+                ("analysis-assistant-off", |state| {
+                    analysis_scene(state, "assistant-off")
+                }),
                 ("bbk-workstation-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps", bbk_scenes::apps_tab),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),

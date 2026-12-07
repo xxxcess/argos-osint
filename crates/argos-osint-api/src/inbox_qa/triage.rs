@@ -6,6 +6,7 @@ use std::time::Duration;
 use argos_osint_core::jobs_view::progress_percentage;
 use argos_osint_core::jobs_view::JobFilter;
 use argos_osint_core::jobs_view::JobRow;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::inbox_qa as store;
 use argos_osint_core::storage::jobs::MAX_WORKER_RECOVERIES;
 use argos_osint_core::storage::jobs_view;
@@ -19,6 +20,7 @@ use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 use tokio::time::Instant;
 
+use super::analysis_evidence;
 use super::require;
 use super::storage_error;
 use super::QaTarget;
@@ -161,6 +163,7 @@ pub(super) async fn activity(
         "Selected cycle"
     } else {
         match row.job.operation.as_str() {
+            analysis::POOL => "Dataset analysis job",
             "actor_reindex" => "Actor indexing job",
             "index_actor_catalog" => "Actor index projection job",
             "actor_seed" => "Actor catalog seed job",
@@ -168,7 +171,22 @@ pub(super) async fn activity(
             _ => "Selected job",
         }
     };
-    Ok(activity_projection(&row.job, label))
+    let mut fact = activity_projection(&row.job, label);
+    if source.kind == ChatSourceKind::Job
+        && row.job.operation == analysis::POOL
+        && fact.status == "completed"
+    {
+        let owner = &context.registered()?.workstation_id;
+        let read = analysis::read_run(&state.repo, owner, &source.id);
+        fact.reason = match tokio::time::timeout(Duration::from_millis(350), read).await {
+            Ok(Ok(Some(run))) if run.job_id == source.id => {
+                analysis_evidence::explanation(&run).map(Cow::Owned)
+            }
+            _ => None,
+        };
+        context.revalidate(&state.repo).await?;
+    }
+    Ok(fact)
 }
 
 /// Resolve an authorized index job or re-read the exact job from a verified earlier exchange.

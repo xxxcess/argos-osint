@@ -532,6 +532,43 @@ jobs:
             --scene bbk-autopilot-io-timeline \
             --size 1280x800 --size 640x480 --scale 1
 
+      - name: Capture Dataset Intelligence views (Lavapipe)
+        if: inputs.capture-ui
+        env:
+          LAVAPIPE_ICD: ${{ steps.native_ui.outputs.icd }}
+          EXPECTED_HEAD: ${{ inputs.expected-head }}
+          LINUX_TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$LAVAPIPE_ICD" ]]; then
+            export VK_ICD_FILENAMES="$LAVAPIPE_ICD"
+            export VK_DRIVER_FILES="$LAVAPIPE_ICD"
+          fi
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-analysis-fixtures -- \
+            python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
+            --target "$LINUX_TARGET" --revision "$EXPECTED_HEAD" \
+            --output "$RUNNER_TEMP/linux-native-evidence/ui/analysis" \
+            --scene analysis-data-collections \
+            --scene analysis-import \
+            --scene analysis-profile \
+            --scene analysis-apps \
+            --scene analysis-spectrum \
+            --scene analysis-sentinel \
+            --scene analysis-resolve \
+            --scene analysis-nexus \
+            --scene analysis-ensemble \
+            --scene analysis-pulse \
+            --scene analysis-oracle \
+            --scene analysis-stage-blocked \
+            --scene analysis-inline-evidence \
+            --scene analysis-jobs-running \
+            --scene analysis-jobs-failed \
+            --scene analysis-published \
+            --scene analysis-workstation-status \
+            --scene analysis-assistant-off \
+            --size 1280x800 --size 640x480 --scale 1
+
       - name: Publish Linux UI captures for early review
         if: inputs.capture-ui
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

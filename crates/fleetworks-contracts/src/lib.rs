@@ -3,6 +3,8 @@
 mod client;
 
 pub mod actor_index;
+pub mod analysis;
+pub mod apps;
 pub mod bbk;
 pub mod capabilities;
 pub mod chat;

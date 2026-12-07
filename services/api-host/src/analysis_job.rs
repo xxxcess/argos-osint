@@ -1,0 +1,425 @@
+//! Run the pinned analysis plan on a leased native Jobs delivery.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use argos_osint_core::analysis as engine;
+use argos_osint_core::events::Severity;
+use argos_osint_core::osint::manual::DurableToolOutcome;
+use argos_osint_core::storage::analysis;
+use argos_osint_core::storage::job_dispatch::DeliveryLease;
+use argos_osint_core::storage::repo::Repository;
+use argos_osint_core::storage::tx::TxError;
+use fleetworks_contracts::analysis::AnalysisRow;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageReceipt;
+use fleetworks_contracts::analysis::StageStatus;
+
+const REVISION_UNAVAILABLE: &str = "Select the current dataset revision and start a new run.";
+
+struct SourceWindow {
+    dataset: DatasetRef,
+    rows: Vec<AnalysisRow>,
+    total_rows: Option<u64>,
+    limit: Option<&'static str>,
+}
+
+fn interrupted() -> DurableToolOutcome {
+    DurableToolOutcome::Failed {
+        reason: "analysis_interrupted",
+    }
+}
+
+fn planned_work(run: &AnalysisRun) -> Option<Vec<usize>> {
+    let last_stage = match run.mode {
+        RunMode::Stage(stage) => stage,
+        RunMode::Continue | RunMode::Full => Stage::Publish,
+        _ => return None,
+    };
+    if run
+        .receipts
+        .last()
+        .is_none_or(|receipt| receipt.stage < last_stage)
+        || !run
+            .receipts
+            .iter()
+            .map(|receipt| receipt.stage)
+            .eq(Stage::ALL.into_iter().take(run.receipts.len()))
+    {
+        return None;
+    }
+    Some(
+        run.receipts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, receipt)| {
+                (receipt.stage <= last_stage
+                    && !matches!(receipt.status, StageStatus::Complete | StageStatus::Skipped))
+                .then_some(index)
+            })
+            .collect(),
+    )
+}
+
+fn raw_row_bytes(row: &AnalysisRow) -> usize {
+    row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>()
+}
+
+async fn read_window(
+    repo: &Repository,
+    owner: &str,
+    scope: &AnalysisScope,
+    dataset: DatasetRef,
+    cancel: &AtomicBool,
+) -> Result<Option<SourceWindow>> {
+    let mut window = SourceWindow {
+        total_rows: dataset.row_count,
+        dataset,
+        rows: Vec::new(),
+        limit: None,
+    };
+    let mut cursor = None;
+    let mut used_bytes = 0;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let limit =
+            analysis::MAX_ANALYSIS_PAGE_ROWS.min(engine::MAX_ANALYSIS_ROWS - window.rows.len());
+        let page = analysis::rows(repo, owner, scope, cursor.as_deref(), limit).await?;
+        anyhow::ensure!(page.rows.len() <= limit, "analysis_page_limit_exceeded");
+        if let Some(total) = page.total_rows {
+            anyhow::ensure!(
+                window.total_rows.is_none_or(|known| total == known),
+                "analysis_source_count_changed"
+            );
+            window.total_rows = Some(total);
+        }
+        for row in page.rows {
+            used_bytes += raw_row_bytes(&row);
+            if used_bytes > engine::MAX_ANALYSIS_BYTES {
+                window.limit = Some("Reached the 16 MiB source window limit.");
+                return Ok(Some(window));
+            }
+            window.rows.push(row);
+        }
+        let Some(next) = page.next_cursor else {
+            let total = window.rows.len() as u64;
+            anyhow::ensure!(
+                window.total_rows.is_none_or(|known| total == known),
+                "analysis_source_count_changed"
+            );
+            window.total_rows = Some(total);
+            break;
+        };
+        if window.rows.len() == engine::MAX_ANALYSIS_ROWS {
+            window.limit = Some("Reached the 4,096-row analysis window limit.");
+            break;
+        }
+        anyhow::ensure!(
+            cursor.as_ref() != Some(&next),
+            "analysis_page_cursor_repeated"
+        );
+        cursor = Some(next);
+    }
+    Ok(Some(window))
+}
+
+fn complete(lease: &DeliveryLease) -> DurableToolOutcome {
+    DurableToolOutcome::Complete {
+        result_ref: format!("analysis:{}", lease.task.job_id),
+    }
+}
+
+async fn fail_stage(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    run: &mut AnalysisRun,
+    index: Option<usize>,
+    reason: &'static str,
+    detail: &str,
+) -> Result<DurableToolOutcome> {
+    if let Some(index) = index {
+        let receipt = &mut run.receipts[index];
+        receipt.status = StageStatus::Failed;
+        receipt.detail = Some(detail.to_owned());
+    }
+    run.status = RunStatus::Failed;
+    if !analysis::save_run_for_worker(repo, lease, run, false).await? {
+        return Ok(DurableToolOutcome::Stale);
+    }
+    Ok(DurableToolOutcome::Failed { reason })
+}
+
+pub(super) async fn execute(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    cancel: &AtomicBool,
+) -> Result<DurableToolOutcome> {
+    let Some((owner, mut run)) = analysis::run_for_worker(repo, &lease.task.job_id).await? else {
+        return Ok(DurableToolOutcome::Failed {
+            reason: "analysis_plan_missing",
+        });
+    };
+    let Some(work) = planned_work(&run) else {
+        return Ok(DurableToolOutcome::Failed {
+            reason: "analysis_plan_invalid",
+        });
+    };
+    if run.scope.validate().is_err() || lease.task.operation != analysis::POOL {
+        return Ok(DurableToolOutcome::Failed {
+            reason: "analysis_plan_invalid",
+        });
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Ok(interrupted());
+    }
+    let dataset = match analysis::dataset_for_scope(repo, &owner, &run.scope).await {
+        Ok(Some(dataset)) => dataset,
+        Err(error) if error.downcast_ref::<analysis::ScopeError>().is_none() => return Err(error),
+        _ => {
+            return fail_stage(
+                repo,
+                lease,
+                &mut run,
+                work.first().copied(),
+                "analysis_revision_unavailable",
+                REVISION_UNAVAILABLE,
+            )
+            .await
+        }
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Ok(interrupted());
+    }
+    if work.is_empty() {
+        run.status = RunStatus::Completed;
+        return match analysis::save_run_for_worker(repo, lease, &run, true).await {
+            Ok(true) => Ok(complete(lease)),
+            Ok(false) => Ok(DurableToolOutcome::Stale),
+            Err(TxError::Abort(code)) if code == analysis::SOURCE_CHANGED => {
+                fail_stage(
+                    repo,
+                    lease,
+                    &mut run,
+                    None,
+                    "analysis_revision_unavailable",
+                    REVISION_UNAVAILABLE,
+                )
+                .await
+            }
+            Err(error) => Err(error.into()),
+        };
+    }
+
+    // One pinned window per delivery attempt. Every stage, including
+    // verification, sees the same deterministic prefix of authorized rows.
+    let mut dataset = Some(dataset);
+    let mut source: Option<Arc<SourceWindow>> = None;
+    for (position, &index) in work.iter().enumerate() {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(interrupted());
+        }
+        let started = Instant::now();
+        let stage = run.receipts[index].stage;
+        run.receipts[index] = StageReceipt::new(stage, StageStatus::Running);
+        run.status = RunStatus::Running;
+        if !analysis::save_run_for_worker(repo, lease, &run, false).await? {
+            return Ok(DurableToolOutcome::Stale);
+        }
+        if let Some(dataset) = dataset.take() {
+            let window = match read_window(repo, &owner, &run.scope, dataset, cancel).await {
+                Ok(Some(window)) => window,
+                Ok(None) => return Ok(interrupted()),
+                Err(error) if error.downcast_ref::<analysis::ScopeError>().is_some() => {
+                    return fail_stage(
+                        repo,
+                        lease,
+                        &mut run,
+                        Some(index),
+                        "analysis_revision_unavailable",
+                        REVISION_UNAVAILABLE,
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
+            };
+            source = Some(Arc::new(window));
+        }
+        let input = Arc::clone(source.as_ref().expect("the first stage loads its source"));
+        let scope = run.scope.clone();
+        let lens = run.lens;
+        let full = run.mode == RunMode::Full;
+        let upstream: Vec<_> = run
+            .findings
+            .iter()
+            .filter(|finding| finding.stage < stage)
+            .cloned()
+            .collect();
+        let task = tokio::task::spawn_blocking(move || {
+            let mut output = if full {
+                engine::run_full_stage(
+                    stage,
+                    &scope,
+                    &input.dataset,
+                    &input.rows,
+                    input.total_rows,
+                    &upstream,
+                )
+            } else {
+                engine::run_stage(
+                    stage,
+                    lens,
+                    &scope,
+                    &input.dataset,
+                    &input.rows,
+                    input.total_rows,
+                    &upstream,
+                )
+            };
+            if let Some(limit) = input.limit {
+                let detail = output.receipt.detail.get_or_insert_with(String::new);
+                if !detail.is_empty() {
+                    detail.push(' ');
+                }
+                detail.push_str(limit);
+            }
+            output
+        });
+        let result = task.await;
+        if cancel.load(Ordering::Acquire) {
+            return Ok(interrupted());
+        }
+        let Ok(mut output) = result else {
+            return fail_stage(
+                repo,
+                lease,
+                &mut run,
+                Some(index),
+                "analysis_worker_failed",
+                "The analysis computation stopped unexpectedly.",
+            )
+            .await;
+        };
+        if output.receipt.stage != stage
+            || output.findings.iter().any(|finding| finding.stage != stage)
+            || !matches!(
+                output.receipt.status,
+                StageStatus::Complete | StageStatus::Skipped | StageStatus::Failed
+            )
+        {
+            return fail_stage(
+                repo,
+                lease,
+                &mut run,
+                Some(index),
+                "analysis_worker_failed",
+                "The analysis stage returned an invalid result.",
+            )
+            .await;
+        }
+        output.receipt.elapsed_millis =
+            Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let failed = output.receipt.status == StageStatus::Failed;
+        let terminal = position + 1 == work.len() && !failed;
+        run.status = if failed {
+            RunStatus::Failed
+        } else if terminal {
+            RunStatus::Completed
+        } else {
+            RunStatus::Running
+        };
+        run.receipts[index] = output.receipt;
+        run.findings.retain(|finding| finding.stage != stage);
+        run.findings.extend(output.findings);
+        match analysis::save_run_for_worker(repo, lease, &run, terminal).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(DurableToolOutcome::Stale),
+            Err(TxError::Abort(code)) if terminal && code == analysis::SOURCE_CHANGED => {
+                run.findings.retain(|finding| finding.stage != stage);
+                return fail_stage(
+                    repo,
+                    lease,
+                    &mut run,
+                    Some(index),
+                    "analysis_revision_unavailable",
+                    REVISION_UNAVAILABLE,
+                )
+                .await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let receipt = &run.receipts[index];
+        crate::setup_jobs::record_job_event(
+            repo,
+            &lease.task,
+            if failed {
+                Severity::Error
+            } else {
+                Severity::Info
+            },
+            "analysis.stage_finished",
+            format!(
+                "{} {} after reading {} source rows.",
+                stage.label(),
+                receipt.status.label().to_lowercase(),
+                receipt.rows_read
+            ),
+        )
+        .await;
+        if failed {
+            return Ok(DurableToolOutcome::Failed {
+                reason: "analysis_stage_failed",
+            });
+        }
+    }
+    Ok(complete(lease))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::Lens;
+
+    #[test]
+    fn stage_only_recovers_unfinished_work_and_leaves_later_stages_unplanned() {
+        let mut run = AnalysisRun::new(
+            "fixture".into(),
+            AnalysisScope::new(DatasetKey::Actors, "revision-1".into()),
+            Lens::Nexus,
+            RunMode::Stage(Stage::Organize),
+        );
+        run.receipts = Stage::ALL
+            .into_iter()
+            .map(|stage| {
+                StageReceipt::new(
+                    stage,
+                    match stage {
+                        Stage::Ingest => StageStatus::Complete,
+                        Stage::Extract => StageStatus::Skipped,
+                        Stage::Vet => StageStatus::Running,
+                        _ => StageStatus::Pending,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(planned_work(&run), Some(vec![2, 3]));
+        run.mode = RunMode::Continue;
+        assert_eq!(planned_work(&run), Some(vec![2, 3, 4, 5, 6]));
+        run.mode = RunMode::Stage(Stage::Ingest);
+        assert_eq!(planned_work(&run), Some(Vec::new()));
+        run.receipts[0].status = StageStatus::Pending;
+        assert_eq!(planned_work(&run), Some(vec![0]));
+        run.receipts.swap(1, 2);
+        assert_eq!(planned_work(&run), None);
+    }
+}

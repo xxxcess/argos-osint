@@ -1,0 +1,454 @@
+//! Bounded deterministic analysis over an owner-authorized dataset revision.
+
+use std::collections::BTreeSet;
+
+use fleetworks_contracts::analysis::AnalysisRow;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageReceipt;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
+
+mod history;
+mod oracle;
+mod pca;
+mod profile;
+mod qualified_mlp;
+mod relations;
+#[cfg(test)]
+mod tests;
+
+/// Hard cap applied to the ordered source window before computation.
+pub const MAX_ANALYSIS_ROWS: usize = 4_096;
+/// Hard cap on the aggregate raw values read into an analysis window.
+pub const MAX_ANALYSIS_BYTES: usize = 16 * 1024 * 1024;
+const EVIDENCE_LIMIT: usize = 8;
+const TABLE_LIMIT: usize = 12;
+
+/// The receipt and new findings for an independently computed stage.
+#[non_exhaustive]
+pub struct StageOutput {
+    pub receipt: StageReceipt,
+    pub findings: Vec<Finding>,
+}
+
+/// Validates the pinned dataset and that user-selected columns exist in its schema.
+pub fn validate_scope(scope: &AnalysisScope, dataset: &DatasetRef) -> Result<(), &'static str> {
+    if scope.dataset != dataset.key || scope.revision != dataset.revision {
+        return Err("The dataset revision changed. Select the current revision to run analysis.");
+    }
+    if dataset.fields.is_empty() || dataset.fields.len() > MAX_ANALYSIS_FIELDS {
+        return Err("Analysis supports a schema with 1 to 64 columns.");
+    }
+    let selected: BTreeSet<&str> = scope.fields.iter().map(String::as_str).collect();
+    if selected.len() != scope.fields.len() {
+        return Err("Select each analysis field only once.");
+    }
+    let known: BTreeSet<&str> = dataset.fields.iter().map(String::as_str).collect();
+    if !selected.is_subset(&known)
+        || [
+            scope.group_field.as_deref(),
+            scope.order_field.as_deref(),
+            scope.target_field.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| !known.contains(field))
+    {
+        return Err("A selected analysis field is missing from this revision.");
+    }
+    Ok(())
+}
+
+/// Computes one stage from a bounded, ordered window of authorized source rows.
+/// The job runner owns snapshot pinning, prerequisites and atomic publication.
+#[must_use]
+pub fn run_stage(
+    stage: Stage,
+    lens: Lens,
+    scope: &AnalysisScope,
+    dataset: &DatasetRef,
+    rows: &[AnalysisRow],
+    total_rows: Option<u64>,
+    upstream_findings: &[Finding],
+) -> StageOutput {
+    let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
+    receipt.rows_read = rows.len() as u64;
+    receipt.rows_total = total_rows;
+    let valid = validate_scope(scope, dataset);
+    if let Err(reason) = valid {
+        receipt.status = StageStatus::Failed;
+        receipt.detail = Some(reason.to_owned());
+        return StageOutput {
+            receipt,
+            findings: Vec::new(),
+        };
+    }
+    if rows.len() > MAX_ANALYSIS_ROWS
+        || total_rows.is_some_and(|total| total < rows.len() as u64)
+        || rows
+            .iter()
+            .any(|row| row.values.len() != dataset.fields.len())
+        || rows
+            .iter()
+            .try_fold(0usize, |bytes, row| {
+                let bytes = row
+                    .values
+                    .iter()
+                    .flatten()
+                    .fold(bytes.saturating_add(row.id.len()), |sum, value| {
+                        sum.saturating_add(value.len())
+                    });
+                (bytes <= MAX_ANALYSIS_BYTES).then_some(bytes)
+            })
+            .is_none()
+    {
+        receipt.status = StageStatus::Failed;
+        receipt.detail = Some(
+            "The source window does not match the pinned dataset schema or analysis budget."
+                .to_owned(),
+        );
+        return StageOutput {
+            receipt,
+            findings: Vec::new(),
+        };
+    }
+    let fields = if scope.fields.is_empty() {
+        (0..dataset.fields.len()).collect()
+    } else {
+        dataset
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| scope.fields.contains(field).then_some(index))
+            .collect()
+    };
+    let source = Source {
+        scope,
+        dataset,
+        rows,
+        total_rows,
+        fields,
+    };
+    let mut findings = match stage {
+        Stage::Ingest | Stage::Extract | Stage::Vet | Stage::Organize | Stage::Analyze => {
+            let result = compute(stage, lens, &source);
+            match result {
+                Ok(findings) => findings,
+                Err(reason) => {
+                    receipt.status = StageStatus::Skipped;
+                    receipt.detail = Some(reason.to_owned());
+                    vec![Finding::new(
+                        lens.label().to_owned(),
+                        reason.to_owned(),
+                        "Eligibility v1".to_owned(),
+                        Verification::Unsupported,
+                    )]
+                }
+            }
+        }
+        Stage::Verify => match verify(lens, &source, upstream_findings) {
+            Ok(finding) => vec![finding],
+            Err(reason) => {
+                receipt.status = StageStatus::Failed;
+                receipt.detail = Some(reason.to_owned());
+                vec![Finding::new(
+                    "Verification failed".to_owned(),
+                    reason.to_owned(),
+                    "Source recomputation v1".to_owned(),
+                    Verification::Rejected,
+                )]
+            }
+        },
+        Stage::Publish => {
+            if upstream_findings.iter().any(|finding| {
+                finding.stage == Stage::Verify && finding.verification == Verification::Verified
+            }) {
+                let available = upstream_findings
+                    .iter()
+                    .filter(|finding| verification_candidate(finding))
+                    .count();
+                vec![source.finding(
+                    "Published analysis",
+                    format!(
+                        "{} published {available} reproducible findings from {} source rows.",
+                        lens.label(),
+                        source.rows.len()
+                    ),
+                    "Deterministic report v1",
+                    Verification::Observed,
+                )]
+            } else {
+                receipt.status = StageStatus::Failed;
+                receipt.detail = Some("Verify the analysis before publishing it.".to_owned());
+                Vec::new()
+            }
+        }
+        _ => {
+            receipt.status = StageStatus::Skipped;
+            receipt.detail = Some("This stage is unavailable in the current engine.".to_owned());
+            Vec::new()
+        }
+    };
+    for finding in &mut findings {
+        finding.stage = stage;
+    }
+    StageOutput { receipt, findings }
+}
+
+/// Runs the shared stages once and evaluates every eligible lens at downstream stages.
+#[must_use]
+pub fn run_full_stage(
+    stage: Stage,
+    scope: &AnalysisScope,
+    dataset: &DatasetRef,
+    rows: &[AnalysisRow],
+    total_rows: Option<u64>,
+    upstream_findings: &[Finding],
+) -> StageOutput {
+    if matches!(stage, Stage::Ingest | Stage::Extract | Stage::Vet) {
+        return run_stage(
+            stage,
+            Lens::Spectrum,
+            scope,
+            dataset,
+            rows,
+            total_rows,
+            upstream_findings,
+        );
+    }
+    let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
+    receipt.rows_read = rows.len() as u64;
+    receipt.rows_total = total_rows;
+    let mut findings = Vec::new();
+    let (mut complete, mut skipped, mut failed) = (0, 0, 0);
+    for lens in Lens::ALL {
+        let relevant: Vec<_> = upstream_findings
+            .iter()
+            .filter(|finding| finding.lens.is_none() || finding.lens == Some(lens))
+            .map(|finding| {
+                let mut untagged = finding.clone();
+                untagged.lens = None;
+                untagged
+            })
+            .collect();
+        let mut output = run_stage(stage, lens, scope, dataset, rows, total_rows, &relevant);
+        match output.receipt.status {
+            StageStatus::Complete => complete += 1,
+            StageStatus::Skipped => skipped += 1,
+            _ => failed += 1,
+        }
+        for finding in &mut output.findings {
+            finding.lens = Some(lens);
+        }
+        findings.extend(output.findings);
+    }
+    receipt.status = if failed > 0 {
+        StageStatus::Failed
+    } else if complete == 0 {
+        StageStatus::Skipped
+    } else {
+        StageStatus::Complete
+    };
+    receipt.detail = Some(format!(
+        "{complete} lenses complete, {skipped} skipped, {failed} failed."
+    ));
+    StageOutput { receipt, findings }
+}
+
+struct Source<'a> {
+    scope: &'a AnalysisScope,
+    dataset: &'a DatasetRef,
+    rows: &'a [AnalysisRow],
+    total_rows: Option<u64>,
+    fields: Vec<usize>,
+}
+
+impl Source<'_> {
+    fn field(&self, name: Option<&str>) -> Option<usize> {
+        self.dataset
+            .fields
+            .iter()
+            .position(|field| Some(field.as_str()) == name)
+    }
+
+    fn finding(
+        &self,
+        title: &str,
+        detail: String,
+        method: &str,
+        verification: Verification,
+    ) -> Finding {
+        let mut finding = Finding::new(title.to_owned(), detail, method.to_owned(), verification);
+        finding.denominator = Some(self.rows.len() as u64);
+        match self.total_rows {
+            Some(total) if total > self.rows.len() as u64 => {
+                finding.limitations.push(format!(
+                    "Coverage is the first {} of {total} rows in source order.",
+                    self.rows.len()
+                ));
+            }
+            None => {
+                finding.limitations.push(
+                    "Total source coverage is unknown. Counts apply to the window read.".to_owned(),
+                );
+            }
+            Some(_) => {}
+        }
+        finding
+    }
+}
+
+fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
+    let mut findings = match (stage, lens) {
+        (Stage::Ingest, _) => {
+            let mut finding = source.finding(
+                "Pinned source",
+                format!(
+                    "Read {} source rows and {} selected fields.",
+                    source.rows.len(),
+                    source.fields.len()
+                ),
+                "Authorized revision window v1",
+                Verification::Observed,
+            );
+            finding.evidence = source
+                .rows
+                .iter()
+                .take(EVIDENCE_LIMIT)
+                .map(|row| row.id.clone())
+                .collect();
+            Ok(vec![finding])
+        }
+        (Stage::Extract, _) => Ok(profile::extract(source)),
+        (Stage::Vet, _) => Ok(profile::vet(source)),
+        (Stage::Organize, Lens::Nexus) => relations::graph(source),
+        (Stage::Organize, Lens::Resolve) => relations::index_summary(source),
+        (Stage::Organize, Lens::Ensemble) => profile::groups(source, false),
+        (Stage::Organize, Lens::Pulse) => history::sequence(source, false),
+        (Stage::Organize, _) => Err("This lens does not require a graph, group or sequence index."),
+        (Stage::Analyze, Lens::Spectrum) => profile::features(source),
+        (Stage::Analyze, Lens::Sentinel) => profile::outliers(source),
+        (Stage::Analyze, Lens::Resolve) => relations::resolve(source),
+        (Stage::Analyze, Lens::Nexus) => relations::graph_metrics(source),
+        (Stage::Analyze, Lens::Ensemble) => profile::groups(source, true),
+        (Stage::Analyze, Lens::Pulse) => history::sequence(source, true),
+        (Stage::Analyze, Lens::Oracle) => oracle::prediction(source),
+        _ => Err("This lens is unavailable in the current engine."),
+    }?;
+    for finding in &mut findings {
+        finding.stage = stage;
+    }
+    Ok(findings)
+}
+
+fn verification_candidate(finding: &Finding) -> bool {
+    matches!(
+        finding.verification,
+        Verification::Observed | Verification::Estimated | Verification::Inferred
+    )
+}
+
+fn verify(
+    lens: Lens,
+    source: &Source<'_>,
+    upstream_findings: &[Finding],
+) -> Result<Finding, &'static str> {
+    let candidates: Vec<&Finding> = upstream_findings
+        .iter()
+        .filter(|finding| verification_candidate(finding))
+        .collect();
+    if candidates.is_empty() {
+        return Err("Run a supported stage before verification.");
+    }
+    let recomputed: Vec<Finding> = [
+        Stage::Ingest,
+        Stage::Extract,
+        Stage::Vet,
+        Stage::Organize,
+        Stage::Analyze,
+    ]
+    .into_iter()
+    .filter_map(|stage| compute(stage, lens, source).ok())
+    .flatten()
+    .collect();
+    let authorized_ids: BTreeSet<&str> = source.rows.iter().map(|row| row.id.as_str()).collect();
+    if candidates.iter().any(|candidate| {
+        !recomputed.contains(candidate)
+            || candidate
+                .evidence
+                .iter()
+                .any(|id| !authorized_ids.contains(id.as_str()))
+    }) {
+        return Err(
+            "A finding or its evidence could not be reproduced from this revision and scope.",
+        );
+    }
+    let mut finding = source.finding(
+        "Source verification",
+        format!(
+            "Recomputed {} findings and checked all cited row IDs in the pinned window.",
+            candidates.len()
+        ),
+        "Source recomputation v1",
+        Verification::Verified,
+    );
+    finding.evidence = candidates
+        .iter()
+        .flat_map(|candidate| candidate.evidence.iter())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .take(EVIDENCE_LIMIT)
+        .cloned()
+        .collect();
+    Ok(finding)
+}
+
+fn table(columns: &[&str], rows: Vec<Vec<String>>) -> Option<FindingData> {
+    Some(FindingData::Table {
+        columns: columns.iter().map(|column| preview(column)).collect(),
+        rows,
+    })
+}
+
+fn cell(row: &AnalysisRow, field: usize) -> Option<&str> {
+    row.values
+        .get(field)?
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn numeric(value: &str) -> Option<f64> {
+    // A finite magnitude bound leaves room to compute squared distances and sums.
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.abs() <= 1e100)
+}
+
+fn number(value: f64) -> String {
+    if value == 0.0 || (0.001..10_000.0).contains(&value.abs()) {
+        format!("{value:.3}")
+    } else {
+        format!("{value:.3e}")
+    }
+}
+
+fn preview(value: &str) -> String {
+    let mut chars = value.chars();
+    let mut display: String = chars
+        .by_ref()
+        .take(80)
+        .map(|char| if char.is_control() { ' ' } else { char })
+        .collect();
+    if chars.next().is_some() {
+        display.push('…');
+    }
+    display
+}

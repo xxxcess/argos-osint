@@ -1335,7 +1335,13 @@ async fn verify_data_first_workspace(
         .iter()
         .find(|finding| finding.title == "Weekly trend")
         .expect("weekly trend finding");
-    assert_eq!(weekly.verification, Verification::Verified);
+    assert_eq!(weekly.verification, Verification::Observed);
+    assert_eq!(weekly.denominator, Some(4_800));
+    assert!(published.findings.iter().any(|finding| {
+        finding.stage == Stage::Verify
+            && finding.verification == Verification::Verified
+            && finding.denominator == Some(4_800)
+    }));
     let Some(FindingData::Table { columns, rows }) = weekly.data.as_ref() else {
         panic!("expected the verified trend table");
     };
@@ -1352,6 +1358,21 @@ async fn verify_data_first_workspace(
         .find(|row| row[week] == "2026-08-24")
         .expect("week past the old prefix");
     assert_eq!(last[mean].parse::<f64>().expect("mean delivery time"), 72.0);
+    let AnalysisResponse::Evidence(latest_record) = client
+        .analysis(AnalysisRequest::Evidence {
+            scope: published.scope.clone(),
+            row_id: weekly
+                .evidence
+                .first()
+                .expect("weekly source reference")
+                .clone(),
+        })
+        .await
+        .expect("read the latest week's source evidence")
+    else {
+        panic!("expected a stored evidence record");
+    };
+    assert_eq!(latest_record.values[0].as_deref(), Some("2026-08-24"));
     verify_analysis_latest(client, &published).await;
     let ready = dataset_profile(client, &scope).await;
     assert_eq!(ready.job_id, profile.job_id);

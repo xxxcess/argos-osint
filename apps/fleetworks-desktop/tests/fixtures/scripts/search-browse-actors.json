@@ -1,6 +1,12 @@
 {
   "events": [
+    { "t": 0.05, "focus": true },
+    { "t": 0.1, "type": "click", "key": "search-back" },
     { "t": 0.25, "type": "click", "key": "search-category-actors" },
-    { "t": 0.75, "type": "mark", "name": "actors-open", "key": "search-category-results" }
+    { "t": 0.4, "type": "click", "key": "actor-search/value/input" },
+    { "t": 0.54, "type": "key", "name": "a", "cmd": true },
+    { "t": 0.6, "type": "key", "name": "Backspace" },
+    { "t": 0.75, "type": "mark", "name": "actors-open", "key": "search-category-results" },
+    { "t": 0.85, "type": "mark", "name": "browse-page-loaded", "key": "actor-hit-synthetic-actor-10" }
   ]
 }

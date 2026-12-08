@@ -244,6 +244,7 @@ pub fn jobs(state: &mut State) {
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: false,
+        resources: Default::default(),
         maintenance_result: None,
     });
     state.page = Page::Jobs;

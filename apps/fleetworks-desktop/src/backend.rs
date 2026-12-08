@@ -1,9 +1,12 @@
 //! Typed global read models and registered workstation activity.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::resource_admission::JobResources;
+use fleetworks_contracts::resource_admission::ResourceWait;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
 use fleetworks_contracts::JOB_DETAIL_PATH;
@@ -170,6 +173,26 @@ impl ActivityJob {
     pub(crate) fn display_name(&self) -> String {
         fleetworks_contracts::job_display_name(&self.operation, &self.title)
     }
+
+    pub(crate) fn resource_wait(&self) -> Option<ResourceWait> {
+        (!self.status_only && job_is_active(&self.state))
+            .then(|| ResourceWait::from_phase(self.phase.trim()))
+            .flatten()
+    }
+
+    pub(crate) fn resource_draining(&self) -> bool {
+        !self.status_only && job_is_active(&self.state) && self.phase == "draining_resources"
+    }
+
+    pub(crate) fn visible_phase(&self) -> &str {
+        if let Some(wait) = self.resource_wait() {
+            wait.detail()
+        } else if self.resource_draining() {
+            "Releasing resources at a checkpoint"
+        } else {
+            &self.phase
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -196,6 +219,8 @@ pub struct JobDetail {
     pub activity_actions_available: bool,
     #[serde(default)]
     pub maintenance_result: Option<crate::maintenance_result::MaintenanceResult>,
+    #[serde(skip)]
+    pub resources: Load<Option<JobResources>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -758,9 +783,24 @@ async fn read(
         // Lists use the registered Jobs controller's explicit newest/cursor
         // contract; this generic detail adapter cannot issue a legacy list.
         ReadRequest::Jobs { .. } => Err(fleetworks_contracts::ClientError::InvalidRequest),
-        ReadRequest::JobDetail { id } => read_job_detail(client, &id)
-            .await
-            .map(|detail| ReadResult::JobDetail(Box::new(detail))),
+        ReadRequest::JobDetail { id } => {
+            let mut detail = read_job_detail(client, &id).await?;
+            if client.supports_resource_admission()
+                && detail.private_details_available
+                && detail.job.private_details_available
+                && !detail.job.status_only
+                && job_is_active(&detail.job.state)
+            {
+                detail.resources =
+                    match tokio::time::timeout(Duration::from_secs(2), client.job_resources(&id))
+                        .await
+                    {
+                        Ok(Ok(resources)) => Load::Ready(resources),
+                        _ => Load::Failed("Live resource details unavailable.".into()),
+                    };
+            }
+            Ok(ReadResult::JobDetail(Box::new(detail)))
+        }
         ReadRequest::Logs { id } => client
             .get_with_query(
                 "/api/v1/logs",

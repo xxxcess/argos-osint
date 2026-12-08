@@ -6,6 +6,8 @@
 
 pub mod accessibility;
 mod activity_triage;
+mod analysis;
+mod analysis_views;
 pub mod app;
 pub mod assistant;
 pub mod backend;
@@ -23,6 +25,7 @@ pub mod configuration;
 mod configuration_views;
 pub mod connection;
 pub mod connection_profiles;
+mod data_catalog;
 mod github_dataset;
 pub mod icons;
 pub mod inbox;

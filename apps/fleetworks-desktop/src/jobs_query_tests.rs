@@ -720,6 +720,7 @@ fn paged_rows_route_to_exact_details_and_preview_is_invalidated_before_page_or_f
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: true,
+        resources: Default::default(),
         maintenance_result: None,
     });
     state.preview_job_action(JobAction::Retry);
@@ -1540,6 +1541,7 @@ fn list_refresh_does_not_regress_a_selected_paused_job_to_running() {
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: true,
+        resources: Default::default(),
         maintenance_result: None,
     });
 
@@ -1637,6 +1639,7 @@ fn tail_page_shared_row_is_found_updated_and_yielded_across_head_and_tail() {
             stages: Vec::new(),
             private_details_available: false,
             activity_actions_available: false,
+            resources: Default::default(),
             maintenance_result: None,
         }))),
     );

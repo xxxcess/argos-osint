@@ -12,6 +12,11 @@ use std::fmt;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub use crate::apps::AppEntry;
+pub use crate::apps::AppPhase;
+pub use crate::apps::AppsStatus;
+pub use crate::apps::APPS_PATH;
+
 /// Stable app identifier listed by [`APPS_PATH`].
 pub const BBK_APP_ID: &str = "bbk";
 /// Display title of the BBK app.
@@ -21,8 +26,6 @@ pub const BBK_SUBTITLE: &str = "Bombs, Banners & Knights";
 /// Version of the BBK command and view protocol.
 pub const BBK_PROTOCOL_VERSION: u16 = 1;
 
-/// Installed apps and their service health.
-pub const APPS_PATH: &str = "/api/v1/apps";
 /// Create a BBK session.
 pub const BBK_SESSION_CREATE_PATH: &str = "/api/v1/apps/bbk/sessions/create";
 /// Page through BBK sessions owned by the registered workstation.
@@ -1613,51 +1616,6 @@ pub struct HistoryPage {
     pub turns: Vec<TurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_after_turn: Option<u32>,
-}
-
-/// Health of an installed app's service, as the Inbox Assistant reports its worker.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AppPhase {
-    #[default]
-    Starting,
-    Ready,
-    Unavailable,
-}
-
-/// One installed app.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AppEntry {
-    pub id: String,
-    pub title: String,
-    pub subtitle: String,
-    pub phase: AppPhase,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// The workstation's newest unfinished session, for "Resume game".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume_session: Option<String>,
-}
-
-impl AppEntry {
-    /// Only a healthy app is listed and launchable.
-    #[must_use]
-    pub fn launchable(&self) -> bool {
-        self.phase == AppPhase::Ready
-    }
-}
-
-/// Installed apps.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AppsStatus {
-    pub apps: Vec<AppEntry>,
-}
-
-impl AppsStatus {
-    /// Apps to list in the Apps tab and the Workstation Status row.
-    pub fn listed(&self) -> impl Iterator<Item = &AppEntry> {
-        self.apps.iter().filter(|app| app.launchable())
-    }
 }
 
 /// Why a traced path cannot grow.

@@ -25,6 +25,7 @@ use argos_osint_core::jobs_view;
 use argos_osint_core::storage::actor_catalog;
 use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::event_log;
+use argos_osint_core::storage::job_resources::Grant;
 use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::jobs::ClaimedTask;
 use argos_osint_core::storage::repo::Repository;
@@ -32,6 +33,7 @@ use argos_osint_core::storage::setup_jobs;
 use chrono::Utc;
 use fleetworks_contracts::readiness::DatasetRef;
 use fleetworks_contracts::readiness::MaintenanceOperation;
+use fleetworks_contracts::resource_admission::ResourceVector;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
@@ -129,14 +131,40 @@ pub(crate) async fn record_job_event(
     }
 }
 
+/// Bound spool expansion and parser/writer working sets before claiming a seed.
+pub(crate) async fn seed_resource_demand(
+    repo: &Repository,
+    job_id: &str,
+    input_hash: &str,
+) -> anyhow::Result<ResourceVector> {
+    let payload = match setup_jobs::payload(repo, job_id, input_hash).await {
+        Ok(payload) => Some(payload),
+        // Let the normal worker finish a malformed/missing payload with its
+        // established failure reason rather than endlessly deferring delivery.
+        Err(argos_osint_core::storage::tx::TxError::Abort(_)) => None,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(bulk_pressure::seed_resource_demand(
+        payload
+            .and_then(|payload| payload.dataset)
+            .map_or(0, |dataset| dataset.size_bytes),
+    ))
+}
+
+/// Execution-host admission state for one claimed maintenance delivery.
+pub(crate) struct ExecutionAdmission<'a> {
+    pub(crate) embedded: bool,
+    pub(crate) previous_pressure_since_ms: Option<i64>,
+    pub(crate) grant: Option<&'a Arc<Grant>>,
+}
+
 pub(crate) async fn execute(
     repo: &Repository,
     workspace: PathBuf,
     store: &DatasetStore,
     task: &ClaimedTask,
     cancel: Arc<AtomicBool>,
-    embedded: bool,
-    previous_pressure_since_ms: Option<i64>,
+    admission: ExecutionAdmission<'_>,
 ) -> anyhow::Result<SetupOutcome> {
     let payload = setup_jobs::payload(repo, &task.job_id, &task.input_hash).await?;
     anyhow::ensure!(
@@ -151,7 +179,8 @@ pub(crate) async fn execute(
         .path_for_job(repo, &task.job_id, &dataset)
         .await
         .context("setup_dataset_unavailable")?;
-    let reclaim_unused_memory = embedded && payload.operation == MaintenanceOperation::SeedActors;
+    let reclaim_unused_memory =
+        admission.embedded && payload.operation == MaintenanceOperation::SeedActors;
     let started = Instant::now();
     // Read on every admission poll, not copied: a raised memory budget must
     // reach a seed that is already waiting.
@@ -171,16 +200,24 @@ pub(crate) async fn execute(
     } else {
         0
     };
-    let budget = bulk_pressure::await_admission(
-        repo,
-        task,
-        &workspace,
-        &cancel,
-        bulk_pressure::Admission::new(reclaim_unused_memory, required_retained_bytes),
-        resources,
-        previous_pressure_since_ms,
-    )
-    .await;
+    let budget = if let Some(grant) = admission.grant {
+        let allocation = resources().context("embedded resource allocation missing")?;
+        Ok(bulk_pressure::ParserBudget::with_grant(
+            allocation,
+            Arc::clone(grant),
+        ))
+    } else {
+        bulk_pressure::await_admission(
+            repo,
+            task,
+            &workspace,
+            &cancel,
+            bulk_pressure::Admission::new(reclaim_unused_memory, required_retained_bytes),
+            resources,
+            admission.previous_pressure_since_ms,
+        )
+        .await
+    };
     if reclaim_unused_memory {
         report_seed_phase("admission", started);
     }

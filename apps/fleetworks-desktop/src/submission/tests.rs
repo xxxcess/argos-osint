@@ -117,6 +117,7 @@ fn detail(id: &str, kind: SubmissionKind, private: bool) -> JobDetail {
             can_delete: false,
             action_reason_code: "not_observed".into(),
         },
+        resources: Default::default(),
         maintenance_result: None,
         stages: Vec::new(),
         private_details_available: private,

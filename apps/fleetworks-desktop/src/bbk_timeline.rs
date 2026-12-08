@@ -37,36 +37,12 @@ pub(crate) const BBK_COLLECTION_TRIGGER: &str = "bbk-collection";
 
 /// BBK avatar beside the Actors avatar on the Data landing.
 pub(crate) fn collection_avatar(kit: &Kit) -> El {
-    rune::col()
-        .key(BBK_COLLECTION_TRIGGER)
-        .role("button")
-        .label("BBK games")
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .items_center()
-        .w(86.0)
-        .gap(6.0)
-        .padding(6.0)
-        .radius(8.0)
-        .hover(kit.c.layer_02)
-        .child(
-            rune::row()
-                .size(46.0, 46.0)
-                .radius(23.0)
-                .center()
-                .fill(kit.c.layer_01)
-                .border(1.0, StatusTone::Accent.border())
-                .child(
-                    rune::icon(&icons::BBK, 20.0)
-                        .color(StatusTone::Accent.fg())
-                        .a11y_hidden(),
-                ),
-        )
-        .child(heading("BBK", kit).a11y_hidden())
-        .on_press_tx(|state: &mut State, tx| {
+    crate::data_catalog::avatar(BBK_COLLECTION_TRIGGER, "BBK", &icons::BBK, 86.0, kit).on_press_tx(
+        |state: &mut State, tx| {
             state.open_bbk_data();
             tx.focus("bbk-data-back", tx.focus_visible());
-        })
+        },
+    )
 }
 
 fn team_name(team: Team) -> &'static str {
@@ -291,7 +267,12 @@ fn back(label: &str, key: &str, kit: &Kit, preferences: ViewPreferences) -> El {
                 }
             } else {
                 state.close_bbk_data();
-                tx.focus(BBK_COLLECTION_TRIGGER, tx.focus_visible());
+                state.restore_data_catalog(
+                    Some(&crate::data_catalog::CatalogOpener::Dataset(
+                        fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
+                    )),
+                    tx,
+                );
             }
         })
         .build(kit, preferences, None)
@@ -315,8 +296,17 @@ fn sessions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         rune::row()
             .gap(12.0)
             .center_y()
+            .flex_wrap()
             .child(back("Back to Data", "bbk-data-back", kit, preferences))
-            .child(heading("BBK games", kit).role("heading")),
+            .child(heading("BBK games", kit).role("heading"))
+            .children(state.analysis_supported().then(|| {
+                crate::analysis_views::source_analyze(
+                    fleetworks_contracts::analysis::DatasetKey::Bbk { session_id: None },
+                    "analysis-bbk-collection",
+                    preferences,
+                    kit,
+                )
+            })),
     );
     match &state.bbk.sessions {
         Load::Idle | Load::Pending | Load::Loading => {
@@ -435,7 +425,17 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
                 .build(kit, preferences, None),
-        );
+        )
+        .children(state.analysis_supported().then(|| {
+            crate::analysis_views::source_analyze(
+                fleetworks_contracts::analysis::DatasetKey::Bbk {
+                    session_id: Some(timeline.session.clone()),
+                },
+                "analysis-bbk-session",
+                preferences,
+                kit,
+            )
+        }));
     let mut body = rune::col()
         .key("bbk-timeline")
         .w_full()

@@ -12,7 +12,7 @@ no index origin, write token, filesystem path or engine document address.
 
 [![Source intent, private projection and canonical discovery](../../diagrams/actor-search.svg)](../../diagrams/actor-search.html)
 
-The **Search actors** field in native **Data** queries actor names, aliases, and descriptions in the actor index. The **Actors** avatar opens a catalog that reads shared, active canonical actors in ID order through `GET /api/v1/actors/browse`. Both HTTP and Embedded IPC use the backend read permission. Browse results are available before the search index is built. The API accepts up to 25 projections per page. The forward scan starts after the supplied cursor and applies eligibility before the page limit. One additional eligible row establishes whether to return a continuation.
+On native **Data**, select **Actors**. Its **Search actors** field queries actor names, aliases, and descriptions in the actor index. Browsing the catalog reads shared, active canonical actors in ID order through `GET /api/v1/actors/browse`. Both HTTP and Embedded IPC use the backend read permission. Browse results are available before the search index is built. The API accepts up to 25 projections per page. The forward scan starts after the supplied cursor and applies eligibility before the page limit. One additional eligible row establishes whether to return a continuation.
 
 Native requests ten records on opening the list and uses the returned cursor to load ten more when the reader scrolls to the end. **Load more** offers the same continuation when the whole page fits on screen. The list retains up to 480 actors. Return to the search field to narrow a larger catalog.
 

@@ -2,6 +2,7 @@
 //! blocked bulk lane cannot hold another lane's execution future or channel.
 
 use argos_osint_core::osint::manual;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::classifier_activation;
 use argos_osint_core::storage::setup_jobs;
 use std::sync::Arc;
@@ -9,10 +10,10 @@ use tokio::sync::mpsc;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 
-/// One owned delivery/future per process and resource pool. A relay never
-/// parks an unrenewed queue lease behind a long-running operation.
-/// Database admission/claim fences remain the cross-replica authority.
-pub const CAPACITY_PER_POOL: usize = 1;
+/// Safety bound for broker deliveries and pre-claim work. Analysis execution
+/// is governed separately by the host resource ledger.
+const MAX_ANALYSIS_DELIVERIES: usize = 32;
+const SINGLE_WRITER_DELIVERIES: usize = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Lane {
@@ -21,15 +22,17 @@ pub enum Lane {
     Train,
     Activate,
     Reindex,
+    Analysis,
 }
 
 impl Lane {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Tools,
         Self::Seed,
         Self::Train,
         Self::Activate,
         Self::Reindex,
+        Self::Analysis,
     ];
 
     pub fn pool(self) -> &'static str {
@@ -39,6 +42,7 @@ impl Lane {
             Self::Train => setup_jobs::TRAIN_POOL,
             Self::Activate => classifier_activation::POOL,
             Self::Reindex => setup_jobs::REINDEX_POOL,
+            Self::Analysis => analysis::POOL,
         }
     }
 }
@@ -50,17 +54,15 @@ pub enum RouteError<T> {
 
 pub struct Routes<T> {
     lanes: Vec<(Lane, mpsc::Sender<Routed<T>>, Arc<Semaphore>)>,
-    bulk: Arc<Semaphore>,
 }
 
 pub struct Routed<T> {
     value: T,
     permit: OwnedSemaphorePermit,
-    bulk: Option<OwnedSemaphorePermit>,
 }
 impl<T> Routed<T> {
-    pub fn into_parts(self) -> (T, (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>)) {
-        (self.value, (self.permit, self.bulk))
+    pub fn into_parts(self) -> (T, OwnedSemaphorePermit) {
+        (self.value, self.permit)
     }
 }
 
@@ -69,12 +71,13 @@ pub type LaneReceiver<T> = (Lane, mpsc::Receiver<Routed<T>>);
 
 #[cfg(test)]
 pub fn bounded<T>(reindex: bool) -> (Routes<T>, Vec<LaneReceiver<T>>) {
-    bounded_for_capabilities(reindex, true)
+    bounded_for_capabilities(reindex, true, false)
 }
 
 pub fn bounded_for_capabilities<T>(
     reindex: bool,
     classifier: bool,
+    analysis: bool,
 ) -> (Routes<T>, Vec<LaneReceiver<T>>) {
     let mut senders = Vec::new();
     let mut receivers = Vec::new();
@@ -85,22 +88,24 @@ pub fn bounded_for_capabilities<T>(
         if !classifier && matches!(lane, Lane::Train | Lane::Activate) {
             continue;
         }
-        let (sender, receiver) = mpsc::channel(CAPACITY_PER_POOL);
-        senders.push((lane, sender, Arc::new(Semaphore::new(CAPACITY_PER_POOL))));
+        if lane == Lane::Analysis && !analysis {
+            continue;
+        }
+        let delivery_limit = if lane == Lane::Analysis {
+            MAX_ANALYSIS_DELIVERIES
+        } else {
+            SINGLE_WRITER_DELIVERIES
+        };
+        let (sender, receiver) = mpsc::channel(delivery_limit);
+        senders.push((lane, sender, Arc::new(Semaphore::new(delivery_limit))));
         receivers.push((lane, receiver));
     }
-    (
-        Routes {
-            lanes: senders,
-            bulk: Arc::new(Semaphore::new(1)),
-        },
-        receivers,
-    )
+    (Routes { lanes: senders }, receivers)
 }
 
 impl<T> Routes<T> {
     pub fn try_send(&self, pool: &str, value: T) -> Result<(), RouteError<T>> {
-        let Some((lane, sender, capacity)) =
+        let Some((_, sender, capacity)) =
             self.lanes.iter().find(|(lane, _, _)| lane.pool() == pool)
         else {
             return Err(RouteError::Unknown(value));
@@ -108,22 +113,8 @@ impl<T> Routes<T> {
         let Ok(permit) = Arc::clone(capacity).try_acquire_owned() else {
             return Err(RouteError::Full(value));
         };
-        // Seed, Natural training and activation share the bulk-memory lane;
-        // neither can hold the independent interactive Tools slot.
-        let bulk = if matches!(lane, Lane::Seed | Lane::Train | Lane::Activate) {
-            match Arc::clone(&self.bulk).try_acquire_owned() {
-                Ok(permit) => Some(permit),
-                Err(_) => return Err(RouteError::Full(value)),
-            }
-        } else {
-            None
-        };
         sender
-            .try_send(Routed {
-                value,
-                permit,
-                bulk,
-            })
+            .try_send(Routed { value, permit })
             .map_err(|error| RouteError::Full(error.into_inner().value))
     }
 }
@@ -138,14 +129,8 @@ mod tests {
         let (_, mut seed) = receivers.remove(1);
         let (_, mut tools) = receivers.remove(0);
         assert!(routes.try_send(setup_jobs::SEED_POOL, 1).is_ok());
-        assert!(matches!(
-            routes.try_send(setup_jobs::TRAIN_POOL, 4),
-            Err(RouteError::Full(4))
-        ));
-        assert!(matches!(
-            routes.try_send(classifier_activation::POOL, 5),
-            Err(RouteError::Full(5))
-        ));
+        assert!(routes.try_send(setup_jobs::TRAIN_POOL, 4).is_ok());
+        assert!(routes.try_send(classifier_activation::POOL, 5).is_ok());
         assert!(matches!(
             routes.try_send(setup_jobs::SEED_POOL, 2),
             Err(RouteError::Full(2))
@@ -180,7 +165,7 @@ mod capability_tests {
 
     #[test]
     fn unavailable_classifier_preserves_queued_work_without_execution_lanes() {
-        let (routes, receivers) = bounded_for_capabilities::<()>(true, false);
+        let (routes, receivers) = bounded_for_capabilities::<()>(true, false, false);
         assert!(receivers
             .iter()
             .all(|(lane, _)| !matches!(lane, Lane::Train | Lane::Activate)));
@@ -194,5 +179,28 @@ mod capability_tests {
         ));
         assert!(routes.try_send(Lane::Seed.pool(), ()).is_ok());
         assert!(routes.try_send(Lane::Tools.pool(), ()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn embedded_routes_seed_and_multiple_analyses_to_independent_workers() {
+        let (distributed, _) = bounded_for_capabilities::<()>(true, false, false);
+        assert!(matches!(
+            distributed.try_send(Lane::Analysis.pool(), ()),
+            Err(RouteError::Unknown(()))
+        ));
+
+        let (embedded, mut receivers) = bounded_for_capabilities::<()>(true, false, true);
+        assert!(embedded.try_send(Lane::Analysis.pool(), ()).is_ok());
+        assert!(embedded.try_send(Lane::Analysis.pool(), ()).is_ok());
+        assert!(embedded.try_send(Lane::Seed.pool(), ()).is_ok());
+        assert!(embedded.try_send(Lane::Tools.pool(), ()).is_ok());
+
+        let (_, analysis) = receivers
+            .iter_mut()
+            .find(|(lane, _)| *lane == Lane::Analysis)
+            .expect("embedded analysis receiver");
+        let (_, first) = analysis.recv().await.expect("first delivery").into_parts();
+        let (_, second) = analysis.recv().await.expect("second delivery").into_parts();
+        drop((first, second));
     }
 }

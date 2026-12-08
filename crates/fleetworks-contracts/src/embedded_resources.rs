@@ -56,6 +56,14 @@ pub struct EmbeddedResourcePreferences {
 pub fn read_preferences(
     state_dir: &std::path::Path,
 ) -> std::io::Result<EmbeddedResourcePreferences> {
+    Ok(read_private_resource_json(state_dir, FILE_NAME)?.unwrap_or_default())
+}
+
+#[cfg(unix)]
+pub(crate) fn read_private_resource_json<T: serde::de::DeserializeOwned>(
+    state_dir: &std::path::Path,
+    file_name: &str,
+) -> std::io::Result<Option<T>> {
     use std::fs::OpenOptions;
     use std::io::Error;
     use std::io::ErrorKind;
@@ -66,11 +74,11 @@ pub fn read_preferences(
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(state_dir.join(FILE_NAME))
+        .open(state_dir.join(file_name))
     {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return Ok(EmbeddedResourcePreferences::default());
+            return Ok(None);
         }
         Err(error) => return Err(error),
     };
@@ -92,7 +100,9 @@ pub fn read_preferences(
             "resource preferences too large",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|error| Error::new(ErrorKind::InvalidData, error))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 /// One allocation for each start of the companion, measured on the host that runs it.

@@ -13,6 +13,7 @@ Tags connect a documented concern to its implementation across directory boundar
 | `@tag:osint-providers` | [Providers](code/core.md#providers-and-tool-adapters) | [providers.rs](../../crates/argos-osint-core/src/osint/providers.rs) |
 | `@tag:jobs-persistence` | [Jobs persistence](code/jobs-persistence.md) · [Scoped operational logs](code/native-connections.md#bounded-operational-logs) | [jobs_client.rs](../../crates/argos-osint-core/src/storage/jobs_client.rs), [scoped owner](../../crates/fleetworks-jobs/src/scoped_logs.rs), [Jobs store](../../crates/fleetworks-jobs), [priority class](../../crates/fleetworks-contracts/src/job_priority.rs) |
 | `@tag:surreal-storage` | [Storage](code/storage.md) | [storage/mod.rs](../../crates/argos-osint-core/src/storage/mod.rs) |
+| `@tag:dataset-analysis` | [Dataset Intelligence](code/dataset-analysis.md) | [Analysis engine](../../crates/argos-osint-core/src/analysis.rs) |
 | `@tag:async-runtime` | [Architecture](code/architecture.md#async-runtime-safety) | [hardware.rs](../../crates/argos-osint-core/src/hardware.rs) |
 | `@tag:process-lifecycle` | [Service lifecycle](code/architecture.md#process-lifecycle-and-signal-handling) | [Service host](../../services/api-host/src/main.rs) · [Standalone Compose](../../deploy/compose.native-review.yml) |
 | `@tag:api-timeouts` | [Intel web](code/intel-web.md#api-contract) | [lib.rs](../../crates/argos-osint-api/src/lib.rs) |

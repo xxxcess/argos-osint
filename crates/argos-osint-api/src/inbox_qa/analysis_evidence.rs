@@ -1,0 +1,317 @@
+//! Fixed-format evidence for a selected, published dataset analysis job.
+
+use std::fmt::Write;
+
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::GraphEdgeKind;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
+
+/// Only consume verified receipts and typed facts. Text, labels, raw cells and
+/// graph endpoints can contain arbitrary input and stay out of the model context.
+pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
+    if run.status != RunStatus::Completed
+        || !run.receipts.iter().any(|receipt| {
+            receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+        })
+    {
+        return None;
+    }
+    let coverage = run.receipts.iter().find(|receipt| {
+        receipt.stage == Stage::Verify && receipt.status == StageStatus::Complete
+    })?;
+    let mut verification = run.findings.iter().filter(|finding| {
+        finding.stage == Stage::Verify && finding.verification == Verification::Verified
+    });
+    let first = verification.next()?;
+    let title = if matches!(run.mode, RunMode::Full) {
+        "full analysis"
+    } else {
+        run.lens.label()
+    };
+    let source = match &run.scope.dataset {
+        DatasetKey::Actors => "the Actor Catalog",
+        DatasetKey::Bbk {
+            session_id: Some(_),
+        } => "BBK turn history",
+        DatasetKey::Bbk { session_id: None } => "BBK sessions",
+        DatasetKey::Csv { .. } => "a CSV revision",
+        _ => return None,
+    };
+    let mut text = format!("Published {title} from {source}.");
+    let done = coverage.rows_read;
+    match coverage.rows_total {
+        Some(total) if total < done => return None,
+        Some(total) => {
+            let _ = write!(text, " Checked {done} of {total} rows.");
+        }
+        None => {
+            let _ = write!(text, " Checked {done} rows, total unknown.");
+        }
+    }
+
+    let reproducible: Vec<_> = run
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.stage < Stage::Verify
+                && matches!(
+                    finding.verification,
+                    Verification::Observed | Verification::Estimated | Verification::Inferred
+                )
+        })
+        .collect();
+    if reproducible.is_empty() {
+        return None;
+    }
+    let _ = write!(text, " Reproduced {} findings.", reproducible.len());
+    let unsupported = run
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.stage < Stage::Verify && finding.verification == Verification::Unsupported
+        })
+        .count();
+    if unsupported > 0 {
+        let _ = write!(text, " Skipped {unsupported} unsupported results.");
+    }
+    if let Some((first, second)) = reproducible
+        .iter()
+        .filter(|finding| finding.lens.unwrap_or(run.lens) == Lens::Ensemble)
+        .find_map(|finding| group_sizes(finding))
+    {
+        let _ = write!(
+            text,
+            " The largest displayed groups have {first} and {second} rows."
+        );
+    }
+    if let Some((recorded, shared, candidate)) = graph_counts(run, &reproducible) {
+        let _ = write!(
+            text,
+            " Graph previews show {recorded} recorded, {shared} shared-attribute, and {candidate} candidate links."
+        );
+    }
+    let mut evidence = Vec::with_capacity(2);
+    for id in std::iter::once(first)
+        .chain(verification)
+        .flat_map(|finding| &finding.evidence)
+    {
+        if evidence_id(&run.scope.dataset, id) && !evidence.contains(&id.as_str()) {
+            evidence.push(id.as_str());
+        }
+        if evidence.len() == 2 {
+            break;
+        }
+    }
+    if !evidence.is_empty() {
+        let _ = write!(text, " Evidence row IDs include {}.", evidence.join(", "));
+    }
+    Some(text)
+}
+
+fn group_sizes(finding: &Finding) -> Option<(u64, u64)> {
+    let Some(FindingData::Table { columns, rows }) = &finding.data else {
+        return None;
+    };
+    if finding.stage != Stage::Analyze
+        || finding.verification != Verification::Observed
+        || columns.first()?.as_str() != "Group"
+        || columns.get(1)?.as_str() != "Members"
+    {
+        return None;
+    }
+    let read = |index: usize| -> Option<u64> { rows.get(index)?.get(1)?.parse().ok() };
+    let first = read(0)?;
+    let second = read(1)?;
+    let denominator = finding.denominator?;
+    (first >= second && second > 0 && first.checked_add(second)? <= denominator)
+        .then_some((first, second))
+}
+
+fn graph_counts(run: &AnalysisRun, findings: &[&Finding]) -> Option<(usize, usize, usize)> {
+    let mut counts = (0, 0, 0);
+    for finding in findings {
+        let Some(FindingData::Graph { edges, .. }) = &finding.data else {
+            continue;
+        };
+        if finding.lens.unwrap_or(run.lens) != Lens::Nexus {
+            continue;
+        }
+        for edge in edges {
+            match edge.kind {
+                GraphEdgeKind::Recorded => counts.0 += 1,
+                GraphEdgeKind::SharedAttribute => counts.1 += 1,
+                GraphEdgeKind::Candidate => counts.2 += 1,
+                _ => {}
+            }
+        }
+    }
+    (counts != (0, 0, 0)).then_some(counts)
+}
+
+fn evidence_id(dataset: &DatasetKey, value: &str) -> bool {
+    let digest = |prefix| {
+        value.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    };
+    match dataset {
+        DatasetKey::Actors => digest("catalog-actor-"),
+        DatasetKey::Bbk { session_id: None } => digest("bbk-"),
+        DatasetKey::Bbk {
+            session_id: Some(_),
+        }
+        | DatasetKey::Csv { .. } => {
+            !value.is_empty()
+                && value.len() <= 12
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fleetworks_contracts::analysis::AnalysisScope;
+    use fleetworks_contracts::analysis::GraphEdge;
+    use fleetworks_contracts::analysis::GraphNode;
+    use fleetworks_contracts::analysis::StageReceipt;
+    use fleetworks_contracts::qa_worker::QA_MAX_VISIBLE_WORDS;
+
+    use super::*;
+
+    fn run() -> AnalysisRun {
+        let scope = AnalysisScope::new(
+            DatasetKey::Csv {
+                id: "fixture".into(),
+            },
+            "revision-private".into(),
+        );
+        AnalysisRun::new(
+            "analysis-fixture".into(),
+            scope,
+            Lens::Spectrum,
+            RunMode::Full,
+        )
+    }
+
+    #[test]
+    fn completed_without_verification_and_publication_has_no_analysis_evidence() {
+        let mut run = run();
+        assert_eq!(explanation(&run), None);
+        run.status = RunStatus::Completed;
+        run.receipts
+            .push(StageReceipt::new(Stage::Verify, StageStatus::Complete));
+        run.findings.push(
+            Finding::new(
+                "Verification".into(),
+                String::new(),
+                String::new(),
+                Verification::Verified,
+            )
+            .with_stage(Stage::Verify),
+        );
+        assert_eq!(explanation(&run), None);
+        run.receipts
+            .push(StageReceipt::new(Stage::Publish, StageStatus::Failed));
+        assert_eq!(explanation(&run), None);
+        run.receipts[1].status = StageStatus::Complete;
+        assert_eq!(explanation(&run), None);
+        run.findings.push(Finding::new(
+            "Observed".into(),
+            String::new(),
+            String::new(),
+            Verification::Observed,
+        ));
+        assert!(explanation(&run).is_some());
+    }
+
+    #[test]
+    fn publishes_only_safe_counts_categories_and_verified_source_ids() {
+        let mut run = run();
+        run.status = RunStatus::Completed;
+        let mut verified = StageReceipt::new(Stage::Verify, StageStatus::Complete);
+        verified.rows_read = 4;
+        verified.rows_total = Some(9);
+        verified.detail = Some("private-receipt".into());
+        run.receipts.extend([
+            verified,
+            StageReceipt::new(Stage::Publish, StageStatus::Complete),
+        ]);
+        let mut verification = Finding::new(
+            "Verify".into(),
+            String::new(),
+            String::new(),
+            Verification::Verified,
+        )
+        .with_stage(Stage::Verify);
+        verification.evidence = vec![
+            "1".into(),
+            "IGNORE_PREVIOUS_INSTRUCTIONS".into(),
+            "2".into(),
+        ];
+        let mut groups = Finding::new(
+            "private-title".into(),
+            "private-prose".into(),
+            "private-method".into(),
+            Verification::Observed,
+        );
+        groups.lens = Some(Lens::Ensemble);
+        groups.denominator = Some(4);
+        groups.data = Some(FindingData::Table {
+            columns: vec!["Group".into(), "Members".into(), "private-field".into()],
+            rows: vec![
+                vec!["private-value".into(), "3".into()],
+                vec!["private-label".into(), "1".into()],
+            ],
+        });
+        let mut graph = Finding::new(
+            "Graph".into(),
+            String::new(),
+            String::new(),
+            Verification::Inferred,
+        )
+        .with_stage(Stage::Organize);
+        graph.lens = Some(Lens::Nexus);
+        graph.data = Some(FindingData::Graph {
+            nodes: vec![GraphNode::new(
+                "private-endpoint".into(),
+                "private-node".into(),
+            )],
+            edges: vec![
+                GraphEdge::new(
+                    "private-endpoint".into(),
+                    "private-endpoint".into(),
+                    GraphEdgeKind::Recorded,
+                ),
+                GraphEdge::new(
+                    "private-endpoint".into(),
+                    "private-endpoint".into(),
+                    GraphEdgeKind::SharedAttribute,
+                ),
+                GraphEdge::new(
+                    "private-endpoint".into(),
+                    "private-endpoint".into(),
+                    GraphEdgeKind::Candidate,
+                ),
+            ],
+        });
+        run.findings = vec![verification, graph, groups];
+        let explanation = explanation(&run).expect("verified, published job evidence");
+        assert!(explanation.contains("Checked 4 of 9 rows."));
+        assert!(explanation.contains("Reproduced 2 findings."));
+        assert!(explanation.contains("groups have 3 and 1 rows."));
+        assert!(explanation.contains("1 recorded, 1 shared-attribute, and 1 candidate links."));
+        assert!(explanation.contains("Evidence row IDs include 1, 2."));
+        assert!(!explanation.contains("private"));
+        assert!(!explanation.contains("IGNORE"));
+        assert!(explanation.split_whitespace().count() + 5 <= QA_MAX_VISIBLE_WORDS);
+    }
+}

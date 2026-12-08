@@ -283,6 +283,11 @@ impl State {
                         Load::Ready(detail)
                             if should_reconcile_detail_from_row(&detail.job, &updated) =>
                         {
+                            if detail.job.state != updated.state
+                                || detail.job.phase != updated.phase
+                            {
+                                detail.resources = Load::Idle;
+                            }
                             detail.job = updated;
                             true
                         }

@@ -138,6 +138,7 @@ mod embedded {
     use argos_osint_api::classifier_activation::ActivationArtifacts;
     use argos_osint_api::datasets::DatasetStore;
     use argos_osint_api::inbox_qa::context;
+    use argos_osint_api::local_dispatch::EmbeddedResourceSettings;
     use argos_osint_api::local_dispatch::LocalCapabilityConfig;
     use argos_osint_api::local_dispatch::LocalGateway;
     use argos_osint_api::workstation::ReadinessOwners;
@@ -213,6 +214,13 @@ mod embedded {
     }
 
     impl HelperChildren {
+        fn process_ids(&self) -> Vec<u32> {
+            [&self.nlp, &self.classifier]
+                .into_iter()
+                .filter_map(|child| child.as_ref().and_then(Child::id))
+                .collect()
+        }
+
         async fn shutdown(mut self) {
             for child in [&mut self.nlp, &mut self.classifier].into_iter().flatten() {
                 let _ = child.kill().await;
@@ -385,6 +393,7 @@ mod embedded {
         state_root: PathBuf,
         worker_config: Option<LocalWorkerConfig>,
         degraded_startup: Option<DegradedStartup>,
+        resource_settings: Arc<EmbeddedResourceSettings>,
         qa_broker: Client,
         model_admission: Arc<tokio::sync::Mutex<()>>,
         context_journal: Option<(Arc<workstation_context::Journal>, Arc<context::Observer>)>,
@@ -452,6 +461,7 @@ mod embedded {
             .await?;
             let resources = startup.allocation;
             let limits = resources.actor_index_limits();
+            let index_memory_reserve = limits.writer_memory_bytes;
             let meter = Arc::new(
                 Meter::new(layout.search.clone(), limits.clone())?.with_unused_memory_reclaim(),
             );
@@ -476,13 +486,34 @@ mod embedded {
                 .with_meter(Arc::clone(&meter)),
             );
 
+            let nlp_enabled = warm_local_nlp().await;
+            let resource_settings = Arc::new(
+                EmbeddedResourceSettings::open(
+                    layout.root.clone(),
+                    format!("embedded-{}", deployment.deployment_id),
+                    index_memory_reserve,
+                    helpers.process_ids(),
+                )
+                .await?,
+            );
             let dataset_store = tokio::task::spawn_blocking({
                 let staged = layout.staged_datasets.clone();
+                let allocator = Arc::clone(resource_settings.allocator());
                 move || {
-                    DatasetStore::open(staged).map(|store| store.with_embedded_resources(resources))
+                    DatasetStore::open(staged).map(|store| {
+                        store
+                            .with_embedded_resources(resources)
+                            .with_resource_allocator(allocator)
+                    })
                 }
             })
             .await??;
+            if let Err(error) = dataset_store.clear_abandoned_analysis_parts().await {
+                tracing::warn!(
+                    error = %argos_osint_core::provider_diag::sanitize(&error.to_string()),
+                    "Could not clear abandoned CSV transfers"
+                );
+            }
             let degraded_startup = startup.degraded.then(|| DegradedStartup {
                 allocation: resources,
                 preferences: startup.preferences,
@@ -494,8 +525,6 @@ mod embedded {
                 move || ActivationArtifacts::new(root)
             })
             .await??;
-
-            let nlp_enabled = warm_local_nlp().await;
 
             let readiness =
                 ReadinessOwners::embedded(deployment.deployment_id.clone(), nlp_enabled)?
@@ -529,8 +558,10 @@ mod embedded {
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
             let bbk = crate::bbk_service::BbkWorker::new(&repo, &layout.root).await;
             bbk.start().await;
-            let mut gateway =
-                LocalGateway::new(state, services, capability_config)?.with_bbk(bbk.service());
+            let mut gateway = LocalGateway::new(state, services, capability_config)?
+                .with_bbk(bbk.service())
+                .with_dataset_analysis()
+                .with_resource_settings(Arc::clone(&resource_settings));
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(
@@ -588,6 +619,7 @@ mod embedded {
                 state_root: layout.root,
                 worker_config: Some(worker_config),
                 degraded_startup,
+                resource_settings,
                 qa_broker,
                 model_admission,
                 context_journal,
@@ -628,6 +660,11 @@ mod embedded {
                 let stop = health_stop.clone();
                 async move { gateway.run_qa_health_refresh(&stop).await }
             });
+            let resource_refresh = tokio::spawn({
+                let settings = Arc::clone(&self.resource_settings);
+                let stop = health_stop.clone();
+                async move { settings.watch(&stop).await }
+            });
             let (qa_stop, qa_signal) = oneshot::channel::<()>();
             let qa_task = tokio::spawn(crate::inbox_qa_service::run(
                 self.repo.clone(),
@@ -659,6 +696,7 @@ mod embedded {
             }
             health_stop.cancel();
             let _ = health_refresh.await;
+            let _ = resource_refresh.await;
             report_shutdown_phase("health_stopped");
             let _ = qa_stop.send(());
             if !matches!(qa_task.await, Ok(Ok(()))) {

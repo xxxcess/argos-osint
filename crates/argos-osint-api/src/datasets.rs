@@ -14,9 +14,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use argos_osint_core::hardware;
 use argos_osint_core::storage::connect_registry::RegistryAuthority;
+use argos_osint_core::storage::job_resources::{
+    Allocator, CpuSlice, Demand, DiskSpace, Grant, WorkId,
+};
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use argos_osint_core::storage::upload_ticket;
@@ -38,6 +42,7 @@ use fleetworks_contracts::dataset_upload::DatasetUploadRequest;
 use fleetworks_contracts::embedded_resources::ResourceAllocation;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::DatasetRef;
+use fleetworks_contracts::resource_admission::{ResourceVector, ResourceWait};
 use fleetworks_contracts::DatasetUpload;
 use futures_util::Stream;
 use futures_util::StreamExt;
@@ -57,6 +62,7 @@ use crate::ApiState;
 use crate::AuthenticatedPrincipal;
 
 const LOCAL_PART_ID_PREFIX: &str = "dataset-ipc-";
+const ANALYSIS_PART_ID_PREFIX: &str = "analysis-csv-";
 const MIB: u64 = 1024 * 1024;
 // Covers the actor parser's bounded uniqueness set, current row and scratch space.
 const ACTOR_VALIDATION_MEMORY: u64 = 48 * MIB;
@@ -64,6 +70,47 @@ const MAX_EMBEDDED_VALIDATIONS: usize = 16;
 // Allow filesystem block rounding and metadata when nearing the reserve.
 const DISK_WRITE_MARGIN: u64 = 64 * 1024;
 const EMBEDDED_DISK_LIMIT: &str = "Insufficient storage for the Embedded disk allowance";
+
+#[derive(Debug)]
+pub(crate) struct ResourceContention(pub(crate) ResourceWait);
+
+impl std::fmt::Display for ResourceContention {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.detail())
+    }
+}
+
+impl std::error::Error for ResourceContention {}
+
+fn private_reservation(
+    allocator: &Arc<Allocator>,
+    id: String,
+    minimum: ResourceVector,
+    available_disk: DiskSpace,
+) -> anyhow::Result<Arc<Grant>> {
+    let preferred = ResourceVector {
+        cpu_millicores: if minimum.cpu_millicores == 0 {
+            0
+        } else {
+            1_000
+        },
+        ..minimum
+    };
+    allocator
+        .reserve_observed(
+            WorkId::private(id.clone()),
+            Demand::new(minimum, preferred),
+            Instant::now(),
+            available_disk,
+        )
+        .map(Arc::new)
+        .map_err(|reason| {
+            // IPC returns a retryable response, so this attempt will not poll
+            // the scheduler again and cannot keep an older ready turn.
+            allocator.forget(&id);
+            ResourceContention(reason).into()
+        })
+}
 
 pub(crate) fn upload_binding(context: &ResolvedRequest) -> Option<UploadTicketBinding> {
     if !matches!(
@@ -162,25 +209,32 @@ impl EmbeddedPartWriter {
         }
     }
 
-    async fn write(&mut self, bytes: Bytes) -> std::io::Result<()> {
+    async fn write(&mut self, bytes: Bytes, grant: Option<&Arc<Grant>>) -> std::io::Result<()> {
         if bytes.is_empty() {
             return Ok(());
         }
         let byte_count = bytes.len() as u64;
+        let cap = grant.map_or(self.resources.allocation.disk_budget_bytes, |grant| {
+            grant.limits().disk_bytes
+        });
         let written = self
             .written
             .checked_add(byte_count)
-            .filter(|written| *written <= self.resources.allocation.disk_budget_bytes)
+            .filter(|written| *written <= cap)
             .ok_or_else(|| IoError::new(ErrorKind::StorageFull, EMBEDDED_DISK_LIMIT))?;
         let resources = Arc::clone(&self.resources);
         let file = Arc::clone(&self.file);
         let write_guard = Arc::clone(&resources.write_gate).lock_owned().await;
+        let grant = grant.cloned();
         tokio::task::spawn_blocking(move || {
             // The blocking write owns the gate through its filesystem write,
             // including when its requesting future is canceled.
-            let required = resources
-                .allocation
-                .disk_reserve_bytes
+            let reserve = grant
+                .as_ref()
+                .map_or(resources.allocation.disk_reserve_bytes, |grant| {
+                    grant.disk_reserve_bytes()
+                });
+            let required = reserve
                 .checked_add(byte_count + DISK_WRITE_MARGIN)
                 .ok_or_else(|| IoError::new(ErrorKind::StorageFull, EMBEDDED_DISK_LIMIT))?;
             let available =
@@ -212,15 +266,23 @@ pub(crate) struct LocalDatasetPart {
     file: tokio::fs::File,
     embedded_writer: Option<EmbeddedPartWriter>,
     preserve_link_identity: bool,
+    disk_grant: Option<Arc<Grant>>,
 }
 
 impl LocalDatasetPart {
     pub(crate) async fn write_chunk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         if let Some(writer) = &mut self.embedded_writer {
-            writer.write(Bytes::copy_from_slice(bytes)).await
+            writer
+                .write(Bytes::copy_from_slice(bytes), self.disk_grant.as_ref())
+                .await
         } else {
             self.file.write_all(bytes).await
         }
+    }
+
+    pub(crate) async fn verified_path(&self, size: u64) -> anyhow::Result<&Path> {
+        verify_staged_file(&self.path, &self.file, size).await?;
+        Ok(&self.path)
     }
 }
 
@@ -240,6 +302,7 @@ pub struct DatasetStore {
     root: Arc<PathBuf>,
     pub(crate) uploads: Arc<Semaphore>,
     embedded: Option<Arc<EmbeddedDatasetResources>>,
+    resource_allocator: Option<Arc<Allocator>>,
     #[cfg(unix)]
     identity: (u64, u64),
 }
@@ -281,6 +344,7 @@ impl DatasetStore {
                 root: Arc::new(root),
                 uploads: Arc::new(Semaphore::new(2)),
                 embedded: None,
+                resource_allocator: None,
                 identity: (metadata.dev(), metadata.ino()),
             })
         }
@@ -289,6 +353,7 @@ impl DatasetStore {
             root: Arc::new(root),
             uploads: Arc::new(Semaphore::new(2)),
             embedded: None,
+            resource_allocator: None,
         })
     }
 
@@ -310,10 +375,38 @@ impl DatasetStore {
         self
     }
 
+    /// Use the same execution-host admission ledger as native Jobs.
+    #[must_use]
+    pub fn with_resource_allocator(mut self, allocator: Arc<Allocator>) -> Self {
+        self.resource_allocator = Some(allocator);
+        self
+    }
+
+    #[must_use]
+    pub fn resource_allocator(&self) -> Option<&Arc<Allocator>> {
+        self.resource_allocator.as_ref()
+    }
+
     /// The allocation shared with Embedded bulk work, if configured.
     #[must_use]
     pub fn embedded_resources(&self) -> Option<ResourceAllocation> {
-        self.embedded.as_ref().map(|resources| ResourceAllocation {
+        let resources = self.embedded.as_ref()?;
+        if let Some(allocator) = self.resource_allocator() {
+            let snapshot = allocator.snapshot();
+            let capacity = snapshot.capacity;
+            return Some(ResourceAllocation {
+                cpu_threads: usize::try_from(capacity.cpu_millicores / 1_000)
+                    .unwrap_or(usize::MAX)
+                    .max(1),
+                memory_headroom_bytes: capacity.memory_bytes,
+                memory_budget_bytes: snapshot
+                    .memory_baseline_bytes
+                    .saturating_add(capacity.memory_bytes),
+                disk_budget_bytes: capacity.disk_bytes,
+                disk_reserve_bytes: snapshot.disk_reserve_bytes,
+            });
+        }
+        Some(ResourceAllocation {
             memory_budget_bytes: resources.memory_budget_bytes.load(Ordering::Acquire),
             memory_headroom_bytes: resources.memory_headroom_bytes.load(Ordering::Acquire),
             ..resources.allocation
@@ -468,13 +561,84 @@ impl DatasetStore {
         repo: &Repository,
         authority: &RegistryAuthority,
         kind: DatasetKind,
+        bytes: u64,
     ) -> anyhow::Result<LocalDatasetPart> {
-        self.verify_root().await?;
         let id = format!(
             "{LOCAL_PART_ID_PREFIX}{}",
             argos_osint_core::store::new_id()
         );
+        self.verify_root().await?;
+        let reservation = self.stage_disk(&id, bytes).await?;
         setup_jobs::begin_upload(repo, authority, &id, kind).await?;
+        self.create_local_part(id, reservation).await
+    }
+
+    /// Open a generic CSV transfer under a companion-generated opaque identity.
+    pub(crate) async fn begin_analysis_part(
+        &self,
+        bytes: u64,
+    ) -> anyhow::Result<(String, LocalDatasetPart)> {
+        let id = format!(
+            "{ANALYSIS_PART_ID_PREFIX}{}",
+            argos_osint_core::store::new_id()
+        );
+        let reservation = self.stage_disk(&id, bytes).await?;
+        let part = self.create_local_part(id.clone(), reservation).await?;
+        Ok((id, part))
+    }
+
+    /// Clear abandoned generic CSV transfer files while the companion owns the state lock.
+    pub async fn clear_abandoned_analysis_parts(&self) -> anyhow::Result<()> {
+        self.verify_root().await?;
+        let mut entries = tokio::fs::read_dir(self.root.as_ref()).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            if name.to_str().is_some_and(|name| {
+                name.starts_with(ANALYSIS_PART_ID_PREFIX) && name.ends_with(".part")
+            }) && entry.file_type().await?.is_file()
+            {
+                remove_staged_file(&entry.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn stage_disk(&self, id: &str, bytes: u64) -> anyhow::Result<Option<Arc<Grant>>> {
+        self.reserve_local_resources(
+            format!("stage:{id}"),
+            ResourceVector {
+                disk_bytes: bytes,
+                ..ResourceVector::default()
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_local_resources(
+        &self,
+        id: String,
+        demand: ResourceVector,
+    ) -> anyhow::Result<Option<Arc<Grant>>> {
+        let Some(allocator) = self.resource_allocator().cloned() else {
+            return Ok(None);
+        };
+        let root = Arc::clone(&self.root);
+        tokio::task::spawn_blocking(move || {
+            let available_disk = if demand.disk_bytes == 0 {
+                DiskSpace::Reference
+            } else {
+                DiskSpace::Measured(hardware::filesystem_available_bytes(&root))
+            };
+            private_reservation(&allocator, id, demand, available_disk).map(Some)
+        })
+        .await?
+    }
+
+    async fn create_local_part(
+        &self,
+        id: String,
+        disk_grant: Option<Arc<Grant>>,
+    ) -> anyhow::Result<LocalDatasetPart> {
         let path = self.path(&id, "part")?;
         self.verify_root().await?;
         let resources = self.embedded.clone();
@@ -501,6 +665,7 @@ impl DatasetStore {
                 file: tokio::fs::File::from_std(file),
                 embedded_writer: None,
                 preserve_link_identity: false,
+                disk_grant,
             };
             part.embedded_writer = writer?;
             Ok(part)
@@ -656,7 +821,7 @@ impl DatasetStore {
                 );
                 sha.update(&chunk);
                 if let Some(writer) = &mut writer {
-                    writer.write(chunk).await?;
+                    writer.write(chunk, None).await?;
                 } else {
                     file.write_all(&chunk).await?;
                 }
@@ -717,8 +882,31 @@ impl DatasetStore {
         work: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
     ) -> tokio::task::JoinHandle<anyhow::Result<T>> {
         let resources = self.embedded.clone();
+        let allocator = self.resource_allocator().cloned();
         tokio::task::spawn_blocking(move || {
             let _work_slot = work_slot;
+            if let Some(allocator) = allocator {
+                let memory_bytes = match kind {
+                    DatasetKind::ActorCatalog => (8 * MIB + 2 * size).min(ACTOR_VALIDATION_MEMORY),
+                    DatasetKind::ClassifierTraining => 64 * MIB + 4 * size,
+                    _ => anyhow::bail!("unsupported dataset kind"),
+                };
+                let grant = private_reservation(
+                    &allocator,
+                    format!("validation:{}", argos_osint_core::store::new_id()),
+                    ResourceVector {
+                        cpu_millicores: 250,
+                        memory_bytes,
+                        disk_bytes: 0,
+                    },
+                    DiskSpace::Reference,
+                )?;
+                let millicores = grant.checkpoint_cpu();
+                let mut cpu = CpuSlice::start(millicores);
+                let result = work();
+                cpu.checkpoint(&AtomicBool::new(false), millicores);
+                return result;
+            }
             let _memory = resources
                 .as_ref()
                 .map(|resources| resources.validation_reservation(kind, size))
@@ -1040,7 +1228,7 @@ pub(crate) async fn upload(
             return response(
                 StatusCode::FORBIDDEN,
                 json!({"error":"Dataset authority unavailable"}),
-            )
+            );
         }
     };
     if content_length.is_some_and(|size| store.check_embedded_transfer_size(size).is_err()) {
@@ -1181,7 +1369,7 @@ pub(crate) async fn put_upload(
             return response(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error":"Upload capacity is busy; retry this destination later"}),
-            )
+            );
         }
     };
     let lease = match upload_ticket::claim(&state.repo, &binding, &id).await {
@@ -1452,7 +1640,10 @@ mod tests {
         let part = store.path("test", "part").expect("staging part path");
         let file = std::fs::File::create(&part).expect("create staging part");
         let mut writer = EmbeddedPartWriter::new(file, resources);
-        let full = writer.write(Bytes::from_static(b"ab")).await.unwrap_err();
+        let full = writer
+            .write(Bytes::from_static(b"ab"), None)
+            .await
+            .unwrap_err();
         assert_eq!(full.kind(), ErrorKind::StorageFull);
         assert_eq!(std::fs::metadata(&part).unwrap().len(), 0);
         drop(writer);
@@ -1464,9 +1655,12 @@ mod tests {
             .expect("Embedded resources");
         let file = std::fs::File::create(&part).expect("reopen staging part");
         let mut writer = EmbeddedPartWriter::new(file, resources);
-        writer.write(Bytes::from_static(b"ab")).await.unwrap();
-        writer.write(Bytes::from_static(b"cd")).await.unwrap();
-        let full = writer.write(Bytes::from_static(b"e")).await.unwrap_err();
+        writer.write(Bytes::from_static(b"ab"), None).await.unwrap();
+        writer.write(Bytes::from_static(b"cd"), None).await.unwrap();
+        let full = writer
+            .write(Bytes::from_static(b"e"), None)
+            .await
+            .unwrap_err();
         assert_eq!(full.kind(), ErrorKind::StorageFull);
         assert_eq!(std::fs::read(part).unwrap(), b"abcd");
     }

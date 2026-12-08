@@ -621,6 +621,37 @@ pub struct PreparedBatch {
     pub cause_counts: BTreeMap<String, u64>,
 }
 
+/// A committed index batch's exact child and actor-seed family identities.
+#[derive(SurrealValue)]
+pub struct SeedDrainCause {
+    pub root_id: String,
+    pub seed_job_id: String,
+    pub index_job_id: String,
+}
+
+/// Resolve only causal children from committed events in the prepared page.
+/// Rebuilds, unrelated updates and source-independent work use the shared
+/// writer allocation rather than borrowing an arbitrary seed's grant.
+pub async fn seed_drain_causes(
+    repo: &Repository,
+    batch: &PreparedBatch,
+) -> Result<Vec<SeedDrainCause>, TxError> {
+    if batch.cause_counts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let children: Vec<_> = batch
+        .cause_counts
+        .keys()
+        .map(|id| jobs::rid("job", id))
+        .collect();
+    let mut reply = repo.db().query(
+        "SELECT record::id(root) AS root_id, record::id(parent) AS seed_job_id, record::id(id) AS index_job_id
+         FROM $children WHERE operation='index_actor_catalog' AND parent.operation='actor_seed'
+             AND upstream_job=record::id(parent) AND root=parent.root",
+    ).bind(("children", children)).await?.check()?;
+    Ok(reply.take(0)?)
+}
+
 #[derive(Clone, Debug)]
 pub struct Lease {
     pub owner: String,

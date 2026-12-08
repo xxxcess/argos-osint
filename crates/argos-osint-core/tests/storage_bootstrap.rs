@@ -122,6 +122,13 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         "bbk_event",
         "bbk_entity",
         "bbk_relation",
+        "analysis_dataset",
+        "analysis_csv_row",
+        "analysis_profile",
+        "analysis_graph_node",
+        "analysis_graph_edge",
+        "analysis_bbk_head",
+        "analysis_run",
     ] {
         assert!(info.contains(&format!("\"{table}\"")), "missing {table}");
     }
@@ -129,8 +136,9 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
     let again = ensure_schema(&db).await.unwrap();
     assert_eq!(again.previous, SCHEMA_VERSION);
     // The 48 v6 modules plus pairing, registry, cycle history, reset, origin,
-    // actions, setup, classifier activation, actor search, uploads, Inbox QA and BBK.
-    assert_eq!(bootstrap::schemas().len(), 60);
+    // actions, setup, classifier activation, actor search, uploads, Inbox QA,
+    // BBK and dataset analysis.
+    assert_eq!(bootstrap::schemas().len(), 61);
     for (table, index) in [
         ("native_pairing", "native_pairing_token"),
         ("native_pairing", "native_pairing_credential"),
@@ -182,6 +190,8 @@ async fn ensure_schema_defines_everything_once_and_refuses_newer_databases() {
         ("bbk_decision", "bbk_decision_session_turn"),
         ("bbk_event", "bbk_event_session_seq"),
         ("bbk_relation", "bbk_relation_session_turn"),
+        ("analysis_dataset", "analysis_dataset_owner"),
+        ("analysis_run", "analysis_run_scope"),
     ] {
         let mut result = db
             .query(format!("INFO FOR TABLE {table}"))
@@ -343,4 +353,56 @@ async fn ensure_schema_upgrades_a_pre_v2_store_with_existing_atlas_rows() {
         .check()
         .unwrap();
     assert_eq!(r.take::<Vec<String>>(0usize).unwrap(), vec!["a1"]);
+}
+
+#[tokio::test]
+async fn ensure_schema_upgrades_v17_without_rewriting_actor_or_bbk_records() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let db = server.raw_root("argos", "bootstrap_v17_upgrade").await;
+    for (_, schema) in bootstrap::schemas()
+        .into_iter()
+        .filter(|(name, _)| *name != "analysis")
+    {
+        db.query(schema).await.unwrap().check().unwrap();
+    }
+    db.query(
+        "CREATE brain_actor_seed:catalog SET status='complete',fingerprint='fixture-v17',
+            processed=1,total=1,aliases=1,owner='fixture',lease_until='',updated_at='now' RETURN NONE;
+         CREATE bbk_session:fixture SET owner='fixture',name='Fixture game',created_at='now',
+            sort_key='fixture-1',status='active',revision=1,ruleset=1,engine=1,
+            state_schema=1,state_json='fixture-private-state',updated_ms=1 RETURN NONE;
+         UPSERT storage_meta:schema SET version=17,applied_at='before' RETURN NONE;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+
+    let upgrade = ensure_schema(&db).await.unwrap();
+    assert_eq!(upgrade.previous, 17);
+    assert_eq!(upgrade.version, SCHEMA_VERSION);
+    let mut result = db
+        .query(
+            "SELECT VALUE fingerprint FROM ONLY brain_actor_seed:catalog;
+             SELECT VALUE state_json FROM ONLY bbk_session:fixture;
+             SELECT VALUE id FROM analysis_dataset;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    assert_eq!(
+        result.take::<Option<String>>(0usize).unwrap().as_deref(),
+        Some("fixture-v17")
+    );
+    assert_eq!(
+        result.take::<Option<String>>(1usize).unwrap().as_deref(),
+        Some("fixture-private-state")
+    );
+    assert!(result
+        .take::<Vec<surrealdb::types::RecordId>>(2usize)
+        .unwrap()
+        .is_empty());
 }

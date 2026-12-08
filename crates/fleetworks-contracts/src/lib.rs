@@ -3,6 +3,8 @@
 mod client;
 
 pub mod actor_index;
+pub mod analysis;
+pub mod apps;
 pub mod bbk;
 pub mod capabilities;
 pub mod chat;
@@ -20,6 +22,7 @@ pub mod operational_logs;
 pub mod pairing;
 pub mod qa_worker;
 pub mod readiness;
+pub mod resource_admission;
 pub mod search;
 
 pub use client::Client;

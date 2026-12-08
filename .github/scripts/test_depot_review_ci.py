@@ -88,7 +88,22 @@ class DepotReviewTests(unittest.TestCase):
         self.assertIn("|| fromJSON('true')", web)
         self.assertIn("Fleetworks-Intel-Web-Playwright-Reports-and-Captures-", web)
         embedded = self.render("embedded", "arm64", scoped=False)
-        self.assertIn("if: ${{ !fromJSON('false') }}", embedded)
+        self.assertIn("if: ${{ !fromJSON('false') && !contains(", embedded)
+
+    def test_embedded_csv_benchmark_is_manual_and_pr_smoke_is_amd64_only(self):
+        path = depot_review_ci.WORKFLOWS / "embedded.yml"
+        workflow = path.read_text()
+        self.assertIn("default: none", workflow)
+        self.assertIn("options: [none, smoke, benchmark-1gib]", workflow)
+        self.assertIn("benchmark-1gib) export FLEETWORKS_ANALYSIS_BENCH_BYTES=1073741824", workflow)
+        self.assertIn("''|none|smoke) export FLEETWORKS_ANALYSIS_BENCH_BYTES=209715200", workflow)
+
+        scoped = self.render("embedded", "amd64", scoped=True)
+        manual_disabled = depot_review_ci.expression("none")
+        self.assertIn("CSV_IMPORT_PROFILE: " + "${{ " + manual_disabled + " }}", scoped)
+        guard = "(fromJSON('true') && runner.os == 'Linux' && runner.arch == 'X64')"
+        self.assertIn(guard, scoped)
+        self.assertNotIn(guard, self.render("embedded", "amd64", scoped=False))
 
     def test_depot_core_passes_one_architecture_per_selected_job(self):
         core = (depot_review_ci.WORKFLOWS / "gsd-nightly-core.yml").read_text()

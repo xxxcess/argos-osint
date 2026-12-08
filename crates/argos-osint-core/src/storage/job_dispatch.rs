@@ -507,6 +507,10 @@ pub enum DeliveryClaim {
 #[derive(SurrealValue)]
 struct TaskRevision {
     job_id: String,
+    root_id: String,
+    depth: i64,
+    operation: String,
+    input_hash: String,
     pool: String,
     revision: i64,
     state: String,
@@ -515,6 +519,121 @@ struct TaskRevision {
     due: bool,
     dependencies_complete: bool,
     cancelled: bool,
+}
+
+/// Durable readiness for host resource admission before the execution attempt.
+#[derive(Debug)]
+pub enum AdmissionReadiness {
+    Stale,
+    Deferred { waiting_for_parent: bool },
+    Ready(ReadyTask),
+}
+
+/// Server-derived task and family metadata for one queued delivery.
+#[derive(Debug)]
+pub struct ReadyTask {
+    pub root_id: String,
+    pub depth: u32,
+    pub operation: String,
+    pub input_hash: String,
+}
+
+pub async fn admission_readiness(
+    db: &Surreal<Any>,
+    envelope: &Envelope,
+    now: DateTime<Utc>,
+) -> Result<AdmissionReadiness, TxError> {
+    envelope.validate()?;
+    Ok(run_tx(db, RetryPolicy::default(), |tx| async move {
+        let Some(row) = delivery_revision(&tx, envelope, now).await? else {
+            return Ok(AdmissionReadiness::Stale);
+        };
+        if row.state != "queued" || row.revision != envelope.revision {
+            return Ok(AdmissionReadiness::Stale);
+        }
+        if !row.due || !row.dependencies_complete {
+            return Ok(AdmissionReadiness::Deferred {
+                waiting_for_parent: !row.dependencies_complete,
+            });
+        }
+        Ok(AdmissionReadiness::Ready(ReadyTask {
+            root_id: row.root_id,
+            depth: u32::try_from(row.depth).unwrap_or(u32::MAX),
+            operation: row.operation,
+            input_hash: row.input_hash,
+        }))
+    })
+    .await?
+    .value)
+}
+
+/// Record a non-executing wait while this exact delivery is still queued.
+/// It never changes attempts, lease epochs, or checkpoint counts.
+pub async fn record_admission_wait(
+    db: &Surreal<Any>,
+    envelope: &Envelope,
+    reason: fleetworks_contracts::resource_admission::ResourceWait,
+    now: DateTime<Utc>,
+) -> Result<(), TxError> {
+    envelope.validate()?;
+    run_tx(db, RetryPolicy::default(), |tx| async move {
+        if !registered_in(&tx, envelope).await? {
+            return Ok(());
+        }
+        jobs::run(&tx, tx.query(
+            "LET $queued = (SELECT VALUE state FROM ONLY $task WHERE lease_epoch=$revision AND job=$job AND pool=$pool);
+             UPDATE $job SET phase=$phase, updated_at=<datetime>$now
+                 WHERE $queued='queued' AND state='queued' AND !cancel_requested AND !stopped AND phase!=$phase RETURN NONE;",
+        )
+        .bind(("task", jobs::rid("task", &envelope.task_id)))
+        .bind(("job", jobs::rid("job", &envelope.job_id)))
+        .bind(("pool", envelope.pool.clone()))
+        .bind(("revision", envelope.revision))
+        .bind(("phase", reason.phase()))
+        .bind(("now", jobs::ts(now))))
+        .await?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+async fn delivery_revision(
+    tx: &Tx,
+    envelope: &Envelope,
+    now: DateTime<Utc>,
+) -> Result<Option<TaskRevision>, TxError> {
+    if !registered_in(tx, envelope).await? {
+        return Ok(None);
+    }
+    let at = jobs::ts(now);
+    let mut reply = jobs::run(
+        tx,
+        tx.query(
+            "SELECT record::id(job) AS job_id, record::id(root) AS root_id,
+             array::len(job.ancestors) AS depth, operation, input_hash,
+             pool, lease_epoch AS revision, state, lease_owner,
+             (lease_until!=NONE AND lease_until > <datetime>$now) AS live,
+             (next_eligible_at <= <datetime>$now) AS due,
+             (array::len(deps)=array::len(deps.state)
+               AND array::all(deps.state,'completed')) AS dependencies_complete,
+             (job.cancel_requested OR job.stopped OR array::any(job.ancestors.cancel_requested)
+               OR job.state NOTINSIDE ['queued','running','reconciling']
+               OR (job.checkpoint_activity_at ?? job.created_at) < <datetime>$fresh_after
+               OR record::exists(type::record('job_retirement', record::id(root)))) AS cancelled
+             FROM ONLY $task",
+        )
+        .bind(("task", jobs::rid("task", &envelope.task_id)))
+        .bind(("now", at))
+        .bind((
+            "fresh_after",
+            jobs::ts(now - Duration::hours(jobs::EXECUTION_WINDOW_HOURS)),
+        )),
+    )
+    .await?;
+    let row: Option<TaskRevision> = jobs::take(&mut reply, 0)?;
+    Ok(row
+        .filter(|row| row.job_id == envelope.job_id && row.pool == envelope.pool && !row.cancelled))
 }
 
 /// Claim exactly the advertised job, task, pool, generation and queued
@@ -532,35 +651,10 @@ pub async fn claim_delivery(
         return Err(invalid("invalid_dispatch_claim"));
     }
     Ok(run_tx(db, RetryPolicy::default(), |tx| async move {
-        if !registered_in(&tx, envelope).await? {
-            return Ok(DeliveryClaim::Stale);
-        }
-        let at = jobs::ts(now);
-        let mut reply = jobs::run(
-            &tx,
-            tx.query(
-                "SELECT record::id(job) AS job_id, pool, lease_epoch AS revision, state, lease_owner,
-                 (lease_until!=NONE AND lease_until > <datetime>$now) AS live,
-                 (next_eligible_at <= <datetime>$now) AS due,
-                 (array::len(deps)=array::len(deps.state)
-                   AND array::all(deps.state,'completed')) AS dependencies_complete,
-                 (job.cancel_requested OR job.stopped OR array::any(job.ancestors.cancel_requested)
-                   OR job.state NOTINSIDE ['queued','running','reconciling']
-                   OR (job.checkpoint_activity_at ?? job.created_at) < <datetime>$fresh_after
-                   OR record::exists(type::record('job_retirement', record::id(root)))) AS cancelled
-                 FROM ONLY $task",
-            )
-            .bind(("task", jobs::rid("task", &envelope.task_id)))
-            .bind(("now", at.clone()))
-            .bind(("fresh_after", jobs::ts(now - Duration::hours(jobs::EXECUTION_WINDOW_HOURS)))),
-        )
-        .await?;
-        let Some(row) = jobs::take::<Option<TaskRevision>>(&mut reply, 0)? else {
+        let Some(row) = delivery_revision(&tx, envelope, now).await? else {
             return Ok(DeliveryClaim::Stale);
         };
-        if row.job_id != envelope.job_id || row.pool != envelope.pool || row.cancelled {
-            return Ok(DeliveryClaim::Stale);
-        }
+        let at = jobs::ts(now);
         let queued = row.state == "queued" && row.revision == envelope.revision;
         let same_lease = row.state == "running"
             && row.live
@@ -615,7 +709,11 @@ pub async fn claim_delivery(
     .value)
 }
 
-async fn holds_delivery(tx: &Tx, lease: &DeliveryLease, now: &str) -> Result<bool, TxError> {
+pub(super) async fn holds_delivery(
+    tx: &Tx,
+    lease: &DeliveryLease,
+    now: &str,
+) -> Result<bool, TxError> {
     let task = &lease.task;
     let envelope = &lease.envelope;
     if task.id != envelope.task_id
@@ -728,19 +826,7 @@ pub async fn finish_delivery(
         }
         match outcome {
             DeliveryOutcome::Complete { result_ref } => {
-                jobs::complete_in(&tx, task, result_ref, &at).await?;
-                jobs::settle_finished_job_in(&tx, &task.job_id).await?;
-                super::setup_jobs::record_completed_input_in(&tx, task).await?;
-                jobs::run(
-                    &tx,
-                    tx.query(
-                        "UPDATE $job SET result_ref=$result, phase='Completed', error_category='',
-                         error_summary='' WHERE state='completed' RETURN NONE",
-                    )
-                    .bind(("job", jobs::rid("job", &task.job_id)))
-                    .bind(("result", result_ref.to_owned())),
-                )
-                .await?;
+                complete_delivery_in(&tx, task, result_ref, &at).await?;
                 Ok(DeliveryFinish::Completed)
             }
             DeliveryOutcome::Retry { reason, delay_secs } => {
@@ -761,6 +847,33 @@ pub async fn finish_delivery(
     })
     .await?
     .value)
+}
+
+/// Close the delivery in the caller's transaction after it verifies the held
+/// lease and records any service-owned output that must commit atomically.
+pub(super) async fn complete_delivery_in(
+    tx: &Tx,
+    task: &ClaimedTask,
+    result_ref: &str,
+    now: &str,
+) -> Result<(), TxError> {
+    if !valid_identity(result_ref) {
+        return Err(invalid("invalid_dispatch_result"));
+    }
+    jobs::complete_in(tx, task, result_ref, now).await?;
+    jobs::settle_finished_job_in(tx, &task.job_id).await?;
+    super::setup_jobs::record_completed_input_in(tx, task).await?;
+    jobs::run(
+        tx,
+        tx.query(
+            "UPDATE $job SET result_ref=$result, phase='Completed', error_category='',
+             error_summary='' WHERE state='completed' RETURN NONE",
+        )
+        .bind(("job", jobs::rid("job", &task.job_id)))
+        .bind(("result", result_ref.to_owned())),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn finish_relinquish(

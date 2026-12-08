@@ -31,6 +31,7 @@ mod tests {
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 #[cfg(unix)]
 use std::io::Read;
 use std::net::SocketAddr;
@@ -59,6 +60,24 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
 use argos_osint_core::storage::setup_jobs as core_setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
+use fleetworks_contracts::analysis::AnalysisRequest;
+use fleetworks_contracts::analysis::AnalysisResponse;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::CsvDelimiter;
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProfile;
+use fleetworks_contracts::analysis::FindingData;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductBuildAttempt;
+use fleetworks_contracts::analysis::ProductStatus;
+use fleetworks_contracts::analysis::RunMode;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
+use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::bbk::AppPhase;
 use fleetworks_contracts::bbk::AutopilotProgressEvent;
 use fleetworks_contracts::bbk::AutopilotProgressQuery;
@@ -137,6 +156,7 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use fleetworks_contracts::readiness::ACTOR_SEED_PATH;
 use fleetworks_contracts::readiness::CLASSIFIER_TRAIN_PATH;
+use fleetworks_contracts::resource_admission::RESOURCE_ADMISSION_FEATURE;
 use fleetworks_contracts::search::ActorSearchQuery;
 use fleetworks_contracts::search::ActorSearchResponse;
 use fleetworks_contracts::search::IndexState;
@@ -945,6 +965,743 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             );
         }
     }
+}
+
+async fn verify_analysis_http(client: &Client, report: &mut ParityReport) {
+    let capabilities: Capabilities = client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("HTTP capabilities");
+    assert!(!capabilities
+        .features
+        .iter()
+        .any(|feature| feature == DATASET_ANALYSIS_FEATURE));
+    assert_eq!(
+        client
+            .post::<serde_json::Value>("/api/v1/apps/analysis", &AnalysisRequest::List)
+            .await,
+        Err(ClientError::Status(404)),
+        "Distributed does not route analysis"
+    );
+    report.record_http(
+        "analysis",
+        "intentional_exception",
+        "Distributed omits the capability and returns 404",
+    );
+}
+
+async fn analysis_run(client: &Client, request: AnalysisRequest) -> AnalysisRun {
+    let AnalysisResponse::Run(run) = client.analysis(request).await.expect("read analysis run")
+    else {
+        panic!("expected a typed analysis run");
+    };
+    run
+}
+
+async fn await_analysis_completion(client: &Client, job_id: &str) -> AnalysisRun {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let run = analysis_run(
+                client,
+                AnalysisRequest::Status {
+                    job_id: job_id.to_owned(),
+                },
+            )
+            .await;
+            match run.status {
+                RunStatus::Completed => return run,
+                RunStatus::Queued | RunStatus::Running => {}
+                other => panic!(
+                    "analysis job {job_id} ended as {other:?}: {:?}",
+                    run.receipts
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("analysis job {job_id} did not finish within 30 seconds"))
+}
+
+async fn verify_analysis_ipc(
+    base: &Client,
+    registration: &RegisteredContext,
+    fixture_dir: &Path,
+) -> AnalysisRun {
+    let client = base
+        .with_registered_context(registration)
+        .expect("registered analysis client");
+    let capabilities: Capabilities = client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("IPC capabilities");
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == DATASET_ANALYSIS_FEATURE));
+
+    let csv = fixture_dir.join("analysis.csv");
+    tokio::fs::write(
+        &csv,
+        b"region,value\nNorth,2\nSouth,10\nNorth,6\nSouth,14\n",
+    )
+    .await
+    .expect("write synthetic analysis CSV");
+    let import = || async {
+        client
+            .upload_analysis_csv(
+                tokio::fs::File::open(&csv)
+                    .await
+                    .expect("open analysis CSV"),
+                "Parity observations".to_owned(),
+                CsvDelimiter::Comma,
+            )
+            .await
+            .expect("import analysis CSV over IPC")
+    };
+    let dataset = import().await;
+    assert_eq!(dataset.fields, ["region", "value"]);
+    assert_eq!(dataset.row_count, Some(4));
+    assert!(matches!(dataset.key, DatasetKey::Csv { .. }));
+    assert_eq!(
+        import().await,
+        dataset,
+        "identical imports reuse the same revision"
+    );
+
+    let AnalysisResponse::Datasets(datasets) = client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list analysis datasets")
+    else {
+        panic!("expected dataset list");
+    };
+    assert_eq!(
+        datasets
+            .iter()
+            .filter(|item| item.key == dataset.key)
+            .count(),
+        1
+    );
+    assert!(datasets.iter().any(|item| item.key == DatasetKey::Actors));
+    assert!(datasets
+        .iter()
+        .any(|item| item.key == DatasetKey::Bbk { session_id: None }));
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Dataset(dataset.key.clone()))
+            .await,
+        Ok(AnalysisResponse::Dataset(dataset.clone()))
+    );
+
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let extract = AnalysisRequest::Run {
+        scope: scope.clone(),
+        lens: Lens::Spectrum,
+        mode: RunMode::Stage(Stage::Extract),
+        request_id: "parity-analysis-extract".to_owned(),
+    };
+    let submitted = analysis_run(&client, extract.clone()).await;
+    let replayed = analysis_run(&client, extract).await;
+    assert_eq!(
+        replayed.job_id, submitted.job_id,
+        "replayed admission has one durable job"
+    );
+    let extracted = await_analysis_completion(&client, &submitted.job_id).await;
+    let receipt = extracted
+        .receipts
+        .iter()
+        .find(|receipt| receipt.stage == Stage::Extract)
+        .expect("extraction receipt");
+    assert_eq!(receipt.status, StageStatus::Complete);
+    assert_eq!(receipt.rows_read, 4);
+    assert_eq!(receipt.rows_total, Some(4));
+    let profile = extracted
+        .findings
+        .iter()
+        .find(|finding| finding.stage == Stage::Extract)
+        .expect("column profile");
+    assert_eq!(profile.denominator, Some(4));
+    let Some(FindingData::Table { rows, .. }) = profile.data.as_ref() else {
+        panic!("expected a typed column profile table");
+    };
+    assert!(rows
+        .iter()
+        .any(|row| row.first().is_some_and(|field| field == "value")));
+    let row_id = profile
+        .evidence
+        .first()
+        .expect("profile cites a source row")
+        .clone();
+    let evidence = AnalysisRequest::Evidence {
+        scope: scope.clone(),
+        row_id: row_id.clone(),
+    };
+    let AnalysisResponse::Evidence(row) = client
+        .analysis(evidence.clone())
+        .await
+        .expect("read evidence")
+    else {
+        panic!("expected source row evidence");
+    };
+    assert_eq!(row.id, row_id);
+    assert_eq!(row.values, [Some("North".to_owned()), Some("2".to_owned())]);
+
+    let continued = analysis_run(
+        &client,
+        AnalysisRequest::Run {
+            scope: scope.clone(),
+            lens: Lens::Spectrum,
+            mode: RunMode::Continue,
+            request_id: "parity-analysis-continue".to_owned(),
+        },
+    )
+    .await;
+    assert_ne!(continued.job_id, extracted.job_id);
+    let published = await_analysis_completion(&client, &continued.job_id).await;
+    assert!(
+        published.receipts.contains(receipt),
+        "Continue reuses the completed Extract receipt"
+    );
+    assert!(published.findings.contains(profile));
+    assert!(published.findings.iter().any(|item| {
+        item.stage == Stage::Verify && item.verification == Verification::Verified
+    }));
+    assert!(published.receipts.iter().any(|receipt| {
+        receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+    }));
+
+    verify_analysis_latest(&client, &published).await;
+    let bbk_key = verify_bbk_analysis_projection(&client).await;
+    verify_analysis_workstation_isolation(base, registration, &published, evidence, bbk_key).await;
+    published
+}
+
+async fn verify_analysis_latest(client: &Client, expected: &AnalysisRun) {
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::Latest {
+                scope: expected.scope.clone(),
+                lens: expected.lens
+            })
+            .await
+            .expect("read latest published analysis"),
+        AnalysisResponse::Latest(Some(expected.clone()))
+    );
+}
+
+async fn dataset_profile(client: &Client, scope: &AnalysisScope) -> DatasetProfile {
+    let AnalysisResponse::Profile(profile) = client
+        .analysis(AnalysisRequest::Profile {
+            scope: scope.clone(),
+        })
+        .await
+        .expect("read the profile of the stored dataset")
+    else {
+        panic!("expected a dataset profile checkpoint");
+    };
+    profile
+}
+
+async fn await_dataset_profile(client: &Client, scope: &AnalysisScope) -> DatasetProfile {
+    let initial = dataset_profile(client, scope).await;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let mut checkpoint = initial;
+        loop {
+            match checkpoint.status {
+                RunStatus::Completed => return checkpoint,
+                RunStatus::Queued | RunStatus::Running => {}
+                other => panic!(
+                    "profile ended as {other:?}: {:?}",
+                    checkpoint.failure_reason
+                ),
+            }
+            assert!(checkpoint.rows_profiled <= checkpoint.total_rows.expect("stored row count"));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let next = dataset_profile(client, scope).await;
+            assert_eq!(next.job_id, checkpoint.job_id);
+            assert!(next.rows_profiled >= checkpoint.rows_profiled);
+            checkpoint = next;
+        }
+    })
+    .await
+    .expect("dataset profile to complete")
+}
+
+async fn verify_data_first_workspace(
+    client: &Client,
+    fixture_dir: &Path,
+) -> (AnalysisScope, DatasetProfile, AnalysisRun) {
+    let clean = client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list datasets on the clean workstation");
+    let AnalysisResponse::Datasets(datasets) = clean else {
+        panic!("expected the clean dataset catalog");
+    };
+    assert!(datasets
+        .iter()
+        .all(|item| !matches!(item.key, DatasetKey::Csv { .. })));
+
+    let csv = fixture_dir.join("delivery_events.csv");
+    let mut contents =
+        String::from("event_time,region,carrier,shipment_id,delivery_minutes,final_status\n");
+    for (week, starting) in [
+        "2026-06-08",
+        "2026-06-15",
+        "2026-06-22",
+        "2026-06-29",
+        "2026-07-06",
+        "2026-07-13",
+        "2026-07-20",
+        "2026-07-27",
+        "2026-08-03",
+        "2026-08-10",
+        "2026-08-17",
+        "2026-08-24",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let minutes = if week == 11 { 72 } else { 54 };
+        for row in 0..400 {
+            let carrier = row % 4;
+            writeln!(
+                contents,
+                "{starting},North,carrier-{carrier},shipment-{week}-{row},{minutes},delivered"
+            )
+            .expect("write synthetic row");
+        }
+    }
+    tokio::fs::write(&csv, contents)
+        .await
+        .expect("write the clean-profile fixture");
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&csv).await.expect("open fixture"),
+            "delivery_events.csv".to_owned(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .expect("import the dataset into the clean workstation");
+    assert_eq!(dataset.row_count, Some(4_800));
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    tokio::fs::remove_file(csv)
+        .await
+        .expect("remove the source file after commit");
+
+    let profile = await_dataset_profile(client, &scope).await;
+    assert_eq!(profile.rows_profiled, 4_800);
+    assert_eq!(profile.total_rows, Some(4_800));
+    assert_eq!(profile, dataset_profile(client, &scope).await);
+    let product = |lens| {
+        profile
+            .products
+            .iter()
+            .find(|candidate| candidate.lens == lens)
+            .expect("listed product")
+    };
+    let trend = product(Lens::Pulse);
+    assert_eq!(trend.status, ProductStatus::Recommended);
+    assert_eq!(trend.order_field.as_deref(), Some("event_time"));
+    assert_eq!(trend.measure_field.as_deref(), Some("delivery_minutes"));
+    assert_eq!(product(Lens::Ensemble).status, ProductStatus::Available);
+    assert_eq!(product(Lens::Oracle).status, ProductStatus::Unsupported);
+
+    let mut trend_scope = scope.clone();
+    trend_scope.fields.clone_from(&trend.fields);
+    trend_scope.order_field.clone_from(&trend.order_field);
+    trend_scope.target_field.clone_from(&trend.measure_field);
+    let submitted = analysis_run(
+        client,
+        AnalysisRequest::Run {
+            scope: trend_scope,
+            lens: Lens::Pulse,
+            mode: RunMode::Continue,
+            request_id: "clean-workstation-weekly-trend".to_owned(),
+        },
+    )
+    .await;
+    let published = await_analysis_completion(client, &submitted.job_id).await;
+    for stage in [Stage::Analyze, Stage::Verify, Stage::Publish] {
+        let receipt = published
+            .receipts
+            .iter()
+            .find(|receipt| receipt.stage == stage)
+            .expect("product receipt");
+        assert_eq!(receipt.status, StageStatus::Complete);
+        assert_eq!(receipt.rows_read, 4_800);
+        assert_eq!(receipt.rows_total, Some(4_800));
+    }
+    let weekly = published
+        .findings
+        .iter()
+        .find(|finding| finding.title == "Weekly trend")
+        .expect("weekly trend finding");
+    assert_eq!(weekly.verification, Verification::Observed);
+    assert_eq!(weekly.denominator, Some(4_800));
+    assert!(published.findings.iter().any(|finding| {
+        finding.stage == Stage::Verify
+            && finding.verification == Verification::Verified
+            && finding.denominator == Some(4_800)
+    }));
+    let Some(FindingData::Table { columns, rows }) = weekly.data.as_ref() else {
+        panic!("expected the verified trend table");
+    };
+    let week = columns
+        .iter()
+        .position(|label| label == "Week starting")
+        .expect("weekly index");
+    let mean = columns
+        .iter()
+        .position(|label| label == "Mean delivery_minutes")
+        .expect("numeric measure");
+    let last = rows
+        .iter()
+        .find(|row| row[week] == "2026-08-24")
+        .expect("week past the old prefix");
+    assert_eq!(last[mean].parse::<f64>().expect("mean delivery time"), 72.0);
+    let AnalysisResponse::Evidence(latest_record) = client
+        .analysis(AnalysisRequest::Evidence {
+            scope: published.scope.clone(),
+            row_id: weekly
+                .evidence
+                .first()
+                .expect("weekly source reference")
+                .clone(),
+        })
+        .await
+        .expect("read the latest week's source evidence")
+    else {
+        panic!("expected a stored evidence record");
+    };
+    assert_eq!(latest_record.values[0].as_deref(), Some("2026-08-24"));
+    verify_analysis_latest(client, &published).await;
+    let ready = dataset_profile(client, &scope).await;
+    assert_eq!(ready.job_id, profile.job_id);
+    assert!(ready
+        .published
+        .iter()
+        .any(|product| product.lens == Lens::Pulse && product.job_id == published.job_id));
+    (scope, ready, published)
+}
+
+async fn verify_bbk_analysis_projection(client: &Client) -> DatasetKey {
+    let sessions = client
+        .bbk_sessions(&SessionsQuery::default())
+        .await
+        .expect("existing BBK sessions");
+    let session = sessions
+        .sessions
+        .first()
+        .expect("the fixture has a BBK session")
+        .session
+        .clone();
+    let key = DatasetKey::Bbk {
+        session_id: Some(session.clone()),
+    };
+    let AnalysisResponse::Dataset(dataset) = client
+        .analysis(AnalysisRequest::Dataset(key.clone()))
+        .await
+        .expect("select BBK analysis source")
+    else {
+        panic!("expected a BBK source descriptor");
+    };
+    assert_eq!(
+        dataset.fields,
+        [
+            "session_id",
+            "turn",
+            "unit",
+            "controller",
+            "decision_source",
+            "ruleset",
+            "engine"
+        ],
+        "BBK Analysis exposes only explicitly allowed turn columns"
+    );
+    let AnalysisResponse::Evidence(turn) = client
+        .analysis(AnalysisRequest::Evidence {
+            scope: AnalysisScope::new(key.clone(), dataset.revision),
+            row_id: "0".to_owned(),
+        })
+        .await
+        .expect("read projected initial turn")
+    else {
+        panic!("expected a BBK turn");
+    };
+    assert_eq!(turn.values.len(), dataset.fields.len());
+    assert_eq!(turn.values[0].as_deref(), Some(session.as_str()));
+    assert_eq!(turn.values[1].as_deref(), Some("0"));
+    key
+}
+
+async fn verify_analysis_workstation_isolation(
+    base: &Client,
+    registration: &RegisteredContext,
+    published: &AnalysisRun,
+    evidence: AnalysisRequest,
+    bbk_key: DatasetKey,
+) {
+    let context = register_analysis_workstation(
+        base,
+        "parity-analysis-other-registration",
+        "install-analysis-other-0002",
+    )
+    .await;
+    assert_ne!(context.workstation_id, registration.workstation_id);
+    let other = base
+        .with_registered_context(&context)
+        .expect("second workstation client");
+    let AnalysisResponse::Datasets(datasets) = other
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("list other workstation datasets")
+    else {
+        panic!("expected other workstation dataset list");
+    };
+    assert!(datasets
+        .iter()
+        .all(|item| item.key != published.scope.dataset));
+    for request in [
+        AnalysisRequest::Dataset(published.scope.dataset.clone()),
+        AnalysisRequest::Dataset(bbk_key),
+        AnalysisRequest::Profile {
+            scope: published.scope.clone(),
+        },
+        AnalysisRequest::Status {
+            job_id: published.job_id.clone(),
+        },
+        evidence,
+    ] {
+        assert_eq!(other.analysis(request).await, Err(ClientError::Status(404)));
+    }
+}
+
+async fn register_analysis_workstation(
+    base: &Client,
+    request_id: &str,
+    marker: &str,
+) -> RegisteredContext {
+    let receipt: RegistrationReceipt = base
+        .post(
+            REGISTRATION_ENSURE_PATH,
+            &RegistrationEnsureRequest::new(request_id.to_owned(), None, marker.to_owned()),
+        )
+        .await
+        .expect("register analysis fixture workstation");
+    let context: RegistrationContextBody = base
+        .post(
+            REGISTRATION_CONTEXT_PATH,
+            &json!({
+                "registration_id": receipt.registration_id,
+                "expected_revision": receipt.revision,
+            }),
+        )
+        .await
+        .expect("read analysis fixture workstation context");
+    context.context
+}
+
+async fn verify_confirmed_analysis_builds(
+    client: &Client,
+    scope: &AnalysisScope,
+    registration_id: &str,
+) -> (AnalysisRequest, ProductBuildAttempt) {
+    let capabilities: Capabilities = client.get(CAPABILITIES_PATH).await.unwrap();
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_RECOMMENDATIONS_FEATURE));
+    let profile = await_dataset_profile(client, scope).await;
+    let AnalysisResponse::Recommendation(Some(plan)) = client
+        .analysis(AnalysisRequest::Recommend {
+            scope: scope.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a verified-profile recommendation");
+    };
+    assert_eq!(plan.config.profile_job_id, profile.job_id);
+    assert_eq!(plan.config.lens, Lens::Ensemble);
+    assert_eq!(plan.config.scope.group_field.as_deref(), Some("region"));
+    assert_eq!(plan.config.scope.target_field.as_deref(), Some("value"));
+
+    let request_id = "confirmed-mean-comparison".to_owned();
+    let status = AnalysisRequest::BuildStatus {
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    assert_eq!(
+        client.analysis(status.clone()).await,
+        Ok(AnalysisResponse::BuildAttempt(None))
+    );
+    let build = AnalysisRequest::Build {
+        config: plan.config.clone(),
+        plan_id: plan.plan_id.clone(),
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    let AnalysisResponse::BuildAttempt(Some(first)) = client.analysis(build.clone()).await.unwrap()
+    else {
+        panic!("expected admitted comparison");
+    };
+    let AnalysisResponse::BuildAttempt(Some(replay)) = client.analysis(build).await.unwrap() else {
+        panic!("expected existing comparison");
+    };
+    assert_eq!(replay.run.job_id, first.run.job_id);
+
+    let mut counts_config = plan.config;
+    counts_config.scope.target_field = None;
+    counts_config.scope.fields.retain(|field| field == "region");
+    let AnalysisResponse::BuildPlan(counts) = client
+        .analysis(AnalysisRequest::ValidateBuild {
+            config: counts_config,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected validated count comparison");
+    };
+    assert_ne!(counts.plan_id, first.plan_id);
+    let counts_request = |request_id: &str, registration: &str| AnalysisRequest::Build {
+        config: counts.config.clone(),
+        plan_id: counts.plan_id.clone(),
+        request_id: request_id.to_owned(),
+        registration_id: registration.to_owned(),
+    };
+    assert_eq!(
+        client
+            .analysis(counts_request(&request_id, registration_id))
+            .await,
+        Err(ClientError::Status(409))
+    );
+    assert_eq!(
+        client
+            .analysis(counts_request(
+                "unacknowledged-old-origin",
+                "different-registration"
+            ))
+            .await,
+        Err(ClientError::Status(409)),
+        "a replacement registration cannot admit an attempt from an unknown original origin"
+    );
+    let second_request = "confirmed-count-comparison";
+    let AnalysisResponse::BuildAttempt(Some(second)) = client
+        .analysis(counts_request(second_request, registration_id))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a separate confirmed configuration");
+    };
+    assert_ne!(first.run.job_id, second.run.job_id);
+    await_analysis_completion(client, &first.run.job_id).await;
+    await_analysis_completion(client, &second.run.job_id).await;
+    let AnalysisResponse::BuildAttempt(Some(first)) =
+        client.analysis(status.clone()).await.unwrap()
+    else {
+        panic!("expected the first exact build");
+    };
+    let AnalysisResponse::BuildAttempt(Some(second)) = client
+        .analysis(AnalysisRequest::BuildStatus {
+            request_id: second_request.to_owned(),
+            registration_id: registration_id.to_owned(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the second exact build");
+    };
+    for attempt in [&first, &second] {
+        let output = attempt
+            .publication
+            .as_ref()
+            .expect("verified exact publication");
+        assert_eq!(output.job_id, attempt.run.job_id);
+        assert_eq!(output.plan_id, attempt.plan_id);
+        assert_eq!(output.config_hash, attempt.config_hash);
+        assert_eq!(output.rows_read, 4);
+    }
+    (status, *first)
+}
+
+#[tokio::test]
+async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
+    let home = tempfile::tempdir().expect("analysis companion home");
+    let fixtures = tempfile::tempdir().expect("analysis fixture directory");
+    let state_dir = home.path().join("state");
+    let start = || async {
+        Arc::new(
+            LocalIpcClient::spawn_command(
+                spawn_local_ipc_command(&state_dir),
+                "analysis-ipc-integration",
+                "1.0.0",
+            )
+            .await
+            .expect("start Embedded analysis companion"),
+        )
+    };
+    let ipc = start().await;
+    let base = Client::from_local_ipc(Arc::clone(&ipc));
+    let registration = register_analysis_workstation(
+        &base,
+        "parity-analysis-fixture-registration",
+        "install-analysis-fixture-0001",
+    )
+    .await;
+    let registered = base
+        .with_registered_context(&registration)
+        .expect("registered analysis client");
+    let (profile_scope, persisted_profile, delivered_trend) =
+        Box::pin(verify_data_first_workspace(&registered, fixtures.path())).await;
+    registered
+        .bbk_create_session(&SessionCreateRequest {
+            request_id: "parity-analysis-fixture-bbk".to_owned(),
+            name: Some("Analysis fixture".to_owned()),
+            p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+            p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+        })
+        .await
+        .expect("create BBK analysis source");
+    let published = Box::pin(verify_analysis_ipc(&base, &registration, fixtures.path())).await;
+    let (confirmed_status, confirmed) = Box::pin(verify_confirmed_analysis_builds(
+        &registered,
+        &published.scope,
+        &registration.registration_id,
+    ))
+    .await;
+    drop(registered);
+    drop(base);
+    assert!(
+        ipc.shutdown("analysis-restart")
+            .await
+            .expect("graceful analysis shutdown")
+            .checkpointed
+    );
+
+    let restarted = start().await;
+    let client = Client::from_local_ipc(Arc::clone(&restarted))
+        .with_registered_context(&registration)
+        .expect("reattach Embedded analysis workstation");
+    verify_analysis_latest(&client, &published).await;
+    verify_analysis_latest(&client, &delivered_trend).await;
+    assert_eq!(
+        client.analysis(confirmed_status).await,
+        Ok(AnalysisResponse::BuildAttempt(Some(Box::new(confirmed))))
+    );
+    assert_eq!(
+        dataset_profile(&client, &profile_scope).await,
+        persisted_profile
+    );
+    drop(client);
+    assert!(
+        restarted
+            .shutdown("analysis-verified")
+            .await
+            .expect("graceful final shutdown")
+            .checkpointed
+    );
 }
 
 async fn run_shared_flow(
@@ -2530,6 +3287,24 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     let registered_http_client = http_client
         .with_registered_context(&http_res.registered_context)
         .expect("bind HTTP delete to the original registration");
+    verify_analysis_http(&registered_http_client, &mut report).await;
+    let capabilities: Capabilities = registered_http_client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("HTTP resource capability discovery");
+    assert!(!capabilities
+        .features
+        .iter()
+        .any(|feature| feature == RESOURCE_ADMISSION_FEATURE));
+    assert_eq!(
+        registered_http_client.resource_settings_status().await,
+        Err(ClientError::InvalidRoute),
+    );
+    report.record_http(
+        "resource_admission",
+        "intentional_exception",
+        "Distributed omits the capability and has no client resource settings",
+    );
     delete_finished_seed(&registered_http_client, &http_res, "http", &mut report).await;
     let context_db = Path::new("context").join("workstation-context.sqlite3");
     assert!(
@@ -2559,6 +3334,58 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         &mut report,
     )
     .await;
+
+    let analysis_client = ipc_client1
+        .with_registered_context(&ipc_res.registered_context)
+        .expect("registered IPC analysis client");
+    let AnalysisResponse::Datasets(datasets) = analysis_client
+        .analysis(AnalysisRequest::List)
+        .await
+        .expect("registered IPC analysis list")
+    else {
+        panic!("expected a typed IPC dataset list");
+    };
+    assert!(datasets
+        .iter()
+        .any(|dataset| dataset.key == DatasetKey::Actors));
+    assert!(analysis_client.supports_resource_admission());
+    let settings = analysis_client
+        .resource_settings_status()
+        .await
+        .expect("registered Embedded resource status");
+    assert!(settings.desired_capacity.generation > 0);
+    assert_eq!(
+        analysis_client.job_resources("unknown-job").await,
+        Err(ClientError::Status(404))
+    );
+    report.record_ipc(
+        "resource_admission",
+        "intentional_exception",
+        "Registered Embedded IPC serves settings and checks exact job membership",
+    );
+    report.record_exception(IntentionalExceptionRecord {
+        id: "embedded-resource-admission".to_owned(),
+        operations: vec!["resource_admission".to_owned()],
+        reason: "Embedded settings belong to the private execution host.".to_owned(),
+        http_behavior: "Distributed does not advertise a client resource allocator.".to_owned(),
+        ipc_behavior: "A registered Embedded workstation can read scoped resource status."
+            .to_owned(),
+        verified: true,
+    });
+    drop(analysis_client);
+    report.record_ipc(
+        "analysis",
+        "intentional_exception",
+        "Registered Embedded IPC returns its typed dataset catalog",
+    );
+    report.record_exception(IntentionalExceptionRecord {
+        id: "embedded-dataset-analysis".to_owned(),
+        operations: vec!["analysis".to_owned()],
+        reason: "Dataset Intelligence runs in the registered Embedded workstation.".to_owned(),
+        http_behavior: "Distributed omits the feature and returns 404.".to_owned(),
+        ipc_behavior: "Registered IPC serves the typed analysis catalog.".to_owned(),
+        verified: true,
+    });
 
     report.record_exception(IntentionalExceptionRecord {
         id: "embedded-bbk-app".to_owned(),

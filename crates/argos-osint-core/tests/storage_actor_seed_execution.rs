@@ -1244,6 +1244,18 @@ async fn cancelled_seed_retention_does_not_strand_prepared_index_receipts() {
     assert_eq!(prepared.cause_counts.len(), 1);
     let index_job = prepared.cause_counts.keys().next().expect("index child");
     assert_eq!(index_job, &persisted_index_job);
+    let drain = actor_search_outbox::seed_drain_causes(&repo, &prepared)
+        .await
+        .expect("locate the committed page's resource family");
+    assert_eq!(drain.len(), 1);
+    assert_eq!(
+        (
+            &drain[0].root_id,
+            &drain[0].seed_job_id,
+            &drain[0].index_job_id
+        ),
+        (job_id, job_id, index_job)
+    );
 
     release_second.notify_one();
     tokio::select! {

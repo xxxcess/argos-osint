@@ -1,0 +1,689 @@
+//! Bounded profiling and deterministic product eligibility on stored records.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use fleetworks_contracts::analysis::tentative_products;
+#[cfg(test)]
+use fleetworks_contracts::analysis::AnalysisRow;
+use fleetworks_contracts::analysis::DatasetKey;
+use fleetworks_contracts::analysis::DatasetProduct;
+use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductStatus;
+use fleetworks_contracts::analysis::ProfileColumn;
+use serde::Deserialize;
+use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
+
+use crate::analysis;
+
+const MAX_TRACKED_VALUES: usize = 128;
+const DAY_MICROS: i64 = 86_400_000_000;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct ColumnFacts {
+    pub(super) column: ProfileColumn,
+    counts: BTreeMap<u64, u64>,
+    pub(super) distinct_overflow: bool,
+    pub(super) weeks: BTreeSet<i64>,
+    pub(super) integer_values: u64,
+}
+
+pub(super) struct ObservedCell {
+    pub(super) numeric: bool,
+    pub(super) integer: bool,
+    pub(super) temporal: bool,
+    pub(super) fingerprint: u32,
+}
+
+impl ColumnFacts {
+    pub(super) fn new(name: String) -> Self {
+        Self {
+            column: ProfileColumn::new(name),
+            counts: BTreeMap::new(),
+            distinct_overflow: false,
+            weeks: BTreeSet::new(),
+            integer_values: 0,
+        }
+    }
+
+    pub(super) fn observe(&mut self, value: Option<&str>) -> Option<ObservedCell> {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            self.column.missing += 1;
+            return None;
+        };
+        let numeric = analysis::numeric(value).is_some();
+        let integer = value.parse::<i64>().is_ok();
+        let time = analysis::date_time(value);
+        self.column.numeric += u64::from(numeric);
+        self.integer_values += u64::from(integer);
+        if let Some(time) = time {
+            self.column.temporal += 1;
+            if self.weeks.len() < MAX_TRACKED_VALUES {
+                self.weeks
+                    .insert((time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS));
+            }
+        }
+
+        // The sketch saves frequencies, never raw cell values. Overflow is
+        // explicit so an exact low-cardinality grouping cannot be inferred.
+        let digest = Sha256::digest(value.as_bytes());
+        let mut first = [0; 8];
+        first.copy_from_slice(&digest[..8]);
+        let fingerprint = u64::from_be_bytes(first);
+        if let Some(count) = self.counts.get_mut(&fingerprint) {
+            *count += 1;
+        } else if self.counts.len() < MAX_TRACKED_VALUES {
+            self.counts.insert(fingerprint, 1);
+        } else {
+            self.distinct_overflow = true;
+        }
+        self.column.distinct_at_least =
+            self.counts.len() as u64 + u64::from(self.distinct_overflow);
+        Some(ObservedCell {
+            numeric,
+            integer,
+            temporal: time.is_some(),
+            fingerprint: (fingerprint >> 32) as u32,
+        })
+    }
+
+    pub(super) fn view(&self) -> ProfileColumn {
+        self.column.clone()
+    }
+
+    pub(super) fn groups(&self) -> usize {
+        self.counts.values().filter(|&&count| count >= 2).count()
+    }
+
+    pub(super) fn eligible_group(&self, rows: u64) -> bool {
+        !self.distinct_overflow
+            && self.groups() >= 2
+            && covers(rows - self.column.missing, rows)
+            && self.column.numeric < rows.saturating_sub(self.column.missing)
+    }
+
+    pub(super) fn comparable_block(&self) -> bool {
+        self.counts.values().any(|&count| (2..=24).contains(&count))
+    }
+
+    pub(super) fn dated_comparison(&self, rows: u64) -> bool {
+        if !covers(self.column.temporal, rows) {
+            return false;
+        }
+        let mut recent = self.weeks.iter().rev().copied();
+        if self.weeks.len() < MAX_TRACKED_VALUES {
+            return recent
+                .next()
+                .zip(recent.next())
+                .is_some_and(|(later, earlier)| later - earlier == 1);
+        }
+        // A capped checkpoint can establish adjacency among the observed weeks.
+        // The build checks the latest two weeks and their eligible cohorts.
+        self.weeks
+            .iter()
+            .zip(self.weeks.iter().skip(1))
+            .any(|(earlier, later)| later - earlier == 1)
+    }
+
+    pub(super) fn named(&self, keys: &[&str]) -> bool {
+        self.column
+            .name
+            .split(|character: char| !character.is_ascii_alphanumeric())
+            .any(|word| keys.iter().any(|key| word.eq_ignore_ascii_case(key)))
+    }
+
+    pub(super) fn named_order(&self) -> bool {
+        self.named(&["turn", "sequence", "step"])
+    }
+
+    pub(super) fn identifier_or_label(&self) -> bool {
+        self.named(&[
+            "id", "key", "uuid", "code", "outcome", "target", "label", "status",
+        ])
+    }
+
+    fn entity_identifier(&self) -> bool {
+        self.named(&["id", "identifier", "key", "uuid", "code", "email"])
+    }
+
+    pub(super) fn binary_target(&self) -> bool {
+        !self.distinct_overflow
+            && self.counts.len() == 2
+            && self.counts.values().all(|&count| count >= 6)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn observe(columns: &mut [ColumnFacts], row: &AnalysisRow) {
+    for (column, value) in columns.iter_mut().zip(&row.values) {
+        let _ = column.observe(value.as_deref());
+    }
+}
+
+/// Enough populated values to recommend a role across the input.
+pub(super) fn covers(valid: u64, rows: u64) -> bool {
+    rows != 0 && valid >= rows - rows / 5
+}
+
+fn select<'a>(
+    columns: &'a [ColumnFacts],
+    named: Option<&str>,
+    qualifies: impl Fn(&ColumnFacts) -> bool,
+) -> Option<&'a ColumnFacts> {
+    let mut eligible = columns.iter().filter(|column| qualifies(column));
+    if let Some(name) = named {
+        if let Some(column) = eligible.clone().find(|column| column.column.name == name) {
+            return Some(column);
+        }
+    }
+    eligible.next()
+}
+
+pub(super) fn products(
+    source: &DatasetKey,
+    columns: &[ColumnFacts],
+    rows: u64,
+    stored_value_bytes: u64,
+    complete: bool,
+) -> Vec<DatasetProduct> {
+    let names: Vec<_> = columns
+        .iter()
+        .map(|facts| facts.column.name.clone())
+        .collect();
+    let tentative = tentative_products(&names);
+    let hint = |lens| tentative.iter().find(|product| product.lens == lens);
+    let measure_hint = hint(Lens::Pulse)
+        .or_else(|| hint(Lens::Ensemble))
+        .and_then(|product| product.measure_field.as_deref());
+    let measure = select(columns, measure_hint, |column| {
+        covers(column.column.numeric, rows)
+            && column.column.distinct_at_least >= 2
+            && !column.named_order()
+            && !column.identifier_or_label()
+    });
+    let order = select(
+        columns,
+        hint(Lens::Pulse).and_then(|product| product.order_field.as_deref()),
+        |column| {
+            column.column.distinct_at_least >= 2
+                && (covers(column.column.temporal, rows)
+                    || (column.named_order() && covers(column.integer_values, rows)))
+        },
+    );
+    let group = select(
+        columns,
+        hint(Lens::Ensemble).and_then(|product| product.group_field.as_deref()),
+        |column| column.eligible_group(rows),
+    );
+    let comparable = select(
+        columns,
+        hint(Lens::Resolve).and_then(|product| product.fields.first().map(String::as_str)),
+        |column| {
+            column.comparable_block()
+                && column.column.distinct_at_least >= 2
+                && column.column.numeric < rows.saturating_sub(column.column.missing)
+                && column.column.temporal == 0
+        },
+    );
+    let linked = select(
+        columns,
+        hint(Lens::Nexus).and_then(|product| product.fields.first().map(String::as_str)),
+        |column| {
+            column.groups() >= 1
+                && column.column.distinct_at_least >= 2
+                && column.column.numeric < rows.saturating_sub(column.column.missing)
+                && column.column.temporal == 0
+        },
+    );
+
+    let missing = columns
+        .iter()
+        .map(|column| column.column.missing)
+        .sum::<u64>();
+    let exceeds_bounded_analysis = rows > analysis::MAX_ANALYSIS_ROWS as u64
+        || stored_value_bytes > analysis::MAX_ANALYSIS_BYTES as u64;
+    let has_outcome = rows >= 40
+        && !matches!(
+            source,
+            DatasetKey::Bbk {
+                session_id: Some(_)
+            }
+        )
+        && columns.iter().any(|column| {
+            let populated = rows - column.column.missing;
+            populated >= 40
+                && column.column.distinct_at_least >= 2
+                && (column.column.numeric == populated
+                    || (!column.distinct_overflow
+                        && column.counts.len() == 2
+                        && column.counts.values().all(|&count| count >= 6)))
+        });
+    let recommendation = if order.is_some() && rows >= 5 {
+        Lens::Pulse
+    } else if group.is_some() && measure.is_some() {
+        Lens::Ensemble
+    } else if missing > 0 {
+        Lens::Sentinel
+    } else {
+        Lens::Spectrum
+    };
+
+    let make = |lens: Lens, supported: bool, reason: String, unavailable: &str| {
+        let status = if !complete {
+            ProductStatus::Checking
+        } else if !supported {
+            ProductStatus::Unsupported
+        } else if matches!(lens, Lens::Oracle | Lens::ModelReadiness) {
+            ProductStatus::NeedsInput
+        } else if lens == recommendation {
+            ProductStatus::Recommended
+        } else {
+            ProductStatus::Available
+        };
+        let reason = if complete && !supported {
+            unavailable.to_owned()
+        } else {
+            reason
+        };
+        DatasetProduct::new(lens, status, reason)
+    };
+
+    let mut result = Vec::with_capacity(Lens::ALL.len() + Lens::COMBINED.len());
+    result.push(make(
+        Lens::Spectrum,
+        rows > 0,
+        format!("{} columns across {rows} profiled records", columns.len()),
+        "A dataset profile needs stored records.",
+    ));
+    result.push(make(
+        Lens::Sentinel,
+        rows > 0,
+        if complete && missing == 0 {
+            "Column checks complete".to_owned()
+        } else {
+            format!("{missing} blank cells in the profiled records")
+        },
+        "Data quality checks need stored records.",
+    ));
+    let mut trend = make(
+        Lens::Pulse,
+        order.is_some(),
+        order.map_or_else(
+            || "Checking for dates and ordered values".to_owned(),
+            |column| {
+                if column.weeks.is_empty() {
+                    format!("{} ordered values observed", column.integer_values)
+                } else if column.weeks.len() == MAX_TRACKED_VALUES {
+                    format!("At least {MAX_TRACKED_VALUES} weeks with dated records")
+                } else {
+                    format!("{} weeks with dated records", column.weeks.len())
+                }
+            },
+        ),
+        "A trend brief needs a usable date or ordered field.",
+    );
+    trend.order_field = order.map(|column| column.column.name.clone());
+    trend.measure_field = measure
+        .filter(|measure| trend.order_field.as_ref() != Some(&measure.column.name))
+        .map(|column| column.column.name.clone());
+    result.push(trend);
+
+    let mut comparison = make(
+        Lens::Ensemble,
+        group.is_some() && measure.is_some(),
+        group.map_or_else(
+            || "Checking group sizes and numeric coverage".to_owned(),
+            |column| format!("{} groups with two or more records", column.groups()),
+        ),
+        "A comparison needs a group field and a usable numeric measure.",
+    );
+    comparison.group_field = group.map(|column| column.column.name.clone());
+    comparison.measure_field = measure.map(|column| column.column.name.clone());
+    if comparison
+        .group_field
+        .as_deref()
+        .is_some_and(|field| field.eq_ignore_ascii_case("carrier"))
+    {
+        comparison.title = "Carrier comparison".to_owned();
+    }
+    result.push(comparison);
+
+    for (lens, attribute, unqualified) in [
+        (
+            Lens::Resolve,
+            comparable,
+            "Match review needs shared comparable values.",
+        ),
+        (
+            Lens::Nexus,
+            linked,
+            "A relationship map needs shared comparable values.",
+        ),
+    ] {
+        let mut product = make(
+            lens,
+            attribute.is_some(),
+            attribute.map_or_else(
+                || "Checking for shared values".to_owned(),
+                |column| {
+                    let scope = if complete && exceeds_bounded_analysis {
+                        " · Bounded preview"
+                    } else {
+                        ""
+                    };
+                    format!("Shared values observed in {}{scope}", column.column.name)
+                },
+            ),
+            unqualified,
+        );
+        if let Some(column) = attribute {
+            product.fields.push(column.column.name.clone());
+        }
+        result.push(product);
+    }
+    result.push(make(
+        Lens::Oracle,
+        has_outcome && !exceeds_bounded_analysis,
+        if complete {
+            "Confirm an outcome field before evaluation.".to_owned()
+        } else {
+            "Checking for usable outcome values".to_owned()
+        },
+        if exceeds_bounded_analysis {
+            "Outcome assessment requires a source within 4,096 rows and 16 MiB."
+        } else {
+            "Outcome assessment needs enough labeled records to evaluate a holdout."
+        },
+    ));
+
+    let change_order = select(
+        columns,
+        hint(Lens::ChangeInvestigation).and_then(|product| product.order_field.as_deref()),
+        |column| column.dated_comparison(rows),
+    );
+    let change_group = select(
+        columns,
+        hint(Lens::Ensemble).and_then(|product| product.group_field.as_deref()),
+        |column| {
+            column.eligible_group(rows)
+                && measure.is_none_or(|measure| measure.column.name != column.column.name)
+                && change_order.is_none_or(|order| order.column.name != column.column.name)
+        },
+    );
+    let change_roles = change_order.zip(change_group).zip(measure);
+    let mut change = make(
+        Lens::ChangeInvestigation,
+        change_roles.is_some(),
+        change_roles.map_or_else(
+            || "Checking dated weeks, groups and a numeric measure".to_owned(),
+            |((order, group), measure)| {
+                format!(
+                    "Adjacent UTC weeks in {}. Compare {} by {} and check shared coverage on build.",
+                    order.column.name, measure.column.name, group.column.name
+                )
+            },
+        ),
+        "A change investigation needs adjacent dated weeks, a group field and a separate numeric measure.",
+    );
+    if let Some(((order, group), measure)) = change_roles {
+        change.order_field = Some(order.column.name.clone());
+        change.group_field = Some(group.column.name.clone());
+        change.measure_field = Some(measure.column.name.clone());
+    }
+    result.push(change);
+
+    let shared_attribute = |column: &ColumnFacts| {
+        column.comparable_block()
+            && column.column.distinct_at_least >= 2
+            && column.column.temporal == 0
+            && !column.named(&["outcome", "target", "label", "status"])
+            && (column.entity_identifier()
+                || column.column.numeric < rows.saturating_sub(column.column.missing))
+    };
+    let entity = select(
+        columns,
+        hint(Lens::EntityLinkReview).and_then(|product| product.fields.first().map(String::as_str)),
+        |column| column.entity_identifier() && shared_attribute(column),
+    )
+    .or_else(|| select(columns, None, shared_attribute));
+    let mut link_review = make(
+        Lens::EntityLinkReview,
+        entity.is_some(),
+        entity.map_or_else(
+            || "Checking for shared comparable attributes".to_owned(),
+            |column| {
+                let scope = if complete && exceeds_bounded_analysis {
+                    " · Bounded source preview"
+                } else {
+                    ""
+                };
+                format!("Shared values in {}{scope}", column.column.name)
+            },
+        ),
+        "Entity link review needs an attribute shared by 2 to 24 rows.",
+    );
+    if let Some(primary) = entity {
+        link_review.fields.push(primary.column.name.clone());
+        link_review.fields.extend(
+            columns
+                .iter()
+                .filter(|column| column.column.name != primary.column.name)
+                .filter(|column| shared_attribute(column))
+                .take(3)
+                .map(|column| column.column.name.clone()),
+        );
+        if matches!(
+            source,
+            DatasetKey::Bbk {
+                session_id: Some(_)
+            }
+        ) {
+            for field in ["unit", "turn"] {
+                if names.iter().any(|name| name == field)
+                    && !link_review.fields.iter().any(|name| name == field)
+                {
+                    link_review.fields.push(field.to_owned());
+                }
+            }
+        }
+    }
+    result.push(link_review);
+
+    let split_order = select(
+        columns,
+        hint(Lens::Pulse).and_then(|product| product.order_field.as_deref()),
+        |column| {
+            column.column.distinct_at_least >= 3
+                && (covers(column.column.temporal, rows)
+                    || (column.named_order() && covers(column.integer_values, rows)))
+        },
+    );
+    let split_group = if split_order.is_none() {
+        select(columns, None, |column| {
+            column.entity_identifier()
+                && column.column.temporal == 0
+                && column.column.distinct_at_least >= 6
+                && column.groups() >= 2
+                && covers(rows - column.column.missing, rows)
+        })
+    } else {
+        None
+    };
+    let mut readiness = make(
+        Lens::ModelReadiness,
+        rows > 0 && !exceeds_bounded_analysis,
+        if !complete {
+            "Checking coverage and possible holdout fields".to_owned()
+        } else if let Some(order) = split_order {
+            format!(
+                "Choose a target. An ordered holdout can use {}.",
+                order.column.name
+            )
+        } else if let Some(group) = split_group {
+            format!(
+                "Choose a target. An entity split can use {}.",
+                group.column.name
+            )
+        } else {
+            "Choose a target to review its coverage and holdout requirements.".to_owned()
+        },
+        if exceeds_bounded_analysis {
+            "Model readiness requires a source within 4,096 rows and 16 MiB."
+        } else {
+            "Model readiness needs stored records."
+        },
+    );
+    readiness.order_field = split_order.map(|column| column.column.name.clone());
+    readiness.group_field = split_group.map(|column| column.column.name.clone());
+    result.push(readiness);
+
+    if !complete {
+        result.retain(|product| match product.lens {
+            Lens::Spectrum | Lens::Sentinel => true,
+            Lens::Pulse => order.is_some() || hint(Lens::Pulse).is_some(),
+            Lens::Ensemble => {
+                (group.is_some() && measure.is_some()) || hint(Lens::Ensemble).is_some()
+            }
+            Lens::Resolve => comparable.is_some() || hint(product.lens).is_some(),
+            Lens::Nexus => linked.is_some() || hint(product.lens).is_some(),
+            Lens::Oracle => has_outcome,
+            Lens::ChangeInvestigation => change_roles.is_some() || hint(product.lens).is_some(),
+            Lens::EntityLinkReview => entity.is_some() || hint(product.lens).is_some(),
+            Lens::ModelReadiness => rows > 0 || hint(product.lens).is_some(),
+            _ => false,
+        });
+    }
+    result.sort_by_key(|product| match product.status {
+        ProductStatus::Recommended => 0,
+        ProductStatus::Checking | ProductStatus::Available => 1,
+        ProductStatus::NeedsInput => 2,
+        _ => 3,
+    });
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dated_stored_data_promotes_trends_and_requires_an_outcome_choice() {
+        let names = ["carrier", "event_time", "delivery_minutes", "final_status"];
+        let mut columns: Vec<_> = names.map(|name| ColumnFacts::new(name.to_owned())).into();
+        for index in 0..48 {
+            let row = AnalysisRow::new(
+                index.to_string(),
+                vec![
+                    Some(format!("carrier-{}", index % 4)),
+                    Some(format!("2026-11-{:02}", index % 24 + 1)),
+                    Some(format!("{}", index % 20 + 20)),
+                    Some(format!("status-{}", index % 2)),
+                ],
+            );
+            observe(&mut columns, &row);
+        }
+        let key = DatasetKey::Csv {
+            id: "test".to_owned(),
+        };
+        let partial = products(&key, &columns, 48, 3_000, false);
+        assert!(partial
+            .iter()
+            .all(|product| product.status == ProductStatus::Checking));
+        assert!(partial
+            .iter()
+            .any(|product| product.lens == Lens::ChangeInvestigation));
+        let complete = products(&key, &columns, 48, 3_000, true);
+        assert_eq!(complete.len(), Lens::ALL.len() + Lens::COMBINED.len());
+        assert_eq!(complete[0].lens, Lens::Pulse);
+        assert_eq!(complete[0].status, ProductStatus::Recommended);
+        assert_eq!(complete[0].order_field.as_deref(), Some("event_time"));
+        assert_eq!(
+            complete[0].measure_field.as_deref(),
+            Some("delivery_minutes")
+        );
+        let compare = complete
+            .iter()
+            .find(|product| product.lens == Lens::Ensemble)
+            .unwrap();
+        assert_eq!(compare.group_field.as_deref(), Some("carrier"));
+        assert_eq!(compare.status, ProductStatus::Available);
+        let oracle = complete
+            .iter()
+            .find(|product| product.lens == Lens::Oracle)
+            .unwrap();
+        assert_eq!(oracle.status, ProductStatus::NeedsInput);
+        assert!(oracle.measure_field.is_none());
+
+        let change = complete
+            .iter()
+            .find(|product| product.lens == Lens::ChangeInvestigation)
+            .unwrap();
+        assert_eq!(change.status, ProductStatus::Available);
+        assert_eq!(change.order_field.as_deref(), Some("event_time"));
+        assert_eq!(change.group_field.as_deref(), Some("carrier"));
+        assert_eq!(change.measure_field.as_deref(), Some("delivery_minutes"));
+
+        let readiness = complete
+            .iter()
+            .find(|product| product.lens == Lens::ModelReadiness)
+            .unwrap();
+        assert_eq!(readiness.status, ProductStatus::NeedsInput);
+        assert_eq!(readiness.order_field.as_deref(), Some("event_time"));
+        assert!(readiness.group_field.is_none());
+        assert!(readiness.measure_field.is_none());
+    }
+
+    #[test]
+    fn latest_gap_blocks_change_and_large_source_reports_bounded_products() {
+        let names = ["carrier", "event_time", "delivery_minutes", "asset_id"];
+        let mut columns: Vec<_> = names.map(|name| ColumnFacts::new(name.to_owned())).into();
+        for (week, date) in ["2026-11-02", "2026-11-09", "2026-11-23"]
+            .into_iter()
+            .enumerate()
+        {
+            for index in 0..12 {
+                let row = AnalysisRow::new(
+                    format!("row-{week}-{index}"),
+                    vec![
+                        Some(format!("carrier-{}", index % 2)),
+                        Some(date.to_owned()),
+                        Some(format!("{}", index + 20)),
+                        Some(format!("{}", index % 6)),
+                    ],
+                );
+                observe(&mut columns, &row);
+            }
+        }
+        let key = DatasetKey::Csv {
+            id: "test".to_owned(),
+        };
+        let complete = products(
+            &key,
+            &columns,
+            36,
+            analysis::MAX_ANALYSIS_BYTES as u64 + 1,
+            true,
+        );
+        let product = |lens| {
+            complete
+                .iter()
+                .find(|product| product.lens == lens)
+                .unwrap()
+        };
+        assert_eq!(product(Lens::Pulse).status, ProductStatus::Recommended);
+        assert_eq!(
+            product(Lens::ChangeInvestigation).status,
+            ProductStatus::Unsupported
+        );
+        assert_eq!(
+            product(Lens::ModelReadiness).status,
+            ProductStatus::Unsupported
+        );
+        let links = product(Lens::EntityLinkReview);
+        assert_eq!(links.status, ProductStatus::Available);
+        assert_eq!(links.fields.first().map(String::as_str), Some("asset_id"));
+        assert!(links.reason.contains("Bounded source preview"));
+    }
+}

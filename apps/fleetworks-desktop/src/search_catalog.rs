@@ -1,15 +1,23 @@
 //! Search category navigation and bounded actor catalog reads.
 
+use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::search::ActorBrowsePage;
 use fleetworks_contracts::search::ActorBrowseQuery;
 use fleetworks_contracts::search::ActorSearchHit;
 use fleetworks_contracts::search::ACTOR_BROWSE_PATH;
+use rune::Tx;
 
 use crate::app::Intent;
 use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
+use crate::data_catalog::CatalogOpener;
+
+pub(crate) const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
+pub(crate) const ACTOR_SEARCH: &str = "actor-search";
+#[cfg(test)]
+pub(crate) const ACTOR_SEARCH_INPUT: &str = "actor-search/value/input";
 
 const PAGE_SIZE: u16 = 10;
 const MAX_ROWS: usize = 480;
@@ -42,6 +50,45 @@ impl ActorCatalog {
 }
 
 impl State {
+    pub(crate) fn actor_search_open(&self) -> bool {
+        self.page == Page::Brain
+            && self.actor_catalog_open
+            && !self.bbk.data_open
+            && self.analysis.data.is_none()
+    }
+
+    pub(crate) fn open_actor_catalog(&mut self, tx: &mut Tx) {
+        if !self.data_catalog_open() {
+            return;
+        }
+        self.actor_catalog_open = true;
+        self.load_actor_catalog();
+        tx.focus("search-back", tx.focus_visible());
+    }
+
+    pub(crate) fn open_actor_search(&mut self, tx: &mut Tx) {
+        if !self.search_available() || !self.permission(Permission::ReadBackend) {
+            return;
+        }
+        self.navigate_destination(Page::Brain, tx);
+        self.open_actor_catalog(tx);
+        tx.focus(ACTOR_SEARCH, tx.focus_visible());
+    }
+
+    pub(crate) fn return_from_actor_catalog(&mut self, tx: &mut Tx) {
+        self.close_actor_catalog();
+        self.restore_data_catalog(Some(&CatalogOpener::Dataset(DatasetKey::Actors)), tx);
+    }
+
+    /// Show the Actor search surface for synthetic native fixture responses.
+    #[doc(hidden)]
+    pub fn fixture_show_actor_search(&mut self) {
+        if self.fixture {
+            self.page = Page::Brain;
+            self.actor_catalog_open = true;
+        }
+    }
+
     pub(crate) fn load_actor_catalog(&mut self) {
         let list = &mut self.actor_catalog;
         if self.page != Page::Brain
@@ -168,7 +215,7 @@ mod tests {
         );
         runtime.reduced_motion = true;
         runtime.frame(0.0);
-        assert!(runtime.find("search-landing-bar").is_some());
+        assert!(runtime.find("data-name-filter").is_some());
         let (x, y) = runtime
             .find("search-category-actors")
             .expect("Actors avatar");
@@ -176,7 +223,7 @@ mod tests {
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
         assert!(runtime.state.actor_catalog_open);
-        assert!(runtime.find("search-landing-bar").is_none());
+        assert!(runtime.find("data-name-filter").is_none());
         assert!(runtime.state.actor_catalog.busy);
         runtime
     }
@@ -224,7 +271,7 @@ mod tests {
             state.complete_actor_catalog(old_generation, None, Ok(page(&["late"], None)));
         });
         runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("search-landing-bar").is_some());
+        assert!(runtime.find("data-name-filter").is_some());
         assert!(runtime.state.actor_catalog.rows.is_empty());
     }
 

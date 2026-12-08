@@ -405,6 +405,7 @@ fn shell() -> crate::app::State {
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: false,
+        resources: Default::default(),
         maintenance_result: None,
     });
     state.sync_log_visibility();
@@ -548,6 +549,7 @@ fn fake_reply(state: &mut crate::app::State, intent: &crate::app::Intent) {
                     stages: Vec::new(),
                     private_details_available: true,
                     activity_actions_available: false,
+                    resources: Default::default(),
                     maintenance_result: None,
                 }))),
             );
@@ -923,6 +925,7 @@ fn job_detail_status_and_progress_updates_synchronize_logs_and_poll_preserves_se
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: false,
+        resources: Default::default(),
         maintenance_result: None,
     };
     state.complete_backend_read(
@@ -959,6 +962,7 @@ fn job_detail_status_and_progress_updates_synchronize_logs_and_poll_preserves_se
         stages: Vec::new(),
         private_details_available: true,
         activity_actions_available: false,
+        resources: Default::default(),
         maintenance_result: None,
     };
     state.complete_backend_read(
@@ -1020,6 +1024,7 @@ fn brain_debounce_and_first_fetch_share_one_results_skeleton() {
     );
     runtime.update(|state, _| {
         state.navigate(crate::app::Page::Brain);
+        state.fixture_show_actor_search();
         state.brain.results = Load::Pending;
     });
     runtime.frame(0.0);
@@ -1078,6 +1083,7 @@ fn loading_list_areas_render_shape_accurate_shimmering_skeletons_with_reduced_mo
 
     runtime.update(|state, _| {
         state.navigate(crate::app::Page::Brain);
+        state.fixture_show_actor_search();
         state.brain.results = Load::Loading;
     });
     runtime.frame(2.0 / 60.0);

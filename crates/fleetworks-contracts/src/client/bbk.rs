@@ -1,8 +1,7 @@
-//! Installed apps and BBK operations on the Embedded companion.
+//! BBK operations on the Embedded companion.
 
 use super::Client;
 use super::ClientError;
-use crate::bbk::AppsStatus;
 use crate::bbk::AutopilotProgress;
 use crate::bbk::AutopilotProgressQuery;
 use crate::bbk::AutopilotRequest;
@@ -18,7 +17,6 @@ use crate::bbk::SessionQuery;
 use crate::bbk::SessionView;
 use crate::bbk::SessionsPage;
 use crate::bbk::SessionsQuery;
-use crate::bbk::APPS_PATH;
 use crate::bbk::BBK_AUTOPILOT_PATH;
 use crate::bbk::BBK_AUTOPILOT_PROGRESS_PATH;
 use crate::bbk::BBK_CANDIDATES_PATH;
@@ -37,12 +35,6 @@ impl Client {
             .as_ref()
             .map(|_| ())
             .ok_or(ClientError::InvalidRequest)
-    }
-
-    /// Installed apps and the health of their services.
-    pub async fn apps(&self) -> Result<AppsStatus, ClientError> {
-        self.require_bbk_registration()?;
-        self.get(APPS_PATH).await
     }
 
     /// Start a BBK game from two locked rosters.

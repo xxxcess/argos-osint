@@ -10,6 +10,8 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncSeekExt;
 use url::Url;
 
+use crate::apps::AppsStatus;
+use crate::apps::APPS_PATH;
 use crate::ipc::IpcOperation;
 use crate::ipc::LocalIpcClient;
 use crate::ipc::ShutdownAck;
@@ -24,8 +26,10 @@ pub use log_transfer::LogExportPage;
 mod configuration_transfer;
 pub use configuration_transfer::ConfigurationTransferReceipt;
 
+mod analysis;
 mod bbk;
 mod inbox_qa;
+mod resource_admission;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_QUERY_BYTES: usize = 8 * 1024;
@@ -350,6 +354,14 @@ impl Client {
         Ok(client)
     }
 
+    /// Installed apps and the health of their services.
+    pub async fn apps(&self) -> Result<AppsStatus, ClientError> {
+        if self.registered_context.is_none() {
+            return Err(ClientError::InvalidRequest);
+        }
+        self.get(APPS_PATH).await
+    }
+
     /// Read readiness and verify the reported API version.
     pub async fn ready(&self) -> Result<Ready, ClientError> {
         let ready: Ready = self.get(READY_PATH).await?;
@@ -538,45 +550,8 @@ impl Client {
                     registration: self.registered_context.clone(),
                     upload_id: Some(upload_id.clone()),
                 };
-                let mut offset = 0_u64;
-                let mut finished = false;
-                while !finished {
-                    let mut chunks = Vec::with_capacity(crate::ipc::IPC_UPLOAD_WINDOW);
-                    for _ in 0..crate::ipc::IPC_UPLOAD_WINDOW {
-                        let mut data = vec![0; crate::ipc::MAX_IPC_CHUNK_BYTES];
-                        let length = file
-                            .read(&mut data)
-                            .await
-                            .map_err(|_| ClientError::Transport)?;
-                        if length == 0 {
-                            if offset != size {
-                                return Err(ClientError::InvalidRequest);
-                            }
-                            finished = true;
-                            break;
-                        }
-                        data.truncate(length);
-                        let next_offset = offset
-                            .checked_add(length as u64)
-                            .ok_or(ClientError::RequestTooLarge)?;
-                        if next_offset > size {
-                            return Err(ClientError::InvalidRequest);
-                        }
-                        chunks.push((
-                            IpcOperation::DatasetUploadChunk {
-                                upload_id: upload_id.clone(),
-                                offset,
-                                data,
-                            },
-                            next_offset,
-                        ));
-                        offset = next_offset;
-                    }
-                    if !chunks.is_empty() {
-                        ipc.upload_window(self.registered_context.clone(), chunks)
-                            .await?;
-                    }
-                }
+                self.upload_file_chunks(ipc, &upload_id, &mut file, size)
+                    .await?;
                 let uploaded = ipc
                     .request_json(
                         self.registered_context.clone(),
@@ -599,6 +574,55 @@ impl Client {
             return Err(ClientError::InvalidResponse);
         }
         Ok(response)
+    }
+
+    async fn upload_file_chunks(
+        &self,
+        ipc: &LocalIpcClient,
+        upload_id: &str,
+        file: &mut tokio::fs::File,
+        size: u64,
+    ) -> Result<(), ClientError> {
+        let mut offset = 0_u64;
+        let mut finished = false;
+        while !finished {
+            let mut chunks = Vec::with_capacity(crate::ipc::IPC_UPLOAD_WINDOW);
+            for _ in 0..crate::ipc::IPC_UPLOAD_WINDOW {
+                let mut data = vec![0; crate::ipc::MAX_IPC_CHUNK_BYTES];
+                let length = file
+                    .read(&mut data)
+                    .await
+                    .map_err(|_| ClientError::Transport)?;
+                if length == 0 {
+                    if offset != size {
+                        return Err(ClientError::InvalidRequest);
+                    }
+                    finished = true;
+                    break;
+                }
+                data.truncate(length);
+                let next_offset = offset
+                    .checked_add(length as u64)
+                    .ok_or(ClientError::RequestTooLarge)?;
+                if next_offset > size {
+                    return Err(ClientError::InvalidRequest);
+                }
+                chunks.push((
+                    IpcOperation::DatasetUploadChunk {
+                        upload_id: upload_id.to_owned(),
+                        offset,
+                        data,
+                    },
+                    next_offset,
+                ));
+                offset = next_offset;
+            }
+            if !chunks.is_empty() {
+                ipc.upload_window(self.registered_context.clone(), chunks)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T, ClientError> {

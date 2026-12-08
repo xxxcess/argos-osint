@@ -148,7 +148,8 @@ impl InteractiveAdmission {
             .map(|(token, revision)| (token.as_str(), *revision))
     }
 
-    pub(crate) async fn record_in(
+    /// Commit the trusted association and recheck registration in the caller's job transaction.
+    pub async fn record_in(
         &self,
         tx: &Tx,
         job_id: &str,

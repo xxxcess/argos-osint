@@ -11,19 +11,49 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
+use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::embedded_resources::read_preferences;
 use fleetworks_contracts::embedded_resources::EmbeddedResourcePreferences;
 use fleetworks_contracts::embedded_resources::ResourcePreset;
 use fleetworks_contracts::embedded_resources::FILE_NAME;
+use fleetworks_contracts::resource_admission::ResourceSettingsStatus;
+use fleetworks_contracts::resource_admission::ResourceVector;
+use fleetworks_contracts::Client;
 use fleetworks_workstation::native::NativeContainer;
 use fleetworks_workstation::native::LOCAL_BACKEND_DIR;
+use rune::Tx;
 
 use crate::app::Load;
 use crate::app::State;
 use crate::connection::GatewayEffects;
+use crate::connection::RequestTask;
 use crate::workstation_settings::SettingsSection;
+
+const STATUS_INTERVAL: f64 = 2.0;
+
+pub(crate) fn resource_amounts(vector: ResourceVector) -> String {
+    fn bytes(value: u64) -> String {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        match value {
+            0 => "0 B".into(),
+            1..MIB => format!("{value} B"),
+            MIB..GIB => format!("{:.0} MiB", value as f64 / MIB as f64),
+            _ => format!("{:.1} GiB", value as f64 / GIB as f64),
+        }
+    }
+
+    format!(
+        "{:.2} CPU cores · {} memory · {} disk",
+        vector.cpu_millicores as f64 / 1_000.0,
+        bytes(vector.memory_bytes),
+        bytes(vector.disk_bytes),
+    )
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Resource {
@@ -104,12 +134,26 @@ enum Operation {
     Save(Resource, ResourcePreset),
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct LiveBinding {
+    location: Location,
+    epoch: u64,
+    origin_revision: u64,
+    registration: RegisteredContext,
+}
+
 pub(crate) struct ResourceSettings {
     pub(crate) preferences: Load<EmbeddedResourcePreferences>,
     pub(crate) saving: bool,
     pub(crate) save_failed: bool,
     location: Option<Location>,
     revision: u64,
+    live_binding: Option<LiveBinding>,
+    live_status: Option<ResourceSettingsStatus>,
+    live_status_failed: bool,
+    live_request: Option<RequestTask>,
+    live_revision: u64,
+    next_status_at: f64,
 }
 
 impl Default for ResourceSettings {
@@ -120,6 +164,12 @@ impl Default for ResourceSettings {
             save_failed: false,
             location: None,
             revision: 0,
+            live_binding: None,
+            live_status: None,
+            live_status_failed: false,
+            live_request: None,
+            live_revision: 0,
+            next_status_at: 0.0,
         }
     }
 }
@@ -145,7 +195,93 @@ impl State {
         })
     }
 
-    pub(crate) fn poll_resource_settings(&mut self) -> bool {
+    pub(crate) fn can_read_live_resource_settings(&self) -> bool {
+        self.is_local_backend()
+            && self.connected()
+            && self
+                .client
+                .as_ref()
+                .is_some_and(Client::supports_resource_admission)
+    }
+
+    fn live_resource_binding(&self) -> Option<LiveBinding> {
+        if !self.can_read_live_resource_settings()
+            || !self.permission(Permission::ReadWorkstationActivity)
+        {
+            return None;
+        }
+        Some(LiveBinding {
+            location: self.selected_resource_location()?,
+            epoch: self.connection.epoch,
+            origin_revision: self.origin_revision,
+            registration: self.registration.context.clone()?,
+        })
+    }
+
+    pub(crate) fn live_resource_status(&self) -> Option<&ResourceSettingsStatus> {
+        if self.fixture {
+            return self.resource_settings.live_status.as_ref();
+        }
+        self.live_resource_binding()
+            .as_ref()
+            .filter(|binding| Some(*binding) == self.resource_settings.live_binding.as_ref())?;
+        self.resource_settings.live_status.as_ref()
+    }
+
+    /// Show a live shrink in the synthetic native review session.
+    #[doc(hidden)]
+    pub fn fixture_show_applying_resource_settings(&mut self) {
+        use fleetworks_contracts::resource_admission::CapacityObservation;
+        use fleetworks_contracts::resource_admission::CapacitySnapshot;
+
+        if !self.fixture {
+            return;
+        }
+        self.fixture_show_resource_settings();
+        let desired = EmbeddedResourcePreferences::default();
+        let effective = EmbeddedResourcePreferences {
+            memory: ResourcePreset::Eighty,
+            ..desired
+        };
+        let observation = CapacityObservation {
+            logical_cpu_count: 8,
+            available_memory_bytes: 4 * 1024 * 1024 * 1024,
+            available_disk_bytes: 32 * 1024 * 1024 * 1024,
+            memory_measured: true,
+            disk_measured: true,
+            ..Default::default()
+        };
+        let snapshot = |generation, preferences| {
+            CapacitySnapshot::new(
+                "synthetic-host".into(),
+                generation,
+                observation,
+                preferences,
+            )
+        };
+        self.resource_settings.preferences = Load::Ready(desired);
+        self.resource_settings.live_status = Some(ResourceSettingsStatus::new(
+            desired,
+            snapshot(2, desired),
+            effective,
+            snapshot(1, effective),
+            ResourceVector {
+                cpu_millicores: 1_000,
+                memory_bytes: 2 * 1024 * 1024 * 1024,
+                disk_bytes: 1024 * 1024 * 1024,
+            },
+            true,
+        ));
+    }
+
+    pub(crate) fn live_resource_status_failed(&self) -> bool {
+        self.resource_settings.live_status_failed
+            && self.live_resource_binding().is_some_and(|binding| {
+                Some(&binding) == self.resource_settings.live_binding.as_ref()
+            })
+    }
+
+    pub(crate) fn poll_resource_settings(&mut self, now: f64, tx: &mut Tx) -> bool {
         if self.fixture
             || !self.settings_open
             || self.settings_section != SettingsSection::Resources
@@ -155,11 +291,32 @@ impl State {
         let Some(location) = self.selected_resource_location() else {
             return false;
         };
-        if self.resource_settings.location.as_ref() == Some(&location) {
-            return false;
+        let mut changed = false;
+        if self.resource_settings.location.as_ref() != Some(&location) {
+            self.read_resource_settings();
+            changed = true;
         }
-        self.read_resource_settings();
-        true
+        let binding = self.live_resource_binding();
+        if self.resource_settings.live_binding != binding {
+            let settings = &mut self.resource_settings;
+            settings.live_binding = binding.clone();
+            settings.live_status = None;
+            settings.live_status_failed = false;
+            settings.live_request = None;
+            settings.next_status_at = 0.0;
+            changed = true;
+        }
+        if binding.is_some() {
+            if now >= self.resource_settings.next_status_at
+                && self.resource_settings.live_request.is_none()
+            {
+                self.request_resource_status(false);
+            }
+            tx.wake_after(Duration::from_secs_f64(
+                (self.resource_settings.next_status_at - now).max(0.25),
+            ));
+        }
+        changed
     }
 
     pub(crate) fn read_resource_settings(&mut self) {
@@ -202,11 +359,12 @@ impl State {
             return;
         };
         let settings = &mut self.resource_settings;
+        let switched = settings.location.as_ref() != Some(&location);
         settings.location = Some(location.clone());
         settings.revision = settings.revision.wrapping_add(1);
         settings.save_failed = false;
         settings.saving = matches!(operation, Operation::Save(..));
-        if !settings.saving {
+        if !settings.saving && (switched || !matches!(settings.preferences, Load::Ready(_))) {
             settings.preferences = Load::Loading;
         }
         let revision = settings.revision;
@@ -240,16 +398,102 @@ impl State {
             return;
         }
         let settings = &mut self.resource_settings;
+        let saved = settings.saving && result.is_ok();
         match result {
             Ok(preferences) => settings.preferences = Load::Ready(preferences),
             Err(()) if settings.saving => settings.save_failed = true,
             Err(()) => settings.preferences = Load::Failed("Could not load limits.".into()),
         }
         settings.saving = false;
+        if saved {
+            self.request_resource_status(true);
+        }
+    }
+
+    fn request_resource_status(&mut self, notify: bool) {
+        let Some(binding) = self.live_resource_binding() else {
+            return;
+        };
+        let notify = notify && self.permission(Permission::ManageConfiguration);
+        let settings = &mut self.resource_settings;
+        if settings.live_binding.as_ref() != Some(&binding) {
+            settings.live_status = None;
+            settings.live_status_failed = false;
+        }
+        settings.live_request = None;
+        settings.live_binding = Some(binding.clone());
+        settings.next_status_at = self.clock + STATUS_INTERVAL;
+        settings.live_revision = settings.live_revision.wrapping_add(1);
+        let revision = settings.live_revision;
+        let client = self
+            .client
+            .as_ref()
+            .and_then(|client| client.with_registered_context(&binding.registration).ok());
+        settings.live_request =
+            self.services
+                .as_ref()
+                .zip(client)
+                .and_then(|(services, client)| {
+                    services.resource_status(client, binding.clone(), revision, notify)
+                });
+        if settings.live_request.is_none() {
+            self.complete_resource_status(binding, revision, Err(()));
+        }
+    }
+
+    fn complete_resource_status(
+        &mut self,
+        binding: LiveBinding,
+        revision: u64,
+        result: Result<ResourceSettingsStatus, ()>,
+    ) {
+        if self.resource_settings.live_revision != revision
+            || self.live_resource_binding().as_ref() != Some(&binding)
+        {
+            return;
+        }
+        let settings = &mut self.resource_settings;
+        settings.live_request = None;
+        settings.live_status_failed = result.is_err();
+        if let Ok(status) = result {
+            let read_saved = !settings.saving
+                && status.preferences_available
+                && settings
+                    .displayed(false)
+                    .is_some_and(|saved| saved != status.desired)
+                && settings
+                    .live_status
+                    .as_ref()
+                    .is_none_or(|old| old.desired != status.desired);
+            settings.live_status = Some(status);
+            if read_saved {
+                self.read_resource_settings();
+            }
+        }
     }
 }
 
 impl GatewayEffects {
+    fn resource_status(
+        &self,
+        client: Client,
+        binding: LiveBinding,
+        revision: u64,
+        notify: bool,
+    ) -> Option<RequestTask> {
+        let ui = self.ui.get()?.clone();
+        let task = self.runtime.spawn(async move {
+            let result = if notify {
+                client.refresh_resource_settings().await
+            } else {
+                client.resource_settings_status().await
+            }
+            .map_err(|_| ());
+            ui.update(move |state, _| state.complete_resource_status(binding, revision, result));
+        });
+        Some(RequestTask(task.abort_handle()))
+    }
+
     fn resource_preferences(
         &self,
         container: Option<Arc<NativeContainer>>,

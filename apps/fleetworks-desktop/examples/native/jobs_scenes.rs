@@ -290,6 +290,7 @@ pub fn reply(state: &mut State, intent: &Intent) -> bool {
                 activity_actions_available: job.activity_actions_available,
                 job,
                 stages: Vec::new(),
+                resources: Default::default(),
                 maintenance_result: None,
             }),
             None => Load::Failed("This synthetic job is outside the fixture response.".into()),

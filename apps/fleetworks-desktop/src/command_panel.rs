@@ -631,6 +631,7 @@ mod tests {
             let stable_shell = runtime.presented("app-shell").expect("connected shell");
             runtime.update(|state, tx| {
                 state.navigate_destination(Page::Brain, tx);
+                state.fixture_show_actor_search();
                 state.brain.results =
                     crate::app::Load::Ready(crate::tests::brain_search_response_fixture());
             });

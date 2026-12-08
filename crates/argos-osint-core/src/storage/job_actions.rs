@@ -225,6 +225,8 @@ const ACTIVE_ACTOR_INDEX_CHILD: &str = "parent=root AND kind='maintenance'
 
 fn head_query() -> String {
     let eligible = super::jobs_view::ELIGIBLE;
+    let profile_operation = super::analysis::PROFILE_OPERATION;
+    let analysis_pool = super::analysis::POOL;
     format!(
         "SELECT record::id(id) AS job_id,kind,operation,state,(parent=NONE) AS is_root,cancel_requested,stopped,
      (({EXCLUSIVE_ORIGIN})
@@ -261,7 +263,10 @@ fn head_query() -> String {
      (SELECT VALUE pool FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_pool,
      (SELECT VALUE operation FROM task WHERE job=$parent.id LIMIT 1)[0] ?? '' AS task_operation,
      (SELECT VALUE attempts FROM task WHERE job=$parent.id LIMIT 1)[0] ?? -1 AS attempts,
-     (SELECT VALUE enabled FROM job_dispatch_pool WHERE id=type::record('job_dispatch_pool', IF $parent.operation='manual_tool' {{'manual_tools'}} ELSE {{$parent.operation}}) LIMIT 1)[0] ?? false AS retry_enabled,
+     (SELECT VALUE enabled FROM job_dispatch_pool WHERE id=type::record('job_dispatch_pool',
+       IF $parent.operation='manual_tool' {{'manual_tools'}}
+       ELSE IF $parent.operation='{profile_operation}' {{'{analysis_pool}'}}
+       ELSE {{$parent.operation}}) LIMIT 1)[0] ?? false AS retry_enabled,
      (type::record('job_retirement',record::id(id)).reason ?? '')=$pending AS delete_pending,
      (SELECT VALUE registration_id FROM job_action WHERE job_id=record::id($parent.id)
        AND action='delete' AND delete_plan_json!=NONE LIMIT 1)[0] AS pending_registration_id,
@@ -297,6 +302,7 @@ fn pool_for_operation(operation: &str) -> Option<&'static str> {
         "classifier_train" => Some("classifier_train"),
         "actor_reindex" => Some("actor_reindex"),
         "manual_tool" => Some("manual_tools"),
+        super::analysis::POOL | super::analysis::PROFILE_OPERATION => Some(super::analysis::POOL),
         _ => None,
     }
 }
@@ -320,7 +326,11 @@ fn available(head: &Head, registration_id: &str) -> ActionAvailability {
         && !head.children
         && head.state == "queued"
         && head.task_state == "queued"
-        && head.attempts == 0;
+        && (head.attempts == 0
+            || matches!(
+                head.operation.as_str(),
+                super::analysis::POOL | super::analysis::PROFILE_OPERATION
+            ));
     let can_cancel = queued_cancel || checkpoint_cancel.is_some();
     let can_resume =
         matches!(checkpoint_cancel, Some(SeedCancelSource::Paused)) && head.retry_enabled;
@@ -803,7 +813,11 @@ pub async fn perform(
                             .bind(("now", at.clone())),
                         )
                         .await?;
-                        "Cancelled before first execution"
+                        if head.attempts == 0 {
+                            "Cancelled before first execution"
+                        } else {
+                            "Cancelled before next attempt"
+                        }
                     };
                     ("cancelled", message.to_owned(), 1)
                 }

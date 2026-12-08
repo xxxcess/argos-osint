@@ -149,6 +149,14 @@ mod native {
         state.page = Page::Workspaces;
     }
 
+    fn analysis_scene(state: &mut State, scene: &str) {
+        readiness_scenes::embedded_status_checks(state);
+        assert!(
+            state.seed_analysis_fixture(scene),
+            "known analysis fixture {scene}"
+        );
+    }
+
     fn registered(state: &mut State) {
         workspaces_ready(state);
         let interface = NativeInterface {
@@ -343,6 +351,7 @@ mod native {
         state.backend.selected_job = Some(job.id.clone());
         state.backend.detail = Load::Ready(JobDetail {
             job,
+            resources: Default::default(),
             maintenance_result: None,
             stages: Vec::new(),
             private_details_available: true,
@@ -413,7 +422,7 @@ mod native {
 
     fn brain_ready(state: &mut State) {
         connected(state);
-        state.page = Page::Brain;
+        state.fixture_show_actor_search();
         state.brain.query = TextEdit::new("Harbor");
         let mut index = IndexStatus::unknown("2026-01-01T00:00:00Z".into());
         index.state = IndexState::Ready;
@@ -1213,6 +1222,108 @@ mod native {
         rune::run(AppSpec {
             init,
             scenes: &[
+                ("analysis-data-collections", |state| {
+                    analysis_scene(state, "data-collections")
+                }),
+                ("analysis-data-filtered", |state| {
+                    analysis_scene(state, "data-filtered")
+                }),
+                ("analysis-data-opaque", |state| {
+                    review_appearance(
+                        state,
+                        |state| analysis_scene(state, "data-collections"),
+                        ReviewAppearance::Matte,
+                    )
+                }),
+                ("analysis-data-reduced-motion", |state| {
+                    review_appearance(
+                        state,
+                        |state| analysis_scene(state, "data-collections"),
+                        ReviewAppearance::ReducedMotion,
+                    )
+                }),
+                ("analysis-import", |state| analysis_scene(state, "import")),
+                ("analysis-profiling", |state| {
+                    analysis_scene(state, "profiling")
+                }),
+                ("analysis-profile", |state| analysis_scene(state, "profile")),
+                ("analysis-build-confirmation", |state| {
+                    analysis_scene(state, "build-confirmation")
+                }),
+                ("analysis-build-edited", |state| {
+                    analysis_scene(state, "build-edited")
+                }),
+                ("analysis-build-invalid", |state| {
+                    analysis_scene(state, "build-invalid")
+                }),
+                ("analysis-build-submitting", |state| {
+                    analysis_scene(state, "build-submitting")
+                }),
+                ("analysis-build-waiting", |state| {
+                    analysis_scene(state, "build-waiting")
+                }),
+                ("analysis-build-running", |state| {
+                    analysis_scene(state, "build-running")
+                }),
+                ("analysis-build-failed", |state| {
+                    analysis_scene(state, "build-failed")
+                }),
+                ("analysis-build-ready", |state| {
+                    analysis_scene(state, "build-ready")
+                }),
+                ("analysis-product-modal", |state| {
+                    analysis_scene(state, "product-modal")
+                }),
+                ("analysis-product-evidence", |state| {
+                    analysis_scene(state, "product-evidence")
+                }),
+                ("analysis-product-graph", |state| {
+                    analysis_scene(state, "product-graph")
+                }),
+                ("analysis-product-change", |state| {
+                    analysis_scene(state, "product-change")
+                }),
+                ("analysis-apps", |state| analysis_scene(state, "apps")),
+                ("analysis-spectrum", |state| {
+                    analysis_scene(state, "spectrum")
+                }),
+                ("analysis-sentinel", |state| {
+                    analysis_scene(state, "sentinel")
+                }),
+                ("analysis-resolve", |state| analysis_scene(state, "resolve")),
+                ("analysis-nexus", |state| analysis_scene(state, "nexus")),
+                ("analysis-ensemble", |state| {
+                    analysis_scene(state, "ensemble")
+                }),
+                ("analysis-pulse", |state| analysis_scene(state, "pulse")),
+                ("analysis-oracle", |state| analysis_scene(state, "oracle")),
+                ("analysis-stage-blocked", |state| {
+                    analysis_scene(state, "stage-blocked")
+                }),
+                ("analysis-inline-evidence", |state| {
+                    analysis_scene(state, "inline-evidence")
+                }),
+                ("analysis-jobs-running", |state| {
+                    analysis_scene(state, "jobs-running")
+                }),
+                ("analysis-jobs-failed", |state| {
+                    analysis_scene(state, "jobs-failed")
+                }),
+                ("analysis-jobs-resource-wait", |state| {
+                    analysis_scene(state, "jobs-resource-wait")
+                }),
+                ("analysis-published", |state| {
+                    analysis_scene(state, "published")
+                }),
+                ("analysis-workstation-status", |state| {
+                    analysis_scene(state, "workstation-status")
+                }),
+                ("analysis-workstation-resource-wait", |state| {
+                    analysis_scene(state, "workstation-resource-wait")
+                }),
+                ("analysis-assistant-off", |state| {
+                    analysis_scene(state, "assistant-off")
+                }),
                 ("bbk-workstation-apps", bbk_scenes::workstation_apps),
                 ("bbk-apps", bbk_scenes::apps_tab),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),
@@ -1539,6 +1650,10 @@ mod native {
                 ("workstation-resources", |state| {
                     registered(state);
                     state.fixture_show_resource_settings();
+                }),
+                ("workstation-resources-applying", |state| {
+                    registered(state);
+                    state.fixture_show_applying_resource_settings();
                 }),
                 ("workstation-settings-assistant", |state| {
                     assistant_settings(state, QaPhase::Ready);

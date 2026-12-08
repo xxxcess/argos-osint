@@ -7,24 +7,29 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use anyhow::Result;
 use argos_osint_api::datasets::DatasetStore;
 use argos_osint_core::events::Severity;
 use argos_osint_core::osint::manual;
 use argos_osint_core::osint::manual::DurableToolOutcome;
+use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::classifier_activation;
 use argos_osint_core::storage::job_dispatch;
+use argos_osint_core::storage::job_dispatch::AdmissionReadiness;
 use argos_osint_core::storage::job_dispatch::DeliveryClaim;
 use argos_osint_core::storage::job_dispatch::DeliveryFinish;
 use argos_osint_core::storage::job_dispatch::DeliveryOutcome;
 use argos_osint_core::storage::job_dispatch::Envelope;
 use argos_osint_core::storage::job_dispatch::PressureStreak;
+use argos_osint_core::storage::job_resources::{Allocator, Demand, DiskSpace, Grant, WorkId};
 use argos_osint_core::storage::jobs;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use chrono::Utc;
 use fleetworks_contracts::readiness::MaintenanceOperation;
+use fleetworks_contracts::resource_admission::{ResourceVector, ResourceWait};
 use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::mpsc;
@@ -107,6 +112,8 @@ fn pressure_retry(
     PressureRetry::After { delay_secs, streak }
 }
 
+#[path = "analysis_job.rs"]
+mod analysis_job;
 #[path = "native_pool.rs"]
 mod lanes;
 #[path = "actor_reindex_job.rs"]
@@ -184,12 +191,11 @@ pub(crate) async fn run_with_config(
         relinquish_on_shutdown,
     } = config;
     let reindex = index.is_some();
-    let pools: Vec<&'static str> = lanes::Lane::ALL
-        .into_iter()
-        .filter(|lane| reindex || *lane != lanes::Lane::Reindex)
-        .filter(|lane| !matches!(lane, lanes::Lane::Train | lanes::Lane::Activate))
-        .map(lanes::Lane::pool)
-        .collect();
+    // This configuration flag already selects the Embedded runtime and its
+    // checkpoint-preserving shutdown behavior. Distributed receives no analysis lane.
+    let (routes, receivers) =
+        lanes::bounded_for_capabilities::<Received>(reindex, false, relinquish_on_shutdown);
+    let pools: Vec<_> = receivers.iter().map(|(lane, _)| lane.pool()).collect();
     job_dispatch::configure_pool(repo.db(), setup_jobs::TRAIN_POOL, false).await?;
     classifier_activation::configure_consumer(&repo, false).await?;
     setup_jobs::enable_operation(repo.db(), MaintenanceOperation::TrainClassifier, false).await?;
@@ -202,7 +208,6 @@ pub(crate) async fn run_with_config(
         setup_jobs::enable_operation(repo.db(), MaintenanceOperation::ReindexActors, true).await?;
     }
     let (stop, receive) = watch::channel(false);
-    let (routes, receivers) = lanes::bounded_for_capabilities::<Received>(reindex, false);
     let tools = Arc::new(manual::Tools::default());
     let relinquished = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
@@ -211,6 +216,7 @@ pub(crate) async fn run_with_config(
         index,
         receive.clone(),
         relinquish_on_shutdown,
+        store.resource_allocator().cloned(),
     ));
     let runtime = LaneRuntime {
         repo: repo.clone(),
@@ -267,6 +273,7 @@ async fn index_loop(
     mut index: Option<ActorIndexWorker>,
     mut stop: watch::Receiver<bool>,
     embedded: bool,
+    allocator: Option<Arc<Allocator>>,
 ) -> Result<()> {
     let interval = if embedded {
         // Poll between writer admission windows without changing write pacing.
@@ -282,8 +289,8 @@ async fn index_loop(
             _ = wait_stop(&mut stop) => break,
             _ = tick.tick() => {
                 if let Some(index) = index.as_mut() {
-                    let work = index.tick(&repo);
-                    let result = if embedded {
+                    let work = index.tick(&repo, allocator.as_ref());
+                    let result = if embedded && allocator.is_none() {
                         // Shutdown can leave a prepared batch replayable. The
                         // coordinator releases its fenced lease after this loop.
                         let Some(result) = index_tick_until_stop(&mut stop, work).await else {
@@ -407,67 +414,170 @@ async fn consume_lane(
     mut receiver: mpsc::Receiver<lanes::Routed<Received>>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let LaneRuntime {
-        repo,
-        workspace,
-        store,
-        tools,
-        relinquish_on_shutdown,
-        relinquished,
-    } = runtime;
     let owner = format!(
         "native-{}-{}",
         lane.pool(),
         argos_osint_core::store::new_id()
     );
-    let pools = [lane.pool()];
-    let dispatch = DeliveryLane {
-        owner: &owner,
-        pools: &pools,
-    };
-    loop {
-        let routed = tokio::select! {
+    let mut active = JoinSet::new();
+    let channel_closed = loop {
+        tokio::select! {
             biased;
-            _ = wait_stop(&mut stop) => break,
-            value = receiver.recv() => value,
-        };
-        let Some(routed) = routed else {
-            return Err(anyhow::anyhow!("native lane channel closed"));
-        };
-        let (received, _slots) = routed.into_parts();
-        // Box at the task boundary: seed/train futures retain bounded heap
-        // state rather than increasing the executor's normal thread stack.
-        if Box::pin(handle(
-            &repo,
-            &workspace,
-            &store,
-            &tools,
-            &dispatch,
-            received,
-            &mut stop,
-            relinquish_on_shutdown,
-            &relinquished,
-        ))
-        .await
-        .is_err()
-        {
-            tracing::warn!(
-                code = "native_lane_delivery_retry",
-                pool = lane.pool(),
-                "Durable native delivery will reconcile its database and queue leases"
-            );
+            _ = wait_stop(&mut stop) => break false,
+            ended = active.join_next(), if !active.is_empty() => {
+                report_delivery(lane, ended);
+            }
+            value = receiver.recv() => {
+                let Some(routed) = value else { break true; };
+                let runtime = runtime.clone();
+                let mut stop = stop.clone();
+                let owner = owner.clone();
+                active.spawn(async move {
+                    let (received, _delivery_slot) = routed.into_parts();
+                    // Box the long-lived worker future to keep parser/analysis
+                    // state off the executor's normal thread stack.
+                    Box::pin(handle(
+                        &runtime.repo,
+                        &runtime.workspace,
+                        &runtime.store,
+                        &runtime.tools,
+                        &DeliveryLane { owner: &owner, pools: &[lane.pool()] },
+                        received,
+                        &mut stop,
+                        runtime.relinquish_on_shutdown,
+                        &runtime.relinquished,
+                    ))
+                    .await
+                });
+            }
         }
-        if *stop.borrow() {
-            break;
-        }
-    }
-    // Requeue any buffered unstarted deliveries so shutdown never leaves them invisible.
+    };
     receiver.close();
     while let Ok(routed) = receiver.try_recv() {
-        let (received, _slots) = routed.into_parts();
+        let (received, _delivery_slot) = routed.into_parts();
         let _ = received.settle(Disposition::Requeue).await;
     }
+    // Active jobs observe stop and join their blocking workers before their
+    // capacity is released. Dropping the JoinSet would abort that cleanup.
+    while let Some(ended) = active.join_next().await {
+        report_delivery(lane, Some(ended));
+    }
+    anyhow::ensure!(
+        !channel_closed || *stop.borrow(),
+        "native lane channel closed"
+    );
     Ok(())
+}
+
+fn report_delivery(lane: lanes::Lane, ended: Option<Result<Result<()>, tokio::task::JoinError>>) {
+    if !matches!(ended, Some(Ok(Ok(())))) {
+        tracing::warn!(
+            code = "native_lane_delivery_retry",
+            pool = lane.pool(),
+            "Durable native delivery will reconcile its database and queue leases"
+        );
+    }
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// Admit a queued task before a durable running attempt or working buffers.
+/// Reindex deliveries only observe a separate coordinator; the actual writer's
+/// storage and memory are provisioned with the Embedded search engine.
+async fn reserve_delivery(
+    repo: &Repository,
+    store: &DatasetStore,
+    workspace: &std::path::Path,
+    envelope: &Envelope,
+) -> Result<Result<Option<Arc<Grant>>, Disposition>> {
+    let Some(allocator) = store.resource_allocator().filter(|_| {
+        matches!(
+            envelope.pool.as_str(),
+            setup_jobs::SEED_POOL | analysis::POOL
+        )
+    }) else {
+        return Ok(Ok(None));
+    };
+    let now = Utc::now();
+    let candidate = match job_dispatch::admission_readiness(repo.db(), envelope, now).await? {
+        AdmissionReadiness::Ready(candidate) => candidate,
+        AdmissionReadiness::Stale => {
+            allocator.forget(&envelope.task_id);
+            return Ok(Err(Disposition::Ack));
+        }
+        AdmissionReadiness::Deferred { waiting_for_parent } => {
+            allocator.forget(&envelope.task_id);
+            if waiting_for_parent {
+                job_dispatch::record_admission_wait(
+                    repo.db(),
+                    envelope,
+                    ResourceWait::ParentInput,
+                    now,
+                )
+                .await?;
+            }
+            return Ok(Err(Disposition::Requeue));
+        }
+    };
+    let seed = envelope.pool == setup_jobs::SEED_POOL;
+    let demand = if seed {
+        if setup_jobs::seed_source_owned_elsewhere(repo, &envelope.job_id, now).await? {
+            allocator.forget(&envelope.task_id);
+            job_dispatch::record_admission_wait(repo.db(), envelope, ResourceWait::Source, now)
+                .await?;
+            return Ok(Err(Disposition::Requeue));
+        }
+        crate::setup_jobs::seed_resource_demand(repo, &envelope.job_id, &candidate.input_hash)
+            .await?
+    } else if candidate.operation == analysis::PROFILE_OPERATION {
+        ResourceVector {
+            cpu_millicores: 250,
+            memory_bytes: 64 * MIB,
+            disk_bytes: 16 * MIB,
+        }
+    } else {
+        // The 16 MiB retained input window, one page, reducers, bounded graph
+        // or CPU model scratch and serialized stage receipts all fit here.
+        ResourceVector {
+            cpu_millicores: 300,
+            memory_bytes: 128 * MIB,
+            disk_bytes: 32 * MIB,
+        }
+    };
+    let identity = WorkId {
+        root: candidate.root_id,
+        job: envelope.job_id.clone(),
+        task: envelope.task_id.clone(),
+        depth: candidate.depth,
+    };
+    let free = tokio::task::spawn_blocking({
+        let workspace = workspace.to_path_buf();
+        move || argos_osint_core::hardware::filesystem_available_bytes(&workspace)
+    })
+    .await?;
+    let preferred = ResourceVector {
+        cpu_millicores: 1_000,
+        ..demand
+    };
+    let mut demand = Demand::new(demand, preferred);
+    if seed {
+        demand = demand.with_seed_drain(ResourceVector {
+            cpu_millicores: 100,
+            memory_bytes: 8 * MIB,
+            disk_bytes: 16 * MIB,
+        });
+    }
+    let wait = match allocator.reserve_observed(
+        identity,
+        demand,
+        Instant::now(),
+        DiskSpace::Measured(free),
+    ) {
+        Ok(grant) => return Ok(Ok(Some(Arc::new(grant)))),
+        Err(wait) => wait,
+    };
+    job_dispatch::record_admission_wait(repo.db(), envelope, wait, now).await?;
+    Ok(Err(Disposition::Requeue))
 }
 
 struct DeliveryLane<'a> {
@@ -477,7 +587,9 @@ struct DeliveryLane<'a> {
 
 enum WorkerOutcome {
     Complete { result_ref: String },
+    AnalysisCommitted,
     Failed { reason: &'static str },
+    RetryAnalysisStorage,
     RetrySeedPressure { reason: &'static str },
     Relinquish { reason: &'static str },
     Stale,
@@ -499,6 +611,17 @@ async fn handle(
         Ok(envelope) if lane.pools.contains(&envelope.pool.as_str()) => envelope,
         _ => {
             received.settle(Disposition::DeadLetter).await?;
+            return Ok(());
+        }
+    };
+    if *stop.borrow() {
+        received.settle(Disposition::Requeue).await?;
+        return Ok(());
+    }
+    let grant = match reserve_delivery(repo, store, workspace, &envelope).await? {
+        Ok(grant) => grant,
+        Err(disposition) => {
+            received.settle(disposition).await?;
             return Ok(());
         }
     };
@@ -542,6 +665,7 @@ async fn handle(
         },
     };
     let embedded_seed = relinquish_on_shutdown && lease.task.pool == setup_jobs::SEED_POOL;
+    let analysis_delivery = lease.task.pool == analysis::POOL;
     let already_stopping = *stop.borrow();
     let previous_pressure = if embedded_seed && !already_stopping && lease.task.attempts > 1 {
         let now = Utc::now();
@@ -574,6 +698,11 @@ async fn handle(
                     .await
             } else if lease.task.pool == setup_jobs::REINDEX_POOL {
                 reindex_job::execute(repo, &lease.task, &cancel).await
+            } else if analysis_delivery && lease.task.operation == analysis::PROFILE_OPERATION {
+                analysis::execute_profile_with_resources(repo, &lease, &cancel, grant.as_deref())
+                    .await
+            } else if analysis_delivery {
+                analysis_job::execute(repo, &lease, &cancel, grant.as_ref()).await
             } else {
                 match crate::setup_jobs::execute(
                     repo,
@@ -581,8 +710,11 @@ async fn handle(
                     store,
                     &lease.task,
                     cancel.clone(),
-                    relinquish_on_shutdown,
-                    previous_pressure.map(|streak| streak.since_ms),
+                    crate::setup_jobs::ExecutionAdmission {
+                        embedded: relinquish_on_shutdown,
+                        previous_pressure_since_ms: previous_pressure.map(|streak| streak.since_ms),
+                        grant: grant.as_ref(),
+                    },
                 )
                 .await?
                 {
@@ -612,9 +744,12 @@ async fn handle(
                 biased;
                 _ = wait_stop(stop) => {
                     argos_osint_core::cancellation::cancel_with_notify(&cancel);
-                    // Retain the operation until its cancellation is observed; a
-                    // detached trainer/seed must not outlive its claimed lease.
-                    let _ = operation.await;
+                    // Retain bulk work until cancellation is observed so it
+                    // cannot outlive the delivery's lease.
+                    let result = operation.await;
+                    if analysis_delivery && matches!(result, Ok(DurableToolOutcome::Complete { .. })) {
+                        break WorkerOutcome::AnalysisCommitted;
+                    }
                     break shutdown_outcome();
                 }
                 _ = heartbeat.tick() => {
@@ -628,18 +763,25 @@ async fn handle(
                         last_renewed = tokio::time::Instant::now();
                     } else if lost || last_renewed.elapsed() >= max_renew_gap {
                         argos_osint_core::cancellation::cancel_with_notify(&cancel);
-                        let _ = operation.await;
+                        let result = operation.await;
+                        if analysis_delivery && matches!(result, Ok(DurableToolOutcome::Complete { .. })) {
+                            break WorkerOutcome::AnalysisCommitted;
+                        }
                         break WorkerOutcome::Stale;
                     }
                 }
                 result = &mut operation => {
                     let durable = match result {
                         Ok(outcome) => outcome,
+                        Err(_) if analysis_delivery => break WorkerOutcome::RetryAnalysisStorage,
                         Err(error) => DurableToolOutcome::Failed {
                             reason: crate::setup_jobs::safe_failure_reason(&error),
                         },
                     };
                     break match durable {
+                        DurableToolOutcome::Complete { .. } if analysis_delivery => {
+                            WorkerOutcome::AnalysisCommitted
+                        }
                         DurableToolOutcome::Complete { result_ref } => {
                             WorkerOutcome::Complete { result_ref }
                         }
@@ -648,7 +790,7 @@ async fn handle(
                                 && (*stop.borrow()
                                     || matches!(
                                         reason,
-                                        "setup_interrupted" | "actor_reindex_interrupted"
+                                        "setup_interrupted" | "actor_reindex_interrupted" | "analysis_interrupted"
                                     )) =>
                         {
                             shutdown_outcome()
@@ -668,6 +810,36 @@ async fn handle(
         }
     };
     let finish = match &outcome {
+        // The final analysis receipt, findings and Jobs terminal state commit
+        // together. No second close of the same lease is required.
+        WorkerOutcome::AnalysisCommitted => DeliveryFinish::Completed,
+        WorkerOutcome::RetryAnalysisStorage => {
+            let finish = job_dispatch::finish_delivery(
+                repo.db(),
+                &lease,
+                DeliveryOutcome::Retry {
+                    reason: "analysis_storage_unavailable",
+                    delay_secs: 5,
+                },
+                Utc::now(),
+            )
+            .await?;
+            if matches!(finish, DeliveryFinish::Requeued | DeliveryFinish::Failed) {
+                crate::setup_jobs::record_job_event(
+                    repo,
+                    &lease.task,
+                    Severity::Warn,
+                    "analysis.storage_unavailable",
+                    if finish == DeliveryFinish::Requeued {
+                        "Analysis storage was unavailable. The job will retry from its saved stages."
+                    } else {
+                        "Analysis storage was unavailable when the job exhausted its retries."
+                    },
+                )
+                .await;
+            }
+            finish
+        }
         WorkerOutcome::Complete { result_ref } => {
             let finish = job_dispatch::finish_delivery(
                 repo.db(),

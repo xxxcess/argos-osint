@@ -2,7 +2,6 @@
 //! There is no broker, CSV indexer, detached writer or application retry layer.
 //! Source progress advances only after the serving reader's matching receipt.
 
-#[cfg(feature = "embedded")]
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -19,6 +18,7 @@ use argos_osint_core::storage::actor_search_outbox;
 use argos_osint_core::storage::actor_search_outbox::Preparation;
 use argos_osint_core::storage::actor_search_outbox::UpstreamHold;
 use argos_osint_core::storage::actor_search_outbox::UPSTREAM_ADMISSION_GRACE;
+use argos_osint_core::storage::job_resources::Allocator;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use chrono::Utc;
@@ -269,7 +269,11 @@ impl ActorIndexWorker {
 
     /// At most one source page, one persisted prepared batch and one HTTP write
     /// in flight. The DB grants no more than two starts per second globally.
-    pub async fn tick(&mut self, repo: &Repository) -> anyhow::Result<TickReport> {
+    pub async fn tick(
+        &mut self,
+        repo: &Repository,
+        allocator: Option<&Arc<Allocator>>,
+    ) -> anyhow::Result<TickReport> {
         let Some(claim) = actor_search_outbox::claim(repo, &self.owner, Utc::now()).await? else {
             return Ok(TickReport::Waiting);
         };
@@ -415,6 +419,20 @@ impl ActorIndexWorker {
         };
         let Preparation::Batch { lease, prepared } = preparation else {
             return Ok(TickReport::Waiting);
+        };
+        let _drain = if let Some(allocator) = allocator {
+            actor_search_outbox::seed_drain_causes(repo, &prepared)
+                .await?
+                .into_iter()
+                .find_map(|cause| {
+                    allocator.borrow_seed_drain(
+                        &cause.root_id,
+                        &cause.seed_job_id,
+                        &cause.index_job_id,
+                    )
+                })
+        } else {
+            None
         };
         let prepare_ms = prepare_started.elapsed().as_millis() as u64;
         let write_started = Instant::now();

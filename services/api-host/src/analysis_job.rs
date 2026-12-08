@@ -199,7 +199,7 @@ fn can_scan(run: &AnalysisRun) -> bool {
     run.mode != RunMode::Full
         && matches!(
             run.lens,
-            Lens::Spectrum | Lens::Sentinel | Lens::Ensemble | Lens::Pulse
+            Lens::Spectrum | Lens::Sentinel | Lens::Ensemble | Lens::Pulse | Lens::ChangeInvestigation
         )
         // Resume an unfinished older staged run using its original method.
         && !run.receipts.iter().any(|receipt| {

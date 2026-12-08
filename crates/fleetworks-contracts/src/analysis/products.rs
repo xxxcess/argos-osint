@@ -60,6 +60,9 @@ impl DatasetProduct {
             Lens::Ensemble => "Group comparison",
             Lens::Pulse => "Trend brief",
             Lens::Oracle => "Outcome assessment",
+            Lens::ChangeInvestigation => "Change investigation",
+            Lens::EntityLinkReview => "Entity link review",
+            Lens::ModelReadiness => "Model readiness",
         };
         Self {
             lens,
@@ -190,17 +193,17 @@ pub fn tentative_products(fields: &[String]) -> Vec<DatasetProduct> {
     );
     let outcome = first_field(fields, &["outcome", "target", "label", "status"]);
     let mut products = Vec::new();
-    if let Some(order_field) = time {
+    if let Some(order_field) = &time {
         let mut trend = DatasetProduct::new(
             Lens::Pulse,
             ProductStatus::Tentative,
             "A header suggests an ordered field.".to_owned(),
         );
-        trend.order_field = Some(order_field);
+        trend.order_field = Some(order_field.clone());
         trend.measure_field.clone_from(&measure);
         products.push(trend);
     }
-    if let (Some(group_field), Some(measure_field)) = (group, measure) {
+    if let (Some(group_field), Some(measure_field)) = (&group, &measure) {
         let mut comparison = DatasetProduct::new(
             Lens::Ensemble,
             ProductStatus::Tentative,
@@ -209,9 +212,22 @@ pub fn tentative_products(fields: &[String]) -> Vec<DatasetProduct> {
         if group_field.eq_ignore_ascii_case("carrier") {
             comparison.title = "Carrier comparison".to_owned();
         }
-        comparison.group_field = Some(group_field);
-        comparison.measure_field = Some(measure_field);
+        comparison.group_field = Some(group_field.clone());
+        comparison.measure_field = Some(measure_field.clone());
         products.push(comparison);
+    }
+    if let (Some(order), Some(group), Some(measure)) = (time, group, measure) {
+        if order != group && group != measure && order != measure {
+            let mut change = DatasetProduct::new(
+                Lens::ChangeInvestigation,
+                ProductStatus::Tentative,
+                "Headers suggest dates, groups, and a numeric measure.".to_owned(),
+            );
+            change.order_field = Some(order);
+            change.group_field = Some(group);
+            change.measure_field = Some(measure);
+            products.push(change);
+        }
     }
     if let Some(field) = identity {
         let mut matching = DatasetProduct::new(
@@ -226,14 +242,26 @@ pub fn tentative_products(fields: &[String]) -> Vec<DatasetProduct> {
             ProductStatus::Tentative,
             "A header suggests a shared identifier.".to_owned(),
         );
-        relationships.fields.push(field);
+        relationships.fields.push(field.clone());
         products.push(relationships);
+        let mut links = DatasetProduct::new(
+            Lens::EntityLinkReview,
+            ProductStatus::Tentative,
+            "A comparable identifier may support a link review.".to_owned(),
+        );
+        links.fields.push(field);
+        products.push(links);
     }
     if outcome.is_some() {
         products.push(DatasetProduct::new(
             Lens::Oracle,
             ProductStatus::Tentative,
             "A header suggests a possible outcome.".to_owned(),
+        ));
+        products.push(DatasetProduct::new(
+            Lens::ModelReadiness,
+            ProductStatus::Tentative,
+            "A possible outcome field can be checked after profiling.".to_owned(),
         ));
     }
     products
@@ -253,14 +281,26 @@ mod tests {
                 .iter()
                 .map(|product| product.lens)
                 .collect::<Vec<_>>(),
-            [Lens::Pulse, Lens::Ensemble, Lens::Oracle],
+            [
+                Lens::Pulse,
+                Lens::Ensemble,
+                Lens::ChangeInvestigation,
+                Lens::Oracle,
+                Lens::ModelReadiness,
+            ],
         );
         assert!(products
             .iter()
             .all(|product| product.status == ProductStatus::Tentative));
         assert_eq!(products[0].order_field.as_deref(), Some("event_time"));
         assert_eq!(products[1].group_field.as_deref(), Some("carrier"));
-        assert!(products[2].measure_field.is_none());
+        assert_eq!(
+            products[2].measure_field.as_deref(),
+            Some("delivery_minutes")
+        );
+        assert!(products[3..]
+            .iter()
+            .all(|product| product.measure_field.is_none()));
         assert!(tentative_products(&["random".into()]).is_empty());
     }
 }

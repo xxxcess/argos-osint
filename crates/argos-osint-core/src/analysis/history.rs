@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 use chrono::DateTime;
 use chrono::NaiveDate;
 use fleetworks_contracts::analysis::AnalysisRow;
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::Verification;
@@ -150,7 +153,7 @@ pub(super) fn sequence(source: &Source<'_>, analyze: bool) -> Result<Vec<Finding
         return Ok(vec![history]);
     }
     let mut findings = vec![history];
-    if let Some(trend) = stream::complete_weekly_trend(source) {
+    if let Some(trend) = stream::window_trend(source) {
         findings.push(trend);
     }
     if measure.is_none() {
@@ -246,6 +249,25 @@ fn forecast(source: &Source<'_>, label: &str, series: &[Observation<'_>]) -> Opt
         .take(EVIDENCE_LIMIT)
         .map(|observation| observation.row.id.clone())
         .collect();
+    let mut marks = Vec::new();
+    for (row, (section, count, (last, mean))) in partitions.into_iter().enumerate() {
+        for (label, value) in [("Last value", last), ("Expanding mean", mean)] {
+            if let Some(mut mark) = ChartMark::numeric(label, value / count as f64) {
+                mark.section = Some(section.to_owned());
+                mark.denominator = Some(count as u64);
+                mark.table_row = Some(row);
+                if row == 1 {
+                    mark.evidence.clone_from(&finding.evidence);
+                }
+                marks.push(mark);
+            }
+        }
+    }
+    finding.chart = Some(ChartData::new(
+        ChartKind::Bars,
+        "MAE (lower is better)",
+        marks,
+    ));
     finding.limitations.push("Each historical forecast uses only preceding observations. The holdout errors describe observed performance.".to_owned());
     Some(finding)
 }

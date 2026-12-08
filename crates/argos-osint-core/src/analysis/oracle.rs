@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::Verification;
@@ -162,6 +165,29 @@ pub(super) fn prediction(source: &Source<'_>) -> Result<Vec<Finding>, &'static s
         .take(EVIDENCE_LIMIT)
         .map(|row| row.row_id.to_owned())
         .collect();
+    let mut marks = Vec::new();
+    for (row, (section, metrics)) in results.into_iter().enumerate() {
+        for (label, value, count) in [
+            (
+                "Accuracy",
+                metrics.accuracy(),
+                Some(metrics.correct.iter().sum::<usize>() as u64),
+            ),
+            ("Balanced accuracy", metrics.balanced_accuracy(), None),
+        ] {
+            if let Some(mut mark) = ChartMark::numeric(label, 100.0 * value) {
+                mark.section = Some(section.to_owned());
+                mark.count = count;
+                mark.denominator = Some(metrics.total() as u64);
+                mark.table_row = Some(row);
+                if row == 1 {
+                    mark.evidence.clone_from(&finding.evidence);
+                }
+                marks.push(mark);
+            }
+        }
+    }
+    finding.chart = Some(ChartData::new(ChartKind::Bars, "Accuracy (%)", marks));
     finding.limitations.push(format!(
         "{count} source rows had eligible labels and order keys. Training used {} rows.",
         partitions.training.len()
@@ -183,24 +209,50 @@ fn regression(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
     }, "Fixed 12-unit CPU MLP, mean and ridge-linear baselines v1", if evaluation.qualified { Verification::Estimated } else { Verification::Observed });
     finding.denominator = Some(evaluation.holdout.rows as u64);
     finding.evidence = evaluation.evidence;
+    let folds = [
+        ("Validation", &evaluation.validation),
+        ("Holdout", &evaluation.holdout),
+    ];
     finding.data = table(
         &["Evaluation", "Rows", "Mean RMSE", "Linear RMSE", "MLP RMSE"],
-        [
-            ("Validation", &evaluation.validation),
-            ("Holdout", &evaluation.holdout),
-        ]
-        .into_iter()
-        .map(|(label, fold)| {
-            vec![
-                label.to_owned(),
-                fold.rows.to_string(),
-                number(fold.mean_rmse),
-                number(fold.linear_rmse),
-                number(fold.mlp_rmse),
-            ]
-        })
-        .collect(),
+        folds
+            .into_iter()
+            .map(|(label, fold)| {
+                vec![
+                    label.to_owned(),
+                    fold.rows.to_string(),
+                    number(fold.mean_rmse),
+                    number(fold.linear_rmse),
+                    number(fold.mlp_rmse),
+                ]
+            })
+            .collect(),
     );
+    let mut marks = Vec::new();
+    for (row, (section, fold)) in folds.into_iter().enumerate() {
+        for (label, value) in [
+            ("Mean baseline", fold.mean_rmse),
+            ("Linear baseline", fold.linear_rmse),
+            ("CPU network", fold.mlp_rmse),
+        ] {
+            if let Some(mut mark) = ChartMark::numeric(label, value) {
+                mark.section = Some(section.to_owned());
+                mark.denominator = Some(fold.rows as u64);
+                mark.table_row = Some(row);
+                if row == 1 {
+                    mark.evidence.clone_from(&finding.evidence);
+                }
+                marks.push(mark);
+            }
+        }
+    }
+    if !marks.is_empty() {
+        finding.chart = Some(ChartData::new(
+            ChartKind::Bars,
+            "RMSE (lower is better)",
+            marks,
+        ));
+    }
     finding.limitations.push(format!("{} rows fitted the model and scaling. {} incomplete rows were excluded. Validation and holdout must each improve RMSE by more than 5% relative to the better baseline.", evaluation.training_rows, evaluation.excluded_rows));
     finding.limitations.push(format!("Stable SHA-256 row split 60/20/20. Trial fingerprint {}. This fit does not activate a saved predictor.", evaluation.model_sha256));
     finding.limitations.push("This split assumes independent observations. Declare grouping or chronology when records share a subject or time order.".to_owned());

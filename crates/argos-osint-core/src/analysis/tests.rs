@@ -1,3 +1,4 @@
+use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
@@ -71,6 +72,28 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
             panic!("expected a product table");
         };
         assert_eq!(rows[0], expected_row);
+        let chart = result.chart.as_ref().expect("full-source product chart");
+        let first_row = chart
+            .marks
+            .iter()
+            .find(|mark| mark.table_row == Some(0))
+            .expect("chart mark references the newest/source aggregate row");
+        assert_eq!(
+            first_row.count,
+            if lens == Lens::Pulse {
+                Some(904)
+            } else {
+                Some(5_000)
+            }
+        );
+        assert!(first_row
+            .evidence
+            .iter()
+            .all(|id| result.evidence.contains(id)));
+        if lens == Lens::Pulse {
+            assert_eq!(chart.kind, ChartKind::Line);
+            assert!(first_row.evidence.iter().any(|id| id == "csv/4096"));
+        }
         let verified = replay.run_stage(Stage::Verify, lens, &findings);
         assert_eq!(verified.receipt.status, StageStatus::Complete);
         assert_eq!(verified.findings[0].verification, Verification::Verified);
@@ -88,6 +111,82 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
             StageStatus::Failed,
         );
     }
+}
+
+#[test]
+fn distribution_charts_retain_exact_bin_counts_and_evidence() {
+    let (mut dataset, mut scope, _) = fixture();
+    dataset.fields = ["duration", "carrier", "shipment_id"]
+        .map(str::to_owned)
+        .into();
+    scope = AnalysisScope::new(scope.dataset, scope.revision);
+    let rows: Vec<_> = [0, 1, 2, 3, 4, 4]
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let label = if index < 4 { "Atlas" } else { "Boreal" };
+            AnalysisRow::new(
+                format!("csv/{index}"),
+                [value.to_string(), label.to_owned(), index.to_string()]
+                    .map(Some)
+                    .into(),
+            )
+        })
+        .collect();
+    let total = Some(rows.len() as u64);
+    let mut output = run_stage(
+        Stage::Extract,
+        Lens::Spectrum,
+        &scope,
+        &dataset,
+        &rows,
+        total,
+        &[],
+    );
+    let charts: Vec<_> = output
+        .findings
+        .iter()
+        .filter_map(|finding| finding.chart.as_ref())
+        .collect();
+    assert_eq!(charts.len(), 2, "shipment identifiers use the column table");
+    assert_eq!(charts[0].kind, ChartKind::Histogram);
+    assert_eq!(charts[0].x_label.as_deref(), Some("duration"));
+    let counts: Vec<_> = charts[0]
+        .marks
+        .iter()
+        .map(|mark| mark.value.as_u64())
+        .collect();
+    assert_eq!(counts, [Some(1), Some(1), Some(1), Some(3)]);
+    assert_eq!(charts[0].marks[3].evidence, ["csv/3"]);
+    assert_eq!(charts[1].kind, ChartKind::Bars);
+    assert_eq!(charts[1].marks[0].count, Some(4));
+    assert_eq!(charts[1].marks[0].denominator, Some(6));
+    let verified = run_stage(
+        Stage::Verify,
+        Lens::Spectrum,
+        &scope,
+        &dataset,
+        &rows,
+        total,
+        &output.findings,
+    );
+    assert_eq!(verified.receipt.status, StageStatus::Complete);
+    let chart = output
+        .findings
+        .iter_mut()
+        .find_map(|finding| finding.chart.as_mut())
+        .unwrap();
+    chart.marks[3].value = 4_u64.into();
+    let rejected = run_stage(
+        Stage::Verify,
+        Lens::Spectrum,
+        &scope,
+        &dataset,
+        &rows,
+        total,
+        &output.findings,
+    );
+    assert_eq!(rejected.receipt.status, StageStatus::Failed);
 }
 
 fn fixture() -> (DatasetRef, AnalysisScope, Vec<AnalysisRow>) {

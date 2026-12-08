@@ -2,6 +2,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
 
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
@@ -18,8 +21,8 @@ use super::Source;
 use super::EVIDENCE_LIMIT;
 use super::TABLE_LIMIT;
 
-const MAX_RELATION_FIELDS: usize = 8;
-const MAX_ATTRIBUTE_BYTES: usize = 256;
+pub(super) const MAX_RELATION_FIELDS: usize = 8;
+pub(super) const MAX_ATTRIBUTE_BYTES: usize = 256;
 const MAX_BUCKET_MEMBERS: usize = 24;
 const MAX_CANDIDATES: usize = 4_096;
 const MAX_GRAPH_NODES: usize = 24;
@@ -203,14 +206,23 @@ pub(super) fn resolve(source: &Source<'_>) -> Result<Vec<Finding>, &'static str>
     });
     let pair_count = ranked.len();
     let mut evidence = BTreeSet::new();
+    let mut marks = Vec::new();
     let data = ranked
         .iter()
         .take(EVIDENCE_LIMIT / 2)
-        .map(|pair| {
+        .enumerate()
+        .map(|(index, pair)| {
             let left = &source.rows[pair.left].id;
             let right = &source.rows[pair.right].id;
             evidence.insert(left.clone());
             evidence.insert(right.clone());
+            if let Some(mut mark) =
+                ChartMark::numeric(format!("Pair {}", index + 1), pair.similarity)
+            {
+                mark.table_row = Some(index);
+                mark.evidence = vec![left.clone(), right.clone()];
+                marks.push(mark);
+            }
             let shared: Vec<_> = pair
                 .shared
                 .iter()
@@ -231,6 +243,9 @@ pub(super) fn resolve(source: &Source<'_>) -> Result<Vec<Finding>, &'static str>
         data,
     );
     finding.evidence = evidence.into_iter().collect();
+    if marks.len() > 1 {
+        finding.chart = Some(ChartData::new(ChartKind::Dots, "Jaccard overlap", marks));
+    }
     index.limitations(source, &mut finding);
     finding.limitations.push(format!("Similarity is an attribute overlap score. Pairs support manual review only. Blocks above {MAX_BUCKET_MEMBERS} rows are omitted."));
     if budget_hit {

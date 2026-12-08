@@ -4,8 +4,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+mod charts;
 mod products;
 
+pub use charts::ChartData;
+pub use charts::ChartKind;
+pub use charts::ChartMark;
 pub use products::tentative_products;
 pub use products::DatasetProduct;
 pub use products::DatasetProfile;
@@ -190,9 +194,13 @@ pub enum Lens {
     Ensemble,
     Pulse,
     Oracle,
+    ChangeInvestigation,
+    EntityLinkReview,
+    ModelReadiness,
 }
 
 impl Lens {
+    /// Primitive lenses evaluated by a full analysis run.
     pub const ALL: [Self; 7] = [
         Self::Spectrum,
         Self::Sentinel,
@@ -202,6 +210,32 @@ impl Lens {
         Self::Pulse,
         Self::Oracle,
     ];
+
+    /// Products that combine lenses in one pinned run.
+    pub const COMBINED: [Self; 3] = [
+        Self::ChangeInvestigation,
+        Self::EntityLinkReview,
+        Self::ModelReadiness,
+    ];
+
+    /// Every product that can be selected or reopened in Data.
+    pub fn products() -> impl Iterator<Item = Self> {
+        Self::ALL.into_iter().chain(Self::COMBINED)
+    }
+
+    #[must_use]
+    pub const fn is_combined(self) -> bool {
+        matches!(
+            self,
+            Self::ChangeInvestigation | Self::EntityLinkReview | Self::ModelReadiness
+        )
+    }
+
+    /// Outcome evaluation always requires an explicit choice by the operator.
+    #[must_use]
+    pub const fn requires_target(self) -> bool {
+        matches!(self, Self::Oracle | Self::ModelReadiness)
+    }
 
     #[must_use]
     pub const fn id(self) -> &'static str {
@@ -213,6 +247,9 @@ impl Lens {
             Self::Ensemble => "ensemble",
             Self::Pulse => "pulse",
             Self::Oracle => "oracle",
+            Self::ChangeInvestigation => "change_investigation",
+            Self::EntityLinkReview => "entity_link_review",
+            Self::ModelReadiness => "model_readiness",
         }
     }
 
@@ -226,6 +263,9 @@ impl Lens {
             Self::Ensemble => "Ensemble",
             Self::Pulse => "Pulse",
             Self::Oracle => "Oracle",
+            Self::ChangeInvestigation => "Change investigation",
+            Self::EntityLinkReview => "Entity link review",
+            Self::ModelReadiness => "Model readiness",
         }
     }
 }
@@ -396,6 +436,8 @@ pub struct Finding {
     pub limitations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<FindingData>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart: Option<ChartData>,
 }
 
 impl Finding {
@@ -412,6 +454,7 @@ impl Finding {
             evidence: Vec::new(),
             limitations: Vec::new(),
             data: None,
+            chart: None,
         }
     }
 
@@ -422,7 +465,7 @@ impl Finding {
     }
 }
 
-/// Compact chart, table, or graph inputs retained with a finding.
+/// Compact evidence tables or typed graph inputs retained with a finding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
@@ -659,9 +702,15 @@ impl AnalysisRequest {
                 Ok(())
             }
             Self::Run {
-                scope, request_id, ..
+                scope,
+                lens,
+                mode,
+                request_id,
             } => {
                 scope.validate()?;
+                if lens.is_combined() && *mode == RunMode::Full {
+                    return Err(AnalysisContractError);
+                }
                 validate_request_id(request_id)
             }
             Self::Latest { scope, .. } => scope.validate(),

@@ -1,8 +1,13 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::Verification;
+use serde_json::Number;
 
 use super::cell;
 use super::history::date_time;
@@ -17,9 +22,11 @@ use super::TABLE_LIMIT;
 
 const MAX_DISTINCT: usize = 256;
 const MAX_GROUPS: usize = 128;
+const MAX_CATEGORIES: usize = 8;
 
 pub(super) fn extract(source: &Source<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
+    let mut distributions = Vec::new();
     for fields in source.fields.chunks(TABLE_LIMIT) {
         let mut evidence = BTreeSet::new();
         let columns = fields
@@ -84,6 +91,42 @@ pub(super) fn extract(source: &Source<'_>) -> Vec<Finding> {
                     } else {
                         ""
                     };
+                let name = &source.dataset.fields[field];
+                if distributions.len() < TABLE_LIMIT && !identifier(name) {
+                    let chart = if values.len() == present && present >= 2 {
+                        let observations = source.rows.iter().filter_map(|row| {
+                            let value = cell(row, field).and_then(numeric)?;
+                            Some((value, 1, row.id.as_str()))
+                        });
+                        histogram(name, observations, present as u64)
+                    } else if !capped && dates == 0 && values.is_empty() {
+                        let ranked = ranked_categories(&distinct);
+                        let categories =
+                            ranked
+                                .into_iter()
+                                .take(MAX_CATEGORIES)
+                                .map(|(&value, &count)| {
+                                    let evidence = source
+                                        .rows
+                                        .iter()
+                                        .find(|row| cell(row, field) == Some(value))
+                                        .map(|row| row.id.as_str());
+                                    (value, count as u64, evidence)
+                                });
+                        category_chart(categories, present as u64, distinct.len())
+                    } else {
+                        None
+                    };
+                    if let Some(chart) = chart {
+                        let finding = source.finding(
+                            &format!("Distribution of {}", preview(name)),
+                            format!("{present} populated values in the source window."),
+                            "Exact window distribution v1",
+                            Verification::Observed,
+                        );
+                        distributions.push(distribution_finding(finding, chart));
+                    }
+                }
                 vec![
                     preview(&source.dataset.fields[field]),
                     profile.0.to_owned(),
@@ -115,7 +158,115 @@ pub(super) fn extract(source: &Source<'_>) -> Vec<Finding> {
         finding.limitations.push(format!("Distinct values are counted exactly through {MAX_DISTINCT}. Whitespace-only cells count as missing."));
         findings.push(finding);
     }
+    findings.extend(distributions);
     findings
+}
+
+pub(super) fn identifier(field: &str) -> bool {
+    field
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .any(|part| {
+            ["id", "identifier", "uuid", "guid", "key"]
+                .iter()
+                .any(|name| part.eq_ignore_ascii_case(name))
+        })
+}
+
+pub(super) fn histogram<'a>(
+    field: &str,
+    values: impl Iterator<Item = (f64, u64, &'a str)> + Clone,
+    present: u64,
+) -> Option<ChartData> {
+    let (min, max) = values.clone().fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(min, max), (value, _, _)| (min.min(value), max.max(value)),
+    );
+    if min >= max {
+        return None;
+    }
+    let step = (max - min) / 4.0;
+    let boundaries = [min, min + step, min + 2.0 * step, min + 3.0 * step, max];
+    if boundaries.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return None;
+    }
+    let mut counts = [0_u64; 4];
+    let mut examples = [None; 4];
+    for (value, count, row_id) in values {
+        let index = boundaries[1..4].partition_point(|boundary| value >= *boundary);
+        counts[index] += count;
+        examples[index].get_or_insert(row_id);
+    }
+    let marks = boundaries
+        .windows(2)
+        .enumerate()
+        .map(|(index, pair)| {
+            let [lower, upper] = [pair[0], pair[1]];
+            let mut mark = ChartMark::new(
+                format!(
+                    "[{}, {}{}",
+                    number(lower),
+                    number(upper),
+                    if index == 3 { "]" } else { ")" },
+                ),
+                counts[index].into(),
+            );
+            mark.bounds = Some([Number::from_f64(lower)?, Number::from_f64(upper)?]);
+            mark.count = Some(counts[index]);
+            mark.denominator = Some(present);
+            mark.evidence.extend(examples[index].map(str::to_owned));
+            Some(mark)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let mut chart = ChartData::new(ChartKind::Histogram, "Records", marks);
+    chart.x_label = Some(preview(field));
+    Some(chart)
+}
+
+pub(super) fn category_chart<'a>(
+    values: impl IntoIterator<Item = (&'a str, u64, Option<&'a str>)>,
+    present: u64,
+    distinct: usize,
+) -> Option<ChartData> {
+    if distinct < 2 || (distinct as u64) >= present {
+        return None;
+    }
+    let mut ranked: Vec<_> = values.into_iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+    let marks = ranked
+        .into_iter()
+        .take(MAX_CATEGORIES)
+        .map(|(label, count, row_id)| {
+            let mut mark = ChartMark::new(preview(label), count.into());
+            mark.count = Some(count);
+            mark.denominator = Some(present);
+            mark.evidence.extend(row_id.map(str::to_owned));
+            mark
+        })
+        .collect();
+    Some(ChartData::new(ChartKind::Bars, "Records", marks))
+}
+
+pub(super) fn distribution_finding(mut finding: Finding, mut chart: ChartData) -> Finding {
+    let mut rows = Vec::with_capacity(chart.marks.len());
+    for (index, mark) in chart.marks.iter_mut().enumerate() {
+        mark.table_row = Some(index);
+        finding.evidence.extend(mark.evidence.iter().cloned());
+        rows.push(vec![mark.label.clone(), mark.value.to_string()]);
+    }
+    finding.denominator = chart.marks.first().and_then(|mark| mark.denominator);
+    if chart.kind == ChartKind::Bars {
+        finding.limitations.push(format!(
+            "At most {MAX_CATEGORIES} categories are displayed by count."
+        ));
+    } else {
+        finding.limitations.push(
+            "Bins include their lower boundary. The last bin also includes its upper boundary."
+                .to_owned(),
+        );
+    }
+    finding.data = table(&["Range or category", "Records"], rows);
+    finding.chart = Some(chart);
+    finding
 }
 
 fn distribution(values: &[f64]) -> String {
@@ -146,14 +297,18 @@ fn frequency(distinct: &BTreeMap<&str, usize>, capped: bool) -> String {
     if capped {
         return "High cardinality".to_owned();
     }
-    let mut ranked: Vec<_> = distinct.iter().collect();
-    ranked.sort_by(|(left, a), (right, b)| b.cmp(a).then_with(|| left.cmp(right)));
-    ranked
+    ranked_categories(distinct)
         .into_iter()
         .take(2)
         .map(|(value, count)| format!("{} × {count}", preview(value)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn ranked_categories<'a>(distinct: &'a BTreeMap<&str, usize>) -> Vec<(&'a &'a str, &'a usize)> {
+    let mut ranked: Vec<_> = distinct.iter().collect();
+    ranked.sort_by(|(left, a), (right, b)| b.cmp(a).then_with(|| left.cmp(right)));
+    ranked
 }
 
 pub(super) fn vet(source: &Source<'_>) -> Vec<Finding> {
@@ -162,6 +317,7 @@ pub(super) fn vet(source: &Source<'_>) -> Vec<Finding> {
     let mut missing = 0;
     let mut evidence = BTreeSet::new();
     let mut rows = Vec::new();
+    let mut by_field = vec![(0_u64, None); source.fields.len()];
     for row in source.rows {
         let values: Vec<_> = source
             .fields
@@ -171,6 +327,12 @@ pub(super) fn vet(source: &Source<'_>) -> Vec<Finding> {
         let blanks = values.iter().filter(|value| value.is_none()).count();
         if blanks > 0 {
             missing += 1;
+            for ((count, example), value) in by_field.iter_mut().zip(&values) {
+                if value.is_none() {
+                    *count += 1;
+                    example.get_or_insert(row.id.as_str());
+                }
+            }
             if evidence.len() < EVIDENCE_LIMIT {
                 evidence.insert(row.id.clone());
             }
@@ -208,6 +370,41 @@ pub(super) fn vet(source: &Source<'_>) -> Vec<Finding> {
         "A repeated row can be a valid observation. The source remains unchanged.".to_owned(),
     );
     let mut findings = vec![quality];
+    if !source.rows.is_empty() {
+        let field_count = source.fields.len();
+        let scanned = source.rows.len() as u64;
+        let mut ranked: Vec<_> = source.fields.iter().zip(by_field).collect();
+        ranked.sort_by_key(|&(&field, (count, _))| (Reverse(count), field));
+        let mut finding = source.finding(
+            "Missing values by field",
+            format!("Checked {field_count} selected fields across {scanned} records."),
+            "Trimmed cell presence v1",
+            Verification::Observed,
+        );
+        let mut marks = Vec::new();
+        let mut rows = Vec::new();
+        for (&field, (count, example)) in ranked.into_iter().take(TABLE_LIMIT) {
+            let label = preview(&source.dataset.fields[field]);
+            let row = rows.len();
+            let mut mark = missingness_mark(label.clone(), count, scanned, row);
+            if let Some(example) = example.filter(|_| finding.evidence.len() < EVIDENCE_LIMIT) {
+                mark.evidence.push(example.to_owned());
+                if !finding.evidence.iter().any(|id| id == example) {
+                    finding.evidence.push(example.to_owned());
+                }
+            }
+            marks.push(mark);
+            rows.push(vec![label, count.to_string(), scanned.to_string()]);
+        }
+        if field_count > TABLE_LIMIT {
+            finding.limitations.push(format!(
+                "Displays the {TABLE_LIMIT} fields with the highest missing counts."
+            ));
+        }
+        finding.data = table(&["Field", "Missing", "Scanned"], rows);
+        finding.chart = Some(ChartData::new(ChartKind::Bars, "Missing (%)", marks));
+        findings.push(finding);
+    }
     if let Some(fields) = column_quality(source) {
         findings.push(fields);
     }
@@ -251,6 +448,15 @@ pub(super) fn vet(source: &Source<'_>) -> Vec<Finding> {
         }
     }
     findings
+}
+
+pub(super) fn missingness_mark(label: String, count: u64, scanned: u64, row: usize) -> ChartMark {
+    let share = (count as f64 / scanned as f64) * 100.0;
+    let mut mark = ChartMark::numeric(label, share).expect("nonempty source has a finite ratio");
+    mark.count = Some(count);
+    mark.denominator = Some(scanned);
+    mark.table_row = Some(row);
+    mark
 }
 
 fn column_quality(source: &Source<'_>) -> Option<Finding> {
@@ -436,6 +642,8 @@ pub(super) fn outliers(source: &Source<'_>) -> Result<Vec<Finding>, &'static str
     let mut eligible = 0;
     let mut data = Vec::new();
     let mut evidence = BTreeSet::new();
+    let mut marks = Vec::new();
+    let mut shown_field = None;
     for field in numeric_fields(source) {
         let values: Vec<_> = source
             .rows
@@ -454,19 +662,33 @@ pub(super) fn outliers(source: &Source<'_>) -> Result<Vec<Finding>, &'static str
         }
         tested += 1;
         eligible += values.len();
+        let lower_fence = lower - 1.5 * spread;
+        let upper_fence = upper + 1.5 * spread;
         for (row, value) in values {
-            if value < lower - 1.5 * spread || value > upper + 1.5 * spread {
+            if value < lower_fence || value > upper_fence {
                 flagged += 1;
                 if evidence.len() < EVIDENCE_LIMIT {
                     evidence.insert(row.id.clone());
                 }
                 if data.len() < TABLE_LIMIT {
+                    if *shown_field.get_or_insert(field) == field {
+                        if let Some(mut mark) = ChartMark::numeric(preview(&row.id), value) {
+                            mark.bounds = Number::from_f64(lower_fence)
+                                .zip(Number::from_f64(upper_fence))
+                                .map(|(lower, upper)| [lower, upper]);
+                            mark.table_row = Some(data.len());
+                            if evidence.contains(&row.id) {
+                                mark.evidence.push(row.id.clone());
+                            }
+                            marks.push(mark);
+                        }
+                    }
                     data.push(vec![
                         preview(&row.id),
                         preview(&source.dataset.fields[field]),
                         number(value),
-                        number(lower - 1.5 * spread),
-                        number(upper + 1.5 * spread),
+                        number(lower_fence),
+                        number(upper_fence),
                     ]);
                 }
             }
@@ -482,6 +704,13 @@ pub(super) fn outliers(source: &Source<'_>) -> Result<Vec<Finding>, &'static str
         &["Row", "Field", "Value", "Lower fence", "Upper fence"],
         data,
     );
+    if let Some(field) = shown_field.filter(|_| !marks.is_empty()) {
+        finding.chart = Some(ChartData::new(
+            ChartKind::Dots,
+            preview(&source.dataset.fields[field]),
+            marks,
+        ));
+    }
     finding
         .limitations
         .push("A flag requests source review and may be a valid extreme value.".to_owned());
@@ -498,6 +727,7 @@ fn quartile(sorted: &[f64], fraction: f64) -> f64 {
 struct Group<'a> {
     members: usize,
     first_row: &'a str,
+    first_row_measured: bool,
     numeric_count: usize,
     sum: f64,
 }
@@ -526,11 +756,13 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
             return Err("The group field exceeds 128 distinct groups in this window. Choose a coarser field.");
         }
         let group = groups.entry(label).or_default();
+        let value = measure.and_then(|field| cell(row, field)).and_then(numeric);
         if group.members == 0 {
             group.first_row = row.id.as_str();
+            group.first_row_measured = value.is_some();
         }
         group.members += 1;
-        if let Some(value) = measure.and_then(|field| cell(row, field)).and_then(numeric) {
+        if let Some(value) = value {
             group.numeric_count += 1;
             group.sum += value;
         }
@@ -542,10 +774,12 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
     let mut ranked: Vec<_> = groups.into_iter().collect();
     ranked.sort_by(|(a, left), (b, right)| right.members.cmp(&left.members).then_with(|| a.cmp(b)));
     let mut evidence = Vec::new();
+    let mut marks = Vec::new();
     let data = ranked
         .into_iter()
         .take(TABLE_LIMIT)
-        .map(|(label, group)| {
+        .enumerate()
+        .map(|(index, (label, group))| {
             if evidence.len() < EVIDENCE_LIMIT {
                 evidence.push(group.first_row.to_owned());
             }
@@ -557,6 +791,30 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
                 } else {
                     number(group.sum / group.numeric_count as f64)
                 });
+            }
+            let mark = match measure {
+                Some(_) if group.numeric_count > 0 => {
+                    ChartMark::numeric(preview(label), group.sum / group.numeric_count as f64).map(
+                        |mut mark| {
+                            mark.count = Some(group.numeric_count as u64);
+                            mark.denominator = Some(group.members as u64);
+                            mark
+                        },
+                    )
+                }
+                Some(_) => None,
+                None => {
+                    let mut mark = ChartMark::new(preview(label), (group.members as u64).into());
+                    mark.count = Some(group.members as u64);
+                    Some(mark)
+                }
+            };
+            if let Some(mut mark) = mark {
+                mark.table_row = Some(index);
+                if index < EVIDENCE_LIMIT && (measure.is_none() || group.first_row_measured) {
+                    mark.evidence.push(group.first_row.to_owned());
+                }
+                marks.push(mark);
             }
             values
         })
@@ -581,6 +839,13 @@ pub(super) fn groups(source: &Source<'_>, compare: bool) -> Result<Vec<Finding>,
         None => table(&["Group", "Members"], data),
     };
     finding.evidence = evidence;
+    if !marks.is_empty() {
+        let (kind, unit) = heading.map_or_else(
+            || (ChartKind::Bars, "Records".to_owned()),
+            |unit| (ChartKind::Dots, unit),
+        );
+        finding.chart = Some(ChartData::new(kind, unit, marks));
+    }
     if group_count > TABLE_LIMIT {
         finding.limitations.push(format!(
             "{TABLE_LIMIT} groups displayed by member count, with ties ordered by label."

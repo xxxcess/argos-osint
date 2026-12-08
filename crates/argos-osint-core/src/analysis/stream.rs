@@ -10,6 +10,9 @@ use chrono::Days;
 use chrono::NaiveDate;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
@@ -20,11 +23,14 @@ use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 
 use super::cell;
+use super::composition::ChangeSummary;
 use super::date_time;
 use super::history::Order;
 use super::number;
 use super::numeric;
 use super::preview;
+use super::profile;
+use super::reproduces_finding;
 use super::table;
 use super::validate_scope;
 use super::verification_candidate;
@@ -80,22 +86,33 @@ impl NumericSummary {
 enum Distinct {
     #[default]
     None,
-    Counted(BTreeSet<String>),
+    Counted(BTreeMap<String, CountedValue>),
     High,
 }
 
+struct CountedValue {
+    count: u64,
+    example: String,
+}
+
 impl Distinct {
-    fn observe(&mut self, value: &str) {
+    fn observe(&mut self, value: &str, row_id: &str) {
+        let entry = || CountedValue {
+            count: 1,
+            example: row_id.to_owned(),
+        };
         match self {
-            Self::None => *self = Self::Counted(BTreeSet::from([value.to_owned()])),
-            Self::Counted(values) if !values.contains(value) => {
-                if values.len() == DISTINCT_LIMIT {
+            Self::None => *self = Self::Counted(BTreeMap::from([(value.to_owned(), entry())])),
+            Self::Counted(values) => {
+                if let Some(observed) = values.get_mut(value) {
+                    observed.count += 1;
+                } else if values.len() == DISTINCT_LIMIT {
                     *self = Self::High;
                 } else {
-                    values.insert(value.to_owned());
+                    values.insert(value.to_owned(), entry());
                 }
             }
-            _ => {}
+            Self::High => {}
         }
     }
 
@@ -115,12 +132,13 @@ struct ColumnSummary {
     booleans: u64,
     distinct: Distinct,
     numbers: NumericSummary,
+    first_missing: Option<String>,
 }
 
 impl ColumnSummary {
-    fn observe(&mut self, value: &str) {
+    fn observe(&mut self, value: &str, row_id: &str) {
         self.present += 1;
-        self.distinct.observe(value);
+        self.distinct.observe(value, row_id);
         if let Some(value) = numeric(value) {
             self.numbers.observe(value);
         } else if date_time(value).is_some() {
@@ -147,23 +165,40 @@ struct GroupSummary {
     rows: u64,
     numbers: NumericSummary,
     example: String,
+    first_measured: bool,
     ordered: u64,
     first: Option<(Order, String)>,
     last: Option<(Order, String)>,
-    weeks: BTreeMap<NaiveDate, WeekSummary>,
+    weeks: BTreeMap<NaiveDate, BucketSummary>,
+    positions: BTreeMap<i64, BucketSummary>,
 }
 
 #[derive(Default)]
-struct WeekSummary {
+struct BucketSummary {
     rows: u64,
     numbers: NumericSummary,
     example: String,
+    first_measured: bool,
+}
+
+impl BucketSummary {
+    fn observe(&mut self, row_id: &str, value: Option<f64>) {
+        if self.rows == 0 {
+            self.example = row_id.to_owned();
+            self.first_measured = value.is_some();
+        }
+        self.rows += 1;
+        if let Some(value) = value {
+            self.numbers.observe(value);
+        }
+    }
 }
 
 impl GroupSummary {
     fn observe(&mut self, row_id: &str, value: Option<f64>) {
         if self.rows == 0 {
             self.example = row_id.to_owned();
+            self.first_measured = value.is_some();
         }
         self.rows += 1;
         if let Some(value) = value {
@@ -179,37 +214,42 @@ impl GroupSummary {
         if self.last.as_ref().is_none_or(|(last, _)| order > *last) {
             self.last = Some((order, preview(raw_order)));
         }
-        let Order::Time(micros) = order else {
-            return;
-        };
-        let Some(day) = DateTime::from_timestamp_micros(micros).map(|time| time.date_naive())
-        else {
-            return;
-        };
-        let weekday = u64::from(day.weekday().num_days_from_monday());
-        let Some(week) = day.checked_sub_days(Days::new(weekday)) else {
-            return;
-        };
-        if self.weeks.len() == WEEK_LIMIT && !self.weeks.contains_key(&week) {
-            let oldest = *self
-                .weeks
-                .first_key_value()
-                .expect("week budget is nonzero")
-                .0;
-            if week < oldest {
-                return;
+        let bucket = match order {
+            Order::Integer(position) => recent_bucket(&mut self.positions, position),
+            Order::Time(micros) => {
+                let Some(day) =
+                    DateTime::from_timestamp_micros(micros).map(|time| time.date_naive())
+                else {
+                    return;
+                };
+                let weekday = u64::from(day.weekday().num_days_from_monday());
+                let Some(week) = day.checked_sub_days(Days::new(weekday)) else {
+                    return;
+                };
+                recent_bucket(&mut self.weeks, week)
             }
-            self.weeks.pop_first();
-        }
-        let summary = self.weeks.entry(week).or_default();
-        if summary.rows == 0 {
-            summary.example = row_id.to_owned();
-        }
-        summary.rows += 1;
-        if let Some(value) = value {
-            summary.numbers.observe(value);
+        };
+        if let Some(bucket) = bucket {
+            bucket.observe(row_id, value);
         }
     }
+}
+
+fn recent_bucket<Key: Copy + Ord>(
+    buckets: &mut BTreeMap<Key, BucketSummary>,
+    key: Key,
+) -> Option<&mut BucketSummary> {
+    if buckets.len() == WEEK_LIMIT && !buckets.contains_key(&key) {
+        let oldest = *buckets
+            .first_key_value()
+            .expect("bucket budget is nonzero")
+            .0;
+        if key < oldest {
+            return None;
+        }
+        buckets.pop_first();
+    }
+    Some(buckets.entry(key).or_default())
 }
 
 /// Accumulates bounded statistics from the authorized pages of a single revision.
@@ -228,6 +268,7 @@ pub struct FullSource {
     mixed_order: bool,
     evidence: Vec<String>,
     missing_evidence: Vec<String>,
+    change: Option<ChangeSummary>,
 }
 
 impl FullSource {
@@ -251,6 +292,7 @@ impl FullSource {
         let order_field = field(scope.order_field.as_deref());
         let measure = field(scope.target_field.as_deref())
             .filter(|&index| Some(index) != group_field && Some(index) != order_field);
+        let change = ChangeSummary::new(scope, &dataset).ok();
         Ok(Self {
             dataset,
             columns,
@@ -265,6 +307,7 @@ impl FullSource {
             mixed_order: false,
             evidence: Vec::new(),
             missing_evidence: Vec::new(),
+            change,
         })
     }
 
@@ -287,9 +330,10 @@ impl FullSource {
             let mut missing = false;
             for (field, summary) in &mut self.columns {
                 if let Some(value) = cell(row, *field) {
-                    summary.observe(value);
+                    summary.observe(value, &row.id);
                 } else {
                     missing = true;
+                    summary.first_missing.get_or_insert_with(|| row.id.clone());
                 }
             }
             if missing {
@@ -300,6 +344,9 @@ impl FullSource {
             }
             if self.group_field.is_some() || self.order_field.is_some() {
                 self.observe_group(row);
+            }
+            if let Some(change) = &mut self.change {
+                change.observe(row);
             }
         }
         Ok(())
@@ -370,7 +417,8 @@ impl FullSource {
             Stage::Publish => {
                 if upstream.iter().any(|finding| {
                     finding.stage == Stage::Verify && finding.verification == Verification::Verified
-                }) {
+                }) && (lens != Lens::ChangeInvestigation || has_analysis(upstream))
+                {
                     let count = upstream
                         .iter()
                         .filter(|finding| verification_candidate(finding))
@@ -391,8 +439,8 @@ impl FullSource {
                     Vec::new()
                 }
             }
-            _ => match self.compute(stage, lens) {
-                Ok(finding) => vec![finding],
+            _ => match self.compute_all(stage, lens) {
+                Ok(findings) => findings,
                 Err(reason) => {
                     receipt.status = StageStatus::Skipped;
                     receipt.detail = Some(reason.to_owned());
@@ -410,6 +458,18 @@ impl FullSource {
             receipt.detail = Some(FULL_SOURCE_RECEIPT.to_owned());
         }
         StageOutput { receipt, findings }
+    }
+
+    fn compute_all(&self, stage: Stage, lens: Lens) -> Result<Vec<Finding>, &'static str> {
+        let mut findings = vec![self.compute(stage, lens)?];
+        match (stage, lens) {
+            (Stage::Extract, Lens::Spectrum) => findings.extend(self.distributions()),
+            (Stage::Analyze, Lens::Pulse) if self.order_is_time == Some(false) => {
+                findings.extend(self.ordered_points());
+            }
+            _ => {}
+        }
+        Ok(findings)
     }
 
     fn compute(&self, stage: Stage, lens: Lens) -> Result<Finding, &'static str> {
@@ -435,6 +495,11 @@ impl FullSource {
             }
             (Stage::Organize, Lens::Pulse) | (Stage::Analyze, Lens::Pulse) => self.sequence(stage),
             (Stage::Analyze, Lens::Spectrum) => Ok(self.numeric_summary()),
+            (Stage::Analyze, Lens::ChangeInvestigation) => self
+                .change
+                .as_ref()
+                .ok_or("Select a date, group and numeric measure for the change investigation.")?
+                .finding(),
             (Stage::Organize, _) => {
                 Err("This product does not require a graph, group or sequence index.")
             }
@@ -486,6 +551,51 @@ impl FullSource {
         finding
     }
 
+    fn distributions(&self) -> Vec<Finding> {
+        self.columns
+            .iter()
+            .filter_map(|(field, summary)| {
+                let Distinct::Counted(values) = &summary.distinct else {
+                    return None;
+                };
+                let field = &self.dataset.fields[*field];
+                if profile::identifier(field) {
+                    return None;
+                }
+                let chart = match summary.kind() {
+                    "Numeric" => {
+                        let observations = values.iter().filter_map(|(value, observed)| {
+                            Some((numeric(value)?, observed.count, observed.example.as_str()))
+                        });
+                        profile::histogram(field, observations, summary.present)
+                    }
+                    "Text" | "Boolean" => {
+                        let counts = values.iter().map(|(value, observed)| {
+                            (
+                                value.as_str(),
+                                observed.count,
+                                Some(observed.example.as_str()),
+                            )
+                        });
+                        profile::category_chart(counts, summary.present, values.len())
+                    }
+                    _ => None,
+                }?;
+                let finding = self.finding(
+                    Stage::Extract,
+                    &format!("Distribution of {}", preview(field)),
+                    format!(
+                        "{} populated values across the stored revision.",
+                        summary.present
+                    ),
+                    "Exact bounded-cardinality distributions v1",
+                );
+                Some(profile::distribution_finding(finding, chart))
+            })
+            .take(TABLE_LIMIT)
+            .collect()
+    }
+
     fn quality(&self, stage: Stage) -> Finding {
         let mut finding = self.finding(
             stage,
@@ -509,6 +619,31 @@ impl FullSource {
             .collect();
         finding.data = table(&["Field", "Missing", "Type"], rows);
         finding.evidence.clone_from(&self.missing_evidence);
+        if self.rows > 0 {
+            let mut columns: Vec<_> = self.columns.iter().enumerate().collect();
+            columns.sort_by_key(|(index, (_, summary))| (summary.present, *index));
+            let marks = columns
+                .into_iter()
+                .take(TABLE_LIMIT)
+                .map(|(index, (field, summary))| {
+                    let mut mark = profile::missingness_mark(
+                        preview(&self.dataset.fields[*field]),
+                        self.rows - summary.present,
+                        self.rows,
+                        index,
+                    );
+                    mark.evidence.extend(
+                        summary
+                            .first_missing
+                            .iter()
+                            .filter(|example| finding.evidence.contains(example))
+                            .cloned(),
+                    );
+                    mark
+                })
+                .collect();
+            finding.chart = Some(ChartData::new(ChartKind::Bars, "Missing (%)", marks));
+        }
         finding.limitations.push(
             "Exact duplicates, leakage and outlier checks require a bounded detailed run."
                 .to_owned(),
@@ -579,6 +714,36 @@ impl FullSource {
             .take(EVIDENCE_LIMIT)
             .map(|(_, summary)| summary.example.clone())
             .collect();
+        let marks: Vec<_> = groups
+            .iter()
+            .take(TABLE_LIMIT)
+            .enumerate()
+            .filter_map(|(index, (label, summary))| {
+                let mut mark = measure_mark(
+                    preview(label),
+                    measure.is_some(),
+                    summary.rows,
+                    &summary.numbers,
+                )?;
+                mark.table_row = Some(index);
+                if index < EVIDENCE_LIMIT && (measure.is_none() || summary.first_measured) {
+                    mark.evidence.push(summary.example.clone());
+                }
+                Some(mark)
+            })
+            .collect();
+        if !marks.is_empty() {
+            let (kind, unit) = measure.map_or_else(
+                || (ChartKind::Bars, "Records".to_owned()),
+                |field| {
+                    (
+                        ChartKind::Dots,
+                        format!("Mean {}", preview(&self.dataset.fields[field])),
+                    )
+                },
+            );
+            finding.chart = Some(ChartData::new(kind, unit, marks));
+        }
         finding.data = if let Some(field) = measure {
             let heading = format!("Mean {}", self.dataset.fields[field]);
             table(&["Group", "Members", "Numeric rows", &heading], rows)
@@ -731,33 +896,177 @@ impl FullSource {
         } else {
             table(&["Series", "Week starting", "Records"], rows)
         };
+        let marks: Vec<_> = weeks
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, (week, label, summary))| {
+                self.order_mark(
+                    week.to_string(),
+                    i64::from(week.num_days_from_ce()).div_euclid(7),
+                    label,
+                    summary,
+                    index,
+                )
+            })
+            .collect();
+        if !marks.is_empty() {
+            let mut chart = self.order_chart(
+                if self.measure.is_some() {
+                    ChartKind::Line
+                } else {
+                    ChartKind::Bars
+                },
+                marks,
+            );
+            chart.x_label = Some("Week starting (UTC)".to_owned());
+            finding.chart = Some(chart);
+        }
         finding.limitations.push(format!("Displays up to {TABLE_LIMIT} recent series-weeks (Monday UTC). Forecasts require a bounded detailed run."));
         finding
+    }
+
+    fn ordered_points(&self) -> Option<Finding> {
+        let order = self.order_field?;
+        let mut positions: Vec<_> = self
+            .groups
+            .iter()
+            .flat_map(|(group, summary)| {
+                summary
+                    .positions
+                    .iter()
+                    .map(move |(position, bucket)| (position, group, bucket))
+            })
+            .collect();
+        positions.sort_by_key(|(position, group, _)| (Reverse(*position), *group));
+        positions.truncate(TABLE_LIMIT);
+        let marks: Vec<_> = positions
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(index, (&position, group, bucket))| {
+                self.order_mark(position.to_string(), position, group, bucket, index)
+            })
+            .collect();
+        if marks.is_empty() {
+            return None;
+        }
+        let ordered: u64 = self.groups.values().map(|group| group.ordered).sum();
+        let mut finding = self.finding(
+            Stage::Analyze,
+            "Observed sequence positions",
+            format!(
+                "{ordered} of {} records have usable positions in {}.",
+                self.rows,
+                preview(&self.dataset.fields[order])
+            ),
+            "Bounded latest integer bucket reductions v1",
+        );
+        finding.denominator = Some(ordered);
+        let rows = positions
+            .iter()
+            .map(|(position, group, summary)| {
+                let mut row = vec![
+                    preview(group),
+                    position.to_string(),
+                    summary.rows.to_string(),
+                ];
+                if self.measure.is_some() {
+                    row.push(summary.numbers.count.to_string());
+                    row.push(summary.numbers.mean());
+                }
+                row
+            })
+            .collect();
+        finding.data = if let Some(field) = self.measure {
+            let name = format!("Mean {}", preview(&self.dataset.fields[field]));
+            table(
+                &["Series", "Position", "Records", "Numeric rows", &name],
+                rows,
+            )
+        } else {
+            table(&["Series", "Position", "Records"], rows)
+        };
+        finding.evidence = positions
+            .iter()
+            .take(EVIDENCE_LIMIT)
+            .map(|(_, _, summary)| summary.example.clone())
+            .collect();
+        finding.limitations.push(format!(
+            "Shows up to {TABLE_LIMIT} recent series positions. A position can contain multiple observations."
+        ));
+        let mut chart = self.order_chart(ChartKind::Points, marks);
+        chart.x_label = Some(preview(&self.dataset.fields[order]));
+        finding.chart = Some(chart);
+        Some(finding)
+    }
+
+    fn order_chart(&self, kind: ChartKind, marks: Vec<ChartMark>) -> ChartData {
+        let unit = self.measure.map_or_else(
+            || "Records".to_owned(),
+            |field| format!("Mean {}", preview(&self.dataset.fields[field])),
+        );
+        ChartData::new(kind, unit, marks)
+    }
+
+    fn order_mark(
+        &self,
+        label: String,
+        position: i64,
+        group: &str,
+        summary: &BucketSummary,
+        table_row: usize,
+    ) -> Option<ChartMark> {
+        let mut mark = measure_mark(
+            label,
+            self.measure.is_some(),
+            summary.rows,
+            &summary.numbers,
+        )?;
+        mark.position = Some(position);
+        mark.table_row = Some(table_row);
+        if self.group_field.is_some() {
+            let label = preview(group);
+            let mut matching = self.groups.keys().filter(|key| preview(key) == label);
+            mark.section = Some(if matching.nth(1).is_some() {
+                let index = self.groups.keys().position(|key| key == group)?;
+                format!("{label} (group {})", index + 1)
+            } else {
+                label
+            });
+        }
+        if table_row < EVIDENCE_LIMIT && (self.measure.is_none() || summary.first_measured) {
+            mark.evidence.push(summary.example.clone());
+        }
+        Some(mark)
     }
 
     fn verify(&self, lens: Lens, upstream: &[Finding]) -> Result<Finding, &'static str> {
         let expected: Vec<_> = Stage::ALL
             .into_iter()
             .take_while(|stage| *stage < Stage::Verify)
-            .filter_map(|stage| self.compute(stage, lens).ok())
+            .filter_map(|stage| self.compute_all(stage, lens).ok())
+            .flatten()
             .collect();
         let candidates: Vec<_> = upstream
             .iter()
             .filter(|finding| verification_candidate(finding))
             .collect();
         if candidates.is_empty()
-            || candidates
-                .iter()
-                .any(|candidate| !expected.contains(candidate))
+            || candidates.iter().any(|candidate| {
+                !expected
+                    .iter()
+                    .any(|finding| reproduces_finding(finding, candidate))
+            })
         {
             return Err(
                 "The stored findings or source evidence differ from a fresh revision scan.",
             );
         }
-        if matches!(lens, Lens::Ensemble | Lens::Pulse)
-            && !candidates
-                .iter()
-                .any(|finding| finding.stage == Stage::Analyze)
+        if matches!(
+            lens,
+            Lens::Ensemble | Lens::Pulse | Lens::ChangeInvestigation
+        ) && !has_analysis(upstream)
         {
             return Err("The selected fields could not produce the requested dataset product.");
         }
@@ -780,16 +1089,50 @@ impl FullSource {
     }
 }
 
-/// The same weekly rollup supplements the windowed sequence/forecast on small
-/// complete datasets. A partial source must never present this as a full scan.
-pub(super) fn complete_weekly_trend(source: &Source<'_>) -> Option<Finding> {
-    if source.total_rows != Some(source.rows.len() as u64) {
-        return None;
+fn has_analysis(findings: &[Finding]) -> bool {
+    findings
+        .iter()
+        .any(|finding| finding.stage == Stage::Analyze && verification_candidate(finding))
+}
+
+fn measure_mark(
+    label: String,
+    measured: bool,
+    rows: u64,
+    numbers: &NumericSummary,
+) -> Option<ChartMark> {
+    if measured {
+        let mut mark = ChartMark::numeric(label, numbers.mean_value()?)?;
+        mark.count = Some(numbers.count);
+        mark.denominator = Some(rows);
+        Some(mark)
+    } else {
+        let mut mark = ChartMark::new(label, rows.into());
+        mark.count = Some(rows);
+        Some(mark)
     }
+}
+
+/// Share rollups with complete small sources and use bounded points on integer windows.
+pub(super) fn window_trend(source: &Source<'_>) -> Option<Finding> {
     let mut summary = FullSource::new(source.scope, source.dataset.clone()).ok()?;
     summary.observe_page(source.rows).ok()?;
-    if summary.order_is_time != Some(true) {
+    summary.check_groups().ok()?;
+    if summary.mixed_order {
         return None;
     }
-    summary.sequence(Stage::Analyze).ok()
+    let complete = source.total_rows == Some(source.rows.len() as u64);
+    match summary.order_is_time {
+        Some(true) if complete => summary.sequence(Stage::Analyze).ok(),
+        Some(false) => {
+            let mut finding = summary.ordered_points()?;
+            if !complete {
+                finding.limitations.push(
+                    "Sequence positions describe only the pinned analysis window.".to_owned(),
+                );
+            }
+            Some(finding)
+        }
+        _ => None,
+    }
 }

@@ -1,5 +1,7 @@
 //! Dataset import, the shared analytical app surface, and evidence review.
 
+use std::collections::BTreeSet;
+
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
@@ -29,6 +31,7 @@ use crate::accessibility::ViewPreferences;
 use crate::analysis;
 use crate::analysis::DataPage;
 use crate::analysis::FieldRole;
+use crate::analysis::ProductView;
 use crate::app::Load;
 use crate::app::State;
 use crate::icons;
@@ -40,6 +43,8 @@ use crate::ui_components::ActionButton;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
+
+mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
     match lens {
@@ -54,6 +59,21 @@ fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
         Lens::Ensemble => (&icons::ROLES, "Group comparisons", "Group field"),
         Lens::Pulse => (&icons::STOPWATCH, "Sequence patterns", "Ordered field"),
         Lens::Oracle => (&icons::OBSERVE, "Prediction checks", "Labeled target"),
+        Lens::ChangeInvestigation => (
+            &icons::STOPWATCH,
+            "Trend and group contributions",
+            "Date, group, and numeric measure",
+        ),
+        Lens::EntityLinkReview => (
+            &icons::BRAIN,
+            "Identity and relationship evidence",
+            "Shared attributes",
+        ),
+        Lens::ModelReadiness => (
+            &icons::SHIELD_CHECK,
+            "Target, split, and baseline checks",
+            "Labeled target",
+        ),
         _ => (&icons::APPS, "Dataset analysis", "Dataset"),
     }
 }
@@ -916,15 +936,18 @@ pub(crate) fn published_dialog(
             (size[1] - 100.0).clamp(120.0, 568.0),
         )
     });
-    let mut body = rune::col()
+    let mut content = rune::col()
         .key("analysis-product-modal-body")
         .gap(7.0)
         .w_full()
         .min_w(0.0);
+    let mut controls = None;
+    let mut pickers = Vec::new();
     match &modal.run {
         Load::Ready(run) => {
+            controls = Some(product_views(modal.view, preferences, kit));
             if analysis::published(run) {
-                body = body.child(
+                content = content.child(
                     rune::row()
                         .gap(8.0)
                         .center_y()
@@ -938,23 +961,36 @@ pub(crate) fn published_dialog(
                         .children(published_coverage(run, kit)),
                 );
             } else {
-                body = body.child(run_status(run.status, kit));
+                content = content.child(run_status(run.status, kit));
             }
-            body = body.child(
+            content = content.child(
                 quiet(format!("Revision {}", run.scope.revision), kit)
                     .key("analysis-product-modal-revision")
                     .wrap(),
             );
             if run.findings.is_empty() {
-                body = body.child(quiet("No saved findings for this run.", kit));
+                content = content.child(quiet("No saved findings for this run.", kit));
+            } else if modal.view == ProductView::Overview {
+                content = content.child(product_overview(
+                    state,
+                    run,
+                    width,
+                    preferences,
+                    kit,
+                    &mut pickers,
+                ));
             } else {
-                body = body.child(heading("Findings", kit).role("heading"));
-                for (index, finding) in run.findings.iter().enumerate() {
-                    body = body.child(finding_row(
+                content = content.child(heading("Findings", kit).role("heading"));
+                let selected = modal.finding.filter(|_| modal.mark.is_some());
+                let indices = selected
+                    .into_iter()
+                    .chain((0..run.findings.len()).filter(|&index| Some(index) != selected));
+                for index in indices {
+                    content = content.child(finding_row(
                         state,
                         run,
                         index,
-                        finding,
+                        &run.findings[index],
                         width < 640.0,
                         preferences,
                         kit,
@@ -963,7 +999,7 @@ pub(crate) fn published_dialog(
             }
         }
         Load::Failed(error) => {
-            body = body.child(status_retry(
+            content = content.child(status_retry(
                 "analysis-product-modal-error",
                 error,
                 "Retry",
@@ -972,18 +1008,208 @@ pub(crate) fn published_dialog(
                 kit,
             ));
         }
-        _ => body = body.child(quiet("Loading saved findings…", kit).role("status")),
+        _ => content = content.child(quiet("Loading saved findings…", kit).role("status")),
     }
+    let scroll_height = if controls.is_some() {
+        body_height - 42.0
+    } else {
+        body_height
+    };
     layers.extend(ui_components::glass_dialog(
         "analysis-product",
         &modal.title,
         width,
-        crate::views::scroll_contents(body, "analysis-product-modal-scroll").h(body_height),
+        rune::col().w_full().min_w(0.0).children(controls).child(
+            crate::views::scroll_contents(content, "analysis-product-modal-scroll")
+                .h(scroll_height),
+        ),
         true,
         |state: &mut State, _| state.close_analysis_output(),
         preferences,
         kit,
     ));
+    layers.extend(pickers);
+}
+
+fn product_views(view: ProductView, preferences: ViewPreferences, kit: &Kit) -> El {
+    [
+        (
+            ProductView::Overview,
+            "Overview",
+            "analysis-product-overview",
+        ),
+        (
+            ProductView::Evidence,
+            "Evidence",
+            "analysis-product-evidence",
+        ),
+    ]
+    .into_iter()
+    .fold(
+        rune::row()
+            .role("radiogroup")
+            .label("Product view")
+            .focus_group()
+            .gap(4.0)
+            .px(16.0)
+            .py(5.0),
+        |tabs, (option, label, key)| {
+            let selected = view == option;
+            tabs.child(
+                ActionButton::new(label)
+                    .key(key)
+                    .finish(if selected {
+                        MetalFinish::Gunmetal
+                    } else {
+                        MetalFinish::ObsidianPill
+                    })
+                    .on_press(move |state: &mut State| state.select_analysis_product_view(option))
+                    .build(kit, preferences, None)
+                    .role("radio")
+                    .focus_selected(selected),
+            )
+        },
+    )
+}
+
+fn product_overview(
+    state: &State,
+    run: &AnalysisRun,
+    width: f32,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    layers: &mut Vec<El>,
+) -> El {
+    let Some(modal) = state.analysis.product_modal.as_ref() else {
+        return rune::col();
+    };
+    let mut options: Vec<usize> = run.findings.iter().enumerate().filter_map(|(index, finding)| {
+        let graphical = finding.chart.as_ref().is_some_and(|chart| !chart.marks.is_empty())
+            || matches!(&finding.data, Some(FindingData::Graph { edges, .. }) if !edges.is_empty());
+        let review_table = run.lens == Lens::EntityLinkReview && finding.stage == Stage::Analyze
+            && matches!(&finding.data, Some(FindingData::Table { .. }));
+        (graphical || review_table).then_some(index)
+    }).collect();
+    options.sort_by_key(|&index| {
+        let finding = &run.findings[index];
+        let relationship = matches!(&finding.data, Some(FindingData::Graph { .. }));
+        let prefers_graph = matches!(run.lens, Lens::Nexus | Lens::EntityLinkReview);
+        let priority_stage = if run.lens == Lens::Sentinel {
+            Stage::Vet
+        } else {
+            Stage::Analyze
+        };
+        (
+            relationship != prefers_graph,
+            finding.stage != priority_stage,
+            finding.lens.is_some_and(|lens| lens != run.lens),
+        )
+    });
+    let mut titles = BTreeSet::new();
+    options.retain(|&index| titles.insert(run.findings[index].title.as_str()));
+
+    let (index, finding) = if let Some(index) = modal
+        .finding
+        .filter(|index| options.contains(index))
+        .or_else(|| options.first().copied())
+    {
+        (index, &run.findings[index])
+    } else {
+        let legacy = run
+            .findings
+            .iter()
+            .enumerate()
+            .find(|(_, finding)| finding.stage == Stage::Analyze && finding.data.is_some())
+            .or_else(|| {
+                run.findings
+                    .iter()
+                    .enumerate()
+                    .find(|(_, finding)| finding.data.is_some())
+            });
+        let mut summary = rune::col().gap(8.0).w_full().min_w(0.0);
+        if let Some((_, finding)) = legacy {
+            summary = summary
+                .child(heading(&finding.title, kit).role("heading").wrap())
+                .child(quiet(&finding.detail, kit).wrap());
+            if let Some(FindingData::Table { columns, rows }) = &finding.data {
+                summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
+            }
+        } else {
+            summary =
+                summary.child(quiet("Open Evidence to review the saved findings.", kit).wrap());
+        }
+        if state.analysis.data == Some(DataPage::Profile)
+            && analysis::published(run)
+            && state.analysis_can_run()
+        {
+            summary = summary.child(
+                ActionButton::new("Open analysis setup")
+                    .key("analysis-rebuild-product")
+                    .icon(&icons::ROUTE)
+                    .on_press_tx(State::reopen_analysis_product_setup)
+                    .build(kit, preferences, None),
+            );
+        }
+        return summary;
+    };
+
+    let mut summary = rune::col()
+        .key("analysis-product-visual")
+        .gap(8.0)
+        .w_full()
+        .min_w(0.0);
+    if options.len() > 1 {
+        let labels: Vec<String> = options
+            .iter()
+            .map(|&index| run.findings[index].title.clone())
+            .collect();
+        let current = options
+            .iter()
+            .position(|&option| option == index)
+            .map(|position| labels[position].clone());
+        summary = summary.child(picker(
+            state,
+            ("analysis-product-finding", "Finding", &icons::OBSERVE),
+            &labels,
+            current.as_deref(),
+            {
+                let labels = labels.clone();
+                move |state, label| {
+                    if let Some(position) = labels.iter().position(|option| option == label) {
+                        state.select_analysis_product_finding(options[position]);
+                    }
+                }
+            },
+            kit,
+            layers,
+        ));
+    }
+    summary = summary
+        .child(heading(&finding.title, kit).role("heading").wrap())
+        .child(quiet(&finding.detail, kit).wrap());
+    if let Some(n) = finding.denominator {
+        summary = summary.child(quiet(format!("{n} observations in this finding"), kit).wrap());
+    }
+    let mark = modal.mark.filter(|_| modal.finding == Some(index));
+    let chart_width = width - 48.0;
+    if let Some(chart) = &finding.chart {
+        if let Some(chart) = visuals::chart(chart, index, chart_width, mark, kit) {
+            summary = summary.child(chart);
+        } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
+            summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
+        }
+    } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
+        summary = summary.child(
+            visuals::relationship_graph(nodes, edges, index, chart_width, mark, kit)
+                .unwrap_or_else(|| graph(nodes, edges, None, kit)),
+        );
+    } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
+        summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
+    }
+    for reason in &finding.limitations {
+        summary = summary.child(quiet(reason, kit).wrap());
+    }
+    summary
 }
 
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
@@ -1096,7 +1322,8 @@ fn field_picker(
         Lens::Ensemble => (FieldRole::Group, "Group field", &icons::ROLES),
         Lens::Nexus => (FieldRole::Group, "Relationship field", &icons::BRAIN),
         Lens::Pulse => (FieldRole::Order, "Ordered field", &icons::STOPWATCH),
-        Lens::Oracle => (FieldRole::Target, "Target field", &icons::OBSERVE),
+        Lens::ChangeInvestigation => (FieldRole::Order, "Date field", &icons::STOPWATCH),
+        Lens::Oracle | Lens::ModelReadiness => (FieldRole::Target, "Target field", &icons::OBSERVE),
         _ => return None,
     };
     scope_field_picker(state, field, profile, kit, layers)
@@ -1412,8 +1639,9 @@ fn run_commands(
                 .build(kit, preferences, None)
                 .description(stage_help.clone())
                 .help(stage_help),
-        )
-        .child(
+        );
+    if !lens.is_combined() {
+        actions = actions.child(
             ActionButton::new("Run all lenses")
                 .key("analysis-run-full")
                 .icon(&icons::APPS)
@@ -1421,6 +1649,7 @@ fn run_commands(
                 .on_press(|state: &mut State| state.submit_analysis_run(RunMode::Full))
                 .build(kit, preferences, None),
         );
+    }
     if let Some(run) = run {
         let id = run.job_id.clone();
         actions = actions.child(
@@ -1511,14 +1740,24 @@ fn lens_page(
                         .flatten(),
                 )
                 .child(fields_picker(state, profile, kit));
-            if !state.analysis.confirmation && matches!(lens, Lens::Pulse | Lens::Ensemble) {
-                form = form.children(scope_field_picker(
-                    state,
-                    (FieldRole::Target, "Measure field", &icons::MODELS),
-                    profile,
-                    kit,
-                    layers,
-                ));
+            if !state.analysis.confirmation {
+                let extra: &[(FieldRole, &str, &Icon)] = match lens {
+                    Lens::Pulse | Lens::Ensemble => {
+                        &[(FieldRole::Target, "Measure field", &icons::MODELS)]
+                    }
+                    Lens::ChangeInvestigation => &[
+                        (FieldRole::Group, "Group field", &icons::ROLES),
+                        (FieldRole::Target, "Measure field", &icons::MODELS),
+                    ],
+                    Lens::ModelReadiness => &[
+                        (FieldRole::Order, "Time or order field", &icons::STOPWATCH),
+                        (FieldRole::Group, "Entity or group field", &icons::ROLES),
+                    ],
+                    _ => &[],
+                };
+                for &field in extra {
+                    form = form.children(scope_field_picker(state, field, profile, kit, layers));
+                }
             }
         }
         Load::Loading => {
@@ -1911,30 +2150,112 @@ fn finding_row(
     for reason in &finding.limitations {
         details = details.child(glyph_label(&icons::ALERT, quiet(reason, kit).wrap(), kit));
     }
+    let selected = state.analysis.product_modal.as_ref().and_then(|modal| {
+        if modal.view == ProductView::Evidence
+            && modal.finding == Some(index)
+            && matches!(&modal.run, Load::Ready(shown) if shown.job_id == run.job_id)
+        {
+            modal.mark
+        } else {
+            None
+        }
+    });
+    let mark = finding
+        .chart
+        .as_ref()
+        .and_then(|chart| chart.marks.get(selected?));
+    if let (Some(mark), Some(chart)) = (mark, &finding.chart) {
+        details = details.child(
+            line(visuals::mark_description(mark, chart), kit)
+                .key("analysis-selected-mark")
+                .wrap(),
+        );
+    }
     if let Some(data) = &finding.data {
         details = details.child(match data {
-            FindingData::Table { columns, rows } => value_table(columns, rows, compact, kit),
-            FindingData::Graph { nodes, edges } => graph(nodes, edges, kit),
+            FindingData::Table { columns, rows } => value_table(
+                columns,
+                rows,
+                compact,
+                mark.and_then(|mark| mark.table_row),
+                kit,
+            ),
+            FindingData::Graph { nodes, edges } => graph(nodes, edges, selected, kit),
             _ => quiet("Result format unavailable", kit),
         });
     }
-    for (row_index, row_id) in finding.evidence.iter().enumerate() {
+    let mut cited: Vec<&String> = if let Some(mark) = mark {
+        mark.evidence.iter().collect()
+    } else if let Some(FindingData::Graph { edges, .. }) = &finding.data {
+        selected
+            .and_then(|index| edges.get(index))
+            .map_or_else(Vec::new, |edge| {
+                finding
+                    .evidence
+                    .iter()
+                    .filter(|id| **id == edge.from || **id == edge.to)
+                    .collect()
+            })
+    } else {
+        Vec::new()
+    };
+    let related = cited.len();
+    if related == 2
+        && matches!(
+            finding.lens.unwrap_or(run.lens),
+            Lens::Resolve | Lens::EntityLinkReview
+        )
+    {
+        if let (Some(Load::Ready(first)), Some(Load::Ready(second))) = (
+            state.analysis.evidence.get(cited[0]),
+            state.analysis.evidence.get(cited[1]),
+        ) {
+            let fields = evidence_fields(state, run, first.values.len());
+            let rows: Vec<_> = fields
+                .into_iter()
+                .zip(first.values.iter().zip(&second.values))
+                .filter(|(field, _)| {
+                    run.scope.fields.is_empty() || run.scope.fields.contains(field)
+                })
+                .map(|(field, (left, right))| {
+                    vec![
+                        field,
+                        left.clone().unwrap_or_else(|| "Missing".to_owned()),
+                        right.clone().unwrap_or_else(|| "Missing".to_owned()),
+                    ]
+                })
+                .collect();
+            if !rows.is_empty() {
+                details = details
+                    .child(heading("Compare source records", kit).wrap())
+                    .child(
+                        value_table(
+                            &["Field".to_owned(), first.id.clone(), second.id.clone()],
+                            &rows,
+                            compact,
+                            None,
+                            kit,
+                        )
+                        .key("analysis-candidate-comparison"),
+                    );
+            }
+        }
+    }
+    for id in &finding.evidence {
+        if !cited.contains(&id) {
+            cited.push(id);
+        }
+    }
+    for (row_index, row_id) in cited.into_iter().enumerate() {
+        if selected.is_some() && row_index == related {
+            details = details.child(quiet("Examples from the finding", kit).wrap());
+        }
         let read = row_id.clone();
         let key = format!("{id}-evidence-{row_index}");
         let mut evidence = rune::col().gap(4.0).w_full().min_w(0.0);
         match state.analysis.evidence.get(row_id) {
             Some(Load::Ready(row)) => {
-                let fields = match &state.analysis.profile {
-                    Load::Ready(profile)
-                        if profile.key == run.scope.dataset
-                            && profile.revision == run.scope.revision =>
-                    {
-                        profile.fields.clone()
-                    }
-                    _ => (1..=row.values.len())
-                        .map(|index| format!("Column {index}"))
-                        .collect(),
-                };
+                let fields = evidence_fields(state, run, row.values.len());
                 let values = row
                     .values
                     .iter()
@@ -1948,7 +2269,7 @@ fn finding_row(
                             .wrap(),
                         kit,
                     ))
-                    .child(value_table(&fields, &[values], true, kit));
+                    .child(value_table(&fields, &[values], true, None, kit));
             }
             Some(Load::Loading) => {
                 evidence = evidence.child(glyph_label(
@@ -1992,7 +2313,24 @@ fn finding_row(
     item.child(details)
 }
 
-fn value_table(columns: &[String], rows: &[Vec<String>], compact: bool, kit: &Kit) -> El {
+fn evidence_fields(state: &State, run: &AnalysisRun, count: usize) -> Vec<String> {
+    match &state.analysis.profile {
+        Load::Ready(profile)
+            if profile.key == run.scope.dataset && profile.revision == run.scope.revision =>
+        {
+            profile.fields.clone()
+        }
+        _ => (1..=count).map(|index| format!("Column {index}")).collect(),
+    }
+}
+
+fn value_table(
+    columns: &[String],
+    rows: &[Vec<String>],
+    compact: bool,
+    selected: Option<usize>,
+    kit: &Kit,
+) -> El {
     let stacked = compact || columns.len() > 5;
     let mut body = rune::col()
         .role("table")
@@ -2016,7 +2354,12 @@ fn value_table(columns: &[String], rows: &[Vec<String>], compact: bool, kit: &Ki
             },
         ));
     }
-    for row in rows {
+    let selected = selected.filter(|&index| index < rows.len());
+    let indices = selected
+        .into_iter()
+        .chain((0..rows.len()).filter(|&index| selected != Some(index)));
+    for row_index in indices {
+        let row = &rows[row_index];
         let mut record = if stacked { rune::col() } else { rune::row() }
             .role("row")
             .w_full()
@@ -2025,6 +2368,12 @@ fn value_table(columns: &[String], rows: &[Vec<String>], compact: bool, kit: &Ki
             .padding(5.0)
             .radius(4.0)
             .fill(kit.c.layer_02);
+        if selected == Some(row_index) {
+            record = record
+                .key("analysis-selected-evidence-row")
+                .label("Selected chart value")
+                .border(1.0, kit.c.border_focus);
+        }
         for (index, value) in row.iter().enumerate() {
             let label = if stacked {
                 format!(
@@ -2048,7 +2397,7 @@ fn value_table(columns: &[String], rows: &[Vec<String>], compact: bool, kit: &Ki
     body
 }
 
-fn graph(nodes: &[GraphNode], edges: &[GraphEdge], kit: &Kit) -> El {
+fn graph(nodes: &[GraphNode], edges: &[GraphEdge], selected: Option<usize>, kit: &Kit) -> El {
     let node_name = |id: &str| {
         nodes
             .iter()
@@ -2062,7 +2411,7 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], kit: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(5.0);
-    for edge in edges {
+    for (index, edge) in edges.iter().enumerate() {
         let (icon, label, tone) = match edge.kind {
             GraphEdgeKind::Recorded => (&icons::CONNECT, "Recorded", StatusTone::Accent),
             GraphEdgeKind::SharedAttribute => (&icons::ROLES, "Shared attribute", StatusTone::Info),
@@ -2076,24 +2425,30 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], kit: &Kit) -> El {
             .w(24.0)
             .border(1.0, tone.fg())
             .a11y_hidden();
-        graph = graph.child(
-            rune::row()
-                .role("listitem")
-                .label(format!("{from} to {to} · {label}"))
-                .center_y()
-                .gap(6.0)
-                .flex_wrap()
-                .w_full()
-                .min_w(0.0)
-                .child(quiet(from, kit).wrap())
-                .child(if edge.kind == GraphEdgeKind::Candidate {
-                    connector.border_dash(3.0, 2.0)
-                } else {
-                    connector
-                })
-                .child(quiet(to, kit).wrap())
-                .child(ui_components::status_pill(label, Some(icon), tone, kit)),
-        );
+        let row = rune::row()
+            .role("listitem")
+            .label(format!("{from} to {to} · {label}"))
+            .center_y()
+            .gap(6.0)
+            .flex_wrap()
+            .w_full()
+            .min_w(0.0)
+            .child(quiet(from, kit).wrap())
+            .child(if edge.kind == GraphEdgeKind::Candidate {
+                connector.border_dash(3.0, 2.0)
+            } else {
+                connector
+            })
+            .child(quiet(to, kit).wrap())
+            .child(ui_components::status_pill(label, Some(icon), tone, kit));
+        graph = graph.child(if selected == Some(index) {
+            row.key("analysis-selected-evidence-edge")
+                .padding(4.0)
+                .radius(4.0)
+                .border(1.0, kit.c.border_focus)
+        } else {
+            row
+        });
     }
     if edges.is_empty() {
         graph = graph.child(quiet("No relationships in scope", kit));

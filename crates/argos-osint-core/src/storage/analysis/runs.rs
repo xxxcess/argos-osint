@@ -15,8 +15,7 @@ use super::super::repo::Repository;
 use super::super::tx::{run_tx, RetryPolicy, Tx, TxError};
 use super::{graph, hash, scoped_dataset_in, SOURCE_CHANGED};
 
-const ALGORITHM_VERSION: &str = "deterministic-v2";
-const PRIOR_ALGORITHM_VERSION: &str = "deterministic-v1";
+const ALGORITHM_VERSION: &str = "deterministic-v3";
 const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -32,7 +31,8 @@ fn scope_key_for(scope: &AnalysisScope, version: &str) -> Result<String, TxError
 fn compatible_scope_keys(scope: &AnalysisScope) -> Result<Vec<String>, TxError> {
     Ok(vec![
         scope_key(scope)?,
-        scope_key_for(scope, PRIOR_ALGORITHM_VERSION)?,
+        scope_key_for(scope, "deterministic-v2")?,
+        scope_key_for(scope, "deterministic-v1")?,
     ])
 }
 
@@ -236,7 +236,7 @@ pub async fn latest_publications(
     let membership = jobs_view::activity_membership();
     let private = jobs_view::activity_private();
     let mut script = String::new();
-    for index in 0..Lens::ALL.len() {
+    for (index, _) in Lens::products().enumerate() {
         write!(
             script,
             "SELECT id, saved_at, record::id(id) AS job_id FROM analysis_run
@@ -253,7 +253,7 @@ pub async fn latest_publications(
         .bind(("activity_scope", authority_scope.to_owned()))
         .bind(("activity_deployment", activity_scope.deployment_id.clone()))
         .bind(("activity_node", activity_scope.workstation_id.clone()));
-    for (index, lens) in Lens::ALL.into_iter().enumerate() {
+    for (index, lens) in Lens::products().enumerate() {
         lookup = lookup.bind((format!("lens{index}"), lens.id()));
     }
     #[derive(SurrealValue)]
@@ -262,7 +262,7 @@ pub async fn latest_publications(
     }
     let mut output = lookup.await?.check()?;
     let mut published = Vec::new();
-    for (index, lens) in Lens::ALL.into_iter().enumerate() {
+    for (index, lens) in Lens::products().enumerate() {
         let rows: Vec<ProductRow> = output.take(index)?;
         if let Some(row) = rows.into_iter().next() {
             published.push(PublishedProduct::new(lens, row.job_id));

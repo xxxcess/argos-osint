@@ -1232,6 +1232,15 @@ mod native {
                 ("analysis-product-modal", |state| {
                     analysis_scene(state, "product-modal")
                 }),
+                ("analysis-product-evidence", |state| {
+                    analysis_scene(state, "product-evidence")
+                }),
+                ("analysis-product-graph", |state| {
+                    analysis_scene(state, "product-graph")
+                }),
+                ("analysis-product-change", |state| {
+                    analysis_scene(state, "product-change")
+                }),
                 ("analysis-apps", |state| analysis_scene(state, "apps")),
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")

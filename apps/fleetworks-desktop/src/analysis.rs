@@ -17,6 +17,7 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
@@ -55,6 +56,13 @@ pub(crate) enum FieldRole {
     Target,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ProductView {
+    #[default]
+    Overview,
+    Evidence,
+}
+
 #[derive(Default)]
 pub(crate) struct CsvImport {
     pub(crate) path: Option<PathBuf>,
@@ -67,6 +75,9 @@ pub(crate) struct CsvImport {
 pub(crate) struct ProductModal {
     pub(crate) title: String,
     pub(crate) run: Load<AnalysisRun>,
+    pub(crate) view: ProductView,
+    pub(crate) finding: Option<usize>,
+    pub(crate) mark: Option<usize>,
     job_id: String,
     scope: Option<AnalysisScope>,
     lens: Option<Lens>,
@@ -131,7 +142,7 @@ impl AnalysisState {
 
     pub(crate) fn current_run(&self, lens: Lens) -> Option<&AnalysisRun> {
         self.run.as_ref().filter(|run| {
-            (run.lens == lens || run.mode == RunMode::Full)
+            (run.lens == lens || (run.mode == RunMode::Full && !lens.is_combined()))
                 && self.scope.as_ref() == Some(&run.scope)
         })
     }
@@ -257,7 +268,18 @@ pub(crate) fn prerequisite(lens: Lens, scope: &AnalysisScope) -> Option<&'static
     match lens {
         Lens::Ensemble if scope.group_field.is_none() => Some("Choose a group field"),
         Lens::Pulse if scope.order_field.is_none() => Some("Choose an ordered field"),
-        Lens::Oracle if scope.target_field.is_none() => Some("Choose a target field"),
+        Lens::ChangeInvestigation => {
+            let (Some(order), Some(group), Some(measure)) =
+                (&scope.order_field, &scope.group_field, &scope.target_field)
+            else {
+                return Some("Choose a date, group, and measure field");
+            };
+            (order == group || order == measure || group == measure)
+                .then_some("Choose a different field for each role")
+        }
+        lens if lens.requires_target() && scope.target_field.is_none() => {
+            Some("Choose a target field")
+        }
         _ => None,
     }
 }
@@ -711,10 +733,15 @@ impl State {
         let suggestion = self.analysis.product(lens).cloned().filter(|product| {
             matches!(
                 product.status,
-                ProductStatus::Recommended | ProductStatus::Available
+                ProductStatus::Recommended | ProductStatus::Available | ProductStatus::NeedsInput
             )
         });
-        if build && (suggestion.is_none() || !self.analysis.profile_completed()) {
+        if build
+            && (suggestion
+                .as_ref()
+                .is_none_or(|product| product.status == ProductStatus::NeedsInput)
+                || !self.analysis.profile_completed())
+        {
             return;
         }
         if use_suggestion {
@@ -722,7 +749,10 @@ impl State {
                 scope.fields = product.fields;
                 scope.group_field = product.group_field;
                 scope.order_field = product.order_field;
-                if matches!(lens, Lens::Pulse | Lens::Ensemble) {
+                if matches!(
+                    lens,
+                    Lens::Pulse | Lens::Ensemble | Lens::ChangeInvestigation
+                ) {
                     scope.target_field = product.measure_field;
                 } else {
                     scope.target_field = None;
@@ -730,7 +760,7 @@ impl State {
                 self.analysis.target_confirmed = false;
             }
         }
-        if lens == Lens::Oracle && !self.analysis.target_confirmed {
+        if lens.requires_target() && !self.analysis.target_confirmed {
             if let Some(scope) = &mut self.analysis.scope {
                 scope.target_field = None;
             }
@@ -771,6 +801,9 @@ impl State {
             ProductModal {
                 title,
                 run: Load::Loading,
+                view: ProductView::Overview,
+                finding: None,
+                mark: None,
                 job_id,
                 scope: self.analysis.scope.clone(),
                 lens: Some(lens),
@@ -786,6 +819,9 @@ impl State {
                 ProductModal {
                     title: "Analysis findings".to_owned(),
                     run: Load::Loading,
+                    view: ProductView::Overview,
+                    finding: None,
+                    mark: None,
                     job_id,
                     scope: None,
                     lens: None,
@@ -864,10 +900,96 @@ impl State {
         }
     }
 
+    pub(crate) fn select_analysis_product_view(&mut self, view: ProductView) {
+        if let Some(modal) = &mut self.analysis.product_modal {
+            modal.view = view;
+            self.analysis.picker = None;
+        }
+    }
+
+    pub(crate) fn select_analysis_product_finding(&mut self, index: usize) {
+        if let Some(modal) = &mut self.analysis.product_modal {
+            modal.finding = Some(index);
+            modal.mark = None;
+            self.analysis.picker = None;
+        }
+    }
+
+    pub(crate) fn select_analysis_product_mark(&mut self, index: usize, mark: usize, tx: &mut Tx) {
+        let Some(modal) = &mut self.analysis.product_modal else {
+            return;
+        };
+        let Load::Ready(run) = &modal.run else {
+            return;
+        };
+        let Some(finding) = run.findings.get(index) else {
+            return;
+        };
+        let example_ids = if let Some(chart) = &finding.chart {
+            chart.marks.get(mark).map(|mark| mark.evidence.clone())
+        } else {
+            match &finding.data {
+                Some(FindingData::Graph { edges, .. }) => edges.get(mark).map(|edge| {
+                    [&edge.from, &edge.to]
+                        .into_iter()
+                        .filter(|id| finding.evidence.contains(id))
+                        .cloned()
+                        .collect()
+                }),
+                _ => None,
+            }
+        };
+        if let Some(example_ids) = example_ids {
+            let matching = matches!(
+                finding.lens.unwrap_or(run.lens),
+                Lens::Resolve | Lens::EntityLinkReview
+            );
+            modal.finding = Some(index);
+            modal.mark = Some(mark);
+            modal.view = ProductView::Evidence;
+            self.analysis.expanded.insert(index);
+            self.analysis.picker = None;
+            let key = format!("analysis-finding-{index}");
+            tx.focus(key.clone(), tx.focus_visible());
+            tx.scroll_into_view(key);
+            if matching && example_ids.len() == 2 {
+                for id in example_ids {
+                    self.read_analysis_evidence(id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn reopen_analysis_product_setup(&mut self, tx: &mut Tx) {
+        let Some(modal) = &self.analysis.product_modal else {
+            return;
+        };
+        let Load::Ready(run) = &modal.run else {
+            return;
+        };
+        if self.analysis.data != Some(DataPage::Profile) || modal.scope.is_none() {
+            return;
+        }
+        let run = run.clone();
+        self.close_analysis_output();
+        self.analysis.restore_product_focus = None;
+        self.analysis.scope = Some(run.scope.clone());
+        self.analysis.data = Some(DataPage::Lens(run.lens));
+        self.analysis.target_confirmed =
+            run.lens.requires_target() && run.scope.target_field.is_some();
+        self.analysis.retry_run = None;
+        self.analysis.stage();
+        self.analysis.set_run(run);
+        tx.focus("analysis-app-back", tx.focus_visible());
+    }
+
     pub(crate) fn set_analysis_role(&mut self, role: FieldRole, field: Option<String>) {
         if matches!(role, FieldRole::Target) {
             self.analysis.target_confirmed = field.is_some()
-                && (self.analysis.current_lens() == Some(Lens::Oracle)
+                && (self
+                    .analysis
+                    .current_lens()
+                    .is_some_and(Lens::requires_target)
                     || self.analysis.confirmation);
         }
         let Some(scope) = &mut self.analysis.scope else {
@@ -976,7 +1098,9 @@ impl State {
         else {
             return;
         };
-        if mode != RunMode::Full && prerequisite(lens, &scope).is_some() {
+        if (mode == RunMode::Full && lens.is_combined())
+            || (mode != RunMode::Full && prerequisite(lens, &scope).is_some())
+        {
             return;
         }
         if self.analysis.retry_run.as_ref().is_some_and(|request| {
@@ -1123,7 +1247,7 @@ impl State {
                             state.analysis.data = Some(DataPage::Lens(run.lens));
                             state.analysis.scope = Some(run.scope.clone());
                             state.analysis.target_confirmed = run.scope.target_field.is_some()
-                                && (run.lens == Lens::Oracle || run.mode == RunMode::Full);
+                                && (run.lens.requires_target() || run.mode == RunMode::Full);
                             let descriptor = match &state.analysis.datasets {
                                 Load::Ready(datasets) => datasets.iter().find(|item| {
                                     item.key == run.scope.dataset
@@ -1441,7 +1565,18 @@ mod tests {
                     && element.rect[3] > 0.0
                     && element.visible == element.rect
             }));
+            assert!(runtime.find("analysis-product-visual").is_some());
+            press(&mut runtime, "analysis-visual-0-1");
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("analysis-selected-evidence-row")
+                    && element.rect[3] > 0.0
+                    && element.visible == element.rect
+            }));
+            let modal = runtime.state.analysis.product_modal.as_ref().unwrap();
+            assert_eq!(modal.mark, Some(1));
             assert!(runtime.find("analysis-finding-0-evidence-0").is_some());
+            press(&mut runtime, "analysis-product-overview");
+            assert!(runtime.find("analysis-visual-0-1").is_some());
             assert!(runtime.state.analysis.last_request.is_none());
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Escape,
@@ -1457,6 +1592,36 @@ mod tests {
                         && element.focused
                 ));
         }
+    }
+
+    #[test]
+    fn graph_edge_opens_the_corresponding_relationship_evidence() {
+        let mut runtime = runtime("product-graph", (640.0, 480.0));
+        press(&mut runtime, "analysis-visual-0-0");
+        assert!(runtime.find("analysis-selected-evidence-edge").is_some());
+        assert!(runtime.find("analysis-finding-0-evidence-0").is_some());
+    }
+
+    #[test]
+    fn combined_products_preserve_suggested_roles_and_require_a_model_target() {
+        let mut ready = runtime("profile-model", (1280.0, 800.0));
+        press(&mut ready, "analysis-product-change_investigation-open");
+        assert_eq!(
+            ready.state.analysis.data,
+            Some(DataPage::Lens(Lens::ChangeInvestigation))
+        );
+        press(&mut ready, "analysis-run-continue");
+        assert!(matches!(
+            &ready.state.analysis.last_request,
+            Some(AnalysisRequest::Run { scope, lens: Lens::ChangeInvestigation, mode: RunMode::Continue, .. })
+                if scope.group_field.as_deref() == Some("carrier") && scope.target_field.as_deref() == Some("delivery_minutes")
+        ));
+        press(&mut ready, "analysis-app-back");
+        press(&mut ready, "analysis-product-model_readiness-open");
+        let scope = ready.state.analysis.scope.as_ref().expect("model scope");
+        assert_eq!(scope.order_field.as_deref(), Some("event_time"));
+        assert!(scope.target_field.is_none());
+        assert!(ready.find("analysis-prerequisite").is_some());
     }
 
     #[test]

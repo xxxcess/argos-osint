@@ -2,6 +2,9 @@
 
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::ChartData;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::CsvDelimiter;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
@@ -25,6 +28,7 @@ use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
+use crate::analysis::ProductView;
 use crate::analysis::JOB_OPERATION;
 use crate::app::Load;
 use crate::app::Page;
@@ -249,6 +253,15 @@ fn profile_fixture(source: &DatasetRef, running: bool) -> DatasetProfile {
             .to_owned(),
         ),
     ];
+    let mut change = DatasetProduct::new(
+        Lens::ChangeInvestigation,
+        comparison,
+        "Dates, carriers, and delivery minutes support a change investigation".to_owned(),
+    );
+    change.order_field = Some("event_time".to_owned());
+    change.group_field = Some("carrier".to_owned());
+    change.measure_field = Some("delivery_minutes".to_owned());
+    profile.products.push(change);
     if !running {
         let fits_model = profile.rows_profiled <= 4_096;
         let mut oracle = DatasetProduct::new(
@@ -267,6 +280,15 @@ fn profile_fixture(source: &DatasetRef, running: bool) -> DatasetProfile {
         );
         oracle.title = "Delay risk assessment".to_owned();
         profile.products.push(oracle);
+        if fits_model {
+            let mut model = DatasetProduct::new(
+                Lens::ModelReadiness,
+                ProductStatus::NeedsInput,
+                "Confirm the target and review the dated holdout".to_owned(),
+            );
+            model.order_field = Some("event_time".to_owned());
+            profile.products.push(model);
+        }
     }
     profile
 }
@@ -289,7 +311,69 @@ fn delivery_finding() -> Finding {
             &["2026-08-24", "515", "72 min"],
         ],
     ));
+    let marks = [
+        ("2026-08-17", 54, 488, "csv-7"),
+        ("2026-08-24", 72, 515, "csv-9"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (week, minutes, count, row))| {
+        let mut mark = ChartMark::new(week, minutes.into());
+        mark.position = Some(index as i64);
+        mark.count = Some(count);
+        mark.table_row = Some(index);
+        mark.evidence.push(row.to_owned());
+        mark
+    })
+    .collect();
+    let mut chart = ChartData::new(ChartKind::Line, "minutes", marks);
+    chart.x_label = Some("Week starting".to_owned());
+    result.chart = Some(chart);
     result
+}
+
+fn change_finding() -> Finding {
+    let mut finding = Finding::new(
+        "Mean delivery time rose 18 minutes".to_owned(),
+        "Boreal contributed 15 minutes. Both carriers made up half of each week's eligible records.".to_owned(),
+        "Matched UTC weeks and group contributions".to_owned(),
+        Verification::Observed,
+    )
+    .with_stage(Stage::Analyze);
+    finding.denominator = Some(960);
+    finding.data = Some(table(
+        &[
+            "Group",
+            "Earlier mean",
+            "Later mean",
+            "Usable each week",
+            "Contribution",
+        ],
+        &[
+            &["Overall", "54", "72", "480", "18"],
+            &["Atlas", "50", "56", "240", "3"],
+            &["Boreal", "58", "88", "240", "15"],
+        ],
+    ));
+    let marks = [
+        ("Overall", 54, 72, 960),
+        ("Atlas", 50, 56, 480),
+        ("Boreal", 58, 88, 480),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (label, earlier, later, count))| {
+        let mut mark = ChartMark::new(label, later.into());
+        mark.comparison = Some(earlier.into());
+        mark.count = Some(count);
+        mark.table_row = Some(index);
+        mark
+    })
+    .collect();
+    let mut chart = ChartData::new(ChartKind::Paired, "minutes", marks);
+    chart.comparison_labels = Some(["Aug 17".to_owned(), "Aug 24".to_owned()]);
+    finding.chart = Some(chart);
+    finding
 }
 
 impl State {
@@ -397,15 +481,23 @@ impl State {
         }
 
         let blocked = scene == "stage-blocked";
-        let published = matches!(scene, "published" | "published-option" | "product-modal");
+        let published = matches!(
+            scene,
+            "published"
+                | "published-option"
+                | "product-modal"
+                | "product-evidence"
+                | "product-graph"
+                | "product-change"
+        );
         let lens = match scene {
             "sentinel" => Lens::Sentinel,
             "resolve" => Lens::Resolve,
-            "nexus" => Lens::Nexus,
+            "nexus" | "product-graph" => Lens::Nexus,
+            "product-change" => Lens::ChangeInvestigation,
             "ensemble" => Lens::Ensemble,
-            "pulse" | "stage-blocked" | "published" | "published-option" | "product-modal" => {
-                Lens::Pulse
-            }
+            "pulse" | "stage-blocked" | "published" | "published-option" | "product-modal"
+            | "product-evidence" => Lens::Pulse,
             "oracle" => Lens::Oracle,
             "spectrum" | "inline-evidence" | "jobs-running" | "jobs-failed"
             | "workstation-status" | "assistant-off" => Lens::Spectrum,
@@ -413,7 +505,7 @@ impl State {
         };
         let source = if blocked {
             actors
-        } else if published {
+        } else if published && scene != "product-graph" {
             delivery_fixture()
         } else {
             csv
@@ -421,8 +513,15 @@ impl State {
         self.analysis.use_profile(source.clone());
         self.analysis.workspace = Load::Ready(profile_fixture(&source, false));
         if let Some(scope) = &mut self.analysis.scope {
-            if published {
-                scope.group_field = Some("region".to_owned());
+            if published && scene != "product-graph" {
+                scope.group_field = Some(
+                    if lens == Lens::ChangeInvestigation {
+                        "carrier"
+                    } else {
+                        "region"
+                    }
+                    .to_owned(),
+                );
                 scope.order_field = Some("event_time".to_owned());
                 scope.target_field = Some("delivery_minutes".to_owned());
             } else if !blocked {
@@ -481,7 +580,11 @@ impl State {
             run.receipts.push(receipt);
         }
         if published {
-            run.findings = vec![delivery_finding()];
+            run.findings = vec![match scene {
+                "product-graph" => finding(lens),
+                "product-change" => change_finding(),
+                _ => delivery_finding(),
+            }];
             if let Load::Ready(profile) = &mut self.analysis.workspace {
                 profile
                     .published
@@ -553,18 +656,28 @@ impl State {
                 self.seed_bbk_fixture("workstation");
                 self.fixture_workstation_active_jobs(vec![job(&run, "running")]);
             }
-            "published-option" | "product-modal" => {
+            "published-option" | "product-modal" | "product-evidence" | "product-graph"
+            | "product-change" => {
                 self.page = Page::Brain;
                 self.analysis.data = Some(DataPage::Profile);
-                if scene == "product-modal" {
+                if scene != "published-option" {
                     self.analysis.expanded.insert(0);
+                    let evidence = scene == "product-evidence";
                     self.analysis.product_modal = Some(ProductModal {
-                        title: "Trend brief".to_owned(),
+                        title: DatasetProduct::new(lens, ProductStatus::Available, String::new())
+                            .title,
                         job_id: run.job_id.clone(),
                         scope: Some(run.scope.clone()),
                         lens: Some(lens),
-                        opener: "analysis-product-pulse-open".to_owned(),
+                        opener: format!("analysis-product-{}-open", lens.id()),
                         run: Load::Ready(run),
+                        view: if evidence {
+                            ProductView::Evidence
+                        } else {
+                            ProductView::Overview
+                        },
+                        finding: evidence.then_some(0),
+                        mark: evidence.then_some(1),
                     });
                 }
             }

@@ -14,6 +14,7 @@ use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
 
+mod composition;
 mod history;
 mod oracle;
 mod pca;
@@ -172,9 +173,12 @@ pub fn run_stage(
             }
         },
         Stage::Publish => {
-            if upstream_findings.iter().any(|finding| {
+            let verified = upstream_findings.iter().any(|finding| {
                 finding.stage == Stage::Verify && finding.verification == Verification::Verified
-            }) {
+            });
+            if verified
+                && (!lens.is_combined() || upstream_findings.iter().any(is_analysis_candidate))
+            {
                 let available = upstream_findings
                     .iter()
                     .filter(|finding| verification_candidate(finding))
@@ -334,7 +338,9 @@ fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>
         (Stage::Extract, _) => Ok(profile::extract(source)),
         (Stage::Vet, _) => Ok(profile::vet(source)),
         (Stage::Organize, Lens::Nexus) => relations::graph(source),
-        (Stage::Organize, Lens::Resolve) => relations::index_summary(source),
+        (Stage::Organize, Lens::Resolve | Lens::EntityLinkReview) => {
+            relations::index_summary(source)
+        }
         (Stage::Organize, Lens::Ensemble) => profile::groups(source, false),
         (Stage::Organize, Lens::Pulse) => history::sequence(source, false),
         (Stage::Organize, _) => Err("This lens does not require a graph, group or sequence index."),
@@ -345,6 +351,9 @@ fn compute(stage: Stage, lens: Lens, source: &Source<'_>) -> Result<Vec<Finding>
         (Stage::Analyze, Lens::Ensemble) => profile::groups(source, true),
         (Stage::Analyze, Lens::Pulse) => history::sequence(source, true),
         (Stage::Analyze, Lens::Oracle) => oracle::prediction(source),
+        (Stage::Analyze, Lens::ChangeInvestigation) => composition::change_investigation(source),
+        (Stage::Analyze, Lens::EntityLinkReview) => composition::entity_link_review(source),
+        (Stage::Analyze, Lens::ModelReadiness) => composition::model_readiness(source),
         _ => Err("This lens is unavailable in the current engine."),
     }?;
     for finding in &mut findings {
@@ -360,6 +369,24 @@ fn verification_candidate(finding: &Finding) -> bool {
     )
 }
 
+fn is_analysis_candidate(finding: &Finding) -> bool {
+    finding.stage == Stage::Analyze && verification_candidate(finding)
+}
+
+pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool {
+    if recomputed.stage != saved.stage || recomputed.title != saved.title {
+        return false;
+    }
+    if saved.chart.is_none() && recomputed.chart.is_some() {
+        // Checkpoints written before charts can still verify their original output.
+        let mut expected = recomputed.clone();
+        expected.chart = None;
+        expected == *saved
+    } else {
+        recomputed == saved
+    }
+}
+
 fn verify(
     lens: Lens,
     source: &Source<'_>,
@@ -371,6 +398,9 @@ fn verify(
         .collect();
     if candidates.is_empty() {
         return Err("Run a supported stage before verification.");
+    }
+    if lens.is_combined() && !upstream_findings.iter().any(is_analysis_candidate) {
+        return Err("The selected fields could not produce the requested dataset product.");
     }
     let recomputed: Vec<Finding> = [
         Stage::Ingest,
@@ -385,10 +415,18 @@ fn verify(
     .collect();
     let authorized_ids: BTreeSet<&str> = source.rows.iter().map(|row| row.id.as_str()).collect();
     if candidates.iter().any(|candidate| {
-        !recomputed.contains(candidate)
+        !recomputed
+            .iter()
+            .any(|expected| reproduces_finding(expected, candidate))
             || candidate
                 .evidence
                 .iter()
+                .chain(
+                    candidate
+                        .chart
+                        .iter()
+                        .flat_map(|chart| chart.marks.iter().flat_map(|mark| &mark.evidence)),
+                )
                 .any(|id| !authorized_ids.contains(id.as_str()))
     }) {
         return Err(

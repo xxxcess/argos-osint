@@ -82,7 +82,15 @@ For an installed-app walkthrough, select **Workstation → Choose folder → Add
 
 The Linux native CI lane runs the real private IPC parity harness and captures the production Rune views at 1280×800 and 640×480. Keep the source revision, workflow run and artifact together when reporting results.
 
-The opt-in benchmark reports imported bytes, elapsed time and peak resident memory for a generated CSV. Set `FLEETWORKS_ANALYSIS_BENCH_BYTES` from 1 KiB to 1 GiB according to available storage.
+The scoped Linux x86-64 Embedded PR check imports a synthetic 200 MiB CSV. It uses the same importer as the full benchmark, verifies the row count, and records bytes, rows, elapsed time and sampled peak resident memory in the Actions job summary. The initial size targets about five minutes for the import itself, not including builds or runner setup. Other platforms and full compatibility runs do not repeat the import.
+
+Run [Embedded compatibility](../../../.github/workflows/embedded.yml) with `csv-import-profile=benchmark-1gib` for the exact 1 GiB import. This is a manual diagnostic, not part of routine checks. Use `smoke` to time just the 200 MiB profile on demand. Both options use one Linux x86-64 runner rather than the compatibility matrix.
+
+```sh
+gh workflow run embedded.yml --ref <branch> -f csv-import-profile=benchmark-1gib
+```
+
+For local diagnostics, set `FLEETWORKS_ANALYSIS_BENCH_BYTES` from 1 KiB to 1 GiB according to available storage:
 
 ```sh
 FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \

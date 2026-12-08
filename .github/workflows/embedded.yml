@@ -19,6 +19,12 @@ on:
         type: boolean
         default: false
   workflow_dispatch:
+    inputs:
+      csv-import-profile:
+        description: Run an isolated CSV import instead of the platform matrix
+        type: choice
+        default: none
+        options: [none, smoke, benchmark-1gib]
 
 concurrency:
   group: embedded-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.sha }}
@@ -41,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJson(github.event_name == 'workflow_dispatch' && inputs.head == '' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-15"},{"name":"macOS Intel","os":"macos-15-intel"}]' || inputs.arch == 'amd64' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || inputs.arch == 'arm64' && '[{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]' || '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]') }}
+        platform: ${{ fromJson(contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || github.event_name == 'workflow_dispatch' && inputs.head == '' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"},{"name":"macOS arm64","os":"macos-15"},{"name":"macOS Intel","os":"macos-15-intel"}]' || inputs.arch == 'amd64' && '[{"name":"Linux x86_64","os":"ubuntu-24.04"}]' || inputs.arch == 'arm64' && '[{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]' || '[{"name":"Linux x86_64","os":"ubuntu-24.04"},{"name":"Linux aarch64","os":"ubuntu-24.04-arm"}]') }}
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: ${{ matrix.platform.os == 'ubuntu-24.04-arm' && !inputs.scoped && 120 || 90 }}
     steps:
@@ -65,6 +71,7 @@ jobs:
           workspaces: . -> target/agents
           cache-on-failure: true
       - name: Restrict SQLite to Jobs persistence and forbid LanceDB
+        if: ${{ !contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -150,5 +157,32 @@ jobs:
             --test storage_classifier_admission --test storage_classifier_calibration \
             --test storage_classifier_single_domain --test storage_indexed_links
       - name: Local matrix leg (embedded)
-        if: '!inputs.scoped'
+        if: ${{ !inputs.scoped && !contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) }}
         run: bash scripts/local_matrix.sh --storage embedded
+      # The scoped AMD64 lane already built this exact test graph. Keep slower
+      # ARM and Mac lanes free of duplicate imports; 1 GiB is always opt-in.
+      - name: Verify CSV import and report timings
+        if: >-
+          ${{ contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) ||
+              (inputs.scoped && runner.os == 'Linux' && runner.arch == 'X64') }}
+        timeout-minutes: ${{ contains(fromJSON('["smoke","benchmark-1gib"]'), inputs.csv-import-profile) && 85 || 12 }}
+        env:
+          CSV_IMPORT_PROFILE: ${{ inputs.csv-import-profile }}
+          ARGOS_SURREAL_MODE: embedded
+          ARGOS_SURREAL_REQUIRED: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$CSV_IMPORT_PROFILE" in
+            ''|none|smoke) export FLEETWORKS_ANALYSIS_BENCH_BYTES=209715200 ;; # 200 MiB
+            benchmark-1gib) export FLEETWORKS_ANALYSIS_BENCH_BYTES=1073741824 ;;
+            *) echo '::error::Unexpected CSV import profile'; exit 2 ;;
+          esac
+          test_name=storage::analysis::tests::csv_import_resource_measurement
+          log="$RUNNER_TEMP/csv-import.log"
+          python3 scripts/agent_cargo.py test --locked \
+            -p argos-api-host -p argos-osint-api -p argos-osint-core -p fleetworks-jobs \
+            --no-default-features --features embedded,nlp,classifier --lib --bins --no-fail-fast \
+            -- "$test_name" --exact --ignored --nocapture 2>&1 | tee "$log"
+          grep -Fq "test $test_name ... ok" "$log"
+          grep -F "CSV import bytes=$FLEETWORKS_ANALYSIS_BENCH_BYTES rows=" "$log" >> "$GITHUB_STEP_SUMMARY"

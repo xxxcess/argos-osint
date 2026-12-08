@@ -393,32 +393,43 @@ async fn csv_import_resource_measurement() {
 
     use fleetworks_contracts::analysis::MAX_ANALYSIS_CSV_BYTES;
 
-    let budget_bytes = std::env::var("FLEETWORKS_ANALYSIS_BENCH_BYTES")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(32 * 1024 * 1024_u64);
+    let budget_bytes = match std::env::var("FLEETWORKS_ANALYSIS_BENCH_BYTES") {
+        Ok(value) => value.parse::<u64>().expect("valid CSV fixture byte count"),
+        Err(std::env::VarError::NotPresent) => 32 * 1024 * 1024,
+        Err(error) => panic!("cannot read CSV fixture byte count: {error}"),
+    };
     assert!((1024..=MAX_ANALYSIS_CSV_BYTES).contains(&budget_bytes));
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("synthetic.csv");
     let repo = repo(root.path()).await;
     let header = b"region,month,value,padding\n";
-    let row = format!("south,2025-10,40,{}\n", "a".repeat(448));
-    let rows = (budget_bytes - header.len() as u64) / row.len() as u64;
-    let bytes = header.len() as u64 + rows * row.len() as u64;
+    let row = format!("south,2025-10,40,{}", "a".repeat(448));
+    let row_bytes = row.len() as u64 + 1; // Include the newline.
+    let data_bytes = budget_bytes - header.len() as u64;
+    let rows = data_bytes / row_bytes;
+    // Put the remainder in the last row so the 1 GiB profile tests the exact limit.
+    let tail = "a".repeat((data_bytes % row_bytes) as usize);
     let mut digest = Sha256::new();
     let mut file = BufWriter::new(std::fs::File::create(&path).unwrap());
     file.write_all(header).unwrap();
     digest.update(header);
-    for _ in 0..rows {
+    for index in 0..rows {
         file.write_all(row.as_bytes()).unwrap();
         digest.update(row.as_bytes());
+        if index + 1 == rows {
+            file.write_all(tail.as_bytes()).unwrap();
+            digest.update(tail.as_bytes());
+        }
+        file.write_all(b"\n").unwrap();
+        digest.update(b"\n");
     }
     file.flush().unwrap();
     drop(file);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), budget_bytes);
     let request = CsvUploadRequest::new(
         "Resource fixture".to_owned(),
         format!("{:x}", digest.finalize()),
-        bytes,
+        budget_bytes,
         CsvDelimiter::Comma,
     )
     .unwrap();
@@ -450,7 +461,7 @@ async fn csv_import_resource_measurement() {
     let imported = imported.unwrap();
     assert_eq!(imported.row_count, Some(rows));
     eprintln!(
-        "CSV import bytes={bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
+        "CSV import bytes={budget_bytes} rows={rows} elapsed_ms={} rss_before_bytes={before} sampled_peak_rss_bytes={}",
         elapsed.as_millis(),
         peak.load(Ordering::Relaxed)
     );

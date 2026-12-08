@@ -89,6 +89,8 @@ def render(lane, arch, sha, run_id, source_ref, *, full=False, capture_ui=False,
         "stream-gate": inbox_qa, "probe-all-models": probe_all_models,
         "pilot-cache-key": "", "pilot-cache-phase": "", "storage": storage,
         "queue": queue,
+        # Depot renders routine checks only. Larger import runs require direct Actions dispatch.
+        "csv-import-profile": "none",
         "pack-run-id": run_id,
         "backend-matrix": json.dumps([{
             "arch": arch, "runner": runner, "machine": machine, "target": target,

@@ -43,6 +43,9 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      review-pr:
+        type: string
+        default: ''
     secrets:
       depot-review-ci-token:
         required: false
@@ -73,6 +76,10 @@ jobs:
     name: Linux app / x86_64-unknown-linux-gnu
     if: inputs.linux-native
     uses: ./.github/workflows/fleetworks-native-linux-route.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
     with:
       expected-head: ${{ inputs.head }}
       provider: ${{ inputs.review-runner }}
@@ -82,6 +89,7 @@ jobs:
       capture-ui: ${{ inputs.publish }}
       release-version: ${{ inputs.release-version }}
       inbox-qa: ${{ inputs.inbox-qa }}
+      review-pr: ${{ inputs.review-pr }}
     secrets:
       depot-ci-token: ${{ inputs.review-runner == 'depot' && secrets.depot-review-ci-token || '' }}
 

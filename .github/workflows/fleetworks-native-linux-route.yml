@@ -28,6 +28,9 @@ on:
       inbox-qa:
         type: boolean
         default: false
+      review-pr:
+        type: string
+        default: ''
     secrets:
       depot-ci-token:
         required: false
@@ -90,3 +93,16 @@ jobs:
       release-version: ${{ inputs.release-version }}
     secrets:
       token: ${{ secrets.depot-ci-token }}
+
+  review_labels:
+    name: Synchronize the Linux review package
+    needs: [github, depot]
+    if: ${{ !cancelled() && inputs.review-pr != '' && inputs.profile == 'debug' }}
+    uses: ./.github/workflows/fleetworks-review-labels.yml
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    with:
+      pr: ${{ inputs.review-pr }}
+      head: ${{ inputs.expected-head }}

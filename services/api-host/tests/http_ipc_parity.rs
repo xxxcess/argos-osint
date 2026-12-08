@@ -1623,7 +1623,7 @@ async fn verify_confirmed_analysis_builds(
         assert_eq!(output.config_hash, attempt.config_hash);
         assert_eq!(output.rows_read, 4);
     }
-    (status, first)
+    (status, *first)
 }
 
 #[tokio::test]
@@ -1688,7 +1688,7 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     verify_analysis_latest(&client, &delivered_trend).await;
     assert_eq!(
         client.analysis(confirmed_status).await,
-        Ok(AnalysisResponse::BuildAttempt(Some(confirmed)))
+        Ok(AnalysisResponse::BuildAttempt(Some(Box::new(confirmed))))
     );
     assert_eq!(
         dataset_profile(&client, &profile_scope).await,

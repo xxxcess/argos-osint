@@ -309,7 +309,9 @@ impl State {
                 }
                 state.analysis.builds.recommendation_request = None;
                 state.analysis.builds.recommendation = match result {
-                    Ok(AnalysisResponse::Recommendation(plan)) => Load::Ready(plan),
+                    Ok(AnalysisResponse::Recommendation(plan)) => {
+                        Load::Ready(plan.map(|plan| *plan))
+                    }
                     Err(error) => Load::Failed(error),
                     _ => Load::Failed("Recommendation unavailable.".to_owned()),
                 };
@@ -574,7 +576,7 @@ impl State {
                         Ok(AnalysisResponse::BuildPlan(plan))
                             if plan.config == draft.config.canonical() =>
                         {
-                            Load::Ready(plan)
+                            Load::Ready(*plan)
                         }
                         Ok(AnalysisResponse::BuildInvalid(reason)) | Err(reason) => {
                             Load::Failed(reason)
@@ -798,7 +800,7 @@ impl State {
                 if confirms_attempt(&attempt.saved, &received) =>
             {
                 attempt.status_error = None;
-                observe_build(attempt, received);
+                observe_build(attempt, *received);
             }
             Ok(AnalysisResponse::BuildAttempt(None))
                 if !submit

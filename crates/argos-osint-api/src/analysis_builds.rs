@@ -42,7 +42,7 @@ impl LocalGateway {
             )
             .await?;
         }
-        Ok(AnalysisResponse::Recommendation(plan))
+        Ok(AnalysisResponse::Recommendation(plan.map(Box::new)))
     }
 
     pub(super) async fn validate_analysis_build(
@@ -53,7 +53,7 @@ impl LocalGateway {
         let key = profile_key(context, &config.scope)?;
         let validated = self.checked_analysis_plan(context, config, &key).await;
         match validated {
-            Ok(Ok(plan)) => Ok(AnalysisResponse::BuildPlan(plan)),
+            Ok(Ok(plan)) => Ok(AnalysisResponse::BuildPlan(Box::new(plan))),
             Ok(Err(reason)) => Ok(AnalysisResponse::BuildInvalid(reason.to_owned())),
             Err(error)
                 if matches!(error.status, StatusCode::CONFLICT | StatusCode::BAD_REQUEST) =>
@@ -124,7 +124,8 @@ impl LocalGateway {
     ) -> Result<AnalysisResponse, DispatchError> {
         Ok(AnalysisResponse::BuildAttempt(
             self.confirmed_attempt(context, request_id, original_registration)
-                .await?,
+                .await?
+                .map(Box::new),
         ))
     }
 
@@ -251,5 +252,5 @@ fn replay(
     if &attempt.config != config || attempt.plan_id != plan_id {
         return Err(request_conflict());
     }
-    Ok(AnalysisResponse::BuildAttempt(Some(attempt)))
+    Ok(AnalysisResponse::BuildAttempt(Some(Box::new(attempt))))
 }

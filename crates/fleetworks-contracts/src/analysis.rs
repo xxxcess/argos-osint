@@ -788,10 +788,10 @@ pub enum AnalysisResponse {
     Datasets(Vec<DatasetRef>),
     Dataset(DatasetRef),
     Profile(DatasetProfile),
-    Recommendation(Option<ProductBuildPlan>),
-    BuildPlan(ProductBuildPlan),
+    Recommendation(Option<Box<ProductBuildPlan>>),
+    BuildPlan(Box<ProductBuildPlan>),
     BuildInvalid(String),
-    BuildAttempt(Option<ProductBuildAttempt>),
+    BuildAttempt(Option<Box<ProductBuildAttempt>>),
     Run(AnalysisRun),
     Latest(Option<AnalysisRun>),
     Evidence(AnalysisRow),
@@ -850,13 +850,59 @@ fn validate_request_id(value: &str) -> Result<(), AnalysisContractError> {
 #[cfg(test)]
 mod tests {
     use super::AnalysisRequest;
+    use super::AnalysisResponse;
+    use super::AnalysisRun;
     use super::AnalysisScope;
     use super::CsvDelimiter;
     use super::CsvUploadRequest;
     use super::DatasetKey;
     use super::Lens;
+    use super::ProductBuildAttempt;
+    use super::ProductBuildConfig;
+    use super::ProductBuildCoverage;
+    use super::ProductBuildPlan;
     use super::RunMode;
     use super::MAX_ANALYSIS_CSV_BYTES;
+
+    #[test]
+    fn product_build_response_variants_keep_the_wire_value_shape() {
+        let scope = AnalysisScope::new(DatasetKey::Actors, "rev-1".to_owned());
+        let config = ProductBuildConfig::new(
+            scope.clone(),
+            Lens::Spectrum,
+            RunMode::Continue,
+            "profile-1".to_owned(),
+        );
+        let plan = ProductBuildPlan::new(config, ProductBuildCoverage::new(4, true, 4, 4));
+        let run = AnalysisRun::new(
+            "analysis-1".to_owned(),
+            scope,
+            Lens::Spectrum,
+            RunMode::Continue,
+        );
+        let attempt = ProductBuildAttempt::new(run, &plan);
+        let fixtures = [
+            (
+                AnalysisResponse::Recommendation(Some(Box::new(plan.clone()))),
+                serde_json::json!({"response": "recommendation", "value": &plan}),
+            ),
+            (
+                AnalysisResponse::BuildPlan(Box::new(plan.clone())),
+                serde_json::json!({"response": "build_plan", "value": &plan}),
+            ),
+            (
+                AnalysisResponse::BuildAttempt(Some(Box::new(attempt.clone()))),
+                serde_json::json!({"response": "build_attempt", "value": &attempt}),
+            ),
+        ];
+        for (response, expected) in fixtures {
+            assert_eq!(serde_json::to_value(&response).unwrap(), expected);
+            assert_eq!(
+                serde_json::from_value::<AnalysisResponse>(expected).unwrap(),
+                response
+            );
+        }
+    }
 
     #[test]
     fn scope_keys_columns_and_request_ids_are_bounded() {

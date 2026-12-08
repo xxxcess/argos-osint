@@ -41,8 +41,8 @@ fn product_attempt_survives_reopen_and_is_authority_scoped() {
 
     let reopened = NativeContainer::open_settings(&home).expect("reopen installation");
     assert_eq!(
-        reopened.product_builds(&authority).unwrap(),
-        [first.clone()]
+        reopened.product_builds(&authority).unwrap().as_slice(),
+        std::slice::from_ref(&first)
     );
     assert!(reopened.product_builds(&"b".repeat(64)).unwrap().is_empty());
 

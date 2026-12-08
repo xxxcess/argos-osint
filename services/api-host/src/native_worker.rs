@@ -710,9 +710,11 @@ async fn handle(
                     store,
                     &lease.task,
                     cancel.clone(),
-                    relinquish_on_shutdown,
-                    previous_pressure.map(|streak| streak.since_ms),
-                    grant.as_ref(),
+                    crate::setup_jobs::ExecutionAdmission {
+                        embedded: relinquish_on_shutdown,
+                        previous_pressure_since_ms: previous_pressure.map(|streak| streak.since_ms),
+                        grant: grant.as_ref(),
+                    },
                 )
                 .await?
                 {

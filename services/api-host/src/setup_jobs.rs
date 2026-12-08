@@ -151,15 +151,20 @@ pub(crate) async fn seed_resource_demand(
     ))
 }
 
+/// Execution-host admission state for one claimed maintenance delivery.
+pub(crate) struct ExecutionAdmission<'a> {
+    pub(crate) embedded: bool,
+    pub(crate) previous_pressure_since_ms: Option<i64>,
+    pub(crate) grant: Option<&'a Arc<Grant>>,
+}
+
 pub(crate) async fn execute(
     repo: &Repository,
     workspace: PathBuf,
     store: &DatasetStore,
     task: &ClaimedTask,
     cancel: Arc<AtomicBool>,
-    embedded: bool,
-    previous_pressure_since_ms: Option<i64>,
-    grant: Option<&Arc<Grant>>,
+    admission: ExecutionAdmission<'_>,
 ) -> anyhow::Result<SetupOutcome> {
     let payload = setup_jobs::payload(repo, &task.job_id, &task.input_hash).await?;
     anyhow::ensure!(
@@ -174,7 +179,8 @@ pub(crate) async fn execute(
         .path_for_job(repo, &task.job_id, &dataset)
         .await
         .context("setup_dataset_unavailable")?;
-    let reclaim_unused_memory = embedded && payload.operation == MaintenanceOperation::SeedActors;
+    let reclaim_unused_memory =
+        admission.embedded && payload.operation == MaintenanceOperation::SeedActors;
     let started = Instant::now();
     // Read on every admission poll, not copied: a raised memory budget must
     // reach a seed that is already waiting.
@@ -194,7 +200,7 @@ pub(crate) async fn execute(
     } else {
         0
     };
-    let budget = if let Some(grant) = grant {
+    let budget = if let Some(grant) = admission.grant {
         let allocation = resources().context("embedded resource allocation missing")?;
         Ok(bulk_pressure::ParserBudget::with_grant(
             allocation,
@@ -208,7 +214,7 @@ pub(crate) async fn execute(
             &cancel,
             bulk_pressure::Admission::new(reclaim_unused_memory, required_retained_bytes),
             resources,
-            previous_pressure_since_ms,
+            admission.previous_pressure_since_ms,
         )
         .await
     };

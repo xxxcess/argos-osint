@@ -104,6 +104,8 @@ use crate::readiness::MaintenanceRequest;
 use crate::readiness::ACTOR_SEED_PATH;
 use crate::readiness::CLASSIFIER_TRAIN_PATH;
 use crate::readiness::WORKSTATION_READINESS_PATH;
+use crate::resource_admission::ResourceAdmissionRequest;
+use crate::resource_admission::RESOURCE_ADMISSION_PATH;
 use crate::search::ActorBrowseQuery;
 use crate::search::ActorSearchQuery;
 use crate::search::ACTOR_BROWSE_PATH;
@@ -787,6 +789,7 @@ pub enum IpcOperation {
     BbkPause(ControlRequest),
     BbkResume(ControlRequest),
     Analysis(AnalysisRequest),
+    ResourceAdmission(ResourceAdmissionRequest),
 }
 
 impl fmt::Debug for IpcOperation {
@@ -907,6 +910,7 @@ impl fmt::Debug for IpcOperation {
             Self::BbkPause(_) => f.write_str("BbkPause(..)"),
             Self::BbkResume(_) => f.write_str("BbkResume(..)"),
             Self::Analysis(_) => f.write_str("Analysis(..)"),
+            Self::ResourceAdmission(_) => f.write_str("ResourceAdmission(..)"),
         }
     }
 }
@@ -990,6 +994,7 @@ impl IpcOperation {
         "bbk_pause",
         "bbk_resume",
         "analysis",
+        "resource_admission",
     ];
 
     /// If this operation is one of the guarded job lifecycle actions, return its
@@ -1112,6 +1117,7 @@ impl IpcOperation {
             Self::BbkPause(_) => "bbk_pause",
             Self::BbkResume(_) => "bbk_resume",
             Self::Analysis(_) => "analysis",
+            Self::ResourceAdmission(_) => "resource_admission",
         }
     }
 
@@ -1197,6 +1203,7 @@ impl IpcOperation {
             Self::BbkPause(_) => (IpcMethod::Post, BBK_PAUSE_PATH),
             Self::BbkResume(_) => (IpcMethod::Post, BBK_RESUME_PATH),
             Self::Analysis(_) => (IpcMethod::Post, ANALYSIS_ROUTE_LABEL),
+            Self::ResourceAdmission(_) => (IpcMethod::Post, RESOURCE_ADMISSION_PATH),
         }
     }
 

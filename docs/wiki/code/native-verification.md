@@ -71,6 +71,13 @@ To discover names, use a separate `native-ui --agent --list-scenes` invocation.
 Generation already validates the runtime inventory automatically. `--dry-run`
 prints the requested plan without building or asserting scene availability.
 
+For Dataset Intelligence, use `analysis-data-collections`,
+`analysis-data-filtered`, `analysis-import`, and `analysis-profile` to check the
+catalog and ingest path. The `analysis-build-*` scenes cover confirmation,
+edited and invalid drafts, submitting, resource wait, running, failed, and
+ready builds. Review the role controls, footer reachability, and originating
+button at 1280×800 and 640×480.
+
 Output must be a new/empty review directory outside installed applications and
 real protected native settings or preserved legacy folder containers. The default creates a new directory under
 `.agent-scratch/native-ui`; existing evidence is not overwritten. Use ignored
@@ -144,6 +151,7 @@ Inbox QA batches alongside its startup, accessibility and settings captures.
 | Startup and workstation folders | Backend choice, Default and saved folders, first launch, registration checks, recovery and reduced motion. [Startup tests](../../../apps/fleetworks-desktop/src/startup.rs) · [Folder tests](../../../apps/fleetworks-desktop/src/connection_profiles/tests.rs) |
 | Workstation Status, Settings and Commands | Shell and keyboard navigation, readiness disclosure and handoffs, diagnostics, modal focus, Embedded start and stop, and independent CPU and memory presets. [Shell tests](../../../apps/fleetworks-desktop/src/tests.rs) · [Settings tests](../../../apps/fleetworks-desktop/src/workstation_settings.rs) · [Embedded tests](../../../apps/fleetworks-desktop/src/local_backend/tests.rs) · [Command tests](../../../apps/fleetworks-desktop/src/command_panel.rs) |
 | Distributed connection | URL entry, pending approval, retry and re-pair, registration, and explicit session-only access. [Pairing Runtime tests](../../../apps/fleetworks-desktop/src/views.rs) · [Pairing transport tests](../../../apps/fleetworks-desktop/src/pairing/tests.rs) |
+| Data catalog | Dataset-name filtering, direct profile navigation, the floating Ingest action, and restoration of catalog focus and scroll. Use the `analysis-data-collections`, `analysis-data-filtered`, `analysis-data-opaque`, `analysis-data-reduced-motion`, and `analysis-import` Rune scenes. |
 | Actor Maintenance and Search | CSV selection and review, seed and index eligibility, ambiguous request recovery, search editing and stale results, and actor dossier disclosure. [Maintenance tests](../../../apps/fleetworks-desktop/src/maintenance/tests.rs) · [Search tests](../../../apps/fleetworks-desktop/src/tests.rs) |
 | Tools, Vault, and Roles | Tool and key filtering, full tool names and description previews, masked key drafts, review and cancellation, explicit key clearing, catalog model and variant selection, and fallback order. [Configuration Runtime tests](../../../apps/fleetworks-desktop/src/backend_views.rs) |
 | Jobs | Continuous paging and restart after expiry, job details, running Stop, paused Resume and Cancel, queued Cancel, terminal Delete, and logs follow, selection, unread rows and return navigation. [Jobs tests](../../../apps/fleetworks-desktop/src/jobs_query_tests.rs) · [Job action tests](../../../apps/fleetworks-desktop/src/job_actions/tests.rs) · [Log tests](../../../apps/fleetworks-desktop/src/log_tests.rs) |

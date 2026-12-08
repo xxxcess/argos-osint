@@ -24,6 +24,7 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvUploadRequest;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
@@ -55,6 +56,12 @@ use crate::AuthenticatedPrincipal;
 
 const UPLOAD_LIFETIME: Duration = Duration::from_secs(60 * 60);
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(29 * 60);
+const BUILD_SOURCE_CHANGED: &str = "Source revision changed. Reselect the dataset.";
+const BUILD_PROFILE_CHANGED: &str =
+    "The dataset profile changed. Review the current build configuration.";
+
+#[path = "analysis_builds.rs"]
+mod builds;
 
 impl LocalGateway {
     pub(super) async fn dispatch_analysis(
@@ -73,7 +80,9 @@ impl LocalGateway {
             .validate()
             .map_err(|_| DispatchError::bad_request("Invalid analysis request"))?;
         let permission = match request {
-            AnalysisRequest::Run { .. } => Permission::SubmitInteractive,
+            AnalysisRequest::Run { .. } | AnalysisRequest::Build { .. } => {
+                Permission::SubmitInteractive
+            }
             AnalysisRequest::UploadStart(_) => Permission::MaintainBackend,
             _ => Permission::ReadWorkstationActivity,
         };
@@ -101,6 +110,34 @@ impl LocalGateway {
             ),
             AnalysisRequest::Profile { scope } => {
                 AnalysisResponse::Profile(self.ensure_profile(&context, &scope).await?)
+            }
+            AnalysisRequest::Recommend { scope } => {
+                self.recommend_analysis(&context, &scope).await?
+            }
+            AnalysisRequest::ValidateBuild { config } => {
+                self.validate_analysis_build(&context, config).await?
+            }
+            AnalysisRequest::Build {
+                config,
+                plan_id,
+                request_id,
+                registration_id,
+            } => {
+                self.submit_analysis_build(
+                    &context,
+                    config,
+                    &plan_id,
+                    &request_id,
+                    &registration_id,
+                )
+                .await?
+            }
+            AnalysisRequest::BuildStatus {
+                request_id,
+                registration_id,
+            } => {
+                self.analysis_build_status(&context, &request_id, &registration_id)
+                    .await?
             }
             AnalysisRequest::Run {
                 scope,
@@ -345,11 +382,27 @@ impl LocalGateway {
         let input_hash = format!("{:x}", Sha256::digest(input));
         let mut run = AnalysisRun::new(job_id.clone(), scope, lens, mode);
         plan_stages(&mut run, prior.as_ref())?;
+        self.enqueue_analysis(context, &run, request_id, &input_hash, None)
+            .await?;
+        self.analysis_status(context, &job_id).await
+    }
+
+    async fn enqueue_analysis(
+        &self,
+        context: &ResolvedRequest,
+        run: &AnalysisRun,
+        request_id: &str,
+        input_hash: &str,
+        confirmed: Option<(&str, &ProductBuildPlan)>,
+    ) -> Result<(), DispatchError> {
+        let repo = &self.state.repo;
+        let owner = &context.registered()?.workstation_id;
+        let job_id = &run.job_id;
         let admission = crate::admission::capture(&self.state, context, request_id).await?;
         let now = Utc::now();
         let task_id = format!("{job_id}-pipeline");
         let job = NewJob {
-            id: &job_id,
+            id: job_id,
             kind: "analysis",
             operation: analysis::POOL,
             parent: None,
@@ -357,23 +410,27 @@ impl LocalGateway {
         };
         let task = NewTask {
             id: &task_id,
-            job: &job_id,
+            job: job_id,
             pool: analysis::POOL,
             operation: analysis::POOL,
             priority: 50,
             deps: Vec::new(),
-            input_hash: &input_hash,
+            input_hash,
             created_at: now,
         };
         run_tx(repo.db(), RetryPolicy::default(), |tx| {
-            let (job, task, run, admission) = (&job, &task, &run, &admission);
+            let (job, task, admission) = (&job, &task, &admission);
             async move {
                 let created = job_dispatch::submit_in(&tx, job, task).await?;
                 admission
                     .record_in(&tx, job.id, job.operation, created)
                     .await?;
                 if created {
-                    analysis::insert_run_in(&tx, owner, run).await?;
+                    if let Some((key, plan)) = confirmed {
+                        analysis::insert_confirmed_build_in(&tx, owner, run, key, plan).await?;
+                    } else {
+                        analysis::insert_run_in(&tx, owner, run).await?;
+                    }
                 }
                 Ok(())
             }
@@ -383,7 +440,9 @@ impl LocalGateway {
             TxError::Abort(code)
                 if matches!(
                     code.as_str(),
-                    "dispatch_submission_conflict" | "dispatch_submission_retired"
+                    "dispatch_submission_conflict"
+                        | "dispatch_submission_retired"
+                        | "request identity already accepted for different work"
                 ) =>
             {
                 request_conflict()
@@ -392,13 +451,15 @@ impl LocalGateway {
                 StatusCode::TOO_MANY_REQUESTS,
                 "Analysis queue is full. Finish or cancel a queued analysis.",
             ),
-            TxError::Abort(code) if code == analysis::SOURCE_CHANGED => DispatchError::new(
-                StatusCode::CONFLICT,
-                "Source revision changed. Reselect the dataset.",
-            ),
+            TxError::Abort(code) if code == analysis::SOURCE_CHANGED => {
+                DispatchError::new(StatusCode::CONFLICT, BUILD_SOURCE_CHANGED)
+            }
+            TxError::Abort(code) if code == "analysis_profile_changed" => {
+                DispatchError::new(StatusCode::CONFLICT, BUILD_PROFILE_CHANGED)
+            }
             _ => crate::internal(error).into(),
         })?;
-        self.analysis_status(context, &job_id).await
+        Ok(())
     }
 
     async fn cancel_analysis(
@@ -451,7 +512,10 @@ impl LocalGateway {
                 DispatchError::unavailable("Dataset staging store is unavailable")
             })?;
         let binding = datasets::upload_binding(context).ok_or_else(ContextFailure::forbidden)?;
-        let (upload_id, part) = store.begin_analysis_part().await.map_err(crate::internal)?;
+        let (upload_id, part) = store
+            .begin_analysis_part(request.size_bytes)
+            .await
+            .map_err(super::dataset_resource_error)?;
         let started_at = Instant::now();
         let entry = UploadSessionEntry {
             binding,
@@ -475,7 +539,7 @@ impl LocalGateway {
         {
             return Err(DispatchError::new(
                 StatusCode::TOO_MANY_REQUESTS,
-                "Finish or cancel the current CSV import first",
+                "Finish or cancel the current CSV ingestion first",
             ));
         }
         sessions.insert(upload_id.clone(), entry);
@@ -506,13 +570,34 @@ impl LocalGateway {
             .map_err(crate::internal)?;
         let repo = &self.state.repo;
         let registration = context.registered()?;
-        let import = analysis::import_csv(
+        const MIB: u64 = 1024 * 1024;
+        let store =
+            self.services.datasets.as_ref().ok_or_else(|| {
+                DispatchError::unavailable("Dataset staging store is unavailable")
+            })?;
+        let grant = store
+            .reserve_local_resources(
+                format!("ingest:{}", argos_osint_core::store::new_id()),
+                fleetworks_contracts::resource_admission::ResourceVector {
+                    cpu_millicores: 300,
+                    memory_bytes: 32 * MIB,
+                    // The input file remains separately charged through its staging lease.
+                    disk_bytes: request
+                        .size_bytes
+                        .saturating_mul(3)
+                        .saturating_add(16 * MIB),
+                },
+            )
+            .await
+            .map_err(super::dataset_resource_error)?;
+        let import = analysis::import_csv_with_resources(
             repo,
             &registration.workstation_id,
             request,
             path,
             Arc::clone(&entry.cancelled),
             Some((context.authority(), registration)),
+            grant,
         );
         tokio::pin!(import);
         let dataset = tokio::select! {
@@ -521,7 +606,7 @@ impl LocalGateway {
                 entry.cancelled.store(true, Ordering::Release);
                 // Let the importer settle its active batch transaction and join the parser.
                 import.await.map_err(|_| {
-                    DispatchError::new(StatusCode::REQUEST_TIMEOUT, "CSV import timed out")
+                    DispatchError::new(StatusCode::REQUEST_TIMEOUT, "CSV ingestion timed out")
                 })?
             }
         };

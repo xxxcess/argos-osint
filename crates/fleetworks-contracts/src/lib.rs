@@ -22,6 +22,7 @@ pub mod operational_logs;
 pub mod pairing;
 pub mod qa_worker;
 pub mod readiness;
+pub mod resource_admission;
 pub mod search;
 
 pub use client::Client;

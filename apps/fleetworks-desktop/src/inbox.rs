@@ -3371,13 +3371,17 @@ mod tests {
             runtime.frame(3.4);
             assert_eq!(runtime.state.page, Page::Brain);
             assert!(runtime.state.inbox.open);
-            click(&mut runtime, "actor-search/value/input", 3.5);
+            click(&mut runtime, crate::data_catalog::FILTER_INPUT, 3.5);
             runtime.key(rune::KeyEvent {
-                key: rune::Key::Text("fixture actor".into()),
+                key: rune::Key::Text("fixture dataset".into()),
                 mods: rune::Mods::default(),
             });
             runtime.frame(3.9);
-            assert_eq!(runtime.state.brain.query.text, "fixture actor");
+            assert!(runtime
+                .accessibility_json()
+                .to_string()
+                .contains("fixture dataset"));
+            assert!(runtime.state.brain.query.text.is_empty());
             runtime.key(rune::KeyEvent {
                 key: rune::Key::Command('5'),
                 mods: rune::Mods::default(),

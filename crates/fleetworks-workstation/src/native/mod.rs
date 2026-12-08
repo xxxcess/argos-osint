@@ -21,6 +21,7 @@ mod lifecycle_catalog;
 mod lifecycle_tests;
 mod linux_secret_service;
 mod pairing;
+mod product_builds;
 mod rebind;
 mod state;
 #[cfg(test)]
@@ -52,6 +53,9 @@ pub use pairing::PairingCatalogSnapshot;
 pub use pairing::PairingError;
 pub use pairing::PendingPairing;
 pub use pairing::PAIRING_FILE;
+pub use product_builds::ProductBuildAction;
+pub use product_builds::SavedProductBuild;
+pub use product_builds::SavedProductBuildState;
 pub use rebind::RebindAttempt;
 pub use state::BackendBinding;
 pub use state::OperationPhase;

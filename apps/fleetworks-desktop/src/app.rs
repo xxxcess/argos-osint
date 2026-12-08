@@ -286,6 +286,7 @@ pub struct State {
     /// Installed apps and the BBK game.
     pub(crate) bbk: crate::bbk::BbkState,
     pub(crate) analysis: crate::analysis::AnalysisState,
+    pub(crate) data_catalog: crate::data_catalog::DataCatalog,
     /// Cmd/Ctrl+K command panel over a fixed list of known actions.
     pub commands: crate::command_panel::CommandPanel,
     pub page: Page,
@@ -379,6 +380,7 @@ impl Default for State {
             inbox_qa: crate::inbox_qa::InboxQa::default(),
             bbk: crate::bbk::BbkState::default(),
             analysis: crate::analysis::AnalysisState::default(),
+            data_catalog: Default::default(),
             commands: crate::command_panel::CommandPanel::default(),
             page: Page::Workstation,
             setup_gateway: false,
@@ -524,6 +526,7 @@ impl State {
         self.selected_readiness = None;
         self.confirm_maintenance_dialog = false;
         self.inbox.clear_focus_return();
+        self.analysis.builds.discard_draft();
         self.close_analysis_output();
         self.page = if self.connected() || page == Page::Workstation {
             page
@@ -574,10 +577,9 @@ impl State {
         self.host_metrics_revision = self.host_metrics_revision.wrapping_add(1);
         self.connection_profiles.cancel_tests();
         self.readiness_request = None;
-        self.search_request = None;
-        self.actor_catalog.reset();
-        self.actor_catalog_open = false;
+        self.close_actor_catalog();
         self.analysis = crate::analysis::AnalysisState::default();
+        self.data_catalog = Default::default();
         self.dossier_request = None;
         self.registration.request = None;
         self.registration.interface_request = None;
@@ -1036,6 +1038,7 @@ impl State {
     pub(crate) fn has_active_confirmation(&self) -> bool {
         self.stop_embedded_confirmation.is_some()
             || self.maintenance.actor_seed_wizard_open()
+            || self.analysis.builds.draft.is_some()
             || self.confirm_maintenance_dialog
             || self.maintenance.confirmation.is_some()
             || self.configuration.confirmation.is_some()
@@ -1165,7 +1168,11 @@ impl State {
     }
 
     pub fn query_edited(&mut self, tx: &mut Tx) {
+        if !self.actor_search_open() {
+            return;
+        }
         self.brain.edited(tx.clock());
+        tx.scroll_to_y("search-category-results", 0.0);
         self.dossier_request = None;
         if self.brain.pending_at.is_some() {
             tx.wake_after(Duration::from_millis(200));
@@ -1173,6 +1180,9 @@ impl State {
     }
 
     pub fn search_now(&mut self) {
+        if !self.actor_search_open() {
+            return;
+        }
         if self.brain.query.text.trim().is_empty() {
             self.brain.results = Load::Idle;
             self.brain.pending_at = None;
@@ -1245,6 +1255,8 @@ impl State {
     pub(crate) fn close_actor_catalog(&mut self) {
         self.actor_catalog_open = false;
         self.actor_catalog.reset();
+        self.search_request = None;
+        self.brain.cancel_pending_search();
         self.brain.highlighted = None;
         self.close_actor_record();
     }
@@ -1295,6 +1307,9 @@ impl State {
     }
 
     pub fn search_key(&mut self, event: &KeyEvent, repeat: bool) -> bool {
+        if !self.actor_search_open() {
+            return false;
+        }
         match event.key {
             Key::Down => self.brain.move_highlight(true),
             Key::Up => self.brain.move_highlight(false),
@@ -1389,7 +1404,7 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !state.startup.active() && crate::views::shows_workstation_status(state) {
         changed |= state.sync_workstation_status_disclosure();
     }
-    changed |= state.poll_resource_settings();
+    changed |= state.poll_resource_settings(now, tx);
     changed |= state.sync_assistant();
     changed |= state.poll_scoped_logs();
     changed |= state.sync_jobs_binding();
@@ -1440,7 +1455,8 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     state.restore_workstation_index_focus(tx);
-    if !state.brain.in_flight
+    if state.actor_search_open()
+        && !state.brain.in_flight
         && state
             .brain
             .pending_at
@@ -1453,6 +1469,15 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.analysis.builds.draft.is_some() {
+        if event.key == Key::Escape {
+            if !tx.key_repeat() {
+                state.dismiss_product_build(tx);
+            }
+            return true;
+        }
+        return false;
+    }
     if state.startup.distributed_dialog_open() || state.stop_embedded_confirmation.is_some() {
         return false;
     }
@@ -1547,12 +1572,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.is_command('f') && !state.settings_open && !state.tool_key_dialog {
         if let Some(input) = match state.page {
-            Page::Brain => {
-                if state.actor_catalog_open {
-                    state.close_actor_catalog();
-                }
-                Some("actor-search/value/input")
-            }
+            Page::Brain if state.actor_search_open() => Some(crate::search_catalog::ACTOR_SEARCH),
+            Page::Brain if state.data_catalog_open() => Some(crate::data_catalog::FILTER),
             Page::Tools => Some("tool-search/value/input"),
             Page::Vault => Some("vault-search/value/input"),
             _ => None,
@@ -1846,6 +1867,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     let page_body = views::page(state, cx, &kit, &mut layers);
     crate::analysis_views::published_dialog(state, cx, preferences, &kit, &mut layers);
+    crate::analysis_views::build::dialog(state, cx, preferences, &kit, &mut layers);
     // Keep the shell chrome's tint and rim without continuously blurring the backdrop.
     let chrome = |el| material::glass(el, GlassSurface::Chrome, preferences).backdrop_blur(0.0);
 

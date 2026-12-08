@@ -6,7 +6,7 @@ use std::ops::Bound;
 use anyhow::Result;
 use fleetworks_contracts::analysis::{
     AnalysisRow, AnalysisScope, DatasetKey, DatasetRef, MAX_ANALYSIS_FIELD_BYTES,
-    MAX_ANALYSIS_VALUE_BYTES,
+    MAX_ANALYSIS_VALUE_BYTES, MAX_CSV_DATASETS,
 };
 use fleetworks_contracts::bbk::Outcome;
 use sha2::{Digest, Sha256};
@@ -23,14 +23,15 @@ mod runs;
 #[cfg(all(test, feature = "embedded"))]
 mod tests;
 
-pub use csv::{import_csv, CsvImportError};
+pub use csv::{import_csv, import_csv_with_resources, CsvImportError};
 pub use profile::{
-    execute_profile, insert_profile_in, prepare_profile_in, profile_key, read_profile,
-    ProfileAdmission, PROFILE_OPERATION,
+    execute_profile, execute_profile_with_resources, insert_profile_in, prepare_profile_in,
+    profile_key, read_profile, recommend_product, validate_product, ProfileAdmission,
+    PROFILE_OPERATION,
 };
 pub use runs::{
-    insert_run_in, latest_publications, latest_run, read_run, reusable_run, run_for_worker,
-    save_run_for_worker,
+    insert_confirmed_build_in, insert_run_in, latest_publications, latest_run, read_build_attempt,
+    read_run, reusable_run, run_for_worker, save_run_for_worker,
 };
 
 pub const SCHEMA: &str = concat!(
@@ -41,7 +42,6 @@ pub const SCHEMA: &str = concat!(
 /// Existing Jobs delivery receives this Embedded-only operation.
 pub const POOL: &str = "dataset_analysis";
 
-const MAX_CSV_DATASETS: i64 = 100;
 /// Hard cap on rows held by one source page. Each row has independent byte caps.
 pub const MAX_ANALYSIS_PAGE_ROWS: usize = 64;
 const ACTOR_FIELDS: &[&str] = &[
@@ -312,7 +312,7 @@ pub async fn datasets(repo: &Repository, owner: &str) -> Result<Vec<DatasetRef>>
                  ORDER BY imported_at DESC, id ASC LIMIT $limit",
             )
             .bind(("owner", owner.to_owned()))
-            .bind(("limit", MAX_CSV_DATASETS)),
+            .bind(("limit", MAX_CSV_DATASETS as i64)),
         )
         .await?;
         // The timestamp is used for ordering, with the row ID as a stable tie-breaker.

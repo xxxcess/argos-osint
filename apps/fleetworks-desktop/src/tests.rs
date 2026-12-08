@@ -444,14 +444,14 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
 
     runtime.update(|state, tx| {
         state.navigate(Page::Brain);
-        tx.focus("actor-search", true);
+        tx.focus(crate::data_catalog::FILTER, true);
     });
     runtime.frame(3.0);
     let search_focus = |runtime: &Runtime<State>| {
         runtime.elements().into_iter().any(|element| {
             element.focused
                 && element.focus_visible
-                && element.path.split('/').any(|part| part == "actor-search")
+                && element.path.ends_with(crate::data_catalog::FILTER_INPUT)
         })
     };
     assert!(search_focus(&runtime));
@@ -2653,7 +2653,7 @@ pub(crate) fn brain_search_response_fixture() -> ActorSearchResponse {
 
 fn brain_results_fixture() -> State {
     let mut state = registered_fixture();
-    state.page = Page::Brain;
+    state.fixture_show_actor_search();
     state.brain.results = Load::Ready(brain_search_response_fixture());
     state.intents.clear();
     state

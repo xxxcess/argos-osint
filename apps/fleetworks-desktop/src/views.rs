@@ -1437,8 +1437,28 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
     )
     .help(label)
     .expanded(expanded);
+    floating_action_avatar("workstation-connect-strip", avatar)
+        .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
+}
+
+pub(crate) fn data_ingest_control(preferences: ViewPreferences, kit: &Kit) -> El {
+    floating_action_avatar(
+        "data-ingest-strip",
+        workstation_button(
+            ActionButton::icon_only("Ingest", &icons::PAPERCLIP)
+                .key(crate::data_catalog::INGEST)
+                .finish(MetalFinish::FracturedAvatar(StatusTone::Info)),
+            preferences,
+            kit,
+            State::open_analysis_import,
+        )
+        .help("Ingest"),
+    )
+}
+
+fn floating_action_avatar(key: &str, avatar: El) -> El {
     rune::el()
-        .key("workstation-connect-strip")
+        .key(key)
         .pin(
             None,
             None,
@@ -1447,7 +1467,6 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
         )
         .size(WORKSTATION_AVATAR_SIZE, WORKSTATION_AVATAR_SIZE)
         .child(avatar)
-        .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
 }
 
 fn workstation_connection_actions(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -1913,152 +1932,80 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
         .child(rune::col().key(bar_key).w_frac(0.5).child(search))
 }
 
-const ACTOR_SEARCH: &str = "actor-search";
-const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
-const DATA_RESULTS: &str = "actor-results";
-
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
         .for_view(state.fixture, cx.is_reduced_motion());
-    if state.actor_catalog_open {
-        let back = ActionButton::new("Back to Data")
-            .key("search-back")
-            .icon(&icons::CHEVRON_LEFT)
-            .finish(MetalFinish::Gunmetal)
-            .on_press_tx(|state: &mut State, tx| {
-                state.close_actor_catalog();
-                tx.focus(ACTOR_CATALOG_TRIGGER, tx.focus_visible());
-                tx.scroll_to_y(DATA_RESULTS, state.brain.results_scroll.get());
-            })
-            .build(kit, preferences, None);
-        let body = rune::col()
-            .child(
-                rune::row()
-                    .center_y()
-                    .gap(12.0)
-                    .flex_wrap()
-                    .child(back)
-                    .child(heading("Actors", kit).role("heading"))
-                    .children(state.analysis_supported().then(|| {
-                        crate::analysis_views::source_analyze(
-                            fleetworks_contracts::analysis::DatasetKey::Actors,
-                            "analysis-actors-analyze",
-                            preferences,
-                            kit,
-                        )
-                    })),
-            )
-            .child(actor_catalog_records(state, preferences, kit));
-        let scrolled = Rc::new(Cell::new(false));
-        let offset = Rc::clone(&scrolled);
-        return scroll(body, "search-category-results")
-            .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
-            .on_at_bottom(move |state: &mut State, at_bottom| {
-                // A page that fits may start at the bottom. It still offers Load more.
-                if at_bottom && scrolled.get() && state.actor_catalog.continue_automatically() {
-                    state.load_actor_catalog();
-                }
-            });
+    if !state.actor_catalog_open {
+        return crate::data_catalog::view(state, preferences, kit);
     }
 
+    let back = ActionButton::new("Back to Data")
+        .key("search-back")
+        .icon(&icons::CHEVRON_LEFT)
+        .finish(MetalFinish::Gunmetal)
+        .on_press_tx(State::return_from_actor_catalog)
+        .build(kit, preferences, None);
+    let header = rune::row()
+        .center_y()
+        .gap(12.0)
+        .flex_wrap()
+        .child(back)
+        .child(heading("Actors", kit).role("heading"))
+        .children(state.analysis_supported().then(|| {
+            crate::analysis_views::source_analyze(
+                fleetworks_contracts::analysis::DatasetKey::Actors,
+                "analysis-actors-analyze",
+                preferences,
+                kit,
+            )
+        }));
     let search = TextInput::new(&state.brain.query)
         .label("Search actors")
         .placeholder("Search actors")
         .width(None)
+        .leading_icon(kit.glyph.search)
         .on_edit(|state: &mut State| &mut state.brain.query)
         .on_change(|state: &mut State, tx| state.query_edited(tx))
         .on_key(|state: &mut State, event, tx| state.search_key(event, tx.key_repeat()))
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
-        .key(ACTOR_SEARCH);
-    let landing = search_landing(search, "search-landing-bar")
-        .px(20.0)
-        .pt(52.0)
-        .gap(14.0)
-        .child(
-            rune::row()
-                .key("data-collections")
-                .role("list")
-                .label("Data collections")
-                .gap(8.0)
-                .flex_wrap()
-                .child(actor_catalog_avatar(kit))
-                .children(
-                    state
-                        .apps_supported()
-                        .then(|| crate::bbk_timeline::collection_avatar(kit)),
-                )
-                .children(
-                    state
-                        .analysis_supported()
-                        .then(|| crate::analysis_views::collection_avatar(kit)),
-                ),
-        )
-        .children(state.analysis_supported().then(|| {
-            crate::analysis_views::import_button(state, "analysis-data-import", preferences, kit)
-        }));
-    let mut results = rune::col();
-    if !matches!(state.brain.results, Load::Idle) {
-        results = results.child(
-            rune::col()
-                .w_full()
-                .gap(8.0)
-                .child(heading("Actors", kit).role("heading"))
-                .child(actor_search_results(state, preferences, kit)),
-        );
-    } else if state.analysis_supported() {
-        results = results.child(crate::analysis_views::imported_datasets(
-            state,
-            preferences,
-            kit,
-        ));
-    }
-    let offset = Rc::clone(&state.brain.results_scroll);
+        .key(crate::search_catalog::ACTOR_SEARCH);
+    let browsing = matches!(state.brain.results, Load::Idle);
+    let results = if browsing {
+        actor_catalog_records(state, preferences, kit)
+    } else {
+        actor_search_results(state, preferences, kit)
+    };
+    let scrolled = Rc::new(Cell::new(false));
+    let offset = Rc::clone(&scrolled);
     rune::col()
         .w_full()
-        .grow(1.0)
+        .h_full()
         .min_h(0.0)
-        .child(landing)
         .child(
-            scroll(results, DATA_RESULTS)
-                .on_scroll_offset(move |position| offset.set(position.offset[1])),
+            rune::col()
+                .w_full()
+                .px(20.0)
+                .pt(18.0)
+                .gap(10.0)
+                .child(header)
+                .child(search),
         )
-}
-
-fn actor_catalog_avatar(kit: &Kit) -> El {
-    rune::col()
-        .key(ACTOR_CATALOG_TRIGGER)
-        .role("button")
-        .label("Actors")
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .items_center()
-        .w(86.0)
-        .gap(6.0)
-        .padding(6.0)
-        .radius(8.0)
-        .hover(kit.c.layer_02)
         .child(
-            rune::row()
-                .size(46.0, 46.0)
-                .radius(23.0)
-                .center()
-                .fill(kit.c.layer_01)
-                .border(1.0, StatusTone::Accent.border())
-                .child(
-                    rune::icon(&icons::BRAIN, 20.0)
-                        .color(StatusTone::Accent.fg())
-                        .a11y_hidden(),
-                ),
+            scroll(results.key("actor-results"), "search-category-results")
+                .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
+                .on_at_bottom(move |state: &mut State, at_bottom| {
+                    // A page that fits may start at the bottom. It still offers Load more.
+                    if browsing
+                        && at_bottom
+                        && scrolled.get()
+                        && state.actor_catalog.continue_automatically()
+                    {
+                        state.load_actor_catalog();
+                    }
+                }),
         )
-        .child(heading("Actors", kit).a11y_hidden())
-        .on_press_tx(|state: &mut State, tx| {
-            state.close_actor_catalog();
-            state.actor_catalog_open = true;
-            state.load_actor_catalog();
-            tx.focus("search-back", tx.focus_visible());
-        })
 }
 
 fn actor_search_results(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -2459,8 +2406,8 @@ mod tests {
     use crate::pairing::PairingFailure;
     use crate::pairing::PairingStage;
 
-    use super::ACTOR_CATALOG_TRIGGER;
-    use super::ACTOR_SEARCH;
+    use crate::search_catalog::ACTOR_CATALOG_TRIGGER;
+    use crate::search_catalog::ACTOR_SEARCH;
 
     fn runtime(page: Page, setup: bool, size: (f32, f32)) -> Runtime<State> {
         let mut state = State::fixture();
@@ -2480,7 +2427,7 @@ mod tests {
     }
 
     #[test]
-    fn data_shows_actor_search_and_opens_the_catalog_from_the_keyboard() {
+    fn actor_search_starts_inside_the_catalog_opened_from_the_keyboard() {
         let mut state = crate::tests::registered_fixture();
         state.page = Page::Brain;
         let mut runtime = Runtime::new(
@@ -2494,19 +2441,14 @@ mod tests {
         );
         runtime.reduced_motion = true;
         runtime.frame(0.0);
-        assert!(runtime.find(ACTOR_SEARCH).is_some());
+        assert!(runtime.find(ACTOR_SEARCH).is_none());
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
         assert!(!runtime
             .accessibility_json()
             .to_string()
             .contains("Browse by date"));
 
-        runtime.update(|_, tx| tx.focus(ACTOR_SEARCH, true));
-        runtime.frame(0.02);
-        runtime.key(KeyEvent {
-            key: Key::Tab,
-            mods: Mods::default(),
-        });
+        runtime.update(|_, tx| tx.focus(ACTOR_CATALOG_TRIGGER, true));
         runtime.frame(0.02);
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some(ACTOR_CATALOG_TRIGGER) && element.focused
@@ -2517,6 +2459,7 @@ mod tests {
         });
         runtime.frame(0.02);
         assert!(runtime.state.actor_catalog_open);
+        assert!(runtime.find(ACTOR_SEARCH).is_some());
         assert!(runtime.find("search-category-results").is_some());
     }
 

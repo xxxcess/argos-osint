@@ -124,13 +124,23 @@ fn job_state_label(state: &str) -> &str {
     }
 }
 
+fn job_activity_label(job: &crate::backend::ActivityJob) -> &str {
+    if let Some(wait) = job.resource_wait() {
+        wait.label()
+    } else if job.resource_draining() {
+        "Draining"
+    } else {
+        job_state_label(&job.state)
+    }
+}
+
 fn job_worker_sync_summary(job: &crate::backend::ActivityJob) -> String {
     let mut parts = Vec::new();
     if !job.state.is_empty() {
-        parts.push(job.state.clone());
+        parts.push(job_activity_label(job).to_owned());
     }
     if !job.phase.is_empty() && !job.phase.eq_ignore_ascii_case(&job.state) {
-        parts.push(job.phase.clone());
+        parts.push(job.visible_phase().to_owned());
     }
     let progress = match (job.progress_done, job.progress_total) {
         (Some(done), Some(total)) if total > 0 => Some(format!("{done} / {total}")),
@@ -1036,7 +1046,12 @@ fn job_row(
     kit: &Kit,
 ) -> El {
     let id = job.id.clone();
-    let tone = state_tone(&job.state);
+    let tone = if job.resource_wait().is_some() || job.resource_draining() {
+        StatusTone::Warn
+    } else {
+        state_tone(&job.state)
+    };
+    let activity = job_activity_label(job);
     let title = job.display_name();
     let visibility = if job.status_only {
         " · status only"
@@ -1065,12 +1080,7 @@ fn job_row(
                     quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)),
                 ),
         )
-        .child(ui_components::status_pill(
-            job_state_label(&job.state),
-            None,
-            tone,
-            kit,
-        ))
+        .child(ui_components::status_pill(activity, None, tone, kit))
         .child(
             rune::icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(kit.c.text_muted)
@@ -1086,10 +1096,7 @@ fn job_row(
     )
     .key(activity_job_key(&job.id))
     .role("button")
-    .label(format!(
-        "{title} · {}{visibility}",
-        job_state_label(&job.state)
-    ))
+    .label(format!("{title} · {activity}{visibility}"))
     .focusable(true)
     .on_press_tx(move |state: &mut State, tx| {
         state.select_job(&id);
@@ -1347,6 +1354,36 @@ fn log_job_confirmation(
     )
 }
 
+fn job_resources_panel(detail: &crate::backend::JobDetail, kit: &Kit) -> Option<El> {
+    if !crate::backend::job_is_active(&detail.job.state) {
+        return None;
+    }
+    let resources = match &detail.resources {
+        Load::Ready(Some(resources)) => resources,
+        Load::Failed(message) => return Some(quiet(message.clone(), kit).role("status")),
+        _ => return None,
+    };
+    let requested = crate::resource_settings::resource_amounts(resources.requested);
+    let mut panel = rune::col()
+        .key("job-resource-accounting")
+        .w_full()
+        .gap(4.0)
+        .child(quiet(format!("Requested · {requested}"), kit));
+    if let Some(grant) = resources.granted {
+        let granted = crate::resource_settings::resource_amounts(grant);
+        panel = panel.child(quiet(format!("Granted · {granted}"), kit));
+    } else {
+        panel = panel.child(quiet("Grant pending", kit));
+    }
+    if let Some(wait) = resources.waiting {
+        panel = panel.child(quiet(wait.detail(), kit));
+    }
+    Some(panel.child(quiet(
+        format!("Resource settings generation {}", resources.generation),
+        kit,
+    )))
+}
+
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let back = ActionButton::new("Back to jobs")
@@ -1380,21 +1417,32 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
     }
     if let Load::Ready(detail) = &state.backend.detail {
         let detail_title = detail.job.display_name();
-        let tone = state_tone(&detail.job.state);
+        let job = &detail.job;
+        let resources = match &detail.resources {
+            Load::Ready(Some(resources)) if crate::backend::job_is_active(&job.state) => {
+                Some(resources)
+            }
+            _ => None,
+        };
+        let waiting = job
+            .resource_wait()
+            .or_else(|| resources.and_then(|resource| resource.waiting));
+        let draining =
+            job.resource_draining() || resources.is_some_and(|resource| resource.draining);
+        let (label, tone) = if draining {
+            ("Draining", StatusTone::Warn)
+        } else if let Some(wait) = waiting {
+            (wait.label(), StatusTone::Warn)
+        } else {
+            (job_activity_label(job), state_tone(&job.state))
+        };
+        let phase = job.visible_phase().trim();
         let error_summary = job_error_summary(&detail.job);
         let mut details = rune::col().gap(10.0).child(ui_components::section_header(
             Page::Jobs.icon(),
             detail_title,
-            Some(&format!(
-                "{} · {} · {}",
-                detail.job.id, detail.job.state, detail.job.phase
-            )),
-            Some(ui_components::status_pill(
-                job_state_label(&detail.job.state),
-                None,
-                tone,
-                kit,
-            )),
+            Some(&detail.job.id),
+            Some(ui_components::status_pill(label, None, tone, kit)),
             None,
             kit,
         ));
@@ -1405,11 +1453,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             .filter(|(done, total)| *done >= 0 && *total > 0)
         {
             let frac = (done.min(total) as f32 / total as f32).clamp(0.0, 1.0);
-            let prefix = if detail.job.phase.is_empty() {
-                "Progress"
-            } else {
-                detail.job.phase.as_str()
-            };
+            let prefix = if phase.is_empty() { "Progress" } else { phase };
             details = details.child(
                 Progress::new(Some(frac))
                     .label(format!("{prefix} · {done} / {total}"))
@@ -1418,7 +1462,6 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .w_full(),
             );
         } else {
-            let phase = detail.job.phase.trim();
             let known_done = detail.job.progress_done.filter(|done| *done >= 0);
             let progress_label = match (phase.is_empty(), known_done) {
                 (false, Some(done)) => format!("{phase} · {done} processed"),
@@ -1442,6 +1485,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 kit,
             ));
         } else {
+            details = details.children(job_resources_panel(detail, kit));
             if !error_summary.is_empty() {
                 details = details.child(line(error_summary, kit).role("alert"));
             }

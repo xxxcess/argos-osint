@@ -25,6 +25,7 @@ pub mod configuration;
 mod configuration_views;
 pub mod connection;
 pub mod connection_profiles;
+mod data_catalog;
 mod github_dataset;
 pub mod icons;
 pub mod inbox;

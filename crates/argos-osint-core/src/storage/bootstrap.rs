@@ -47,7 +47,8 @@ use super::tx::{run_tx, RetryPolicy, TxError};
 /// decisions, events, entities and relations); existing records are untouched.
 /// v18 adds workstation-owned CSV imports and dataset analysis job artifacts.
 /// v19 adds revision-scoped dataset profiles, publication lookup and job-owned graphs.
-pub const SCHEMA_VERSION: i64 = 19;
+/// v20 persists confirmed product plans alongside their exact analysis runs.
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// Module schemas in apply order: counters before the outbox; the graph
 /// before lifecycle (which indexes `brain_graph_node`); Atlas before its

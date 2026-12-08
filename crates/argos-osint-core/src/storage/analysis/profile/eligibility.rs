@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use fleetworks_contracts::analysis::tentative_products;
+#[cfg(test)]
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
@@ -22,11 +23,18 @@ const DAY_MICROS: i64 = 86_400_000_000;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct ColumnFacts {
-    column: ProfileColumn,
+    pub(super) column: ProfileColumn,
     counts: BTreeMap<u64, u64>,
-    distinct_overflow: bool,
-    weeks: BTreeSet<i64>,
-    integer_values: u64,
+    pub(super) distinct_overflow: bool,
+    pub(super) weeks: BTreeSet<i64>,
+    pub(super) integer_values: u64,
+}
+
+pub(super) struct ObservedCell {
+    pub(super) numeric: bool,
+    pub(super) integer: bool,
+    pub(super) temporal: bool,
+    pub(super) fingerprint: u32,
 }
 
 impl ColumnFacts {
@@ -40,14 +48,17 @@ impl ColumnFacts {
         }
     }
 
-    fn observe(&mut self, value: Option<&str>) {
+    pub(super) fn observe(&mut self, value: Option<&str>) -> Option<ObservedCell> {
         let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
             self.column.missing += 1;
-            return;
+            return None;
         };
-        self.column.numeric += u64::from(analysis::numeric(value).is_some());
-        self.integer_values += u64::from(value.parse::<i64>().is_ok());
-        if let Some(time) = analysis::date_time(value) {
+        let numeric = analysis::numeric(value).is_some();
+        let integer = value.parse::<i64>().is_ok();
+        let time = analysis::date_time(value);
+        self.column.numeric += u64::from(numeric);
+        self.integer_values += u64::from(integer);
+        if let Some(time) = time {
             self.column.temporal += 1;
             if self.weeks.len() < MAX_TRACKED_VALUES {
                 self.weeks
@@ -70,28 +81,34 @@ impl ColumnFacts {
         }
         self.column.distinct_at_least =
             self.counts.len() as u64 + u64::from(self.distinct_overflow);
+        Some(ObservedCell {
+            numeric,
+            integer,
+            temporal: time.is_some(),
+            fingerprint: (fingerprint >> 32) as u32,
+        })
     }
 
     pub(super) fn view(&self) -> ProfileColumn {
         self.column.clone()
     }
 
-    fn groups(&self) -> usize {
+    pub(super) fn groups(&self) -> usize {
         self.counts.values().filter(|&&count| count >= 2).count()
     }
 
-    fn eligible_group(&self, rows: u64) -> bool {
+    pub(super) fn eligible_group(&self, rows: u64) -> bool {
         !self.distinct_overflow
             && self.groups() >= 2
             && covers(rows - self.column.missing, rows)
             && self.column.numeric < rows.saturating_sub(self.column.missing)
     }
 
-    fn comparable_block(&self) -> bool {
+    pub(super) fn comparable_block(&self) -> bool {
         self.counts.values().any(|&count| (2..=24).contains(&count))
     }
 
-    fn dated_comparison(&self, rows: u64) -> bool {
+    pub(super) fn dated_comparison(&self, rows: u64) -> bool {
         if !covers(self.column.temporal, rows) {
             return false;
         }
@@ -110,18 +127,18 @@ impl ColumnFacts {
             .any(|(earlier, later)| later - earlier == 1)
     }
 
-    fn named(&self, keys: &[&str]) -> bool {
+    pub(super) fn named(&self, keys: &[&str]) -> bool {
         self.column
             .name
             .split(|character: char| !character.is_ascii_alphanumeric())
             .any(|word| keys.iter().any(|key| word.eq_ignore_ascii_case(key)))
     }
 
-    fn named_order(&self) -> bool {
+    pub(super) fn named_order(&self) -> bool {
         self.named(&["turn", "sequence", "step"])
     }
 
-    fn identifier_or_label(&self) -> bool {
+    pub(super) fn identifier_or_label(&self) -> bool {
         self.named(&[
             "id", "key", "uuid", "code", "outcome", "target", "label", "status",
         ])
@@ -130,16 +147,23 @@ impl ColumnFacts {
     fn entity_identifier(&self) -> bool {
         self.named(&["id", "identifier", "key", "uuid", "code", "email"])
     }
+
+    pub(super) fn binary_target(&self) -> bool {
+        !self.distinct_overflow
+            && self.counts.len() == 2
+            && self.counts.values().all(|&count| count >= 6)
+    }
 }
 
+#[cfg(test)]
 pub(super) fn observe(columns: &mut [ColumnFacts], row: &AnalysisRow) {
     for (column, value) in columns.iter_mut().zip(&row.values) {
-        column.observe(value.as_deref());
+        let _ = column.observe(value.as_deref());
     }
 }
 
 /// Enough populated values to recommend a role across the input.
-fn covers(valid: u64, rows: u64) -> bool {
+pub(super) fn covers(valid: u64, rows: u64) -> bool {
     rows != 0 && valid >= rows - rows / 5
 }
 

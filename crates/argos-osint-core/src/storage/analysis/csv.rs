@@ -19,6 +19,7 @@ use surrealdb::types::{RecordId, SurrealValue};
 use tokio::sync::mpsc;
 
 use super::super::connect_registry::{self, RegistryAuthority};
+use super::super::job_resources::{CpuSlice, Grant};
 use super::super::jobs::{rid, run, take};
 use super::super::repo::Repository;
 use super::super::tx::{run_tx, RetryPolicy, Tx, TxError};
@@ -53,8 +54,8 @@ impl fmt::Display for CsvImportError {
             Self::AmbiguousDelimiter => {
                 formatter.write_str("Choose comma, tab, or semicolon for this file.")
             }
-            Self::Cancelled => formatter.write_str("CSV import cancelled."),
-            Self::Capacity => formatter.write_str("The workstation reached its CSV import capacity."),
+            Self::Cancelled => formatter.write_str("CSV ingestion cancelled."),
+            Self::Capacity => formatter.write_str("The workstation reached its CSV ingestion capacity."),
             Self::Header => formatter.write_str(
                 "Use a UTF-8 header with 1 to 64 distinct, nonempty column names (up to 128 bytes each).",
             ),
@@ -387,10 +388,10 @@ async fn prepare(
                 &tx,
                 tx.query("SELECT VALUE id FROM analysis_dataset WHERE owner=$owner LIMIT $limit")
                     .bind(("owner", owner.to_owned()))
-                    .bind(("limit", MAX_CSV_DATASETS)),
+                    .bind(("limit", MAX_CSV_DATASETS as i64)),
             )
             .await?;
-            if take::<Vec<RecordId>>(&mut output, 0)?.len() >= MAX_CSV_DATASETS as usize {
+            if take::<Vec<RecordId>>(&mut output, 0)?.len() >= MAX_CSV_DATASETS {
                 return Err(TxError::Abort(CAPACITY.into()));
             }
             run(
@@ -442,11 +443,17 @@ fn stream_batches(
     id: &str,
     already_written: u64,
     output: &mpsc::Sender<Batch>,
+    grant: Option<&Grant>,
 ) -> Result<()> {
     let mut batch = Vec::new();
     let mut retained = 0;
     let mut last = already_written;
+    let cpu_limit = || grant.map_or(1_000, Grant::checkpoint_cpu);
+    let mut cpu = CpuSlice::start(cpu_limit());
     let streamed = scan(file, request, cancel, validated.delimiter, |number, row| {
+        if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
+            cpu.checkpoint(cancel, cpu_limit());
+        }
         if number > already_written {
             // Charge each String allocation and the record key as well as the
             // UTF-8 payload. One wide row can fit independently of the batch.
@@ -473,6 +480,7 @@ fn stream_batches(
         }
         Ok(())
     })?;
+    cpu.checkpoint(cancel, cpu_limit());
     if &streamed != validated || already_written > streamed.rows {
         return Err(CsvImportError::Integrity.into());
     }
@@ -536,6 +544,19 @@ pub async fn import_csv(
     cancel: Arc<AtomicBool>,
     auth: Auth<'_>,
 ) -> Result<DatasetRef> {
+    import_csv_with_resources(repo, owner, request, path, cancel, auth, None).await
+}
+
+/// CPU and disk checkpoints for a staged Embedded companion ingestion.
+pub async fn import_csv_with_resources(
+    repo: &Repository,
+    owner: &str,
+    request: &CsvUploadRequest,
+    path: &Path,
+    cancel: Arc<AtomicBool>,
+    auth: Auth<'_>,
+    grant: Option<Arc<Grant>>,
+) -> Result<DatasetRef> {
     request.validate().map_err(|_| CsvImportError::Header)?;
     let _permit = repo
         .try_lock_analysis_import()
@@ -544,10 +565,19 @@ pub async fn import_csv(
         let path = path.to_owned();
         let request = request.clone();
         let cancel = cancel.clone();
+        let grant = grant.clone();
         move || -> Result<(File, Scan)> {
             let mut file = open_staged(&path, request.size_bytes)?;
+            let cpu_limit = || grant.as_deref().map_or(1_000, Grant::checkpoint_cpu);
+            let mut cpu = CpuSlice::start(cpu_limit());
             let delimiter = detect_delimiter(&mut file, &request, &cancel)?;
-            let validated = scan(&mut file, &request, &cancel, delimiter, |_, _| Ok(()))?;
+            let validated = scan(&mut file, &request, &cancel, delimiter, |number, _| {
+                if number.is_multiple_of(MAX_BATCH_ROWS as u64) {
+                    cpu.checkpoint(&cancel, cpu_limit());
+                }
+                Ok(())
+            })?;
+            cpu.checkpoint(&cancel, cpu_limit());
             file.seek(SeekFrom::Start(0))
                 .map_err(|_| CsvImportError::Integrity)?;
             Ok((file, validated))
@@ -570,6 +600,7 @@ pub async fn import_csv(
             let id = id.clone();
             let request = request.clone();
             let cancel = cancel.clone();
+            let grant = grant.clone();
             move || {
                 stream_batches(
                     file,
@@ -579,11 +610,26 @@ pub async fn import_csv(
                     &id,
                     head.rows_written as u64,
                     &send,
+                    grant.as_deref(),
                 )
             }
         });
         let mut outcome = Ok(());
         while let Some(batch) = batches.recv().await {
+            if let Some(grant) = &grant {
+                let path = path.to_owned();
+                let minimum = grant
+                    .disk_reserve_bytes()
+                    .saturating_add(4 * MAX_BATCH_BYTES as u64);
+                let available = tokio::task::spawn_blocking(move || {
+                    crate::hardware::filesystem_available_bytes(&path)
+                })
+                .await;
+                if !matches!(available, Ok(Some(free)) if free >= minimum) {
+                    outcome = Err(CsvImportError::Capacity.into());
+                    break;
+                }
+            }
             if let Err(error) = save_batch(repo, owner, &id, batch, &cancel).await {
                 outcome = Err(error);
                 break;

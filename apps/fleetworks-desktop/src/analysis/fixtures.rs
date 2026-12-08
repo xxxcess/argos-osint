@@ -25,6 +25,9 @@ use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+use fleetworks_contracts::resource_admission::JobResources;
+use fleetworks_contracts::resource_admission::ResourceVector;
+use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
@@ -134,6 +137,15 @@ fn job(run: &AnalysisRun, status: &str) -> ActivityJob {
         can_delete: false,
         action_reason_code: String::new(),
     }
+}
+
+fn resource_wait_job(run: &AnalysisRun) -> ActivityJob {
+    let mut job = job(run, "queued");
+    job.phase = ResourceWait::Memory.phase().to_owned();
+    job.active_since.clear();
+    job.progress_done = None;
+    job.progress_total = None;
+    job
 }
 
 fn delivery_fixture() -> DatasetRef {
@@ -449,8 +461,30 @@ impl State {
         );
         self.analysis.datasets = Load::Ready(vec![actors.clone(), bbk, csv.clone(), bbk_session]);
         match scene {
-            "data-collections" => {
+            "data-collections" | "data-filtered" => {
                 self.page = Page::Brain;
+                self.analysis.data = None;
+                if let Load::Ready(datasets) = &mut self.analysis.datasets {
+                    let mut delivery = delivery_fixture();
+                    delivery.title = "Delivery events".to_owned();
+                    datasets.extend([
+                        dataset(
+                            DatasetKey::Csv {
+                                id: "fixture-notes".into(),
+                            },
+                            "Incident notes",
+                            "notes-fixture",
+                            &["Incident", "Site"],
+                            240,
+                        ),
+                        delivery,
+                    ]);
+                }
+                self.fixture_filter_datasets(if scene == "data-filtered" {
+                    "warehouse"
+                } else {
+                    ""
+                });
                 return true;
             }
             "import" => {
@@ -463,7 +497,9 @@ impl State {
                 self.analysis.csv.headers = Load::Ready(source.fields);
                 return true;
             }
-            "profiling" | "profile" | "profile-model" => {
+            "profiling" | "profile" | "profile-model" | "build-confirmation" | "build-edited"
+            | "build-invalid" | "build-submitting" | "build-waiting" | "build-running"
+            | "build-failed" | "build-ready" => {
                 let mut source = delivery_fixture();
                 if scene == "profile-model" {
                     source.row_count = Some(1_200);
@@ -474,6 +510,9 @@ impl State {
                 self.analysis.use_profile(source.clone());
                 self.analysis.workspace =
                     Load::Ready(profile_fixture(&source, scene == "profiling"));
+                if scene != "profiling" && scene != "profile-model" {
+                    self.seed_product_build_fixture(scene);
+                }
                 return true;
             }
             "apps" => return self.seed_bbk_fixture("apps"),
@@ -499,8 +538,14 @@ impl State {
             "pulse" | "stage-blocked" | "published" | "published-option" | "product-modal"
             | "product-evidence" => Lens::Pulse,
             "oracle" => Lens::Oracle,
-            "spectrum" | "inline-evidence" | "jobs-running" | "jobs-failed"
-            | "workstation-status" | "assistant-off" => Lens::Spectrum,
+            "spectrum"
+            | "inline-evidence"
+            | "jobs-running"
+            | "jobs-failed"
+            | "jobs-resource-wait"
+            | "workstation-status"
+            | "workstation-resource-wait"
+            | "assistant-off" => Lens::Spectrum,
             _ => return false,
         };
         let source = if blocked {
@@ -534,7 +579,9 @@ impl State {
         let Some(scope) = self.analysis.scope.clone() else {
             return false;
         };
-        let full = matches!(scene, "jobs-running" | "jobs-failed" | "workstation-status");
+        let waiting = matches!(scene, "jobs-resource-wait" | "workstation-resource-wait");
+        let full =
+            waiting || matches!(scene, "jobs-running" | "jobs-failed" | "workstation-status");
         let mode = if full {
             RunMode::Full
         } else if published {
@@ -546,10 +593,13 @@ impl State {
         run.status = match scene {
             "jobs-running" | "workstation-status" => RunStatus::Running,
             "jobs-failed" => RunStatus::Failed,
+            "jobs-resource-wait" | "workstation-resource-wait" => RunStatus::Queued,
             _ => RunStatus::Completed,
         };
         for stage in Stage::ALL {
-            let status = if blocked && stage >= Stage::Analyze {
+            let status = if waiting {
+                StageStatus::Pending
+            } else if blocked && stage >= Stage::Analyze {
                 StageStatus::Skipped
             } else if run.status == RunStatus::Running && stage == Stage::Analyze {
                 StageStatus::Running
@@ -592,7 +642,7 @@ impl State {
             }
         } else if full && run.status == RunStatus::Completed {
             run.findings = Lens::ALL.into_iter().map(finding).collect();
-        } else if !blocked {
+        } else if !blocked && !waiting {
             run.findings = vec![finding(lens)];
         }
         self.analysis.set_run(run.clone());
@@ -633,28 +683,45 @@ impl State {
             self.seed_inbox_qa_fixture(settings, None);
         }
         match scene {
-            "jobs-running" | "jobs-failed" => {
+            "jobs-running" | "jobs-failed" | "jobs-resource-wait" => {
                 self.page = Page::Jobs;
-                let job = job(
-                    &run,
-                    if scene == "jobs-running" {
-                        "running"
-                    } else {
-                        "failed"
-                    },
-                );
+                let job = match scene {
+                    "jobs-running" => job(&run, "running"),
+                    "jobs-failed" => job(&run, "failed"),
+                    _ => resource_wait_job(&run),
+                };
                 self.backend.selected_job = Some(job.id.clone());
                 self.backend.detail = Load::Ready(JobDetail {
                     job,
                     stages: Vec::new(),
                     private_details_available: true,
                     activity_actions_available: false,
+                    resources: if waiting {
+                        Load::Ready(Some(JobResources {
+                            requested: ResourceVector {
+                                cpu_millicores: 350,
+                                memory_bytes: 96 * 1024 * 1024,
+                                disk_bytes: 80 * 1024 * 1024,
+                            },
+                            granted: None,
+                            waiting: Some(ResourceWait::Memory),
+                            generation: 2,
+                            draining: false,
+                        }))
+                    } else {
+                        Load::Idle
+                    },
                     maintenance_result: None,
                 });
             }
-            "workstation-status" => {
+            "workstation-status" | "workstation-resource-wait" => {
                 self.seed_bbk_fixture("workstation");
-                self.fixture_workstation_active_jobs(vec![job(&run, "running")]);
+                let job = if waiting {
+                    resource_wait_job(&run)
+                } else {
+                    job(&run, "running")
+                };
+                self.fixture_workstation_active_jobs(vec![job]);
             }
             "published-option" | "product-modal" | "product-evidence" | "product-graph"
             | "product-change" => {
@@ -668,6 +735,7 @@ impl State {
                             .title,
                         job_id: run.job_id.clone(),
                         scope: Some(run.scope.clone()),
+                        exact_scope: false,
                         lens: Some(lens),
                         opener: format!("analysis-product-{}-open", lens.id()),
                         run: Load::Ready(run),

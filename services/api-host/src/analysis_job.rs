@@ -11,6 +11,7 @@ use argos_osint_core::events::Severity;
 use argos_osint_core::osint::manual::DurableToolOutcome;
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_dispatch::DeliveryLease;
+use argos_osint_core::storage::job_resources::{CpuSlice, Grant};
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::tx::TxError;
 use fleetworks_contracts::analysis::AnalysisRow;
@@ -85,6 +86,7 @@ async fn read_window(
     scope: &AnalysisScope,
     dataset: DatasetRef,
     cancel: &AtomicBool,
+    grant: Option<&Arc<Grant>>,
 ) -> Result<Option<SourceWindow>> {
     let mut window = SourceWindow {
         total_rows: dataset.row_count,
@@ -109,6 +111,7 @@ async fn read_window(
             );
             window.total_rows = Some(total);
         }
+        let cpu = CpuSlice::start(grant.map_or(1_000, |grant| grant.checkpoint_cpu()));
         for row in page.rows {
             used_bytes += raw_row_bytes(&row);
             if used_bytes > engine::MAX_ANALYSIS_BYTES {
@@ -117,6 +120,7 @@ async fn read_window(
             }
             window.rows.push(row);
         }
+        cpu.pace(cancel).await;
         let Some(next) = page.next_cursor else {
             let total = window.rows.len() as u64;
             anyhow::ensure!(
@@ -144,7 +148,8 @@ async fn read_full(
     owner: &str,
     scope: &AnalysisScope,
     dataset: DatasetRef,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    grant: Option<&Arc<Grant>>,
 ) -> Result<Option<ComputeSource>> {
     let mut total_rows = dataset.row_count;
     let mut source = Box::new(engine::FullSource::new(scope, dataset).map_err(anyhow::Error::msg)?);
@@ -176,10 +181,14 @@ async fn read_full(
                     .is_none_or(|next| { !page.rows.is_empty() && cursor.as_ref() != Some(next) }),
             "invalid_analysis_source_page"
         );
+        let cancel = Arc::clone(cancel);
+        let millicores = grant.map_or(1_000, |grant| grant.checkpoint_cpu());
         source = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut cpu = CpuSlice::start(millicores);
             source
                 .observe_page(&page.rows)
                 .map_err(anyhow::Error::msg)?;
+            cpu.checkpoint(&cancel, millicores);
             Ok(source)
         })
         .await??;
@@ -216,7 +225,8 @@ async fn read_source(
     owner: &str,
     run: &AnalysisRun,
     dataset: DatasetRef,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    grant: Option<&Arc<Grant>>,
 ) -> Result<Option<ComputeSource>> {
     let can_scan = can_scan(run);
     if can_scan
@@ -224,11 +234,11 @@ async fn read_source(
             .row_count
             .is_some_and(|total| total > engine::MAX_ANALYSIS_ROWS as u64)
     {
-        return read_full(repo, owner, &run.scope, dataset, cancel).await;
+        return read_full(repo, owner, &run.scope, dataset, cancel, grant).await;
     }
-    match read_window(repo, owner, &run.scope, dataset, cancel).await? {
+    match read_window(repo, owner, &run.scope, dataset, cancel, grant).await? {
         Some(window) if can_scan && window.limit.is_some() => {
-            read_full(repo, owner, &run.scope, window.dataset, cancel).await
+            read_full(repo, owner, &run.scope, window.dataset, cancel, grant).await
         }
         Some(window) => Ok(Some(ComputeSource::Window(window))),
         None => Ok(None),
@@ -264,7 +274,8 @@ async fn fail_stage(
 pub(super) async fn execute(
     repo: &Repository,
     lease: &DeliveryLease,
-    cancel: &AtomicBool,
+    cancel: &Arc<AtomicBool>,
+    grant: Option<&Arc<Grant>>,
 ) -> Result<DurableToolOutcome> {
     let Some((owner, mut run)) = analysis::run_for_worker(repo, &lease.task.job_id).await? else {
         return Ok(DurableToolOutcome::Failed {
@@ -296,7 +307,7 @@ pub(super) async fn execute(
                 "analysis_revision_unavailable",
                 REVISION_UNAVAILABLE,
             )
-            .await
+            .await;
         }
     };
     if cancel.load(Ordering::Acquire) {
@@ -341,7 +352,8 @@ pub(super) async fn execute(
         if source.is_none() || fresh_scan {
             // Drop the first reduction before allocating a second one.
             drop(source.take());
-            let input = match read_source(repo, &owner, &run, dataset.clone(), cancel).await {
+            let input = match read_source(repo, &owner, &run, dataset.clone(), cancel, grant).await
+            {
                 Ok(Some(input)) => input,
                 Ok(None) => return Ok(interrupted()),
                 Err(error) if error.downcast_ref::<analysis::ScopeError>().is_some() => {
@@ -369,38 +381,44 @@ pub(super) async fn execute(
             .filter(|finding| finding.stage < stage)
             .cloned()
             .collect();
+        let millicores = grant.map_or(1_000, |grant| grant.checkpoint_cpu());
+        let phase_cancel = Arc::clone(cancel);
         let task = tokio::task::spawn_blocking(move || {
-            let input = match input.as_ref() {
-                ComputeSource::Window(window) => window,
-                ComputeSource::Full(source) => return source.run_stage(stage, lens, &upstream),
-            };
-            let mut output = if full {
-                engine::run_full_stage(
-                    stage,
-                    &scope,
-                    &input.dataset,
-                    &input.rows,
-                    input.total_rows,
-                    &upstream,
-                )
-            } else {
-                engine::run_stage(
-                    stage,
-                    lens,
-                    &scope,
-                    &input.dataset,
-                    &input.rows,
-                    input.total_rows,
-                    &upstream,
-                )
-            };
-            if let Some(limit) = input.limit {
-                let detail = output.receipt.detail.get_or_insert_with(String::new);
-                if !detail.is_empty() {
-                    detail.push(' ');
+            let mut cpu = CpuSlice::start(millicores);
+            let output = match input.as_ref() {
+                ComputeSource::Full(source) => source.run_stage(stage, lens, &upstream),
+                ComputeSource::Window(input) => {
+                    let mut output = if full {
+                        engine::run_full_stage(
+                            stage,
+                            &scope,
+                            &input.dataset,
+                            &input.rows,
+                            input.total_rows,
+                            &upstream,
+                        )
+                    } else {
+                        engine::run_stage(
+                            stage,
+                            lens,
+                            &scope,
+                            &input.dataset,
+                            &input.rows,
+                            input.total_rows,
+                            &upstream,
+                        )
+                    };
+                    if let Some(limit) = input.limit {
+                        let detail = output.receipt.detail.get_or_insert_with(String::new);
+                        if !detail.is_empty() {
+                            detail.push(' ');
+                        }
+                        detail.push_str(limit);
+                    }
+                    output
                 }
-                detail.push_str(limit);
-            }
+            };
+            cpu.checkpoint(&phase_cancel, millicores);
             output
         });
         let result = task.await;

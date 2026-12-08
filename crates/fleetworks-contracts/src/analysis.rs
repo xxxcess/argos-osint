@@ -13,6 +13,12 @@ pub use charts::ChartMark;
 pub use products::tentative_products;
 pub use products::DatasetProduct;
 pub use products::DatasetProfile;
+pub use products::ProductBuildAttempt;
+pub use products::ProductBuildConfig;
+pub use products::ProductBuildCoverage;
+pub use products::ProductBuildFact;
+pub use products::ProductBuildPlan;
+pub use products::ProductBuildPublication;
 pub use products::ProductStatus;
 pub use products::ProfileColumn;
 pub use products::PublishedProduct;
@@ -22,9 +28,13 @@ use serde::Serialize;
 
 /// Capability advertised only by companions with analysis enabled.
 pub const DATASET_ANALYSIS_FEATURE: &str = "dataset-analysis-v1";
+/// Capability for profile-based recommendations and confirmed build attempts.
+pub const ANALYSIS_RECOMMENDATIONS_FEATURE: &str = "analysis-recommendations-v1";
 
 /// The exact byte ceiling for an uploaded analysis CSV.
 pub const MAX_ANALYSIS_CSV_BYTES: u64 = 1024 * 1024 * 1024;
+/// The workstation's bounded catalog of ingested CSV datasets.
+pub const MAX_CSV_DATASETS: usize = 100;
 /// The maximum display name or column header length.
 pub const MAX_ANALYSIS_FIELD_BYTES: usize = 128;
 /// The maximum number of columns admitted to the analysis pipeline.
@@ -660,6 +670,22 @@ pub enum AnalysisRequest {
     Profile {
         scope: AnalysisScope,
     },
+    Recommend {
+        scope: AnalysisScope,
+    },
+    ValidateBuild {
+        config: ProductBuildConfig,
+    },
+    Build {
+        config: ProductBuildConfig,
+        plan_id: String,
+        request_id: String,
+        registration_id: String,
+    },
+    BuildStatus {
+        request_id: String,
+        registration_id: String,
+    },
     Run {
         scope: AnalysisScope,
         lens: Lens,
@@ -690,7 +716,7 @@ impl AnalysisRequest {
         match self {
             Self::List => Ok(()),
             Self::Dataset(key) => key.validate(),
-            Self::Profile { scope } => {
+            Self::Profile { scope } | Self::Recommend { scope } => {
                 scope.validate()?;
                 if !scope.fields.is_empty()
                     || scope.group_field.is_some()
@@ -700,6 +726,27 @@ impl AnalysisRequest {
                     return Err(AnalysisContractError);
                 }
                 Ok(())
+            }
+            Self::ValidateBuild { config } => config.validate(),
+            Self::Build {
+                config,
+                plan_id,
+                request_id,
+                registration_id,
+            } => {
+                config.validate()?;
+                if plan_id.len() != 64 || !plan_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(AnalysisContractError);
+                }
+                validate_build_registration(registration_id)?;
+                validate_request_id(request_id)
+            }
+            Self::BuildStatus {
+                request_id,
+                registration_id,
+            } => {
+                validate_build_registration(registration_id)?;
+                validate_request_id(request_id)
             }
             Self::Run {
                 scope,
@@ -741,6 +788,10 @@ pub enum AnalysisResponse {
     Datasets(Vec<DatasetRef>),
     Dataset(DatasetRef),
     Profile(DatasetProfile),
+    Recommendation(Option<ProductBuildPlan>),
+    BuildPlan(ProductBuildPlan),
+    BuildInvalid(String),
+    BuildAttempt(Option<ProductBuildAttempt>),
     Run(AnalysisRun),
     Latest(Option<AnalysisRun>),
     Evidence(AnalysisRow),
@@ -775,6 +826,13 @@ fn validate_identifier(value: &str) -> Result<(), AnalysisContractError> {
     } else {
         Err(AnalysisContractError)
     }
+}
+
+fn validate_build_registration(value: &str) -> Result<(), AnalysisContractError> {
+    if value.len() > 128 {
+        return Err(AnalysisContractError);
+    }
+    validate_identifier(value)
 }
 
 fn validate_request_id(value: &str) -> Result<(), AnalysisContractError> {

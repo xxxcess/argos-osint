@@ -69,12 +69,14 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
+use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductStatus;
 use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::bbk::AppPhase;
 use fleetworks_contracts::bbk::AutopilotProgressEvent;
@@ -154,6 +156,7 @@ use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::readiness::WorkstationReadiness;
 use fleetworks_contracts::readiness::ACTOR_SEED_PATH;
 use fleetworks_contracts::readiness::CLASSIFIER_TRAIN_PATH;
+use fleetworks_contracts::resource_admission::RESOURCE_ADMISSION_FEATURE;
 use fleetworks_contracts::search::ActorSearchQuery;
 use fleetworks_contracts::search::ActorSearchResponse;
 use fleetworks_contracts::search::IndexState;
@@ -1500,6 +1503,129 @@ async fn register_analysis_workstation(
     context.context
 }
 
+async fn verify_confirmed_analysis_builds(
+    client: &Client,
+    scope: &AnalysisScope,
+    registration_id: &str,
+) -> (AnalysisRequest, ProductBuildAttempt) {
+    let capabilities: Capabilities = client.get(CAPABILITIES_PATH).await.unwrap();
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_RECOMMENDATIONS_FEATURE));
+    let profile = await_dataset_profile(client, scope).await;
+    let AnalysisResponse::Recommendation(Some(plan)) = client
+        .analysis(AnalysisRequest::Recommend {
+            scope: scope.clone(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a verified-profile recommendation");
+    };
+    assert_eq!(plan.config.profile_job_id, profile.job_id);
+    assert_eq!(plan.config.lens, Lens::Ensemble);
+    assert_eq!(plan.config.scope.group_field.as_deref(), Some("region"));
+    assert_eq!(plan.config.scope.target_field.as_deref(), Some("value"));
+
+    let request_id = "confirmed-mean-comparison".to_owned();
+    let status = AnalysisRequest::BuildStatus {
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    assert_eq!(
+        client.analysis(status.clone()).await,
+        Ok(AnalysisResponse::BuildAttempt(None))
+    );
+    let build = AnalysisRequest::Build {
+        config: plan.config.clone(),
+        plan_id: plan.plan_id.clone(),
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    let AnalysisResponse::BuildAttempt(Some(first)) = client.analysis(build.clone()).await.unwrap()
+    else {
+        panic!("expected admitted comparison");
+    };
+    let AnalysisResponse::BuildAttempt(Some(replay)) = client.analysis(build).await.unwrap() else {
+        panic!("expected existing comparison");
+    };
+    assert_eq!(replay.run.job_id, first.run.job_id);
+
+    let mut counts_config = plan.config;
+    counts_config.scope.target_field = None;
+    counts_config.scope.fields.retain(|field| field == "region");
+    let AnalysisResponse::BuildPlan(counts) = client
+        .analysis(AnalysisRequest::ValidateBuild {
+            config: counts_config,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected validated count comparison");
+    };
+    assert_ne!(counts.plan_id, first.plan_id);
+    let counts_request = |request_id: &str, registration: &str| AnalysisRequest::Build {
+        config: counts.config.clone(),
+        plan_id: counts.plan_id.clone(),
+        request_id: request_id.to_owned(),
+        registration_id: registration.to_owned(),
+    };
+    assert_eq!(
+        client
+            .analysis(counts_request(&request_id, registration_id))
+            .await,
+        Err(ClientError::Status(409))
+    );
+    assert_eq!(
+        client
+            .analysis(counts_request(
+                "unacknowledged-old-origin",
+                "different-registration"
+            ))
+            .await,
+        Err(ClientError::Status(409)),
+        "a replacement registration cannot admit an attempt from an unknown original origin"
+    );
+    let second_request = "confirmed-count-comparison";
+    let AnalysisResponse::BuildAttempt(Some(second)) = client
+        .analysis(counts_request(second_request, registration_id))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a separate confirmed configuration");
+    };
+    assert_ne!(first.run.job_id, second.run.job_id);
+    await_analysis_completion(client, &first.run.job_id).await;
+    await_analysis_completion(client, &second.run.job_id).await;
+    let AnalysisResponse::BuildAttempt(Some(first)) =
+        client.analysis(status.clone()).await.unwrap()
+    else {
+        panic!("expected the first exact build");
+    };
+    let AnalysisResponse::BuildAttempt(Some(second)) = client
+        .analysis(AnalysisRequest::BuildStatus {
+            request_id: second_request.to_owned(),
+            registration_id: registration_id.to_owned(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the second exact build");
+    };
+    for attempt in [&first, &second] {
+        let output = attempt
+            .publication
+            .as_ref()
+            .expect("verified exact publication");
+        assert_eq!(output.job_id, attempt.run.job_id);
+        assert_eq!(output.plan_id, attempt.plan_id);
+        assert_eq!(output.config_hash, attempt.config_hash);
+        assert_eq!(output.rows_read, 4);
+    }
+    (status, first)
+}
+
 #[tokio::test]
 async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     let home = tempfile::tempdir().expect("analysis companion home");
@@ -1539,6 +1665,12 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
         .await
         .expect("create BBK analysis source");
     let published = Box::pin(verify_analysis_ipc(&base, &registration, fixtures.path())).await;
+    let (confirmed_status, confirmed) = Box::pin(verify_confirmed_analysis_builds(
+        &registered,
+        &published.scope,
+        &registration.registration_id,
+    ))
+    .await;
     drop(registered);
     drop(base);
     assert!(
@@ -1554,6 +1686,10 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
         .expect("reattach Embedded analysis workstation");
     verify_analysis_latest(&client, &published).await;
     verify_analysis_latest(&client, &delivered_trend).await;
+    assert_eq!(
+        client.analysis(confirmed_status).await,
+        Ok(AnalysisResponse::BuildAttempt(Some(confirmed)))
+    );
     assert_eq!(
         dataset_profile(&client, &profile_scope).await,
         persisted_profile
@@ -3152,6 +3288,23 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
         .with_registered_context(&http_res.registered_context)
         .expect("bind HTTP delete to the original registration");
     verify_analysis_http(&registered_http_client, &mut report).await;
+    let capabilities: Capabilities = registered_http_client
+        .get(CAPABILITIES_PATH)
+        .await
+        .expect("HTTP resource capability discovery");
+    assert!(!capabilities
+        .features
+        .iter()
+        .any(|feature| feature == RESOURCE_ADMISSION_FEATURE));
+    assert_eq!(
+        registered_http_client.resource_settings_status().await,
+        Err(ClientError::InvalidRoute),
+    );
+    report.record_http(
+        "resource_admission",
+        "intentional_exception",
+        "Distributed omits the capability and has no client resource settings",
+    );
     delete_finished_seed(&registered_http_client, &http_res, "http", &mut report).await;
     let context_db = Path::new("context").join("workstation-context.sqlite3");
     assert!(
@@ -3195,6 +3348,30 @@ async fn http_and_local_ipc_backends_satisfy_parity_and_intentional_exceptions()
     assert!(datasets
         .iter()
         .any(|dataset| dataset.key == DatasetKey::Actors));
+    assert!(analysis_client.supports_resource_admission());
+    let settings = analysis_client
+        .resource_settings_status()
+        .await
+        .expect("registered Embedded resource status");
+    assert!(settings.desired_capacity.generation > 0);
+    assert_eq!(
+        analysis_client.job_resources("unknown-job").await,
+        Err(ClientError::Status(404))
+    );
+    report.record_ipc(
+        "resource_admission",
+        "intentional_exception",
+        "Registered Embedded IPC serves settings and checks exact job membership",
+    );
+    report.record_exception(IntentionalExceptionRecord {
+        id: "embedded-resource-admission".to_owned(),
+        operations: vec!["resource_admission".to_owned()],
+        reason: "Embedded settings belong to the private execution host.".to_owned(),
+        http_behavior: "Distributed does not advertise a client resource allocator.".to_owned(),
+        ipc_behavior: "A registered Embedded workstation can read scoped resource status."
+            .to_owned(),
+        verified: true,
+    });
     drop(analysis_client);
     report.record_ipc(
         "analysis",

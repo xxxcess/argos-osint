@@ -414,14 +414,20 @@ fn elapsed(started: &str, observed: &str) -> Option<String> {
 }
 
 fn job_row(job: &ActivityJob, observed: &str, preferences: ViewPreferences, kit: &Kit) -> El {
-    let (status, tone) = match job.state.as_str() {
-        "running" | "active" => ("Running", StatusTone::Info),
-        "queued" | "pending" | "waiting" => ("Queued", StatusTone::Neutral),
-        "retry_scheduled" => ("Retry scheduled", StatusTone::Warn),
-        "reconciling" => ("Reconciling", StatusTone::Warn),
-        _ => ("Active", StatusTone::Neutral),
+    let (status, tone) = if let Some(wait) = job.resource_wait() {
+        (wait.label(), StatusTone::Warn)
+    } else if job.resource_draining() {
+        ("Draining", StatusTone::Warn)
+    } else {
+        match job.state.as_str() {
+            "running" | "active" => ("Running", StatusTone::Info),
+            "queued" | "pending" | "waiting" => ("Queued", StatusTone::Neutral),
+            "retry_scheduled" => ("Retry scheduled", StatusTone::Warn),
+            "reconciling" => ("Reconciling", StatusTone::Warn),
+            _ => ("Active", StatusTone::Neutral),
+        }
     };
-    let phase = job.phase.trim();
+    let phase = job.visible_phase().trim();
     let progress = job
         .progress_done
         .zip(job.progress_total)

@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use chrono::DateTime;
 use chrono::Utc;
 use fleetworks_contracts::actor_index::ActorIndexStatus;
 use fleetworks_contracts::actor_index::ACTOR_INDEX_ANALYZER;
@@ -462,6 +463,27 @@ fn seed_source_busy_for(source: Option<&LiveSeedSource>, operation: &str, job_id
                 .owner
                 .starts_with(&super::actor_catalog::job_owner_prefix(job_id))
     })
+}
+
+/// Distinguish a real actor source lock from host capacity before starting
+/// a delivery. The source transaction still revalidates ownership on acquire.
+pub async fn seed_source_owned_elsewhere(
+    repo: &Repository,
+    job_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, TxError> {
+    let mut reply = repo
+        .db()
+        .query(LIVE_SEED_SOURCE_QUERY)
+        .bind(("now", jobs::ts(now)))
+        .await?
+        .check()?;
+    let source: Option<LiveSeedSource> = jobs::take(&mut reply, 0)?;
+    Ok(source.is_some_and(|source| {
+        !source
+            .owner
+            .starts_with(&super::actor_catalog::job_owner_prefix(job_id))
+    }))
 }
 
 fn retry_seed_source_busy(

@@ -35,7 +35,7 @@ pub const MAX_ANALYSIS_BYTES: usize = 16 * 1024 * 1024;
 /// Marks receipts produced by the full revision reducer instead of a window.
 pub const FULL_SOURCE_RECEIPT: &str = "Scanned the complete stored revision.";
 const EVIDENCE_LIMIT: usize = 8;
-const TABLE_LIMIT: usize = 12;
+pub(crate) const TABLE_LIMIT: usize = 12;
 
 /// The receipt and new findings for an independently computed stage.
 #[non_exhaustive]

@@ -35,6 +35,7 @@ use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
+use crate::data_catalog::CatalogOpener;
 
 const POLL_SECONDS: f64 = 1.0;
 
@@ -42,14 +43,13 @@ pub(crate) const JOB_OPERATION: &str = "dataset_analysis";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DataPage {
-    Datasets,
     Import,
     Profile,
     OpeningJob,
     Lens(Lens),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum FieldRole {
     Group,
     Order,
@@ -80,12 +80,14 @@ pub(crate) struct ProductModal {
     pub(crate) mark: Option<usize>,
     job_id: String,
     scope: Option<AnalysisScope>,
+    exact_scope: bool,
     lens: Option<Lens>,
     opener: String,
 }
 
 #[derive(Default)]
 pub(crate) struct AnalysisState {
+    pub(crate) builds: product_build::ProductBuilds,
     pub(crate) data: Option<DataPage>,
     pub(crate) datasets: Load<Vec<DatasetRef>>,
     pub(crate) profile: Load<DatasetRef>,
@@ -299,7 +301,7 @@ fn imported_title(path: &Path) -> String {
     }
     let title = title.trim();
     if title.is_empty() {
-        "Imported dataset".to_owned()
+        "Ingested dataset".to_owned()
     } else {
         title.to_owned()
     }
@@ -404,6 +406,7 @@ impl State {
             return;
         }
         let retain = matches!(self.analysis.datasets, Load::Ready(_));
+        self.data_catalog.refresh_error = None;
         if !retain {
             self.analysis.datasets = Load::Loading;
         }
@@ -412,47 +415,38 @@ impl State {
                 state.analysis.catalog_request = None;
                 match result {
                     Ok(AnalysisResponse::Datasets(datasets)) => {
-                        state.analysis.datasets = Load::Ready(datasets)
+                        state.analysis.datasets = Load::Ready(datasets);
                     }
-                    Err(error) if !retain => state.analysis.datasets = Load::Failed(error),
-                    _ if !retain => {
-                        state.analysis.datasets =
-                            Load::Failed("Dataset catalog unavailable".to_owned())
-                    }
-                    _ => {}
+                    Err(error) => state.fail_analysis_catalog_refresh(retain, error),
+                    _ => state.fail_analysis_catalog_refresh(
+                        retain,
+                        "Dataset catalog unavailable".to_owned(),
+                    ),
                 }
             });
-        if self.analysis.catalog_request.is_none() && !retain {
-            self.analysis.datasets = Load::Failed("Dataset catalog unavailable".to_owned());
+        if self.analysis.catalog_request.is_none() {
+            self.fail_analysis_catalog_refresh(retain, "Dataset catalog unavailable".to_owned());
         }
     }
 
-    pub(crate) fn open_analysis_datasets(&mut self, tx: &mut Tx) {
-        if !self.analysis_supported() {
-            return;
+    fn fail_analysis_catalog_refresh(&mut self, retain: bool, error: String) {
+        if retain {
+            self.data_catalog.refresh_error = Some(error);
+        } else {
+            self.analysis.datasets = Load::Failed(error);
         }
-        self.navigate_destination(Page::Brain, tx);
-        self.close_bbk_data();
-        self.analysis.data = Some(DataPage::Datasets);
-        self.refresh_analysis_catalog();
-        tx.focus("analysis-data-back", tx.focus_visible());
     }
 
     pub(crate) fn close_analysis_data(&mut self, tx: &mut Tx) {
-        let returning_to_catalog = !matches!(self.analysis.data, None | Some(DataPage::Datasets));
-        self.analysis.data = returning_to_catalog.then_some(DataPage::Datasets);
+        self.analysis.data = None;
         self.analysis.stage();
         self.analysis.csv.path = None;
         self.analysis.csv.headers = Load::Idle;
         self.analysis.preview_request = None;
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
-        let focus = if returning_to_catalog {
-            self.refresh_analysis_catalog();
-            "analysis-data-back"
-        } else {
-            "analysis-data-collection"
-        };
-        tx.focus(focus, tx.focus_visible());
+        self.refresh_analysis_catalog();
+        let opener = self.data_catalog.analysis_opener.take();
+        self.restore_data_catalog(opener.as_ref(), tx);
     }
 
     pub(crate) fn open_analysis_import(&mut self, tx: &mut Tx) {
@@ -461,6 +455,7 @@ impl State {
         }
         self.navigate_destination(Page::Brain, tx);
         self.close_bbk_data();
+        self.data_catalog.analysis_opener = Some(CatalogOpener::Ingest);
         self.analysis.data = Some(DataPage::Import);
         self.analysis.import_generation = self.analysis.import_generation.wrapping_add(1);
         if !self.analysis.csv.uploading {
@@ -603,7 +598,7 @@ impl State {
         );
         if self.analysis.import_request.is_none() {
             self.analysis.csv.uploading = false;
-            self.analysis.csv.error = Some("CSV import is unavailable".to_owned());
+            self.analysis.csv.error = Some("CSV ingestion is unavailable".to_owned());
         }
     }
 
@@ -613,6 +608,7 @@ impl State {
         }
         self.navigate_destination(Page::Brain, tx);
         self.close_bbk_data();
+        self.data_catalog.analysis_opener = Some(CatalogOpener::Dataset(key.clone()));
         self.analysis.data = Some(DataPage::Profile);
         self.select_analysis_dataset(key);
         tx.focus("analysis-data-back", tx.focus_visible());
@@ -717,13 +713,7 @@ impl State {
         }
     }
 
-    pub(crate) fn open_analysis_product(
-        &mut self,
-        lens: Lens,
-        use_suggestion: bool,
-        build: bool,
-        tx: &mut Tx,
-    ) {
+    pub(crate) fn open_analysis_product(&mut self, lens: Lens, use_suggestion: bool, tx: &mut Tx) {
         if !self.analysis_supported()
             || self.analysis.data != Some(DataPage::Profile)
             || self.analysis.scope.is_none()
@@ -736,14 +726,6 @@ impl State {
                 ProductStatus::Recommended | ProductStatus::Available | ProductStatus::NeedsInput
             )
         });
-        if build
-            && (suggestion
-                .as_ref()
-                .is_none_or(|product| product.status == ProductStatus::NeedsInput)
-                || !self.analysis.profile_completed())
-        {
-            return;
-        }
         if use_suggestion {
             if let (Some(product), Some(scope)) = (suggestion, &mut self.analysis.scope) {
                 scope.fields = product.fields;
@@ -767,23 +749,20 @@ impl State {
         }
         self.analysis.data = Some(DataPage::Lens(lens));
         self.analysis.stage();
-        if build {
-            self.submit_analysis_run(RunMode::Continue);
-        } else {
-            self.load_latest_analysis();
-        }
+        self.load_latest_analysis();
         tx.focus("analysis-app-back", tx.focus_visible());
     }
 
     pub(crate) fn close_analysis_product(&mut self, tx: &mut Tx) {
-        self.analysis.data = Some(match self.analysis.profile {
-            Load::Ready(_) => DataPage::Profile,
-            _ => DataPage::Datasets,
-        });
-        self.analysis.stage();
         self.analysis.retry_run = None;
-        self.refresh_dataset_profile();
-        tx.focus("analysis-data-back", tx.focus_visible());
+        if matches!(self.analysis.profile, Load::Ready(_)) {
+            self.analysis.data = Some(DataPage::Profile);
+            self.analysis.stage();
+            self.refresh_dataset_profile();
+            tx.focus("analysis-data-back", tx.focus_visible());
+        } else {
+            self.close_analysis_data(tx);
+        }
     }
 
     pub(crate) fn open_published_product(&mut self, lens: Lens, tx: &mut Tx) {
@@ -806,6 +785,7 @@ impl State {
                 mark: None,
                 job_id,
                 scope: self.analysis.scope.clone(),
+                exact_scope: false,
                 lens: Some(lens),
                 opener: format!("analysis-product-{}-open", lens.id()),
             },
@@ -824,6 +804,7 @@ impl State {
                     mark: None,
                     job_id,
                     scope: None,
+                    exact_scope: false,
                     lens: None,
                     opener: "analysis-job-findings".to_owned(),
                 },
@@ -1219,6 +1200,7 @@ impl State {
         }
         self.navigate_destination(Page::Brain, tx);
         self.close_bbk_data();
+        self.data_catalog.analysis_opener = None;
         self.analysis.data = Some(DataPage::OpeningJob);
         self.analysis.clear_workspace();
         self.analysis.stage();
@@ -1323,10 +1305,13 @@ impl State {
             tx.focus(key.clone(), tx.focus_visible());
             tx.scroll_into_view(key.clone());
         }
-        if !self.analysis_supported() || self.fixture {
+        if self.fixture {
             return restore_focus.is_some();
         }
-        let mut changed = restore_focus.is_some();
+        let mut changed = self.poll_product_builds(now, tx) || restore_focus.is_some();
+        if !self.analysis_supported() {
+            return changed;
+        }
         if self.page == Page::Brain && matches!(self.analysis.datasets, Load::Idle) {
             self.refresh_analysis_catalog();
             changed = true;
@@ -1411,6 +1396,7 @@ impl ProductModal {
             && self.scope.as_ref().is_none_or(|scope| {
                 run.scope.dataset == scope.dataset
                     && run.scope.revision == scope.revision
+                    && (!self.exact_scope || &run.scope == scope)
                     && published(run)
             })
     }
@@ -1418,6 +1404,7 @@ impl ProductModal {
 
 mod fixtures;
 mod import_preview;
+pub(crate) mod product_build;
 
 #[cfg(test)]
 mod tests {
@@ -1515,24 +1502,82 @@ mod tests {
         assert!(profiling.find("analysis-product-oracle").is_none());
 
         let mut ready = runtime("profile", size);
-        assert!(ready.find("analysis-product-plan").is_some());
+        assert!(ready.find("analysis-recommendation").is_some());
         assert!(ready.find("analysis-product-oracle").is_some());
-        press(&mut ready, "analysis-product-pulse-open");
-        assert_eq!(ready.state.page, Page::Brain);
-        assert_eq!(ready.state.analysis.data, Some(DataPage::Lens(Lens::Pulse)));
+        let scope_before = ready.state.analysis.scope.clone();
+        press(&mut ready, "analysis-build-recommended");
+        assert!(ready.find("product-build-dialog").is_some());
+        assert!(ready.state.analysis.last_request.is_none());
+        press(&mut ready, "product-build-cancel");
+        assert!(ready.find("product-build-dialog").is_none());
+        assert!(ready.state.analysis.last_request.is_none());
+        assert_eq!(ready.state.analysis.scope, scope_before);
+
+        press(&mut ready, "analysis-build-recommended");
+        press(&mut ready, "product-build-confirm");
         assert!(matches!(
             &ready.state.analysis.last_request,
-            Some(AnalysisRequest::Run {
-                scope,
-                lens: Lens::Pulse,
-                mode: RunMode::Continue,
-                ..
-            }) if scope.revision == "delivery-20260907"
-                && scope.order_field.as_deref() == Some("event_time")
-                && scope.target_field.as_deref() == Some("delivery_minutes")
+            Some(AnalysisRequest::Build { config, .. }) if config.lens == Lens::Pulse
+                && config.mode == RunMode::Continue
+                && config.scope.revision == "delivery-20260907"
+                && config.scope.order_field.as_deref() == Some("event_time")
+                && config.scope.target_field.as_deref() == Some("delivery_minutes")
         ));
-        press(&mut ready, "analysis-app-back");
+        let first_request = ready.state.analysis.last_request.clone();
+        ready.update(State::confirm_product_build);
+        assert_eq!(ready.state.analysis.last_request, first_request);
+        assert_eq!(ready.state.analysis.scope, scope_before);
         assert_eq!(ready.state.analysis.data, Some(DataPage::Profile));
+    }
+
+    #[test]
+    fn recommended_confirmation_keeps_edits_isolated_and_opens_the_exact_publication() {
+        let size = (640.0, 480.0);
+        let mut edited = runtime("build-edited", size);
+        let scope_before = edited.state.analysis.scope.clone();
+        press(&mut edited, "product-build-confirm");
+        assert!(matches!(
+            &edited.state.analysis.last_request,
+            Some(AnalysisRequest::Build { config, .. }) if config.scope.group_field.is_none()
+        ));
+        assert_eq!(edited.state.analysis.scope, scope_before);
+
+        let mut invalid = runtime("build-invalid", size);
+        assert!(invalid.find("product-build-validation-error").is_some());
+        invalid.update(State::confirm_product_build);
+        assert!(invalid.state.analysis.last_request.is_none());
+
+        let mut ready = runtime("build-ready", size);
+        press(&mut ready, "analysis-build-recommended");
+        assert!(ready.find("analysis-product-dialog").is_some());
+        let run = &ready
+            .state
+            .analysis
+            .product_modal
+            .as_ref()
+            .expect("exact output")
+            .run;
+        assert!(
+            matches!(run, crate::app::Load::Ready(run) if run.job_id == "analysis-build-fixture")
+        );
+        assert!(ready.state.analysis.last_request.is_none());
+    }
+
+    #[test]
+    fn editing_a_recommendation_validates_the_draft_without_admitting_work() {
+        let mut runtime = runtime("profile", (1280.0, 800.0));
+        let live_scope = runtime.state.analysis.scope.clone();
+        press(&mut runtime, "analysis-build-recommended");
+        press(&mut runtime, "product-build-role-group");
+        press(&mut runtime, "product-build-group-clear");
+        assert!(matches!(
+            &runtime.state.analysis.last_request,
+            Some(AnalysisRequest::ValidateBuild { config }) if config.scope.group_field.is_none()
+        ));
+        let validation = runtime.state.analysis.last_request.clone();
+        press(&mut runtime, "product-build-cancel");
+        assert_eq!(runtime.state.analysis.last_request, validation);
+        assert_eq!(runtime.state.analysis.scope, live_scope);
     }
 
     #[test]
@@ -1685,14 +1730,16 @@ mod tests {
     #[test]
     fn distributed_does_not_render_dataset_tools_even_with_a_cached_capability() {
         let mut runtime = runtime("data-collections", (1280.0, 800.0));
-        assert!(runtime.find("analysis-data-collection").is_some());
+        assert!(runtime.find("analysis-dataset-fixture-csv").is_some());
+        assert!(runtime.find(crate::data_catalog::INGEST).is_some());
         runtime.update(|state, _| {
             state.backend_kind = fleetworks_workstation::native::BackendKind::Remote
         });
         runtime.frame(0.5);
-        assert!(runtime.find("analysis-data-collection").is_none());
-        assert!(runtime.find("analysis-data-import").is_none());
-        assert!(runtime.find("actor-search").is_some());
+        assert!(runtime.find("analysis-ingested-datasets").is_none());
+        assert!(runtime.find(crate::data_catalog::INGEST).is_none());
+        assert!(runtime.find(crate::data_catalog::FILTER_INPUT).is_some());
+        assert!(runtime.find("search-category-actors").is_some());
     }
 
     #[test]

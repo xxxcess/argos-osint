@@ -46,6 +46,7 @@ DEFINE FIELD IF NOT EXISTS saved_at ON analysis_run TYPE datetime;
 DEFINE FIELD IF NOT EXISTS payload ON analysis_run TYPE string;
 DEFINE FIELD IF NOT EXISTS source_hash ON analysis_run TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS published ON analysis_run TYPE option<bool>;
+DEFINE FIELD IF NOT EXISTS build_plan ON analysis_run TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS analysis_run_scope ON analysis_run FIELDS owner, scope_hash, lens, saved_at;
 DEFINE INDEX IF NOT EXISTS analysis_run_owner ON analysis_run FIELDS owner;
 DEFINE INDEX IF NOT EXISTS analysis_run_product ON analysis_run FIELDS owner, source_hash, lens, published, saved_at;

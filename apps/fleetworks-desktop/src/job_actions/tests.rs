@@ -88,6 +88,7 @@ fn fixture() -> State {
     });
     state.backend.detail = Load::Ready(JobDetail {
         job,
+        resources: Default::default(),
         maintenance_result: None,
         stages: Vec::new(),
         private_details_available: true,

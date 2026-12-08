@@ -37,6 +37,10 @@ use fleetworks_contracts::ipc::JobActionRequest;
 use fleetworks_contracts::ipc::MAX_IPC_CHUNK_BYTES;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
+#[cfg(unix)]
+use fleetworks_contracts::resource_admission::ResourceAdmissionRequest;
+#[cfg(unix)]
+use fleetworks_contracts::resource_admission::RESOURCE_ADMISSION_FEATURE;
 use fleetworks_contracts::search::ActorSearchMode;
 use fleetworks_contracts::Ready;
 use fleetworks_contracts::API_VERSION;
@@ -82,6 +86,11 @@ const RETRY_AFTER_CAPACITY_SECONDS: u64 = 60;
 
 #[path = "analysis_dispatch.rs"]
 mod analysis_dispatch;
+#[cfg(unix)]
+#[path = "embedded_resource_settings.rs"]
+mod embedded_resource_settings;
+#[cfg(unix)]
+pub use embedded_resource_settings::EmbeddedResourceSettings;
 
 /// Host capability flags exposed and enforced by [`LocalGateway`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -180,6 +189,8 @@ pub struct LocalGateway {
     upload_sessions: Arc<Mutex<HashMap<String, UploadSessionEntry>>>,
     bbk: Option<BbkService>,
     dataset_analysis: bool,
+    #[cfg(unix)]
+    resource_settings: Option<Arc<EmbeddedResourceSettings>>,
 }
 
 impl LocalGateway {
@@ -219,6 +230,8 @@ impl LocalGateway {
             upload_sessions: Arc::new(Mutex::new(HashMap::new())),
             bbk: None,
             dataset_analysis: false,
+            #[cfg(unix)]
+            resource_settings: None,
         })
     }
 
@@ -234,6 +247,14 @@ impl LocalGateway {
     pub fn with_dataset_analysis(mut self) -> Self {
         self.dataset_analysis =
             self.capability_config.jobs_enabled && self.services.datasets.is_some();
+        self
+    }
+
+    /// Serve resource status for the allocator shared by the companion's work.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn with_resource_settings(mut self, settings: Arc<EmbeddedResourceSettings>) -> Self {
+        self.resource_settings = Some(settings);
         self
     }
 
@@ -275,9 +296,17 @@ impl LocalGateway {
             .await
             .map_err(crate::internal)?;
         let mut extra_features = Vec::new();
+        #[cfg(unix)]
+        if self.resource_settings.is_some()
+            && permissions.contains(&Permission::ReadWorkstationActivity)
+        {
+            extra_features.push(RESOURCE_ADMISSION_FEATURE.to_owned());
+        }
         if self.dataset_analysis && permissions.contains(&Permission::ReadWorkstationActivity) {
             extra_features
                 .push(fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE.to_owned());
+            extra_features
+                .push(fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE.to_owned());
         }
         if self.capability_config.jobs_enabled {
             for (pool, feature) in [
@@ -344,6 +373,10 @@ impl LocalGateway {
         self.enforce_reset_fence(principal).await?;
 
         match op {
+            #[cfg(unix)]
+            IpcOperation::ResourceAdmission(request) => {
+                Box::pin(self.dispatch_resource_admission(principal, registration, request)).await
+            }
             IpcOperation::Analysis(request) => {
                 Box::pin(self.dispatch_analysis(principal, registration, request)).await
             }
@@ -401,6 +434,51 @@ impl LocalGateway {
                 Box::pin(self.dispatch_read_op(principal, registration, op)).await
             }
             op => Box::pin(self.dispatch_write_op(principal, registration, op)).await,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn dispatch_resource_admission(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        registration: Option<&RegisteredContext>,
+        request: ResourceAdmissionRequest,
+    ) -> Result<IpcPayload, DispatchError> {
+        let permission = match request {
+            ResourceAdmissionRequest::RefreshSettings => Permission::ManageConfiguration,
+            _ => Permission::ReadWorkstationActivity,
+        };
+        let context = self
+            .resolve(
+                principal,
+                registration,
+                permission,
+                ContextRequirement::Registered,
+            )
+            .await?;
+        let settings = self.resource_settings.as_ref().ok_or_else(|| {
+            DispatchError::unavailable("Embedded resource admission is unavailable")
+        })?;
+        match request {
+            ResourceAdmissionRequest::SettingsStatus => json_payload(settings.status().await),
+            ResourceAdmissionRequest::RefreshSettings => {
+                settings.refresh().await;
+                json_payload(settings.status().await)
+            }
+            ResourceAdmissionRequest::JobStatus { job_id } => {
+                if job_id.is_empty() || job_id.len() > 512 || job_id.chars().any(char::is_control) {
+                    return Err(DispatchError::bad_request("Invalid job identity"));
+                }
+                let scope = activity::scope_for_request(&self.state.repo, &context, None).await?;
+                let row =
+                    activity::authorized_job(&self.state.repo, &context, &scope, &job_id).await?;
+                json_payload(
+                    (row.private_details_available && !row.status_only)
+                        .then(|| settings.allocator().status(&row.job.id))
+                        .flatten(),
+                )
+            }
+            _ => Err(DispatchError::bad_request("Unsupported resource operation")),
         }
     }
 
@@ -1538,9 +1616,14 @@ impl LocalGateway {
             .ok_or_else(|| crate::internal("invalid upload ticket path"))?
             .to_owned();
         let part = store
-            .begin_local_part(&self.state.repo, context.authority(), request.kind)
+            .begin_local_part(
+                &self.state.repo,
+                context.authority(),
+                request.kind,
+                request.size_bytes,
+            )
             .await
-            .map_err(crate::internal)?;
+            .map_err(dataset_resource_error)?;
         let started_at = Instant::now();
         let expires_at = started_at + Duration::from_secs(ticket.expires_in_seconds);
         let entry = UploadSessionEntry {
@@ -1797,10 +1880,16 @@ impl LocalGateway {
             store
                 .finish_local_part(&self.state.repo, &context, part, lease, permit, entry.cancelled)
                 .await
-                .map_err(|_| DispatchError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "Upload validation failed or staging capacity is unavailable; request a new destination",
-                ))
+                .map_err(|error| {
+                    if error.downcast_ref::<datasets::ResourceContention>().is_some() {
+                        dataset_resource_error(error)
+                    } else {
+                        DispatchError::new(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "Upload validation failed or staging capacity is unavailable; request a new destination",
+                        )
+                    }
+                })
         }
         .await;
         self.upload_sessions.lock().await.remove(&upload_id);
@@ -1819,6 +1908,20 @@ impl LocalGateway {
             "Embedded dataset received and published"
         );
         Ok(IpcPayload::DatasetUpload(upload))
+    }
+}
+
+fn dataset_resource_error(error: anyhow::Error) -> DispatchError {
+    use fleetworks_contracts::resource_admission::ResourceWait;
+    if let Some(reason) = error.downcast_ref::<datasets::ResourceContention>() {
+        let status = match reason.0 {
+            ResourceWait::Disk => StatusCode::INSUFFICIENT_STORAGE,
+            ResourceWait::TelemetryUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::TOO_MANY_REQUESTS,
+        };
+        DispatchError::new(status, reason.to_string())
+    } else {
+        crate::internal(error).into()
     }
 }
 

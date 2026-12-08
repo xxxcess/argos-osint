@@ -865,11 +865,7 @@ fn workstation_row_action(state: &State, row: &StatusCheckRow<'_>, kit: &Kit) ->
         {
             Some(
                 row_icon(kit.glyph.search, "Search actors")
-                    .on_press(|state: &mut State| {
-                        if state.permission(Permission::ReadBackend) {
-                            state.navigate(Page::Brain);
-                        }
-                    })
+                    .on_press_tx(State::open_actor_search)
                     .build(kit)
                     .key("workstation-search-actors"),
             )

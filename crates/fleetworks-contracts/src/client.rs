@@ -29,6 +29,7 @@ pub use configuration_transfer::ConfigurationTransferReceipt;
 mod analysis;
 mod bbk;
 mod inbox_qa;
+mod resource_admission;
 
 pub(crate) const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const MAX_QUERY_BYTES: usize = 8 * 1024;

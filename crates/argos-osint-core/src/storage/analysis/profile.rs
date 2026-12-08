@@ -8,6 +8,8 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ProductBuildConfig;
+use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::RunStatus;
 use serde::Deserialize;
 use serde::Serialize;
@@ -18,6 +20,7 @@ use crate::osint::manual::DurableToolOutcome;
 
 use super::super::job_dispatch;
 use super::super::job_dispatch::DeliveryLease;
+use super::super::job_resources::{CpuSlice, Grant};
 use super::super::jobs;
 use super::super::jobs::rid;
 use super::super::jobs::run as query;
@@ -36,11 +39,13 @@ use super::MAX_ANALYSIS_PAGE_ROWS;
 use super::SOURCE_CHANGED;
 
 mod eligibility;
+mod recommendation;
 use eligibility::ColumnFacts;
+use recommendation::JointSample;
 
 /// Dataset reconnaissance on the same lease and bulk pool as analysis jobs.
 pub const PROFILE_OPERATION: &str = "dataset_profile";
-const POLICY_VERSION: &str = "dataset-profile-v1";
+const POLICY_VERSION: &str = "dataset-profile-v2";
 const CHECKPOINT_ROWS: u64 = 1_024;
 const MAX_PROFILE_BYTES: usize = 768 * 1_024;
 const COVERAGE_MISMATCH: &str = "dataset_profile_coverage_mismatch";
@@ -53,6 +58,8 @@ struct Checkpoint {
     total_rows: Option<u64>,
     stored_value_bytes: u64,
     columns: Vec<ColumnFacts>,
+    #[serde(default)]
+    joint_sample: JointSample,
     next_cursor: Option<String>,
 }
 
@@ -70,6 +77,7 @@ impl Checkpoint {
                 .cloned()
                 .map(ColumnFacts::new)
                 .collect(),
+            joint_sample: JointSample::default(),
             next_cursor: None,
         }
     }
@@ -167,6 +175,18 @@ pub async fn read_profile(
     key: &str,
     scope: &AnalysisScope,
 ) -> Result<Option<DatasetProfile>> {
+    checkpoint_for_scope(repo, owner, key, scope)
+        .await?
+        .map(|row| Ok(serde_json::from_str::<Checkpoint>(&row.payload)?.view(&row.state)))
+        .transpose()
+}
+
+async fn checkpoint_for_scope(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+) -> Result<Option<VisibleProfile>> {
     scope.validate()?;
     let profile = run_tx(repo.db(), RetryPolicy::default(), |tx| async move {
         if scoped_dataset_in(&tx, owner, scope).await?.is_none() {
@@ -175,11 +195,73 @@ pub async fn read_profile(
         visible_profile_in(&tx, owner, key).await
     })
     .await
-    .map_err(super::scope_error)?
-    .value;
-    profile
-        .map(|row| Ok(serde_json::from_str::<Checkpoint>(&row.payload)?.view(&row.state)))
+    .map_err(super::scope_error)?;
+    Ok(profile.value)
+}
+
+async fn completed_checkpoint(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+) -> Result<Option<Checkpoint>> {
+    checkpoint_for_scope(repo, owner, key, scope)
+        .await?
+        .filter(|row| row.state == "completed")
+        .map(|row| Ok(serde_json::from_str(&row.payload)?))
         .transpose()
+}
+
+/// Select a configuration from the current authorized profile, if usable.
+pub async fn recommend_product(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+) -> Result<Option<ProductBuildPlan>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+        return Ok(None);
+    };
+    recommendation::suggest(&profile)
+}
+
+/// Validate an edited configuration against the same completed profile.
+pub async fn validate_product(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    config: ProductBuildConfig,
+) -> Result<Result<ProductBuildPlan, &'static str>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, &config.scope).await? else {
+        return Ok(Err(
+            "Wait for the current dataset profile, then review the build again.",
+        ));
+    };
+    if profile.job_id != config.profile_job_id {
+        return Ok(Err(
+            "The dataset profile changed. Review the refreshed build configuration.",
+        ));
+    }
+    recommendation::plan(&profile, config)
+}
+
+/// Keep a validated build tied to its completed profile through admission.
+pub(super) async fn confirm_profile_in(
+    tx: &Tx,
+    owner: &str,
+    key: &str,
+    profile_job_id: &str,
+) -> Result<(), TxError> {
+    jobs::bump(tx, "job_guard", profile_job_id).await?;
+    let visible = visible_profile_in(tx, owner, key).await?;
+    if let Some(row) = visible.filter(|row| row.state == "completed") {
+        let profile: Checkpoint =
+            serde_json::from_str(&row.payload).map_err(|_| abort("dataset_profile_invalid"))?;
+        if profile.job_id == profile_job_id {
+            return Ok(());
+        }
+    }
+    Err(abort("analysis_profile_changed"))
 }
 
 /// At most one current profile job per owner and pinned dataset revision.
@@ -350,6 +432,16 @@ pub async fn execute_profile(
     lease: &DeliveryLease,
     cancel: &AtomicBool,
 ) -> Result<DurableToolOutcome> {
+    execute_profile_with_resources(repo, lease, cancel, None).await
+}
+
+/// Apply the execution host's CPU grant at each bounded profile page.
+pub async fn execute_profile_with_resources(
+    repo: &Repository,
+    lease: &DeliveryLease,
+    cancel: &AtomicBool,
+    grant: Option<&Grant>,
+) -> Result<DurableToolOutcome> {
     let job_id = &lease.task.job_id;
     let Some((owner, mut checkpoint)) = for_delivery(repo, job_id).await? else {
         return Ok(DurableToolOutcome::Failed {
@@ -393,17 +485,21 @@ pub async fn execute_profile(
             }
             checkpoint.total_rows = Some(total);
         }
+        let cpu = CpuSlice::start(grant.map_or(1_000, Grant::checkpoint_cpu));
         for row in &page.rows {
             if row.values.len() != checkpoint.columns.len() {
                 return Ok(DurableToolOutcome::Failed {
                     reason: COVERAGE_MISMATCH,
                 });
             }
-            eligibility::observe(&mut checkpoint.columns, row);
+            checkpoint
+                .joint_sample
+                .observe(&mut checkpoint.columns, row);
             let record_bytes =
                 row.id.len() + row.values.iter().flatten().map(String::len).sum::<usize>();
             checkpoint.stored_value_bytes += record_bytes as u64;
         }
+        cpu.pace(cancel).await;
         checkpoint.rows_profiled += page.rows.len() as u64;
         let finished = page.next_cursor.is_none();
         if page.next_cursor.is_some() && page.next_cursor == checkpoint.next_cursor {

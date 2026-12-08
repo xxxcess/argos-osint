@@ -20,6 +20,7 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_workstation::native::ProductBuildAction;
 use rune::Cx;
 use rune::El;
 use rune::Icon;
@@ -44,6 +45,7 @@ use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 
+pub(crate) mod build;
 mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -145,44 +147,12 @@ fn lens_row(
                     .key(format!("{prefix}-{}-open", lens.id()))
                     .icon(&icons::CHEVRON_RIGHT)
                     .on_press_tx(move |state: &mut State, tx| {
-                        state.open_analysis_product(lens, false, false, tx)
+                        state.open_analysis_product(lens, false, tx)
                     })
                     .build(kit, preferences, None),
             ),
         preferences,
     )
-}
-
-pub(crate) fn collection_avatar(kit: &Kit) -> El {
-    rune::col()
-        .key("analysis-data-collection")
-        .role("button")
-        .label("Datasets")
-        .focusable(true)
-        .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .items_center()
-        .w(86.0)
-        .gap(6.0)
-        .padding(6.0)
-        .radius(8.0)
-        .hover(kit.c.layer_02)
-        .child(avatar(&icons::DATA, kit).a11y_hidden())
-        .child(heading("Datasets", kit).a11y_hidden())
-        .on_press_tx(State::open_analysis_datasets)
-}
-
-pub(crate) fn import_button(
-    state: &State,
-    key: &str,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
-    ActionButton::new("Import CSV")
-        .key(key)
-        .icon(&icons::PAPERCLIP)
-        .disabled(!state.analysis_can_import())
-        .on_press_tx(State::open_analysis_import)
-        .build(kit, preferences, None)
 }
 
 pub(crate) fn source_analyze(
@@ -252,7 +222,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
                 .is_some_and(|size| size[0] < 740.0);
             lens_page(state, lens, compact, preferences, kit, layers)
         }
-        _ => datasets_page(state, preferences, kit),
+        None => return crate::data_catalog::view(state, preferences, kit),
     };
     crate::views::scroll(content, "analysis-data-scroll")
 }
@@ -294,91 +264,6 @@ fn profile_summary(profile: &DatasetRef) -> String {
         source_kind(&profile.key).1,
         profile.fields.len()
     )
-}
-
-fn datasets_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    rune::col()
-        .key("analysis-datasets")
-        .w_full()
-        .gap(8.0)
-        .child(data_header("Datasets", &icons::DATA, preferences, kit))
-        .child(import_button(
-            state,
-            "analysis-import-entry",
-            preferences,
-            kit,
-        ))
-        .child(dataset_list(state, false, preferences, kit))
-}
-
-pub(crate) fn imported_datasets(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
-    rune::col()
-        .key("analysis-imported-datasets")
-        .w_full()
-        .gap(8.0)
-        .child(heading("Imported datasets", kit).role("heading"))
-        .child(dataset_list(state, true, preferences, kit))
-}
-
-fn dataset_list(state: &State, imported_only: bool, preferences: ViewPreferences, kit: &Kit) -> El {
-    match &state.analysis.datasets {
-        Load::Ready(datasets) => {
-            let mut list = rune::col()
-                .key("analysis-dataset-list")
-                .role("list")
-                .gap(6.0)
-                .w_full();
-            let mut empty = true;
-            for (index, dataset) in datasets.iter().enumerate() {
-                if imported_only && !matches!(dataset.key, DatasetKey::Csv { .. }) {
-                    continue;
-                }
-                empty = false;
-                let key = dataset.key.clone();
-                list = list.child(panel(
-                    rune::row()
-                        .gap(8.0)
-                        .center_y()
-                        .role("listitem")
-                        .min_w(0.0)
-                        .child(avatar(source_kind(&dataset.key).0, kit))
-                        .child(
-                            rune::col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(heading(dataset.title.clone(), kit).wrap())
-                                .child(quiet(profile_summary(dataset), kit).wrap()),
-                        )
-                        .child(
-                            ActionButton::new("Open")
-                                .icon(&icons::CHEVRON_RIGHT)
-                                .key(format!("analysis-dataset-{index}"))
-                                .on_press_tx(move |state: &mut State, tx| {
-                                    state.open_analysis_profile(key.clone(), tx)
-                                })
-                                .build(kit, preferences, None),
-                        ),
-                    preferences,
-                ));
-            }
-            if empty {
-                list = list.child(quiet("No imported datasets yet", kit));
-            }
-            list
-        }
-        Load::Failed(error) => status_retry(
-            "analysis-catalog-error",
-            error,
-            "Retry",
-            State::refresh_analysis_catalog,
-            preferences,
-            kit,
-        ),
-        _ => quiet("Loading datasets…", kit)
-            .key("analysis-datasets-loading")
-            .role("status"),
-    }
 }
 
 const DELIMITERS: [CsvDelimiter; 4] = [
@@ -465,14 +350,18 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         _ => {}
     }
     options = options.child(
-        ActionButton::new("Import dataset")
-            .key("analysis-import-submit")
-            .icon(&icons::PLUS)
-            .finish(MetalFinish::Fractured)
-            .busy(csv.uploading)
-            .disabled(csv.path.is_none())
-            .on_press(State::submit_analysis_csv)
-            .build(kit, preferences, None),
+        ActionButton::new(if csv.uploading {
+            "Ingesting…"
+        } else {
+            "Ingest"
+        })
+        .key("analysis-import-submit")
+        .icon(&icons::PLUS)
+        .finish(MetalFinish::Fractured)
+        .busy(csv.uploading)
+        .disabled(csv.path.is_none())
+        .on_press(State::submit_analysis_csv)
+        .build(kit, preferences, None),
     );
     if csv.uploading {
         options = options.child(
@@ -501,7 +390,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .w_full()
         .gap(9.0)
         .child(data_header(
-            "Import dataset",
+            "Ingest CSV",
             &icons::PAPERCLIP,
             preferences,
             kit,
@@ -546,6 +435,9 @@ fn product_list(
         .role("list")
         .w_full()
         .gap(6.0);
+    if let Some(state) = state {
+        list = list.child(build::recommendation(state, preferences, kit));
+    }
     for product in products {
         let lens = product.lens;
         let ready = state.is_some_and(|state| state.analysis.published_product(lens).is_some());
@@ -582,44 +474,53 @@ fn product_list(
                     .child(quiet(product.reason.clone(), kit).wrap()),
             );
         if let Some(state) = state {
+            let slot = ProductBuildAction::Lens(lens);
+            let tracked = state
+                .analysis
+                .builds
+                .attempt(state.analysis.scope.as_ref(), slot);
             let resuming = state.analysis.current_run(lens).is_some();
+            if state.product_build_supported()
+                && (tracked.is_some()
+                    || (state.analysis.profile_completed()
+                        && !lens.requires_target()
+                        && matches!(
+                            product.status,
+                            ProductStatus::Available | ProductStatus::Recommended
+                        )))
+            {
+                row = row.child(build::button(
+                    state,
+                    slot,
+                    format!("Build {}", product.title.to_lowercase()),
+                    preferences,
+                    kit,
+                ));
+            }
             let action = if ready {
-                Some(("View product".to_owned(), false))
+                Some(if tracked.is_some() {
+                    "View latest product"
+                } else {
+                    "View product"
+                })
             } else {
                 match product.status {
-                    ProductStatus::Recommended if !resuming => {
-                        Some((format!("Build {}", product.title.to_lowercase()), true))
-                    }
-                    ProductStatus::Recommended | ProductStatus::Available => {
-                        Some(("Open".to_owned(), false))
-                    }
-                    ProductStatus::NeedsInput => Some(("Configure".to_owned(), false)),
+                    ProductStatus::Recommended | ProductStatus::Available => Some("Open"),
+                    ProductStatus::NeedsInput => Some("Configure"),
                     _ => None,
                 }
             };
-            if let Some((label, build)) = action {
-                let busy = state.analysis.submitting
-                    || state.analysis.job_reading
-                    || state.analysis.run.as_ref().is_some_and(analysis::active);
+            if let Some(label) = action {
                 row = row.child(
                     ActionButton::new(label)
                         .key(format!("analysis-product-{}-open", lens.id()))
-                        .icon(if build {
-                            identity(lens).0
-                        } else {
-                            &icons::CHEVRON_RIGHT
-                        })
-                        .finish(if build {
-                            MetalFinish::GoldCta
-                        } else {
-                            MetalFinish::Gunmetal
-                        })
-                        .disabled(build && (!state.analysis_can_run() || busy))
+                        .icon(&icons::CHEVRON_RIGHT)
+                        .finish(MetalFinish::Gunmetal)
                         .on_press_tx(move |state: &mut State, tx| {
                             if ready {
                                 state.open_published_product(lens, tx);
                             } else {
-                                state.open_analysis_product(lens, !resuming, build, tx);
+                                state.open_analysis_product(lens, !resuming, tx);
                             }
                         })
                         .build(kit, preferences, None),
@@ -644,7 +545,7 @@ fn workspace_ribbon(profile: Option<&DatasetProfile>, kit: &Kit) -> El {
         .gap(5.0)
         .flex_wrap();
     for (index, (name, glyph)) in [
-        ("Import", &icons::PAPERCLIP),
+        ("Ingest", &icons::PAPERCLIP),
         ("Profile", &icons::MODELS),
         ("Analyze", &icons::OBSERVE),
         ("Verify", &icons::SHIELD_CHECK),
@@ -845,21 +746,12 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     preferences,
                     kit,
                 ));
-            if !profile.products.is_empty() {
-                body = body.child(product_list(
-                    Some(state),
-                    &profile.products,
-                    preferences,
-                    kit,
-                ));
-            }
-            if let Some(recommended) = profile
-                .products
-                .iter()
-                .find(|product| product.status == ProductStatus::Recommended)
-            {
-                body = body.child(plan_preview(recommended.lens, preferences, kit));
-            }
+            body = body.child(product_list(
+                Some(state),
+                &profile.products,
+                preferences,
+                kit,
+            ));
             body = body.child(profile_columns(state, profile, preferences, kit));
         }
         Load::Failed(error) => {

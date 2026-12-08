@@ -3,7 +3,11 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::AnalysisContractError;
+use super::AnalysisRun;
+use super::AnalysisScope;
 use super::Lens;
+use super::RunMode;
 use super::RunStatus;
 
 /// Eligibility is independent of whether a user has run a product.
@@ -147,6 +151,194 @@ impl DatasetProfile {
             products: tentative_products(fields),
             failure_reason: None,
             published: Vec::new(),
+        }
+    }
+}
+
+/// Editable source, recipe and field roles for a confirmed product.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ProductBuildConfig {
+    pub scope: AnalysisScope,
+    pub lens: Lens,
+    pub mode: RunMode,
+    pub profile_job_id: String,
+}
+
+impl ProductBuildConfig {
+    #[must_use]
+    pub fn new(scope: AnalysisScope, lens: Lens, mode: RunMode, profile_job_id: String) -> Self {
+        Self {
+            scope,
+            lens,
+            mode,
+            profile_job_id,
+        }
+    }
+
+    /// Check shape before the companion resolves the profile and selected roles.
+    pub fn validate(&self) -> Result<(), AnalysisContractError> {
+        self.scope.validate()?;
+        if self.mode != RunMode::Continue {
+            return Err(AnalysisContractError);
+        }
+        super::validate_identifier(&self.profile_job_id)
+    }
+
+    /// Selected evidence fields form a set. Role fields keep their identities.
+    #[must_use]
+    pub fn canonical(&self) -> Self {
+        let mut config = self.clone();
+        config.scope.fields.sort();
+        config
+    }
+}
+
+/// Planned input bounds and directly evaluated role coverage.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ProductBuildCoverage {
+    pub source_rows: u64,
+    pub full_source: bool,
+    pub max_input_rows: Option<u64>,
+    pub max_input_bytes: Option<u64>,
+    pub evaluated_rows: u64,
+    pub eligible_rows: u64,
+    pub display_limit: Option<u64>,
+}
+
+impl ProductBuildCoverage {
+    #[must_use]
+    pub fn new(
+        source_rows: u64,
+        full_source: bool,
+        evaluated_rows: u64,
+        eligible_rows: u64,
+    ) -> Self {
+        Self {
+            source_rows,
+            full_source,
+            max_input_rows: None,
+            max_input_bytes: None,
+            evaluated_rows,
+            eligible_rows,
+            display_limit: None,
+        }
+    }
+}
+
+/// Observed evidence used by a product's versioned planning policy.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "fact", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum ProductBuildFact {
+    ProfiledColumns { count: u64 },
+    MissingCells { count: u64 },
+    UsableOrder { count: u64, weeks_at_least: u64 },
+    RecurringGroups { count: u64, sample_groups: u64 },
+    NumericVariation { count: u64, distinct_at_least: u64 },
+    ExplicitOutcome { labeled_rows: u64 },
+}
+
+/// Server-validated recipe. The plan ID pins the profile and policy revisions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ProductBuildPlan {
+    pub config: ProductBuildConfig,
+    pub plan_id: String,
+    pub config_hash: String,
+    pub title: String,
+    pub reason: String,
+    pub facts: Vec<ProductBuildFact>,
+    pub method: String,
+    pub coverage: ProductBuildCoverage,
+    pub limitations: Vec<String>,
+    pub alternatives: Vec<String>,
+    pub profile_policy_version: String,
+    pub recipe_version: String,
+    pub recommendation_policy_version: String,
+    pub contributing_lenses: Vec<Lens>,
+}
+
+impl ProductBuildPlan {
+    #[must_use]
+    pub fn new(config: ProductBuildConfig, coverage: ProductBuildCoverage) -> Self {
+        let lens = config.lens;
+        Self {
+            config,
+            plan_id: String::new(),
+            config_hash: String::new(),
+            title: DatasetProduct::new(lens, ProductStatus::Available, String::new()).title,
+            reason: String::new(),
+            facts: Vec::new(),
+            method: String::new(),
+            coverage,
+            limitations: Vec::new(),
+            alternatives: Vec::new(),
+            profile_policy_version: String::new(),
+            recipe_version: String::new(),
+            recommendation_policy_version: String::new(),
+            contributing_lenses: vec![lens],
+        }
+    }
+}
+
+/// Durable status for one exact confirmed request.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ProductBuildAttempt {
+    pub run: AnalysisRun,
+    pub config: ProductBuildConfig,
+    pub plan_id: String,
+    pub config_hash: String,
+    pub publication: Option<ProductBuildPublication>,
+    pub phase: Option<String>,
+    pub failure_reason: Option<String>,
+}
+
+impl ProductBuildAttempt {
+    #[must_use]
+    pub fn new(run: AnalysisRun, plan: &ProductBuildPlan) -> Self {
+        Self {
+            run,
+            config: plan.config.clone(),
+            plan_id: plan.plan_id.clone(),
+            config_hash: plan.config_hash.clone(),
+            publication: None,
+            phase: None,
+            failure_reason: None,
+        }
+    }
+}
+
+/// Verification and publication committed with this job's saved output.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ProductBuildPublication {
+    pub job_id: String,
+    pub plan_id: String,
+    pub config_hash: String,
+    pub rows_read: u64,
+    pub total_rows: Option<u64>,
+    pub output_ref: String,
+}
+
+impl ProductBuildPublication {
+    #[must_use]
+    pub fn new(attempt: &ProductBuildAttempt, rows_read: u64, total_rows: Option<u64>) -> Self {
+        let job_id = attempt.run.job_id.clone();
+        Self {
+            output_ref: format!("analysis:{job_id}"),
+            job_id,
+            plan_id: attempt.plan_id.clone(),
+            config_hash: attempt.config_hash.clone(),
+            rows_read,
+            total_rows,
         }
     }
 }

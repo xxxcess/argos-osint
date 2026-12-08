@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -20,12 +21,14 @@ use argos_osint_core::actor_catalog::ActorReadLimits;
 use argos_osint_core::events::Severity;
 use argos_osint_core::hardware::process_resident_bytes;
 use argos_osint_core::storage::actor_search_outbox;
+use argos_osint_core::storage::job_resources::{CpuSlice, Grant};
 use argos_osint_core::storage::jobs::ClaimedTask;
 use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
 use fleetworks_contracts::embedded_resources::ResourceAllocation;
 use fleetworks_contracts::readiness::DatasetRef;
+use fleetworks_contracts::resource_admission::ResourceVector;
 #[cfg(feature = "embedded")]
 use fleetworks_search_index::pressure::release_unused_heap;
 
@@ -84,12 +87,13 @@ pub(super) fn seed_required_retained_bytes(
         .min(ActorReadLimits::default().max_retained_bytes)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(super) struct ParserBudget {
     limits: ActorIndexLimits,
     retained_bytes: u64,
     reclaim_unused_memory: bool,
     spool_budget_bytes: Option<u64>,
+    grant: Option<Arc<Grant>>,
 }
 
 enum Decision {
@@ -187,11 +191,30 @@ impl Admission {
             retained_bytes,
             reclaim_unused_memory: self.reclaim_unused_memory,
             spool_budget_bytes: self.spool_budget_bytes,
+            grant: None,
         }))
     }
 }
 
 impl ParserBudget {
+    pub(super) fn with_grant(allocation: ResourceAllocation, grant: Arc<Grant>) -> Self {
+        let budget = grant.limits();
+        Self {
+            limits: allocation.actor_index_limits(),
+            retained_bytes: (budget.memory_bytes / 4)
+                .min(ActorReadLimits::default().max_retained_bytes),
+            reclaim_unused_memory: true,
+            spool_budget_bytes: Some(budget.disk_bytes.saturating_sub(SEED_OUTPUT_MARGIN_BYTES)),
+            grant: Some(grant),
+        }
+    }
+
+    fn cpu_millicores(&self) -> u64 {
+        self.grant
+            .as_ref()
+            .map_or(1_000, |grant| grant.checkpoint_cpu())
+    }
+
     pub(super) fn has_co_located_index(&self) -> bool {
         self.reclaim_unused_memory
     }
@@ -399,6 +422,19 @@ async fn wait_pause(cancel: &AtomicBool, retry_after: Duration) -> Result<()> {
 
 const MAX_ACTOR_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_ACTOR_SPOOL_BYTES: u64 = 512 * 1024 * 1024;
+const SEED_OUTPUT_MARGIN_BYTES: u64 = 32 * 1024 * 1024;
+
+pub(super) fn seed_resource_demand(dataset_bytes: u64) -> ResourceVector {
+    let spool = dataset_bytes
+        .saturating_mul(16)
+        .saturating_add(1024 * 1024)
+        .min(MAX_ACTOR_SPOOL_BYTES);
+    ResourceVector {
+        cpu_millicores: 200,
+        memory_bytes: 4 * ActorReadLimits::default().max_retained_bytes,
+        disk_bytes: spool + SEED_OUTPUT_MARGIN_BYTES,
+    }
+}
 
 /// Private validated records: no original CSV is read after source writes begin.
 pub(super) struct ValidatedActors {
@@ -459,7 +495,9 @@ pub(super) fn scan_actors_checked(
     budget: &ParserBudget,
     cancel: &AtomicBool,
 ) -> Result<ValidatedActors> {
+    let mut cpu = CpuSlice::start(budget.cpu_millicores());
     scan_actors_with_probe(path, dataset, budget, cancel, || {
+        cpu.checkpoint(cancel, budget.cpu_millicores());
         budget.check_running(workspace)
     })
 }
@@ -534,7 +572,9 @@ pub(super) fn produce_actor_batches(
     cancel: &AtomicBool,
     sender: tokio::sync::mpsc::Sender<Result<Vec<Actor>>>,
 ) -> Result<()> {
+    let mut cpu = CpuSlice::start(budget.cpu_millicores());
     produce_actor_batches_with_probe(validated, cancel, sender, || {
+        cpu.checkpoint(cancel, budget.cpu_millicores());
         budget.check_running(workspace)
     })
 }
@@ -651,6 +691,7 @@ mod tests {
             retained_bytes: 32 * 1024 * 1024,
             reclaim_unused_memory: false,
             spool_budget_bytes: None,
+            grant: None,
         }
     }
 

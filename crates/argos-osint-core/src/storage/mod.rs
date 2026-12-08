@@ -74,6 +74,7 @@ pub mod investigation;
 pub mod job_actions;
 pub mod job_context;
 pub mod job_dispatch;
+pub mod job_resources;
 pub mod jobs;
 pub mod jobs_client;
 pub mod jobs_paging;

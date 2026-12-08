@@ -5,6 +5,7 @@ use fleetworks_workstation::native::BackendKind;
 use rune::Cx;
 use rune::El;
 use rune::Icon;
+use rune::LiveRegion;
 use rune::ScrollSpec;
 use rune_kit::Kit;
 use rune_kit::SegmentedControl;
@@ -187,6 +188,7 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
     }
     let settings = &state.resource_settings;
     let saved = settings.displayed(state.fixture);
+    let live = state.live_resource_status();
     let mut controls = rune::col().w_full();
     let labels = ResourcePreset::ALL.map(|preset| format!("{}%", preset.percent()));
     for (index, resource) in Resource::ALL.into_iter().enumerate() {
@@ -220,23 +222,81 @@ fn resource_settings(state: &State, preferences: ViewPreferences, kit: &Kit) -> 
                 .gap(8.0)
                 .center_y()
                 .child(
-                    rune::text(resource.label())
-                        .font(kit.ty.ui_medium)
-                        .color(theme::hex(theme::TEXT_PRIMARY))
+                    rune::col()
                         .grow(1.0)
-                        .a11y_hidden(),
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            rune::text(resource.label())
+                                .font(kit.ty.ui_medium)
+                                .color(theme::hex(theme::TEXT_PRIMARY))
+                                .a11y_hidden(),
+                        )
+                        .children(live.and_then(|live| {
+                            let effective = resource.selected(live.effective);
+                            saved
+                                .filter(|saved| resource.selected(*saved) != effective)
+                                .map(|_| {
+                                    rune::text(format!("In use {}%", effective.percent()))
+                                        .font(kit.ty.small)
+                                        .color(theme::hex(theme::TEXT_MUTED))
+                                        .wrap()
+                                })
+                        })),
                 )
                 .child(options.build(kit).key(resource.key())),
         );
     }
+    let live_summary = if state.live_resource_status_failed() {
+        "Live limits unavailable"
+    } else if let Some(live) = live {
+        if !live.preferences_available {
+            "Could not apply saved limits"
+        } else if saved.is_some_and(|saved| saved != live.desired) {
+            "Waiting for Embedded to read saved limits…"
+        } else if live.applying() {
+            "Applying at next checkpoint"
+        } else if !live.effective_capacity.memory_measured || !live.effective_capacity.disk_measured
+        {
+            "Some resource measurements are unavailable"
+        } else {
+            "Limits apply at safe checkpoints while Embedded runs."
+        }
+    } else if state.can_read_live_resource_settings() {
+        "Reading live limits…"
+    } else {
+        "Changes apply when Embedded next starts."
+    };
     let mut body = rune::col()
         .w_full()
         .gap(12.0)
-        .child(text("Changes apply when Embedded next starts."))
+        .child(
+            text(live_summary)
+                .key("settings-resources-effective-state")
+                .role("status")
+                .live_region(LiveRegion::Polite),
+        )
         .child(material::glass_panel(
             controls.radius(8.0).clip_rounded(8.0),
             preferences,
         ));
+    if let Some(live) = live {
+        let budgets = [
+            ("Current job allowance", live.effective_capacity.capacity),
+            ("Reserved for jobs", live.committed),
+        ];
+        let mut details = rune::col().gap(4.0);
+        for (label, amount) in budgets {
+            let amounts = crate::resource_settings::resource_amounts(amount);
+            details = details.child(text(&format!("{label} · {amounts}")));
+        }
+        if live.applying() {
+            let amounts =
+                crate::resource_settings::resource_amounts(live.desired_capacity.capacity);
+            details = details.child(text(&format!("Saved job allowance · {amounts}")));
+        }
+        body = body.child(details.key("settings-resources-accounting"));
+    }
     let pending = if settings.saving {
         Some("Saving limits…")
     } else if saved.is_none() && !matches!(settings.preferences, Load::Failed(_)) {
@@ -597,6 +657,29 @@ mod tests {
             .accessibility_json()
             .to_string()
             .contains("Your operator manages Distributed limits."));
+    }
+
+    #[test]
+    fn live_shrink_keeps_saved_and_effective_settings_visible() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut state = State::fixture();
+            state.fixture_show_applying_resource_settings();
+            let mut runtime = Runtime::new(
+                state,
+                app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.frame(0.0);
+            runtime.frame(1.0 / 60.0);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Applying at next checkpoint"));
+            assert!(tree.contains("In use 80%"));
+            assert!(tree.contains("Reserved for jobs"));
+        }
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Analysis receipts live on the same transactional fence as their Jobs task.
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::ProductBuildAttempt;
+use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::ProductBuildPublication;
 use fleetworks_contracts::analysis::PublishedProduct;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
@@ -18,6 +21,7 @@ use super::{graph, hash, scoped_dataset_in, SOURCE_CHANGED};
 const ALGORITHM_VERSION: &str = "deterministic-v3";
 const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BUILD_PLAN_BYTES: usize = 32 * 1024;
 
 fn scope_key(scope: &AnalysisScope) -> Result<String, TxError> {
     scope_key_for(scope, ALGORITHM_VERSION)
@@ -65,17 +69,54 @@ fn covered_stages(run: &AnalysisRun) -> i64 {
 
 /// Create the initial checkpoint in the transaction admitting its Jobs task.
 pub async fn insert_run_in(tx: &Tx, owner: &str, run: &AnalysisRun) -> Result<(), TxError> {
+    insert_run_with_plan(tx, owner, run, None).await
+}
+
+/// Create the Jobs checkpoint and confirmed plan under the profile fence.
+pub async fn insert_confirmed_build_in(
+    tx: &Tx,
+    owner: &str,
+    run: &AnalysisRun,
+    profile_key: &str,
+    plan: &ProductBuildPlan,
+) -> Result<(), TxError> {
+    insert_run_with_plan(tx, owner, run, Some((profile_key, plan))).await
+}
+
+async fn insert_run_with_plan(
+    tx: &Tx,
+    owner: &str,
+    run: &AnalysisRun,
+    confirmed: Option<(&str, &ProductBuildPlan)>,
+) -> Result<(), TxError> {
     lock_admission_in(tx, owner).await?;
     if scoped_dataset_in(tx, owner, &run.scope).await?.is_none() {
         return Err(invalid(SOURCE_CHANGED));
     }
+    let build_plan = if let Some((profile_key, plan)) = confirmed {
+        if run.scope != plan.config.scope
+            || run.lens != plan.config.lens
+            || run.mode != plan.config.mode
+        {
+            return Err(invalid("analysis_plan_mismatch"));
+        }
+        super::profile::confirm_profile_in(tx, owner, profile_key, &plan.config.profile_job_id)
+            .await?;
+        let encoded = serde_json::to_string(plan).map_err(|_| invalid("analysis_plan_invalid"))?;
+        if encoded.len() > MAX_BUILD_PLAN_BYTES {
+            return Err(invalid("analysis_plan_limit"));
+        }
+        Some(encoded)
+    } else {
+        None
+    };
     check_admission_in(tx, owner).await?;
     query(
         tx,
         tx.query(
             "CREATE $row SET owner=$owner, scope_hash=$scope, source_hash=$source,
              lens=$lens, covered=$covered, published=false,
-             saved_at=time::now(), payload=$payload RETURN NONE",
+             saved_at=time::now(), payload=$payload, build_plan=$build_plan RETURN NONE",
         )
         .bind(("row", rid("analysis_run", &run.job_id)))
         .bind(("owner", owner.to_owned()))
@@ -83,7 +124,8 @@ pub async fn insert_run_in(tx: &Tx, owner: &str, run: &AnalysisRun) -> Result<()
         .bind(("source", source_key(&run.scope)?))
         .bind(("lens", run.lens.id()))
         .bind(("covered", covered_stages(run)))
-        .bind(("payload", encode(run)?)),
+        .bind(("payload", encode(run)?))
+        .bind(("build_plan", build_plan)),
     )
     .await?;
     Ok(())
@@ -173,6 +215,76 @@ pub async fn read_run(repo: &Repository, owner: &str, job_id: &str) -> Result<Op
         .check()?;
     let row: Option<VisibleRun> = output.take(0)?;
     row.map(VisibleRun::decode).transpose()
+}
+
+#[derive(SurrealValue)]
+struct VisibleBuild {
+    payload: String,
+    state: String,
+    build_plan: String,
+    published: bool,
+    phase: String,
+    failure_reason: String,
+}
+
+impl VisibleBuild {
+    fn decode(self) -> Result<ProductBuildAttempt> {
+        let plan: ProductBuildPlan = serde_json::from_str(&self.build_plan)?;
+        let run = VisibleRun {
+            payload: self.payload,
+            state: self.state,
+        }
+        .decode()?;
+        anyhow::ensure!(
+            run.scope == plan.config.scope
+                && run.lens == plan.config.lens
+                && run.mode == plan.config.mode,
+            "confirmed product and saved run differ"
+        );
+        let mut attempt = ProductBuildAttempt::new(run, &plan);
+        attempt.phase = (!self.phase.is_empty()).then_some(self.phase);
+        attempt.failure_reason = (!self.failure_reason.is_empty()).then_some(self.failure_reason);
+        if self.published && attempt.run.status == RunStatus::Completed {
+            let verified = attempt.run.receipts.iter().any(|receipt| {
+                receipt.stage == Stage::Verify && receipt.status == StageStatus::Complete
+            });
+            let published = attempt.run.receipts.iter().find(|receipt| {
+                receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+            });
+            if let Some(receipt) = published.filter(|_| verified) {
+                attempt.publication = Some(ProductBuildPublication::new(
+                    &attempt,
+                    receipt.rows_read,
+                    receipt.rows_total,
+                ));
+            }
+        }
+        Ok(attempt)
+    }
+}
+
+/// Read an exact confirmed attempt after the API authorizes its saved request.
+pub async fn read_build_attempt(
+    repo: &Repository,
+    owner: &str,
+    job_id: &str,
+) -> Result<Option<ProductBuildAttempt>> {
+    let mut output = repo
+        .db()
+        .query(
+            "SELECT payload, build_plan, (published ?? false) AS published, $job.state AS state,
+         $job.phase AS phase, $job.error_summary AS failure_reason FROM ONLY $row
+         WHERE owner=$owner AND build_plan != NONE AND record::exists($job)
+         AND !record::exists($retired)",
+        )
+        .bind(("row", rid("analysis_run", job_id)))
+        .bind(("job", rid("job", job_id)))
+        .bind(("retired", rid("job_retirement", job_id)))
+        .bind(("owner", owner.to_owned()))
+        .await?
+        .check()?;
+    let row: Option<VisibleBuild> = output.take(0)?;
+    row.map(VisibleBuild::decode).transpose()
 }
 
 async fn find_run(
@@ -342,8 +454,10 @@ pub async fn save_run_for_worker(
         && run.receipts.iter().any(|receipt| {
             receipt.stage == product_stage && receipt.status == StageStatus::Complete
         })
-        && run.receipts.iter().any(|receipt| {
-            receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+        && [Stage::Verify, Stage::Publish].into_iter().all(|stage| {
+            run.receipts
+                .iter()
+                .any(|receipt| receipt.stage == stage && receipt.status == StageStatus::Complete)
         })
         && run.findings.iter().any(|finding| {
             finding.stage == Stage::Verify && finding.verification == Verification::Verified

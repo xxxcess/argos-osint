@@ -118,6 +118,18 @@ async fn published_deliveries_recover_and_fence_stale_workers() {
         .unwrap(),
         DeliveryClaim::Stale
     ));
+    use fleetworks_contracts::resource_admission::ResourceWait;
+    for wait in [ResourceWait::Memory, ResourceWait::Disk, ResourceWait::Cpu] {
+        let readiness = super::admission_readiness(db, &relay.envelope, after_relay_expiry)
+            .await
+            .expect("read exact queued task without starting work");
+        assert!(
+            matches!(readiness, super::AdmissionReadiness::Ready(task) if task.root_id == job.id && task.depth == 0)
+        );
+        super::record_admission_wait(db, &relay.envelope, wait, after_relay_expiry)
+            .await
+            .expect("publish non-executing wait");
+    }
     let DeliveryClaim::Claimed(old) = claim_delivery(
         db,
         &relay.envelope,
@@ -130,6 +142,7 @@ async fn published_deliveries_recover_and_fence_stale_workers() {
     .unwrap() else {
         panic!("expected the published task to be claimable");
     };
+    assert_eq!(old.task.attempts, 1, "resource deferrals are not attempts");
     assert!(matches!(
         claim_delivery(
             db,

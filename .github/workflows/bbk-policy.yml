@@ -14,7 +14,7 @@ on:
       games:
         description: Number of deterministic simulation games
         type: number
-        default: 36
+        default: 24
 
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      GAMES: ${{ inputs.games || 36 }}
+      GAMES: ${{ inputs.games || 24 }}
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

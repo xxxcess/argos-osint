@@ -31,9 +31,6 @@ pub fn simulation_noon(state: &mut State) {
 pub fn simulation_midnight(state: &mut State) {
     seed(state, "v4-midnight");
 }
-pub fn simulation_discovery(state: &mut State) {
-    seed(state, "v4-discovery");
-}
 pub fn simulation_timeline(state: &mut State) {
     seed(state, "v4-timeline");
 }

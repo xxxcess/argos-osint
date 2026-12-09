@@ -46,7 +46,7 @@ enum Command {
     },
     /// Run version-4 games and optionally emit unit-local transitions as JSONL.
     Simulate {
-        #[arg(long, default_value_t = 36, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+        #[arg(long, default_value_t = simulation::DEFAULT_GAMES, value_parser = clap::value_parser!(u32).range(1..=100_000))]
         games: u32,
         #[arg(long, default_value_t = 0)]
         seed: u64,

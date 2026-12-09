@@ -1352,7 +1352,6 @@ mod native {
                 ("bbk-v4-setup", bbk_scenes::simulation_setup),
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
-                ("bbk-v4-discovery", bbk_scenes::simulation_discovery),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
                 ("bbk-game", bbk_scenes::game),
                 ("bbk-trace", bbk_scenes::trace),

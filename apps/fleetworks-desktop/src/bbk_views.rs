@@ -3,7 +3,6 @@
 use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AutopilotDecision;
-use fleetworks_contracts::bbk::BoardEnvironment;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::DecisionSource;
@@ -222,9 +221,6 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
         if environment.control_zone.contains(&cell) {
             parts.push("Control zone".into());
         }
-        if discovery_frontier(environment, cell) {
-            parts.push("Discovery frontier".into());
-        }
         parts.push(
             if environment.visible_cells.contains(&cell) {
                 "In sight"
@@ -286,16 +282,6 @@ fn remembered_at(view: &SessionView, cell: Cell) -> Option<&RememberedContact> {
         .iter()
         .filter(|contact| contact.cell == cell)
         .max_by_key(|contact| contact.turn)
-}
-
-fn discovery_frontier(environment: &BoardEnvironment, cell: Cell) -> bool {
-    environment.mode == GameMode::Discovery
-        && !environment.is_structure(cell)
-        && !environment.known_cells.contains(&cell)
-        && environment
-            .visible_cells
-            .iter()
-            .any(|visible| visible.distance(cell) == 1 && !environment.is_structure(*visible))
 }
 
 /// Shared board renderer for live play and the timeline.
@@ -421,15 +407,6 @@ pub(crate) fn board(
                             1.0,
                             kit.c.text_muted.alpha(if in_sight { 0.8 } else { 0.54 }),
                         ),
-                );
-            }
-            if environment.is_some_and(|env| discovery_frontier(env, cell)) {
-                tile = tile.child(
-                    rune::row()
-                        .key(format!("{key}-frontier-{x}-{y}"))
-                        .size(4.0, 4.0)
-                        .radius(2.0)
-                        .fill(StatusTone::Accent.fg().alpha(0.71)),
                 );
             }
             if planned && overlay.alternative {
@@ -892,7 +869,7 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                     .child(quiet("Game mode", kit))
                     .child(
                         SegmentedControl::new(
-                            &["Classic", "Control", "Discovery"],
+                            &GameMode::ALL.map(GameMode::label),
                             GameMode::ALL
                                 .iter()
                                 .position(|candidate| *candidate == mode),
@@ -994,7 +971,6 @@ fn mode_objective(mode: GameMode) -> &'static str {
     match mode {
         GameMode::Classic => "Defeat the opposing team.",
         GameMode::Control => "Hold the center zone uncontested to score.",
-        GameMode::Discovery => "Score by observing new traversable cells.",
     }
 }
 
@@ -1046,17 +1022,10 @@ pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
             kit,
         ));
     }
-    if environment.mode != GameMode::Classic {
+    if environment.mode == GameMode::Control {
         for (team, tone) in [(Team::P1, StatusTone::Cyan), (Team::P2, StatusTone::Accent)] {
             let score = environment.scores[team.index()];
-            let label = match environment.mode {
-                GameMode::Discovery => format!(
-                    "{} · {score}/{} cells",
-                    team.label(),
-                    environment.reachable_cells
-                ),
-                _ => format!("{} · {score} points", team.label()),
-            };
+            let label = format!("{} · {score} points", team.label());
             row = row.child(
                 ui_components::status_pill(label, None, tone, kit)
                     .key(format!("bbk-score-{}", team.label())),
@@ -1067,7 +1036,7 @@ pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
 }
 
 pub(crate) fn environment_legend(view: &SessionView, kit: &Kit) -> Option<El> {
-    let environment = view.environment.as_ref()?;
+    view.environment.as_ref()?;
     let mut legend = rune::row().key("bbk-board-legend").gap(10.0).flex_wrap();
     let states = [
         ("In sight", StatusTone::Cyan.fg().alpha(0.35)),
@@ -1075,9 +1044,7 @@ pub(crate) fn environment_legend(view: &SessionView, kit: &Kit) -> Option<El> {
         ("Unobserved", kit.c.layer_01.alpha(0.44)),
         ("Structure", theme::hex(theme::BORDER_SUBTLE)),
     ];
-    let frontier = (environment.mode == GameMode::Discovery)
-        .then_some(("Discovery frontier", StatusTone::Accent.fg().alpha(0.71)));
-    for (label, color) in states.into_iter().chain(frontier) {
+    for (label, color) in states {
         legend = legend.child(
             rune::row()
                 .center_y()

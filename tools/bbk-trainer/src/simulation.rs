@@ -28,6 +28,8 @@ use crate::matches::Suite;
 
 const TRANSITION_SCHEMA: u16 = 1;
 const MAX_UNIT_TURNS: u32 = 300;
+const START_PHASES: usize = 12;
+pub(crate) const DEFAULT_GAMES: u32 = (GameMode::ALL.len() * START_PHASES) as u32;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -40,7 +42,7 @@ pub(crate) enum Split {
 #[derive(Debug, Eq, PartialEq, Serialize)]
 struct ModeResults {
     mode: GameMode,
-    episodes_by_start_phase: [u32; 12],
+    episodes_by_start_phase: [u32; START_PHASES],
     wins_by_team: [u32; 2],
     draws: u32,
     truncated: u32,
@@ -53,7 +55,7 @@ impl ModeResults {
     fn new(mode: GameMode) -> Self {
         Self {
             mode,
-            episodes_by_start_phase: [0; 12],
+            episodes_by_start_phase: [0; START_PHASES],
             wins_by_team: [0; 2],
             draws: 0,
             truncated: 0,
@@ -72,7 +74,7 @@ pub(crate) struct SimulationReport {
     seed: u64,
     split: Split,
     games: u32,
-    modes: [ModeResults; 3],
+    modes: [ModeResults; GameMode::ALL.len()],
 }
 
 #[derive(Serialize)]
@@ -110,15 +112,19 @@ pub(crate) fn simulate(
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
         let mode_index = game as usize % GameMode::ALL.len();
+        let round = game as usize / GameMode::ALL.len();
+        let sweep = round / START_PHASES;
         let config = SimulationConfig {
             mode: GameMode::ALL[mode_index],
-            initial_hour: ((game as usize / GameMode::ALL.len()) % 12 * 2) as u8,
+            initial_hour: (round % START_PHASES * 2) as u8,
         };
         let game_seed = matches::game_seed(seed, u64::from(game), split == Split::HeldOut);
         let mut random = matches::Random(game_seed);
-        let pool = &pairs[game as usize % pairs.len()];
+        // Rotate matchup pools and seat order for each mode across clock-phase sweeps.
+        let pool = &pairs[(round + sweep) % pairs.len()];
         let pair = &pool[random.index(pool.len())];
-        let [p1, p2] = rosters(pair, game, &mut random);
+        let swap_seats = !(round / pairs.len() + sweep / 2).is_multiple_of(2);
+        let [p1, p2] = rosters(pair, swap_seats, &mut random);
         let state = GameState::new_with_simulation(&p1, &p2, game_seed, config).0;
         play(
             game,
@@ -140,7 +146,7 @@ fn pair_pool(suite: Suite, split: Split) -> Vec<Pair> {
         .collect()
 }
 
-fn rosters(pair: &Pair, game: u32, random: &mut matches::Random) -> [Vec<RosterEntry>; 2] {
+fn rosters(pair: &Pair, swap_seats: bool, random: &mut matches::Random) -> [Vec<RosterEntry>; 2] {
     let mut rosters = [&pair.a, &pair.b].map(|roster| {
         let mut entries: Vec<_> = roster
             .iter()
@@ -150,7 +156,7 @@ fn rosters(pair: &Pair, game: u32, random: &mut matches::Random) -> [Vec<RosterE
         entries.rotate_left(rotate);
         entries
     });
-    if !game.is_multiple_of(2) {
+    if swap_seats {
         rosters.swap(0, 1);
     }
     rosters
@@ -250,10 +256,11 @@ mod tests {
     fn seeded_simulation_emits_repeatable_observation_only_transitions() {
         let mut first = Vec::new();
         let mut second = Vec::new();
-        let first_report = simulate(3, 15, Split::Train, Some(&mut first)).unwrap();
+        let games = GameMode::ALL.len() as u32;
+        let first_report = simulate(games, 15, Split::Train, Some(&mut first)).unwrap();
         assert_eq!(
             first_report,
-            simulate(3, 15, Split::Train, Some(&mut second)).unwrap()
+            simulate(games, 15, Split::Train, Some(&mut second)).unwrap()
         );
         assert_eq!(first, second);
         for mode in first_report.modes {

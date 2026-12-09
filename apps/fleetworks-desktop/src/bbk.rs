@@ -1523,7 +1523,7 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
 }
 
 /// Synthetic unit projection from the handoff board at either of its two clock phases.
-fn fixture_simulation_view(mode: GameMode, midnight: bool, autopilot: bool) -> SessionView {
+fn fixture_simulation_view(midnight: bool, autopilot: bool) -> SessionView {
     let mut view = fixture_view(Team::P1, "P1-B1", autopilot);
     view.name = "Visibility field".into();
     view.ruleset_version = RULESET_V4.version;
@@ -1540,16 +1540,12 @@ fn fixture_simulation_view(mode: GameMode, midnight: bool, autopilot: bool) -> S
     .into_iter()
     .map(|structure| structure.into_iter().map(Cell::from).collect())
     .collect();
-    let control_zone = if mode == GameMode::Control {
-        [[6, 6], [6, 7], [7, 6], [7, 7]]
-            .into_iter()
-            .map(Cell::from)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let control_zone = [[6, 6], [6, 7], [7, 6], [7, 7]]
+        .into_iter()
+        .map(Cell::from)
+        .collect();
     let mut environment = BoardEnvironment {
-        mode,
+        mode: GameMode::Control,
         hour: if midnight { 0 } else { 12 },
         completed_turns: if midnight { 18 } else { 12 },
         sight_radius: if midnight { 5 } else { 8 },
@@ -1559,12 +1555,7 @@ fn fixture_simulation_view(mode: GameMode, midnight: bool, autopilot: bool) -> S
         known_cells: Vec::new(),
         last_seen: Vec::new(),
         last_seen_bombs: Vec::new(),
-        scores: match mode {
-            GameMode::Classic => [0, 0],
-            GameMode::Control => [3, 2],
-            GameMode::Discovery => [116, 93],
-        },
-        reachable_cells: 184,
+        scores: [3, 2],
         observer: Some(observer.id.clone()),
         active_controller: Some(observer.controller),
     };
@@ -1934,16 +1925,8 @@ impl State {
                 self.bbk.setup.mode = GameMode::Control;
                 self.bbk_simulation_preset();
             }
-            "v4-noon" | "v4-midnight" | "v4-discovery" => {
-                let mode = if scene == "v4-discovery" {
-                    GameMode::Discovery
-                } else {
-                    GameMode::Control
-                };
-                game(
-                    self,
-                    fixture_simulation_view(mode, scene == "v4-midnight", false),
-                );
+            "v4-noon" | "v4-midnight" => {
+                game(self, fixture_simulation_view(scene == "v4-midnight", false));
             }
             "game" => game(self, fixture_view(Team::P1, "P1-K1", false)),
             "trace" => {
@@ -2379,7 +2362,7 @@ impl State {
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
                 let turns = [false, true].map(|midnight| {
-                    let mut end = fixture_simulation_view(GameMode::Control, midnight, true);
+                    let mut end = fixture_simulation_view(midnight, true);
                     end.turn -= 1;
                     TurnRecord {
                         turn: end.turn,

@@ -243,18 +243,13 @@ fn movement_options(
             observation.board.control_zone.clone(),
             "Move toward the control zone",
         )
-    } else if observation.board.mode != GameMode::Discovery && !enemies.is_empty() {
+    } else if !enemies.is_empty() {
         (
             enemies.iter().map(|enemy| enemy.cell).collect(),
             "Approach an observed opponent",
         )
     } else if let Some(frontier) = grid.frontier(unit.cell) {
         (frontier, "Reveal unexplored cells")
-    } else if !enemies.is_empty() {
-        (
-            enemies.iter().map(|enemy| enemy.cell).collect(),
-            "Approach an observed opponent",
-        )
     } else {
         (
             observation

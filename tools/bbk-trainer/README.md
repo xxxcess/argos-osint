@@ -8,12 +8,12 @@
 python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
 bbk=target/agents/release/bbk-trainer
 out=.agent-scratch/bbk
-"$bbk" simulate --games 36 --seed 0 --transitions "$out/transitions.jsonl"
-"$bbk" simulate --games 36 --seed 0 --split held-out
+"$bbk" simulate --games 24 --seed 0 --transitions "$out/transitions.jsonl"
+"$bbk" simulate --games 24 --seed 0 --split held-out
 "$bbk" profile-encoder
 ```
 
-The default 36 games cover every combination of Classic, Control and Discovery with the twelve starting clock phases. The simulator varies rosters, rotates unit order, and streams optional JSONL to a file. Each record contains the actor’s current and next observations, the bounded primitive candidates, selected index, closed-turn flag and terminal outcome or truncation. The report groups outcomes, decisions and objective scores by mode. The held-out split reserves separate roster pairings and seed space.
+The default 24 games cover Classic and Control at each of the twelve starting clock phases. The simulator varies rosters, rotates unit order, and streams optional JSONL to a file. Each record contains the actor’s current and next observations, the bounded primitive candidates, selected index, closed-turn flag and terminal outcome or truncation. The report groups outcomes, decisions and objective scores by mode. The held-out split reserves separate roster pairings and seed space.
 
 The encoder profile uses a synthetic graph. It measures CPU message passing independently of learned policy quality. A transfer experiment needs trained BBK and analysis heads, matched budgets and held-out task results.
 

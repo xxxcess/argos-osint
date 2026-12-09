@@ -18,7 +18,7 @@ The companion reports `AppPhase` through `apps_list` after probing BBK storage. 
 
 ## Rules
 
-The native setup uses `RULESET_V4` when the companion advertises simulation support. It offers **Classic**, **Control**, and **Discovery** and an all-Auto-pilot preset. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Create requests from earlier clients select V3.
+The native setup uses `RULESET_V4` when the companion advertises simulation support. It offers **Classic** and **Control** with an all-Auto-pilot preset. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Create requests from earlier clients select V3.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
@@ -26,7 +26,6 @@ In V4, the 14×14 board has one to three connected structures. Structures block 
 | --- | --- |
 | Classic | Elimination and the inherited sudden-death rules |
 | Control | Hold the central 2×2 zone uncontested at the end of a pair of turns. More points wins at turn 60. |
-| Discovery | Reveal distinct traversable cells. Greater coverage wins at turn 60. |
 
 Elimination can finish any mode. V4 uses the V3 unit roster and costs below, with structure-aware targeting and effects.
 

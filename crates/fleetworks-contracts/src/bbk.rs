@@ -498,18 +498,16 @@ pub enum GameMode {
     #[default]
     Classic,
     Control,
-    Discovery,
 }
 
 impl GameMode {
-    pub const ALL: [Self; 3] = [Self::Classic, Self::Control, Self::Discovery];
+    pub const ALL: [Self; 2] = [Self::Classic, Self::Control];
 
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Classic => "Classic",
             Self::Control => "Control",
-            Self::Discovery => "Discovery",
         }
     }
 }
@@ -966,10 +964,8 @@ pub struct BoardEnvironment {
     pub last_seen: Vec<RememberedContact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_seen_bombs: Vec<RememberedBomb>,
-    /// Control points or unique traversable cells observed, indexed by team.
+    /// Control points, indexed by team.
     pub scores: [u16; 2],
-    /// Denominator for Discovery coverage.
-    pub reachable_cells: u16,
     pub observer: Option<String>,
     pub active_controller: Option<Controller>,
 }

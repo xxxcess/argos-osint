@@ -52,13 +52,6 @@ impl CellMask {
     fn count(self) -> u16 {
         self.0.iter().map(|row| row.count_ones() as u16).sum()
     }
-
-    fn difference(mut self, cells: Self) -> Self {
-        for (row, remove) in self.0.iter_mut().zip(cells.0) {
-            *row &= !remove;
-        }
-        self
-    }
 }
 
 fn board_cells() -> impl Iterator<Item = Cell> {
@@ -80,7 +73,6 @@ pub(super) struct Environment {
     structures: Vec<Vec<Cell>>,
     blocked: CellMask,
     scores: [u16; 2],
-    discovered: [CellMask; 2],
     memories: BTreeMap<String, UnitMemory>,
 }
 
@@ -93,7 +85,6 @@ impl Environment {
             structures,
             blocked,
             scores: [0; 2],
-            discovered: [CellMask::default(); 2],
             memories: BTreeMap::new(),
         }
     }
@@ -179,11 +170,6 @@ impl Environment {
                     memory.bombs.push(contact);
                 }
             }
-            if self.config.mode == GameMode::Discovery {
-                let team = observer.team.index();
-                self.discovered[team].extend(visible.difference(self.blocked));
-                self.scores[team] = self.discovered[team].count();
-            }
         }
     }
 
@@ -265,7 +251,6 @@ impl Environment {
             last_seen,
             last_seen_bombs,
             scores: self.scores,
-            reachable_cells: u16::from(BOARD) * u16::from(BOARD) - self.blocked.count(),
             observer: observer.map(|unit| unit.id.clone()),
             active_controller,
         }
@@ -520,17 +505,6 @@ mod tests {
         assert_eq!(env.completed_turns, 1);
         assert_eq!(env.hour(), 14);
         assert_eq!(step.state.status, SessionStatus::Finished);
-    }
-
-    #[test]
-    fn stationary_discovery_counts_each_initial_cell_once() {
-        let mut state = match_at(GameMode::Discovery, 12);
-        let before = state.environment.as_ref().unwrap().scores;
-        assert!(before.iter().all(|&score| score > 0));
-        for _ in 0..12 {
-            state = apply(&state, &Command::EndTurn).unwrap().state;
-            assert_eq!(state.environment.as_ref().unwrap().scores, before);
-        }
     }
 
     #[test]

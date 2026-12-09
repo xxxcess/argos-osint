@@ -512,7 +512,6 @@ jobs:
             --scene bbk-v4-setup \
             --scene bbk-v4-noon \
             --scene bbk-v4-midnight \
-            --scene bbk-v4-discovery \
             --scene bbk-v4-timeline \
             --scene bbk-game \
             --scene bbk-trace \

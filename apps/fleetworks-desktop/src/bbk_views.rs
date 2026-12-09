@@ -1907,7 +1907,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .environment
         .as_ref()
         .filter(|environment| environment.observer.is_none())
-        .and_then(|_| view.active_unit.as_ref())
+        .and(view.active_unit.as_ref())
         .and_then(|unit| {
             [Team::P1, Team::P2]
                 .into_iter()

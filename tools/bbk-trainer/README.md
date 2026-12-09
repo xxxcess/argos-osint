@@ -130,3 +130,18 @@ match records, CPU round-trip latency and receipt-probe results. It also
 contains the Classic + Discovery versus Classic + Control matchup on the
 existing 144 held-out starts. Those curriculum arms match game counts and
 can differ in training decision counts.
+
+### Dense, MoE, and hybrid head comparison
+
+The architecture trials freeze the same all-mode BBK encoder and fit similarly
+sized dense, top-two routed, and dense-plus-routed scoring heads. Each of three
+paired fit seeds uses the same labeled decisions and seat-swapped planner starts.
+The exported checkpoints work through the existing simulator worker.
+
+Dataset trials fit a shared adapter design with each head on the same
+supervised trajectories. The policy chooses a lens, reveals the next scope,
+or stops with six slots per session. The synthetic scopes replay precomputed
+production verifier receipts. A finding counts once per scope and lens.
+Report verified findings per budgeted step, findings after advancement,
+unsupported actions, and p95 ranking latency on shared inputs. The artifact
+includes per-seed results, candidate checkpoints, and their input fingerprints.

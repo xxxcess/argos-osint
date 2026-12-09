@@ -24,7 +24,8 @@ from features import (
 )
 
 
-VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn", "cnn-gnn-gru-tcn")
+COMBINED_VARIANT = "cnn-gnn-gru-tcn"
+VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn", COMBINED_VARIANT)
 CHECKPOINT_VERSION = 1
 WIDTH = 32
 VALUE_FEATURES = 2 * WIDTH
@@ -37,6 +38,13 @@ MAX_LIVE_GAMES = 8
 MAX_LIVE_UNITS = 6  # V4 permits up to three units on each team.
 
 TemporalState = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+def experimental_scorer(head):
+    # Existing Embedded packs bundle the legacy worker and feature adapter.
+    from decision_head import DecisionHead
+
+    return DecisionHead(head)
 
 
 @dataclass
@@ -109,8 +117,11 @@ class FusedTemporal(nn.Module):
 
 
 class Policy(nn.Module):
-    def __init__(self, variant):
+    def __init__(self, variant, head=None):
         super().__init__()
+        if head is not None and variant != COMBINED_VARIANT:
+            raise ValueError("experimental heads require the combined temporal encoder")
+        self.head = head
         self.spatial = nn.Sequential(
             nn.Conv2d(BOARD_CHANNELS, 16, kernel_size=3, padding=1),
             nn.SiLU(),
@@ -119,13 +130,17 @@ class Policy(nn.Module):
         )
         self.node_input = nn.Linear(NODE_FEATURES + SPATIAL_CHANNELS, WIDTH)
         self.graph = nn.ModuleList([MessageLayer(), MessageLayer()])
-        self.scorer = nn.Sequential(nn.Linear(3 * WIDTH, WIDTH), nn.SiLU(), nn.Linear(WIDTH, 1))
+        self.scorer = (
+            nn.Sequential(nn.Linear(3 * WIDTH, WIDTH), nn.SiLU(), nn.Linear(WIDTH, 1))
+            if head is None
+            else experimental_scorer(head)
+        )
         self.register_buffer("edge_types", torch.arange(1, len(Relation)), persistent=False)
         self.temporal = {
             "cnn-gnn": lambda: None,
             "cnn-gnn-gru": lambda: nn.GRU(WIDTH, WIDTH, batch_first=True),
             "cnn-gnn-tcn": TemporalCNN,
-            "cnn-gnn-gru-tcn": FusedTemporal,
+            COMBINED_VARIANT: FusedTemporal,
         }[variant]()
         if isinstance(self.temporal, FusedTemporal):
             self.temporal_query = nn.Sequential(nn.Linear(2 * WIDTH, WIDTH), nn.SiLU())
@@ -144,10 +159,6 @@ class Policy(nn.Module):
             nodes = layer(nodes, adjacency)
         candidates = nodes[:, MAX_ENTITIES:]
         actor = nodes[:, 0]
-        actor_by_action = actor.unsqueeze(1).expand_as(candidates)
-        decision = torch.cat((actor_by_action, candidates, actor_by_action * candidates), dim=-1)
-        logits = self.scorer(decision).squeeze(-1)
-
         query = None
         if self.temporal is not None:
             sequence = actor.reshape(-1, steps, WIDTH)
@@ -156,6 +167,16 @@ class Policy(nn.Module):
             else:
                 context, state = self.temporal(sequence, state)
             query = self.temporal_query(context.flatten(0, 1))
+
+        # The experimental scorers all see the same history-conditioned inputs.
+        scorer_actor = actor if self.head is None else actor + query
+        actor_by_action = scorer_actor.unsqueeze(1).expand_as(candidates)
+        decision = torch.cat((actor_by_action, candidates, actor_by_action * candidates), dim=-1)
+        if self.head is None:
+            logits = self.scorer(decision).squeeze(-1)
+        else:
+            logits = self.scorer(decision, torch.cat((actor, query), dim=-1))
+        if query is not None:
             logits = logits + (query.unsqueeze(1) * candidates).sum(dim=-1) / WIDTH**0.5
 
         logits = logits.masked_fill(~frame.legal, -1e9)
@@ -233,7 +254,7 @@ def sequence_logits(policy, frames, groups, *, with_value_features=False):
 
 
 def pass_sequences(policy, frames, labels, groups, optimizer=None):
-    count, correct, accumulated_loss = 0, 0, 0.0
+    count, correct, updates, accumulated_loss = 0, 0, 0, 0.0
     for indices, logits in sequence_logits(policy, frames, groups):
         teacher = labels.index_select(0, indices)
         keep = teacher >= 0
@@ -245,39 +266,64 @@ def pass_sequences(policy, frames, labels, groups, optimizer=None):
                 loss.backward()
                 nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
                 optimizer.step()
+                updates += 1
             count += expected.numel()
             correct += (scored.argmax(dim=1) == expected).sum().item()
             accumulated_loss += loss.item() * expected.numel()
-    return {"decisions": count, "teacher_agreement": correct / count, "mean_loss": accumulated_loss / count}
+    return {
+        "decisions": count,
+        "optimizer_steps": updates,
+        "teacher_agreement": correct / count,
+        "mean_loss": accumulated_loss / count,
+    }
 
 
 def save_checkpoint(policy, path, variant):
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
+    checkpoint = {
         "version": CHECKPOINT_VERSION,
         "variant": variant,
         "state": policy.state_dict(),
-    }, path)
+    }
+    if policy.head is not None:
+        checkpoint["head"] = policy.head
+    torch.save(checkpoint, path)
 
 
 def load_checkpoint(path, variant):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if checkpoint["version"] != CHECKPOINT_VERSION or checkpoint["variant"] != variant:
         raise ValueError("checkpoint version or policy variant does not match this worker")
-    policy = Policy(variant)
+    policy = Policy(variant, head=checkpoint.get("head"))
     policy.load_state_dict(checkpoint["state"])
+    return policy
+
+
+def training_policy(variant, head, initialize):
+    if head is None:
+        return Policy(variant)
+    policy = load_checkpoint(initialize, variant)
+    if policy.head is not None:
+        raise ValueError("initialize experimental heads from a legacy shared encoder checkpoint")
+    policy.requires_grad_(False)
+    policy.head = head
+    policy.scorer = experimental_scorer(head)
     return policy
 
 
 def train(args):
     torch.manual_seed(args.seed)
     frames, labels, sequences = load_training(args.data)
-    policy = Policy(args.variant)
+    policy = training_policy(args.variant, args.head, args.initialize)
     training_start = time.monotonic()
     rng = random.Random(args.seed)
-    optimizer = torch.optim.AdamW(policy.parameters(), lr=0.002)
+    trainable = [parameter for parameter in policy.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=0.002)
+    exposures, optimizer_steps = 0, 0
     for epoch in range(1, args.epochs + 1):
         stats = pass_sequences(policy, frames, labels, batches(sequences, rng), optimizer)
+        exposures += stats["decisions"]
+        optimizer_steps += stats["optimizer_steps"]
         print(f"{args.variant} epoch {epoch}/{args.epochs} loss {stats['mean_loss']:.4f}", file=sys.stderr)
     training_seconds = time.monotonic() - training_start
     policy.eval()
@@ -286,15 +332,20 @@ def train(args):
     save_checkpoint(policy, args.checkpoint, args.variant)
     print(json.dumps({
         "variant": args.variant,
+        "head": policy.head or "legacy",
         "seed": args.seed,
         "epochs": args.epochs,
         "training_games": len({game for game, _ in sequences}),
         "training_records": labels.numel() - 1,
         "training_decisions": stats["decisions"],
+        "training_exposures": exposures,
+        "optimizer_steps": optimizer_steps,
         "training_teacher_agreement": stats["teacher_agreement"],
         "training_mean_loss": stats["mean_loss"],
         "training_seconds": training_seconds,
         "parameters": sum(parameter.numel() for parameter in policy.parameters()),
+        "head_parameters": sum(parameter.numel() for parameter in policy.scorer.parameters()),
+        "trainable_parameters": sum(parameter.numel() for parameter in trainable),
         "torch": str(torch.__version__),
     }, allow_nan=False))
 
@@ -392,6 +443,8 @@ def main():
     train_parser.add_argument("--data", required=True, type=Path)
     train_parser.add_argument("--seed", default=42, type=int)
     train_parser.add_argument("--epochs", default=8, type=int, choices=range(1, 51), metavar="[1..50]")
+    train_parser.add_argument("--head", metavar="{dense,moe,hybrid}")
+    train_parser.add_argument("--initialize", type=Path, help="combined checkpoint supplying the frozen encoder")
     worker_modes = serve_parser.add_mutually_exclusive_group()
     worker_modes.add_argument("--sample-seed", type=int)
     worker_modes.add_argument("--live", action="store_true")
@@ -399,7 +452,17 @@ def main():
         "--reset-gru", action="store_true", help="reset the combined policy's GRU at each decision for evaluation",
     )
     args = parser.parse_args()
-    if args.command == "serve" and args.reset_gru and args.variant != "cnn-gnn-gru-tcn":
+    if args.command == "train":
+        if (args.head is None) != (args.initialize is None):
+            train_parser.error("--head and --initialize must be supplied together")
+        if args.head is not None:
+            from decision_head import HEADS
+
+            if args.variant != COMBINED_VARIANT:
+                train_parser.error("--head requires cnn-gnn-gru-tcn")
+            if args.head not in HEADS:
+                train_parser.error(f"--head must be one of {', '.join(HEADS)}")
+    elif args.reset_gru and args.variant != COMBINED_VARIANT:
         serve_parser.error("--reset-gru requires cnn-gnn-gru-tcn")
 
     configure_torch()

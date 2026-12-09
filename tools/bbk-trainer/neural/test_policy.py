@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import torch
 
+from decision_head import DECISION_FEATURES, HEADS, ROUTER_FEATURES, DecisionHead
 from features import Frame, build_frame
 from runner import (
     TCN_HISTORY,
@@ -23,6 +24,7 @@ from runner import (
     save_checkpoint,
     sequence_logits,
     serve,
+    training_policy,
 )
 
 
@@ -88,6 +90,74 @@ class PolicyTest(unittest.TestCase):
                 reversed_logits, _ = policy(collate([reversed_actions]), 1)
                 torch.testing.assert_close(first[:, :2].flip(1), reversed_logits[:, :2])
                 self.assertTrue((first[:, 2:] < -1e8).all().item())
+
+    def test_decision_heads_skip_unselected_experts_and_backpropagate_the_route(self):
+        features = torch.randn(2, 4, DECISION_FEATURES)
+        context = torch.zeros(2, ROUTER_FEATURES)
+        budget = []
+        for kind in HEADS:
+            with self.subTest(head=kind):
+                head = DecisionHead(kind)
+                budget.append(sum(parameter.numel() for parameter in head.parameters()))
+                if kind == "dense":
+                    self.assertIsNone(head.routing(context))
+                    self.assertEqual(head(features, context).shape, (2, 4))
+                    continue
+                with torch.no_grad():
+                    head.router.bias.copy_(torch.tensor([2.0, 1.0, -1.0]))
+                    for index, expert in enumerate(head.experts):
+                        expert[-1].weight.zero_()
+                        expert[-1].bias.fill_(index + 1)
+                with patch.object(head.experts[2], "forward", side_effect=AssertionError("unused expert ran")):
+                    scores = head(features, context)
+                indices, weights = head.routing(context)
+                self.assertEqual(indices.tolist(), [[0, 1], [0, 1]])
+                expected = (weights[:, :1] + 2 * weights[:, 1:]).expand(2, 4)
+                if head.shared is not None:
+                    expected = expected + head.shared(features).squeeze(-1)
+                torch.testing.assert_close(scores, expected)
+                scores.sum().backward()
+                self.assertGreater(head.router.bias.grad[:2].abs().sum().item(), 0)
+                self.assertIsNone(head.experts[2][-1].bias.grad)
+        self.assertLess(max(budget) / min(budget), 1.03)
+
+    def test_experimental_checkpoints_preserve_frozen_encoder_and_serve_legal_actions(self):
+        rows = [decision(3), decision(4, turn=1)]
+        frame = collate(rows)
+        frames = collate([rows[0], *rows])
+        variant = "cnn-gnn-gru-tcn"
+        legacy = Policy(variant)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "base.pt"
+            save_checkpoint(legacy, base, variant)
+            for kind in HEADS:
+                with self.subTest(head=kind):
+                    policy = training_policy(variant, kind, base)
+                    trainable = [parameter for parameter in policy.parameters() if parameter.requires_grad]
+                    self.assertEqual(len(trainable), len(list(policy.scorer.parameters())))
+                    optimizer = torch.optim.AdamW(trainable)
+                    stats = pass_sequences(policy, frames, torch.tensor([-1, 0, 1]), [[[1, 2]]], optimizer)
+                    self.assertEqual(stats["decisions"], 2)
+                    self.assertEqual(stats["optimizer_steps"], 1)
+                    for key, value in legacy.state_dict().items():
+                        if not key.startswith("scorer."):
+                            torch.testing.assert_close(policy.state_dict()[key], value, rtol=0, atol=0)
+                    checkpoint = Path(directory) / f"{kind}.pt"
+                    save_checkpoint(policy, checkpoint, variant)
+                    restored = load_checkpoint(checkpoint, variant)
+                    self.assertEqual(restored.head, kind)
+                    with torch.inference_mode():
+                        expected, _ = policy(frame, 2)
+                        actual, _ = restored(frame, 2)
+                        torch.testing.assert_close(expected, actual)
+                    wire = "\n".join(map(json.dumps, rows))
+                    replies = io.StringIO()
+                    args = SimpleNamespace(checkpoint=checkpoint, variant=variant, live=False, sample_seed=None)
+                    with patch("sys.stdin", io.StringIO(wire)), patch("sys.stdout", replies):
+                        serve(args)
+                    selected = [json.loads(line)["selected"] for line in replies.getvalue().splitlines()]
+                    self.assertEqual(selected, expected.argmax(dim=1).tolist())
+                    self.assertTrue(all(0 <= result < len(row["actions"]) for result, row in zip(selected, rows)))
 
     def test_temporal_training_chunks_agree_with_online_causal_inference(self):
         rows = [decision(2 + turn % 4, turn=turn) for turn in range(16)]

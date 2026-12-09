@@ -179,3 +179,83 @@ jobs:
           path: ${{ runner.temp }}/bbk-learning/
           if-no-files-found: error
           retention-days: 14
+
+  architecture:
+    name: Compare dense and routed heads (seed ${{ matrix.seed }})
+    needs: train
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [42, 43, 44]
+    env:
+      FIT_SEED: ${{ matrix.seed }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-neural
+          workspaces: . -> target/agents
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bbk-mode-*
+          path: ${{ runner.temp }}/bbk-arms
+      - name: Fit and evaluate three heads on identical inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          python3 -m venv "$RUNNER_TEMP/bbk-architecture-venv"
+          python="$RUNNER_TEMP/bbk-architecture-venv/bin/python"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          output="$RUNNER_TEMP/bbk-architecture"
+          mkdir -p "$output"
+          "$python" tools/bbk-trainer/neural/architecture_benchmark.py trial \
+            --trainer "$PWD/target/agents/release/bbk-trainer" --arms "$RUNNER_TEMP/bbk-arms" \
+            --source "$SOURCE" --output "$output" --seed "$FIT_SEED" \
+            | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bbk-head-seed-${{ matrix.seed }}
+          path: ${{ runner.temp }}/bbk-architecture/
+          if-no-files-found: error
+          retention-days: 14
+
+  architecture-summary:
+    name: Summarize held-out architecture tradeoffs
+    needs: architecture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bbk-head-seed-*
+          path: ${{ runner.temp }}/bbk-head-trials
+      - name: Verify shared inputs and report paired results
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          output="$RUNNER_TEMP/bbk-architecture-summary"
+          mkdir -p "$output"
+          python3 tools/bbk-trainer/neural/architecture_benchmark.py summary \
+            --trials "$RUNNER_TEMP/bbk-head-trials" --source "$SOURCE" \
+            | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-architecture-comparison-${{ env.SOURCE }}
+          path: ${{ runner.temp }}/bbk-architecture-summary/
+          if-no-files-found: error
+          retention-days: 14

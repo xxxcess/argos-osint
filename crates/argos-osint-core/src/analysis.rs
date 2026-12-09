@@ -14,15 +14,25 @@ use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
 
+// The offline fixture runner includes this pure module without the datastore.
+#[path = "analysis/composition.rs"]
 mod composition;
+#[path = "analysis/history.rs"]
 mod history;
+#[path = "analysis/oracle.rs"]
 mod oracle;
+#[path = "analysis/pca.rs"]
 mod pca;
+#[path = "analysis/profile.rs"]
 mod profile;
+#[path = "analysis/qualified_mlp.rs"]
 mod qualified_mlp;
+#[path = "analysis/relations.rs"]
 mod relations;
+#[path = "analysis/stream.rs"]
 mod stream;
 #[cfg(test)]
+#[path = "analysis/tests.rs"]
 mod tests;
 
 pub(crate) use history::date_time;

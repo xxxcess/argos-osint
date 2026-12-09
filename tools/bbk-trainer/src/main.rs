@@ -1,10 +1,14 @@
-//! Offline calibration and simulation using the same pure BBK engine as the app.
+//! Offline BBK and dataset policy benchmarks using the pure application engines.
 
+#[allow(dead_code, unused_imports)]
+#[path = "../../../crates/argos-osint-core/src/analysis.rs"]
+mod analysis;
 // The backend crate also builds RocksDB and workstation services. Compile only
 // the engine modules for this offline binary, with the workspace lockfile.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
 mod bbk;
+mod dataset_fixture;
 mod gnn_benchmark;
 #[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
 mod graph_policy;
@@ -117,6 +121,8 @@ enum Command {
         #[command(flatten)]
         worker: NeuralWorkerArgs,
     },
+    /// Export synthetic dataset cases with production lens verification receipts.
+    DatasetFixtures,
     /// Profile the message-passing inference prototype on a synthetic graph.
     ProfileEncoder,
 }
@@ -176,6 +182,7 @@ fn main() -> Result<()> {
             let mut output = BufWriter::new(io::stdout().lock());
             simulation::write_neural_rollout(pairs, seed, worker.spawn(Some(seed))?, &mut output)
         }
+        Command::DatasetFixtures => dataset_fixture::write_fixtures(),
         Command::ProfileEncoder => {
             println!(
                 "{}",

@@ -6,6 +6,7 @@ on:
       - '.github/workflows/bbk-neural.yml'
       - 'tools/bbk-trainer/neural/**'
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
+      - 'tools/bbk-trainer/src/dataset_fixture.rs'
   workflow_dispatch:
 
 permissions:
@@ -47,12 +48,14 @@ jobs:
           "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
             --disable-pip-version-check --only-binary=:all: \
             --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
-      - name: Test the neural policies and build the simulator
+      - name: Test neural policies and verify the analysis fixtures
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          mkdir -p "$RUNNER_TEMP/bbk-neural"
+          target/agents/release/bbk-trainer dataset-fixtures > "$RUNNER_TEMP/bbk-neural/dataset-fixtures.jsonl"
       - name: Fit the policy by imitation and improve it on game outcomes
         run: |
           set -euo pipefail
@@ -84,7 +87,15 @@ jobs:
           done
           "$python" tools/bbk-trainer/neural/outcome_report.py "$output" "$SOURCE" \
             >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload match reports and both checkpoints
+      - name: Test transfer to CI dataset fixtures
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" tools/bbk-trainer/neural/dataset_benchmark.py \
+            --fixtures "$output/dataset-fixtures.jsonl" --checkpoint "$output/outcome-tuned.pt" \
+            --output "$output/dataset-transfer.json"
+      - name: Upload match reports, checkpoints and the dataset comparison
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}

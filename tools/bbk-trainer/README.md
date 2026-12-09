@@ -41,6 +41,19 @@ done
 
 Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Outcome training uses sampled actions on the training split and clips updates with PPO. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-checkpoint match JSON files for individual games.
 
+## Test transfer to dataset lens selection
+
+Generate the benchmark cases with the application's deterministic lens and verification code:
+
+```sh
+"$bbk" dataset-fixtures > "$out/dataset-fixtures.jsonl"
+python3 tools/bbk-trainer/neural/dataset_benchmark.py \
+  --fixtures "$out/dataset-fixtures.jsonl" --checkpoint "$out/outcome-tuned.pt" \
+  --output "$out/dataset-transfer.json"
+```
+
+The benchmark covers Change Investigation, Entity Link Review, Model Readiness, and cases where the first action should be to abstain. The BBK-initialized and random-initialized policies fit separate dataset adapters and lens scorers on the same training cases. The BBK model supplies the graph and temporal weights. The tabular input adapter activates those branches with schema relationships and ordered aggregates. The report scores first-lens choices against independent fixture expectations and production verification receipts.
+
 ## Reproduce calibration
 
 ```sh

@@ -30,6 +30,7 @@ SPATIAL_CHANNELS = 24
 UNITS_PER_BATCH = 8
 STEPS_PER_CHUNK = 8
 TCN_HISTORY = 6
+ROLLOUT_TEMPERATURE = 1.25
 
 
 class MessageLayer(nn.Module):
@@ -166,8 +167,8 @@ def batches(sequences, rng):
     return groups
 
 
-def pass_sequences(policy, frames, labels, groups, optimizer=None):
-    count, correct, accumulated_loss = 0, 0, 0.0
+def sequence_logits(policy, frames, groups):
+    """Replay one batch of unit histories at a time with bounded backpropagation."""
     for group in groups:
         temporal_state = None
         for start in range(0, max(map(len, group)), STEPS_PER_CHUNK):
@@ -175,27 +176,50 @@ def pass_sequences(policy, frames, labels, groups, optimizer=None):
             steps = max(map(len, chunk))
             indices = torch.tensor([row + [0] * (steps - len(row)) for row in chunk]).flatten()
             sample = Frame(*(field.index_select(0, indices) for field in frames))
-            teacher = labels.index_select(0, indices)
-            keep = teacher >= 0
-
             logits, next_state = policy(sample, steps, temporal_state)
             # Carry context into the next chunk, truncating backpropagation here.
             if isinstance(next_state, tuple):
                 temporal_state = tuple(part.detach() for part in next_state)
             elif next_state is not None:
                 temporal_state = next_state.detach()
-            if keep.any():
-                scored, expected = logits[keep], teacher[keep]
-                loss = F.cross_entropy(scored, expected)
-                if optimizer is not None:
-                    optimizer.zero_grad(set_to_none=True)
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
-                    optimizer.step()
-                count += expected.numel()
-                correct += (scored.argmax(dim=1) == expected).sum().item()
-                accumulated_loss += loss.item() * expected.numel()
+            yield indices, logits
+
+
+def pass_sequences(policy, frames, labels, groups, optimizer=None):
+    count, correct, accumulated_loss = 0, 0, 0.0
+    for indices, logits in sequence_logits(policy, frames, groups):
+        teacher = labels.index_select(0, indices)
+        keep = teacher >= 0
+        if keep.any():
+            scored, expected = logits[keep], teacher[keep]
+            loss = F.cross_entropy(scored, expected)
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+                optimizer.step()
+            count += expected.numel()
+            correct += (scored.argmax(dim=1) == expected).sum().item()
+            accumulated_loss += loss.item() * expected.numel()
     return {"decisions": count, "teacher_agreement": correct / count, "mean_loss": accumulated_loss / count}
+
+
+def save_checkpoint(policy, path, variant):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "version": CHECKPOINT_VERSION,
+        "variant": variant,
+        "state": policy.state_dict(),
+    }, path)
+
+
+def load_checkpoint(path, variant):
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    if checkpoint["version"] != CHECKPOINT_VERSION or checkpoint["variant"] != variant:
+        raise ValueError("checkpoint version or policy variant does not match this worker")
+    policy = Policy(variant)
+    policy.load_state_dict(checkpoint["state"])
+    return policy
 
 
 def train(args):
@@ -212,13 +236,7 @@ def train(args):
     policy.eval()
     with torch.inference_mode():
         stats = pass_sequences(policy, frames, labels, batches(sequences, rng))
-    checkpoint = {
-        "version": CHECKPOINT_VERSION,
-        "variant": args.variant,
-        "state": policy.state_dict(),
-    }
-    args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(checkpoint, args.checkpoint)
+    save_checkpoint(policy, args.checkpoint, args.variant)
     print(json.dumps({
         "variant": args.variant,
         "seed": args.seed,
@@ -235,12 +253,9 @@ def train(args):
 
 
 def serve(args):
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    if checkpoint["version"] != CHECKPOINT_VERSION or checkpoint["variant"] != args.variant:
-        raise ValueError("checkpoint version or policy variant does not match this worker")
-    policy = Policy(args.variant)
-    policy.load_state_dict(checkpoint["state"])
+    policy = load_checkpoint(args.checkpoint, args.variant)
     policy.eval()
+    sampler = torch.Generator() if args.sample_seed is not None else None
     current_game, memory = None, {}
     with torch.inference_mode():
         for row in decision_rows(sys.stdin):
@@ -250,16 +265,33 @@ def serve(args):
             if game != current_game:
                 current_game = game
                 memory.clear()
+                if sampler is not None:
+                    sampler.manual_seed((args.sample_seed + game) % (1 << 64))
             # A temporal model still sees an observation with a forced or sole action.
             if len(row["actions"]) == 1 and policy.temporal is None:
-                selected = 0
+                reply = {"selected": 0}
+                if sampler is not None:
+                    reply["log_probability"] = 0.0
             else:
                 sample = Frame(*(field.unsqueeze(0) for field in build_frame(row)))
                 logits, state = policy(sample, 1, memory.get(unit))
                 if state is not None:
                     memory[unit] = state
-                selected = logits.argmax(dim=1).item()
-            print(json.dumps({"selected": selected}), flush=True)
+                if sampler is None:
+                    reply = {"selected": logits.argmax(dim=1).item()}
+                elif len(row["actions"]) == 1:
+                    reply = {"selected": 0, "log_probability": 0.0}
+                else:
+                    log_probs = F.log_softmax(logits[0] / ROLLOUT_TEMPERATURE, dim=-1)
+                    selected = torch.multinomial(log_probs.exp(), 1, generator=sampler).item()
+                    reply = {"selected": selected, "log_probability": log_probs[selected].item()}
+            print(json.dumps(reply, allow_nan=False), flush=True)
+
+
+def configure_torch():
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    torch.use_deterministic_algorithms(True)
 
 
 def main():
@@ -273,11 +305,10 @@ def main():
     train_parser.add_argument("--data", required=True, type=Path)
     train_parser.add_argument("--seed", default=42, type=int)
     train_parser.add_argument("--epochs", default=8, type=int, choices=range(1, 51), metavar="[1..50]")
+    serve_parser.add_argument("--sample-seed", type=int)
     args = parser.parse_args()
 
-    torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
-    torch.use_deterministic_algorithms(True)
+    configure_torch()
     if args.command == "train":
         train(args)
     else:

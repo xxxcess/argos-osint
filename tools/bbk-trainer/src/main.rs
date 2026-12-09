@@ -22,6 +22,7 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use anyhow::Result;
+use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
 use serde::Serialize;
@@ -31,6 +32,30 @@ use serde::Serialize;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Args)]
+struct NeuralWorkerArgs {
+    #[arg(long, default_value = "python3")]
+    python: PathBuf,
+    #[arg(long)]
+    worker: PathBuf,
+    #[arg(long)]
+    checkpoint: PathBuf,
+    #[arg(long, value_enum)]
+    variant: neural_benchmark::Variant,
+}
+
+impl NeuralWorkerArgs {
+    fn spawn(&self, sample_seed: Option<u64>) -> Result<neural_benchmark::Worker> {
+        neural_benchmark::Worker::spawn(
+            &self.python,
+            &self.worker,
+            &self.checkpoint,
+            self.variant,
+            sample_seed,
+        )
+    }
 }
 
 #[derive(Subcommand)]
@@ -80,14 +105,17 @@ enum Command {
         pairs: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, default_value = "python3")]
-        python: PathBuf,
-        #[arg(long)]
-        worker: PathBuf,
-        #[arg(long)]
-        checkpoint: PathBuf,
-        #[arg(long, value_enum)]
-        variant: neural_benchmark::Variant,
+        #[command(flatten)]
+        worker: NeuralWorkerArgs,
+    },
+    /// Sample a trained neural policy against the planner on training starts, as JSONL.
+    RolloutNeural {
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+        pairs: u32,
+        #[arg(long, default_value_t = 17319)]
+        seed: u64,
+        #[command(flatten)]
+        worker: NeuralWorkerArgs,
     },
     /// Profile the message-passing inference prototype on a synthetic graph.
     ProfileEncoder,
@@ -133,15 +161,20 @@ fn main() -> Result<()> {
         Command::BenchmarkNeural {
             pairs,
             seed,
-            python,
             worker,
-            checkpoint,
-            variant,
         } => {
-            let worker = neural_benchmark::Worker::spawn(&python, &worker, &checkpoint, variant)?;
-            let report = simulation::benchmark_neural(pairs, seed, variant, worker)?;
+            let report =
+                simulation::benchmark_neural(pairs, seed, worker.variant, worker.spawn(None)?)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
+        }
+        Command::RolloutNeural {
+            pairs,
+            seed,
+            worker,
+        } => {
+            let mut output = BufWriter::new(io::stdout().lock());
+            simulation::write_neural_rollout(pairs, seed, worker.spawn(Some(seed))?, &mut output)
         }
         Command::ProfileEncoder => {
             println!(

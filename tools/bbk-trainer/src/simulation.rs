@@ -140,6 +140,15 @@ struct MatchRecord {
 }
 
 #[derive(Serialize)]
+struct RolloutOutcome<'a> {
+    event: &'static str,
+    game: u32,
+    mode: GameMode,
+    neural_seat: Team,
+    result: &'a MatchResult,
+}
+
+#[derive(Serialize)]
 struct MatchTotals {
     mode: GameMode,
     gnn_wins: u32,
@@ -238,9 +247,13 @@ pub(crate) fn benchmark_policy(
         }
         Ok(())
     })?;
-    let results = paired_games(held_out_pairs, seed, |_, observation, candidates, _| {
-        policy.choose(observation, candidates)
-    })?;
+    let results = paired_games(
+        held_out_pairs,
+        seed,
+        Split::HeldOut,
+        None,
+        |_, observation, candidates, _, _| policy.choose(observation, candidates),
+    )?;
     Ok(BenchmarkReport {
         ruleset: RULESET_V4.version,
         planner_version: observed_policy::VERSION,
@@ -269,8 +282,10 @@ pub(crate) fn benchmark_neural(
     let results = paired_games(
         held_out_pairs,
         seed,
-        |game, observation, candidates, forced| {
-            worker.choose(game, observation, candidates, forced)
+        Split::HeldOut,
+        None,
+        |game, observation, candidates, forced, _| {
+            worker.choose(game, observation, candidates, forced, None)
         },
     )?;
     let inference = worker.finish()?;
@@ -282,6 +297,26 @@ pub(crate) fn benchmark_neural(
         inference,
         results,
     })
+}
+
+pub(crate) fn write_neural_rollout(
+    pairs: u32,
+    seed: u64,
+    mut worker: Worker,
+    output: &mut dyn Write,
+) -> Result<()> {
+    paired_games(
+        pairs,
+        seed,
+        Split::Train,
+        Some(&mut *output),
+        |game, observation, candidates, forced, rollout| {
+            worker.choose(game, observation, candidates, forced, rollout)
+        },
+    )?;
+    worker.finish()?;
+    output.flush()?;
+    Ok(())
 }
 
 fn planner_games(
@@ -308,19 +343,26 @@ fn planner_games(
 }
 
 fn paired_games(
-    held_out_pairs: u32,
+    pairs: u32,
     seed: u64,
-    mut choose: impl FnMut(u32, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
+    split: Split,
+    mut rollout: Option<&mut dyn Write>,
+    mut choose: impl FnMut(
+        u32,
+        &UnitObservation,
+        &[PrimitiveCandidate],
+        bool,
+        Option<&mut dyn Write>,
+    ) -> Result<usize>,
 ) -> Result<PairedResults> {
     let mut report = PairedResults {
-        held_out_pairs,
+        held_out_pairs: pairs,
         by_mode: GameMode::ALL.map(MatchTotals::new),
-        matches: Vec::with_capacity(2 * held_out_pairs as usize),
+        matches: Vec::with_capacity(2 * pairs as usize),
     };
-    let held_out_pools =
-        [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::HeldOut));
-    for pair in 0..held_out_pairs {
-        let (config, start) = match_start(pair, seed, Split::HeldOut, &held_out_pools);
+    let pools = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
+    for pair in 0..pairs {
+        let (config, start) = match_start(pair, seed, split, &pools);
         for gnn_seat in Team::BOTH {
             let game_index = 2 * pair + gnn_seat.index() as u32;
             let game = play(
@@ -330,7 +372,10 @@ fn paired_games(
                 &mut None,
                 |observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
-                        choose(game_index, observation, candidates, forced)
+                        let output = rollout
+                            .as_mut()
+                            .map(|writer| &mut **writer as &mut dyn Write);
+                        choose(game_index, observation, candidates, forced, output)
                     } else {
                         Ok(0)
                     }
@@ -342,6 +387,18 @@ fn paired_games(
                 Some(Outcome::Draw) => MatchResult::Draw,
                 None => MatchResult::Truncated,
             };
+            if let Some(output) = rollout.as_mut() {
+                neural_benchmark::write_message(
+                    &mut **output,
+                    &RolloutOutcome {
+                        event: "outcome",
+                        game: game_index,
+                        mode: config.mode,
+                        neural_seat: gnn_seat,
+                        result: &result,
+                    },
+                )?;
+            }
             report.by_mode[pair as usize % GameMode::ALL.len()].record(&result);
             report.matches.push(MatchRecord {
                 pair,
@@ -576,5 +633,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn paired_rollout_closes_each_game_after_its_neural_decisions() {
+        let mut output = Vec::new();
+        paired_games(
+            2,
+            17319,
+            Split::Train,
+            Some(&mut output),
+            |game, observation, _, _, writer| {
+                neural_benchmark::write_message(
+                    writer.expect("rollout logger receives each neural decision"),
+                    &serde_json::json!({
+                        "event": "decision",
+                        "game": game,
+                        "mode": observation.board.mode,
+                        "neural_seat": observation.unit.team,
+                    }),
+                )?;
+                Ok(0)
+            },
+        )
+        .unwrap();
+
+        let mut games = 0;
+        let mut decisions = 0;
+        for line in output
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(row["game"], games);
+            assert_eq!(row["mode"], if games < 2 { "classic" } else { "control" });
+            assert_eq!(row["neural_seat"], if games % 2 == 0 { "P1" } else { "P2" });
+            if row["event"] == "outcome" {
+                assert!(decisions > 0);
+                assert!(row["result"].is_string());
+                games += 1;
+                decisions = 0;
+            } else {
+                assert_eq!(row["event"], "decision");
+                decisions += 1;
+            }
+        }
+        assert_eq!(games, 4);
+        assert_eq!(decisions, 0);
     }
 }

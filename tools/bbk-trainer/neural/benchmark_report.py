@@ -20,19 +20,19 @@ def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def verify_matches(report, variant):
+def verify_matches(report, variant, pairs=48, seed=42):
     if report["variant"] != variant or report["ruleset"] != 4:
         raise ValueError(f"{variant}: wrong policy or ruleset")
-    if report["seed"] != 42 or report["held_out_pairs"] != 48:
+    if report["seed"] != seed or report["held_out_pairs"] != pairs:
         raise ValueError(f"{variant}: wrong held-out schedule")
-    pairs = defaultdict(list)
+    by_pair = defaultdict(list)
     for match in report["matches"]:
-        pairs[match["pair"]].append(match)
-    if set(pairs) != set(range(48)):
+        by_pair[match["pair"]].append(match)
+    if set(by_pair) != set(range(pairs)):
         raise ValueError(f"{variant}: incomplete matched starts")
 
     totals = {mode: Counter(dict.fromkeys(OUTCOMES.values(), 0)) for mode in MODES}
-    for pair, games in pairs.items():
+    for pair, games in by_pair.items():
         mode = MODES[pair % len(MODES)]
         hour = (pair // len(MODES) % 12) * 2
         if sorted(game["gnn_seat"] for game in games) != ["P1", "P2"]:

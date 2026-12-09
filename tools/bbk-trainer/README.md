@@ -19,7 +19,7 @@ The encoder profile uses a synthetic graph. It measures CPU message passing inde
 
 ## Compare neural policies in BBK
 
-The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn-gru-tcn` on planner games. The combined policy plays Classic and Control against the planner from identical held-out starts, once per seat. It fuses recurrent memory and a causal window of recent observations with the shared spatial and graph architecture. The standalone `cnn-gnn`, `cnn-gnn-gru`, and `cnn-gnn-tcn` checkpoints use the same runner. The runner and its CPU PyTorch dependency are scoped to the offline trainer.
+The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn-gru-tcn` on planner games, then fine-tunes it using wins and losses from sampled games against the planner. Both checkpoints play Classic and Control against the planner from the same held-out starts, once per seat. The policy fuses recurrent memory and a causal window of recent observations with the shared spatial and graph architecture. The runner and its CPU PyTorch dependency are scoped to the offline trainer.
 
 Use the already built release simulator and a Python environment with CPU PyTorch to reproduce one variant:
 
@@ -29,12 +29,17 @@ worker=tools/bbk-trainer/neural/runner.py
 variant=cnn-gnn-gru-tcn
 "$bbk" neural-training --games 96 --seed 42 > "$out/neural-training.jsonl"
 python3 "$worker" train --data "$out/neural-training.jsonl" --variant "$variant" \
-  --checkpoint "$out/$variant.pt" --seed 42 --epochs 8
-"$bbk" benchmark-neural --pairs 48 --seed 42 --variant "$variant" \
-  --python python3 --worker "$worker" --checkpoint "$out/$variant.pt"
+  --checkpoint "$out/imitated.pt" --seed 42 --epochs 8
+python3 tools/bbk-trainer/neural/outcome_train.py --trainer "$bbk" \
+  --checkpoint "$out/imitated.pt" --output "$out/outcome-tuned.pt" \
+  --rounds 4 --pairs 48 --seed 17319
+for checkpoint in imitated outcome-tuned; do
+  "$bbk" benchmark-neural --pairs 96 --seed 79013 --variant "$variant" \
+    --python python3 --worker "$worker" --checkpoint "$out/$checkpoint.pt"
+done
 ```
 
-Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Training imitates the planner's choices. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-variant match JSON files for individual games.
+Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Outcome training uses sampled actions on the training split and clips updates with PPO. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-checkpoint match JSON files for individual games.
 
 ## Reproduce calibration
 

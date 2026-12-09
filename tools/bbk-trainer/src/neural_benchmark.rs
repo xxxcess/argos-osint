@@ -163,7 +163,7 @@ pub(crate) fn write_training(
     write_message(writer, &request)
 }
 
-fn write_message(writer: &mut dyn Write, request: &Decision) -> Result<()> {
+pub(crate) fn write_message(writer: &mut dyn Write, request: &impl Serialize) -> Result<()> {
     serde_json::to_writer(&mut *writer, request)?;
     writer.write_all(b"\n")?;
     Ok(())
@@ -173,6 +173,15 @@ fn write_message(writer: &mut dyn Write, request: &Decision) -> Result<()> {
 #[serde(deny_unknown_fields)]
 struct Reply {
     selected: usize,
+    log_probability: Option<f64>,
+}
+
+#[derive(Serialize)]
+struct RolloutDecision<'a> {
+    #[serde(flatten)]
+    request: Decision<'a>,
+    selected: usize,
+    log_probability: f64,
 }
 
 #[derive(Serialize)]
@@ -196,14 +205,20 @@ impl Worker {
         script: &Path,
         checkpoint: &Path,
         variant: Variant,
+        sample_seed: Option<u64>,
     ) -> Result<Self> {
-        let mut child = std::process::Command::new(python)
+        let mut command = std::process::Command::new(python);
+        command
             .arg(script)
             .arg("serve")
             .arg("--checkpoint")
             .arg(checkpoint)
             .arg("--variant")
-            .arg(variant.name())
+            .arg(variant.name());
+        if let Some(seed) = sample_seed {
+            command.arg("--sample-seed").arg(seed.to_string());
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -225,6 +240,7 @@ impl Worker {
         observation: &UnitObservation,
         candidates: &[PrimitiveCandidate],
         forced: bool,
+        rollout: Option<&mut dyn Write>,
     ) -> Result<usize> {
         let start = Instant::now();
         let (request, order) = decision(game, observation, candidates, forced)?;
@@ -244,6 +260,25 @@ impl Worker {
             .context("worker chose an illegal index")?;
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+        if let Some(output) = rollout {
+            let log_probability = reply
+                .log_probability
+                .filter(|value| value.is_finite() && *value <= 1e-7)
+                .context("worker omitted a valid sampled-action log probability")?;
+            write_message(
+                output,
+                &RolloutDecision {
+                    request,
+                    selected: reply.selected,
+                    log_probability,
+                },
+            )?;
+        } else {
+            ensure!(
+                reply.log_probability.is_none(),
+                "greedy worker returned a sampled-action log probability"
+            );
+        }
         Ok(selected)
     }
 

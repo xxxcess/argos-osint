@@ -183,7 +183,7 @@ gh workflow run fleetworks.yml --ref "$review_branch" \
 | `Fleetworks-Linux-Desktop-UI-Captures`, `Fleetworks-Native-UI-PNGs-and-Accessibility-Trees` | Rune screenshots and accessibility trees |
 | `Fleetworks-Inbox-QA-Embedded` | Packaged companion smoke and the Linux debug workstation benchmark report |
 | `Fleetworks-Intel-Web-Playwright-Reports-and-Captures` | Browser test reports and captures |
-| `Fleetworks-Atlas-BERT-Worker-Bundle` | Packaged Atlas worker, model and libraries |
+| `Fleetworks-Atlas-BERT-Worker-Bundle` | Packaged Atlas worker, model and libraries, with the runtime `evidence.json` that publication checks |
 
 Open same-repository pull requests targeting `nightly` get `linux`, `macos(Apple)`, and `macos(Intel)` as their x86_64 Linux, Apple Silicon, and Intel Mac review packages pass verification and become downloadable for the current head. Each platform updates independently. A new head clears stale package labels. The label job links to the downloads in its Actions summary.
 

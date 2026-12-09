@@ -11,7 +11,9 @@ on:
       - 'crates/argos-osint-core/src/storage/analysis/profile/**'
       - 'crates/argos-osint-api/src/bbk.rs'
       - 'crates/argos-osint-api/src/bbk/**'
+      - 'services/api-host/models/analysis-deep-sets.json'
       - 'services/api-host/src/bbk_service.rs'
+      - 'services/api-host/src/local_ipc.rs'
   workflow_dispatch:
 
 permissions:
@@ -19,7 +21,6 @@ permissions:
 
 concurrency:
   group: bbk-neural-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
 
 jobs:
   compare:
@@ -59,6 +60,8 @@ jobs:
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          target/agents/release/bbk-trainer validate-dataset-policy \
+            --input services/api-host/models/analysis-deep-sets.json
           mkdir -p "$RUNNER_TEMP/bbk-neural"
           target/agents/release/bbk-trainer dataset-fixtures > "$RUNNER_TEMP/bbk-neural/dataset-fixtures.jsonl"
       - name: Fit the policy by imitation and improve it on game outcomes

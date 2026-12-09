@@ -114,12 +114,24 @@ jobs:
           python tools/atlas-bert/scripts/verify_linux.py run --agent --require-clean \
             --target '${{ matrix.target }}' --revision "$ATLAS_BERT_HEAD" \
             --output "$RUNNER_TEMP/atlas-bert-linux-${{ matrix.arch }}"
+      # Publication downloads only the bundle artifact, so it carries the
+      # evidence beside the bundle, as the Depot review lane does. In this
+      # container job the runner maps only the first line of a multi-line
+      # path, so both files are linked into one directory uploaded as one path.
+      - name: Stage the bundle with its runtime evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/atlas-bert-linux-${{ matrix.arch }}"
+          stage="$RUNNER_TEMP/atlas-bert-bundle-${{ matrix.arch }}"
+          mkdir -p "$stage"
+          ln -f "$source/atlas-bert-linux-${{ matrix.arch }}.tar.gz" "$source/evidence.json" "$stage/"
       - name: Upload immutable worker native libraries and verified model bundle
         id: bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-${{ matrix.arch }}-${{ env.ATLAS_BERT_HEAD }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/atlas-bert-linux-${{ matrix.arch }}/atlas-bert-linux-${{ matrix.arch }}.tar.gz
+          path: ${{ runner.temp }}/atlas-bert-bundle-${{ matrix.arch }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

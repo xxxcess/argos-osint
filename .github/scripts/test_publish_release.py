@@ -302,6 +302,19 @@ class PublicationTests(unittest.TestCase):
                 self.assertIn(f"atlas-bert-linux-{arch}.tar.gz.sha256", inventory["assets"])
                 self.assertIn(f"atlas-bert-evidence-{arch}.json", inventory["assets"])
 
+    def test_every_bert_lane_ships_evidence_in_the_bundle_artifact_publication_downloads(self):
+        workflows = Path(__file__).resolve().parents[1] / "workflows"
+        publish = (workflows / "fleetworks.yml").read_text()
+        self.assertIn("pattern: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-*", publish)
+        self.assertNotIn("Fleetworks-Atlas-BERT-Runtime-Checks", publish)
+        for workflow in ("atlas-bert.yml", "fleetworks-depot-review.yml"):
+            with self.subTest(workflow=workflow):
+                source = (workflows / workflow).read_text()
+                step = source.partition("name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-")[2]
+                upload = step.partition("if-no-files-found:")[0]
+                self.assertRegex(upload, r"atlas-bert-linux-\$\{\{ (matrix|inputs)\.arch \}\}\.tar\.gz")
+                self.assertIn("/evidence.json", upload)
+
     def test_publish_includes_three_smoke_verified_inbox_qa_pack_pairs(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)

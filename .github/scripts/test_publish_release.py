@@ -307,13 +307,17 @@ class PublicationTests(unittest.TestCase):
         publish = (workflows / "fleetworks.yml").read_text()
         self.assertIn("pattern: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-*", publish)
         self.assertNotIn("Fleetworks-Atlas-BERT-Runtime-Checks", publish)
-        for workflow in ("atlas-bert.yml", "fleetworks-depot-review.yml"):
-            with self.subTest(workflow=workflow):
-                source = (workflows / workflow).read_text()
-                step = source.partition("name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-")[2]
-                upload = step.partition("if-no-files-found:")[0]
-                self.assertRegex(upload, r"atlas-bert-linux-\$\{\{ (matrix|inputs)\.arch \}\}\.tar\.gz")
-                self.assertIn("/evidence.json", upload)
+        depot = (workflows / "fleetworks-depot-review.yml").read_text()
+        upload = depot.partition("name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-")[2].partition("if-no-files-found:")[0]
+        self.assertIn("/atlas-bert-linux-${{ inputs.arch }}.tar.gz", upload)
+        self.assertIn("/results/evidence.json", upload)
+
+        # The GitHub lane runs in a container, where only the first path line is mapped.
+        github = (workflows / "atlas-bert.yml").read_text()
+        stage = github.partition("name: Stage the bundle with its runtime evidence")[2].partition("- name:")[0]
+        self.assertIn('ln -f "$source/atlas-bert-linux-${{ matrix.arch }}.tar.gz" "$source/evidence.json" "$stage/"', stage)
+        upload = github.partition("name: Fleetworks-Atlas-BERT-Worker-Bundle-Linux-")[2].partition("if-no-files-found:")[0]
+        self.assertIn("path: ${{ runner.temp }}/atlas-bert-bundle-${{ matrix.arch }}\n", upload)
 
     def test_publish_includes_three_smoke_verified_inbox_qa_pack_pairs(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1917,7 +1917,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
             ActionButton::new(format!("View {} unit", team.label()))
                 .key("bbk-active-view")
                 .icon(&icons::OBSERVE)
-                .on_press(|state: &mut State| state.bbk_set_perspective(team))
+                .on_press(move |state: &mut State| state.bbk_set_perspective(team))
                 .build(kit, preferences, None)
         });
     let side = rune::col()

@@ -1455,8 +1455,8 @@ mod tests {
         assert!(receipt.accepted > 1, "the open game has room to explore");
         assert_eq!(receipt.source, DecisionSource::Fallback);
         assert_eq!(
-            receipt.autopilot[0].chosen().unwrap().commands,
-            [expected.clone()]
+            receipt.autopilot[0].chosen().unwrap().commands.as_slice(),
+            std::slice::from_ref(expected)
         );
         assert!(receipt.autopilot.iter().all(|decision| {
             decision.ran == 1 && decision.plans.iter().all(|plan| plan.commands.len() == 1)

@@ -19,6 +19,7 @@ use serde::Serialize;
 use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
+use crate::analysis::deep_sets::DeepSetsPolicy;
 use crate::osint::manual::DurableToolOutcome;
 
 use super::super::job_dispatch;
@@ -222,9 +223,25 @@ pub async fn recommend_product(
     key: &str,
     scope: &AnalysisScope,
 ) -> Result<Option<ProductBuildPlan>> {
+    recommend_product_with_policy(repo, owner, key, scope, None).await
+}
+
+/// Prefer a supported policy decision and retain the same build validation.
+pub async fn recommend_product_with_policy(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<ProductBuildPlan>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
+    if let Some(policy) = policy {
+        if let Some((plan, _)) = recommendation::model_ranked(&profile, policy)? {
+            return Ok(Some(plan));
+        }
+    }
     recommendation::suggest(&profile)
 }
 
@@ -237,11 +254,54 @@ pub async fn plan_exploration(
     scope: &AnalysisScope,
     source_title: String,
 ) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    plan_exploration_with_policy(repo, owner, key, scope, source_title, None).await
+}
+
+/// Choose one validated lens with an optional portable ranking checkpoint.
+pub async fn plan_exploration_with_policy(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    source_title: String,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
+    let ranked = if let Some(policy) = policy {
+        recommendation::model_ranked(&profile, policy)?
+            .map(|(plan, lenses)| (plan, lenses, Some(policy.identity())))
+    } else {
+        None
+    };
+    let (selected, eligible_lenses, identity) = if let Some(ranked) = ranked {
+        ranked
+    } else if let Some((plan, lenses)) = rule_exploration(&profile, scope)? {
+        (plan, lenses, None)
+    } else {
+        return Ok(None);
+    };
+    let mut exploration = ExplorationContext::new(
+        source_title,
+        profile.job_id,
+        profile.columns.iter().map(ColumnFacts::view).collect(),
+        profile.rows_profiled,
+        eligible_lenses,
+        selected.reason.clone(),
+    );
+    if let Some(identity) = identity {
+        exploration.policy_version = identity.to_owned();
+    }
+    Ok(Some((selected, exploration)))
+}
+
+fn rule_exploration(
+    profile: &Checkpoint,
+    scope: &AnalysisScope,
+) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
     let mut plans = Vec::new();
-    if let Some(recommended) = recommendation::suggest(&profile)? {
+    if let Some(recommended) = recommendation::suggest(profile)? {
         plans.push(recommended);
     }
     for lens in [Lens::Sentinel, Lens::Spectrum] {
@@ -254,23 +314,12 @@ pub async fn plan_exploration(
             RunMode::Continue,
             profile.job_id.clone(),
         );
-        if let Ok(plan) = recommendation::plan(&profile, config)? {
+        if let Ok(plan) = recommendation::plan(profile, config)? {
             plans.push(plan);
         }
     }
     let eligible_lenses = plans.iter().map(|plan| plan.config.lens).collect();
-    let Some(selected) = plans.into_iter().next() else {
-        return Ok(None);
-    };
-    let exploration = ExplorationContext::new(
-        source_title,
-        profile.job_id,
-        profile.columns.iter().map(ColumnFacts::view).collect(),
-        profile.rows_profiled,
-        eligible_lenses,
-        selected.reason.clone(),
-    );
-    Ok(Some((selected, exploration)))
+    Ok(plans.into_iter().next().map(|plan| (plan, eligible_lenses)))
 }
 
 /// Validate an edited configuration against the same completed profile.

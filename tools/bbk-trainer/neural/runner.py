@@ -6,7 +6,8 @@ import json
 import random
 import sys
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
@@ -31,6 +32,27 @@ UNITS_PER_BATCH = 8
 STEPS_PER_CHUNK = 8
 TCN_HISTORY = 6
 ROLLOUT_TEMPERATURE = 1.25
+MAX_LIVE_GAMES = 8
+MAX_LIVE_UNITS = 6  # V4 permits up to three units on each team.
+
+TemporalState = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+
+
+@dataclass
+class LiveGame:
+    memory: dict[str, TemporalState] = field(default_factory=dict)
+    pending: tuple[int, str, TemporalState | None] | None = None
+    committed_revision: int | None = None
+
+    def commit(self, revision):
+        if self.pending is None or self.pending[0] != revision:
+            return False
+        _, unit, state = self.pending
+        if state is not None:
+            self.memory[unit] = state
+        self.pending = None
+        self.committed_revision = revision
+        return True
 
 
 class MessageLayer(nn.Module):
@@ -126,17 +148,24 @@ class Policy(nn.Module):
         return logits.masked_fill(~frame.legal, -1e9), state
 
 
-def decision_rows(source):
+def decision_rows(source, events=("decision",)):
     for line in source:
         row = json.loads(line)
-        if row["event"] != "decision":
-            raise ValueError("expected a BBK decision event")
+        if row["event"] not in events:
+            raise ValueError("unexpected BBK worker event")
         yield row
 
 
 def unit_key(row):
     # These IDs select private state slots. The model receives no numeric unit IDs.
     return row["game"], row["observation"]["unit"]["id"]
+
+
+def live_uint(row, field_name, bits):
+    value = row[field_name]
+    if type(value) is not int or not 0 <= value < 1 << bits:
+        raise ValueError(f"live BBK {field_name} must be an unsigned {bits}-bit integer")
+    return value
 
 
 def load_training(path):
@@ -257,16 +286,50 @@ def serve(args):
     policy.eval()
     sampler = torch.Generator() if args.sample_seed is not None else None
     current_game, memory = None, {}
+    live_games = OrderedDict() if args.live else None
+    events = ("decision", "commit", "reset") if args.live else ("decision",)
+    if args.live:
+        print(json.dumps({"ready": True, "variant": args.variant, "version": CHECKPOINT_VERSION}), flush=True)
     with torch.inference_mode():
-        for row in decision_rows(sys.stdin):
+        for row in decision_rows(sys.stdin, events):
             if "teacher" in row:
                 raise ValueError("a simulator evaluation request carried a teacher label")
-            game, unit = unit_key(row)
-            if game != current_game:
-                current_game = game
-                memory.clear()
-                if sampler is not None:
-                    sampler.manual_seed((args.sample_seed + game) % (1 << 64))
+            session = None
+            if live_games is not None:
+                game = live_uint(row, "game", 32)
+                if row["event"] == "reset":
+                    live_games.pop(game, None)
+                    print(json.dumps({"reset": True}), flush=True)
+                    continue
+                revision = live_uint(row, "revision", 64)
+                if row["event"] == "commit":
+                    saved = live_games.get(game)
+                    committed = saved is not None and saved.commit(revision)
+                    if committed:
+                        live_games.move_to_end(game)
+                    print(json.dumps({"committed": committed}), flush=True)
+                    continue
+                _, unit = unit_key(row)
+                if game not in live_games:
+                    if len(live_games) == MAX_LIVE_GAMES:
+                        live_games.popitem(last=False)
+                    live_games[game] = LiveGame()
+                session = live_games[game]
+                live_games.move_to_end(game)
+                if session.committed_revision is not None and revision <= session.committed_revision:
+                    raise ValueError("live BBK observation preceded an already committed revision")
+                if unit not in session.memory and len(session.memory) == MAX_LIVE_UNITS:
+                    raise ValueError("live BBK game exceeded its unit history budget")
+                memory = session.memory
+            else:
+                game, unit = unit_key(row)
+                if game != current_game:
+                    current_game = game
+                    memory.clear()
+                    if sampler is not None:
+                        sampler.manual_seed((args.sample_seed + game) % (1 << 64))
+
+            state = None
             # A temporal model still sees an observation with a forced or sole action.
             if len(row["actions"]) == 1 and policy.temporal is None:
                 reply = {"selected": 0}
@@ -275,8 +338,6 @@ def serve(args):
             else:
                 sample = Frame(*(field.unsqueeze(0) for field in build_frame(row)))
                 logits, state = policy(sample, 1, memory.get(unit))
-                if state is not None:
-                    memory[unit] = state
                 if sampler is None:
                     reply = {"selected": logits.argmax(dim=1).item()}
                 elif len(row["actions"]) == 1:
@@ -285,6 +346,11 @@ def serve(args):
                     log_probs = F.log_softmax(logits[0] / ROLLOUT_TEMPERATURE, dim=-1)
                     selected = torch.multinomial(log_probs.exp(), 1, generator=sampler).item()
                     reply = {"selected": selected, "log_probability": log_probs[selected].item()}
+            if session is not None:
+                # Product observations enter history only after the engine accepts the action.
+                session.pending = revision, unit, state
+            elif state is not None:
+                memory[unit] = state
             print(json.dumps(reply, allow_nan=False), flush=True)
 
 
@@ -305,7 +371,9 @@ def main():
     train_parser.add_argument("--data", required=True, type=Path)
     train_parser.add_argument("--seed", default=42, type=int)
     train_parser.add_argument("--epochs", default=8, type=int, choices=range(1, 51), metavar="[1..50]")
-    serve_parser.add_argument("--sample-seed", type=int)
+    worker_modes = serve_parser.add_mutually_exclusive_group()
+    worker_modes.add_argument("--sample-seed", type=int)
+    worker_modes.add_argument("--live", action="store_true")
     args = parser.parse_args()
 
     configure_torch()

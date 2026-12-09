@@ -146,6 +146,7 @@ mod embedded {
     use argos_osint_api::AuthenticatedPrincipal;
     use argos_osint_api::PrivateServices;
     use argos_osint_api::SearchClient;
+    use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
     use argos_osint_core::hardware;
     use argos_osint_core::storage::bootstrap;
     use argos_osint_core::storage::connect_registry;
@@ -556,12 +557,17 @@ mod embedded {
                 jobs_enabled: true,
             };
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
-            let bbk = crate::bbk_service::BbkWorker::new(&repo);
+            let bbk = crate::bbk_service::BbkWorker::new(&repo, &layout.root);
             bbk.start().await;
             let mut gateway = LocalGateway::new(state, services, capability_config)?
                 .with_bbk(bbk.service())
                 .with_dataset_analysis()
                 .with_resource_settings(Arc::clone(&resource_settings));
+            match load_analysis_policy(&layout.root) {
+                Ok(Some(policy)) => gateway = gateway.with_analysis_policy(Arc::new(policy)),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "Dataset decision model is unavailable"),
+            }
             let lock = Arc::new(lock);
             let context_journal = if let Some(path) = layout.context {
                 let journal = Arc::new(workstation_context::Journal::start(
@@ -712,6 +718,26 @@ mod embedded {
             }
             result
         }
+    }
+
+    fn load_analysis_policy(state_root: &Path) -> Result<Option<DeepSetsPolicy>> {
+        let path = state_root.join("models").join("analysis-deep-sets.json");
+        let manifest = match File::open(&path) {
+            Ok(manifest) => manifest,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("open the dataset decision model"),
+        };
+        const MAX_MODEL_BYTES: u64 = 256 * 1024;
+        let mut bytes = Vec::new();
+        manifest
+            .take(MAX_MODEL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .context("read the dataset decision model")?;
+        ensure!(
+            bytes.len() as u64 <= MAX_MODEL_BYTES,
+            "dataset decision model exceeds its size budget"
+        );
+        Ok(Some(DeepSetsPolicy::from_json(&bytes)?))
     }
 
     /// Warm optional in-process NLP. Engine availability cannot block IPC startup.

@@ -16,14 +16,11 @@ use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
 use clap::ValueEnum;
-use fleetworks_contracts::bbk::ActionKind;
-use fleetworks_contracts::bbk::Cell;
-use fleetworks_contracts::bbk::Command;
-use fleetworks_contracts::bbk::Ruleset;
-use serde::Deserialize;
 use serde::Serialize;
 
-use crate::bbk::observed_policy;
+use crate::bbk::neural_input;
+use crate::bbk::neural_input::NeuralReply;
+use crate::bbk::neural_input::NeuralRequest;
 use crate::bbk::observed_policy::PrimitiveCandidate;
 use crate::bbk::perspective::UnitObservation;
 
@@ -50,99 +47,10 @@ impl Variant {
 }
 
 #[derive(Serialize)]
-struct Decision<'a> {
-    event: &'static str,
-    game: u32,
-    observation: &'a UnitObservation,
-    actions: Vec<Action<'a>>,
-    actor_route_steps: Option<u16>,
-    #[serde(skip_serializing_if = "is_false")]
-    forced: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    teacher: Option<usize>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-#[derive(Serialize)]
-struct Action<'a> {
-    kind: ActionKind,
-    cell: ActionCell,
-    target: Option<&'a str>,
-    ap_cost: u8,
-    route_steps: Option<u16>,
-}
-
-#[derive(Serialize)]
-struct ActionCell {
-    x: u8,
-    y: u8,
-}
-
-fn decision<'a>(
-    game: u32,
-    observation: &'a UnitObservation,
-    candidates: &'a [PrimitiveCandidate],
-    forced: bool,
-) -> Result<(Decision<'a>, Vec<usize>)> {
-    let rules = Ruleset::for_version(observation.ruleset).context("unknown BBK ruleset")?;
-    let actor = &observation.unit;
-    let size = usize::from(rules.board_size);
-    let routes = observed_policy::route_distances(observation).context("no BBK route map")?;
-    let route_steps = |cell: Cell| {
-        routes
-            .get(usize::from(cell.y) * size + usize::from(cell.x))
-            .copied()
-            .filter(|&steps| steps != u16::MAX)
-    };
-
-    // Remove the planner's ranking while preserving one-to-one engine indices.
-    let mut order: Vec<usize> = (0..candidates.len()).collect();
-    order.sort_by_cached_key(|&index| candidates[index].command.canonical());
-    let mut actions = Vec::with_capacity(order.len());
-    for &index in &order {
-        let command = &candidates[index].command;
-        let (cell, target) = match command {
-            Command::Move { to } => (*to, None),
-            Command::PlantBomb { cell } | Command::ThrowBomb { cell } => (*cell, None),
-            Command::Attack { target } => {
-                let unit = observation
-                    .units
-                    .iter()
-                    .find(|unit| unit.alive && unit.id == *target)
-                    .context("attack target is absent from the unit observation")?;
-                (unit.cell, Some(target.as_str()))
-            }
-            Command::FieldOn | Command::FieldOff | Command::EndTurn => (actor.cell, None),
-        };
-        let kind = command.kind();
-        let ap_cost = match command {
-            Command::Move { .. } if actor.free_steps > 0 => 0,
-            _ => rules.action_cost(kind).unwrap_or_default(),
-        };
-        actions.push(Action {
-            kind,
-            cell: ActionCell {
-                x: cell.x,
-                y: cell.y,
-            },
-            target,
-            ap_cost,
-            route_steps: route_steps(cell),
-        });
-    }
-    let request = Decision {
-        event: "decision",
-        game,
-        observation,
-        actions,
-        actor_route_steps: route_steps(actor.cell),
-        forced,
-        teacher: None,
-    };
-    Ok((request, order))
+struct TeacherDecision<'a> {
+    #[serde(flatten)]
+    request: NeuralRequest<'a>,
+    teacher: usize,
 }
 
 /// Export one labeled choice. The planner selects the first effective candidate.
@@ -153,14 +61,12 @@ pub(crate) fn write_training(
     candidates: &[PrimitiveCandidate],
     forced: bool,
 ) -> Result<()> {
-    let (mut request, order) = decision(game, observation, candidates, forced)?;
-    request.teacher = Some(
-        order
-            .iter()
-            .position(|&index| index == 0)
-            .context("no legal action")?,
-    );
-    write_message(writer, &request)
+    let (request, order) = neural_input::request(game, observation, candidates, forced)?;
+    let teacher = order
+        .iter()
+        .position(|&index| index == 0)
+        .context("no legal action")?;
+    write_message(writer, &TeacherDecision { request, teacher })
 }
 
 pub(crate) fn write_message(writer: &mut dyn Write, request: &impl Serialize) -> Result<()> {
@@ -169,17 +75,10 @@ pub(crate) fn write_message(writer: &mut dyn Write, request: &impl Serialize) ->
     Ok(())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    selected: usize,
-    log_probability: Option<f64>,
-}
-
 #[derive(Serialize)]
 struct RolloutDecision<'a> {
     #[serde(flatten)]
-    request: Decision<'a>,
+    request: NeuralRequest<'a>,
     selected: usize,
     log_probability: f64,
 }
@@ -243,7 +142,7 @@ impl Worker {
         rollout: Option<&mut dyn Write>,
     ) -> Result<usize> {
         let start = Instant::now();
-        let (request, order) = decision(game, observation, candidates, forced)?;
+        let (request, order) = neural_input::request(game, observation, candidates, forced)?;
         let input = self.input.as_mut().context("worker input has closed")?;
         write_message(input, &request)?;
         input.flush()?;
@@ -254,30 +153,25 @@ impl Worker {
             .take(MAX_REPLY_BYTES)
             .read_until(b'\n', &mut buffer)?;
         ensure!(buffer.ends_with(b"\n"), "worker reply absent or too long");
-        let reply: Reply = serde_json::from_slice(&buffer).context("invalid BBK worker reply")?;
-        let selected = *order
-            .get(reply.selected)
-            .context("worker chose an illegal index")?;
+        let reply: NeuralReply =
+            serde_json::from_slice(&buffer).context("invalid BBK worker reply")?;
+        let selected = if rollout.is_some() {
+            reply.original_index(&order)?
+        } else {
+            reply.greedy_index(&order)?
+        };
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
         if let Some(output) = rollout {
-            let log_probability = reply
-                .log_probability
-                .filter(|value| value.is_finite() && *value <= 1e-7)
-                .context("worker omitted a valid sampled-action log probability")?;
+            let log_probability = reply.sampled_log_probability()?;
             write_message(
                 output,
                 &RolloutDecision {
                     request,
-                    selected: reply.selected,
+                    selected: reply.selected(),
                     log_probability,
                 },
             )?;
-        } else {
-            ensure!(
-                reply.log_probability.is_none(),
-                "greedy worker returned a sampled-action log probability"
-            );
         }
         Ok(selected)
     }

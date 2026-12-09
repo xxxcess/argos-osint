@@ -17,6 +17,8 @@ use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
 // The offline fixture runner includes this pure module without the datastore.
 #[path = "analysis/composition.rs"]
 mod composition;
+#[path = "analysis/deep_sets.rs"]
+pub mod deep_sets;
 #[path = "analysis/history.rs"]
 mod history;
 #[path = "analysis/oracle.rs"]

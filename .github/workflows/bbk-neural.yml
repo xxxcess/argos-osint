@@ -7,6 +7,11 @@ on:
       - 'tools/bbk-trainer/neural/**'
       - 'tools/bbk-trainer/src/neural_benchmark.rs'
       - 'tools/bbk-trainer/src/dataset_fixture.rs'
+      - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
+      - 'crates/argos-osint-core/src/storage/analysis/profile/**'
+      - 'crates/argos-osint-api/src/bbk.rs'
+      - 'crates/argos-osint-api/src/bbk/**'
+      - 'services/api-host/src/bbk_service.rs'
   workflow_dispatch:
 
 permissions:
@@ -94,11 +99,62 @@ jobs:
           output="$RUNNER_TEMP/bbk-neural"
           "$python" tools/bbk-trainer/neural/dataset_benchmark.py \
             --fixtures "$output/dataset-fixtures.jsonl" --checkpoint "$output/outcome-tuned.pt" \
-            --output "$output/dataset-transfer.json"
-      - name: Upload match reports, checkpoints and the dataset comparison
+            --output "$output/dataset-transfer.json" \
+            --head-output "$output/analysis-deep-sets.json"
+          if [[ -f "$output/analysis-deep-sets.json" ]]; then
+            target/agents/release/bbk-trainer validate-dataset-policy --input "$output/analysis-deep-sets.json"
+          fi
+      - name: Assemble the Embedded BBK model files
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/bbk-neural"
+          model="$output/workstation-models/models/bbk"
+          mkdir -p "$model"
+          cp tools/bbk-trainer/neural/runner.py tools/bbk-trainer/neural/features.py "$model/"
+          cp "$output/imitated.pt" "$model/"
+          if [[ -f "$output/analysis-deep-sets.json" ]]; then
+            cp "$output/analysis-deep-sets.json" "$output/workstation-models/models/"
+          fi
+          (cd "$output/workstation-models" && find models -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+      - name: Upload comparison reports and workstation model files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
           path: ${{ runner.temp }}/bbk-neural/
           if-no-files-found: error
           retention-days: 14
+
+  embedded:
+    name: Check Embedded model routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Prepare the Embedded build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libclang-dev
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-embedded
+          workspaces: . -> target/agents
+      - name: Check the companion's model startup
+        run: python3 scripts/agent_cargo.py check --locked -p argos-api-host --no-default-features --features embedded
+      - name: Test BBK policy decisions and replay
+        run: |
+          ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+            python3 scripts/agent_cargo.py test --locked -p argos-osint-api --lib --features embedded bbk

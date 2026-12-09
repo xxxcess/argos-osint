@@ -25,6 +25,24 @@ from runner import ROLLOUT_TEMPERATURE, Policy, batches, save_checkpoint, serve
 from test_policy import decision
 
 
+class HistoryProbe(torch.nn.Module):
+    """Select index one only when this unit has committed history."""
+
+    temporal = True
+
+    def forward(self, frame, steps, state=None):
+        logits = [[1, 0]] if state is None else [[0, 1]]
+        return torch.tensor(logits), torch.tensor(1)
+
+
+def live_decision(game, revision, unit="P1-K1"):
+    return {**decision(3, game=game, observer=unit), "revision": revision}
+
+
+def commit(game, revision):
+    return {"event": "commit", "game": game, "revision": revision}
+
+
 class OutcomeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -118,9 +136,63 @@ class OutcomeTest(unittest.TestCase):
             rollout.behavior_logp -= 0.5
             verify_behavior(policy, rollout, groups)
 
+    def test_live_worker_isolates_games_and_advances_only_committed_history(self):
+        messages = [
+            live_decision(0, 8),
+            live_decision(0, 9),
+            commit(0, 8),
+            live_decision(1, 0),
+            commit(0, 9),
+            live_decision(0, 10, "P1-K2"),
+            commit(1, 0),
+            live_decision(0, 10),
+            commit(0, 10),
+            {"event": "reset", "game": 0},
+            live_decision(0, 11),
+            live_decision(1, 1),
+        ]
+        replies = self.read_live_worker(messages)
+        self.assertEqual(replies, [
+            {"ready": True, "variant": VARIANT, "version": 1},
+            {"selected": 0},
+            {"selected": 0},
+            {"committed": False},
+            {"selected": 0},
+            {"committed": True},
+            {"selected": 0},
+            {"committed": True},
+            {"selected": 1},
+            {"committed": True},
+            {"reset": True},
+            {"selected": 0},
+            {"selected": 1},
+        ])
+
+    def test_live_worker_evicts_least_recently_used_game(self):
+        messages = []
+        for game in range(8):
+            messages.extend((live_decision(game, 1), commit(game, 1)))
+        messages.extend((live_decision(0, 2), live_decision(8, 1), live_decision(0, 2), live_decision(1, 2)))
+        self.assertEqual(self.read_live_worker(messages)[-4:], [
+            {"selected": 1}, {"selected": 0}, {"selected": 1}, {"selected": 0},
+        ])
+
+    def test_live_worker_rejects_more_unit_histories_than_rules_allow(self):
+        messages = []
+        for index in range(6):
+            messages.extend((live_decision(0, index, f"unit-{index}"), commit(0, index)))
+        messages.append(live_decision(0, 6, "extra-unit"))
+        with self.assertRaisesRegex(ValueError, "exceeded its unit history budget"):
+            self.read_live_worker(messages)
+
+    def read_live_worker(self, messages):
+        wire = "\n".join(json.dumps(row) for row in messages)
+        with patch("runner.load_checkpoint", return_value=HistoryProbe()):
+            return self.read_worker(None, wire, None, live=True)
+
     @staticmethod
-    def read_worker(checkpoint, wire, seed):
-        options = SimpleNamespace(checkpoint=checkpoint, variant=VARIANT, sample_seed=seed)
+    def read_worker(checkpoint, wire, seed, live=False):
+        options = SimpleNamespace(checkpoint=checkpoint, variant=VARIANT, sample_seed=seed, live=live)
         output = io.StringIO()
         with patch("sys.stdin", io.StringIO(wire)), redirect_stdout(output):
             serve(options)

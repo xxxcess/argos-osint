@@ -17,6 +17,14 @@ use fleetworks_contracts::analysis::Verification;
 use serde::Serialize;
 
 use crate::analysis;
+use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::CandidateSet;
+
+// Use the production column sketches with the same hashed counters and bounds.
+#[allow(dead_code)]
+#[path = "../../../crates/argos-osint-core/src/storage/analysis/profile/eligibility.rs"]
+mod profile_eligibility;
+use profile_eligibility::ColumnFacts;
 
 const FIELDS: [&str; 8] = [
     "event_date",
@@ -134,6 +142,7 @@ struct Observation {
     series: [[f32; 4]; BLOCKS],
     nodes: Vec<[f32; 12]>,
     edges: Vec<Edge>,
+    candidate_sets: [CandidateSet; LENSES.len()],
 }
 
 #[derive(Serialize)]
@@ -398,6 +407,73 @@ fn mean(values: impl Iterator<Item = f32>) -> f32 {
     sum / count.max(1) as f32
 }
 
+fn candidate_sets(rows: &[AnalysisRow]) -> [CandidateSet; LENSES.len()] {
+    let mut sketches = FIELDS.map(|name| ColumnFacts::new(name.to_owned()));
+    let fingerprints: Vec<[Option<u32>; FIELDS.len()]> = rows
+        .iter()
+        .map(|row| {
+            std::array::from_fn(|index| {
+                sketches[index]
+                    .observe(value(row, index))
+                    .map(|cell| cell.fingerprint)
+            })
+        })
+        .collect();
+    let total = rows.len() as u64;
+    let build = |lens, indices: &[usize], eligible| {
+        let columns = indices
+            .iter()
+            .map(|&index| {
+                let roles = match lens {
+                    Lens::ChangeInvestigation => [index == 0, index == 1, index == 4, false, false],
+                    Lens::EntityLinkReview => [false, false, false, true, false],
+                    Lens::ModelReadiness => [index == 5, false, false, false, index == 6],
+                    _ => unreachable!("fixture has exactly three recipes"),
+                };
+                deep_sets::field_features(sketches[index].policy_signals(total), roles)
+            })
+            .collect();
+        let mut pairs = Vec::new();
+        for (first, &left) in indices.iter().enumerate() {
+            for &right in &indices[first + 1..] {
+                pairs.push(deep_sets::pair_features(
+                    fingerprints
+                        .iter()
+                        .map(|sample| sample[left].zip(sample[right])),
+                ));
+            }
+        }
+        CandidateSet {
+            lens,
+            eligible,
+            columns,
+            pairs,
+        }
+    };
+    [
+        build(
+            Lens::ChangeInvestigation,
+            &[0, 1, 4],
+            sketches[0].dated_comparison(total)
+                && sketches[1].eligible_group(total)
+                && profile_eligibility::covers(sketches[4].column.numeric, total)
+                && sketches[4].column.distinct_at_least >= 2,
+        ),
+        build(
+            Lens::EntityLinkReview,
+            &[2, 3],
+            [2, 3].into_iter().all(|index| {
+                sketches[index].column.distinct_at_least >= 2 && sketches[index].comparable_block()
+            }),
+        ),
+        build(
+            Lens::ModelReadiness,
+            &[5, 6, 7],
+            total.saturating_sub(sketches[6].column.missing) >= 40 && sketches[6].binary_target(),
+        ),
+    ]
+}
+
 fn observe(rows: &[AnalysisRow]) -> Observation {
     let mut grid = [[[0.0; 4]; FIELDS.len()]; BLOCKS];
     let mut nodes = vec![[0.0; 12]; FIELDS.len() + 1];
@@ -501,6 +577,7 @@ fn observe(rows: &[AnalysisRow]) -> Observation {
         series,
         nodes,
         edges,
+        candidate_sets: candidate_sets(rows),
     }
 }
 

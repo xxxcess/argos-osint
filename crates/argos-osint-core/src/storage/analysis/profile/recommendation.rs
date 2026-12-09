@@ -22,6 +22,9 @@ use super::eligibility::ColumnFacts;
 use super::Checkpoint;
 use super::POLICY_VERSION;
 use crate::analysis;
+use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::CandidateSet;
+use crate::analysis::deep_sets::DeepSetsPolicy;
 
 const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v1";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
@@ -153,6 +156,13 @@ impl JointSample {
             varies |= first_label != row.fingerprints[target];
         }
         varies && compared >= 4
+    }
+
+    fn observed_pair(&self, left: usize, right: usize) -> [f32; 4] {
+        deep_sets::pair_features(self.0.values().map(|row| {
+            (row.supports(left, ValueKind::Present) && row.supports(right, ValueKind::Present))
+                .then(|| (row.fingerprints[left], row.fingerprints[right]))
+        }))
     }
 }
 
@@ -406,6 +416,154 @@ fn measure_hint(column: &ColumnFacts) -> bool {
         "amount", "count", "duration", "seconds", "minutes", "hours", "total", "value", "cost",
         "price", "weight", "volume",
     ])
+}
+
+/// Rank only actual validated plans from a complete CSV profile sample.
+pub(super) fn model_ranked(
+    profile: &Checkpoint,
+    policy: &DeepSetsPolicy,
+) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
+    if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
+        || profile.rows_profiled == 0
+        || profile.rows_profiled != profile.joint_sample.0.len() as u64
+    {
+        return Ok(None);
+    }
+    let mut plans = Vec::new();
+    for config in [change_config(profile), link_config(profile)]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(plan) = plan(profile, config)? {
+            plans.push(plan);
+        }
+    }
+    let candidates: Vec<_> = plans
+        .iter()
+        .map(|plan| candidate_features(profile, &plan.config))
+        .collect();
+    let Some(selected) = policy.choose(&candidates) else {
+        return Ok(None);
+    };
+    let lenses = plans.iter().map(|plan| plan.config.lens).collect();
+    Ok(Some((plans.swap_remove(selected), lenses)))
+}
+
+fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
+    let rows = profile.rows_profiled;
+    let dates: Vec<_> = choices(
+        profile,
+        |column| column.dated_comparison(rows),
+        |column| column.column.temporal,
+        |column| column.named(&["date", "time", "timestamp"]),
+    )
+    .into_iter()
+    .map(|index| Some((index, ValueKind::Temporal)))
+    .collect();
+    let groups: Vec<_> = choices(
+        profile,
+        |column| column.eligible_group(rows) && !column.identifier_or_label(),
+        |column| rows - column.column.missing,
+        |column| column.named(&["region", "carrier", "site", "group", "category"]),
+    )
+    .into_iter()
+    .map(Some)
+    .collect();
+    let measures: Vec<_> = choices(
+        profile,
+        |column| measure(column, rows),
+        |column| column.column.numeric,
+        measure_hint,
+    )
+    .into_iter()
+    .map(|index| Some((index, ValueKind::Numeric)))
+    .collect();
+    let roles = choose_roles(profile, &dates, &groups, &measures)?;
+    let mut scope = profile.scope.clone();
+    scope.order_field = roles.order.map(|(index, _)| role_name(profile, index));
+    scope.group_field = roles.group.map(|index| role_name(profile, index));
+    scope.target_field = roles.target.map(|(index, _)| role_name(profile, index));
+    scope.fields = [&scope.order_field, &scope.group_field, &scope.target_field]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    Some(ProductBuildConfig::new(
+        scope,
+        Lens::ChangeInvestigation,
+        RunMode::Continue,
+        profile.job_id.clone(),
+    ))
+}
+
+fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
+    let mut scope = profile.scope.clone();
+    scope.fields = choices(
+        profile,
+        |column| {
+            column.column.temporal == 0
+                && column.column.numeric == 0
+                && column.column.distinct_at_least >= 2
+                && column.comparable_block()
+                && column.named(&[
+                    "entity", "vendor", "supplier", "code", "id", "name", "company",
+                ])
+        },
+        |column| column.column.distinct_at_least,
+        |column| column.named(&["entity", "vendor", "supplier"]),
+    )
+    .into_iter()
+    .take(2)
+    .map(|index| role_name(profile, index))
+    .collect();
+    if scope.fields.len() != 2 {
+        return None;
+    }
+    Some(ProductBuildConfig::new(
+        scope,
+        Lens::EntityLinkReview,
+        RunMode::Continue,
+        profile.job_id.clone(),
+    ))
+}
+
+fn candidate_features(profile: &Checkpoint, config: &ProductBuildConfig) -> CandidateSet {
+    let scope = &config.scope;
+    let fields: Vec<_> = profile
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| scope.fields.contains(&column.column.name))
+        .collect();
+    let columns = fields
+        .iter()
+        .map(|&(_, column)| {
+            let name = Some(column.column.name.as_str());
+            let target = scope.target_field.as_deref() == name;
+            deep_sets::field_features(
+                column.policy_signals(profile.rows_profiled),
+                [
+                    scope.order_field.as_deref() == name,
+                    scope.group_field.as_deref() == name,
+                    target && !config.lens.requires_target(),
+                    config.lens == Lens::EntityLinkReview,
+                    target && config.lens.requires_target(),
+                ],
+            )
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    for (first, &(left, _)) in fields.iter().enumerate() {
+        for &(right, _) in &fields[first + 1..] {
+            pairs.push(profile.joint_sample.observed_pair(left, right));
+        }
+    }
+    CandidateSet {
+        lens: config.lens,
+        eligible: true,
+        columns,
+        pairs,
+    }
 }
 
 fn distinct(roles: Roles) -> bool {

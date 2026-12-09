@@ -72,15 +72,17 @@ A third Knight attack is rejected with `attack_limit` and spends nothing. The cl
 
 ## Auto pilot
 
-Toggle **Auto pilot** per unit during setup. A ready Embedded companion runs the deterministic planner independently of the Inbox Assistant.
+Toggle **Auto pilot** per unit during setup. The Embedded companion uses the combined local policy for V4 when it has a ready BBK model pack. The policy ranks the eligible primitive actions from the acting unit’s visible cells, its dated observations, and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
 
-For V4, the planner receives the acting unit’s visible cells and contacts, its own dated observations, and the public environment. It considers primitive actions, including End Turn, checks the objective and available AP, and ranks the candidates with deterministic scores. The rules engine validates and commits one action before the planner observes again. Older rulesets use their deterministic route planner with team-level bomb visibility.
+The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
+
+The [neural comparison workflow](../../../.github/workflows/bbk-neural.yml) produces `workstation-models/models/bbk` with `runner.py`, `features.py`, and the imitation checkpoint. Copy that directory into the Embedded state root and provide a Python virtual environment at `models/bbk/venv` with CPU PyTorch. Restart the companion to load the pack. Use the pack from the companion’s source revision and check `workstation-models/SHA256SUMS` before installation.
 
 The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. Data → BBK reads saved turn snapshots and historical policy receipts.
 
 ### Offline simulation
 
-The `bbk-trainer` command records V4 transitions using the same observation and primitive-selection functions as live play. It also retains deterministic V2/V3 balance diagnostics. The separate graph encoder prototype measures synthetic CPU inference. Learned policy rollout follows graph model training, held-out qualification and transfer evaluation. See the [trainer guide](../../../tools/bbk-trainer/README.md).
+The `bbk-trainer` command records V4 transitions using the same observation and candidate contracts as live play. It tests each learned checkpoint against the planner on paired starts in Classic and Control. It also retains deterministic V2/V3 balance diagnostics and a synthetic encoder profile. See the [trainer guide](../../../tools/bbk-trainer/README.md).
 
 ## Service and storage
 

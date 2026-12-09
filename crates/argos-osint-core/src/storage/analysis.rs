@@ -26,8 +26,8 @@ mod tests;
 pub use csv::{import_csv, import_csv_with_resources, CsvImportError};
 pub use profile::{
     execute_profile, execute_profile_with_resources, insert_profile_in, plan_exploration,
-    prepare_profile_in, profile_key, read_profile, recommend_product, validate_product,
-    ProfileAdmission, PROFILE_OPERATION,
+    plan_exploration_with_policy, prepare_profile_in, profile_key, read_profile, recommend_product,
+    recommend_product_with_policy, validate_product, ProfileAdmission, PROFILE_OPERATION,
 };
 pub use runs::{
     insert_confirmed_build_in, insert_exploration_in, insert_run_in, latest_exploration,

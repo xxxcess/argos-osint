@@ -1,4 +1,4 @@
-//! Admission and recovery for one bounded rule-based dataset journey.
+//! Admission and recovery for one bounded dataset journey.
 
 use argos_osint_core::storage::analysis;
 use argos_osint_core::storage::job_context;
@@ -75,15 +75,22 @@ impl LocalGateway {
             .map_err(analysis_error)?
             .ok_or_else(crate::missing)?;
         let key = profile_key(context, scope)?;
-        let (plan, selection) = analysis::plan_exploration(repo, owner, &key, scope, dataset.title)
-            .await
-            .map_err(analysis_error)?
-            .ok_or_else(|| {
-                DispatchError::new(
-                    StatusCode::CONFLICT,
-                    "A completed profile with eligible rows is required before exploration.",
-                )
-            })?;
+        let (plan, selection) = analysis::plan_exploration_with_policy(
+            repo,
+            owner,
+            &key,
+            scope,
+            dataset.title,
+            self.analysis_policy.as_deref(),
+        )
+        .await
+        .map_err(analysis_error)?
+        .ok_or_else(|| {
+            DispatchError::new(
+                StatusCode::CONFLICT,
+                "The current dataset profile has no recommended lens for exploration.",
+            )
+        })?;
         self.authorize_dataset_job(
             context,
             &selection.profile_job_id,

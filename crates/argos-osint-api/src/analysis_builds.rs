@@ -32,9 +32,15 @@ impl LocalGateway {
     ) -> Result<AnalysisResponse, DispatchError> {
         let owner = &context.registered()?.workstation_id;
         let key = profile_key(context, scope)?;
-        let plan = analysis::recommend_product(&self.state.repo, owner, &key, scope)
-            .await
-            .map_err(analysis_error)?;
+        let plan = analysis::recommend_product_with_policy(
+            &self.state.repo,
+            owner,
+            &key,
+            scope,
+            self.analysis_policy.as_deref(),
+        )
+        .await
+        .map_err(analysis_error)?;
         if let Some(plan) = &plan {
             self.authorize_dataset_job(
                 context,

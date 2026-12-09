@@ -123,6 +123,11 @@ enum Command {
     },
     /// Export synthetic dataset cases with production lens verification receipts.
     DatasetFixtures,
+    /// Validate an exported dataset decision model and its cross-runtime probes.
+    ValidateDatasetPolicy {
+        #[arg(long)]
+        input: PathBuf,
+    },
     /// Profile the message-passing inference prototype on a synthetic graph.
     ProfileEncoder,
 }
@@ -183,6 +188,12 @@ fn main() -> Result<()> {
             simulation::write_neural_rollout(pairs, seed, worker.spawn(Some(seed))?, &mut output)
         }
         Command::DatasetFixtures => dataset_fixture::write_fixtures(),
+        Command::ValidateDatasetPolicy { input } => {
+            let bytes = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            analysis::deep_sets::DeepSetsPolicy::from_json(&bytes)
+                .context("validate the dataset model and its inference probes")?;
+            Ok(())
+        }
         Command::ProfileEncoder => {
             println!(
                 "{}",

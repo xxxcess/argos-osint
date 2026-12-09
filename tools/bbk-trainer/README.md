@@ -17,6 +17,25 @@ The default 24 games cover Classic and Control at each of the twelve starting cl
 
 The encoder profile uses a synthetic graph. It measures CPU message passing independently of learned policy quality. A transfer experiment needs trained BBK and analysis heads, matched budgets and held-out task results.
 
+## Compare neural policies in BBK
+
+The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn`, `cnn-gnn-gru` and `cnn-gnn-tcn` on the same planner games. Each policy plays Classic and Control against the planner from identical held-out starts, once per seat. The variants share the spatial and graph architecture. The GRU and temporal CNN are separate alternatives for encoding unit-local history. The runner and its CPU PyTorch dependency are scoped to the offline trainer.
+
+Use the already built release simulator and a Python environment with CPU PyTorch to reproduce one variant:
+
+```sh
+mkdir -p "$out"
+worker=tools/bbk-trainer/neural/runner.py
+variant=cnn-gnn-gru
+"$bbk" neural-training --games 96 --seed 42 > "$out/neural-training.jsonl"
+python3 "$worker" train --data "$out/neural-training.jsonl" --variant "$variant" \
+  --checkpoint "$out/$variant.pt" --seed 42 --epochs 8
+"$bbk" benchmark-neural --pairs 48 --seed 42 --variant "$variant" \
+  --python python3 --worker "$worker" --checkpoint "$out/$variant.pt"
+```
+
+Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Training imitates the planner's choices. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-variant match JSON files for individual games.
+
 ## Reproduce calibration
 
 ```sh

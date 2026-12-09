@@ -1,0 +1,84 @@
+name: BBK neural policy comparison
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bbk-neural.yml'
+      - 'tools/bbk-trainer/neural/**'
+      - 'tools/bbk-trainer/src/neural_benchmark.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbk-neural-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Verify source and install the pinned compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-neural
+          workspaces: . -> target/agents
+      - name: Install CPU PyTorch in an isolated environment
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/bbk-venv"
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
+            --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+      - name: Test the neural policies and build the simulator
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
+            -s tools/bbk-trainer/neural -p 'test_*.py'
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+      - name: Fit and play all three variants on paired starts
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          training="$RUNNER_TEMP/bbk-training.jsonl"
+          trainer=target/agents/release/bbk-trainer
+          worker=tools/bbk-trainer/neural/runner.py
+          mkdir -p "$output"
+          "$trainer" neural-training --games 96 --seed 42 > "$training"
+          for variant in cnn-gnn cnn-gnn-gru cnn-gnn-tcn; do
+            echo "::group::$variant"
+            checkpoint="$output/$variant.pt"
+            "$python" "$worker" train --data "$training" --variant "$variant" \
+              --checkpoint "$checkpoint" --seed 42 --epochs 8 > "$output/$variant-training.json"
+            "$trainer" benchmark-neural --pairs 48 --seed 42 --variant "$variant" \
+              --python "$python" --worker "$worker" --checkpoint "$checkpoint" \
+              > "$output/$variant-matches.json"
+            echo '::endgroup::'
+          done
+          "$python" tools/bbk-trainer/neural/benchmark_report.py "$output" "$SOURCE" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload comparison reports and trained models
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bbk-neural/
+          if-no-files-found: error
+          retention-days: 14

@@ -238,30 +238,7 @@ fn movement_options(
     holding: bool,
 ) {
     let unit = &observation.unit;
-    let (goals, reason) = if observation.board.mode == GameMode::Control {
-        (
-            observation.board.control_zone.clone(),
-            "Move toward the control zone",
-        )
-    } else if !enemies.is_empty() {
-        (
-            enemies.iter().map(|enemy| enemy.cell).collect(),
-            "Approach an observed opponent",
-        )
-    } else if let Some(frontier) = grid.frontier(unit.cell) {
-        (frontier, "Reveal unexplored cells")
-    } else {
-        (
-            observation
-                .board
-                .last_seen
-                .iter()
-                .filter(|contact| contact.team != unit.team && !grid.visible(contact.cell))
-                .map(|contact| contact.cell)
-                .collect(),
-            "Check the vicinity of a last-seen opponent",
-        )
-    };
+    let (goals, reason) = movement_goals(observation, grid, enemies);
     let distance = grid.distances(&goals);
     for to in unit.cell.neighbors(grid.size) {
         if !grid.visible(to) || !grid.passable(to) {
@@ -290,6 +267,53 @@ fn movement_options(
             reason,
         ));
     }
+}
+
+fn movement_goals(
+    observation: &UnitObservation,
+    grid: &Grid,
+    enemies: &[&UnitView],
+) -> (Vec<Cell>, &'static str) {
+    let unit = &observation.unit;
+    if observation.board.mode == GameMode::Control {
+        (
+            observation.board.control_zone.clone(),
+            "Move toward the control zone",
+        )
+    } else if !enemies.is_empty() {
+        (
+            enemies.iter().map(|enemy| enemy.cell).collect(),
+            "Approach an observed opponent",
+        )
+    } else if let Some(frontier) = grid.frontier(unit.cell) {
+        (frontier, "Reveal unexplored cells")
+    } else {
+        (
+            observation
+                .board
+                .last_seen
+                .iter()
+                .filter(|contact| contact.team != unit.team && !grid.visible(contact.cell))
+                .map(|contact| contact.cell)
+                .collect(),
+            "Check the vicinity of a last-seen opponent",
+        )
+    }
+}
+
+/// Passable distance to the observed movement goal, indexed by row then column.
+/// Unreachable cells have value `u16::MAX`.
+#[must_use]
+pub fn route_distances(observation: &UnitObservation) -> Option<Vec<u16>> {
+    let rules = Ruleset::for_version(observation.ruleset)?;
+    let grid = Grid::new(observation, rules.board_size);
+    let enemies: Vec<_> = observation
+        .units
+        .iter()
+        .filter(|other| other.alive && other.team != observation.unit.team)
+        .collect();
+    let (goals, _) = movement_goals(observation, &grid, &enemies);
+    Some(grid.distances(&goals))
 }
 
 struct Grid {

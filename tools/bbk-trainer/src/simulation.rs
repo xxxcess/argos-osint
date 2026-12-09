@@ -26,6 +26,10 @@ use crate::gnn_benchmark::Policy;
 use crate::matches;
 use crate::matches::Pair;
 use crate::matches::Suite;
+use crate::neural_benchmark;
+use crate::neural_benchmark::InferenceStats;
+use crate::neural_benchmark::Variant;
+use crate::neural_benchmark::Worker;
 
 const TRANSITION_SCHEMA: u16 = 1;
 const MAX_UNIT_TURNS: u32 = 300;
@@ -173,6 +177,23 @@ pub(crate) struct BenchmarkReport {
     encoder_seed: u64,
     training_games: u32,
     training_decisions: u64,
+    #[serde(flatten)]
+    results: PairedResults,
+}
+
+#[derive(Serialize)]
+pub(crate) struct NeuralBenchmarkReport {
+    variant: Variant,
+    ruleset: u16,
+    planner_version: u16,
+    seed: u64,
+    inference: InferenceStats,
+    #[serde(flatten)]
+    results: PairedResults,
+}
+
+#[derive(Serialize)]
+struct PairedResults {
     held_out_pairs: u32,
     by_mode: [MatchTotals; GameMode::ALL.len()],
     matches: Vec<MatchRecord>,
@@ -196,7 +217,7 @@ pub(crate) fn simulate(
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
         let (config, state) = match_start(game, seed, split, &pairs);
-        let played = play(game, config, state, &mut transitions, |_, _| Ok(0))?;
+        let played = play(game, config, state, &mut transitions, |_, _, _| Ok(0))?;
         report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
     Ok(report)
@@ -209,42 +230,107 @@ pub(crate) fn benchmark_policy(
 ) -> Result<BenchmarkReport> {
     let encoder_seed = seed ^ 0x6a09_e667_f3bc_c909;
     let mut policy = Policy::new(encoder_seed);
-    let mut report = BenchmarkReport {
+    let mut training_decisions = 0;
+    planner_games(training_games, seed, |_, observation, candidates, _| {
+        if candidates.len() > 1 {
+            policy.learn(observation, candidates, 0)?;
+            training_decisions += 1;
+        }
+        Ok(())
+    })?;
+    let results = paired_games(held_out_pairs, seed, |_, observation, candidates, _| {
+        policy.choose(observation, candidates)
+    })?;
+    Ok(BenchmarkReport {
         ruleset: RULESET_V4.version,
         planner_version: observed_policy::VERSION,
         seed,
         encoder_seed,
         training_games,
-        training_decisions: 0,
+        training_decisions,
+        results,
+    })
+}
+
+pub(crate) fn write_neural_training(games: u32, seed: u64, output: &mut dyn Write) -> Result<()> {
+    planner_games(games, seed, |game, observation, candidates, forced| {
+        neural_benchmark::write_training(output, game, observation, candidates, forced)
+    })?;
+    output.flush()?;
+    Ok(())
+}
+
+pub(crate) fn benchmark_neural(
+    held_out_pairs: u32,
+    seed: u64,
+    variant: Variant,
+    mut worker: Worker,
+) -> Result<NeuralBenchmarkReport> {
+    let results = paired_games(
         held_out_pairs,
-        by_mode: GameMode::ALL.map(MatchTotals::new),
-        matches: Vec::with_capacity(2 * held_out_pairs as usize),
-    };
+        seed,
+        |game, observation, candidates, forced| {
+            worker.choose(game, observation, candidates, forced)
+        },
+    )?;
+    let inference = worker.finish()?;
+    Ok(NeuralBenchmarkReport {
+        variant,
+        ruleset: RULESET_V4.version,
+        planner_version: observed_policy::VERSION,
+        seed,
+        inference,
+        results,
+    })
+}
+
+fn planner_games(
+    training_games: u32,
+    seed: u64,
+    mut observe: impl FnMut(u32, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<()>,
+) -> Result<()> {
     let training_pools =
         [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::Train));
     for game in 0..training_games {
         let (config, start) = match_start(game, seed, Split::Train, &training_pools);
-        play(game, config, start, &mut None, |observation, candidates| {
-            if candidates.len() > 1 {
-                policy.learn(observation, candidates, 0)?;
-                report.training_decisions += 1;
-            }
-            Ok(0)
-        })?;
+        play(
+            game,
+            config,
+            start,
+            &mut None,
+            |observation, candidates, forced| {
+                observe(game, observation, candidates, forced)?;
+                Ok(0)
+            },
+        )?;
     }
+    Ok(())
+}
+
+fn paired_games(
+    held_out_pairs: u32,
+    seed: u64,
+    mut choose: impl FnMut(u32, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
+) -> Result<PairedResults> {
+    let mut report = PairedResults {
+        held_out_pairs,
+        by_mode: GameMode::ALL.map(MatchTotals::new),
+        matches: Vec::with_capacity(2 * held_out_pairs as usize),
+    };
     let held_out_pools =
         [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::HeldOut));
     for pair in 0..held_out_pairs {
         let (config, start) = match_start(pair, seed, Split::HeldOut, &held_out_pools);
         for gnn_seat in Team::BOTH {
+            let game_index = 2 * pair + gnn_seat.index() as u32;
             let game = play(
-                pair,
+                game_index,
                 config,
                 start.clone(),
                 &mut None,
-                |observation, candidates| {
+                |observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
-                        policy.choose(observation, candidates)
+                        choose(game_index, observation, candidates, forced)
                     } else {
                         Ok(0)
                     }
@@ -324,7 +410,7 @@ fn play(
     config: SimulationConfig,
     mut state: GameState,
     transitions: &mut Option<&mut dyn Write>,
-    mut choose: impl FnMut(&UnitObservation, &[PrimitiveCandidate]) -> Result<usize>,
+    mut choose: impl FnMut(&UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
 ) -> Result<PlayedGame> {
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
@@ -334,18 +420,23 @@ fn play(
         let unit = state.active().context("active game has no actor")?;
         let observation = perspective::observe(&state, &unit.id).context("no actor observation")?;
         let candidates = observed_policy::candidates(&observation);
-        let selected = if actions_this_turn >= observed_policy::MAX_ACTIONS_PER_TURN {
+        let forced = actions_this_turn >= observed_policy::MAX_ACTIONS_PER_TURN;
+        let eligible = if forced {
             candidates
                 .iter()
                 .position(|entry| entry.command == Command::EndTurn)
+                .map(|index| index..index + 1)
                 .context("no End Turn candidate")?
         } else {
-            choose(&observation, &candidates)?
+            0..candidates.len()
         };
-        let command = &candidates
+        let choices = &candidates[eligible.clone()];
+        let selected = choose(&observation, choices, forced)?;
+        let command = &choices
             .get(selected)
             .context("invalid policy choice")?
             .command;
+        let selected = eligible.start + selected;
         let actor = Actor {
             unit: &unit.id,
             expected_revision: state.revision,
@@ -433,5 +524,57 @@ mod tests {
             transition["observation"]["unit"]["id"],
             transition["next_observation"]["unit"]["id"]
         );
+    }
+
+    #[test]
+    fn neural_rows_remap_planner_labels_without_exposing_rank() {
+        let mut transitions = Vec::new();
+        let mut training = Vec::new();
+        let games = GameMode::ALL.len() as u32;
+        simulate(games, 42, Split::Train, Some(&mut transitions)).unwrap();
+        write_neural_training(games, 42, &mut training).unwrap();
+
+        let rows = |bytes: Vec<u8>| {
+            bytes
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| serde_json::from_slice::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let transitions = rows(transitions);
+        let training = rows(training);
+        assert!(!training.is_empty());
+        assert_eq!(training.len(), transitions.len());
+        for (row, transition) in training.into_iter().zip(transitions) {
+            assert_eq!(row["event"], "decision");
+            assert_eq!(row["game"], transition["game"]);
+            assert_eq!(row["observation"], transition["observation"]);
+
+            let teacher = transition["selected"].as_u64().unwrap() as usize;
+            let options = transition["candidates"].as_array().unwrap();
+            let forced = row["forced"] == true;
+            let mut order: Vec<_> = if forced {
+                vec![teacher]
+            } else {
+                (0..options.len()).collect()
+            };
+            order.sort_by_cached_key(|&index| {
+                let command: Command =
+                    serde_json::from_value(options[index]["command"].clone()).unwrap();
+                command.canonical()
+            });
+            let remapped = row["teacher"].as_u64().unwrap() as usize;
+            assert_eq!(order[remapped], teacher);
+            let actions = row["actions"].as_array().unwrap();
+            assert_eq!(actions.len(), order.len());
+            for action in actions {
+                assert!(action.get("score").is_none());
+                assert!(action.get("reason").is_none());
+                assert!(action.get("posture").is_none());
+                if action["kind"] == "end_turn" {
+                    assert_eq!(action["ap_cost"], 0);
+                }
+            }
+        }
     }
 }

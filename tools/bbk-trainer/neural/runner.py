@@ -23,7 +23,7 @@ from features import (
 )
 
 
-VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn")
+VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn", "cnn-gnn-gru-tcn")
 CHECKPOINT_VERSION = 1
 WIDTH = 32
 SPATIAL_CHANNELS = 24
@@ -62,6 +62,21 @@ class TemporalCNN(nn.Module):
         return context[:, -sequence.size(1):], history[:, -TCN_HISTORY:]
 
 
+class FusedTemporal(nn.Module):
+    """Independent recurrent and windowed histories of the same observation stream."""
+
+    def __init__(self):
+        super().__init__()
+        self.gru = nn.GRU(WIDTH, WIDTH, batch_first=True)
+        self.tcn = TemporalCNN()
+
+    def forward(self, sequence, state):
+        recurrent_state, window = state if state is not None else (None, None)
+        recurrent, recurrent_state = self.gru(sequence, recurrent_state)
+        recent, window = self.tcn(sequence, window)
+        return torch.cat((recurrent, recent), dim=-1), (recurrent_state, window)
+
+
 class Policy(nn.Module):
     def __init__(self, variant):
         super().__init__()
@@ -79,8 +94,11 @@ class Policy(nn.Module):
             "cnn-gnn": lambda: None,
             "cnn-gnn-gru": lambda: nn.GRU(WIDTH, WIDTH, batch_first=True),
             "cnn-gnn-tcn": TemporalCNN,
+            "cnn-gnn-gru-tcn": FusedTemporal,
         }[variant]()
-        if self.temporal is not None:
+        if isinstance(self.temporal, FusedTemporal):
+            self.temporal_query = nn.Sequential(nn.Linear(2 * WIDTH, WIDTH), nn.SiLU())
+        elif self.temporal is not None:
             self.temporal_query = nn.Linear(WIDTH, WIDTH)
 
     def forward(self, frame, steps, state=None):
@@ -101,7 +119,7 @@ class Policy(nn.Module):
 
         if self.temporal is not None:
             context, state = self.temporal(actor.reshape(-1, steps, WIDTH), state)
-            query = self.temporal_query(context.reshape(-1, WIDTH)).unsqueeze(1)
+            query = self.temporal_query(context.flatten(0, 1)).unsqueeze(1)
             logits = logits + (query * candidates).sum(dim=-1) / WIDTH**0.5
 
         return logits.masked_fill(~frame.legal, -1e9), state
@@ -162,7 +180,10 @@ def pass_sequences(policy, frames, labels, groups, optimizer=None):
 
             logits, next_state = policy(sample, steps, temporal_state)
             # Carry context into the next chunk, truncating backpropagation here.
-            temporal_state = next_state.detach() if next_state is not None else None
+            if isinstance(next_state, tuple):
+                temporal_state = tuple(part.detach() for part in next_state)
+            elif next_state is not None:
+                temporal_state = next_state.detach()
             if keep.any():
                 scored, expected = logits[keep], teacher[keep]
                 loss = F.cross_entropy(scored, expected)

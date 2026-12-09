@@ -52,13 +52,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("source")
+    parser.add_argument("--variant", choices=(*VARIANTS, "cnn-gnn-gru-tcn"))
     args = parser.parse_args()
+    variants = (args.variant,) if args.variant else VARIANTS
     comparison = {"source": args.source, "variants": {}}
     training_counts = None
     print("## BBK neural policies vs. planner\n")
     print("| Variant | Mode | Neural wins | Planner wins | Draws | Turn limit |")
     print("| --- | --- | ---: | ---: | ---: | ---: |")
-    for variant in VARIANTS:
+    for variant in variants:
         report = read_json(args.output / f"{variant}-matches.json")
         by_mode = verify_matches(report, variant)
         training = read_json(args.output / f"{variant}-training.json")

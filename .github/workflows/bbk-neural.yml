@@ -53,7 +53,7 @@ jobs:
           "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
             -s tools/bbk-trainer/neural -p 'test_*.py'
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
-      - name: Fit and play all three variants on paired starts
+      - name: Play the combined neural policy against the planner
         run: |
           set -euo pipefail
           python="$RUNNER_TEMP/bbk-venv/bin/python"
@@ -61,21 +61,18 @@ jobs:
           training="$RUNNER_TEMP/bbk-training.jsonl"
           trainer=target/agents/release/bbk-trainer
           worker=tools/bbk-trainer/neural/runner.py
+          variant=cnn-gnn-gru-tcn
+          checkpoint="$output/$variant.pt"
           mkdir -p "$output"
           "$trainer" neural-training --games 96 --seed 42 > "$training"
-          for variant in cnn-gnn cnn-gnn-gru cnn-gnn-tcn; do
-            echo "::group::$variant"
-            checkpoint="$output/$variant.pt"
-            "$python" "$worker" train --data "$training" --variant "$variant" \
-              --checkpoint "$checkpoint" --seed 42 --epochs 8 > "$output/$variant-training.json"
-            "$trainer" benchmark-neural --pairs 48 --seed 42 --variant "$variant" \
-              --python "$python" --worker "$worker" --checkpoint "$checkpoint" \
-              > "$output/$variant-matches.json"
-            echo '::endgroup::'
-          done
+          "$python" "$worker" train --data "$training" --variant "$variant" \
+            --checkpoint "$checkpoint" --seed 42 --epochs 8 > "$output/$variant-training.json"
+          "$trainer" benchmark-neural --pairs 48 --seed 42 --variant "$variant" \
+            --python "$python" --worker "$worker" --checkpoint "$checkpoint" \
+            > "$output/$variant-matches.json"
           "$python" tools/bbk-trainer/neural/benchmark_report.py "$output" "$SOURCE" \
-            >> "$GITHUB_STEP_SUMMARY"
-      - name: Upload comparison reports and trained models
+            --variant "$variant" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload match reports and the trained model
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}

@@ -35,6 +35,7 @@ pub(crate) enum Variant {
     CnnGnn,
     CnnGnnGru,
     CnnGnnTcn,
+    CnnGnnGruTcn,
 }
 
 impl Variant {
@@ -43,6 +44,7 @@ impl Variant {
             Self::CnnGnn => "cnn-gnn",
             Self::CnnGnnGru => "cnn-gnn-gru",
             Self::CnnGnnTcn => "cnn-gnn-tcn",
+            Self::CnnGnnGruTcn => "cnn-gnn-gru-tcn",
         }
     }
 }

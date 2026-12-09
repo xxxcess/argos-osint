@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from features import Frame, build_frame
-from runner import VARIANTS, Policy, load_training
+from runner import TCN_HISTORY, VARIANTS, WIDTH, FusedTemporal, Policy, load_training, pass_sequences
 
 
 def decision(x, game=0, observer="P1-K1", turn=0):
@@ -91,6 +91,10 @@ class PolicyTest(unittest.TestCase):
                         logits, state = policy(collate(chunk), len(chunk), state)
                         pieces.append(logits)
                     torch.testing.assert_close(full, torch.cat(pieces), atol=2e-6, rtol=1e-5)
+                    if isinstance(policy.temporal, FusedTemporal):
+                        gru_state, tcn_window = state
+                        self.assertEqual(gru_state.shape, (1, 1, WIDTH))
+                        self.assertEqual(tcn_window.shape, (1, TCN_HISTORY, WIDTH))
 
     def test_variant_backbones_are_identical_and_each_active_layer_gets_gradients(self):
         params = None
@@ -107,9 +111,23 @@ class PolicyTest(unittest.TestCase):
                 rows = [decision(2, turn=1), decision(3, turn=2)]
                 logits, _ = policy(collate(rows), len(rows))
                 torch.nn.functional.cross_entropy(logits, torch.tensor([0, 1])).backward()
-                for layer in (policy.spatial, policy.graph, policy.scorer, policy.temporal):
+                if isinstance(policy.temporal, FusedTemporal):
+                    temporal = (policy.temporal.gru, policy.temporal.tcn, policy.temporal_query)
+                else:
+                    temporal = (policy.temporal,)
+                for layer in (policy.spatial, policy.graph, policy.scorer, *temporal):
                     if layer is not None:
                         self.assertTrue(any(param.grad is not None and param.grad.abs().sum() > 0 for param in layer.parameters()))
+
+    def test_fused_temporal_trains_across_multiple_chunks(self):
+        rows = [decision(2 + turn % 4, turn=turn) for turn in range(17)]
+        labels = torch.tensor([-1] + [turn % 2 for turn in range(len(rows))])
+        frames = collate([rows[0], *rows])
+        torch.manual_seed(42)
+        policy = Policy("cnn-gnn-gru-tcn")
+        optimizer = torch.optim.AdamW(policy.parameters(), lr=0.002)
+        stats = pass_sequences(policy, frames, labels, [[list(range(1, len(rows) + 1))]], optimizer)
+        self.assertEqual(stats["decisions"], len(rows))
 
     def test_training_groups_unit_histories_and_masks_forced_choices(self):
         first = {**decision(3), "teacher": 1}

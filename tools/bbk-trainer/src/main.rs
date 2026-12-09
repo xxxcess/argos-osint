@@ -31,6 +31,10 @@ use clap::Parser;
 use clap::Subcommand;
 use serde::Serialize;
 
+use crate::neural_benchmark::Worker;
+use crate::neural_benchmark::WorkerMode;
+use crate::simulation::MatchSchedule;
+
 #[derive(Parser)]
 #[command(about, version)]
 struct Cli {
@@ -39,26 +43,41 @@ struct Cli {
 }
 
 #[derive(Args)]
-struct NeuralWorkerArgs {
+struct NeuralMatchArgs {
+    #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+    mode_suite: simulation::ModeSuite,
+    /// Balance 2v2 and 3v3 within each mode.
+    #[arg(long)]
+    squads: bool,
     #[arg(long, default_value = "python3")]
     python: PathBuf,
     #[arg(long)]
     worker: PathBuf,
     #[arg(long)]
     checkpoint: PathBuf,
+    /// Play a frozen greedy checkpoint from the opposite seat.
+    #[arg(long)]
+    opponent_checkpoint: Option<PathBuf>,
     #[arg(long, value_enum)]
     variant: neural_benchmark::Variant,
 }
 
-impl NeuralWorkerArgs {
-    fn spawn(&self, sample_seed: Option<u64>) -> Result<neural_benchmark::Worker> {
-        neural_benchmark::Worker::spawn(
-            &self.python,
-            &self.worker,
-            &self.checkpoint,
-            self.variant,
-            sample_seed,
-        )
+impl NeuralMatchArgs {
+    fn schedule(&self, pairs: u32, seed: u64) -> Result<MatchSchedule> {
+        MatchSchedule::new(pairs, seed, self.mode_suite, self.squads)
+    }
+
+    fn spawn(&self, mode: WorkerMode) -> Result<(Worker, Option<Worker>)> {
+        let spawn = |checkpoint: &Path, mode| {
+            Worker::spawn(&self.python, &self.worker, checkpoint, self.variant, mode)
+        };
+        let learner = spawn(&self.checkpoint, mode)?;
+        let opponent = self
+            .opponent_checkpoint
+            .as_deref()
+            .map(|checkpoint| spawn(checkpoint, WorkerMode::Greedy))
+            .transpose()?;
+        Ok((learner, opponent))
     }
 }
 
@@ -105,27 +124,29 @@ enum Command {
         #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
         mode_suite: simulation::ModeSuite,
     },
-    /// Compare one trained neural variant with the planner using held-out games.
+    /// Compare a trained neural policy with the planner or a frozen checkpoint.
     BenchmarkNeural {
         #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
         pairs: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
-        mode_suite: simulation::ModeSuite,
+        /// Reset recurrent memory for each decision, retaining the temporal window.
+        #[arg(long)]
+        reset_gru: bool,
         #[command(flatten)]
-        worker: NeuralWorkerArgs,
+        matchup: NeuralMatchArgs,
     },
-    /// Sample a trained neural policy against the planner on training starts, as JSONL.
+    /// Sample a trained neural policy on training starts and emit JSONL.
     RolloutNeural {
         #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
         pairs: u32,
         #[arg(long, default_value_t = 17319)]
         seed: u64,
-        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
-        mode_suite: simulation::ModeSuite,
+        /// Export pooled authoritative squad state to the trainer's JSONL.
+        #[arg(long, requires = "squads")]
+        centralized_critic: bool,
         #[command(flatten)]
-        worker: NeuralWorkerArgs,
+        matchup: NeuralMatchArgs,
     },
     /// Export synthetic dataset cases with production lens verification receipts.
     DatasetFixtures,
@@ -182,31 +203,34 @@ fn main() -> Result<()> {
         Command::BenchmarkNeural {
             pairs,
             seed,
-            mode_suite,
-            worker,
+            reset_gru,
+            matchup,
         } => {
-            let report = simulation::benchmark_neural(
-                pairs,
-                seed,
-                mode_suite,
-                worker.variant,
-                worker.spawn(None)?,
-            )?;
+            let schedule = matchup.schedule(pairs, seed)?;
+            let mode = if reset_gru {
+                WorkerMode::GreedyResetGru
+            } else {
+                WorkerMode::Greedy
+            };
+            let (worker, opponent) = matchup.spawn(mode)?;
+            let report = simulation::benchmark_neural(schedule, matchup.variant, worker, opponent)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::RolloutNeural {
             pairs,
             seed,
-            mode_suite,
-            worker,
+            centralized_critic,
+            matchup,
         } => {
+            let schedule = matchup.schedule(pairs, seed)?;
+            let (worker, opponent) = matchup.spawn(WorkerMode::Sample(seed))?;
             let mut output = BufWriter::new(io::stdout().lock());
             simulation::write_neural_rollout(
-                pairs,
-                seed,
-                mode_suite,
-                worker.spawn(Some(seed))?,
+                schedule,
+                worker,
+                opponent,
+                centralized_critic,
                 &mut output,
             )
         }

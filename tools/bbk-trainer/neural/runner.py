@@ -27,6 +27,7 @@ from features import (
 VARIANTS = ("cnn-gnn", "cnn-gnn-gru", "cnn-gnn-tcn", "cnn-gnn-gru-tcn")
 CHECKPOINT_VERSION = 1
 WIDTH = 32
+VALUE_FEATURES = 2 * WIDTH
 SPATIAL_CHANNELS = 24
 UNITS_PER_BATCH = 8
 STEPS_PER_CHUNK = 8
@@ -93,9 +94,16 @@ class FusedTemporal(nn.Module):
         self.gru = nn.GRU(WIDTH, WIDTH, batch_first=True)
         self.tcn = TemporalCNN()
 
-    def forward(self, sequence, state):
+    def forward(self, sequence, state, *, reset_gru=False):
         recurrent_state, window = state if state is not None else (None, None)
-        recurrent, recurrent_state = self.gru(sequence, recurrent_state)
+        if reset_gru:
+            # The ablation retains the GRU's current-observation transform and the
+            # same TCN history. Treat every step as a separate one-step GRU input.
+            current, _ = self.gru(sequence.reshape(-1, 1, WIDTH))
+            recurrent = current.reshape_as(sequence)
+            recurrent_state = recurrent[:, -1].unsqueeze(0)
+        else:
+            recurrent, recurrent_state = self.gru(sequence, recurrent_state)
         recent, window = self.tcn(sequence, window)
         return torch.cat((recurrent, recent), dim=-1), (recurrent_state, window)
 
@@ -124,7 +132,7 @@ class Policy(nn.Module):
         elif self.temporal is not None:
             self.temporal_query = nn.Linear(WIDTH, WIDTH)
 
-    def forward(self, frame, steps, state=None):
+    def forward(self, frame, steps, state=None, *, reset_gru=False, with_value_features=False):
         # Encode each board independently. Tile embeddings attach to nodes by cell.
         tiles = self.spatial(frame.board.float()).flatten(2).transpose(1, 2)
         tile_features = tiles.gather(1, frame.cells.unsqueeze(-1).expand(-1, -1, SPATIAL_CHANNELS))
@@ -140,12 +148,21 @@ class Policy(nn.Module):
         decision = torch.cat((actor_by_action, candidates, actor_by_action * candidates), dim=-1)
         logits = self.scorer(decision).squeeze(-1)
 
+        query = None
         if self.temporal is not None:
-            context, state = self.temporal(actor.reshape(-1, steps, WIDTH), state)
-            query = self.temporal_query(context.flatten(0, 1)).unsqueeze(1)
-            logits = logits + (query * candidates).sum(dim=-1) / WIDTH**0.5
+            sequence = actor.reshape(-1, steps, WIDTH)
+            if reset_gru:
+                context, state = self.temporal(sequence, state, reset_gru=True)
+            else:
+                context, state = self.temporal(sequence, state)
+            query = self.temporal_query(context.flatten(0, 1))
+            logits = logits + (query.unsqueeze(1) * candidates).sum(dim=-1) / WIDTH**0.5
 
-        return logits.masked_fill(~frame.legal, -1e9), state
+        logits = logits.masked_fill(~frame.legal, -1e9)
+        if with_value_features:
+            projected_context = query if query is not None else torch.zeros_like(actor)
+            return logits, state, torch.cat((actor, projected_context), dim=-1)
+        return logits, state
 
 
 def decision_rows(source, events=("decision",)):
@@ -196,8 +213,9 @@ def batches(sequences, rng):
     return groups
 
 
-def sequence_logits(policy, frames, groups):
+def sequence_logits(policy, frames, groups, *, with_value_features=False):
     """Replay one batch of unit histories at a time with bounded backpropagation."""
+    output_options = {"with_value_features": True} if with_value_features else {}
     for group in groups:
         temporal_state = None
         for start in range(0, max(map(len, group)), STEPS_PER_CHUNK):
@@ -205,13 +223,13 @@ def sequence_logits(policy, frames, groups):
             steps = max(map(len, chunk))
             indices = torch.tensor([row + [0] * (steps - len(row)) for row in chunk]).flatten()
             sample = Frame(*(field.index_select(0, indices) for field in frames))
-            logits, next_state = policy(sample, steps, temporal_state)
+            logits, next_state, *features = policy(sample, steps, temporal_state, **output_options)
             # Carry context into the next chunk, truncating backpropagation here.
             if isinstance(next_state, tuple):
                 temporal_state = tuple(part.detach() for part in next_state)
             elif next_state is not None:
                 temporal_state = next_state.detach()
-            yield indices, logits
+            yield indices, logits, *features
 
 
 def pass_sequences(policy, frames, labels, groups, optimizer=None):
@@ -285,6 +303,7 @@ def serve(args):
     policy = load_checkpoint(args.checkpoint, args.variant)
     policy.eval()
     sampler = torch.Generator() if args.sample_seed is not None else None
+    memory_options = {"reset_gru": True} if getattr(args, "reset_gru", False) else {}
     current_game, memory = None, {}
     live_games = OrderedDict() if args.live else None
     events = ("decision", "commit", "reset") if args.live else ("decision",)
@@ -294,6 +313,8 @@ def serve(args):
         for row in decision_rows(sys.stdin, events):
             if "teacher" in row:
                 raise ValueError("a simulator evaluation request carried a teacher label")
+            if "critic_state" in row:
+                raise ValueError("a BBK actor request carried training-only critic state")
             session = None
             if live_games is not None:
                 game = live_uint(row, "game", 32)
@@ -337,7 +358,7 @@ def serve(args):
                     reply["log_probability"] = 0.0
             else:
                 sample = Frame(*(field.unsqueeze(0) for field in build_frame(row)))
-                logits, state = policy(sample, 1, memory.get(unit))
+                logits, state = policy(sample, 1, memory.get(unit), **memory_options)
                 if sampler is None:
                     reply = {"selected": logits.argmax(dim=1).item()}
                 elif len(row["actions"]) == 1:
@@ -374,7 +395,12 @@ def main():
     worker_modes = serve_parser.add_mutually_exclusive_group()
     worker_modes.add_argument("--sample-seed", type=int)
     worker_modes.add_argument("--live", action="store_true")
+    worker_modes.add_argument(
+        "--reset-gru", action="store_true", help="reset the combined policy's GRU at each decision for evaluation",
+    )
     args = parser.parse_args()
+    if args.command == "serve" and args.reset_gru and args.variant != "cnn-gnn-gru-tcn":
+        serve_parser.error("--reset-gru requires cnn-gnn-gru-tcn")
 
     configure_torch()
     if args.command == "train":

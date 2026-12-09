@@ -2,6 +2,7 @@
 
 use std::io::Write;
 
+use anyhow::ensure;
 use anyhow::Context as _;
 use anyhow::Result;
 use clap::ValueEnum;
@@ -28,6 +29,7 @@ use crate::matches::Pair;
 use crate::matches::Suite;
 use crate::neural_benchmark;
 use crate::neural_benchmark::InferenceStats;
+use crate::neural_benchmark::RolloutLog;
 use crate::neural_benchmark::Variant;
 use crate::neural_benchmark::Worker;
 
@@ -59,6 +61,44 @@ impl ModeSuite {
             Self::ClassicDiscovery => &[GameMode::Classic, GameMode::Discovery],
             Self::All => &[GameMode::Classic, GameMode::Control, GameMode::Discovery],
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MatchSchedule {
+    pairs: u32,
+    seed: u64,
+    mode_suite: ModeSuite,
+    squads: bool,
+}
+
+impl MatchSchedule {
+    pub(crate) fn new(pairs: u32, seed: u64, mode_suite: ModeSuite, squads: bool) -> Result<Self> {
+        let squad_cycle = 2 * mode_suite.modes().len() as u32;
+        ensure!(
+            !squads || pairs.is_multiple_of(squad_cycle),
+            "--squads requires --pairs to be a multiple of {squad_cycle} for this mode suite"
+        );
+        Ok(Self {
+            pairs,
+            seed,
+            mode_suite,
+            squads,
+        })
+    }
+
+    fn pools(self, split: Split) -> [Vec<Pair>; 2] {
+        if self.squads {
+            let equal = pair_pool(Suite::Calibration, split);
+            return [2, 3].map(|size| {
+                equal
+                    .iter()
+                    .filter(|pair| pair.a.len() == size && pair.b.len() == size)
+                    .cloned()
+                    .collect()
+            });
+        }
+        [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split))
     }
 }
 
@@ -143,6 +183,7 @@ struct PlayedGame {
 enum MatchResult {
     GnnWin,
     PlannerWin,
+    OpponentWin,
     Draw,
     Truncated,
 }
@@ -150,11 +191,15 @@ enum MatchResult {
 #[derive(Serialize)]
 struct MatchRecord {
     pair: u32,
+    start_sha256: String,
     mode: GameMode,
     starting_hour: u8,
     gnn_seat: Team,
     result: MatchResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    squad_size: Option<usize>,
     completed_turns: u32,
+    decisions: u64,
     /// Exact Discovery coverage, indexed by team as [P1, P2].
     #[serde(skip_serializing_if = "Option::is_none")]
     objective_scores: Option<[u16; 2]>,
@@ -167,23 +212,29 @@ struct RolloutOutcome<'a> {
     mode: GameMode,
     neural_seat: Team,
     result: &'a MatchResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    squad_size: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct MatchTotals {
     mode: GameMode,
     gnn_wins: u32,
-    planner_wins: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planner_wins: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opponent_wins: Option<u32>,
     draws: u32,
     truncated: u32,
 }
 
 impl MatchTotals {
-    fn new(mode: GameMode) -> Self {
+    fn new(mode: GameMode, learned_opponent: bool) -> Self {
         Self {
             mode,
             gnn_wins: 0,
-            planner_wins: 0,
+            planner_wins: (!learned_opponent).then_some(0),
+            opponent_wins: learned_opponent.then_some(0),
             draws: 0,
             truncated: 0,
         }
@@ -192,7 +243,12 @@ impl MatchTotals {
     fn record(&mut self, result: &MatchResult) {
         match result {
             MatchResult::GnnWin => self.gnn_wins += 1,
-            MatchResult::PlannerWin => self.planner_wins += 1,
+            MatchResult::PlannerWin => {
+                *self.planner_wins.as_mut().expect("planner matchup") += 1;
+            }
+            MatchResult::OpponentWin => {
+                *self.opponent_wins.as_mut().expect("learned matchup") += 1;
+            }
             MatchResult::Draw => self.draws += 1,
             MatchResult::Truncated => self.truncated += 1,
         }
@@ -215,9 +271,12 @@ pub(crate) struct BenchmarkReport {
 pub(crate) struct NeuralBenchmarkReport {
     variant: Variant,
     ruleset: u16,
-    planner_version: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    planner_version: Option<u16>,
     seed: u64,
     inference: InferenceStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opponent_inference: Option<InferenceStats>,
     #[serde(flatten)]
     results: PairedResults,
 }
@@ -247,7 +306,7 @@ pub(crate) fn simulate(
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
         let (config, state) = match_start(game, seed, split, &pairs, ModeSuite::ClassicControl);
-        let played = play(game, config, state, &mut transitions, |_, _, _| Ok(0))?;
+        let played = play(game, config, state, &mut transitions, |_, _, _, _| Ok(0))?;
         report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
     Ok(report)
@@ -274,12 +333,11 @@ pub(crate) fn benchmark_policy(
         },
     )?;
     let results = paired_games(
-        held_out_pairs,
-        seed,
+        MatchSchedule::new(held_out_pairs, seed, ModeSuite::ClassicControl, false)?,
         Split::HeldOut,
-        ModeSuite::ClassicControl,
         None,
-        |_, observation, candidates, _, _| policy.choose(observation, candidates),
+        None,
+        |_, _, observation, candidates, _, _| policy.choose(observation, candidates),
     )?;
     Ok(BenchmarkReport {
         ruleset: RULESET_V4.version,
@@ -311,51 +369,58 @@ pub(crate) fn write_neural_training(
 }
 
 pub(crate) fn benchmark_neural(
-    held_out_pairs: u32,
-    seed: u64,
-    mode_suite: ModeSuite,
+    schedule: MatchSchedule,
     variant: Variant,
     mut worker: Worker,
+    mut opponent: Option<Worker>,
 ) -> Result<NeuralBenchmarkReport> {
     let results = paired_games(
-        held_out_pairs,
-        seed,
+        schedule,
         Split::HeldOut,
-        mode_suite,
         None,
-        |game, observation, candidates, forced, _| {
+        opponent.as_mut(),
+        |game, _, observation, candidates, forced, _| {
             worker.choose(game, observation, candidates, forced, None)
         },
     )?;
     let inference = worker.finish()?;
+    let planner_version = opponent.is_none().then_some(observed_policy::VERSION);
+    let opponent_inference = opponent.map(Worker::finish).transpose()?;
     Ok(NeuralBenchmarkReport {
         variant,
         ruleset: RULESET_V4.version,
-        planner_version: observed_policy::VERSION,
-        seed,
+        planner_version,
+        seed: schedule.seed,
         inference,
+        opponent_inference,
         results,
     })
 }
 
 pub(crate) fn write_neural_rollout(
-    pairs: u32,
-    seed: u64,
-    mode_suite: ModeSuite,
+    schedule: MatchSchedule,
     mut worker: Worker,
+    mut opponent: Option<Worker>,
+    centralized_critic: bool,
     output: &mut dyn Write,
 ) -> Result<()> {
     paired_games(
-        pairs,
-        seed,
+        schedule,
         Split::Train,
-        mode_suite,
         Some(&mut *output),
-        |game, observation, candidates, forced, rollout| {
+        opponent.as_mut(),
+        |game, state, observation, candidates, forced, output| {
+            let rollout = output.map(|output| RolloutLog {
+                output,
+                critic_state: centralized_critic.then(|| critic_state(state, observation)),
+            });
             worker.choose(game, observation, candidates, forced, rollout)
         },
     )?;
     worker.finish()?;
+    if let Some(opponent) = opponent {
+        opponent.finish()?;
+    }
     output.flush()?;
     Ok(())
 }
@@ -375,7 +440,7 @@ fn planner_games(
             config,
             start,
             &mut None,
-            |observation, candidates, forced| {
+            |_, observation, candidates, forced| {
                 observe(game, observation, candidates, forced)?;
                 Ok(0)
             },
@@ -385,28 +450,44 @@ fn planner_games(
 }
 
 fn paired_games(
-    pairs: u32,
-    seed: u64,
+    schedule: MatchSchedule,
     split: Split,
-    mode_suite: ModeSuite,
     mut rollout: Option<&mut dyn Write>,
+    mut opponent: Option<&mut Worker>,
     mut choose: impl FnMut(
         u32,
+        &GameState,
         &UnitObservation,
         &[PrimitiveCandidate],
         bool,
         Option<&mut dyn Write>,
     ) -> Result<usize>,
 ) -> Result<PairedResults> {
+    let MatchSchedule {
+        pairs,
+        seed,
+        mode_suite,
+        squads,
+    } = schedule;
     let modes = mode_suite.modes();
+    let learned_opponent = opponent.is_some();
     let mut report = PairedResults {
         held_out_pairs: pairs,
-        by_mode: modes.iter().copied().map(MatchTotals::new).collect(),
+        by_mode: modes
+            .iter()
+            .map(|&mode| MatchTotals::new(mode, learned_opponent))
+            .collect(),
         matches: Vec::with_capacity(2 * pairs as usize),
     };
-    let pools = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
+    let pools = schedule.pools(split);
+    ensure!(
+        pools.iter().all(|pool| !pool.is_empty()),
+        "the selected split has an empty roster pool"
+    );
     for pair in 0..pairs {
         let (config, start) = match_start(pair, seed, split, &pools, mode_suite);
+        let start_sha256 = start.canonical_hash();
+        let squad_size = squads.then(|| start.order[0].len());
         for gnn_seat in Team::BOTH {
             let game_index = 2 * pair + gnn_seat.index() as u32;
             let game = play(
@@ -414,12 +495,14 @@ fn paired_games(
                 config,
                 start.clone(),
                 &mut None,
-                |observation, candidates, forced| {
+                |state, observation, candidates, forced| {
                     if observation.unit.team == gnn_seat {
                         let output = rollout
                             .as_mut()
                             .map(|writer| &mut **writer as &mut dyn Write);
-                        choose(game_index, observation, candidates, forced, output)
+                        choose(game_index, state, observation, candidates, forced, output)
+                    } else if let Some(opponent) = opponent.as_deref_mut() {
+                        opponent.choose(game_index, observation, candidates, forced, None)
                     } else {
                         Ok(0)
                     }
@@ -427,6 +510,7 @@ fn paired_games(
             )?;
             let result = match game.outcome {
                 Some(Outcome::Winner { team }) if team == gnn_seat => MatchResult::GnnWin,
+                Some(Outcome::Winner { .. }) if learned_opponent => MatchResult::OpponentWin,
                 Some(Outcome::Winner { .. }) => MatchResult::PlannerWin,
                 Some(Outcome::Draw) => MatchResult::Draw,
                 None => MatchResult::Truncated,
@@ -440,22 +524,78 @@ fn paired_games(
                         mode: config.mode,
                         neural_seat: gnn_seat,
                         result: &result,
+                        squad_size,
                     },
                 )?;
             }
             report.by_mode[pair as usize % modes.len()].record(&result);
             report.matches.push(MatchRecord {
                 pair,
+                start_sha256: start_sha256.clone(),
                 mode: config.mode,
                 starting_hour: config.initial_hour,
                 gnn_seat,
                 result,
+                squad_size,
                 completed_turns: game.completed_turns,
+                decisions: game.decisions,
                 objective_scores: (config.mode == GameMode::Discovery).then_some(game.scores),
             });
         }
     }
     Ok(report)
+}
+
+/// Each team's eight scalars are living units, health, shields, zone occupants,
+/// ready ghosts, planted bombs, objective score, and mean advance from spawn.
+/// The acting team comes first. Only the offline critic consumes this vector.
+fn critic_state(state: &GameState, observation: &UnitObservation) -> [f32; 16] {
+    let board = &observation.board;
+    let acting_team = observation.unit.team;
+    let mut features = [0.0; 16];
+    let max_units = f32::from(RULESET_V4.max_units);
+    let last_row = RULESET_V4.board_size - 1;
+    let board_cells = f32::from(RULESET_V4.board_size).powi(2);
+    for (team, team_features) in [acting_team, acting_team.other()]
+        .into_iter()
+        .zip(features.chunks_exact_mut(8))
+    {
+        let (mut alive, mut health, mut shield, mut occupying, mut ghosts, mut advance) =
+            (0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for unit in state
+            .units
+            .iter()
+            .filter(|unit| unit.team == team && unit.alive)
+        {
+            alive += 1.0;
+            health += f32::from(unit.health);
+            shield += f32::from(unit.shield);
+            occupying += f32::from(u8::from(board.control_zone.contains(&unit.cell)));
+            ghosts += unit
+                .ghosts
+                .iter()
+                .filter(|ghost| ghost.ready && !ghost.pending)
+                .count() as f32;
+            advance += f32::from(if team == Team::P1 {
+                last_row - unit.cell.y
+            } else {
+                unit.cell.y
+            });
+        }
+        let bombs = state.bombs.iter().filter(|bomb| bomb.team == team).count() as f32;
+        // Ghosts and bombs may outnumber the team, so preserve that signal.
+        team_features.copy_from_slice(&[
+            alive / max_units,
+            health / (max_units * f32::from(RULESET_V4.start_health)),
+            shield / (max_units * f32::from(RULESET_V4.knight_max_shield)),
+            occupying / max_units,
+            ghosts / (ghosts + max_units),
+            bombs / (bombs + max_units),
+            f32::from(board.scores[team.index()]) / board_cells,
+            advance / (f32::from(last_row) * alive.max(1.0)),
+        ]);
+    }
+    features
 }
 
 fn match_start(
@@ -522,7 +662,7 @@ fn play(
     config: SimulationConfig,
     mut state: GameState,
     transitions: &mut Option<&mut dyn Write>,
-    mut choose: impl FnMut(&UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
+    mut choose: impl FnMut(&GameState, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<usize>,
 ) -> Result<PlayedGame> {
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
@@ -543,7 +683,7 @@ fn play(
             0..candidates.len()
         };
         let choices = &candidates[eligible.clone()];
-        let selected = choose(&observation, choices, forced)?;
+        let selected = choose(&state, &observation, choices, forced)?;
         let command = &choices
             .get(selected)
             .context("invalid policy choice")?
@@ -694,12 +834,11 @@ mod tests {
     fn paired_rollout_closes_each_game_after_its_neural_decisions() {
         let mut output = Vec::new();
         paired_games(
-            2,
-            17319,
+            MatchSchedule::new(2, 17319, ModeSuite::ClassicControl, false).unwrap(),
             Split::Train,
-            ModeSuite::ClassicControl,
             Some(&mut output),
-            |game, observation, _, _, writer| {
+            None,
+            |game, _, observation, _, _, writer| {
                 neural_benchmark::write_message(
                     writer.expect("rollout logger receives each neural decision"),
                     &serde_json::json!({
@@ -757,12 +896,11 @@ mod tests {
     #[test]
     fn all_modes_have_swapped_seats_and_discovery_scores() {
         let results = paired_games(
-            3,
-            42,
+            MatchSchedule::new(3, 42, ModeSuite::All, false).unwrap(),
             Split::HeldOut,
-            ModeSuite::All,
             None,
-            |_, _, _, _, _| Ok(0),
+            None,
+            |_, _, _, _, _, _| Ok(0),
         )
         .unwrap();
         assert_eq!(
@@ -781,5 +919,55 @@ mod tests {
                 && game.mode == mode
                 && game.objective_scores.is_some() == (mode == GameMode::Discovery)));
         }
+    }
+
+    #[test]
+    fn squads_balance_both_sizes_per_mode_on_disjoint_rosters() {
+        assert!(MatchSchedule::new(3, 42, ModeSuite::All, true).is_err());
+        let schedule = MatchSchedule::new(6, 42, ModeSuite::All, true).unwrap();
+        let train = schedule.pools(Split::Train);
+        let held_out = schedule.pools(Split::HeldOut);
+        for (pool_index, (training, evaluation)) in train.iter().zip(&held_out).enumerate() {
+            assert!(!training.is_empty() && !evaluation.is_empty());
+            for pair in training.iter().chain(evaluation) {
+                assert_eq!([pair.a.len(), pair.b.len()], [2 + pool_index; 2]);
+            }
+            assert!(!training.iter().any(|pair| evaluation.contains(pair)));
+        }
+        for (split, pools) in [(Split::Train, train), (Split::HeldOut, held_out)] {
+            for pair in 0..6 {
+                let (config, start) = match_start(pair, 42, split, &pools, ModeSuite::All);
+                let size = 2 + pair as usize / 3;
+                assert_eq!(config.mode, ModeSuite::All.modes()[pair as usize % 3]);
+                assert_eq!(start.order.map(|roster| roster.len()), [size; 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn critic_sees_hidden_health_that_the_actor_request_cannot_see() {
+        let schedule = MatchSchedule::new(6, 42, ModeSuite::All, true).unwrap();
+        let pools = schedule.pools(Split::Train);
+        let (_, mut state) = match_start(0, 42, Split::Train, &pools, ModeSuite::All);
+        let observer = state.active().unwrap().id.clone();
+        let before = perspective::observe(&state, &observer).unwrap();
+        let critic_before = critic_state(&state, &before);
+        let enemy = state
+            .units
+            .iter_mut()
+            .find(|unit| {
+                unit.team != before.unit.team && !before.units.iter().any(|view| view.id == unit.id)
+            })
+            .expect("an enemy unit starts outside the acting unit's vision");
+        enemy.health -= 1;
+        let after = perspective::observe(&state, &observer).unwrap();
+        let critic_after = critic_state(&state, &after);
+        assert_eq!(before, after);
+        assert_eq!(critic_before[..8], critic_after[..8]);
+        assert!(critic_after[9] < critic_before[9]);
+        assert!(critic_before
+            .iter()
+            .chain(&critic_after)
+            .all(|value| (0.0..=1.0).contains(value)));
     }
 }

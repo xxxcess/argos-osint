@@ -135,3 +135,47 @@ jobs:
           path: ${{ runner.temp }}/bbk-curriculum-comparison/
           if-no-files-found: error
           retention-days: 14
+
+  learning:
+    name: Compare memory, value learning, and squad critics
+    needs: train
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-neural
+          workspaces: . -> target/agents
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bbk-mode-classic-*
+          path: ${{ runner.temp }}/bbk-arms
+      - name: Run matched-budget training and paired evaluations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          python3 -m venv "$RUNNER_TEMP/bbk-learning-venv"
+          python="$RUNNER_TEMP/bbk-learning-venv/bin/python"
+          "$python" -m pip install --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+          output="$RUNNER_TEMP/bbk-learning"
+          mkdir -p "$output"
+          "$python" tools/bbk-trainer/neural/learning_benchmark.py \
+            --trainer "$PWD/target/agents/release/bbk-trainer" --arms "$RUNNER_TEMP/bbk-arms" \
+            --source "$SOURCE" --output "$output" \
+            | tee "$output/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-learning-pilot-${{ env.SOURCE }}
+          path: ${{ runner.temp }}/bbk-learning/
+          if-no-files-found: error
+          retention-days: 14

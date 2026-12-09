@@ -12,9 +12,11 @@ from unittest.mock import patch
 import torch
 
 from outcome_train import (
+    CENTRAL_FEATURES,
     CLIP,
     ENTROPY_WEIGHT,
     VARIANT,
+    ValueHead,
     center_returns,
     clipped_loss,
     load_rollouts,
@@ -153,6 +155,55 @@ class OutcomeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "behavior log-probability replay mismatch"):
             rollout.behavior_logp -= 0.5
             verify_behavior(policy, rollout, groups)
+
+    def test_centralized_value_uses_matched_decisions_and_exports_only_the_actor(self):
+        torch.manual_seed(45)
+        policy = Policy(VARIANT)
+        games = []
+        for game in range(8):
+            seat = ("P1", "P2")[game % 2]
+            mode = ("classic", "control")[(game // 2) % 2]
+            history = [decision(3, game=game, observer=f"{seat}-K1", turn=turn) for turn in range(3)]
+            for row in history:
+                row["observation"]["unit"]["team"] = seat
+                row["observation"]["board"]["mode"] = mode
+            games.append((history, {
+                "event": "outcome", "game": game, "mode": mode, "neural_seat": seat,
+                "squad_size": 2 + game // 4, "result": "gnn_win" if game % 2 else "opponent_win",
+            }))
+        wire = "\n".join(json.dumps(row) for history, _ in games for row in history)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "actor.pt"
+            path = Path(directory) / "rollout.jsonl"
+            save_checkpoint(policy, checkpoint, VARIANT)
+            replies = iter(self.read_worker(checkpoint, wire, 17319))
+            with path.open("w", encoding="utf-8") as log:
+                for history, outcome in games:
+                    for row in history:
+                        print(json.dumps({**row, **next(replies), "critic_state": [0.5] * CENTRAL_FEATURES}), file=log)
+                    print(json.dumps(outcome), file=log)
+            rollout = load_rollouts(path, 4, opponent=True, squads=True, centralized=True, budget=8)
+            with self.assertRaisesRegex(ValueError, "critic state requires"):
+                load_rollouts(path, 4, opponent=True)
+
+            self.assertEqual(rollout.available_decisions, 24)
+            self.assertEqual((rollout.labels >= 0).sum().item(), 8)
+            self.assertTrue(all(len(history) == 3 for history in rollout.sequences.values()))
+            groups = batches(rollout.sequences, random.Random(45))
+            critic = ValueHead(centralized=True)
+            optimizer = torch.optim.AdamW([*policy.parameters(), *critic.parameters()])
+            self.assertLess(verify_behavior(policy, rollout, groups, critic), 1e-5)
+            advantages = rollout.advantages.clone()
+            before = critic.layers[0].weight.detach().clone()
+            stats = train_epoch(policy, rollout, groups, optimizer, critic, fixed_budget=8)
+            self.assertEqual(stats["optimizer_steps"], 1)
+            self.assertGreater(stats["value_loss"], 0)
+            self.assertFalse(torch.equal(before, critic.layers[0].weight))
+            torch.testing.assert_close(rollout.advantages, advantages)
+
+            save_checkpoint(policy, checkpoint, VARIANT)
+            self.assertEqual(set(torch.load(checkpoint, weights_only=True)["state"]), set(policy.state_dict()))
+            self.assertTrue(all(set(reply) == {"selected"} for reply in self.read_worker(checkpoint, wire, None)))
 
     def test_live_worker_isolates_games_and_advances_only_committed_history(self):
         messages = [

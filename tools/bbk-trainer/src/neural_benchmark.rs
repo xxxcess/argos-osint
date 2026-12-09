@@ -26,24 +26,26 @@ use crate::bbk::perspective::UnitObservation;
 
 const MAX_REPLY_BYTES: u64 = 256;
 
-#[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Variant {
-    CnnGnn,
-    CnnGnnGru,
-    CnnGnnTcn,
-    CnnGnnGruTcn,
+pub(crate) enum WorkerMode {
+    Greedy,
+    GreedyResetGru,
+    Sample(u64),
 }
 
-impl Variant {
-    fn name(self) -> &'static str {
-        match self {
-            Self::CnnGnn => "cnn-gnn",
-            Self::CnnGnnGru => "cnn-gnn-gru",
-            Self::CnnGnnTcn => "cnn-gnn-tcn",
-            Self::CnnGnnGruTcn => "cnn-gnn-gru-tcn",
-        }
-    }
+#[derive(Clone, Copy, Debug, Serialize, ValueEnum)]
+pub(crate) enum Variant {
+    #[value(name = "cnn-gnn")]
+    #[serde(rename = "cnn-gnn")]
+    Graph,
+    #[value(name = "cnn-gnn-gru")]
+    #[serde(rename = "cnn-gnn-gru")]
+    Gru,
+    #[value(name = "cnn-gnn-tcn")]
+    #[serde(rename = "cnn-gnn-tcn")]
+    Tcn,
+    #[value(name = "cnn-gnn-gru-tcn")]
+    #[serde(rename = "cnn-gnn-gru-tcn")]
+    Fused,
 }
 
 #[derive(Serialize)]
@@ -81,6 +83,13 @@ struct RolloutDecision<'a> {
     request: NeuralRequest<'a>,
     selected: usize,
     log_probability: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    critic_state: Option<[f32; 16]>,
+}
+
+pub(crate) struct RolloutLog<'a> {
+    pub(crate) output: &'a mut dyn Write,
+    pub(crate) critic_state: Option<[f32; 16]>,
 }
 
 #[derive(Serialize)]
@@ -104,8 +113,12 @@ impl Worker {
         script: &Path,
         checkpoint: &Path,
         variant: Variant,
-        sample_seed: Option<u64>,
+        mode: WorkerMode,
     ) -> Result<Self> {
+        let value = variant
+            .to_possible_value()
+            .context("unsupported BBK worker variant")?;
+        let name = value.get_name();
         let mut command = std::process::Command::new(python);
         command
             .arg(script)
@@ -113,16 +126,22 @@ impl Worker {
             .arg("--checkpoint")
             .arg(checkpoint)
             .arg("--variant")
-            .arg(variant.name());
-        if let Some(seed) = sample_seed {
-            command.arg("--sample-seed").arg(seed.to_string());
+            .arg(name);
+        match mode {
+            WorkerMode::Greedy => {}
+            WorkerMode::GreedyResetGru => {
+                command.arg("--reset-gru");
+            }
+            WorkerMode::Sample(seed) => {
+                command.arg("--sample-seed").arg(seed.to_string());
+            }
         }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .with_context(|| format!("start {} worker at {}", variant.name(), script.display()))?;
+            .with_context(|| format!("start {name} worker at {}", script.display()))?;
         let input = BufWriter::new(child.stdin.take().expect("worker stdin was piped"));
         let output = BufReader::new(child.stdout.take().expect("worker stdout was piped"));
         Ok(Self {
@@ -139,7 +158,7 @@ impl Worker {
         observation: &UnitObservation,
         candidates: &[PrimitiveCandidate],
         forced: bool,
-        rollout: Option<&mut dyn Write>,
+        rollout: Option<RolloutLog<'_>>,
     ) -> Result<usize> {
         let start = Instant::now();
         let (request, order) = neural_input::request(game, observation, candidates, forced)?;
@@ -162,14 +181,15 @@ impl Worker {
         };
         self.elapsed_us
             .push(start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
-        if let Some(output) = rollout {
+        if let Some(rollout) = rollout {
             let log_probability = reply.sampled_log_probability()?;
             write_message(
-                output,
+                rollout.output,
                 &RolloutDecision {
                     request,
                     selected: reply.selected(),
                     log_probability,
+                    critic_state: rollout.critic_state,
                 },
             )?;
         }

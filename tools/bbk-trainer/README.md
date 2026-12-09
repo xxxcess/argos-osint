@@ -109,3 +109,24 @@ temporal encoders from each checkpoint. It also tests a frozen random encoder,
 Deep Sets and the dataset rules baseline. The fixtures score the first lens
 using real verification receipts on held-out synthetic cases. They do not
 measure sequential evidence acquisition.
+
+### Memory and actor-critic pilot
+
+The same workflow runs a one-seed comparison on paired 2v2 and 3v3 starts.
+The GRU comparison resets recurrent state at every decision while carrying
+the same causal convolution history. A receipt probe scores one follow-up
+after an earlier action on synthetic, verifier-backed dataset fixtures.
+
+The tuning stages compare a mean-return baseline with a local value head.
+Three follow-up stages start at that local actor checkpoint. They continue
+against the planner, use a frozen checkpoint pool with a local head, or use
+the same pool with a centralized critic. Each stage scores the same number
+of decisions in each mode, seat, and roster-size stratum, with matched optimizer
+updates. The centralized critic reads team-relative state only from offline
+training records. The exported model contains the observation-only actor.
+
+The learning artifact includes per-stage training budgets, checkpoint hashes,
+match records, CPU round-trip latency and receipt-probe results. It also
+contains the Classic + Discovery versus Classic + Control matchup on the
+existing 144 held-out starts. Those curriculum arms match game counts and
+can differ in training decision counts.

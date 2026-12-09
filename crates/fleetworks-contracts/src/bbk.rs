@@ -503,7 +503,7 @@ pub enum GameMode {
 }
 
 impl GameMode {
-    /// Modes offered by the workstation's session setup.
+    /// Objectives in the default Classic and Control calibration suite.
     pub const ALL: [Self; 2] = [Self::Classic, Self::Control];
 
     #[must_use]

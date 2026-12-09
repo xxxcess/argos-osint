@@ -78,6 +78,7 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::bbk::AppPhase;
@@ -760,17 +761,31 @@ const BBK_OPERATIONS: [&str; 11] = [
     "bbk_resume",
 ];
 
-async fn verify_bbk_simulation_ipc(client: &Client) {
+async fn verify_bbk_classic_v4_ipc(client: &Client) {
     let create = SessionCreateRequest {
         request_id: "parity-bbk-v4".into(),
-        name: Some("Control fixture".into()),
+        name: Some("Classic fixture".into()),
         p1: vec![RosterEntry::new(UnitKind::Knight, false)],
         p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
         simulation: Some(SimulationConfig {
-            mode: GameMode::Control,
+            mode: GameMode::Classic,
             initial_hour: 22,
         }),
     };
+    for mode in [GameMode::Control, GameMode::Discovery] {
+        let training = SessionCreateRequest {
+            simulation: Some(SimulationConfig {
+                mode,
+                initial_hour: 22,
+            }),
+            ..create.clone()
+        };
+        assert_eq!(
+            client.bbk_create_session(&training).await.unwrap_err(),
+            ClientError::Status(400),
+            "{mode:?} is an offline simulation objective"
+        );
+    }
     let created = client.bbk_create_session(&create).await.expect("create V4");
     let view = client
         .bbk_session(&SessionQuery {
@@ -784,9 +799,9 @@ async fn verify_bbk_simulation_ipc(client: &Client) {
     assert_eq!(view.ruleset_version, 4);
     assert_eq!(
         (board.mode, board.hour, board.sight_radius),
-        (GameMode::Control, 22, 5)
+        (GameMode::Classic, 22, 5)
     );
-    assert_eq!(board.control_zone.len(), 4);
+    assert!(board.control_zone.is_empty());
     assert!(board.visible_cells.contains(&active.cell));
     assert_eq!(board.observer.as_deref(), Some(active.id.as_str()));
     assert_eq!(
@@ -988,7 +1003,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         assert!(
             matches!(progress.events.last(), Some(AutopilotProgressEvent::Published { revision, .. }) if *revision == receipt.revision)
         );
-        Box::pin(verify_bbk_simulation_ipc(client)).await;
+        Box::pin(verify_bbk_classic_v4_ipc(client)).await;
     } else {
         let missing = ClientError::Status(404);
         assert_eq!(client.apps().await.unwrap_err(), missing);
@@ -1705,6 +1720,10 @@ async fn verify_analysis_exploration(
         .features
         .iter()
         .any(|feature| feature == ANALYSIS_EXPLORATION_FEATURE));
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE));
     let request_id = "explore-current-revision".to_owned();
     let latest = AnalysisRequest::LatestExploration {
         scope: scope.clone(),
@@ -1784,10 +1803,66 @@ async fn verify_analysis_exploration(
     assert_eq!(publication.lens, completed.run.lens);
     assert_eq!(completed.context, started.context);
     assert_eq!(
-        client.analysis(latest).await,
+        client.analysis(latest.clone()).await,
         Ok(AnalysisResponse::Exploration(Some(completed.clone())))
     );
-    (status, completed)
+    assert_eq!(
+        client.analysis(status).await,
+        Ok(AnalysisResponse::Exploration(Some(completed.clone())))
+    );
+    let next = |request_id: &str, registration_id: &str| AnalysisRequest::ExplorationNext {
+        previous_job_id: completed.run.job_id.clone(),
+        request_id: request_id.to_owned(),
+        registration_id: registration_id.to_owned(),
+    };
+    assert_eq!(
+        other
+            .analysis(next("other-next", &other_context.registration_id))
+            .await,
+        Err(ClientError::Status(404))
+    );
+    let next_request = next("explore-next", registration_id);
+    let duplicate = next("explore-next-concurrent", registration_id);
+    let (successor, concurrent) = tokio::join!(
+        Box::pin(client.analysis(next_request.clone())),
+        Box::pin(client.analysis(duplicate)),
+    );
+    let (
+        AnalysisResponse::Exploration(Some(successor)),
+        AnalysisResponse::Exploration(Some(concurrent)),
+    ) = (successor.unwrap(), concurrent.unwrap())
+    else {
+        panic!("expected both requests to resolve to a continuation")
+    };
+    assert_eq!(successor.run.job_id, concurrent.run.job_id);
+    assert_ne!(successor.run.lens, completed.run.lens);
+    assert_eq!(successor.run.scope.revision, scope.revision);
+    assert_eq!(
+        successor.context.profile_job_id,
+        completed.context.profile_job_id
+    );
+    assert!(successor.context.eligible_lenses.iter().all(|lens| {
+        *lens != completed.run.lens && completed.context.eligible_lenses.contains(lens)
+    }));
+    await_analysis_completion(client, &successor.run.job_id).await;
+    let next_status = AnalysisRequest::ExplorationStatus {
+        request_id: "explore-next".to_owned(),
+        registration_id: registration_id.to_owned(),
+    };
+    let AnalysisResponse::Exploration(Some(continued)) =
+        client.analysis(next_status.clone()).await.unwrap()
+    else {
+        panic!("expected published continuation");
+    };
+    assert_eq!(continued.run.job_id, successor.run.job_id);
+    assert!(continued.publication.is_some());
+    for request in [latest, next_request] {
+        assert_eq!(
+            client.analysis(request).await,
+            Ok(AnalysisResponse::Exploration(Some(continued.clone())))
+        );
+    }
+    (next_status, continued)
 }
 
 #[tokio::test]

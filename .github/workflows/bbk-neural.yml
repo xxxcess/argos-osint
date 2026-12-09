@@ -107,18 +107,29 @@ jobs:
           if [[ -f "$output/analysis-deep-sets.json" ]]; then
             target/agents/release/bbk-trainer validate-dataset-policy --input "$output/analysis-deep-sets.json"
           fi
-      - name: Assemble the Embedded BBK model files
+      - name: Fit and verify the Embedded Fleetworks MoE pack
         run: |
           set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
           output="$RUNNER_TEMP/bbk-neural"
-          model="$output/workstation-models/models/bbk"
-          mkdir -p "$model"
-          cp tools/bbk-trainer/neural/runner.py tools/bbk-trainer/neural/features.py "$model/"
-          cp "$output/imitated.pt" "$model/"
+          "$python" tools/bbk-trainer/neural/workstation_pack.py \
+            --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE"
           if [[ -f "$output/analysis-deep-sets.json" ]]; then
             cp "$output/analysis-deep-sets.json" "$output/workstation-models/models/"
           fi
-          (cd "$output/workstation-models" && find models -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          (
+            cd "$output/workstation-models"
+            find models -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+      - name: Compare the packaged Fleetworks MoE checkpoint with the planner
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" tools/bbk-trainer/neural/workstation_pack.py --benchmark \
+            --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE" \
+            | tee "$output/fleetworks-moe-benchmark.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload comparison reports and workstation model files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

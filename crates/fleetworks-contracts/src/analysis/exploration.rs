@@ -7,8 +7,11 @@ use super::AnalysisRun;
 use super::Lens;
 use super::ProfileColumn;
 use super::PublishedProduct;
+use super::RunStatus;
+use super::Stage;
+use super::StageStatus;
 
-/// Observed dataset-to-field graph and the rule-based choice used to start a run.
+/// Observed dataset-to-field graph and the policy choice used to start a run.
 /// The profile contains schema and aggregate counts only.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -18,6 +21,8 @@ pub struct ExplorationContext {
     pub profile_job_id: String,
     pub observed_fields: Vec<ProfileColumn>,
     pub rows_profiled: u64,
+    /// Lenses available when this run was selected, including the selected lens.
+    /// A successor drops the previous lens from this list.
     pub eligible_lenses: Vec<Lens>,
     pub selection_reason: String,
     pub policy_version: String,
@@ -64,5 +69,24 @@ impl AnalysisExploration {
             context,
             publication: None,
         }
+    }
+
+    /// Whether this run has a fenced publication and leaves another eligible lens.
+    #[must_use]
+    pub fn can_advance(&self) -> bool {
+        self.run.status == RunStatus::Completed
+            && self.publication.as_ref().is_some_and(|publication| {
+                publication.job_id == self.run.job_id && publication.lens == self.run.lens
+            })
+            && [Stage::Verify, Stage::Publish].into_iter().all(|stage| {
+                self.run.receipts.iter().any(|receipt| {
+                    receipt.stage == stage && receipt.status == StageStatus::Complete
+                })
+            })
+            && self
+                .context
+                .eligible_lenses
+                .iter()
+                .any(|lens| *lens != self.run.lens)
     }
 }

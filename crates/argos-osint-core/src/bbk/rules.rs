@@ -378,6 +378,12 @@ impl GameState {
         self.ruleset == RULESET_V4.version
     }
 
+    /// Whether this game uses the Classic objective, including all games before V4.
+    #[must_use]
+    pub fn is_classic(&self) -> bool {
+        self.environment.as_ref().is_none_or(Environment::classic)
+    }
+
     fn structure_at(&self, cell: Cell) -> bool {
         self.environment
             .as_ref()
@@ -1224,12 +1230,7 @@ impl<'r> Ctx<'r> {
     /// In sudden death, a quiet stretch (no damage for the configured rounds) ends the
     /// match by total remaining health; equal totals are a draw.
     fn quiet_sudden_death(&self) -> Option<Outcome> {
-        if self
-            .state
-            .environment
-            .as_ref()
-            .is_some_and(|environment| !environment.classic())
-        {
+        if !self.state.is_classic() {
             return None;
         }
         let rules = self.rules;

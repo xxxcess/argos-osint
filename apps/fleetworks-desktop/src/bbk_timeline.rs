@@ -419,13 +419,13 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 })
                 .build(kit),
         )
-        .child(
+        .children(timeline.can_resume().then(|| {
             ActionButton::new("Resume current game")
                 .key("bbk-timeline-resume")
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
-                .build(kit, preferences, None),
-        )
+                .build(kit, preferences, None)
+        }))
         .children(state.analysis_supported().then(|| {
             crate::analysis_views::source_analyze(
                 fleetworks_contracts::analysis::DatasetKey::Bbk {

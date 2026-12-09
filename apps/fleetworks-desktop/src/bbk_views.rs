@@ -30,6 +30,7 @@ use rune::Key;
 use rune::Phase;
 use rune_kit::Kit;
 use rune_kit::SegmentedControl;
+use rune_kit::Switch;
 
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
@@ -716,6 +717,7 @@ fn roster_panel(
 ) -> El {
     let roster = &state.bbk.setup.rosters[team.index()];
     let max = usize::from(Ruleset::current().max_units);
+    let busy = state.bbk.busy;
     let mut rows = rune::col()
         .role("list")
         .label(format!("{} roster", team_name(team)))
@@ -729,88 +731,101 @@ fn roster_panel(
             .child(
                 ActionButton::icon_only("Move up", &icons::CHEVRON_LEFT)
                     .key(format!("{key}-up"))
-                    .disabled(index == 0)
+                    .disabled(busy || index == 0)
                     .on_press(move |state: &mut State| state.bbk_move_unit(team, index, true))
                     .build(kit, preferences, None),
             )
             .child(
                 ActionButton::icon_only("Move down", &icons::CHEVRON_RIGHT)
                     .key(format!("{key}-down"))
-                    .disabled(index + 1 >= len)
+                    .disabled(busy || index + 1 >= len)
                     .on_press(move |state: &mut State| state.bbk_move_unit(team, index, false))
                     .build(kit, preferences, None),
             )
             .child(
                 ActionButton::icon_only("Remove", &icons::TRASH)
                     .key(format!("{key}-remove"))
-                    .disabled(len <= 1)
+                    .disabled(busy || len <= 1)
                     .on_press(move |state: &mut State| state.bbk_remove_unit(team, index))
                     .build(kit, preferences, None),
             );
+        let autopilot = autopilot_available && entry.autopilot;
+        let identity = rune::row()
+            .grow(1.0)
+            .min_w(146.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                rune::text(format!("{}.", index + 1))
+                    .font(kit.ty.small_medium)
+                    .color(kit.c.text_muted),
+            )
+            .child(class_avatar(entry.kind, team, 28.0, false).key(format!("{key}-avatar")))
+            .child(
+                rune::text(entry.kind.title())
+                    .font(kit.ty.body_medium)
+                    .color(kit.c.text_base),
+            )
+            .child(match entry.kind {
+                UnitKind::Knight => bbk_narration::metric(
+                    &icons::SHIELD_CHECK,
+                    Ruleset::current().knight_start_shield,
+                    "Starting shield",
+                    StatusTone::Info,
+                    kit,
+                ),
+                UnitKind::Bomber => bbk_narration::metric(
+                    &icons::BOMB,
+                    Ruleset::current().bomber_throw_range,
+                    "Bomb throw range",
+                    StatusTone::Warn,
+                    kit,
+                ),
+                UnitKind::Banner => bbk_narration::metric(
+                    &icons::GHOST,
+                    Ruleset::current().ghosts_per_banner,
+                    "Starting ghosts",
+                    StatusTone::Violet,
+                    kit,
+                ),
+            });
+        let controller = rune::row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                quiet(if autopilot { "Auto pilot" } else { "Manual" }, kit)
+                    .w(58.0)
+                    .a11y_hidden(),
+            )
+            .child(
+                Switch::new(autopilot)
+                    .label(format!(
+                        "Auto pilot for {} unit {} ({})",
+                        team_name(team),
+                        index + 1,
+                        entry.kind.title()
+                    ))
+                    .hide_label()
+                    .standard()
+                    .disabled(busy || !autopilot_available)
+                    .on_toggle(move |state: &mut State| state.bbk_toggle_autopilot(team, index))
+                    .build(kit)
+                    .key(format!("{key}-autopilot"))
+                    .min_w(44.0)
+                    .min_h(32.0)
+                    .center(),
+            );
         rows = rows.child(
-            rune::col()
+            rune::row()
                 .key(key.clone())
                 .role("listitem")
                 .w_full()
-                .gap(4.0)
-                .child(
-                    rune::row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            rune::text(format!("{}.", index + 1))
-                                .font(kit.ty.small_medium)
-                                .color(kit.c.text_muted),
-                        )
-                        .child(
-                            class_avatar(entry.kind, team, 28.0, false)
-                                .key(format!("{key}-avatar")),
-                        )
-                        .child(
-                            rune::text(entry.kind.title())
-                                .grow(1.0)
-                                .font(kit.ty.body_medium)
-                                .color(team_color(team)),
-                        )
-                        .child(match entry.kind {
-                            UnitKind::Knight => bbk_narration::metric(
-                                &icons::SHIELD_CHECK,
-                                Ruleset::current().knight_start_shield,
-                                "Starting shield",
-                                StatusTone::Info,
-                                kit,
-                            ),
-                            UnitKind::Bomber => bbk_narration::metric(
-                                &icons::BOMB,
-                                Ruleset::current().bomber_throw_range,
-                                "Bomb throw range",
-                                StatusTone::Warn,
-                                kit,
-                            ),
-                            UnitKind::Banner => bbk_narration::metric(
-                                &icons::GHOST,
-                                Ruleset::current().ghosts_per_banner,
-                                "Starting ghosts",
-                                StatusTone::Violet,
-                                kit,
-                            ),
-                        })
-                        .child(controls),
-                )
-                .child(ui_components::inline_toggle_row(
-                    format!("{key}-autopilot"),
-                    entry.autopilot && autopilot_available,
-                    "Auto pilot",
-                    Some(if entry.autopilot && autopilot_available {
-                        "On"
-                    } else {
-                        "Off"
-                    }),
-                    !autopilot_available,
-                    kit,
-                    move |state: &mut State| state.bbk_toggle_autopilot(team, index),
-                )),
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(identity)
+                .child(controller)
+                .child(controls),
         );
     }
     let mut add = rune::row().gap(6.0).flex_wrap();
@@ -820,7 +835,7 @@ fn roster_panel(
                 .key(format!("bbk-{}-add-{}", team.label(), kind.letter()))
                 .icon(class_icon(kind))
                 .finish(MetalFinish::ObsidianPill)
-                .disabled(roster.len() >= max)
+                .disabled(busy || roster.len() >= max)
                 .on_press(move |state: &mut State| state.bbk_add_unit(team, kind))
                 .build(kit, preferences, None),
         );
@@ -830,17 +845,22 @@ fn roster_panel(
             .key(format!("bbk-roster-{}", team.label()))
             .w_full()
             .min_w(0.0)
-            .gap(8.0)
+            .gap(10.0)
             .padding(12.0)
             .radius(12.0)
             .child(
-                rune::text(format!(
-                    "{} · {} of {max} units",
-                    team_name(team),
-                    roster.len()
-                ))
-                .font(kit.ty.body_medium)
-                .color(team_color(team)),
+                rune::row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        rune::text(team_name(team))
+                            .role("heading")
+                            .font(kit.ty.body_medium)
+                            .color(team_color(team)),
+                    )
+                    .child(rune::spacer())
+                    .child(quiet(format!("{} of {max} units", roster.len()), kit)),
             )
             .child(rows)
             .child(add),
@@ -850,56 +870,56 @@ fn roster_panel(
 
 fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let autopilot = state.bbk_setup_autopilot();
-    let simulation = state.bbk_simulation_supported();
-    let preset_active = state.bbk.setup.all_autopilot() && autopilot.available;
-    let mode = state.bbk.setup.mode;
-    let modes = material::glass_panel(
-        rune::col()
-            .key("bbk-rules-selection")
-            .w_full()
-            .min_w(0.0)
-            .padding(12.0)
-            .radius(12.0)
-            .gap(8.0)
-            .child(
-                rune::row()
-                    .gap(10.0)
-                    .center_y()
-                    .flex_wrap()
-                    .child(quiet("Game mode", kit))
-                    .child(
-                        SegmentedControl::new(
-                            &GameMode::ALL.map(GameMode::label),
-                            GameMode::ALL
-                                .iter()
-                                .position(|candidate| *candidate == mode),
+    let config = state.bbk_classic_config();
+    let match_settings = config.map(|config| {
+        let units = state.bbk.setup.rosters.iter().flatten();
+        let total = units.clone().count();
+        let automated = units
+            .filter(|entry| entry.autopilot && autopilot.available)
+            .count();
+        let automated_label = format!("{automated} of {total} units");
+        material::glass_panel(
+            rune::row()
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .radius(12.0)
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            rune::icon(&icons::STOPWATCH, 19.0)
+                                .color(kit.c.text_muted)
+                                .a11y_hidden(),
                         )
-                        .label("Game mode")
-                        .fit()
-                        .on_pick(|state: &mut State, index, _| {
-                            if !state.bbk.busy {
-                                state.bbk.setup.mode = GameMode::ALL[index];
-                            }
-                        })
-                        .build(kit),
+                        .child(
+                            rune::col()
+                                .gap(2.0)
+                                .child(quiet("Opening time", kit))
+                                .child(
+                                    line(clock_label(config.initial_hour), kit)
+                                        .key("bbk-opening-hour"),
+                                ),
+                        ),
+                )
+                .child(rune::col().grow(1.0).min_w(210.0).max_w(320.0).child(
+                    ui_components::inline_toggle_row(
+                        "bbk-all-autopilot",
+                        state.bbk.setup.all_autopilot() && autopilot.available,
+                        "Auto pilot for all units",
+                        Some(&automated_label),
+                        state.bbk.busy || !autopilot.available,
+                        kit,
+                        State::bbk_toggle_all_autopilot,
                     ),
-            )
-            .child(
-                quiet(mode_objective(mode), kit)
-                    .key("bbk-mode-objective")
-                    .wrap(),
-            )
-            .child(ui_components::inline_toggle_row(
-                "bbk-simulation-preset",
-                preset_active,
-                "All-autopilot simulation",
-                Some("Set every unit on both teams to Auto pilot."),
-                state.bbk.busy || !autopilot.available,
-                kit,
-                State::bbk_simulation_preset,
-            )),
-        preferences,
-    );
+                )),
+            preferences,
+        )
+    });
     let wide = cx
         .layout_size("page-content")
         .is_some_and(|size| size[0] >= 760.0);
@@ -925,9 +945,9 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .center_y()
                 .flex_wrap()
                 .child(back_button(kit, preferences))
-                .child(heading("New BBK game", kit).role("heading"))
+                .child(heading("New Classic BBK game", kit).role("heading"))
                 .child(
-                    ActionButton::new("Lock rosters & start")
+                    ActionButton::new("Start game")
                         .key("bbk-start")
                         .icon(&icons::CHEVRON_RIGHT)
                         .finish(MetalFinish::FracturedConfirm)
@@ -938,9 +958,9 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 ),
         )
         .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit))
-        .children((autopilot.available && !simulation).then(|| {
-            quiet("Update the Embedded companion for game modes and unit sight.", kit)
-                .key("bbk-simulation-unavailable")
+        .children((autopilot.available && config.is_none()).then(|| {
+            quiet("Update the Embedded companion for terrain and unit sight.", kit)
+                .key("bbk-v4-unavailable")
                 .role("status")
         }));
     if let Some(reason) = autopilot.reason.clone() {
@@ -960,29 +980,24 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .child(quiet(reason, kit).grow(1.0).min_w(0.0)),
         );
     }
-    body = body.children(simulation.then_some(modes)).child(rosters);
+    body = body.children(match_settings).child(rosters);
     if let Some(error) = &state.bbk.error {
         body = body.child(line(error.clone(), kit).key("bbk-error").role("alert"));
     }
     body
 }
 
-fn mode_objective(mode: GameMode) -> &'static str {
-    match mode {
-        GameMode::Classic => "Defeat the opposing team.",
-        GameMode::Control => "Hold the center zone uncontested to score.",
-        GameMode::Discovery => "Reveal unique traversable cells to score.",
-    }
-}
-
-pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
-    let environment = view.environment.as_ref()?;
-    let hour = environment.hour;
+fn clock_label(hour: u8) -> String {
     let phase = match hour {
         0 => " · Midnight",
         12 => " · Noon",
         _ => "",
     };
+    format!("{hour:02}:00{phase}")
+}
+
+pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
+    let environment = view.environment.as_ref()?;
     let mut row = rune::row()
         .key("bbk-environment")
         .role("group")
@@ -998,7 +1013,7 @@ pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
         ))
         .child(
             ui_components::status_pill(
-                format!("{hour:02}:00{phase}"),
+                clock_label(environment.hour),
                 Some(&icons::STOPWATCH),
                 StatusTone::Neutral,
                 kit,
@@ -1760,6 +1775,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         return body;
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
+    let classic = bbk::is_classic(view);
     let simulation = view.environment.is_some();
     let compact = width < 760.0;
     let two_columns = if simulation { !compact } else { width >= 450.0 };
@@ -1809,13 +1825,20 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
                 })
                 .build(kit),
         )
-        .children((view.status != SessionStatus::Finished).then(|| {
-            let paused = view.status == SessionStatus::Paused;
-            ActionButton::new(if paused { "Resume" } else { "Pause" })
-                .key("bbk-pause")
-                .on_press(move |state: &mut State| state.bbk_pause(!paused))
-                .build(kit, preferences, None)
-        }));
+        .children((!classic).then(|| {
+            quiet("Saved simulation · read-only", kit)
+                .key("bbk-archived-game")
+                .role("status")
+        }))
+        .children(
+            (classic && view.status != SessionStatus::Finished).then(|| {
+                let paused = view.status == SessionStatus::Paused;
+                ActionButton::new(if paused { "Resume" } else { "Pause" })
+                    .key("bbk-pause")
+                    .on_press(move |state: &mut State| state.bbk_pause(!paused))
+                    .build(kit, preferences, None)
+            }),
+        );
     let display_view = state.bbk.progress_frame.as_ref().unwrap_or(view);
     let live_narration = state
         .bbk

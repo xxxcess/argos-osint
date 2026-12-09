@@ -4,7 +4,7 @@
 //! (different sessions progress independently), keeps planning off async worker
 //! threads, and commits every atomic action before acknowledging it. Ownership comes
 //! from the trusted registered workstation, never from request fields. Manual play,
-//! history, replay and Auto pilot operate locally. New simulations re-observe
+//! history, replay and Auto pilot operate locally. V4 games re-observe
 //! after each primitive selected by the local policy or deterministic planner.
 
 use std::collections::HashMap;
@@ -47,6 +47,7 @@ use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::FallbackReason;
+use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
 use fleetworks_contracts::bbk::PlanView;
@@ -100,6 +101,17 @@ fn not_found() -> ApiError {
 
 fn bad_request() -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "Invalid BBK request")
+}
+
+fn require_classic(state: &GameState) -> Result<(), ApiError> {
+    if state.is_classic() {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::CONFLICT,
+            "Saved BBK simulations are read-only",
+        ))
+    }
 }
 
 fn unavailable() -> ApiError {
@@ -565,7 +577,7 @@ impl BbkService {
             .ok_or_else(not_found)
     }
 
-    /// Start a game. A retried request ID returns the game it already created.
+    /// Start a Classic game. A retried request ID returns the game it already created.
     pub(crate) async fn create(
         &self,
         owner: &str,
@@ -591,6 +603,15 @@ impl BbkService {
                 Team::P1,
                 &existing.meta,
                 autopilot,
+            ));
+        }
+        if request
+            .simulation
+            .is_some_and(|config| config.mode != GameMode::Classic)
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Only Classic BBK games can be started",
             ));
         }
         let now = chrono::Utc::now();
@@ -719,6 +740,7 @@ impl BbkService {
     ) -> Result<Candidates, ApiError> {
         self.require_ready()?;
         let record = self.load(owner, &query.session).await?;
+        require_classic(&record.state)?;
         let Some(active) = record.state.active() else {
             return Err(ApiError(StatusCode::CONFLICT, "No unit is acting"));
         };
@@ -761,6 +783,7 @@ impl BbkService {
                 autopilot,
             ));
         }
+        require_classic(&record.state)?;
         let manual_allowed = record
             .state
             .unit(&request.unit)
@@ -821,6 +844,7 @@ impl BbkService {
                 .collect();
             return Ok(receipt);
         }
+        require_classic(&record.state)?;
         if !autopilot.available {
             return Ok(rejected(
                 &record,
@@ -1010,6 +1034,7 @@ impl BbkService {
         let lock = self.session_lock(&request.session);
         let _guard = lock.lock().await;
         let record = self.load(owner, &request.session).await?;
+        require_classic(&record.state)?;
         let result = if pause {
             record.state.pause()
         } else {
@@ -1331,6 +1356,180 @@ mod tests {
             .iter()
             .all(|option| option.logit_milli.is_none()));
         assert_eq!(selection.commands.last(), Some(&Command::EndTurn));
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
+    async fn saved_control_games_replay_without_allowing_new_turns() {
+        use super::store;
+        use super::BbkService;
+        use super::Run;
+        use argos_osint_core::bbk::perspective::SessionMeta;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::repo::Repository;
+        use axum::http::StatusCode;
+        use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::CommandRequest;
+        use fleetworks_contracts::bbk::ControlRequest;
+        use fleetworks_contracts::bbk::GameMode;
+        use fleetworks_contracts::bbk::HistoryQuery;
+        use fleetworks_contracts::bbk::SessionCreateRequest;
+        use fleetworks_contracts::bbk::SimulationConfig;
+        use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "bbk_archived_control",
+        )
+        .await
+        .unwrap();
+        let service = BbkService::new(repo.clone());
+        assert!(service.start().await);
+        let owner = "ws-a";
+        let availability = service.availability();
+        let create = SessionCreateRequest {
+            request_id: "classic".into(),
+            name: None,
+            p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+            p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+            simulation: Some(SimulationConfig::default()),
+        };
+        let classic = service
+            .create(owner, create.clone(), availability.clone())
+            .await
+            .unwrap();
+        let config = SimulationConfig {
+            mode: GameMode::Control,
+            initial_hour: 22,
+        };
+        let old_create = SessionCreateRequest {
+            request_id: "old-control".into(),
+            simulation: Some(config),
+            ..create
+        };
+        let session = session_id(owner, &old_create.request_id);
+        let meta = SessionMeta {
+            session: session.clone(),
+            name: "Saved control game".into(),
+            created_at: "2026-12-05T15:30:00Z".into(),
+        };
+        let (state, events) =
+            GameState::new_with_simulation(&old_create.p1, &old_create.p2, 9, config);
+        store::create(&repo, owner, &meta, &state, &events)
+            .await
+            .unwrap();
+        let unit = state.active().unwrap();
+        let original = CommandRequest {
+            v: BBK_PROTOCOL_VERSION,
+            session: session.clone(),
+            perspective: unit.team,
+            unit: unit.id.clone(),
+            expected_revision: state.revision,
+            request_id: "prior-turn".into(),
+            controller_epoch: state.controller_epoch,
+            commands: vec![Command::EndTurn],
+        };
+        let run = Run {
+            service: &service,
+            owner,
+            session: &session,
+            batch: &original.request_id,
+            unit: &original.unit,
+            epoch: original.controller_epoch,
+            source: DecisionSource::Manual,
+            progress: None,
+        };
+        let committed = run
+            .execute(state, original.expected_revision, &original.commands, 0)
+            .await
+            .unwrap();
+        assert_eq!(committed.accepted, 1);
+
+        let recovered = service
+            .create(owner, old_create, availability.clone())
+            .await
+            .unwrap();
+        assert_eq!(recovered.environment.unwrap().mode, GameMode::Control);
+        assert_eq!(
+            service.apps(owner).await.unwrap().apps[0].resume_session,
+            Some(classic.session)
+        );
+        let replay = service
+            .command(owner, original, availability.clone())
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.revision, committed.state.revision);
+
+        let active = committed.state.active().unwrap();
+        let command = CommandRequest {
+            v: BBK_PROTOCOL_VERSION,
+            session: session.clone(),
+            perspective: active.team,
+            unit: active.id.clone(),
+            expected_revision: committed.state.revision,
+            request_id: "new-turn".into(),
+            controller_epoch: committed.state.controller_epoch,
+            commands: vec![Command::EndTurn],
+        };
+        let autopilot = AutopilotRequest {
+            session: session.clone(),
+            perspective: command.perspective,
+            expected_revision: command.expected_revision,
+            request_id: "new-autopilot".into(),
+            controller_epoch: command.controller_epoch,
+        };
+        let pause = ControlRequest {
+            session: session.clone(),
+            perspective: command.perspective,
+            request_id: "new-pause".into(),
+            controllers: Vec::new(),
+        };
+        let resume = ControlRequest {
+            request_id: "new-resume".into(),
+            ..pause.clone()
+        };
+        for error in [
+            service
+                .command(owner, command, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .autopilot(owner, autopilot, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .pause(owner, pause, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .resume(owner, resume, availability)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.0, StatusCode::CONFLICT);
+        }
+        let playback = service
+            .history(
+                owner,
+                HistoryQuery {
+                    session: session.clone(),
+                    perspective: active.team,
+                    after_turn: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(playback.turns.len(), 2);
+        assert_eq!(
+            service.load(owner, &session).await.unwrap().state,
+            committed.state
+        );
     }
 
     #[cfg(feature = "embedded")]

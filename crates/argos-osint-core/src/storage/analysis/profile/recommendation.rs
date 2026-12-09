@@ -422,6 +422,7 @@ fn measure_hint(column: &ColumnFacts) -> bool {
 pub(super) fn model_ranked(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
+    eligible: impl Fn(Lens) -> bool,
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
     if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
         || profile.rows_profiled == 0
@@ -433,6 +434,7 @@ pub(super) fn model_ranked(
     for config in [change_config(profile), link_config(profile)]
         .into_iter()
         .flatten()
+        .filter(|config| eligible(config.lens))
     {
         if let Ok(plan) = plan(profile, config)? {
             plans.push(plan);
@@ -445,7 +447,12 @@ pub(super) fn model_ranked(
     let Some(selected) = policy.choose(&candidates) else {
         return Ok(None);
     };
-    let lenses = plans.iter().map(|plan| plan.config.lens).collect();
+    let lenses = plans
+        .iter()
+        .zip(candidates.iter())
+        .filter(|(_, candidate)| policy.choose(std::slice::from_ref(*candidate)).is_some())
+        .map(|(plan, _)| plan.config.lens)
+        .collect();
     Ok(Some((plans.swap_remove(selected), lenses)))
 }
 

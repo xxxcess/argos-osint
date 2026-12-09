@@ -10,6 +10,7 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
@@ -47,18 +48,21 @@ const DAY_MICROS: f64 = 86_400_000_000.0;
 #[derive(Clone, Copy)]
 enum Case {
     MatchedWeeks,
+    CompositionShift,
     WeekGap,
     MissingMeasures,
     SharedAttributes,
+    DisjointOverlap,
     UniqueAttributes,
     BroadAttribute,
     HeldOutBaseline,
+    MissingHoldoutClass,
     TargetCopy,
     SingleLabel,
 }
 
 impl Case {
-    const ALL: [Self; 9] = [
+    const STANDARD: [Self; 9] = [
         Self::MatchedWeeks,
         Self::WeekGap,
         Self::MissingMeasures,
@@ -70,23 +74,40 @@ impl Case {
         Self::SingleLabel,
     ];
 
+    const CHALLENGES: [Self; 3] = [
+        Self::CompositionShift,
+        Self::DisjointOverlap,
+        Self::MissingHoldoutClass,
+    ];
+
     fn family(self) -> &'static str {
         match self {
-            Self::MatchedWeeks | Self::WeekGap | Self::MissingMeasures => "change",
-            Self::SharedAttributes | Self::UniqueAttributes | Self::BroadAttribute => "links",
-            Self::HeldOutBaseline | Self::TargetCopy | Self::SingleLabel => "readiness",
+            Self::MatchedWeeks | Self::CompositionShift | Self::WeekGap | Self::MissingMeasures => {
+                "change"
+            }
+            Self::SharedAttributes
+            | Self::DisjointOverlap
+            | Self::UniqueAttributes
+            | Self::BroadAttribute => "links",
+            Self::HeldOutBaseline
+            | Self::MissingHoldoutClass
+            | Self::TargetCopy
+            | Self::SingleLabel => "readiness",
         }
     }
 
     fn id(self) -> &'static str {
         match self {
             Self::MatchedWeeks => "matched-weeks",
+            Self::CompositionShift => "composition-shift",
             Self::WeekGap => "week-gap",
             Self::MissingMeasures => "missing-measures",
             Self::SharedAttributes => "shared-attributes",
+            Self::DisjointOverlap => "disjoint-overlap",
             Self::UniqueAttributes => "unique-attributes",
             Self::BroadAttribute => "broad-attribute",
             Self::HeldOutBaseline => "held-out-baseline",
+            Self::MissingHoldoutClass => "missing-holdout-class",
             Self::TargetCopy => "target-copy",
             Self::SingleLabel => "single-label",
         }
@@ -94,7 +115,7 @@ impl Case {
 
     fn gold(self) -> Option<Lens> {
         match self {
-            Self::MatchedWeeks => Some(Lens::ChangeInvestigation),
+            Self::MatchedWeeks | Self::CompositionShift => Some(Lens::ChangeInvestigation),
             Self::SharedAttributes => Some(Lens::EntityLinkReview),
             Self::HeldOutBaseline => Some(Lens::ModelReadiness),
             _ => None,
@@ -154,9 +175,12 @@ struct Edge {
 
 pub(crate) fn write_fixtures() -> Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
-    for (split, seeds) in [("train", 0..30), ("held_out", 1_000..1_012)] {
+    for (split, seeds, challenges) in [
+        ("train", 0..30, &[][..]),
+        ("held_out", 1_000..1_012, &Case::CHALLENGES[..]),
+    ] {
         for seed in seeds {
-            for case in Case::ALL {
+            for case in Case::STANDARD.into_iter().chain(challenges.iter().copied()) {
                 let episode = episode(split, seed, case)?;
                 serde_json::to_writer(&mut output, &episode)?;
                 output.write_all(b"\n")?;
@@ -195,7 +219,7 @@ fn episode(split: &'static str, seed: u64, case: Case) -> Result<Episode> {
     let mut verified_lenses = Vec::new();
     let mut receipts = Vec::new();
     for lens in LENSES {
-        let (receipt, supported) = execute(lens, &dataset, &rows);
+        let (receipt, supported) = execute(lens, &dataset, &rows, case);
         if supported {
             verified_lenses.push(lens);
         }
@@ -229,7 +253,7 @@ fn source_rows(seed: u64, case: Case) -> Vec<AnalysisRow> {
             let later = index >= count / 2;
             let week = if later {
                 match case {
-                    Case::MatchedWeeks | Case::MissingMeasures => 7,
+                    Case::MatchedWeeks | Case::CompositionShift | Case::MissingMeasures => 7,
                     Case::WeekGap => 14,
                     _ => 0,
                 }
@@ -238,8 +262,20 @@ fn source_rows(seed: u64, case: Case) -> Vec<AnalysisRow> {
             };
             let day = (7 * index / count + week) as u64;
             let offset = seed as usize % 19;
-            let group = ['A', 'B', 'C', 'D'][(index + usize::from(later) + offset) % 4];
-            let amount = 30 + offset + index % 6 + usize::from(later) * (8 + offset);
+            let (group, amount) = if matches!(case, Case::CompositionShift) {
+                // Cohort averages stay fixed. Only their proportions change across weeks.
+                if index % 5 < if later { 4 } else { 1 } {
+                    ('A', 80 + offset)
+                } else {
+                    ('B', 20 + offset)
+                }
+            } else {
+                let group = ['A', 'B', 'C', 'D'][(index + usize::from(later) + offset) % 4];
+                (
+                    group,
+                    30 + offset + index % 6 + usize::from(later) * (8 + offset),
+                )
+            };
             let amount = if matches!(case, Case::MissingMeasures) && later && index + 1 < count {
                 String::new()
             } else {
@@ -247,17 +283,33 @@ fn source_rows(seed: u64, case: Case) -> Vec<AnalysisRow> {
             };
             let entity = match case {
                 Case::SharedAttributes if index == count / 2 => count / 2 - 1,
+                Case::DisjointOverlap if index == 1 => 0,
                 Case::BroadAttribute => 0,
                 _ => index,
             };
             let code = format!("entity-{seed}-{entity}");
-            let site = format!("site-{entity}-{}", seed % 23);
+            // Both columns appear to corroborate records in aggregate. Their repeated
+            // values occur on different pairs, so no pair has two shared attributes.
+            let site = match case {
+                Case::DisjointOverlap => {
+                    if index == 3 {
+                        2
+                    } else {
+                        index
+                    }
+                }
+                _ => entity,
+            };
+            let site = format!("site-{site}-{}", seed % 23);
             let outcome = match case {
                 Case::SingleLabel => "clear",
-                Case::HeldOutBaseline | Case::TargetCopy if (index + offset).is_multiple_of(2) => {
+                Case::MissingHoldoutClass if index >= count * 4 / 5 => "clear",
+                Case::HeldOutBaseline | Case::TargetCopy | Case::MissingHoldoutClass
+                    if (index + offset).is_multiple_of(2) =>
+                {
                     "clear"
                 }
-                Case::HeldOutBaseline | Case::TargetCopy => "late",
+                Case::HeldOutBaseline | Case::TargetCopy | Case::MissingHoldoutClass => "late",
                 _ => "",
             };
             let signal = if matches!(case, Case::TargetCopy) {
@@ -286,7 +338,7 @@ fn source_rows(seed: u64, case: Case) -> Vec<AnalysisRow> {
         .collect()
 }
 
-fn execute(lens: Lens, dataset: &DatasetRef, rows: &[AnalysisRow]) -> (Receipt, bool) {
+fn execute(lens: Lens, dataset: &DatasetRef, rows: &[AnalysisRow], case: Case) -> (Receipt, bool) {
     let mut scope = AnalysisScope::new(dataset.key.clone(), dataset.revision.clone());
     match lens {
         Lens::ChangeInvestigation => {
@@ -334,11 +386,14 @@ fn execute(lens: Lens, dataset: &DatasetRef, rows: &[AnalysisRow]) -> (Receipt, 
         finding.stage == Stage::Analyze
             && match lens {
                 Lens::ChangeInvestigation => {
-                    finding.chart.is_some() && finding.verification == Verification::Observed
+                    finding.chart.is_some()
+                        && finding.verification == Verification::Observed
+                        && (!matches!(case, Case::CompositionShift) || confirms_mix(finding))
                 }
                 Lens::EntityLinkReview => {
                     finding.title == "Highest-ranked candidate"
                         && finding.verification == Verification::Inferred
+                        && corroborated_pair(finding, rows)
                 }
                 // Target coverage can publish even when a held-out baseline is unavailable.
                 Lens::ModelReadiness => {
@@ -386,6 +441,33 @@ fn execute(lens: Lens, dataset: &DatasetRef, rows: &[AnalysisRow]) -> (Receipt, 
         },
         supported,
     )
+}
+
+fn confirms_mix(finding: &Finding) -> bool {
+    let Some(FindingData::Table { rows, .. }) = &finding.data else {
+        return false;
+    };
+    let Some(overall) = rows.first() else {
+        return false;
+    };
+    let within = overall.get(5).and_then(|value| analysis::numeric(value));
+    let mix = overall.get(6).and_then(|value| analysis::numeric(value));
+    within == Some(0.0) && mix.is_some_and(|amount| amount > 0.0)
+}
+
+fn corroborated_pair(finding: &Finding, rows: &[AnalysisRow]) -> bool {
+    let [first, second] = finding.evidence.as_slice() else {
+        return false;
+    };
+    let pair = rows
+        .iter()
+        .find(|row| row.id == *first)
+        .zip(rows.iter().find(|row| row.id == *second));
+    pair.is_some_and(|(left, right)| {
+        (2..4).all(|field| {
+            value(left, field).is_some_and(|value| Some(value) == right.values[field].as_deref())
+        })
+    })
 }
 
 fn value(row: &AnalysisRow, column: usize) -> Option<&str> {
@@ -588,7 +670,7 @@ mod tests {
     #[test]
     fn dataset_fixtures_check_authored_expectations_on_both_splits() {
         for (split, seed) in [("train", 0), ("held_out", 1_003)] {
-            for case in Case::ALL {
+            for case in Case::STANDARD {
                 let fixture =
                     episode(split, seed, case).expect("production agrees with the fixture");
                 assert_eq!(fixture.expected_lenses, fixture.verified_lenses);
@@ -597,6 +679,26 @@ mod tests {
                     .windows(2)
                     .all(|pair| pair[0].rows < pair[1].rows));
             }
+        }
+    }
+
+    #[test]
+    fn held_out_challenges_check_corroboration_and_partition_specific_evidence() {
+        for case in Case::CHALLENGES {
+            let fixture = episode("held_out", 1_003, case).expect("pinned source checks");
+            let observation = fixture.observations.last().expect("full scope");
+            // Preflight sees viable columns. The scoped receipt resolves the challenge.
+            let index = match case {
+                Case::CompositionShift => 0,
+                Case::DisjointOverlap => 1,
+                Case::MissingHoldoutClass => 2,
+                _ => unreachable!("only challenge templates"),
+            };
+            assert!(observation.candidate_sets[index].eligible);
+            assert_eq!(
+                fixture.verified_lenses,
+                case.gold().into_iter().collect::<Vec<_>>()
+            );
         }
     }
 }

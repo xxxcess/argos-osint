@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
@@ -49,6 +50,7 @@ use recommendation::JointSample;
 
 /// Dataset reconnaissance on the same lease and bulk pool as analysis jobs.
 pub const PROFILE_OPERATION: &str = "dataset_profile";
+const MAX_EXPLORATION_LENSES: usize = 3;
 const POLICY_VERSION: &str = "dataset-profile-v2";
 const CHECKPOINT_ROWS: u64 = 1_024;
 const MAX_PROFILE_BYTES: usize = 768 * 1_024;
@@ -238,7 +240,7 @@ pub async fn recommend_product_with_policy(
         return Ok(None);
     };
     if let Some(policy) = policy {
-        if let Some((plan, _)) = recommendation::model_ranked(&profile, policy)? {
+        if let Some((plan, _)) = recommendation::model_ranked(&profile, policy, |_| true)? {
             return Ok(Some(plan));
         }
     }
@@ -269,19 +271,64 @@ pub async fn plan_exploration_with_policy(
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
+    select_exploration(profile, scope, source_title, policy, |_| true)
+}
+
+/// Choose only from distinct lenses in the previous run's pinned exploration.
+pub async fn plan_next_exploration(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    previous: &AnalysisExploration,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+        return Ok(None);
+    };
+    if profile.job_id != previous.context.profile_job_id || !previous.can_advance() {
+        return Ok(None);
+    }
+    select_exploration(
+        profile,
+        scope,
+        previous.context.source_title.clone(),
+        policy,
+        |lens| lens != previous.run.lens && previous.context.eligible_lenses.contains(&lens),
+    )
+}
+
+fn select_exploration(
+    profile: Checkpoint,
+    scope: &AnalysisScope,
+    source_title: String,
+    policy: Option<&DeepSetsPolicy>,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let mut rules = rule_exploration(&profile, scope, &eligible)?.into_iter();
     let ranked = if let Some(policy) = policy {
-        recommendation::model_ranked(&profile, policy)?
+        recommendation::model_ranked(&profile, policy, eligible)?
             .map(|(plan, lenses)| (plan, lenses, Some(policy.identity())))
     } else {
         None
     };
-    let (selected, eligible_lenses, identity) = if let Some(ranked) = ranked {
+    let (selected, ranked_lenses, identity) = if let Some(ranked) = ranked {
         ranked
-    } else if let Some((plan, lenses)) = rule_exploration(&profile, scope)? {
-        (plan, lenses, None)
+    } else if let Some(plan) = rules.next() {
+        (plan, Vec::new(), None)
     } else {
         return Ok(None);
     };
+    let mut eligible_lenses = vec![selected.config.lens];
+    for lens in ranked_lenses
+        .into_iter()
+        .chain(rules.map(|plan| plan.config.lens))
+    {
+        if !eligible_lenses.contains(&lens) {
+            eligible_lenses.push(lens);
+        }
+    }
+    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
     let mut exploration = ExplorationContext::new(
         source_title,
         profile.job_id,
@@ -299,13 +346,16 @@ pub async fn plan_exploration_with_policy(
 fn rule_exploration(
     profile: &Checkpoint,
     scope: &AnalysisScope,
-) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Vec<ProductBuildPlan>> {
     let mut plans = Vec::new();
     if let Some(recommended) = recommendation::suggest(profile)? {
-        plans.push(recommended);
+        if eligible(recommended.config.lens) {
+            plans.push(recommended);
+        }
     }
     for lens in [Lens::Sentinel, Lens::Spectrum] {
-        if plans.iter().any(|plan| plan.config.lens == lens) {
+        if !eligible(lens) || plans.iter().any(|plan| plan.config.lens == lens) {
             continue;
         }
         let config = ProductBuildConfig::new(
@@ -318,8 +368,7 @@ fn rule_exploration(
             plans.push(plan);
         }
     }
-    let eligible_lenses = plans.iter().map(|plan| plan.config.lens).collect();
-    Ok(plans.into_iter().next().map(|plan| (plan, eligible_lenses)))
+    Ok(plans)
 }
 
 /// Validate an edited configuration against the same completed profile.

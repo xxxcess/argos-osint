@@ -22,22 +22,29 @@ use super::ResolvedRequest;
 use crate::activity;
 use crate::request_context::ContextFailure;
 
+#[derive(Clone, Copy)]
+pub(super) enum ExplorationOrigin<'a> {
+    Initial(&'a AnalysisScope),
+    Next(&'a str),
+}
+
 impl LocalGateway {
     pub(super) async fn start_exploration(
         &self,
         context: &ResolvedRequest,
-        scope: AnalysisScope,
+        origin: ExplorationOrigin<'_>,
         request_id: &str,
         registration_id: &str,
     ) -> Result<AnalysisResponse, DispatchError> {
         if !context.permits(Permission::ReadWorkstationActivity) {
             return Err(ContextFailure::forbidden().into());
         }
+        let job_id = exploration_id(context, origin, request_id, registration_id)?;
         if let Some(saved) = self
             .accepted_exploration(context, request_id, registration_id)
             .await?
         {
-            return replay(saved, &scope);
+            return replay(saved, origin, &job_id);
         }
         if registration_id != context.registered()?.registration_id {
             return Err(DispatchError::new(
@@ -46,7 +53,7 @@ impl LocalGateway {
             ));
         }
         let admission = self
-            .admit_exploration(context, &scope, request_id, registration_id)
+            .admit_exploration(context, origin, &job_id, request_id)
             .await;
         // A matching request can commit during validation or while a retry
         // observes an admission error. Resolve the original committed attempt.
@@ -54,7 +61,7 @@ impl LocalGateway {
             .accepted_exploration(context, request_id, registration_id)
             .await?
         {
-            return replay(saved, &scope);
+            return replay(saved, origin, &job_id);
         }
         admission?;
         Err(crate::missing().into())
@@ -63,33 +70,50 @@ impl LocalGateway {
     async fn admit_exploration(
         &self,
         context: &ResolvedRequest,
-        scope: &AnalysisScope,
+        origin: ExplorationOrigin<'_>,
+        job_id: &str,
         request_id: &str,
-        registration_id: &str,
     ) -> Result<(), DispatchError> {
         let repo = &self.state.repo;
         let registered = context.registered()?;
         let owner = &registered.workstation_id;
-        let dataset = analysis::dataset_for_scope(repo, owner, scope)
-            .await
-            .map_err(analysis_error)?
-            .ok_or_else(crate::missing)?;
-        let key = profile_key(context, scope)?;
-        let (plan, selection) = analysis::plan_exploration_with_policy(
-            repo,
-            owner,
-            &key,
-            scope,
-            dataset.title,
-            self.analysis_policy.as_deref(),
-        )
-        .await
+        let (scope, previous) = match origin {
+            ExplorationOrigin::Initial(scope) => (scope.clone(), None),
+            ExplorationOrigin::Next(previous_job_id) => {
+                let prior = self
+                    .read_exploration_job(context, previous_job_id)
+                    .await?
+                    .ok_or_else(crate::missing)?;
+                let scope = AnalysisScope::new(
+                    prior.run.scope.dataset.clone(),
+                    prior.run.scope.revision.clone(),
+                );
+                (scope, Some(prior))
+            }
+        };
+        let key = profile_key(context, &scope)?;
+        let policy = self.analysis_policy.as_deref();
+        let (plan, selection) = if let Some(previous) = &previous {
+            analysis::plan_next_exploration(repo, owner, &key, &scope, previous, policy).await
+        } else {
+            let dataset = analysis::dataset_for_scope(repo, owner, &scope)
+                .await
+                .map_err(analysis_error)?
+                .ok_or_else(crate::missing)?;
+            analysis::plan_exploration_with_policy(repo, owner, &key, &scope, dataset.title, policy)
+                .await
+        }
         .map_err(analysis_error)?
         .ok_or_else(|| {
-            DispatchError::new(
-                StatusCode::CONFLICT,
-                "The current dataset profile has no recommended lens for exploration.",
-            )
+            let reason = match origin {
+                ExplorationOrigin::Initial(_) => {
+                    "The current dataset profile has no recommended lens for exploration."
+                }
+                ExplorationOrigin::Next(_) => {
+                    "The previous exploration has no eligible follow-up on the current profile."
+                }
+            };
+            DispatchError::new(StatusCode::CONFLICT, reason)
         })?;
         self.authorize_dataset_job(
             context,
@@ -97,28 +121,31 @@ impl LocalGateway {
             analysis::PROFILE_OPERATION,
         )
         .await?;
-        let identity = serde_json::to_vec(&(
-            "dataset-exploration-v1",
-            context.scope_id(),
-            &registered.deployment_id,
-            owner,
-            registration_id,
-            request_id,
-        ))
-        .map_err(crate::internal)?;
         let mut run = AnalysisRun::new(
-            format!("analysis-{:x}", Sha256::digest(identity)),
+            job_id.to_owned(),
             plan.config.scope.clone(),
             plan.config.lens,
             plan.config.mode,
         );
         plan_stages(&mut run, None)?;
+        // A predecessor identifies a single successor even across registrations.
+        // Once committed, another request must associate with that exact job.
+        let input_hash = if previous.is_some() {
+            job_id
+        } else {
+            &plan.plan_id
+        };
         self.enqueue_analysis(
             context,
             &run,
             request_id,
-            &plan.plan_id,
-            AnalysisAdmission::Exploration(&key, &plan, &selection),
+            input_hash,
+            AnalysisAdmission::Exploration {
+                key: &key,
+                plan: &plan,
+                context: &selection,
+                previous: previous.as_ref(),
+            },
         )
         .await
     }
@@ -203,11 +230,38 @@ impl LocalGateway {
     }
 }
 
+fn exploration_id(
+    context: &ResolvedRequest,
+    origin: ExplorationOrigin<'_>,
+    request_id: &str,
+    registration_id: &str,
+) -> Result<String, DispatchError> {
+    let registered = context.registered()?;
+    let (kind, registration, key) = match origin {
+        ExplorationOrigin::Initial(_) => ("dataset-exploration-v1", registration_id, request_id),
+        ExplorationOrigin::Next(previous) => ("dataset-exploration-next-v1", "", previous),
+    };
+    let identity = serde_json::to_vec(&(
+        kind,
+        context.scope_id(),
+        &registered.deployment_id,
+        &registered.workstation_id,
+        registration,
+        key,
+    ))
+    .map_err(crate::internal)?;
+    Ok(format!("analysis-{:x}", Sha256::digest(identity)))
+}
+
 fn replay(
     saved: AnalysisExploration,
-    scope: &AnalysisScope,
+    origin: ExplorationOrigin<'_>,
+    expected_id: &str,
 ) -> Result<AnalysisResponse, DispatchError> {
-    if saved.run.scope.dataset != scope.dataset || saved.run.scope.revision != scope.revision {
+    if saved.run.job_id != expected_id
+        || matches!(origin, ExplorationOrigin::Initial(scope)
+            if saved.run.scope.dataset != scope.dataset || saved.run.scope.revision != scope.revision)
+    {
         return Err(request_conflict());
     }
     Ok(AnalysisResponse::Exploration(Some(Box::new(saved))))

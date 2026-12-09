@@ -129,6 +129,11 @@ def read_trial(path, source, seed):
     budget = dataset["budget_per_session"] * dataset["held_out_sessions"]
     if not all(dataset["policies"][head]["budgeted_steps"] == budget for head in HEADS):
         raise ValueError("dataset heads used different held-out decision budgets")
+    challenges = dataset.get("held_out_challenges")
+    if challenges:
+        challenge_budget = dataset["budget_per_session"] * challenges["sessions"]
+        if not all(row["budgeted_steps"] == challenge_budget for row in challenges["policies"].values()):
+            raise ValueError("dataset heads used different challenge decision budgets")
     return {
         "manifest": manifest, "fits": fits, "matches": matches, "dataset": dataset,
         "bbk_budget": bbk_budget, "schedule": schedule,
@@ -180,6 +185,21 @@ def print_summary(trials):
         print(f"| {head} | {new / budgeted:.3f} | {new / actual:.3f} | {after} | {multi} | {repeats} "
               f"| {blocked} / {unsupported} | {p95} |")
 
+    challenges = [trial["dataset"].get("held_out_challenges") for trial in trials]
+    if all(challenges):
+        first = challenges[0]
+        print(f"\n### Held-out pattern challenges\n\nEach seed replayed {first['sessions']} sessions "
+              f"covering {', '.join(first['patterns'])}. A completed analysis can yield no useful finding.\n")
+        print("| Head | Verified / available | Decisions | Completed without useful finding | Unsupported |")
+        print("| --- | ---: | ---: | ---: | ---: |")
+        for head in (*HEADS, "rule"):
+            reports = challenges[:1] if head == "rule" else challenges
+            available = sum(report["available_verified_findings"] for report in reports)
+            totals = [sum(report["policies"][head][key] for report in reports) for key in (
+                "verified_findings", "actual_decisions", "completed_without_useful_findings", "unsupported_executions",
+            )]
+            print(f"| {head} | {totals[0]} / {available} | {totals[1]} | {totals[2]} | {totals[3]} |")
+
     print("\n| Seed | Dense BBK | MoE BBK | Hybrid BBK | Dense verified / slot | MoE verified / slot | Hybrid verified / slot |")
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
     for trial in trials:
@@ -205,6 +225,11 @@ def summarize(args):
               ("data_seed", "training_decisions", "optimizer_steps", "held_out_sessions", "budget_per_session"))
         for trial in trials
     ], "dataset decision budgets")
+    require_shared([
+        tuple(challenge.get(key) for key in ("patterns", "sessions", "available_verified_findings"))
+        for trial in trials
+        for challenge in [trial["dataset"].get("held_out_challenges") or {}]
+    ], "held-out challenge scopes and budgets")
     print_summary(trials)
 
 

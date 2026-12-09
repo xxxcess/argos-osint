@@ -94,17 +94,58 @@ pub async fn insert_exploration_in(
     profile_key: &str,
     plan: &ProductBuildPlan,
     context: &ExplorationContext,
+    previous: Option<&AnalysisExploration>,
 ) -> Result<(), TxError> {
     if context.profile_job_id != plan.config.profile_job_id
         || !context.eligible_lenses.contains(&run.lens)
     {
         return Err(invalid("analysis_plan_mismatch"));
     }
+    if let Some(previous) = previous {
+        confirm_exploration_predecessor(tx, owner, run, context, previous).await?;
+    }
     let encoded = serde_json::to_string(context).map_err(|_| invalid("analysis_plan_invalid"))?;
     if encoded.len() > MAX_BUILD_PLAN_BYTES {
         return Err(invalid("analysis_plan_limit"));
     }
     insert_run_with_plan(tx, owner, run, Some((profile_key, plan)), Some(encoded)).await
+}
+
+async fn confirm_exploration_predecessor(
+    tx: &Tx,
+    owner: &str,
+    run: &AnalysisRun,
+    context: &ExplorationContext,
+    previous: &AnalysisExploration,
+) -> Result<(), TxError> {
+    if !previous.can_advance()
+        || previous.context.profile_job_id != context.profile_job_id
+        || context.eligible_lenses.iter().any(|lens| {
+            *lens == previous.run.lens || !previous.context.eligible_lenses.contains(lens)
+        })
+    {
+        return Err(invalid("analysis_exploration_changed"));
+    }
+    let id = &previous.run.job_id;
+    jobs::bump(tx, "job_guard", id).await?;
+    let mut reply = query(
+        tx,
+        tx.query(
+            "SELECT VALUE true FROM ONLY $row WHERE owner=$owner AND source_hash=$source
+             AND exploration != NONE AND published=true AND $job.state='completed'
+             AND !record::exists($retired)",
+        )
+        .bind(("row", rid("analysis_run", id)))
+        .bind(("job", rid("job", id)))
+        .bind(("retired", rid("job_retirement", id)))
+        .bind(("owner", owner.to_owned()))
+        .bind(("source", source_key(&run.scope)?)),
+    )
+    .await?;
+    if take::<Option<bool>>(&mut reply, 0)? != Some(true) {
+        return Err(invalid("analysis_exploration_changed"));
+    }
+    Ok(())
 }
 
 async fn insert_run_with_plan(

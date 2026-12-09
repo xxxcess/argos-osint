@@ -6,6 +6,7 @@ use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::Verification;
 use serde_json::Number;
 
@@ -554,23 +555,7 @@ pub(super) fn target_copy(source: &Source<'_>, field: usize, target: usize) -> b
 }
 
 pub(super) fn features(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
-    let mut features = Vec::new();
-    for field in numeric_fields(source).take(pca::MAX_FIELDS) {
-        let values: Vec<_> = source
-            .rows
-            .iter()
-            .filter_map(|row| cell(row, field).and_then(numeric))
-            .collect();
-        let mean = values.iter().sum::<f64>() / values.len() as f64;
-        let variance = values
-            .iter()
-            .map(|value| (value - mean).powi(2))
-            .sum::<f64>()
-            / values.len() as f64;
-        if variance > f64::MIN_POSITIVE {
-            features.push((field, mean, variance.sqrt()));
-        }
-    }
+    let features = normalized_features(source);
     if features.is_empty() {
         return Err("Select a varying numeric field with at least two nonblank observations to preview normalized features.");
     }
@@ -614,11 +599,46 @@ pub(super) fn features(source: &Source<'_>) -> Result<Vec<Finding>, &'static str
     finding.evidence = evidence;
     finding.limitations.push("This preview uses the source window. A predictive model must fit scaling on its training partition.".to_owned());
     let mut findings = vec![finding];
-    let fields: Vec<_> = features.iter().map(|&(field, _, _)| field).collect();
-    if let Some(pca) = pca::first_component(source, &fields) {
-        findings.push(pca);
+    let mut projection =
+        pca::Projection::new(source.scope, source.dataset, source.fields.iter().copied());
+    for row in source.rows {
+        projection.observe(row);
     }
+    findings.extend(projection.finding(
+        source.dataset,
+        source.rows.len() as u64,
+        source.total_rows,
+    ));
     Ok(findings)
+}
+
+pub(super) fn legacy_projection(source: &Source<'_>) -> Option<Finding> {
+    let fields: Vec<_> = normalized_features(source)
+        .into_iter()
+        .map(|(field, _, _)| field)
+        .collect();
+    pca::legacy_first_component(source, &fields).map(|finding| finding.with_stage(Stage::Analyze))
+}
+
+fn normalized_features(source: &Source<'_>) -> Vec<(usize, f64, f64)> {
+    let mut features = Vec::new();
+    for field in numeric_fields(source).take(pca::MAX_FIELDS) {
+        let values: Vec<_> = source
+            .rows
+            .iter()
+            .filter_map(|row| cell(row, field).and_then(numeric))
+            .collect();
+        let mean = values.iter().sum::<f64>() / values.len() as f64;
+        let variance = values
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / values.len() as f64;
+        if variance > f64::MIN_POSITIVE {
+            features.push((field, mean, variance.sqrt()));
+        }
+    }
+    features
 }
 
 fn numeric_fields<'a>(source: &'a Source<'_>) -> impl Iterator<Item = usize> + 'a {

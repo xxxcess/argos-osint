@@ -3,10 +3,12 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Result;
 use argos_osint_core::analysis as engine;
+use argos_osint_core::embed;
 use argos_osint_core::events::Severity;
 use argos_osint_core::osint::manual::DurableToolOutcome;
 use argos_osint_core::storage::analysis;
@@ -26,6 +28,7 @@ use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 
 const REVISION_UNAVAILABLE: &str = "Select the current dataset revision and start a new run.";
+const TEXT_REVIEW_BUDGET: Duration = Duration::from_millis(500);
 
 struct SourceWindow {
     dataset: DatasetRef,
@@ -146,13 +149,16 @@ async fn read_window(
 async fn read_full(
     repo: &Repository,
     owner: &str,
-    scope: &AnalysisScope,
+    run: &AnalysisRun,
     dataset: DatasetRef,
     cancel: &Arc<AtomicBool>,
     grant: Option<&Arc<Grant>>,
 ) -> Result<Option<ComputeSource>> {
     let mut total_rows = dataset.row_count;
-    let mut source = Box::new(engine::FullSource::new(scope, dataset).map_err(anyhow::Error::msg)?);
+    let mut source = Box::new(
+        engine::FullSource::new_for_lens(&run.scope, dataset, run.lens)
+            .map_err(anyhow::Error::msg)?,
+    );
     let mut cursor = None;
     loop {
         if cancel.load(Ordering::Acquire) {
@@ -161,7 +167,7 @@ async fn read_full(
         let page = analysis::rows(
             repo,
             owner,
-            scope,
+            &run.scope,
             cursor.as_deref(),
             analysis::MAX_ANALYSIS_PAGE_ROWS,
         )
@@ -234,11 +240,11 @@ async fn read_source(
             .row_count
             .is_some_and(|total| total > engine::MAX_ANALYSIS_ROWS as u64)
     {
-        return read_full(repo, owner, &run.scope, dataset, cancel, grant).await;
+        return read_full(repo, owner, run, dataset, cancel, grant).await;
     }
     match read_window(repo, owner, &run.scope, dataset, cancel, grant).await? {
         Some(window) if can_scan && window.limit.is_some() => {
-            read_full(repo, owner, &run.scope, window.dataset, cancel, grant).await
+            read_full(repo, owner, run, window.dataset, cancel, grant).await
         }
         Some(window) => Ok(Some(ComputeSource::Window(window))),
         None => Ok(None),
@@ -408,6 +414,27 @@ pub(super) async fn execute(
                             &upstream,
                         )
                     };
+                    if !full
+                        && stage == Stage::Publish
+                        && lens == Lens::EntityLinkReview
+                        && output.receipt.status == StageStatus::Complete
+                        && !phase_cancel.load(Ordering::Acquire)
+                    {
+                        let review_started = Instant::now();
+                        output.findings.extend(engine::text_review::suggest(
+                            &scope,
+                            &input.dataset,
+                            &input.rows,
+                            |texts| {
+                                embed::embed_ready_batch(texts, || {
+                                    cpu.checkpoint(&phase_cancel, millicores);
+                                    review_started.elapsed() < TEXT_REVIEW_BUDGET
+                                        && !phase_cancel.load(Ordering::Acquire)
+                                })
+                                .filter(|_| review_started.elapsed() < TEXT_REVIEW_BUDGET)
+                            },
+                        ));
+                    }
                     if let Some(limit) = input.limit {
                         let detail = output.receipt.detail.get_or_insert_with(String::new);
                         if !detail.is_empty() {

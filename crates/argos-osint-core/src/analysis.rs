@@ -36,6 +36,8 @@ mod stream;
 #[cfg(test)]
 #[path = "analysis/tests.rs"]
 mod tests;
+#[path = "analysis/text_review.rs"]
+pub mod text_review;
 
 pub(crate) use history::date_time;
 pub use stream::FullSource;
@@ -414,7 +416,7 @@ fn verify(
     if lens.is_combined() && !upstream_findings.iter().any(is_analysis_candidate) {
         return Err("The selected fields could not produce the requested dataset product.");
     }
-    let recomputed: Vec<Finding> = [
+    let mut recomputed: Vec<Finding> = [
         Stage::Ingest,
         Stage::Extract,
         Stage::Vet,
@@ -425,6 +427,13 @@ fn verify(
     .filter_map(|stage| compute(stage, lens, source).ok())
     .flatten()
     .collect();
+    if lens == Lens::Spectrum
+        && candidates
+            .iter()
+            .any(|finding| finding.method == pca::LEGACY_METHOD)
+    {
+        recomputed.extend(profile::legacy_projection(source));
+    }
     let authorized_ids: BTreeSet<&str> = source.rows.iter().map(|row| row.id.as_str()).collect();
     if candidates.iter().any(|candidate| {
         !recomputed

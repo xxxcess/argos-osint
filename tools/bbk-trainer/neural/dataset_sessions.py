@@ -27,6 +27,7 @@ STOP, ADVANCE = 0, 4
 ACTION_COUNT = ADVANCE + 1
 BUDGET = 6
 SCOPE_COUNT = 3
+CHALLENGE_VARIANTS = ("composition-shift", "disjoint-overlap", "missing-holdout-class")
 OUTCOMES = ("stop", "advance", "verified", "duplicate", "unsupported", "empty")
 EVENT_WIDTH = ACTION_COUNT + len(OUTCOMES)
 DATA_SEED = 42031
@@ -118,6 +119,24 @@ def assemble(cases):
         first = rng.choice(useful)
         sessions.append((first, rng.choice(useful), first))
     return sessions, frozenset(sources)
+
+
+def challenge_sessions(cases):
+    by_source = defaultdict(dict)
+    for case in cases:
+        variant = case["variant"]
+        if variant in CHALLENGE_VARIANTS:
+            seed = int(case["fixture_id"].removeprefix(variant + "-"))
+            by_source[seed][variant] = load_scope(case)
+    sessions = []
+    for seed, scopes in sorted(by_source.items()):
+        if set(scopes) != set(CHALLENGE_VARIANTS):
+            raise ValueError("each challenge source requires the same three pattern scopes")
+        episode = [scopes[variant] for variant in CHALLENGE_VARIANTS]
+        # Test each position equally without sharing a fixture identifier with the policy.
+        start = seed % len(episode)
+        sessions.append(tuple(episode[start:] + episode[:start]))
+    return sessions
 
 
 def seen_findings(events):
@@ -386,7 +405,11 @@ def main():
     configure_torch()
     cases = load_cases(args.fixtures)
     train_sessions, train_sources = assemble(cases["train"])
-    test_sessions, test_sources = assemble(cases["held_out"])
+    if any(case["variant"] in CHALLENGE_VARIANTS for case in cases["train"]):
+        raise ValueError("challenge templates must appear only in the held-out split")
+    test_sessions, test_sources = assemble([
+        case for case in cases["held_out"] if case["variant"] not in CHALLENGE_VARIANTS
+    ])
     if train_sources & test_sources:
         raise ValueError("dataset source seeds overlap between splits")
     inputs, labels = training_examples(train_sessions, DATA_SEED)
@@ -395,6 +418,17 @@ def main():
     policies = {kind: {**evaluate(test_sessions, model), "p95_cpu_ms": timings[kind]}
                 for kind, model in models.items()}
     policies["rule"] = evaluate(test_sessions)
+    challenges = challenge_sessions(cases["held_out"])
+    challenge_report = None
+    if challenges:
+        challenge_report = {
+            "patterns": CHALLENGE_VARIANTS,
+            "sessions": len(challenges),
+            "available_verified_findings": sum(oracle(session)(State())[0] for session in challenges),
+            "policies": {"rule": evaluate(challenges), **{
+                kind: evaluate(challenges, model) for kind, model in models.items()
+            }},
+        }
     report = {
         "fixtures_sha256": hashlib.sha256(args.fixtures.read_bytes()).hexdigest(),
         "checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
@@ -411,6 +445,7 @@ def main():
         "timed_decisions_per_head": TIMED_STATES,
         "available_verified_findings": sum(oracle(session)(State())[0] for session in test_sessions),
         "policies": policies,
+        "held_out_challenges": challenge_report,
         "limitations": [
             "Sessions assemble synthetic scopes from shared fixture templates with disjoint source seeds.",
             "The offline teacher uses private receipt outcomes for labels only.",

@@ -36,6 +36,11 @@ LEARNING_RATE = 0.0001
 CLIP = 0.2
 ENTROPY_WEIGHT = 0.01
 BEHAVIOR_TOLERANCE = 1e-4
+MODE_SUITES = {
+    "classic-control": ("classic", "control"),
+    "classic-discovery": ("classic", "discovery"),
+    "all": ("classic", "control", "discovery"),
+}
 
 
 @dataclass
@@ -69,7 +74,8 @@ def center_returns(outcomes):
     return advantages, summary
 
 
-def load_rollouts(path, pairs):
+def load_rollouts(path, pairs, mode_suite="classic-control"):
+    modes = MODE_SUITES[mode_suite]
     sequences, outcomes, identities = defaultdict(list), {}, {}
     frames, labels, old_logp, games = [], [], [], []
     with path.open(encoding="utf-8") as source:
@@ -80,7 +86,7 @@ def load_rollouts(path, pairs):
                 raise ValueError("rollout games must be contiguous and end with one outcome")
             if row["event"] == "outcome":
                 group = row["mode"], row["neural_seat"]
-                mode = ("classic", "control")[(game // 2) % 2]
+                mode = modes[(game // 2) % len(modes)]
                 seat = ("P1", "P2")[game % 2]
                 if group != identities.get(game) or group != (mode, seat) or row["result"] not in RETURNS:
                     raise ValueError("rollout outcome does not match the observed game, mode, and seat")
@@ -176,11 +182,12 @@ def train_epoch(policy, rollouts, groups, optimizer):
     return {"optimizer_steps": steps, **{name: value / decisions for name, value in totals.items()}}
 
 
-def collect_rollouts(trainer, seed, pairs, checkpoint, output):
+def collect_rollouts(trainer, seed, pairs, checkpoint, output, mode_suite):
     worker = Path(__file__).resolve().with_name("runner.py")
     with output.open("w", encoding="utf-8") as stream:
         subprocess.run(
             [str(trainer), "rollout-neural", "--pairs", str(pairs), "--seed", str(seed),
+             "--mode-suite", mode_suite,
              "--variant", VARIANT, "--python", sys.executable, "--worker", str(worker),
              "--checkpoint", str(checkpoint)],
             stdout=stream,
@@ -204,8 +211,8 @@ def run(args):
             seed = (args.seed + round_number) % (1 << 64)
             print(f"BBK outcome round {round_number + 1}/{args.rounds}, rollout seed {seed}", file=sys.stderr)
             save_checkpoint(policy, behavior_checkpoint, VARIANT)
-            collect_rollouts(args.trainer, seed, args.pairs, behavior_checkpoint, log)
-            rollouts = load_rollouts(log, args.pairs)
+            collect_rollouts(args.trainer, seed, args.pairs, behavior_checkpoint, log, args.mode_suite)
+            rollouts = load_rollouts(log, args.pairs, args.mode_suite)
             replay_error = verify_behavior(policy, rollouts, batches(rollouts.sequences, rng))
             epochs = [
                 train_epoch(policy, rollouts, batches(rollouts.sequences, rng), optimizer)
@@ -228,6 +235,7 @@ def run(args):
     print(json.dumps({
         "variant": VARIANT,
         "seed": args.seed,
+        "mode_suite": args.mode_suite,
         "rollout_pairs": args.pairs,
         "rollout_temperature": ROLLOUT_TEMPERATURE,
         "epochs_per_round": EPOCHS,
@@ -249,6 +257,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 17), metavar="[1..16]")
     parser.add_argument("--pairs", type=int, default=48, choices=range(1, 257), metavar="[1..256]")
     parser.add_argument("--seed", type=int, default=17319)
+    parser.add_argument("--mode-suite", choices=MODE_SUITES, default="classic-control")
     args = parser.parse_args()
 
     configure_torch()

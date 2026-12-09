@@ -971,6 +971,7 @@ fn mode_objective(mode: GameMode) -> &'static str {
     match mode {
         GameMode::Classic => "Defeat the opposing team.",
         GameMode::Control => "Hold the center zone uncontested to score.",
+        GameMode::Discovery => "Reveal unique traversable cells to score.",
     }
 }
 

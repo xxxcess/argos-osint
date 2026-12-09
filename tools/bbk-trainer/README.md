@@ -94,3 +94,18 @@ The unequal diagnostic added 1,728 matches per ruleset over 108 smaller-versus-l
 ## GitHub Actions
 
 The **BBK observation simulation** workflow tests the standalone simulator and produces exact-head transition, simulation and encoder-profiling artifacts.
+
+### Training mode comparison
+
+The [BBK training mode comparison](../../.github/workflows/bbk-curriculum.yml)
+fits Classic + Control, Classic + Discovery and all three objectives with the
+same architecture, seeds, total games and epochs. All checkpoints face the
+planner on the same held-out starts in all three modes. Discovery uses the
+historical unique-traversable-cell scoring at turn 60 and is available in the
+offline trainer.
+
+The dataset comparison fits equal-capacity adapters to frozen BBK graph and
+temporal encoders from each checkpoint. It also tests a frozen random encoder,
+Deep Sets and the dataset rules baseline. The fixtures score the first lens
+using real verification receipts on held-out synthetic cases. They do not
+measure sequential evidence acquisition.

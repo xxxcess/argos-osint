@@ -1,18 +1,33 @@
 import random
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
 from dataset_benchmark import (
+    CANDIDATE_NODES,
+    HISTORY_STEPS,
+    Inputs,
+    LENSES,
+    LensPolicy,
+    NODE_INPUTS,
     PRODUCTS,
+    SERIES_SIGNALS,
     SetLensPolicy,
+    assess,
     choices_for,
+    fit,
     layer_weights,
+    named_donors,
+    paired_comparisons,
     reference_choice,
     reference_logits,
     shuffled_sets,
     stack_set_inputs,
 )
+from features import Relation
+from runner import Policy
 
 
 def observed_sets():
@@ -29,6 +44,10 @@ def observed_sets():
 
 
 class DatasetBenchmarkTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        torch.set_num_threads(1)
+
     @torch.inference_mode()
     def test_torch_and_scalar_logits_agree_after_permuting_fields_and_pairs(self):
         torch.manual_seed(137)
@@ -51,6 +70,59 @@ class DatasetBenchmarkTests(unittest.TestCase):
         self.assertEqual(reference_choice([0.4, 10.0, 0.2, 0.8], entries), "model_readiness")
         self.assertEqual(reference_choice([0.4, 10.0, 0.4, 0.4], entries), "abstain")
         self.assertEqual(reference_choice([0.4, 10.0, 0.8, 0.8], entries), "entity_link_review")
+
+    def test_named_donors_preserve_paths_and_reject_reserved_or_repeated_names(self):
+        self.assertEqual(named_donors(["classic-control=ci=fixtures/control.pt"]), {
+            "classic-control": Path("ci=fixtures/control.pt"),
+        })
+        for specs in (["random_frozen=weights.pt"], ["same=a.pt", "same=b.pt"], ["No=weights.pt"], ["no="]):
+            with self.assertRaises(ValueError):
+                named_donors(specs)
+
+    def test_frozen_donor_and_random_backbone_train_adapters_without_changing_backbone(self):
+        torch.manual_seed(137)
+        inputs = Inputs(
+            torch.randn(2, CANDIDATE_NODES, NODE_INPUTS),
+            torch.eye(CANDIDATE_NODES).expand(2, len(Relation) - 1, -1, -1),
+            torch.randn(2, HISTORY_STEPS, SERIES_SIGNALS),
+            torch.tensor([HISTORY_STEPS, HISTORY_STEPS - 1]),
+        )
+        labels = torch.eye(len(LENSES), dtype=torch.bool)[:2]
+        donor = Policy("cnn-gnn-gru-tcn")
+        torch.manual_seed(42)
+        random_init = LensPolicy()
+        with patch("dataset_benchmark.EPOCHS", 1):
+            adapted_donor = fit(inputs, labels, 42, donor, frozen_backbone=True)
+            adapted_random = fit(inputs, labels, 42, frozen_backbone=True)
+        for model, source in ((adapted_donor, donor), (adapted_random, random_init)):
+            for name in ("graph", "temporal"):
+                backbone = getattr(model, name)
+                self.assertTrue(all(not parameter.requires_grad for parameter in backbone.parameters()))
+                initial = getattr(source, name).state_dict()
+                for key, value in backbone.state_dict().items():
+                    torch.testing.assert_close(value, initial[key], atol=0, rtol=0)
+            self.assertTrue(model.scorer[0].weight.requires_grad)
+            self.assertFalse(torch.equal(model.scorer[0].weight, random_init.scorer[0].weight))
+
+    def test_paired_counts_compare_identical_fixtures_including_abstentions(self):
+        linked, changes = "entity_link_review", "change_investigation"
+        cases = [
+            {"fixture_id": "one", "family": "links", "expected_lenses": [linked], "verified_lenses": [linked]},
+            {"fixture_id": "two", "family": "links", "expected_lenses": [], "verified_lenses": []},
+            {"fixture_id": "three", "family": "change", "expected_lenses": [changes], "verified_lenses": [changes]},
+            {"fixture_id": "four", "family": "change", "expected_lenses": [changes], "verified_lenses": [changes]},
+        ]
+        assessed = assess(cases, {
+            "left": [linked, "abstain", "abstain", changes],
+            "right": ["abstain", linked, changes, changes],
+        })
+        comparison, = paired_comparisons(assessed["cases"], ["left", "right"])
+        self.assertEqual(comparison["overall"]["useful_verified"], {
+            "both": 1, "left_only": 1, "right_only": 1, "neither": 1, "left_minus_right": 0,
+        })
+        self.assertEqual(comparison["overall"]["matches_gold"]["left_minus_right"], 1)
+        self.assertEqual(comparison["by_task"]["links"]["unsupported_recommendation"]["right_only"], 1)
+        self.assertEqual(comparison["by_task"]["change"]["useful_verified"]["right_only"], 1)
 
 
 if __name__ == "__main__":

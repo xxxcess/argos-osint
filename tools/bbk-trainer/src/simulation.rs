@@ -44,6 +44,24 @@ pub(crate) enum Split {
     HeldOut,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub(crate) enum ModeSuite {
+    #[default]
+    ClassicControl,
+    ClassicDiscovery,
+    All,
+}
+
+impl ModeSuite {
+    fn modes(self) -> &'static [GameMode] {
+        match self {
+            Self::ClassicControl => &GameMode::ALL,
+            Self::ClassicDiscovery => &[GameMode::Classic, GameMode::Discovery],
+            Self::All => &[GameMode::Classic, GameMode::Control, GameMode::Discovery],
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq, Serialize)]
 struct ModeResults {
     mode: GameMode,
@@ -137,6 +155,9 @@ struct MatchRecord {
     gnn_seat: Team,
     result: MatchResult,
     completed_turns: u32,
+    /// Exact Discovery coverage, indexed by team as [P1, P2].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective_scores: Option<[u16; 2]>,
 }
 
 #[derive(Serialize)]
@@ -204,7 +225,7 @@ pub(crate) struct NeuralBenchmarkReport {
 #[derive(Serialize)]
 struct PairedResults {
     held_out_pairs: u32,
-    by_mode: [MatchTotals; GameMode::ALL.len()],
+    by_mode: Vec<MatchTotals>,
     matches: Vec<MatchRecord>,
 }
 
@@ -225,7 +246,7 @@ pub(crate) fn simulate(
     };
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
-        let (config, state) = match_start(game, seed, split, &pairs);
+        let (config, state) = match_start(game, seed, split, &pairs, ModeSuite::ClassicControl);
         let played = play(game, config, state, &mut transitions, |_, _, _| Ok(0))?;
         report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
@@ -240,17 +261,23 @@ pub(crate) fn benchmark_policy(
     let encoder_seed = seed ^ 0x6a09_e667_f3bc_c909;
     let mut policy = Policy::new(encoder_seed);
     let mut training_decisions = 0;
-    planner_games(training_games, seed, |_, observation, candidates, _| {
-        if candidates.len() > 1 {
-            policy.learn(observation, candidates, 0)?;
-            training_decisions += 1;
-        }
-        Ok(())
-    })?;
+    planner_games(
+        training_games,
+        seed,
+        ModeSuite::ClassicControl,
+        |_, observation, candidates, _| {
+            if candidates.len() > 1 {
+                policy.learn(observation, candidates, 0)?;
+                training_decisions += 1;
+            }
+            Ok(())
+        },
+    )?;
     let results = paired_games(
         held_out_pairs,
         seed,
         Split::HeldOut,
+        ModeSuite::ClassicControl,
         None,
         |_, observation, candidates, _, _| policy.choose(observation, candidates),
     )?;
@@ -265,10 +292,20 @@ pub(crate) fn benchmark_policy(
     })
 }
 
-pub(crate) fn write_neural_training(games: u32, seed: u64, output: &mut dyn Write) -> Result<()> {
-    planner_games(games, seed, |game, observation, candidates, forced| {
-        neural_benchmark::write_training(output, game, observation, candidates, forced)
-    })?;
+pub(crate) fn write_neural_training(
+    games: u32,
+    seed: u64,
+    mode_suite: ModeSuite,
+    output: &mut dyn Write,
+) -> Result<()> {
+    planner_games(
+        games,
+        seed,
+        mode_suite,
+        |game, observation, candidates, forced| {
+            neural_benchmark::write_training(output, game, observation, candidates, forced)
+        },
+    )?;
     output.flush()?;
     Ok(())
 }
@@ -276,6 +313,7 @@ pub(crate) fn write_neural_training(games: u32, seed: u64, output: &mut dyn Writ
 pub(crate) fn benchmark_neural(
     held_out_pairs: u32,
     seed: u64,
+    mode_suite: ModeSuite,
     variant: Variant,
     mut worker: Worker,
 ) -> Result<NeuralBenchmarkReport> {
@@ -283,6 +321,7 @@ pub(crate) fn benchmark_neural(
         held_out_pairs,
         seed,
         Split::HeldOut,
+        mode_suite,
         None,
         |game, observation, candidates, forced, _| {
             worker.choose(game, observation, candidates, forced, None)
@@ -302,6 +341,7 @@ pub(crate) fn benchmark_neural(
 pub(crate) fn write_neural_rollout(
     pairs: u32,
     seed: u64,
+    mode_suite: ModeSuite,
     mut worker: Worker,
     output: &mut dyn Write,
 ) -> Result<()> {
@@ -309,6 +349,7 @@ pub(crate) fn write_neural_rollout(
         pairs,
         seed,
         Split::Train,
+        mode_suite,
         Some(&mut *output),
         |game, observation, candidates, forced, rollout| {
             worker.choose(game, observation, candidates, forced, rollout)
@@ -322,12 +363,13 @@ pub(crate) fn write_neural_rollout(
 fn planner_games(
     training_games: u32,
     seed: u64,
+    mode_suite: ModeSuite,
     mut observe: impl FnMut(u32, &UnitObservation, &[PrimitiveCandidate], bool) -> Result<()>,
 ) -> Result<()> {
     let training_pools =
         [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::Train));
     for game in 0..training_games {
-        let (config, start) = match_start(game, seed, Split::Train, &training_pools);
+        let (config, start) = match_start(game, seed, Split::Train, &training_pools, mode_suite);
         play(
             game,
             config,
@@ -346,6 +388,7 @@ fn paired_games(
     pairs: u32,
     seed: u64,
     split: Split,
+    mode_suite: ModeSuite,
     mut rollout: Option<&mut dyn Write>,
     mut choose: impl FnMut(
         u32,
@@ -355,14 +398,15 @@ fn paired_games(
         Option<&mut dyn Write>,
     ) -> Result<usize>,
 ) -> Result<PairedResults> {
+    let modes = mode_suite.modes();
     let mut report = PairedResults {
         held_out_pairs: pairs,
-        by_mode: GameMode::ALL.map(MatchTotals::new),
+        by_mode: modes.iter().copied().map(MatchTotals::new).collect(),
         matches: Vec::with_capacity(2 * pairs as usize),
     };
     let pools = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for pair in 0..pairs {
-        let (config, start) = match_start(pair, seed, split, &pools);
+        let (config, start) = match_start(pair, seed, split, &pools, mode_suite);
         for gnn_seat in Team::BOTH {
             let game_index = 2 * pair + gnn_seat.index() as u32;
             let game = play(
@@ -399,7 +443,7 @@ fn paired_games(
                     },
                 )?;
             }
-            report.by_mode[pair as usize % GameMode::ALL.len()].record(&result);
+            report.by_mode[pair as usize % modes.len()].record(&result);
             report.matches.push(MatchRecord {
                 pair,
                 mode: config.mode,
@@ -407,6 +451,7 @@ fn paired_games(
                 gnn_seat,
                 result,
                 completed_turns: game.completed_turns,
+                objective_scores: (config.mode == GameMode::Discovery).then_some(game.scores),
             });
         }
     }
@@ -418,15 +463,25 @@ fn match_start(
     seed: u64,
     split: Split,
     pairs: &[Vec<Pair>; 2],
+    mode_suite: ModeSuite,
 ) -> (SimulationConfig, GameState) {
-    let mode_index = game as usize % GameMode::ALL.len();
-    let round = game as usize / GameMode::ALL.len();
+    let modes = mode_suite.modes();
+    let mode_index = game as usize % modes.len();
+    let round = game as usize / modes.len();
     let sweep = round / START_PHASES;
     let config = SimulationConfig {
-        mode: GameMode::ALL[mode_index],
+        mode: modes[mode_index],
         initial_hour: (round % START_PHASES * 2) as u8,
     };
-    let game_seed = matches::game_seed(seed, u64::from(game), split == Split::HeldOut);
+    // Preserve existing two-mode starts. Both scoring modes share a scenario so
+    // a change of objective does not also change terrain, roster, or initiative.
+    let slot = if config.mode == GameMode::Classic {
+        0
+    } else {
+        1
+    };
+    let scenario = 2 * round as u64 + slot;
+    let game_seed = matches::game_seed(seed, scenario, split == Split::HeldOut);
     let mut random = matches::Random(game_seed);
     // Rotate matchup pools and seat order for each mode across clock-phase sweeps.
     let pool = &pairs[(round + sweep) % pairs.len()];
@@ -589,7 +644,7 @@ mod tests {
         let mut training = Vec::new();
         let games = GameMode::ALL.len() as u32;
         simulate(games, 42, Split::Train, Some(&mut transitions)).unwrap();
-        write_neural_training(games, 42, &mut training).unwrap();
+        write_neural_training(games, 42, ModeSuite::ClassicControl, &mut training).unwrap();
 
         let rows = |bytes: Vec<u8>| {
             bytes
@@ -642,6 +697,7 @@ mod tests {
             2,
             17319,
             Split::Train,
+            ModeSuite::ClassicControl,
             Some(&mut output),
             |game, observation, _, _, writer| {
                 neural_benchmark::write_message(
@@ -680,5 +736,50 @@ mod tests {
         }
         assert_eq!(games, 4);
         assert_eq!(decisions, 0);
+    }
+
+    #[test]
+    fn classic_starts_are_identical_across_mode_suites() {
+        for split in [Split::Train, Split::HeldOut] {
+            let pools = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
+            for round in 0..2 * START_PHASES as u32 {
+                let classic_control =
+                    match_start(2 * round, 42, split, &pools, ModeSuite::ClassicControl);
+                let classic_discovery =
+                    match_start(2 * round, 42, split, &pools, ModeSuite::ClassicDiscovery);
+                let all = match_start(3 * round, 42, split, &pools, ModeSuite::All);
+                assert_eq!(classic_control, classic_discovery);
+                assert_eq!(classic_control, all);
+            }
+        }
+    }
+
+    #[test]
+    fn all_modes_have_swapped_seats_and_discovery_scores() {
+        let results = paired_games(
+            3,
+            42,
+            Split::HeldOut,
+            ModeSuite::All,
+            None,
+            |_, _, _, _, _| Ok(0),
+        )
+        .unwrap();
+        assert_eq!(
+            results
+                .by_mode
+                .iter()
+                .map(|mode| mode.mode)
+                .collect::<Vec<_>>(),
+            [GameMode::Classic, GameMode::Control, GameMode::Discovery],
+        );
+        assert_eq!(results.matches.len(), 6);
+        for (pair, games) in results.matches.chunks_exact(2).enumerate() {
+            let mode = ModeSuite::All.modes()[pair];
+            assert_eq!([games[0].gnn_seat, games[1].gnn_seat], Team::BOTH);
+            assert!(games.iter().all(|game| game.pair == pair as u32
+                && game.mode == mode
+                && game.objective_scores.is_some() == (mode == GameMode::Discovery)));
+        }
     }
 }

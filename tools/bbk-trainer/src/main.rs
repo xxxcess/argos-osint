@@ -102,6 +102,8 @@ enum Command {
         games: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+        mode_suite: simulation::ModeSuite,
     },
     /// Compare one trained neural variant with the planner using held-out games.
     BenchmarkNeural {
@@ -109,6 +111,8 @@ enum Command {
         pairs: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
+        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+        mode_suite: simulation::ModeSuite,
         #[command(flatten)]
         worker: NeuralWorkerArgs,
     },
@@ -118,6 +122,8 @@ enum Command {
         pairs: u32,
         #[arg(long, default_value_t = 17319)]
         seed: u64,
+        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+        mode_suite: simulation::ModeSuite,
         #[command(flatten)]
         worker: NeuralWorkerArgs,
     },
@@ -165,27 +171,44 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Command::NeuralTraining { games, seed } => {
+        Command::NeuralTraining {
+            games,
+            seed,
+            mode_suite,
+        } => {
             let mut output = BufWriter::new(io::stdout().lock());
-            simulation::write_neural_training(games, seed, &mut output)
+            simulation::write_neural_training(games, seed, mode_suite, &mut output)
         }
         Command::BenchmarkNeural {
             pairs,
             seed,
+            mode_suite,
             worker,
         } => {
-            let report =
-                simulation::benchmark_neural(pairs, seed, worker.variant, worker.spawn(None)?)?;
+            let report = simulation::benchmark_neural(
+                pairs,
+                seed,
+                mode_suite,
+                worker.variant,
+                worker.spawn(None)?,
+            )?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::RolloutNeural {
             pairs,
             seed,
+            mode_suite,
             worker,
         } => {
             let mut output = BufWriter::new(io::stdout().lock());
-            simulation::write_neural_rollout(pairs, seed, worker.spawn(Some(seed))?, &mut output)
+            simulation::write_neural_rollout(
+                pairs,
+                seed,
+                mode_suite,
+                worker.spawn(Some(seed))?,
+                &mut output,
+            )
         }
         Command::DatasetFixtures => dataset_fixture::write_fixtures(),
         Command::ValidateDatasetPolicy { input } => {

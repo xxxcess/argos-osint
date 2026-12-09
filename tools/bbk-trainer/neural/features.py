@@ -56,7 +56,7 @@ class Features:
     ap_cost: int = 0
     route_steps: int | None = None
     route_gain: int = 0
-    control: bool = False
+    objective_mode: int = 0
     hour: int = 0
     sight_radius: int = 0
     score_delta: int = 0
@@ -85,11 +85,11 @@ class Features:
             self.route_steps is not None,
             math.log1p(self.route_steps or 0) / math.log1p(BOARD_AREA),
             max(-4, min(4, self.route_gain)) / 4,
-            self.control,
+            self.objective_mode,
             math.sin(phase),
             math.cos(phase),
             self.sight_radius / BOARD_SIZE,
-            self.score_delta / 20,
+            self.score_delta / (BOARD_AREA if self.objective_mode == -1 else 20),
         ]
 
 
@@ -168,9 +168,10 @@ def build_frame(decision):
     visible = [unit for unit in view["units"] if unit["id"] != actor["id"] and unit["alive"]]
     seen = {unit["id"] for unit in visible} | {actor["id"]}
     contacts = [unit for unit in board["last_seen"] if unit["unit"] not in seen]
-    control = board["mode"] == "control"
+    # Preserve the Classic and Control values used by existing checkpoints.
+    objective_mode = {"classic": 0, "control": 1, "discovery": -1}[board["mode"]]
     objective_cell = min(
-        map(tuple, board["control_zone"]) if control else (),
+        map(tuple, board["control_zone"]) if objective_mode == 1 else (),
         key=lambda cell: (distance(origin, cell), cell),
         default=origin,
     )
@@ -181,7 +182,7 @@ def build_frame(decision):
         Features(
             objective_cell,
             NodeKind.OBJECTIVE,
-            control=control,
+            objective_mode=objective_mode,
             hour=board["hour"],
             score_delta=scores[team_index] - scores[1 - team_index],
             sight_radius=board["sight_radius"],

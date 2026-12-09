@@ -73,6 +73,24 @@ class OutcomeTest(unittest.TestCase):
         self.assertLess(logits.grad[0, 0].item(), 0)
         self.assertGreater(logits.grad[1, 0].item(), 0)
 
+    def test_discovery_rollout_validates_against_its_selected_suite(self):
+        rows = []
+        for game in range(4):
+            seat = ("P1", "P2")[game % 2]
+            mode = ("classic", "discovery")[game // 2]
+            event = decision(3, game=game, observer=f"{seat}-K1")
+            event["observation"]["unit"]["team"] = seat
+            event["observation"]["board"].update(mode=mode, control_zone=[])
+            rows.append({**event, "selected": 0, "log_probability": -0.5})
+            rows.append(dict(event="outcome", game=game, mode=mode, neural_seat=seat, result="draw"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rollout.jsonl"
+            path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+            rollout = load_rollouts(path, pairs=2, mode_suite="classic-discovery")
+            self.assertEqual({row["mode"] for row in rollout.outcomes}, {"classic", "discovery"})
+            with self.assertRaisesRegex(ValueError, "rollout outcome does not match"):
+                load_rollouts(path, pairs=2)
+
     def test_clipping_bounds_improvements_in_both_directions(self):
         gap = math.log(3) * ROLLOUT_TEMPERATURE
         logits = torch.tensor([[gap, 0], [-gap, 0]])

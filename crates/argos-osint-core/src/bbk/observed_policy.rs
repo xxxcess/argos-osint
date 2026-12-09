@@ -280,7 +280,7 @@ fn movement_goals(
             observation.board.control_zone.clone(),
             "Move toward the control zone",
         )
-    } else if !enemies.is_empty() {
+    } else if observation.board.mode != GameMode::Discovery && !enemies.is_empty() {
         (
             enemies.iter().map(|enemy| enemy.cell).collect(),
             "Approach an observed opponent",

@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import random
+import re
+from itertools import combinations
 from pathlib import Path
 from typing import NamedTuple
 
@@ -282,13 +284,17 @@ def rule(observation, available=PRODUCTS):
     return "abstain"
 
 
-def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy):
+def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy, frozen_backbone=False):
     torch.manual_seed(seed)
     model = architecture()
     if donor is not None:
         model.graph.load_state_dict(donor.graph.state_dict())
         model.temporal.load_state_dict(donor.temporal.state_dict())
-    optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
+    if frozen_backbone:
+        model.graph.requires_grad_(False)
+        model.temporal.requires_grad_(False)
+    trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=LEARNING_RATE)
     schedule = torch.Generator().manual_seed(seed)
     for _ in range(EPOCHS):
         for indices in torch.randperm(labels.size(0), generator=schedule).split(BATCH_SIZE):
@@ -301,7 +307,7 @@ def fit(inputs, labels, seed, donor=None, *, architecture=LensPolicy):
                 raise ValueError("lens training produced a non-finite loss")
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+            nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
             optimizer.step()
     return model.eval()
 
@@ -448,7 +454,7 @@ def summarize(records, policy):
         "recommendations": recommendations,
         "matching_first_choices": sum(row["matches_gold"] for row in chosen),
         "verified_recommendations": sum(row["verified"] for row in chosen),
-        "unsupported_recommendations": sum(row["lens"] != "abstain" and not row["verified"] for row in chosen),
+        "unsupported_recommendations": sum(row["unsupported_recommendation"] for row in chosen),
         "useful_verified_choices": useful_verified,
         "recommendation_precision": ratio(useful_verified, recommendations),
         "useful_verified_recall": ratio(useful_verified, gold_recommendations),
@@ -486,6 +492,7 @@ def assess(cases, predictions):
                 "matches_gold": matches,
                 "verified": has_verification,
                 "useful_verified": matches and has_verification,
+                "unsupported_recommendation": lens != "abstain" and not has_verification,
             }
         records.append(record)
 
@@ -506,6 +513,55 @@ def assess(cases, predictions):
     }
 
 
+def paired_counts(records, left, right):
+    counts = {}
+    for key in ("matches_gold", "useful_verified", "unsupported_recommendation"):
+        both, left_only, right_only, neither = 0, 0, 0, 0
+        for row in records:
+            first, second = row[left][key], row[right][key]
+            both += first and second
+            left_only += first and not second
+            right_only += second and not first
+            neither += not first and not second
+        counts[key] = {
+            "both": both,
+            "left_only": left_only,
+            "right_only": right_only,
+            "neither": neither,
+            "left_minus_right": left_only - right_only,
+        }
+    return counts
+
+
+def paired_comparisons(records, policies):
+    by_task = {
+        task: [row for row in records if row["family"] == task]
+        for task in sorted({row["family"] for row in records})
+    }
+    return [
+        {
+            "left": left,
+            "right": right,
+            "overall": paired_counts(records, left, right),
+            "by_task": {task: paired_counts(rows, left, right) for task, rows in by_task.items()},
+        }
+        for left, right in combinations(policies, 2)
+    ]
+
+
+def named_donors(specifications):
+    reserved = {"bbk_init", "random_init", "random_frozen", "rule", "deep_sets", "deep_sets_no_pairs"}
+    donors = {}
+    for specification in specifications:
+        name, separator, path = specification.partition("=")
+        if not separator or not path or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+            raise ValueError("each --donor must be a lower-case NAME=PATH")
+        if name in reserved or name in donors:
+            raise ValueError(f"duplicate or reserved donor name {name}")
+        donors[name] = Path(path)
+    return donors
+
+
 def pair_evidence(examples):
     return {
         "cases_with_pairs": sum(any(entry["pairs"] for entry in entries) for entries in examples),
@@ -522,7 +578,10 @@ def pair_evidence(examples):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fixtures", required=True, type=Path)
-    parser.add_argument("--checkpoint", required=True, type=Path)
+    donor_arguments = parser.add_mutually_exclusive_group(required=True)
+    donor_arguments.add_argument("--checkpoint", type=Path, help="existing fine-tuned transfer comparison")
+    donor_arguments.add_argument("--donor", action="append", metavar="NAME=PATH",
+                                 help="compare named checkpoints with frozen graph and temporal weights")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--head-output", type=Path, help="write qualified Deep Sets weights with runtime parity cases")
     parser.add_argument("--seed", default=42, type=int)
@@ -531,6 +590,10 @@ def main():
         parser.error("benchmark seed must be a 64-bit unsigned integer")
     if args.head_output is not None and args.head_output.resolve() == args.output.resolve():
         parser.error("benchmark report and head output must be different files")
+    try:
+        donors = named_donors(args.donor or [])
+    except ValueError as error:
+        parser.error(str(error))
 
     configure_torch()
     cases = load_cases(args.fixtures)
@@ -541,10 +604,18 @@ def main():
         [lens in (case["expected_lenses"] or ["abstain"]) for lens in LENSES]
         for case in train
     ], dtype=torch.bool)
-    donor = load_checkpoint(args.checkpoint, VARIANT)
+    if donors:
+        graph_models = {"random_frozen": fit(train_inputs, labels, args.seed, frozen_backbone=True)}
+        for name, path in donors.items():
+            graph_models[name] = fit(train_inputs, labels, args.seed, load_checkpoint(path, VARIANT),
+                                     frozen_backbone=True)
+    else:
+        graph_models = {
+            "random_init": fit(train_inputs, labels, args.seed),
+            "bbk_init": fit(train_inputs, labels, args.seed, load_checkpoint(args.checkpoint, VARIANT)),
+        }
+
     models = {
-        "random_init": fit(train_inputs, labels, args.seed),
-        "bbk_init": fit(train_inputs, labels, args.seed, donor),
         "deep_sets": fit(stack_set_inputs(train_sets), labels, args.seed, architecture=SetLensPolicy),
         "deep_sets_no_pairs": fit(stack_set_inputs(train_sets, without_pairs=True), labels, args.seed,
                                   architecture=SetLensPolicy),
@@ -556,8 +627,7 @@ def main():
     set_inputs = stack_set_inputs(test_sets)
     with torch.inference_mode():
         logits = {
-            "random_init": models["random_init"](test_inputs),
-            "bbk_init": models["bbk_init"](test_inputs),
+            **{name: model(test_inputs) for name, model in graph_models.items()},
             "deep_sets": models["deep_sets"](set_inputs),
             "deep_sets_no_pairs": models["deep_sets_no_pairs"](stack_set_inputs(test_sets, without_pairs=True)),
         }
@@ -583,7 +653,7 @@ def main():
         "version": 2,
         "task": "recommend the first supported lens or abstain",
         **provenance,
-        "bbk_checkpoint_sha256": hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
+        "backbone_frozen": bool(donors),
         "torch": str(torch.__version__),
         "epochs": EPOCHS,
         "learning_rate": LEARNING_RATE,
@@ -604,9 +674,17 @@ def main():
         "candidate_pair_evidence": {"train": pair_evidence(train_sets), "held_out": pair_evidence(test_sets)},
         "permutation_check": permutation,
         "head_export": head,
+        "paired_graph_comparisons": paired_comparisons(evaluated["cases"], graph_models),
         "ungated_overall": assess(held_out, ungated)["overall"],
         **evaluated,
     }
+    if donors:
+        report["donor_checkpoints"] = {
+            name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            for name, path in donors.items()
+        }
+    else:
+        report["bbk_checkpoint_sha256"] = hashlib.sha256(args.checkpoint.read_bytes()).hexdigest()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 

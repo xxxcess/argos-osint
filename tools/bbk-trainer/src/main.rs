@@ -5,6 +5,7 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
 mod bbk;
+mod gnn_benchmark;
 #[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
 mod graph_policy;
 mod matches;
@@ -55,6 +56,15 @@ enum Command {
         #[arg(long)]
         transitions: Option<PathBuf>,
     },
+    /// Train a graph policy readout and compare it with the planner on paired held-out games.
+    BenchmarkPolicy {
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u32).range(1..=512))]
+        training_games: u32,
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+        pairs: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Profile the message-passing inference prototype on a synthetic graph.
     ProfileEncoder,
 }
@@ -80,6 +90,15 @@ fn main() -> Result<()> {
             } else {
                 simulation::simulate(games, seed, split, None)?
             };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Command::BenchmarkPolicy {
+            training_games,
+            pairs,
+            seed,
+        } => {
+            let report = simulation::benchmark_policy(training_games, pairs, seed)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }

@@ -22,6 +22,7 @@ use crate::bbk::perspective;
 use crate::bbk::perspective::UnitObservation;
 use crate::bbk::Actor;
 use crate::bbk::GameState;
+use crate::gnn_benchmark::Policy;
 use crate::matches;
 use crate::matches::Pair;
 use crate::matches::Suite;
@@ -64,6 +65,20 @@ impl ModeResults {
             objective_scores: [0; 2],
         }
     }
+
+    fn record(&mut self, config: SimulationConfig, game: PlayedGame) {
+        self.episodes_by_start_phase[usize::from(config.initial_hour / 2)] += 1;
+        self.decisions += game.decisions;
+        self.completed_turns += u64::from(game.completed_turns);
+        for team in Team::BOTH {
+            self.objective_scores[team.index()] += u64::from(game.scores[team.index()]);
+        }
+        match game.outcome {
+            Some(Outcome::Winner { team }) => self.wins_by_team[team.index()] += 1,
+            Some(Outcome::Draw) => self.draws += 1,
+            None => self.truncated += 1,
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize)]
@@ -94,6 +109,75 @@ struct Transition<'a> {
     truncated: bool,
 }
 
+struct PlayedGame {
+    outcome: Option<Outcome>,
+    decisions: u64,
+    completed_turns: u32,
+    scores: [u16; 2],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MatchResult {
+    GnnWin,
+    PlannerWin,
+    Draw,
+    Truncated,
+}
+
+#[derive(Serialize)]
+struct MatchRecord {
+    pair: u32,
+    mode: GameMode,
+    starting_hour: u8,
+    gnn_seat: Team,
+    result: MatchResult,
+    completed_turns: u32,
+}
+
+#[derive(Serialize)]
+struct MatchTotals {
+    mode: GameMode,
+    gnn_wins: u32,
+    planner_wins: u32,
+    draws: u32,
+    truncated: u32,
+}
+
+impl MatchTotals {
+    fn new(mode: GameMode) -> Self {
+        Self {
+            mode,
+            gnn_wins: 0,
+            planner_wins: 0,
+            draws: 0,
+            truncated: 0,
+        }
+    }
+
+    fn record(&mut self, result: &MatchResult) {
+        match result {
+            MatchResult::GnnWin => self.gnn_wins += 1,
+            MatchResult::PlannerWin => self.planner_wins += 1,
+            MatchResult::Draw => self.draws += 1,
+            MatchResult::Truncated => self.truncated += 1,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct BenchmarkReport {
+    ruleset: u16,
+    planner_version: u16,
+    seed: u64,
+    encoder_seed: u64,
+    training_games: u32,
+    training_decisions: u64,
+    held_out_pairs: u32,
+    by_mode: [MatchTotals; GameMode::ALL.len()],
+    matches: Vec<MatchRecord>,
+}
+
 pub(crate) fn simulate(
     games: u32,
     seed: u64,
@@ -111,30 +195,103 @@ pub(crate) fn simulate(
     };
     let pairs = [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, split));
     for game in 0..games {
-        let mode_index = game as usize % GameMode::ALL.len();
-        let round = game as usize / GameMode::ALL.len();
-        let sweep = round / START_PHASES;
-        let config = SimulationConfig {
-            mode: GameMode::ALL[mode_index],
-            initial_hour: (round % START_PHASES * 2) as u8,
-        };
-        let game_seed = matches::game_seed(seed, u64::from(game), split == Split::HeldOut);
-        let mut random = matches::Random(game_seed);
-        // Rotate matchup pools and seat order for each mode across clock-phase sweeps.
-        let pool = &pairs[(round + sweep) % pairs.len()];
-        let pair = &pool[random.index(pool.len())];
-        let swap_seats = !(round / pairs.len() + sweep / 2).is_multiple_of(2);
-        let [p1, p2] = rosters(pair, swap_seats, &mut random);
-        let state = GameState::new_with_simulation(&p1, &p2, game_seed, config).0;
-        play(
-            game,
-            config,
-            state,
-            &mut report.modes[mode_index],
-            &mut transitions,
-        )?;
+        let (config, state) = match_start(game, seed, split, &pairs);
+        let played = play(game, config, state, &mut transitions, |_, _| Ok(0))?;
+        report.modes[game as usize % GameMode::ALL.len()].record(config, played);
     }
     Ok(report)
+}
+
+pub(crate) fn benchmark_policy(
+    training_games: u32,
+    held_out_pairs: u32,
+    seed: u64,
+) -> Result<BenchmarkReport> {
+    let encoder_seed = seed ^ 0x6a09_e667_f3bc_c909;
+    let mut policy = Policy::new(encoder_seed);
+    let mut report = BenchmarkReport {
+        ruleset: RULESET_V4.version,
+        planner_version: observed_policy::VERSION,
+        seed,
+        encoder_seed,
+        training_games,
+        training_decisions: 0,
+        held_out_pairs,
+        by_mode: GameMode::ALL.map(MatchTotals::new),
+        matches: Vec::with_capacity(2 * held_out_pairs as usize),
+    };
+    let training_pools =
+        [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::Train));
+    for game in 0..training_games {
+        let (config, start) = match_start(game, seed, Split::Train, &training_pools);
+        play(game, config, start, &mut None, |observation, candidates| {
+            if candidates.len() > 1 {
+                policy.learn(observation, candidates, 0)?;
+                report.training_decisions += 1;
+            }
+            Ok(0)
+        })?;
+    }
+    let held_out_pools =
+        [Suite::Calibration, Suite::Unequal].map(|suite| pair_pool(suite, Split::HeldOut));
+    for pair in 0..held_out_pairs {
+        let (config, start) = match_start(pair, seed, Split::HeldOut, &held_out_pools);
+        for gnn_seat in Team::BOTH {
+            let game = play(
+                pair,
+                config,
+                start.clone(),
+                &mut None,
+                |observation, candidates| {
+                    if observation.unit.team == gnn_seat {
+                        policy.choose(observation, candidates)
+                    } else {
+                        Ok(0)
+                    }
+                },
+            )?;
+            let result = match game.outcome {
+                Some(Outcome::Winner { team }) if team == gnn_seat => MatchResult::GnnWin,
+                Some(Outcome::Winner { .. }) => MatchResult::PlannerWin,
+                Some(Outcome::Draw) => MatchResult::Draw,
+                None => MatchResult::Truncated,
+            };
+            report.by_mode[pair as usize % GameMode::ALL.len()].record(&result);
+            report.matches.push(MatchRecord {
+                pair,
+                mode: config.mode,
+                starting_hour: config.initial_hour,
+                gnn_seat,
+                result,
+                completed_turns: game.completed_turns,
+            });
+        }
+    }
+    Ok(report)
+}
+
+fn match_start(
+    game: u32,
+    seed: u64,
+    split: Split,
+    pairs: &[Vec<Pair>; 2],
+) -> (SimulationConfig, GameState) {
+    let mode_index = game as usize % GameMode::ALL.len();
+    let round = game as usize / GameMode::ALL.len();
+    let sweep = round / START_PHASES;
+    let config = SimulationConfig {
+        mode: GameMode::ALL[mode_index],
+        initial_hour: (round % START_PHASES * 2) as u8,
+    };
+    let game_seed = matches::game_seed(seed, u64::from(game), split == Split::HeldOut);
+    let mut random = matches::Random(game_seed);
+    // Rotate matchup pools and seat order for each mode across clock-phase sweeps.
+    let pool = &pairs[(round + sweep) % pairs.len()];
+    let pair = &pool[random.index(pool.len())];
+    let swap_seats = !(round / pairs.len() + sweep / 2).is_multiple_of(2);
+    let [p1, p2] = rosters(pair, swap_seats, &mut random);
+    let state = GameState::new_with_simulation(&p1, &p2, game_seed, config).0;
+    (config, state)
 }
 
 fn pair_pool(suite: Suite, split: Split) -> Vec<Pair> {
@@ -166,13 +323,13 @@ fn play(
     game: u32,
     config: SimulationConfig,
     mut state: GameState,
-    report: &mut ModeResults,
     transitions: &mut Option<&mut dyn Write>,
-) -> Result<()> {
-    report.episodes_by_start_phase[usize::from(config.initial_hour / 2)] += 1;
+    mut choose: impl FnMut(&UnitObservation, &[PrimitiveCandidate]) -> Result<usize>,
+) -> Result<PlayedGame> {
     let mut actions_this_turn = 0;
     let mut completed_turns = 0;
     let mut final_scores = [0; 2];
+    let mut decisions = 0;
     while state.status == SessionStatus::Active && completed_turns < MAX_UNIT_TURNS {
         let unit = state.active().context("active game has no actor")?;
         let observation = perspective::observe(&state, &unit.id).context("no actor observation")?;
@@ -183,9 +340,12 @@ fn play(
                 .position(|entry| entry.command == Command::EndTurn)
                 .context("no End Turn candidate")?
         } else {
-            0
+            choose(&observation, &candidates)?
         };
-        let command = &candidates[selected].command;
+        let command = &candidates
+            .get(selected)
+            .context("invalid policy choice")?
+            .command;
         let actor = Actor {
             unit: &unit.id,
             expected_revision: state.revision,
@@ -228,7 +388,7 @@ fn play(
             serde_json::to_writer(&mut *writer, &transition)?;
             writer.write_all(b"\n")?;
         }
-        report.decisions += 1;
+        decisions += 1;
         actions_this_turn = if closed_turn {
             0
         } else {
@@ -236,16 +396,12 @@ fn play(
         };
         state = step.state;
     }
-    report.completed_turns += u64::from(completed_turns);
-    for team in Team::BOTH {
-        report.objective_scores[team.index()] += u64::from(final_scores[team.index()]);
-    }
-    match state.outcome {
-        Some(Outcome::Winner { team }) => report.wins_by_team[team.index()] += 1,
-        Some(Outcome::Draw) => report.draws += 1,
-        None => report.truncated += 1,
-    }
-    Ok(())
+    Ok(PlayedGame {
+        outcome: state.outcome,
+        decisions,
+        completed_turns,
+        scores: final_scores,
+    })
 }
 
 #[cfg(test)]

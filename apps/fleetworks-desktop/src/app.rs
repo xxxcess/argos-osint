@@ -527,6 +527,7 @@ impl State {
         self.confirm_maintenance_dialog = false;
         self.inbox.clear_focus_return();
         self.analysis.builds.discard_draft();
+        self.hide_analysis_exploration();
         self.close_analysis_output();
         self.page = if self.connected() || page == Page::Workstation {
             page

@@ -8,8 +8,11 @@ use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use serde::Deserialize;
 use serde::Serialize;
@@ -223,6 +226,51 @@ pub async fn recommend_product(
         return Ok(None);
     };
     recommendation::suggest(&profile)
+}
+
+/// Select one eligible lens from the pinned profile using the same bounded
+/// recommendation policy and role validation as a direct product build.
+pub async fn plan_exploration(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    source_title: String,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+        return Ok(None);
+    };
+    let mut plans = Vec::new();
+    if let Some(recommended) = recommendation::suggest(&profile)? {
+        plans.push(recommended);
+    }
+    for lens in [Lens::Sentinel, Lens::Spectrum] {
+        if plans.iter().any(|plan| plan.config.lens == lens) {
+            continue;
+        }
+        let config = ProductBuildConfig::new(
+            scope.clone(),
+            lens,
+            RunMode::Continue,
+            profile.job_id.clone(),
+        );
+        if let Ok(plan) = recommendation::plan(&profile, config)? {
+            plans.push(plan);
+        }
+    }
+    let eligible_lenses = plans.iter().map(|plan| plan.config.lens).collect();
+    let Some(selected) = plans.into_iter().next() else {
+        return Ok(None);
+    };
+    let exploration = ExplorationContext::new(
+        source_title,
+        profile.job_id,
+        profile.columns.iter().map(ColumnFacts::view).collect(),
+        profile.rows_profiled,
+        eligible_lenses,
+        selected.reason.clone(),
+    );
+    Ok(Some((selected, exploration)))
 }
 
 /// Validate an edited configuration against the same completed profile.

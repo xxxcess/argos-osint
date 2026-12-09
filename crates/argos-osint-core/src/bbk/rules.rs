@@ -1,6 +1,6 @@
 //! Pure BBK transition engine: `state + command + recorded randomness → next state + events`.
 //!
-//! The engine owns no I/O, clock or global state. Randomness comes from the
+//! The engine owns no I/O, wall clock or global state. Randomness comes from the
 //! state's own [`Rng`] checkpoint, so replaying a recorded command on the same
 //! state reproduces the same draws; recovery never rerolls. A rejected command
 //! returns before the state is cloned for mutation, so it spends no AP and
@@ -20,13 +20,17 @@ use fleetworks_contracts::bbk::RejectionCode;
 use fleetworks_contracts::bbk::RosterEntry;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
+use fleetworks_contracts::bbk::SimulationConfig;
 use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::UnitControl;
 use fleetworks_contracts::bbk::UnitKind;
+use fleetworks_contracts::bbk::RULESET_V4;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
+
+use super::environment::Environment;
 
 /// Engine version recorded with every snapshot.
 pub const ENGINE_VERSION: u16 = 1;
@@ -156,6 +160,9 @@ pub struct GameState {
     /// Last global turn with any shield or health loss (tracked only with sudden death).
     #[serde(default, skip_serializing_if = "is_zero_turn")]
     pub last_damage_turn: u32,
+    /// Version-4 terrain, score, clock and private observation history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) environment: Option<Environment>,
 }
 
 /// Who sends a command and what it expects.
@@ -218,6 +225,36 @@ impl GameState {
         p1: &[RosterEntry],
         p2: &[RosterEntry],
         seed: u64,
+    ) -> (Self, Vec<EventRecord>) {
+        let simulation = (rules.version == RULESET_V4.version).then(SimulationConfig::default);
+        Self::deploy(rules, p1, p2, seed, simulation)
+    }
+
+    /// Start a version-4 match with the selected objective and clock phase.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the initial hour is odd or outside the clock's 24-hour range.
+    #[must_use]
+    pub fn new_with_simulation(
+        p1: &[RosterEntry],
+        p2: &[RosterEntry],
+        seed: u64,
+        config: SimulationConfig,
+    ) -> (Self, Vec<EventRecord>) {
+        assert!(
+            config.valid_hour(),
+            "the simulation requires an even starting hour below 24"
+        );
+        Self::deploy(&RULESET_V4, p1, p2, seed, Some(config))
+    }
+
+    fn deploy(
+        rules: &Ruleset,
+        p1: &[RosterEntry],
+        p2: &[RosterEntry],
+        seed: u64,
+        simulation: Option<SimulationConfig>,
     ) -> (Self, Vec<EventRecord>) {
         let board = rules.board_size;
         let mut units = Vec::new();
@@ -307,6 +344,7 @@ impl GameState {
             rng,
             field_shrink: 0,
             last_damage_turn: 0,
+            environment: simulation.map(|config| Environment::new(config, seed)),
         };
         let mut ctx = Ctx::new(state, rules, Mode::Real, first_team);
         ctx.emit(
@@ -332,6 +370,28 @@ impl GameState {
     #[must_use]
     pub fn active(&self) -> Option<&Unit> {
         self.active_unit.as_deref().and_then(|id| self.unit(id))
+    }
+
+    /// Whether the current rules give each unit its own board observation.
+    #[must_use]
+    pub fn has_unit_observations(&self) -> bool {
+        self.ruleset == RULESET_V4.version
+    }
+
+    fn structure_at(&self, cell: Cell) -> bool {
+        self.environment
+            .as_ref()
+            .is_some_and(|environment| environment.blocked(cell))
+    }
+
+    fn clear_line(&self, from: Cell, to: Cell) -> bool {
+        self.environment
+            .as_ref()
+            .is_none_or(|environment| environment.clear_line(from, to))
+    }
+
+    fn in_field(&self, origin: Cell, cell: Cell, radius: u8) -> bool {
+        origin.distance(cell) <= radius && self.clear_line(origin, cell)
     }
 
     /// Banner field radius after any sudden-death shrink (never below 1).
@@ -521,10 +581,13 @@ impl GameState {
         if !matches!(command, Command::EndTurn) && ctx.state.status != SessionStatus::Finished {
             ctx.acquire_ghosts();
             if let Some(outcome) = ctx.state.evaluate_outcome() {
+                ctx.complete_environment_turn();
                 ctx.finish(outcome, action);
             } else if !ctx.state.units[index].alive {
                 // The active unit fell mid-action: close its turn exactly once.
                 ctx.end_turn(action);
+            } else {
+                ctx.refresh_environment();
             }
         }
         if ctx.state.status == SessionStatus::Finished {
@@ -566,6 +629,9 @@ impl GameState {
                 if !unit.cell.is_adjacent(*to) {
                     return Err(RejectionCode::NotAdjacent);
                 }
+                if self.structure_at(*to) {
+                    return Err(RejectionCode::StructureBlocked);
+                }
                 if self.occupant(*to).is_some() {
                     return Err(RejectionCode::Occupied);
                 }
@@ -578,6 +644,12 @@ impl GameState {
                     .unit(target)
                     .filter(|target| target.alive && target.team != unit.team)
                     .ok_or(RejectionCode::InvalidTarget)?;
+                if self.has_unit_observations()
+                    && !self.in_field(unit.cell, target.cell, rules.knight_attack_range)
+                {
+                    // A named contact outside the legal observation cannot be probed for range.
+                    return Err(RejectionCode::InvalidTarget);
+                }
                 if unit.cell.distance(target.cell) > rules.knight_attack_range {
                     return Err(RejectionCode::OutOfRange);
                 }
@@ -594,6 +666,9 @@ impl GameState {
                 if unit.cell.distance(*cell) > rules.bomber_range {
                     return Err(RejectionCode::OutOfRange);
                 }
+                if self.structure_at(*cell) || !self.clear_line(unit.cell, *cell) {
+                    return Err(RejectionCode::InvalidTarget);
+                }
                 if self.occupant(*cell).is_some() {
                     return Err(RejectionCode::Occupied);
                 }
@@ -603,6 +678,11 @@ impl GameState {
                 require_kind(UnitKind::Bomber)?;
                 if !cell.in_board(board) {
                     return Err(RejectionCode::OutOfBoard);
+                }
+                if self.has_unit_observations()
+                    && !self.in_field(unit.cell, *cell, rules.bomber_throw_range)
+                {
+                    return Err(RejectionCode::InvalidTarget);
                 }
                 if *cell == unit.cell || self.occupant(*cell).is_none() {
                     return Err(RejectionCode::InvalidTarget);
@@ -789,7 +869,8 @@ impl<'r> Ctx<'r> {
                 continue;
             }
             let radius = self.state.field_radius(self.rules);
-            let entered = from.distance(field.cell) > radius && to.distance(field.cell) <= radius;
+            let entered = !self.state.in_field(field.cell, from, radius)
+                && self.state.in_field(field.cell, to, radius);
             if !entered {
                 continue;
             }
@@ -836,7 +917,12 @@ impl<'r> Ctx<'r> {
             .filter(|&index| self.state.units[index].alive)
             .filter_map(|index| match self.state.units[index].cell.distance(cell) {
                 0 => Some((index, center)),
-                distance if distance <= radius => Some((index, splash)),
+                _ if self
+                    .state
+                    .in_field(cell, self.state.units[index].cell, radius) =>
+                {
+                    Some((index, splash))
+                }
                 _ => None,
             })
             .collect();
@@ -957,10 +1043,13 @@ impl<'r> Ctx<'r> {
         for (defeated, event) in std::mem::take(&mut self.defeats) {
             let cell = self.state.units[defeated].cell;
             for &banner in &banners {
-                let unit = &mut self.state.units[banner];
-                if unit.cell.distance(cell) > radius {
+                if !self
+                    .state
+                    .in_field(self.state.units[banner].cell, cell, radius)
+                {
                     continue;
                 }
+                let unit = &mut self.state.units[banner];
                 let slot = u8::try_from(unit.ghosts.len()).expect("BBK rosters are small");
                 unit.ghosts.push(Ghost {
                     slot,
@@ -980,6 +1069,20 @@ impl<'r> Ctx<'r> {
                     },
                 );
             }
+        }
+    }
+
+    fn refresh_environment(&mut self) {
+        if let Some(environment) = &mut self.state.environment {
+            environment.refresh(&self.state.units, &self.state.bombs, self.state.turn);
+        }
+    }
+
+    fn complete_environment_turn(&mut self) {
+        if let Some(environment) = &mut self.state.environment {
+            environment.refresh(&self.state.units, &self.state.bombs, self.state.turn);
+            environment.complete_turn(&self.state.units);
+            self.refresh_environment();
         }
     }
 
@@ -1025,7 +1128,9 @@ impl<'r> Ctx<'r> {
                     .into_iter()
                     .filter(|&other| {
                         let unit = &self.state.units[other];
-                        unit.alive && unit.team != team && unit.cell.distance(center) <= radius
+                        unit.alive
+                            && unit.team != team
+                            && self.state.in_field(center, unit.cell, radius)
                     })
                     .min_by_key(|&other| {
                         let unit = &self.state.units[other];
@@ -1089,7 +1194,17 @@ impl<'r> Ctx<'r> {
                 unit: active_id.clone(),
             },
         );
+        self.complete_environment_turn();
         if let Some(outcome) = self.state.evaluate_outcome() {
+            self.finish(outcome, parent);
+            return;
+        }
+        if let Some(outcome) = self
+            .state
+            .environment
+            .as_ref()
+            .and_then(Environment::objective_outcome)
+        {
             self.finish(outcome, parent);
             return;
         }
@@ -1109,6 +1224,14 @@ impl<'r> Ctx<'r> {
     /// In sudden death, a quiet stretch (no damage for the configured rounds) ends the
     /// match by total remaining health; equal totals are a draw.
     fn quiet_sudden_death(&self) -> Option<Outcome> {
+        if self
+            .state
+            .environment
+            .as_ref()
+            .is_some_and(|environment| !environment.classic())
+        {
+            return None;
+        }
         let rules = self.rules;
         let start = rules.sudden_death_turn;
         let turn = self.state.turn;
@@ -1191,6 +1314,7 @@ impl<'r> Ctx<'r> {
                 frightened,
             },
         );
+        self.refresh_environment();
     }
 }
 

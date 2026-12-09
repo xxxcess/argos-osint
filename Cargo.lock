@@ -887,7 +887,6 @@ dependencies = [
  "anyhow",
  "clap",
  "fleetworks-contracts",
- "ndarray",
  "rayon",
  "serde",
  "serde_json",

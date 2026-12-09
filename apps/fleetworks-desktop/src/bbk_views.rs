@@ -3,6 +3,7 @@
 use fleetworks_contracts::bbk::ActionKind;
 use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AutopilotDecision;
+use fleetworks_contracts::bbk::BoardEnvironment;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::DecisionSource;
@@ -10,8 +11,10 @@ use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::Fright;
+use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::Outcome;
 use fleetworks_contracts::bbk::Posture;
+use fleetworks_contracts::bbk::RememberedContact;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionView;
@@ -101,6 +104,11 @@ fn fields_at(view: &SessionView, cell: Cell) -> [u8; 2] {
     let mut count = [0; 2];
     for unit in &view.units {
         if unit.alive
+            && view.environment.as_ref().is_none_or(|environment| {
+                environment.visible_cells.contains(&cell)
+                    && !environment.is_structure(cell)
+                    && environment.clear_line(unit.cell, cell)
+            })
             && unit
                 .field
                 .as_ref()
@@ -119,13 +127,13 @@ fn target_ok(view: &SessionView, mode: Option<BoardMode>, cell: Cell) -> bool {
     bbk::spend_for(view, unit, kind, Some(cell), bbk::rules_of(view)).is_some()
 }
 
-fn cell_size(width: f32, height: f32) -> f32 {
-    let board = f32::from(Ruleset::current().board_size);
+fn cell_size(width: f32, height: f32, board_size: u8) -> f32 {
+    let board = f32::from(board_size);
     (width.min(height.max(MIN_CELL * board)) / board).clamp(MIN_CELL, MAX_CELL)
 }
 
-fn cell_at(x: f32, y: f32, size: f32) -> Cell {
-    let last = f32::from(Ruleset::current().board_size - 1);
+fn cell_at(x: f32, y: f32, size: f32, board_size: u8) -> Cell {
+    let last = f32::from(board_size - 1);
     let clamp = |value: f32| (value / size).floor().clamp(0.0, last);
     // Values are clamped to the board, so they fit in u8.
     Cell::new(clamp(x) as u8, clamp(y) as u8)
@@ -207,6 +215,36 @@ fn unit_token(unit: &UnitView, view: &SessionView, size: f32, kit: &Kit) -> El {
 
 fn cell_label(view: &SessionView, cell: Cell) -> String {
     let mut parts = vec![format!("Cell {}, {}", cell.x, cell.y)];
+    if let Some(environment) = &view.environment {
+        if environment.is_structure(cell) {
+            parts.push("Structure".into());
+        }
+        if environment.control_zone.contains(&cell) {
+            parts.push("Control zone".into());
+        }
+        if discovery_frontier(environment, cell) {
+            parts.push("Discovery frontier".into());
+        }
+        parts.push(
+            if environment.visible_cells.contains(&cell) {
+                "In sight"
+            } else if environment.known_cells.contains(&cell) {
+                "Previously observed"
+            } else {
+                "Unobserved"
+            }
+            .to_owned(),
+        );
+        if let Some(contact) = remembered_at(view, cell) {
+            parts.push(format!(
+                "{} {} {} last seen on turn {}",
+                team_name(contact.team),
+                contact.kind.title(),
+                contact.unit,
+                contact.turn
+            ));
+        }
+    }
     if let Some(unit) = view.occupant(cell) {
         parts.push(format!(
             "{} {} {}, {} health, {} shield",
@@ -238,6 +276,28 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
     parts.join(", ")
 }
 
+fn remembered_at(view: &SessionView, cell: Cell) -> Option<&RememberedContact> {
+    let environment = view.environment.as_ref()?;
+    if environment.visible_cells.contains(&cell) {
+        return None;
+    }
+    environment
+        .last_seen
+        .iter()
+        .filter(|contact| contact.cell == cell)
+        .max_by_key(|contact| contact.turn)
+}
+
+fn discovery_frontier(environment: &BoardEnvironment, cell: Cell) -> bool {
+    environment.mode == GameMode::Discovery
+        && !environment.is_structure(cell)
+        && !environment.known_cells.contains(&cell)
+        && environment
+            .visible_cells
+            .iter()
+            .any(|visible| visible.distance(cell) == 1 && !environment.is_structure(*visible))
+}
+
 /// Shared board renderer for live play and the timeline.
 pub(crate) fn board(
     key: &str,
@@ -247,6 +307,7 @@ pub(crate) fn board(
     kit: &Kit,
 ) -> El {
     let rules = bbk::rules_of(view);
+    let environment = view.environment.as_ref();
     let splash = rules.bomb_splash_radius.max(rules.throw_splash_radius);
     let (blasts, haunted) = turn_effects(view, overlay.recent);
     let projected_cells: Vec<Cell> = overlay
@@ -276,13 +337,32 @@ pub(crate) fn board(
             let target = target_ok(view, overlay.mode, cell);
             let blast = blasts
                 .iter()
+                .filter(|center| {
+                    environment.is_none_or(|environment| {
+                        environment.visible_cells.contains(&cell)
+                            && !environment.is_structure(cell)
+                            && environment.clear_line(**center, cell)
+                    })
+                })
                 .map(|center| center.distance(cell))
                 .filter(|distance| *distance <= splash)
                 .min();
             let ghost_hit = view
                 .occupant(cell)
                 .is_some_and(|unit| haunted.contains(&unit.id));
-            let base = if (x + y) % 2 == 0 {
+            let in_sight = environment.is_some_and(|env| env.visible_cells.contains(&cell));
+            let structure = environment.is_some_and(|env| env.is_structure(cell));
+            let control = environment.is_some_and(|env| env.control_zone.contains(&cell));
+            let variant = (x + y) % 2 == 0;
+            let base = if structure {
+                theme::hex(theme::BORDER_SUBTLE)
+            } else if in_sight {
+                StatusTone::Cyan
+                    .fg()
+                    .alpha(if variant { 0.16 } else { 0.13 })
+            } else if environment.is_some_and(|env| !env.known_cells.contains(&cell)) {
+                kit.c.layer_01.alpha(if variant { 0.44 } else { 0.33 })
+            } else if variant {
                 theme::hex(theme::SURFACE)
             } else {
                 theme::hex(theme::SURFACE_RAISED)
@@ -316,16 +396,42 @@ pub(crate) fn board(
                 .border(
                     if overlay.cursor == Some(cell) {
                         2.0
+                    } else if control {
+                        1.0
                     } else {
                         0.5
                     },
                     if overlay.cursor == Some(cell) {
                         theme::hex(theme::ACCENT_HIGHLIGHT)
+                    } else if control {
+                        StatusTone::Accent.fg().alpha(0.78)
                     } else {
                         theme::hex(theme::BORDER_SUBTLE).alpha(0.6)
                     },
                 )
                 .a11y_hidden();
+            if structure {
+                tile = tile.child(
+                    rune::row()
+                        .key(format!("{key}-structure-{x}-{y}"))
+                        .size(size * 0.55, size * 0.40)
+                        .radius(2.0)
+                        .fill(kit.c.layer_01)
+                        .border(
+                            1.0,
+                            kit.c.text_muted.alpha(if in_sight { 0.8 } else { 0.54 }),
+                        ),
+                );
+            }
+            if environment.is_some_and(|env| discovery_frontier(env, cell)) {
+                tile = tile.child(
+                    rune::row()
+                        .key(format!("{key}-frontier-{x}-{y}"))
+                        .size(4.0, 4.0)
+                        .radius(2.0)
+                        .fill(StatusTone::Accent.fg().alpha(0.71)),
+                );
+            }
             if planned && overlay.alternative {
                 tile = tile
                     .border(1.4, StatusTone::Violet.fg())
@@ -376,6 +482,20 @@ pub(crate) fn board(
                 .find(|unit| !unit.alive && unit.cell == cell)
             {
                 tile = tile.child(unit_token(unit, view, size, kit));
+            } else if let Some(contact) = remembered_at(view, cell) {
+                let diameter = (size - 6.0).max(12.0);
+                let color = team_color(contact.team).alpha(0.68);
+                tile = tile.child(
+                    rune::row()
+                        .key(format!("{key}-remembered-{x}-{y}"))
+                        .size(diameter, diameter)
+                        .radius(diameter * 0.5)
+                        .center()
+                        .border(1.0, color)
+                        .border_dash(2.0, 2.0)
+                        .child(rune::icon(class_icon(contact.kind), diameter * 0.57).color(color))
+                        .a11y_hidden(),
+                );
             }
             row = row.child(tile);
         }
@@ -393,7 +513,9 @@ pub(crate) fn board(
         .role("group")
         .label("BBK board")
         .description(format!(
-            "14 by 14 field. {summary}. {}",
+            "{} by {} field. {summary}. {}",
+            rules.board_size,
+            rules.board_size,
             overlay
                 .cursor
                 .map(|cell| cell_label(view, cell))
@@ -410,7 +532,7 @@ pub(crate) fn board(
                 if state.bbk.pending.is_some() {
                     return;
                 }
-                let cell = cell_at(drag.x, drag.y, size);
+                let cell = cell_at(drag.x, drag.y, size, rules.board_size);
                 match drag.phase {
                     Phase::Down => state.bbk_board_down(cell),
                     Phase::Move => state.bbk_board_drag(cell),
@@ -714,7 +836,7 @@ fn roster_panel(
                 )),
         );
     }
-    let mut add = rune::row().gap(6.0);
+    let mut add = rune::row().gap(6.0).flex_wrap();
     for kind in UnitKind::ALL {
         add = add.child(
             ActionButton::new(format!("Add {}", kind.title()))
@@ -751,6 +873,56 @@ fn roster_panel(
 
 fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let autopilot = state.bbk_setup_autopilot();
+    let simulation = state.bbk_simulation_supported();
+    let preset_active = state.bbk.setup.all_autopilot() && autopilot.available;
+    let mode = state.bbk.setup.mode;
+    let modes = material::glass_panel(
+        rune::col()
+            .key("bbk-rules-selection")
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .radius(12.0)
+            .gap(8.0)
+            .child(
+                rune::row()
+                    .gap(10.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(quiet("Game mode", kit))
+                    .child(
+                        SegmentedControl::new(
+                            &["Classic", "Control", "Discovery"],
+                            GameMode::ALL
+                                .iter()
+                                .position(|candidate| *candidate == mode),
+                        )
+                        .label("Game mode")
+                        .fit()
+                        .on_pick(|state: &mut State, index, _| {
+                            if !state.bbk.busy {
+                                state.bbk.setup.mode = GameMode::ALL[index];
+                            }
+                        })
+                        .build(kit),
+                    ),
+            )
+            .child(
+                quiet(mode_objective(mode), kit)
+                    .key("bbk-mode-objective")
+                    .wrap(),
+            )
+            .child(ui_components::inline_toggle_row(
+                "bbk-simulation-preset",
+                preset_active,
+                "All-autopilot simulation",
+                Some("Set every unit on both teams to Auto pilot."),
+                state.bbk.busy || !autopilot.available,
+                kit,
+                State::bbk_simulation_preset,
+            )),
+        preferences,
+    );
     let wide = cx
         .layout_size("page-content")
         .is_some_and(|size| size[0] >= 760.0);
@@ -774,10 +946,26 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
             rune::row()
                 .gap(12.0)
                 .center_y()
+                .flex_wrap()
                 .child(back_button(kit, preferences))
-                .child(heading("New BBK game", kit).role("heading")),
+                .child(heading("New BBK game", kit).role("heading"))
+                .child(
+                    ActionButton::new("Lock rosters & start")
+                        .key("bbk-start")
+                        .icon(&icons::CHEVRON_RIGHT)
+                        .finish(MetalFinish::FracturedConfirm)
+                        .busy(state.bbk.busy)
+                        .disabled(!autopilot.available)
+                        .on_press(|state: &mut State| state.bbk_start())
+                        .build(kit, preferences, None),
+                ),
         )
-        .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit));
+        .child(quiet("Choose 1 to 3 units per player and set their turn order. The starting player is drawn at random.", kit))
+        .children((autopilot.available && !simulation).then(|| {
+            quiet("Update the Embedded companion for game modes and unit sight.", kit)
+                .key("bbk-simulation-unavailable")
+                .role("status")
+        }));
     if let Some(reason) = autopilot.reason.clone() {
         body = body.child(
             rune::row()
@@ -795,19 +983,117 @@ fn setup(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit)
                 .child(quiet(reason, kit).grow(1.0).min_w(0.0)),
         );
     }
-    body = body.child(rosters);
+    body = body.children(simulation.then_some(modes)).child(rosters);
     if let Some(error) = &state.bbk.error {
         body = body.child(line(error.clone(), kit).key("bbk-error").role("alert"));
     }
-    body.child(
-        ActionButton::new("Lock rosters & start")
-            .key("bbk-start")
-            .icon(&icons::CHEVRON_RIGHT)
-            .finish(MetalFinish::FracturedConfirm)
-            .busy(state.bbk.busy)
-            .on_press(|state: &mut State| state.bbk_start())
-            .build(kit, preferences, None),
-    )
+    body
+}
+
+fn mode_objective(mode: GameMode) -> &'static str {
+    match mode {
+        GameMode::Classic => "Defeat the opposing team.",
+        GameMode::Control => "Hold the center zone uncontested to score.",
+        GameMode::Discovery => "Score by observing new traversable cells.",
+    }
+}
+
+pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
+    let environment = view.environment.as_ref()?;
+    let hour = environment.hour;
+    let phase = match hour {
+        0 => " · Midnight",
+        12 => " · Noon",
+        _ => "",
+    };
+    let mut row = rune::row()
+        .key("bbk-environment")
+        .role("group")
+        .label("Board conditions")
+        .center_y()
+        .flex_wrap()
+        .gap(5.0)
+        .child(ui_components::status_pill(
+            environment.mode.label(),
+            Some(&icons::BBK),
+            StatusTone::Accent,
+            kit,
+        ))
+        .child(
+            ui_components::status_pill(
+                format!("{hour:02}:00{phase}"),
+                Some(&icons::STOPWATCH),
+                StatusTone::Neutral,
+                kit,
+            )
+            .key("bbk-clock"),
+        );
+    if let Some(observer) = &environment.observer {
+        row = row.child(
+            ui_components::status_pill(
+                format!("{observer} · {}-cell sight", environment.sight_radius),
+                Some(&icons::OBSERVE),
+                StatusTone::Cyan,
+                kit,
+            )
+            .key("bbk-observer"),
+        );
+    } else {
+        row = row.child(ui_components::status_pill(
+            "Public board",
+            Some(&icons::OBSERVE),
+            StatusTone::Neutral,
+            kit,
+        ));
+    }
+    if environment.mode != GameMode::Classic {
+        for (team, tone) in [(Team::P1, StatusTone::Cyan), (Team::P2, StatusTone::Accent)] {
+            let score = environment.scores[team.index()];
+            let label = match environment.mode {
+                GameMode::Discovery => format!(
+                    "{} · {score}/{} cells",
+                    team.label(),
+                    environment.reachable_cells
+                ),
+                _ => format!("{} · {score} points", team.label()),
+            };
+            row = row.child(
+                ui_components::status_pill(label, None, tone, kit)
+                    .key(format!("bbk-score-{}", team.label())),
+            );
+        }
+    }
+    Some(row)
+}
+
+pub(crate) fn environment_legend(view: &SessionView, kit: &Kit) -> Option<El> {
+    let environment = view.environment.as_ref()?;
+    let mut legend = rune::row().key("bbk-board-legend").gap(10.0).flex_wrap();
+    let states = [
+        ("In sight", StatusTone::Cyan.fg().alpha(0.35)),
+        ("Seen earlier", theme::hex(theme::SURFACE_RAISED)),
+        ("Unobserved", kit.c.layer_01.alpha(0.44)),
+        ("Structure", theme::hex(theme::BORDER_SUBTLE)),
+    ];
+    let frontier = (environment.mode == GameMode::Discovery)
+        .then_some(("Discovery frontier", StatusTone::Accent.fg().alpha(0.71)));
+    for (label, color) in states.into_iter().chain(frontier) {
+        legend = legend.child(
+            rune::row()
+                .center_y()
+                .gap(4.0)
+                .child(
+                    rune::row()
+                        .size(9.0, 9.0)
+                        .radius(2.0)
+                        .fill(color)
+                        .border(0.7, kit.c.text_muted.alpha(0.50))
+                        .a11y_hidden(),
+                )
+                .child(quiet(label, kit)),
+        );
+    }
+    Some(legend)
 }
 
 pub(crate) fn fright_label(fright: Fright) -> Option<&'static str> {
@@ -1506,12 +1792,27 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         return body;
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
-    let two_columns = width >= 450.0;
+    let simulation = view.environment.is_some();
     let compact = width < 760.0;
-    let panel_room = if compact { 160.0 } else { 280.0 };
+    let two_columns = if simulation { !compact } else { width >= 450.0 };
+    let panel_room = if simulation {
+        250.0
+    } else if compact {
+        160.0
+    } else {
+        280.0
+    };
     let board_room = width - 40.0 - if two_columns { panel_room + 12.0 } else { 0.0 };
-    let size = cell_size(board_room, height - if compact { 178.0 } else { 215.0 });
-    let board_width = size * f32::from(bbk::rules_of(view).board_size) + 2.0;
+    let board_chrome = if simulation {
+        145.0
+    } else if compact {
+        178.0
+    } else {
+        215.0
+    };
+    let board_size = bbk::rules_of(view).board_size;
+    let size = cell_size(board_room, height - board_chrome, board_size);
+    let board_width = size * f32::from(board_size) + 2.0;
     let perspective_index = match state.bbk.perspective() {
         Team::P1 => 0,
         Team::P2 => 1,
@@ -1605,8 +1906,10 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .w(board_width)
         .min_w(0.0)
         .gap(5.0)
+        .children(environment_bar(display_view, kit))
         .children((!compact).then(|| turn_order(view, kit)))
-        .child(board_el);
+        .child(board_el)
+        .children(environment_legend(display_view, kit));
     if let Some(notice) = &state.bbk.notice {
         board_column =
             board_column.child(quiet(notice.clone(), kit).key("bbk-notice").role("status"));
@@ -1633,12 +1936,30 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         preferences,
         kit,
     );
+    let observer_switch = view
+        .environment
+        .as_ref()
+        .filter(|environment| environment.observer.is_none())
+        .and_then(|_| view.active_unit.as_ref())
+        .and_then(|unit| {
+            [Team::P1, Team::P2]
+                .into_iter()
+                .find(|team| *team != view.perspective && view.order[team.index()].contains(unit))
+        })
+        .map(|team| {
+            ActionButton::new(format!("View {} unit", team.label()))
+                .key("bbk-active-view")
+                .icon(&icons::OBSERVE)
+                .on_press(|state: &mut State| state.bbk_set_perspective(team))
+                .build(kit, preferences, None)
+        });
     let side = rune::col()
         .key("bbk-side-column")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
         .children(compact.then(|| turn_order(view, kit)))
+        .children(observer_switch)
         .children(controls)
         .child(narration);
     let main = if two_columns {

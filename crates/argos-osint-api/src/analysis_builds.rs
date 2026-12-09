@@ -16,6 +16,7 @@ use sha2::Sha256;
 use super::analysis_error;
 use super::plan_stages;
 use super::request_conflict;
+use super::AnalysisAdmission;
 use super::DispatchError;
 use super::LocalGateway;
 use super::ResolvedRequest;
@@ -204,7 +205,7 @@ impl LocalGateway {
                 &run,
                 request_id,
                 &plan.plan_id,
-                Some((&key, &plan)),
+                AnalysisAdmission::Confirmed(&key, &plan),
             )
             .await
         {
@@ -232,7 +233,10 @@ impl LocalGateway {
     }
 }
 
-fn profile_key(context: &ResolvedRequest, scope: &AnalysisScope) -> Result<String, DispatchError> {
+pub(super) fn profile_key(
+    context: &ResolvedRequest,
+    scope: &AnalysisScope,
+) -> Result<String, DispatchError> {
     let registered = context.registered()?;
     let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
     analysis::profile_key(

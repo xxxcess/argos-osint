@@ -71,6 +71,7 @@ pub mod embed;
 pub mod events;
 pub mod evidence;
 pub mod explore;
+pub mod graph_policy;
 pub mod hardware;
 mod http_client;
 pub mod intel_recon;

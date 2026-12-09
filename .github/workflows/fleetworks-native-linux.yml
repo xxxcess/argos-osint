@@ -509,6 +509,11 @@ jobs:
             --scene bbk-apps \
             --scene bbk-apps-starting \
             --scene bbk-setup \
+            --scene bbk-v4-setup \
+            --scene bbk-v4-noon \
+            --scene bbk-v4-midnight \
+            --scene bbk-v4-discovery \
+            --scene bbk-v4-timeline \
             --scene bbk-game \
             --scene bbk-trace \
             --scene bbk-confirm \
@@ -562,6 +567,13 @@ jobs:
             --scene analysis-oracle \
             --scene analysis-stage-blocked \
             --scene analysis-inline-evidence \
+            --scene analysis-exploration-entry \
+            --scene analysis-exploration-initialize \
+            --scene analysis-exploration-explore \
+            --scene analysis-exploration-verify \
+            --scene analysis-exploration-publish \
+            --scene analysis-exploration-no-finding \
+            --scene analysis-exploration-reconnecting \
             --scene analysis-jobs-running \
             --scene analysis-jobs-failed \
             --scene analysis-published \

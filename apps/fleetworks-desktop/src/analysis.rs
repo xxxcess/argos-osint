@@ -88,6 +88,8 @@ pub(crate) struct ProductModal {
 #[derive(Default)]
 pub(crate) struct AnalysisState {
     pub(crate) builds: product_build::ProductBuilds,
+    pub(crate) exploration: Option<exploration::Exploration>,
+    exploration_generation: u64,
     pub(crate) data: Option<DataPage>,
     pub(crate) datasets: Load<Vec<DatasetRef>>,
     pub(crate) profile: Load<DatasetRef>,
@@ -439,6 +441,7 @@ impl State {
 
     pub(crate) fn close_analysis_data(&mut self, tx: &mut Tx) {
         self.analysis.data = None;
+        self.hide_analysis_exploration();
         self.analysis.stage();
         self.analysis.csv.path = None;
         self.analysis.csv.headers = Load::Idle;
@@ -822,10 +825,13 @@ impl State {
         tx.focus(modal.opener.clone(), tx.focus_visible());
         if let Some(run) = self.analysis.run.as_ref().filter(|run| modal.accepts(run)) {
             modal.run = Load::Ready(run.clone());
+        }
+        let ready = matches!(&modal.run, Load::Ready(run) if modal.accepts(run));
+        if ready {
             self.analysis.expanded.insert(0);
-            self.analysis.product_modal = Some(modal);
-        } else {
-            self.analysis.product_modal = Some(modal);
+        }
+        self.analysis.product_modal = Some(modal);
+        if !ready {
             self.refresh_analysis_output();
         }
     }
@@ -1309,6 +1315,7 @@ impl State {
             return restore_focus.is_some();
         }
         let mut changed = self.poll_product_builds(now, tx) || restore_focus.is_some();
+        changed |= self.poll_analysis_exploration(now, tx);
         if !self.analysis_supported() {
             return changed;
         }
@@ -1402,6 +1409,7 @@ impl ProductModal {
     }
 }
 
+pub(crate) mod exploration;
 mod fixtures;
 mod import_preview;
 pub(crate) mod product_build;
@@ -1414,10 +1422,12 @@ mod tests {
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::Stage;
+    use fleetworks_contracts::analysis::StageStatus;
 
     use crate::app::Page;
     use crate::app::State;
 
+    use super::exploration::Phase;
     use super::DataPage;
     use super::FieldRole;
 
@@ -1714,6 +1724,63 @@ mod tests {
         state.set_analysis_role(FieldRole::Group, Some("Region".to_owned()));
         state.submit_analysis_run(mode);
         assert_ne!(state.analysis.last_request, next);
+    }
+
+    #[test]
+    fn exploration_starts_against_the_displayed_revision_and_reuses_an_uncertain_request() {
+        let mut runtime = runtime("exploration-entry", (640.0, 480.0));
+        press(&mut runtime, "analysis-exploration-open");
+        assert!(matches!(
+            &runtime.state.analysis.last_request,
+            Some(AnalysisRequest::LatestExploration { scope }) if scope.revision == "delivery-20260907"
+        ));
+        press(&mut runtime, "analysis-exploration-start");
+        let first = runtime.state.analysis.last_request.clone();
+        assert!(matches!(
+            &first,
+            Some(AnalysisRequest::ExplorationStart { scope, .. }) if scope.revision == "delivery-20260907"
+        ));
+        press(&mut runtime, "analysis-exploration-start");
+        assert_eq!(runtime.state.analysis.last_request, first);
+    }
+
+    #[test]
+    fn exploration_keeps_a_reviewed_stage_while_live_receipts_advance() {
+        let mut runtime = runtime("exploration-verify", (1280.0, 800.0));
+        press(&mut runtime, "analysis-exploration-initialize");
+        runtime.update(|state, _| {
+            let exploration = state
+                .analysis
+                .exploration
+                .as_mut()
+                .expect("open exploration");
+            assert_eq!(exploration.review_phase, Some(Phase::Initialize));
+            let snapshot = exploration.snapshot.as_mut().expect("saved exploration");
+            snapshot.run.receipts[Stage::ALL.len() - 1].status = StageStatus::Running;
+            assert_eq!(Phase::current(&snapshot.run), Phase::Publish);
+        });
+        runtime.frame(0.5);
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_phase,
+            Some(Phase::Initialize)
+        );
+        press(&mut runtime, "analysis-exploration-live");
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_phase,
+            None
+        );
     }
 
     #[test]

@@ -46,6 +46,7 @@ use crate::views::line;
 use crate::views::quiet;
 
 pub(crate) mod build;
+mod exploration;
 mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -214,7 +215,10 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         .for_view(state.fixture, cx.is_reduced_motion());
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
-        Some(DataPage::Profile) => profile_page(state, preferences, kit),
+        Some(DataPage::Profile) => {
+            exploration::dialog(state, cx, preferences, kit, layers);
+            profile_page(state, preferences, kit)
+        }
         Some(DataPage::OpeningJob) => opening_job(state, preferences, kit),
         Some(DataPage::Lens(lens)) => {
             let compact = cx
@@ -746,6 +750,9 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     preferences,
                     kit,
                 ));
+            if state.analysis_exploration_available() {
+                body = body.child(exploration::entry(preferences, kit));
+            }
             body = body.child(product_list(
                 Some(state),
                 &profile.products,
@@ -1085,14 +1092,14 @@ fn product_overview(
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
     if let Some(chart) = &finding.chart {
-        if let Some(chart) = visuals::chart(chart, index, chart_width, mark, kit) {
+        if let Some(chart) = visuals::chart(chart, index, chart_width, mark, true, kit) {
             summary = summary.child(chart);
         } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
             summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
         }
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
         summary = summary.child(
-            visuals::relationship_graph(nodes, edges, index, chart_width, mark, kit)
+            visuals::relationship_graph(nodes, edges, index, chart_width, mark, true, kit)
                 .unwrap_or_else(|| graph(nodes, edges, None, kit)),
         );
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {

@@ -1,18 +1,18 @@
-//! Offline simulations and policy training on the same pure BBK engine the app uses.
+//! Offline calibration and simulation using the same pure BBK engine as the app.
 
 // The backend crate also builds RocksDB and workstation services. Compile only
 // the engine modules for this offline binary, with the workspace lockfile.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
 mod bbk;
-mod dataset;
+#[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
+mod graph_policy;
 mod matches;
 mod report;
-mod train;
+mod simulation;
 
 use std::fs;
 use std::io::BufWriter;
-use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -32,7 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Compare the same seeded games under V2 and V3.
+    /// Compare seeded games under V2 and V3 using deterministic policies.
     Balance {
         #[arg(long, value_enum, default_value_t = matches::Suite::Calibration)]
         suite: matches::Suite,
@@ -41,65 +41,22 @@ enum Command {
         seeds: u16,
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
         jobs: u8,
-        /// Re-run the same matrix with this model on both teams under V3.
-        #[arg(long)]
-        model: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
-    /// Write versioned V3, search-labelled candidate groups from complete games.
-    Generate {
-        #[arg(long, value_enum, default_value_t = dataset::Split::Train)]
-        split: dataset::Split,
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    /// Run version-4 games and optionally emit unit-local transitions as JSONL.
+    Simulate {
+        #[arg(long, default_value_t = 36, value_parser = clap::value_parser!(u32).range(1..=100_000))]
         games: u32,
-        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=256))]
-        rollouts: u16,
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=8))]
-        horizon: u8,
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-        jobs: u8,
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        /// Repeat for the completed calibration, varied and unequal V2/V3 suites.
+        #[arg(long, value_enum, default_value_t = simulation::Split::Train)]
+        split: simulation::Split,
         #[arg(long)]
-        balance_report: Vec<PathBuf>,
-        /// Optionally mix in self-play by an existing checkpoint.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        #[arg(long)]
-        output: PathBuf,
+        transitions: Option<PathBuf>,
     },
-    /// Fit candidate rankings on CPU and export native-compatible FP32 weights.
-    Train {
-        #[arg(long)]
-        dataset: PathBuf,
-        #[arg(long)]
-        validation: Option<PathBuf>,
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=40))]
-        epochs: u8,
-        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(1..=512))]
-        batch_size: u16,
-        #[arg(long, default_value_t = 5)]
-        seed: u64,
-        #[arg(long)]
-        output: PathBuf,
-    },
-    /// Evaluate a candidate against independent held-out opponents.
-    Evaluate {
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        previous_model: Option<PathBuf>,
-        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=128))]
-        seeds: u16,
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-        jobs: u8,
-        #[arg(long)]
-        output: PathBuf,
-    },
+    /// Profile the message-passing inference prototype on a synthetic graph.
+    ProfileEncoder,
 }
 
 fn main() -> Result<()> {
@@ -108,89 +65,32 @@ fn main() -> Result<()> {
             suite,
             seeds,
             jobs,
-            model,
             output,
-        } => {
-            let model = load_model(model.as_deref())?;
-            let result = report::balance(suite, seeds, jobs, model.as_ref())?;
-            write_json(&output, &result)
-        }
-        Command::Generate {
-            split,
+        } => write_json(&output, &report::balance(suite, seeds, jobs)?),
+        Command::Simulate {
             games,
-            rollouts,
-            horizon,
-            jobs,
             seed,
-            balance_report,
-            checkpoint,
-            output,
+            split,
+            transitions,
         } => {
-            if games > 1000 || !balance_report.is_empty() {
-                report::verify_calibration(&balance_report)?;
-            }
-            let checkpoint = load_model(checkpoint.as_deref())?;
-            let summary = dataset::generate(
-                &output,
-                dataset::Generation {
-                    split,
-                    games,
-                    rollouts,
-                    horizon,
-                    jobs,
-                    seed,
-                },
-                checkpoint.as_ref(),
-            )?;
-            println!("{}", serde_json::to_string(&summary)?);
+            let report = if let Some(path) = transitions {
+                write_file(&path, |writer| {
+                    simulation::simulate(games, seed, split, Some(writer))
+                })?
+            } else {
+                simulation::simulate(games, seed, split, None)?
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Command::Train {
-            dataset,
-            validation,
-            checkpoint,
-            epochs,
-            batch_size,
-            seed,
-            output,
-        } => {
-            let checkpoint = load_model(checkpoint.as_deref())?;
-            let (model, receipt) = train::train(
-                &dataset,
-                validation.as_deref(),
-                checkpoint.as_ref(),
-                epochs,
-                usize::from(batch_size),
-                seed,
-            )?;
-            write_file(&output, |writer| Ok(writer.write_all(&model.to_bytes())?))?;
-            println!("{}", serde_json::to_string(&receipt)?);
+        Command::ProfileEncoder => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&graph_policy::profile_fixture()?)?
+            );
             Ok(())
-        }
-        Command::Evaluate {
-            model,
-            previous_model,
-            seeds,
-            jobs,
-            output,
-        } => {
-            let candidate = load_model(Some(&model))?.context("candidate model required")?;
-            let previous = load_model(previous_model.as_deref())?;
-            let result = report::evaluate(&candidate, previous.as_ref(), seeds, jobs)?;
-            write_json(&output, &result)
         }
     }
-}
-
-fn load_model(path: Option<&Path>) -> Result<Option<bbk::policy::Policy>> {
-    path.map(|path| {
-        let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut bytes = Vec::with_capacity(bbk::policy::MODEL_BYTES);
-        file.take((bbk::policy::MODEL_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        bbk::policy::Policy::from_bytes(&bytes).with_context(|| format!("load {}", path.display()))
-    })
-    .transpose()
 }
 
 fn write_json(output: &Path, value: &impl Serialize) -> Result<()> {

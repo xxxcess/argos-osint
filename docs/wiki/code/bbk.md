@@ -18,9 +18,19 @@ The companion reports `AppPhase` through `apps_list` after probing BBK storage. 
 
 ## Rules
 
-New games use `fleetworks_contracts::bbk::RULESET_V3`. Sessions store their ruleset, and V1 and V2 retain their original mechanics and canonical hashes.
+The native setup uses `RULESET_V4` when the companion advertises simulation support. It offers **Classic**, **Control**, and **Discovery** and an all-Auto-pilot preset. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Create requests from earlier clients select V3.
 
-| Area | V3 (new sessions) | V1 differences |
+In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
+
+| Mode | Objective |
+| --- | --- |
+| Classic | Elimination and the inherited sudden-death rules |
+| Control | Hold the central 2×2 zone uncontested at the end of a pair of turns. More points wins at turn 60. |
+| Discovery | Reveal distinct traversable cells. Greater coverage wins at turn 60. |
+
+Elimination can finish any mode. V4 uses the V3 unit roster and costs below, with structure-aware targeting and effects.
+
+| Area | V3 | V1 differences |
 | --- | --- | --- |
 | Board | 14×14 open field, orthogonal steps, Manhattan ranges; units block movement, bombs do not | same |
 | Rosters | 1–3 units per player, any mix; locked order; first player drawn 50/50 once and recorded | same |
@@ -63,36 +73,30 @@ A third Knight attack is rejected with `attack_limit` and spends nothing. The cl
 
 ## Auto pilot
 
-Toggle **Auto pilot** per unit during setup. A ready Embedded BBK service runs its own decision engine on the CPU. The engine uses a deterministic route if the weights are missing, corrupt, or incompatible. The same controls work offline with the Assistant disabled.
+Toggle **Auto pilot** per unit during setup. A ready Embedded companion runs the deterministic planner independently of the Inbox Assistant.
 
-The planner generates a bounded set of complete routes from the acting team's view, including End Turn. Its inputs exclude hidden bombs, private opponent decisions, and the engine's RNG checkpoint. The shared 256 → 128 → 64 → 1 FP32 network scores each route. The best route in each posture supplies its posture score, and the engine applies the highest-ranked route. The service replans after a committed interruption or rejection when it still owns the turn.
+For V4, the planner receives the acting unit’s visible cells and contacts, its own dated observations, and the public environment. It considers primitive actions, including End Turn, checks the objective and available AP, and ranks the candidates with deterministic scores. The rules engine validates and commits one action before the planner observes again. Older rulesets use their deterministic route planner with team-level bomb visibility.
 
-The native board shows each unit's class. Human players trace or target on the board. The dedicated Unit Controls section on the right shows AP, available actions and inline confirmation. The adjacent narration shows the active unit's profile and turn progress. It reads revision-scoped Observe, Posture, Route, Execute and Published events over private IPC. Execution rows come from committed actions and include ghost acquisitions. Candidate projections and raw ranking scores belong to the acting side. The other side sees the public actions. Completed turns can be reviewed from the pagination dots or Data → BBK.
+The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. Data → BBK reads saved turn snapshots and historical policy receipts.
 
-Data → BBK stores numerical policy records as V3, including checksum, feature and planner versions, candidate scores, estimated outcomes, selections and fallback status. The timeline links the choice to executed or interrupted actions and recorded effects. V2 records retain their original GPT-2 diagnostic fields. Numerical policy scores are ranking values.
+### Offline simulation
 
-### Policy installation and training
-
-The companion reads `bbk-policy.f32` from its workstation state root once at startup. The file carries its ruleset, feature schema, planner version and SHA-256 digest. Install a qualified `candidate-policy.bbk` checkpoint as `bbk-policy.f32` when deploying weights. Candidate builds work with the fallback before a checkpoint passes evaluation.
-
-The `bbk-trainer` binary runs staged, seeded calibration, generates training data with bounded information-set search, trains the network on CPU, and evaluates it using held-out games. GitHub Actions runs a small smoke pipeline on matching PR changes. The **BBK policy calibration and training** workflow provides an opt-in training run and retains balance, training, and assessment artifacts. See the [trainer guide](../../../tools/bbk-trainer/README.md) for commands and balance results.
+The `bbk-trainer` command records V4 transitions using the same observation and primitive-selection functions as live play. It also retains deterministic V2/V3 balance diagnostics. The separate graph encoder prototype measures synthetic CPU inference. Learned policy rollout follows graph model training, held-out qualification and transfer evaluation. See the [trainer guide](../../../tools/bbk-trainer/README.md).
 
 ## Service and storage
 
 - `argos_osint_api::bbk::BbkService` serializes each session, validates turn, controller epoch, AP and rules, and commits each atomic action before acknowledging it. Retrying a committed request ID reconciles its accepted steps with the live board without applying them again. An Auto pilot retry also restores the batch's saved decisions in the requested perspective. A stale revision is rejected without spending AP or drawing RNG.
-- Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_decision` (one Auto pilot selection per row, keyed by the revision its shortlist was issued at; written right after the plan's actions commit, so a lost write only reads as "not recorded"), `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure, and V3 ghost acquisition).
-- Views are projected before serialization. They never carry the RNG checkpoint, the hash, or an opponent's hidden bomb. Sessions are scoped to the registered workstation.
+- Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_decision` (one Auto pilot selection per row, keyed by the starting revision and written after action commit), `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure, and V3 ghost acquisition).
+- The registered workstation receives projected views. V4 exposes the active unit’s own observation or the public environment for the other team. Private snapshots retain canonical replay state and V4 skips global entity and relation indexing.
 - BBK tables sit outside the OSINT memory graph and its retention policies.
 
 ## Timeline frames
 
-The timeline shows each turn's end snapshot and an **event n of m** label. Stepping events derives intermediate frames from the previous turn's end snapshot plus this turn's recorded events (`SessionView::apply_recorded`); it applies recorded outcomes only and never runs rules or draws randomness.
-
-While a game is active, earlier-turn boards and event details hide the opposing player's planted bomb squares. The event list still records that a unit planted a bomb. Completed timelines show the recorded planting details.
+The timeline shows recorded turn-end frames. V4 playback uses the acting unit’s closed-turn observation and projected events. The other team sees the public game state. Legacy timelines also step individual events by replaying the recorded effects into the view.
 
 ## Verification
 
-- `bbk-trainer` tests and the calibration, training and evaluation workflow exercise the same pure game and policy modules used by the companion.
+- `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.
 - `fleetworks-contracts` covers V3 events, legacy decision projection and typed progress IPC.
-- `argos-osint-api` and the Embedded storage tests cover fallback, policy selection, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
+- `argos-osint-api` and the Embedded storage tests cover per-action observations, replay, owner isolation and redaction. `argos-api-host` parity covers private Apps routes and the equivalent Distributed 404 responses.
 - Native BBK tests and Rune scenes exercise the production setup, board, turn narration and timeline at 1280×800 and 640×480.

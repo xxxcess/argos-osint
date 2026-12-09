@@ -1,4 +1,4 @@
-//! Perspective-limited route generation, tactical evidence and numerical ranking.
+//! Deterministic route generation and tactical evidence for legacy BBK rulesets.
 
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
@@ -9,12 +9,9 @@ use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::Team;
 
-use super::features;
 use super::perspective;
 use super::planner;
 use super::planner::Plan;
-use super::policy::Policy;
-use super::policy::INPUTS;
 use super::rules::Actor;
 use super::rules::GameState;
 use super::rules::Unit;
@@ -95,14 +92,13 @@ impl RouteEvidence {
     }
 }
 
-/// A legal candidate with deterministic, versioned features and UI evidence.
-#[derive(Clone, Debug, PartialEq)]
+/// A legal candidate with deterministic route evidence for the UI.
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct Candidate {
     pub plan: Plan,
     pub posture: Posture,
     pub evidence: RouteEvidence,
-    pub features: [f32; INPUTS],
 }
 
 impl Candidate {
@@ -150,7 +146,6 @@ impl Candidate {
             }
         });
         Some(Self {
-            features: features::encode(belief, rules, active, &plan, posture, evidence),
             plan,
             posture,
             evidence,
@@ -178,7 +173,7 @@ pub fn candidates(state: &GameState) -> Vec<Candidate> {
     else {
         return Vec::new();
     };
-    let Some(rules) = Ruleset::for_version(state.ruleset) else {
+    let Some(rules) = Ruleset::for_version(state.ruleset).filter(|rules| rules.version <= 3) else {
         return Vec::new();
     };
     let belief = perspective::belief_state(state, unit.team);
@@ -296,44 +291,4 @@ fn non_move(plan: &Plan) -> impl Iterator<Item = &Command> {
     plan.commands
         .iter()
         .filter(|cmd| !matches!(cmd, Command::Move { .. }))
-}
-
-/// A candidate's stable index and optional neural ranking score.
-#[derive(Clone, Copy, Debug, PartialEq)]
-#[non_exhaustive]
-pub struct ScoredCandidate {
-    pub index: usize,
-    pub score: Option<f32>,
-}
-
-/// Score all routes in a single pool before deriving their posture. Ties preserve
-/// deterministic order. A missing model or invalid score keeps planner order.
-#[must_use]
-pub fn rank(candidates: &[Candidate], model: Option<&Policy>) -> Vec<ScoredCandidate> {
-    let neural = model.and_then(|model| {
-        candidates
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| {
-                let score = model.score(&candidate.features);
-                score.is_finite().then_some(ScoredCandidate {
-                    index,
-                    score: Some(score),
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-    });
-    match neural {
-        Some(mut ranked) => {
-            ranked.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            ranked
-        }
-        None => (0..candidates.len())
-            .map(|index| ScoredCandidate { index, score: None })
-            .collect(),
-    }
 }

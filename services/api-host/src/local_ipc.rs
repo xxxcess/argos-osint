@@ -556,7 +556,7 @@ mod embedded {
                 jobs_enabled: true,
             };
             let model_admission = Arc::new(tokio::sync::Mutex::new(()));
-            let bbk = crate::bbk_service::BbkWorker::new(&repo, &layout.root).await;
+            let bbk = crate::bbk_service::BbkWorker::new(&repo);
             bbk.start().await;
             let mut gateway = LocalGateway::new(state, services, capability_config)?
                 .with_bbk(bbk.service())

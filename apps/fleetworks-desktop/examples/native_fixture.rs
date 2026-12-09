@@ -1247,6 +1247,27 @@ mod native {
                     analysis_scene(state, "profiling")
                 }),
                 ("analysis-profile", |state| analysis_scene(state, "profile")),
+                ("analysis-exploration-entry", |state| {
+                    analysis_scene(state, "exploration-entry")
+                }),
+                ("analysis-exploration-initialize", |state| {
+                    analysis_scene(state, "exploration-initialize")
+                }),
+                ("analysis-exploration-explore", |state| {
+                    analysis_scene(state, "exploration-explore")
+                }),
+                ("analysis-exploration-verify", |state| {
+                    analysis_scene(state, "exploration-verify")
+                }),
+                ("analysis-exploration-publish", |state| {
+                    analysis_scene(state, "exploration-publish")
+                }),
+                ("analysis-exploration-no-finding", |state| {
+                    analysis_scene(state, "exploration-no-finding")
+                }),
+                ("analysis-exploration-reconnecting", |state| {
+                    analysis_scene(state, "exploration-reconnecting")
+                }),
                 ("analysis-build-confirmation", |state| {
                     analysis_scene(state, "build-confirmation")
                 }),
@@ -1328,6 +1349,11 @@ mod native {
                 ("bbk-apps", bbk_scenes::apps_tab),
                 ("bbk-apps-starting", bbk_scenes::apps_starting),
                 ("bbk-setup", bbk_scenes::setup),
+                ("bbk-v4-setup", bbk_scenes::simulation_setup),
+                ("bbk-v4-noon", bbk_scenes::simulation_noon),
+                ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
+                ("bbk-v4-discovery", bbk_scenes::simulation_discovery),
+                ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
                 ("bbk-game", bbk_scenes::game),
                 ("bbk-trace", bbk_scenes::trace),
                 ("bbk-confirm", bbk_scenes::confirm),

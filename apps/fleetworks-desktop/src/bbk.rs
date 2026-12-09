@@ -14,6 +14,7 @@ use fleetworks_contracts::bbk::AutopilotAvailability;
 use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::AutopilotProgressQuery;
 use fleetworks_contracts::bbk::AutopilotRequest;
+use fleetworks_contracts::bbk::BoardEnvironment;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
 use fleetworks_contracts::bbk::CommandReceipt;
@@ -21,8 +22,10 @@ use fleetworks_contracts::bbk::CommandRequest;
 use fleetworks_contracts::bbk::ControlRequest;
 use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::EventRecord;
+use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
+use fleetworks_contracts::bbk::RememberedContact;
 use fleetworks_contracts::bbk::RosterEntry;
 use fleetworks_contracts::bbk::Ruleset;
 use fleetworks_contracts::bbk::SessionCreateRequest;
@@ -32,6 +35,7 @@ use fleetworks_contracts::bbk::SessionSummary;
 use fleetworks_contracts::bbk::SessionView;
 use fleetworks_contracts::bbk::SessionsPage;
 use fleetworks_contracts::bbk::SessionsQuery;
+use fleetworks_contracts::bbk::SimulationConfig;
 use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::Trace;
 use fleetworks_contracts::bbk::TraceStop;
@@ -39,6 +43,8 @@ use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::UnitKind;
 use fleetworks_contracts::bbk::UnitView;
 use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
+use fleetworks_contracts::bbk::BBK_SIMULATION_CAPABILITY;
+use fleetworks_contracts::bbk::RULESET_V4;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
@@ -89,11 +95,13 @@ pub(crate) struct PendingSpend {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Setup {
     pub(crate) rosters: [Vec<RosterEntry>; 2],
+    pub(crate) mode: GameMode,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
+            mode: GameMode::Classic,
             rosters: [
                 vec![
                     RosterEntry::new(UnitKind::Knight, false),
@@ -107,6 +115,12 @@ impl Default for Setup {
                 ],
             ],
         }
+    }
+}
+
+impl Setup {
+    pub(crate) fn all_autopilot(&self) -> bool {
+        self.rosters.iter().flatten().all(|entry| entry.autopilot)
     }
 }
 
@@ -154,7 +168,7 @@ impl Timeline {
             return;
         };
         let count = turn.events.len();
-        if count == 0 {
+        if count == 0 || turn.end.environment.is_some() {
             return;
         }
         self.event = Some(match (self.event, delta < 0) {
@@ -165,12 +179,12 @@ impl Timeline {
         });
     }
 
-    /// The board to show: the turn's end snapshot, or, while stepping events, the previous
-    /// turn's end with this turn's recorded events applied up to the selected one.
+    /// Use the saved end-of-turn projection. Legacy games can also step their recorded events.
     #[must_use]
     pub(crate) fn frame(&self) -> Option<SessionView> {
         let current = self.current()?;
-        let mut frame = if let (Some(event), Some(previous)) = (
+        let mut frame = if let (None, Some(event), Some(previous)) = (
+            &current.end.environment,
             self.event,
             self.selected
                 .checked_sub(1)
@@ -258,9 +272,12 @@ impl BbkState {
     pub(crate) fn perspective(&self) -> Team {
         self.perspective
             .or_else(|| {
-                self.view
-                    .as_ref()
-                    .and_then(|view| view.active().map(|unit| unit.team))
+                let view = self.view.as_ref()?;
+                if view.environment.is_some() {
+                    Some(view.perspective)
+                } else {
+                    view.active().map(|unit| unit.team)
+                }
             })
             .unwrap_or(Team::P1)
     }
@@ -314,6 +331,11 @@ pub(crate) fn spend_for(
     let cost = rules.action_cost(kind)?;
     if unit.ap < cost {
         return None;
+    }
+    if let (Some(environment), Some(cell)) = (&view.environment, target) {
+        if environment.is_structure(cell) || !environment.clear_line(unit.cell, cell) {
+            return None;
+        }
     }
     let (command, summary) = match kind {
         ActionKind::Attack => {
@@ -494,6 +516,13 @@ impl State {
         }
     }
 
+    pub(crate) fn bbk_simulation_supported(&self) -> bool {
+        matches!(&self.bbk.apps, Load::Ready(status) if status.listed().any(|app| {
+            app.id == fleetworks_contracts::bbk::BBK_APP_ID
+                && app.capabilities.iter().any(|capability| capability == BBK_SIMULATION_CAPABILITY)
+        }))
+    }
+
     pub(crate) fn refresh_apps(&mut self) {
         if !self.apps_supported() {
             if !self.fixture {
@@ -627,9 +656,10 @@ impl State {
 
     /// Change a roster: add a type (capped at the ruleset's maximum) or remove a row.
     pub(crate) fn bbk_add_unit(&mut self, team: Team, kind: UnitKind) {
+        let autopilot = self.bbk.setup.all_autopilot() && self.bbk_setup_autopilot().available;
         let roster = &mut self.bbk.setup.rosters[team.index()];
         if roster.len() < usize::from(Ruleset::current().max_units) {
-            roster.push(RosterEntry::new(kind, false));
+            roster.push(RosterEntry::new(kind, autopilot));
         }
     }
 
@@ -662,6 +692,16 @@ impl State {
         }
     }
 
+    pub(crate) fn bbk_simulation_preset(&mut self) {
+        if self.bbk.busy || !self.bbk_setup_autopilot().available {
+            return;
+        }
+        let enabled = !self.bbk.setup.all_autopilot();
+        for entry in self.bbk.setup.rosters.iter_mut().flatten() {
+            entry.autopilot = enabled;
+        }
+    }
+
     /// Lock rosters and start. Auto pilot switches only carry while Auto pilot is available.
     pub(crate) fn bbk_start(&mut self) {
         if self.bbk.busy {
@@ -677,21 +717,33 @@ impl State {
         let Some(request_id) = self.bbk_request_id() else {
             return;
         };
+        let simulation = self.bbk_simulation_supported().then_some(SimulationConfig {
+            mode: self.bbk.setup.mode,
+            ..SimulationConfig::default()
+        });
+        let expects_simulation = simulation.is_some();
         let request = SessionCreateRequest {
             request_id,
             name: None,
             p1,
             p2,
+            simulation,
         };
         self.bbk.busy = true;
         self.bbk.error = None;
         self.bbk.game_request = self.bbk_launch(
             move |client| async move { client.bbk_create_session(&request).await },
-            |state, result| {
+            move |state, result| {
                 state.bbk.busy = false;
                 state.bbk.game_request = None;
                 match result {
                     Ok(view) => {
+                        if expects_simulation && view.environment.is_none() {
+                            state.bbk.notice = Some(
+                                "This game uses legacy rules. Update the Embedded companion for game modes and unit sight."
+                                    .to_owned(),
+                            );
+                        }
                         state.bbk.perspective = None;
                         state.bbk.view = Some(view);
                         state.bbk.screen = Screen::Game;
@@ -896,7 +948,10 @@ impl State {
 
     /// Keyboard alternative: arrows move the cursor (and extend a path in Move mode).
     pub(crate) fn bbk_board_arrow(&mut self, dx: i8, dy: i8) {
-        let board = Ruleset::current().board_size;
+        let Some(view) = self.bbk.view.as_ref() else {
+            return;
+        };
+        let board = rules_of(view).board_size;
         let Some(origin) = self
             .bbk
             .cursor
@@ -1462,8 +1517,90 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
         bombs,
         outcome: None,
         controller_epoch: 2,
+        environment: None,
         autopilot: AutopilotAvailability::ready(),
     }
+}
+
+/// Synthetic unit projection from the handoff board at either of its two clock phases.
+fn fixture_simulation_view(mode: GameMode, midnight: bool, autopilot: bool) -> SessionView {
+    let mut view = fixture_view(Team::P1, "P1-B1", autopilot);
+    view.name = "Visibility field".into();
+    view.ruleset_version = RULESET_V4.version;
+    let positions = [[2, 11], [4, 9], [3, 11], [11, 9], [9, 6], [3, 6]];
+    for (unit, cell) in view.units.iter_mut().zip(positions) {
+        unit.cell = Cell::from(cell);
+    }
+    let observer = view.active().expect("the fixture keeps its observer");
+    let origin = observer.cell;
+    let structures = [
+        [[8, 4], [8, 5], [8, 6], [8, 7], [9, 4], [9, 5]],
+        [[1, 2], [2, 2], [3, 2], [1, 3], [2, 3], [3, 3]],
+    ]
+    .into_iter()
+    .map(|structure| structure.into_iter().map(Cell::from).collect())
+    .collect();
+    let control_zone = if mode == GameMode::Control {
+        [[6, 6], [6, 7], [7, 6], [7, 7]]
+            .into_iter()
+            .map(Cell::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut environment = BoardEnvironment {
+        mode,
+        hour: if midnight { 0 } else { 12 },
+        completed_turns: if midnight { 18 } else { 12 },
+        sight_radius: if midnight { 5 } else { 8 },
+        structures,
+        control_zone,
+        visible_cells: Vec::new(),
+        known_cells: Vec::new(),
+        last_seen: Vec::new(),
+        last_seen_bombs: Vec::new(),
+        scores: match mode {
+            GameMode::Classic => [0, 0],
+            GameMode::Control => [3, 2],
+            GameMode::Discovery => [116, 93],
+        },
+        reachable_cells: 184,
+        observer: Some(observer.id.clone()),
+        active_controller: Some(observer.controller),
+    };
+    for y in 0..RULESET_V4.board_size {
+        for x in 0..RULESET_V4.board_size {
+            let cell = Cell::new(x, y);
+            let distance = origin.distance(cell);
+            if distance <= 8 && environment.clear_line(origin, cell) {
+                environment.known_cells.push(cell);
+                if distance <= environment.sight_radius {
+                    environment.visible_cells.push(cell);
+                }
+            }
+        }
+    }
+    view.units.retain(|unit| {
+        if environment.visible_cells.contains(&unit.cell) {
+            return true;
+        }
+        if environment.known_cells.contains(&unit.cell) {
+            environment.last_seen.push(RememberedContact {
+                unit: unit.id.clone(),
+                team: unit.team,
+                kind: unit.kind,
+                cell: unit.cell,
+                turn: 13,
+            });
+        }
+        false
+    });
+    view.bombs.clear();
+    view.upcoming.clear();
+    view.turn = environment.completed_turns + 1;
+    view.revision += u64::from(environment.completed_turns);
+    view.environment = Some(environment);
+    view
 }
 
 /// Fixture only: a recorded Auto pilot decision for P1's Bomber, as the companion would
@@ -1763,6 +1900,7 @@ impl State {
             phase,
             detail: (phase == AppPhase::Starting).then(|| "BBK is starting".to_owned()),
             resume_session: (phase == AppPhase::Ready).then(|| "bbk-fixture".to_owned()),
+            capabilities: vec![BBK_SIMULATION_CAPABILITY.to_owned()],
         };
         self.bbk.apps = Load::Ready(AppsStatus {
             apps: vec![app(AppPhase::Ready)],
@@ -1789,6 +1927,23 @@ impl State {
                     RosterEntry::new(UnitKind::Knight, false),
                     RosterEntry::new(UnitKind::Knight, false),
                 ];
+            }
+            "v4-setup" => {
+                self.page = crate::app::Page::Apps;
+                self.bbk.screen = Screen::Setup;
+                self.bbk.setup.mode = GameMode::Control;
+                self.bbk_simulation_preset();
+            }
+            "v4-noon" | "v4-midnight" | "v4-discovery" => {
+                let mode = if scene == "v4-discovery" {
+                    GameMode::Discovery
+                } else {
+                    GameMode::Control
+                };
+                game(
+                    self,
+                    fixture_simulation_view(mode, scene == "v4-midnight", false),
+                );
             }
             "game" => game(self, fixture_view(Team::P1, "P1-K1", false)),
             "trace" => {
@@ -2219,6 +2374,41 @@ impl State {
                 });
                 self.reveal_control("bbk-decision-18-route-source");
             }
+            "v4-timeline" => {
+                use fleetworks_contracts::bbk::DecisionSource;
+                self.page = crate::app::Page::Brain;
+                self.bbk.data_open = true;
+                let turns = [false, true].map(|midnight| {
+                    let mut end = fixture_simulation_view(GameMode::Control, midnight, true);
+                    end.turn -= 1;
+                    TurnRecord {
+                        turn: end.turn,
+                        unit: end.active_unit.clone(),
+                        controller: Controller::Autopilot,
+                        source: DecisionSource::Fallback,
+                        end,
+                        events: Vec::new(),
+                        autopilot: Vec::new(),
+                    }
+                });
+                self.bbk.sessions = Load::Ready(vec![SessionSummary {
+                    session: turns[0].end.session.clone(),
+                    name: turns[0].end.name.clone(),
+                    created_at: turns[0].end.created_at.clone(),
+                    status: SessionStatus::Active,
+                    turns: turns[1].turn,
+                    outcome: None,
+                    autopilot_units: 6,
+                }]);
+                self.bbk.timeline = Some(Timeline {
+                    session: turns[0].end.session.clone(),
+                    name: turns[0].end.name.clone(),
+                    turns: Vec::from(turns),
+                    selected: 1,
+                    speed: 1.0,
+                    ..Timeline::default()
+                });
+            }
             "sessions" | "timeline" => {
                 use fleetworks_contracts::bbk::DecisionSource;
                 use fleetworks_contracts::bbk::EventKind;
@@ -2389,6 +2579,7 @@ mod tests {
             bombs: Vec::new(),
             outcome: None,
             controller_epoch: 2,
+            environment: None,
             autopilot: AutopilotAvailability {
                 available,
                 reason: (!available).then(|| "BBK is unavailable".to_owned()),
@@ -2544,6 +2735,34 @@ mod tests {
     }
 
     #[test]
+    fn simulation_preset_applies_to_both_rosters_and_new_rows() {
+        let mut state = State::fixture();
+        assert!(state.seed_bbk_fixture("setup"));
+        assert!(state.bbk_simulation_supported());
+        state.bbk_simulation_preset();
+        assert!(state.bbk.setup.all_autopilot());
+        state.bbk_add_unit(Team::P2, UnitKind::Banner);
+        assert!(state.bbk.setup.all_autopilot());
+        state.bbk_simulation_preset();
+        assert!(state
+            .bbk
+            .setup
+            .rosters
+            .iter()
+            .flatten()
+            .all(|entry| !entry.autopilot));
+        let Load::Ready(apps) = &mut state.bbk.apps else {
+            panic!("BBK catalog fixture is available");
+        };
+        apps.apps[0].capabilities.clear();
+        assert!(!state.bbk_simulation_supported());
+        assert!(
+            state.bbk_setup_autopilot().available,
+            "legacy companion remains usable"
+        );
+    }
+
+    #[test]
     fn apps_are_listed_only_when_healthy() {
         let entry = |phase| AppEntry {
             id: BBK_APP_ID.into(),
@@ -2552,6 +2771,7 @@ mod tests {
             phase,
             detail: None,
             resume_session: None,
+            capabilities: Vec::new(),
         };
         let starting = Load::Ready(AppsStatus {
             apps: vec![entry(AppPhase::Starting)],
@@ -2600,6 +2820,33 @@ mod tests {
             let starting = runtime("apps-starting", size);
             assert!(starting.find("apps-app-open").is_none(), "{size:?}");
             assert!(starting.find("apps-empty").is_some(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn simulation_sight_and_saved_perspectives_render_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let setup = runtime("v4-setup", size);
+            assert!(setup.find("bbk-rules-selection").is_some());
+            assert!(setup.find("bbk-simulation-preset").is_some());
+            let noon = runtime("v4-noon", size);
+            assert!(noon.find("bbk-clock").is_some());
+            assert!(noon.find("bbk-score-P1").is_some());
+            assert!(noon.find("bbk-board-structure-8-5").is_some());
+            assert!(noon.find("P2-K1-avatar").is_some());
+            assert!(
+                noon.find("P2-B1-avatar").is_none(),
+                "terrain occludes the Bomber"
+            );
+            let midnight = runtime("v4-midnight", size);
+            assert!(midnight.find("bbk-board-remembered-11-9").is_some());
+            assert!(
+                midnight.find("P2-K1-avatar").is_none(),
+                "memory is uncertain"
+            );
+            let timeline = runtime("v4-timeline", size);
+            assert!(timeline.find("bbk-replay-board-remembered-11-9").is_some());
+            assert!(timeline.find("bbk-timeline-next-event").is_none());
         }
     }
 

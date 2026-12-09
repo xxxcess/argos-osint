@@ -5,11 +5,14 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 mod charts;
+mod exploration;
 mod products;
 
 pub use charts::ChartData;
 pub use charts::ChartKind;
 pub use charts::ChartMark;
+pub use exploration::AnalysisExploration;
+pub use exploration::ExplorationContext;
 pub use products::tentative_products;
 pub use products::DatasetProduct;
 pub use products::DatasetProfile;
@@ -30,6 +33,8 @@ use serde::Serialize;
 pub const DATASET_ANALYSIS_FEATURE: &str = "dataset-analysis-v1";
 /// Capability for profile-based recommendations and confirmed build attempts.
 pub const ANALYSIS_RECOMMENDATIONS_FEATURE: &str = "analysis-recommendations-v1";
+/// Capability for the pinned, rule-based dataset exploration session.
+pub const ANALYSIS_EXPLORATION_FEATURE: &str = "analysis-exploration-v1";
 
 /// The exact byte ceiling for an uploaded analysis CSV.
 pub const MAX_ANALYSIS_CSV_BYTES: u64 = 1024 * 1024 * 1024;
@@ -686,6 +691,21 @@ pub enum AnalysisRequest {
         request_id: String,
         registration_id: String,
     },
+    ExplorationStart {
+        scope: AnalysisScope,
+        request_id: String,
+        registration_id: String,
+    },
+    ExplorationStatus {
+        request_id: String,
+        registration_id: String,
+    },
+    ExplorationJob {
+        job_id: String,
+    },
+    LatestExploration {
+        scope: AnalysisScope,
+    },
     Run {
         scope: AnalysisScope,
         lens: Lens,
@@ -716,17 +736,9 @@ impl AnalysisRequest {
         match self {
             Self::List => Ok(()),
             Self::Dataset(key) => key.validate(),
-            Self::Profile { scope } | Self::Recommend { scope } => {
-                scope.validate()?;
-                if !scope.fields.is_empty()
-                    || scope.group_field.is_some()
-                    || scope.order_field.is_some()
-                    || scope.target_field.is_some()
-                {
-                    return Err(AnalysisContractError);
-                }
-                Ok(())
-            }
+            Self::Profile { scope }
+            | Self::Recommend { scope }
+            | Self::LatestExploration { scope } => validate_profile_scope(scope),
             Self::ValidateBuild { config } => config.validate(),
             Self::Build {
                 config,
@@ -744,7 +756,20 @@ impl AnalysisRequest {
             Self::BuildStatus {
                 request_id,
                 registration_id,
+            }
+            | Self::ExplorationStatus {
+                request_id,
+                registration_id,
             } => {
+                validate_build_registration(registration_id)?;
+                validate_request_id(request_id)
+            }
+            Self::ExplorationStart {
+                scope,
+                request_id,
+                registration_id,
+            } => {
+                validate_profile_scope(scope)?;
                 validate_build_registration(registration_id)?;
                 validate_request_id(request_id)
             }
@@ -761,7 +786,9 @@ impl AnalysisRequest {
                 validate_request_id(request_id)
             }
             Self::Latest { scope, .. } => scope.validate(),
-            Self::Status { job_id } => validate_identifier(job_id),
+            Self::Status { job_id } | Self::ExplorationJob { job_id } => {
+                validate_identifier(job_id)
+            }
             Self::Cancel { job_id, request_id } => {
                 validate_identifier(job_id)?;
                 validate_request_id(request_id)
@@ -792,10 +819,23 @@ pub enum AnalysisResponse {
     BuildPlan(Box<ProductBuildPlan>),
     BuildInvalid(String),
     BuildAttempt(Option<Box<ProductBuildAttempt>>),
+    Exploration(Option<Box<AnalysisExploration>>),
     Run(AnalysisRun),
     Latest(Option<AnalysisRun>),
     Evidence(AnalysisRow),
     UploadTicket { upload_id: String },
+}
+
+fn validate_profile_scope(scope: &AnalysisScope) -> Result<(), AnalysisContractError> {
+    scope.validate()?;
+    if !scope.fields.is_empty()
+        || scope.group_field.is_some()
+        || scope.order_field.is_some()
+        || scope.target_field.is_some()
+    {
+        return Err(AnalysisContractError);
+    }
+    Ok(())
 }
 
 fn valid_fields(fields: &[String]) -> bool {
@@ -902,6 +942,29 @@ mod tests {
                 response
             );
         }
+    }
+
+    #[test]
+    fn exploration_starts_bind_a_profile_scope_and_original_registration() {
+        let mut scope = AnalysisScope::new(DatasetKey::Actors, "rev-1".to_owned());
+        let start = |scope, registration_id| AnalysisRequest::ExplorationStart {
+            scope,
+            request_id: "explore-1".to_owned(),
+            registration_id,
+        };
+        let request = start(scope.clone(), "reg-1".to_owned());
+        assert!(request.validate().is_ok());
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["request"], "exploration_start");
+        assert_eq!(wire["args"]["registration_id"], "reg-1");
+        assert_eq!(
+            serde_json::from_value::<AnalysisRequest>(wire).unwrap(),
+            request
+        );
+
+        assert!(start(scope.clone(), "".to_owned()).validate().is_err());
+        scope.target_field = Some("outcome".to_owned());
+        assert!(start(scope, "reg-1".to_owned()).validate().is_err());
     }
 
     #[test]

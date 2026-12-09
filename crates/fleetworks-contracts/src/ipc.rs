@@ -3301,6 +3301,7 @@ mod tests {
                 name: Some("Game".into()),
                 p1: vec![RosterEntry::new(UnitKind::Knight, false)],
                 p2: vec![RosterEntry::new(UnitKind::Banner, true)],
+                simulation: None,
             }),
             IpcOperation::BbkSessionsList(SessionsQuery {
                 cursor: Some("k".into()),

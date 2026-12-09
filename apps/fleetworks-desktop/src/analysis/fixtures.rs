@@ -1,7 +1,9 @@
 //! Bounded synthetic replies for the production native views and input tests.
 
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
@@ -10,6 +12,7 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdge;
@@ -24,11 +27,14 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::resource_admission::JobResources;
 use fleetworks_contracts::resource_admission::ResourceVector;
 use fleetworks_contracts::resource_admission::ResourceWait;
 
+use crate::analysis::exploration::Exploration;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
 use crate::analysis::ProductView;
@@ -389,6 +395,106 @@ fn change_finding() -> Finding {
 }
 
 impl State {
+    fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
+        let through = match scene {
+            "entry" | "ready" | "initialize" => Stage::Ingest,
+            "explore" | "reconnecting" => Stage::Analyze,
+            "verify" => Stage::Verify,
+            "publish" | "no-finding" => Stage::Publish,
+            _ => return false,
+        };
+        let capabilities = self
+            .connection
+            .capabilities
+            .get_or_insert_with(Default::default);
+        if !capabilities
+            .features
+            .iter()
+            .any(|feature| feature == ANALYSIS_EXPLORATION_FEATURE)
+        {
+            capabilities
+                .features
+                .push(ANALYSIS_EXPLORATION_FEATURE.to_owned());
+        }
+        if !capabilities
+            .permissions
+            .contains(&Permission::ReadWorkstationActivity)
+        {
+            capabilities
+                .permissions
+                .push(Permission::ReadWorkstationActivity);
+        }
+
+        let source = delivery_fixture();
+        let profile = profile_fixture(&source, false);
+        let scope = AnalysisScope::new(source.key.clone(), source.revision.clone());
+        self.page = Page::Brain;
+        self.analysis.data = Some(DataPage::Profile);
+        self.analysis.datasets = Load::Ready(vec![source.clone()]);
+        self.analysis.use_profile(source.clone());
+        self.analysis.workspace = Load::Ready(profile.clone());
+        let mut exploration = Exploration::new(scope.clone(), source.title.clone());
+        exploration.checked = true;
+        exploration.open = scene != "entry";
+
+        if !matches!(scene, "entry" | "ready") {
+            let mut run = AnalysisRun::new(
+                "fixture-exploration".to_owned(),
+                scope,
+                Lens::Pulse,
+                RunMode::Continue,
+            );
+            run.status = if through == Stage::Publish {
+                RunStatus::Completed
+            } else {
+                RunStatus::Running
+            };
+            for stage in Stage::ALL {
+                let status = if stage < through || run.status == RunStatus::Completed {
+                    StageStatus::Complete
+                } else if stage == through {
+                    StageStatus::Running
+                } else {
+                    StageStatus::Pending
+                };
+                let mut receipt = StageReceipt::new(stage, status);
+                if scene == "no-finding" && stage == Stage::Publish {
+                    receipt.status = StageStatus::Skipped;
+                    receipt.detail = Some("No finding met the support requirements.".to_owned());
+                }
+                if status == StageStatus::Complete {
+                    receipt.rows_read = profile.rows_profiled;
+                    receipt.rows_total = Some(profile.rows_profiled);
+                }
+                run.receipts.push(receipt);
+            }
+            if through >= Stage::Verify && scene != "no-finding" {
+                run.findings.push(delivery_finding());
+            }
+            let context = ExplorationContext::new(
+                source.title,
+                profile.job_id,
+                profile.columns,
+                profile.rows_profiled,
+                vec![Lens::Pulse, Lens::Spectrum],
+                "Dated delivery events support a comparison across weeks.".to_owned(),
+            );
+            let mut snapshot = AnalysisExploration::new(run, context);
+            if scene == "publish" {
+                snapshot.publication = Some(PublishedProduct::new(
+                    Lens::Pulse,
+                    snapshot.run.job_id.clone(),
+                ));
+            }
+            exploration.snapshot = Some(Box::new(snapshot));
+            if scene == "reconnecting" {
+                exploration.read_error = Some("The companion is unavailable.".to_owned());
+            }
+        }
+        self.analysis.exploration = Some(exploration);
+        true
+    }
+
     /// Install one synthetic analysis reply in the normal App, Data or Job view.
     pub fn seed_analysis_fixture(&mut self, scene: &str) -> bool {
         if !self.fixture {
@@ -418,6 +524,10 @@ impl State {
             if !capabilities.permissions.contains(&permission) {
                 capabilities.permissions.push(permission);
             }
+        }
+
+        if let Some(exploration_scene) = scene.strip_prefix("exploration-") {
+            return self.seed_exploration_fixture(exploration_scene);
         }
 
         let csv = dataset(

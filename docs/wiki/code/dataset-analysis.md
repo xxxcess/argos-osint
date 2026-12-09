@@ -12,6 +12,8 @@ The file picker previews tentative products from the column headers. After inges
 
 The originating button shows its own job as it queues, builds, verifies, and publishes. Select **Ready · View product** to open that job's **Overview** and **Evidence**. If it fails, **Review and retry** opens the previous configuration. Overview uses the result's data shape to show a distribution, comparison, trend, or small relationship graph. Select a chart mark or edge to open associated evidence. Both views retain the pinned revision and rows scanned. For a saved result that predates chart values, open its table or use **Open analysis setup** to build an updated product from the same scope.
 
+**Explore dataset** opens a private journey for a completed profile. A rule-based policy selects one eligible lens using the saved schema, coverage, and existing role checks. Initialize shows the profile-backed dataset and fields. Explore, Verify, and Publish follow durable receipts for the selected job. Verify checks the source and calculation. Publish opens the verified product when its commit succeeds, or reports that no product qualified. Return to the same dataset revision to reopen its latest journey.
+
 Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run stage** requires the completed steps before the selected stage. **Build product** works through Publish for the selected product. **Run all lenses** evaluates the seven primitive lenses within the selected scope.
 
 | Lens | Produces |
@@ -39,6 +41,8 @@ The stored profile suggests these products as it accumulates evidence for their 
 The workstation gets typed operations over the companion’s private IPC. Every operation uses the current registered native authority. A run stores the authorized source key, immutable revision, field choices, algorithm revision, and Jobs origin. Distributed supplies no analysis route.
 
 Companions with `analysis-recommendations-v1` provide separate Recommend, ValidateBuild, Build and BuildStatus requests alongside the original analysis operations. Recommend and ValidateBuild read the completed profile without admitting product work. Build pins the validated recipe, canonical field roles, selected fields and profile revision in the same transaction as the Jobs request. BuildStatus looks up the original request and registration under the workstation's current authority. The saved publication names the exact job and configuration and records the verified input coverage.
+
+The `analysis-exploration-v1` capability adds a single-action exploration run. Admission saves the graph context, eligible lenses, and selection reason with the existing analysis checkpoint. Exact request and job reads recover the bound journey. Revision lookup filters results under current workstation activity authority. The existing pipeline owns execution, cancellation, source checks, and final publication.
 
 CSV data is hashed and sent in bounded chunks. Import validates UTF-8, header uniqueness, delimiter and row widths. Pick a delimiter to resolve ambiguous headers. The companion removes the temporary transfer after validation, and stores parsed original cell values with logical source row IDs in SurrealDB. Repeating identical bytes and parsing options on the same workstation returns the same revision. The declared transfer maximum is 1 GiB. A bounded parser, staged disk checks, and an owner-specific collection cap also apply.
 

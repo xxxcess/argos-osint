@@ -311,6 +311,11 @@ async fn write_turn(
         .bind(("state", state_json(snapshot)?)),
     )
     .await?;
+    // The recorded state remains private. Canonical unit locations and threats cannot
+    // be indexed as public graph relations for a unit-observed match.
+    if snapshot.has_unit_observations() {
+        return Ok(());
+    }
     let entities = graph::entities(snapshot);
     let relations = graph::relations(snapshot, rules);
     let mut sql = String::new();

@@ -452,7 +452,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"));
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
-    let size = ((width.min(height - 140.0) - 40.0) / 14.0).clamp(15.0, 34.0);
+    let unit_observed = frame.environment.is_some();
+    let board_size = f32::from(crate::bbk::rules_of(&frame).board_size);
+    let size = ((width.min(height - 140.0) - 40.0) / board_size).clamp(15.0, 34.0);
     let scope = DetailScope::timeline(
         state,
         &frame,
@@ -473,7 +475,14 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     );
     let label = match (&turn.unit, turn.turn) {
         (_, 0) => "Turn 0 · deployed board".to_owned(),
-        (Some(unit), number) => format!("Turn {number} · {unit} · {}", source_text(turn.source)),
+        (Some(unit), number) => {
+            let source = if unit_observed && turn.source == DecisionSource::Fallback {
+                "Deterministic planner"
+            } else {
+                source_text(turn.source)
+            };
+            format!("Turn {number} · {unit} · {source}")
+        }
         (None, number) => format!("Turn {number}"),
     };
     let label = match timeline.event {
@@ -536,25 +545,26 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 })
                 .build(kit, preferences, None),
         )
-        .child(
-            ActionButton::new("Previous event")
-                .key("bbk-timeline-prev-event")
-                .on_press(|state: &mut State| {
-                    if let Some(timeline) = state.bbk.timeline.as_mut() {
-                        timeline.step_event(-1);
-                    }
+        .children(
+            (!unit_observed)
+                .then(|| {
+                    [
+                        ("Previous event", "bbk-timeline-prev-event", -1),
+                        ("Next event", "bbk-timeline-next-event", 1),
+                    ]
+                    .map(|(label, key, direction)| {
+                        ActionButton::new(label)
+                            .key(key)
+                            .on_press(move |state: &mut State| {
+                                if let Some(timeline) = state.bbk.timeline.as_mut() {
+                                    timeline.step_event(direction);
+                                }
+                            })
+                            .build(kit, preferences, None)
+                    })
                 })
-                .build(kit, preferences, None),
-        )
-        .child(
-            ActionButton::new("Next event")
-                .key("bbk-timeline-next-event")
-                .on_press(|state: &mut State| {
-                    if let Some(timeline) = state.bbk.timeline.as_mut() {
-                        timeline.step_event(1);
-                    }
-                })
-                .build(kit, preferences, None),
+                .into_iter()
+                .flatten(),
         );
     // Turn strip: one chip per recorded turn.
     let mut strip = rune::row()
@@ -666,7 +676,12 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         );
     }
     if turn.events.is_empty() {
-        log = log.child(quiet("No events in this turn.", kit));
+        let empty = if unit_observed {
+            "No visible events in this turn."
+        } else {
+            "No events in this turn."
+        };
+        log = log.child(quiet(empty, kit));
     }
     if timeline.at_end() && timeline.selected == last {
         body = body.child(
@@ -692,7 +707,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
             .font(kit.ty.body_medium)
             .color(kit.c.text_base),
     )
+    .children(bbk_views::environment_bar(&frame, kit))
     .child(board)
+    .children(bbk_views::environment_legend(&frame, kit))
     .child(controls)
     .child(strip)
     .child(material::glass_panel(

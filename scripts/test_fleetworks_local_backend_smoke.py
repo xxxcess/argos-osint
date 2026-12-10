@@ -1,5 +1,6 @@
 """Offline unit tests for the Docker-free local-IPC smoke runner and framing codec."""
 
+import hashlib
 import io
 import json
 import os
@@ -249,8 +250,9 @@ while True:
         else:
             err(req_id, 404)
     elif op == "seed_actors":
-        state["jobs"].append({{"id": "job-seed-1", "operation": "actor_seed", "state": "completed"}})
-        ok(req_id, {{"job_id": "job-seed-1"}})
+        state["jobs"].append({{"id": "job-seed-1", "operation": "actor_seed",
+                              "state": "failed" if state.get("seed_failed") else "completed"}})
+        ok(req_id, {{}} if state.get("malformed_seed_receipt") else {{"job_id": "job-seed-1"}})
     elif op == "reindex_actors":
         assert args["request_id"] == "smoke-reindex-1"
         if not state.get("index_observed"):
@@ -281,8 +283,111 @@ while True:
                 self.assertEqual(summary["restart_resume_job_id"], expected_job)
                 self.assertEqual(summary["reindex_already_completed"], already_indexed)
                 self.assertEqual(summary["search_hits"], 1)
+                performance = summary["performance"]
+                self.assertEqual(performance["stage"], "complete")
+                self.assertEqual(performance["index_mode"], "reused_coverage" if already_indexed else "job_admitted")
+                self.assertEqual(performance["fixture"], {
+                    "id": "local-ipc-two-actor-v1", "rows": 2, "bytes": len(smoke.DEFAULT_CSV),
+                    "sha256": hashlib.sha256(smoke.DEFAULT_CSV).hexdigest(),
+                })
+                for stage in ("seeding", "reindex_admission", "restart_index_recovery", "search_readiness"):
+                    self.assertEqual(performance["stages"][stage]["status"], "pass")
+                    self.assertGreaterEqual(performance["stages"][stage]["elapsed_ms"], 0)
+                rpc = performance["rpc_by_operation"]
+                self.assertEqual(rpc["seed_actors"]["count"], 1)
+                self.assertEqual(rpc["reindex_actors"]["error_responses"], 1)
+                self.assertEqual(rpc["actors_search"]["count"], 1)
+                self.assertEqual(performance["successful_search_rpc_ms"], rpc["actors_search"]["max_ms"])
+                self.assertEqual(sum(row["request_failures"] for row in rpc.values()), 0)
                 for key in ("shutdown_ack_1", "shutdown_ack_2"):
                     self.assertEqual(summary[key], {"checkpointed": True, "relinquished_leases": 1})
+
+        state_db.write_text(json.dumps({"jobs": [], "seed_failed": True}), encoding="utf-8")
+        measurements = smoke.SmokeMeasurements()
+        with self.assertRaisesRegex(ValueError, "Seed job ended unexpectedly"):
+            run_smoke(mock_bin, state_dir=self.root / "failed-seed", check_sockets=False,
+                      run_rust_probe=False, measurements=measurements)
+        self.assertEqual(measurements.failure_type, "ValueError")
+        self.assertEqual(measurements.stage, "seeding")
+        self.assertEqual(measurements.stages["seeding"]["status"], "failed")
+        self.assertEqual(measurements.stages["registration_and_upload"]["status"], "pass")
+        self.assertNotIn("reindex_admission", measurements.stages)
+
+        state_db.write_text(json.dumps({"jobs": [], "malformed_seed_receipt": True}), encoding="utf-8")
+        output = self.root / "malformed-seed.json"
+        with (
+            mock.patch.object(sys, "argv", ["smoke", "--host", str(mock_bin), "--skip-rust-probe",
+                                            "--output", str(output)]),
+            mock.patch.object(smoke, "check_zero_bound_sockets", return_value={"method": "mock", "socket_count": 0}),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            self.assertEqual(smoke.main(), 1)
+        failed = json.loads(output.read_text())
+        self.assertEqual(failed, json.loads(stdout.getvalue()))
+        self.assertEqual((failed["failure_stage"], failed["failure_type"]), ("seeding", "KeyError"))
+        self.assertEqual(failed["performance"]["stages"]["seeding"]["status"], "failed")
+        self.assertNotIn("cleanup", failed["performance"]["stages"])
+        self.assertIn("Traceback", stderr.getvalue())
+
+    def test_request_measurements_distinguish_expected_errors_from_request_failures(self):
+        session = object.__new__(LocalIpcSession)
+        session.measurements = smoke.SmokeMeasurements()
+        session.send_request = mock.Mock(return_value=7)
+        rejected = {"outcome": "err", "data": {"message": "private-response"}}
+        session.receive_response = mock.Mock(return_value=(7, rejected))
+        with mock.patch.object(smoke.time, "monotonic", side_effect=[1, 1.125, 2, 2.25, 3, 3.5, 4, 4.125]):
+            response, elapsed = session.request({"op": "jobs_list", "args": {"token": "private-request"}})
+            self.assertIs(response, rejected)
+            self.assertEqual(elapsed, 125)
+            session.receive_response.return_value = (7, {"outcome": "ok", "data": {}})
+            session.request({"op": "jobs_list"})
+            session.receive_response.side_effect = TimeoutError("private-timeout")
+            with self.assertRaises(TimeoutError):
+                session.request({"op": "jobs_list"})
+            with self.assertRaises(TimeoutError):
+                session.request({"op": "private-operation"})
+        self.assertEqual(session.measurements.rpc_by_operation["jobs_list"], {
+            "count": 3, "total_ms": 875, "max_ms": 500,
+            "error_responses": 1, "request_failures": 1,
+        })
+        self.assertEqual(set(session.measurements.rpc_by_operation), {"jobs_list", "other"})
+        self.assertNotIn("private-", json.dumps(session.measurements.report()))
+
+    def test_cli_writes_partial_timeout_evidence_without_replacing_the_first_failure(self):
+        output = self.root / "failed-smoke.json"
+        now = [0.0]
+
+        def fail_during_seed(*_args, measurements, **_kwargs):
+            now[0] = 1.0
+            measurements.begin("seeding")
+            measurements.record_rpc("seed_actors", 20, "ok")
+            now[0] = 1.75
+            measurements.fail(TimeoutError("private-original-timeout"))
+            now[0] = 99.0
+            raise subprocess.TimeoutExpired("private-cleanup-command", 5)
+
+        with (
+            mock.patch.object(sys, "argv", ["smoke", "--host", "unused", "--output", str(output)]),
+            mock.patch.object(smoke, "resolve_companion_binary", return_value=self.root / "companion"),
+            mock.patch.object(smoke, "run_smoke", side_effect=fail_during_seed),
+            mock.patch.object(smoke.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(sys, "stdout", io.StringIO()) as stdout,
+            mock.patch.object(sys, "stderr", io.StringIO()) as stderr,
+        ):
+            self.assertEqual(smoke.main(), 1)
+        summary = json.loads(output.read_text())
+        self.assertEqual(summary, json.loads(stdout.getvalue()))
+        self.assertEqual(summary["status"], "fail")
+        self.assertEqual(summary["failure_type"], "TimeoutError")
+        self.assertEqual(summary["failure_stage"], "seeding")
+        self.assertEqual(summary["performance"]["stages"], {
+            "resolve_companion": {"status": "pass", "elapsed_ms": 1000},
+            "seeding": {"status": "failed", "elapsed_ms": 750},
+        })
+        self.assertEqual(summary["performance"]["rpc_by_operation"]["seed_actors"]["count"], 1)
+        self.assertNotIn("private-", output.read_text())
+        self.assertIn("private-cleanup-command", stderr.getvalue())
 
     def test_shutdown_retains_ack_when_the_process_wait_times_out(self):
         acknowledgement = {"checkpointed": True, "relinquished_leases": 1}

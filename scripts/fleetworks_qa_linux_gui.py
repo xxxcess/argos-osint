@@ -60,7 +60,7 @@ def require(condition, description):
         raise AssertionError(description)
 
 
-def wait_for(probe, app, description, timeout=90, *, interval=0.1):
+def wait_for(probe, app, description, timeout=90, *, interval=0.1, retry_stale_node=False):
     from gi.repository import GLib
 
     deadline = time.monotonic() + timeout
@@ -72,9 +72,16 @@ def wait_for(probe, app, description, timeout=90, *, interval=0.1):
         except GLib.Error as error:
             # Transitions can unregister a subtree between enumerating a node and
             # looking at its children. The next probe reacquires the live tree.
-            if (error.domain, error.code, error.message) != (
+            missing_tree = (error.domain, error.code, error.message) == (
                 "atspi_error", 0, "The application no longer exists"
-            ):
+            )
+            stale_node = (
+                retry_stale_node
+                and error.domain == "atspi_error"
+                and error.code == 1
+                and re.fullmatch(r"/org/a11y/atspi/accessible/[0-9]+/[0-9]+", error.message)
+            )
+            if not (missing_tree or stale_node):
                 raise
             if app.poll() is not None:
                 raise RuntimeError(f"Fleetworks exited at {description} with status {app.returncode}") from error
@@ -851,7 +858,10 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         hidden = {"chat-message-inbox-qa-answer", "inbox-qa-stop"}
         visible = {issue_key, description_key, COMPOSER}
         keys = visible | hidden | {SOURCES_CONTENT, SOURCES_BACK, SOURCES_TOGGLE, citation_key}
-        nodes = find_many(keys, {SOURCES_BACK, SOURCES_TOGGLE}, within=drawer)
+        live_drawer = find(DRAWER)
+        if live_drawer is None:
+            return None
+        nodes = find_many(keys, {SOURCES_BACK, SOURCES_TOGGLE}, within=live_drawer)
         if hidden.intersection(nodes) or any(screen_bounds(nodes.get(key), atspi) is None for key in visible):
             return None
         if sources_ready(canceled["turn_id"], expanded=False, nodes=nodes) is None:
@@ -862,7 +872,8 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         return next((node for node in descendants(nodes[issue_key])
                      if node.name == "Reply stopped" and screen_bounds(node, atspi) is not None), None)
 
-    wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources", timeout=8)
+    wait_for(stopped_reply, app, "the stopped reply after closing its retained Sources",
+             timeout=8, retry_stale_node=True)
     subprocess.run(["scrot", "--overwrite", str(output / "canceled-turn.png")], check=True, timeout=5)
 
     # Stop retires the worker held during Writing. Release the replacement's

@@ -102,15 +102,16 @@ jobs:
           path: |
             ${{ runner.temp }}/bbk-desktop/*.manifest.json
             ${{ runner.temp }}/bbk-desktop/*.tar.gz
+            ${{ runner.temp }}/bbk-desktop/*.tar.gz.sha256
           if-no-files-found: error
           retention-days: 14
 
   embedded:
     name: Embedded BBK service and replay
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 90
     env:
-      CARGO_BUILD_JOBS: '1'
+      CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -128,15 +129,16 @@ jobs:
         with:
           key: bbk-embedded
           workspaces: . -> target/agents
-      - name: Test local policy decisions and decision replay with RocksDB
-        run: |
-          set -euo pipefail
-          ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
-            python3 scripts/agent_cargo.py test --locked --features embedded \
-              -p argos-osint-api -p argos-osint-core --lib bbk
+          cache-on-failure: true
       - name: Test the Embedded dataset exploration journey
         run: |
           ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
             python3 scripts/agent_cargo.py test --locked -p argos-api-host \
               --no-default-features --features embedded --test http_ipc_parity \
               analysis_jobs_publish_over_embedded_ipc_and_survive_restart -- --exact --nocapture
+      - name: Test local policy decisions and decision replay with RocksDB
+        run: |
+          set -euo pipefail
+          ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+            python3 scripts/agent_cargo.py test --locked --features embedded \
+              -p argos-osint-api -p argos-osint-core --lib bbk

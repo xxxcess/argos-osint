@@ -140,12 +140,32 @@ pub(crate) struct Timeline {
     pub(crate) next_step_at: f64,
     /// Revision of the Auto pilot decision whose input and output row is expanded.
     pub(crate) expanded: Option<u64>,
+    pub(crate) board_focused: bool,
+    /// A recorded turn to restore when a new perspective finishes loading.
+    restore_turn: Option<u32>,
 }
 
 impl Timeline {
     #[must_use]
     pub(crate) fn current(&self) -> Option<&TurnRecord> {
+        if self.restore_turn.is_some() && self.next_after_turn.is_some() {
+            return None;
+        }
         self.turns.get(self.selected)
+    }
+
+    fn select_loaded_turn(&mut self, first_page: bool) {
+        if let Some(turn) = self.restore_turn {
+            if let Some(index) = self.turns.iter().position(|record| record.turn == turn) {
+                self.selected = index;
+                self.restore_turn = None;
+            } else if self.next_after_turn.is_none() {
+                self.selected = self.turns.len().saturating_sub(1);
+                self.restore_turn = None;
+            }
+        } else if first_page {
+            self.selected = self.turns.len().saturating_sub(1);
+        }
     }
 
     pub(crate) fn step(&mut self, delta: i32) {
@@ -1319,13 +1339,21 @@ impl State {
     }
 
     pub(crate) fn bbk_set_timeline_perspective(&mut self, team: Team) {
+        if team == self.bbk_timeline_perspective() {
+            return;
+        }
         self.bbk.timeline_perspective = Some(team);
         self.bbk.details = Details::default();
         if let Some(timeline) = self.bbk.timeline.as_mut() {
-            let selected = timeline.selected;
+            timeline.restore_turn = timeline
+                .current()
+                .map(|record| record.turn)
+                .or(timeline.restore_turn);
             timeline.turns.clear();
             timeline.next_after_turn = None;
-            timeline.selected = selected;
+            timeline.selected = 0;
+            timeline.event = None;
+            timeline.playing = false;
             timeline.expanded = None;
         }
         self.bbk_load_history(None);
@@ -1370,10 +1398,7 @@ impl State {
                         timeline.known_finished = timeline.is_finished();
                         timeline.next_after_turn = page.next_after_turn;
                         timeline.live_revision = page.live_revision;
-                        if first_page {
-                            // Open on the latest recorded state.
-                            timeline.selected = timeline.turns.len().saturating_sub(1);
-                        }
+                        timeline.select_loaded_turn(first_page);
                         state.bbk.timeline_error = None;
                         if let Some(next) = page.next_after_turn {
                             state.bbk_load_history(Some(next));
@@ -2890,6 +2915,59 @@ mod tests {
             assert!(timeline.find("bbk-timeline-resume").is_none());
             assert!(timeline.find("bbk-timeline-next-event").is_none());
         }
+    }
+
+    #[test]
+    fn replay_workbench_docks_turn_details_and_keeps_playback_in_focus_mode() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("v4-timeline", size);
+            let inspector = replay.find("bbk-replay-inspector-heading").unwrap();
+            let controls = replay.find("bbk-timeline-controls").unwrap();
+            if size.0 >= 1280.0 {
+                assert!(inspector.0 > controls.0 && inspector.1 < controls.1);
+            } else {
+                assert!(inspector.1 > controls.1);
+            }
+            let original_turn = text_of(&replay, "bbk-timeline-label");
+            press_with_keyboard(&mut replay, "bbk-replay-focus");
+            assert!(replay.find("bbk-replay-inspector").is_none());
+            assert!(replay.find("bbk-timeline-play").is_some());
+            assert!(replay.find("bbk-replay-board-cell-0-0").is_some());
+            assert_eq!(text_of(&replay, "bbk-timeline-label"), original_turn);
+            press_with_keyboard(&mut replay, "bbk-replay-focus");
+            assert!(replay.find("bbk-replay-inspector").is_some());
+        }
+    }
+
+    #[test]
+    fn replay_perspective_restores_the_selected_recorded_turn_across_pages() {
+        let mut state = crate::tests::registered_fixture();
+        assert!(state.seed_bbk_fixture("v4-timeline"));
+        let timeline = state.bbk.timeline.as_ref().expect("fixture timeline");
+        let mut turns = timeline.turns.clone();
+        let selected_turn = timeline.current().expect("selected fixture turn").turn;
+        for record in &mut turns {
+            record.end.perspective = Team::P2;
+        }
+
+        state.bbk_set_timeline_perspective(Team::P2);
+        let timeline = state.bbk.timeline.as_mut().expect("reloading timeline");
+        assert!(timeline.current().is_none(), "prior projection is cleared");
+        let older = turns.remove(0);
+        timeline.next_after_turn = Some(older.turn);
+        timeline.turns.push(older);
+        timeline.select_loaded_turn(true);
+        assert!(
+            timeline.current().is_none(),
+            "selected turn is still loading"
+        );
+
+        timeline.turns.append(&mut turns);
+        timeline.next_after_turn = None;
+        timeline.select_loaded_turn(false);
+        let record = timeline.current().expect("matching recorded turn");
+        assert_eq!(record.turn, selected_turn);
+        assert_eq!(record.end.perspective, Team::P2);
     }
 
     #[test]

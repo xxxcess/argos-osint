@@ -375,16 +375,39 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         if rows.is_empty() && !page.has_more && page.matched_total.unwrap_or_default() == 0 {
             content = content.child(quiet("No active work.", kit).px(8.0).py(4.0));
         } else {
-            content = content
-                .child(
-                    quiet(preview_count(page, rows.len()), kit)
-                        .key("workstation-active-work-count")
+            content = content.child(
+                quiet(preview_count(page, rows.len()), kit)
+                    .key("workstation-active-work-count")
+                    .px(8.0),
+            );
+            let mut recovering = Vec::new();
+            let mut in_progress = Vec::new();
+            let mut waiting = Vec::new();
+            for job in rows {
+                match job.state.as_str() {
+                    _ if job.resource_wait().is_some() => waiting.push(job),
+                    "retry_scheduled" | "reconciling" => recovering.push(job),
+                    "queued" | "pending" | "waiting" => waiting.push(job),
+                    _ => in_progress.push(job),
+                }
+            }
+            let groups = [
+                ("recovering", "Recovering", recovering),
+                ("in-progress", "In progress", in_progress),
+                ("waiting", "Waiting", waiting),
+            ];
+            // Keep row keys under the same parent so focus survives a job changing groups.
+            for (key, label, rows) in groups.into_iter().filter(|(_, _, rows)| !rows.is_empty()) {
+                content = content.child(
+                    quiet(label, kit)
+                        .key(format!("workstation-active-work-{key}"))
+                        .role("heading")
                         .px(8.0),
-                )
-                .children(
-                    rows.into_iter()
-                        .map(|job| job_row(job, &page.observed_at, preferences, kit)),
                 );
+                for job in rows {
+                    content = content.child(job_row(job, &page.observed_at, preferences, kit));
+                }
+            }
         }
     } else if matches!(query.status, JobsLoad::Idle | JobsLoad::Loading) {
         content = content.child(
@@ -495,6 +518,7 @@ fn job_row(job: &ActivityJob, observed: &str, preferences: ViewPreferences, kit:
         }
     };
     let select_from_key = select_job.clone();
+    metadata.push("Opens details in Jobs".to_owned());
     rune::row()
         .key(row_key)
         .role("button")

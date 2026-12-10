@@ -217,7 +217,7 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         Some(DataPage::Import) => import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
             exploration::dialog(state, cx, preferences, kit, layers);
-            profile_page(state, preferences, kit)
+            profile_page(state, cx, preferences, kit)
         }
         Some(DataPage::OpeningJob) => opening_job(state, preferences, kit),
         Some(DataPage::Lens(lens)) => {
@@ -537,36 +537,18 @@ fn product_list(
         .gap(6.0)
         .w_full()
         .min_w(0.0)
-        .child(heading("Possible products", kit).role("heading"))
+        .child(
+            heading(
+                if state.is_some() {
+                    "Choose a product"
+                } else {
+                    "Possible products"
+                },
+                kit,
+            )
+            .role("heading"),
+        )
         .child(list)
-}
-
-fn workspace_ribbon(profile: Option<&DatasetProfile>, kit: &Kit) -> El {
-    let profiled = profile.is_some_and(|profile| profile.status == RunStatus::Completed);
-    let mut ribbon = rune::row()
-        .key("analysis-workspace-stages")
-        .w_full()
-        .gap(5.0)
-        .flex_wrap();
-    for (index, (name, glyph)) in [
-        ("Ingest", &icons::PAPERCLIP),
-        ("Profile", &icons::MODELS),
-        ("Analyze", &icons::OBSERVE),
-        ("Verify", &icons::SHIELD_CHECK),
-        ("Publish", stage_glyph(Stage::Publish)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (icon, tone) = match index {
-            0 => (&icons::CHECK, StatusTone::Ok),
-            1 if profiled => (&icons::CHECK, StatusTone::Ok),
-            1 => (glyph, StatusTone::Accent),
-            _ => (glyph, StatusTone::Neutral),
-        };
-        ribbon = ribbon.child(ui_components::status_pill(name, Some(icon), tone, kit));
-    }
-    ribbon
 }
 
 fn profile_progress(
@@ -688,12 +670,17 @@ fn profile_columns(
     panel(columns, preferences)
 }
 
-fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
     let mut body = rune::col()
         .key("analysis-profile")
         .w_full()
         .gap(8.0)
-        .child(data_header("Datasets", &icons::DATA, preferences, kit));
+        .child(data_header(
+            "Dataset Studio",
+            &icons::DATA,
+            preferences,
+            kit,
+        ));
     let dataset = match &state.analysis.profile {
         Load::Ready(dataset) => dataset,
         Load::Failed(error) => {
@@ -740,44 +727,6 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             ),
     );
 
-    match &state.analysis.workspace {
-        Load::Ready(profile) => {
-            body = body
-                .child(workspace_ribbon(Some(profile), kit))
-                .child(profile_progress(
-                    profile,
-                    state.analysis.workspace_error.as_deref(),
-                    preferences,
-                    kit,
-                ));
-            if state.analysis_exploration_available() {
-                body = body.child(exploration::entry(preferences, kit));
-            }
-            body = body.child(product_list(
-                Some(state),
-                &profile.products,
-                preferences,
-                kit,
-            ));
-            body = body.child(profile_columns(state, profile, preferences, kit));
-        }
-        Load::Failed(error) => {
-            body = body.child(status_retry(
-                "analysis-workspace-error",
-                error,
-                "Retry profile",
-                State::refresh_dataset_profile,
-                preferences,
-                kit,
-            ));
-        }
-        _ => {
-            body = body
-                .child(workspace_ribbon(None, kit))
-                .child(quiet("Opening stored profile…", kit).role("status"));
-        }
-    }
-
     let mut manual = rune::col()
         .gap(6.0)
         .min_w(0.0)
@@ -799,7 +748,62 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
         manual = manual.child(list);
     }
-    body.child(panel(manual, preferences))
+    let manual = panel(manual, preferences);
+    match &state.analysis.workspace {
+        Load::Ready(profile) => {
+            let profile_view = rune::col()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(heading("Dataset profile", kit).role("heading"))
+                .child(profile_progress(
+                    profile,
+                    state.analysis.workspace_error.as_deref(),
+                    preferences,
+                    kit,
+                ))
+                .child(profile_columns(state, profile, preferences, kit));
+            let mut analysis_view = rune::col().min_w(0.0).gap(8.0);
+            if state.analysis_exploration_available() {
+                analysis_view = analysis_view.child(exploration::entry(preferences, kit));
+            }
+            analysis_view = analysis_view
+                .child(product_list(
+                    Some(state),
+                    &profile.products,
+                    preferences,
+                    kit,
+                ))
+                .child(manual);
+            if cx
+                .layout_size("app-shell")
+                .is_some_and(|size| size[0] >= 1080.0)
+            {
+                body.child(
+                    rune::row()
+                        .w_full()
+                        .gap(12.0)
+                        .child(analysis_view.grow(1.0))
+                        .child(profile_view.w(265.0).shrink(0.0)),
+                )
+            } else {
+                body.child(profile_view.w_full())
+                    .child(analysis_view.w_full())
+            }
+        }
+        Load::Failed(error) => body
+            .child(status_retry(
+                "analysis-workspace-error",
+                error,
+                "Retry profile",
+                State::refresh_dataset_profile,
+                preferences,
+                kit,
+            ))
+            .child(manual),
+        _ => body
+            .child(quiet("Opening stored profile…", kit).role("status"))
+            .child(manual),
+    }
 }
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {

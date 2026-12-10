@@ -1,5 +1,7 @@
 //! Allowlisted backend operation cards and workstation-scoped activity.
 
+use chrono::DateTime;
+use chrono::Local;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -1039,6 +1041,13 @@ fn activity_job_key(id: &str) -> String {
     format!("activity-job-{id}")
 }
 
+fn job_timestamp(label: &str, value: &str) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(value)
+        .ok()?
+        .with_timezone(&Local);
+    Some(format!("{label} {}", at.format("%b %-d, %Y · %-I:%M %p")))
+}
+
 fn job_row(
     state: &State,
     job: &crate::backend::ActivityJob,
@@ -1059,6 +1068,19 @@ fn job_row(
         ""
     };
     let metadata = format!("{} · {}{visibility}", job.app, truncate_id(&job.id, 24));
+    let private = job.private_details_available && !job.status_only;
+    let phase = job.visible_phase().trim();
+    let timeline = if private {
+        let at = job_timestamp("Finished", &job.finished_at)
+            .or_else(|| job_timestamp("Active since", &job.active_since));
+        match (phase.is_empty() || phase.eq_ignore_ascii_case(activity), at) {
+            (true, at) => at,
+            (false, Some(at)) => Some(format!("{phase} · {at}")),
+            (false, None) => Some(phase.to_owned()),
+        }
+    } else {
+        None
+    };
     let tile_content = rune::row()
         .w_full()
         .padding(7.0)
@@ -1076,9 +1098,8 @@ fn job_row(
                         .color(theme::hex(theme::TEXT_PRIMARY))
                         .wrap(),
                 )
-                .child(
-                    quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)),
-                ),
+                .child(quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)))
+                .children(timeline.map(|timeline| quiet(timeline, kit))),
         )
         .child(ui_components::status_pill(activity, None, tone, kit))
         .child(
@@ -1384,6 +1405,87 @@ fn job_resources_panel(detail: &crate::backend::JobDetail, kit: &Kit) -> Option<
     )))
 }
 
+fn run_monitor(
+    state: &State,
+    detail: &crate::backend::JobDetail,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let job = &detail.job;
+    let times = [
+        job_timestamp("Active since", &job.active_since),
+        job_timestamp("Finished", &job.finished_at),
+    ];
+    let stages = detail
+        .stages
+        .iter()
+        .filter(|stage| !stage.operation.is_empty());
+    let can_read = state.permission(Permission::ReadWorkstationActivity);
+    let latest_attempt = state
+        .scoped_logs
+        .rows
+        .iter()
+        .find(|row| can_read && row.job_id == job.id && !row.attempt_id.is_empty());
+    let logs = can_read.then(|| {
+        ActionButton::new("Jump to logs")
+            .key("run-monitor-logs")
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(|_: &mut State, tx| {
+                tx.scroll_into_view(crate::logs::SECTION_KEY);
+                tx.focus(crate::logs::SECTION_KEY, tx.focus_visible());
+            })
+            .build(
+                kit,
+                preferences,
+                (!preferences.matte()).then_some(&state.pointer_offset),
+            )
+    });
+    rune::col()
+        .key("run-monitor")
+        .w_full()
+        .gap(6.0)
+        .child(
+            rune::row()
+                .flex_wrap()
+                .center_y()
+                .gap(8.0)
+                .child(heading("Run monitor", kit).role("heading").grow(1.0))
+                .children(logs),
+        )
+        .children(times.into_iter().flatten().map(|at| quiet(at, kit)))
+        .children(latest_attempt.map(|row| {
+            quiet(
+                format!(
+                    "Latest logged attempt · {}",
+                    truncate_id(&row.attempt_id, 40)
+                ),
+                kit,
+            )
+            .label(format!("Latest logged attempt · {}", row.attempt_id))
+        }))
+        .children(stages.map(|stage| {
+            let name = fleetworks_contracts::job_display_name(&stage.operation, "");
+            let status = if stage.state.is_empty() {
+                "Unavailable"
+            } else {
+                job_state_label(&stage.state)
+            };
+            let tone = if stage.state == "completed" {
+                StatusTone::Ok
+            } else {
+                state_tone(&stage.state)
+            };
+            rune::row()
+                .key(format!("run-monitor-stage-{}", stage.operation))
+                .w_full()
+                .flex_wrap()
+                .center_y()
+                .gap(6.0)
+                .child(quiet(name, kit).grow(1.0))
+                .child(ui_components::status_pill(status, None, tone, kit))
+        }))
+}
+
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let back = ActionButton::new("Back to jobs")
@@ -1404,7 +1506,11 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             }
         })
         .build(kit, preferences, pointer_ref);
-    let mut actions = rune::row().key("job-logs-actions").gap(8.0).center_y();
+    let mut actions = rune::row()
+        .key("job-logs-actions")
+        .flex_wrap()
+        .gap(8.0)
+        .center_y();
     let mut action_feedback = Vec::new();
     let mut detail_col = rune::col().gap(12.0);
     if let Some(message) = load_view(
@@ -1485,12 +1591,26 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 kit,
             ));
         } else {
-            details = details.children(job_resources_panel(detail, kit));
+            details = details
+                .child(run_monitor(state, detail, preferences, kit))
+                .children(job_resources_panel(detail, kit));
             if !error_summary.is_empty() {
                 details = details.child(line(error_summary, kit).role("alert"));
             }
             if state.analysis_supported() && detail.job.operation == crate::analysis::JOB_OPERATION
             {
+                if state.can_return_to_analysis_runbook(&detail.job.id) {
+                    let id = detail.job.id.clone();
+                    actions = actions.child(
+                        ActionButton::new("Return to runbook")
+                            .key("analysis-job-return-runbook")
+                            .icon(&icons::OBSERVE)
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.return_to_analysis_runbook(&id, tx)
+                            })
+                            .build(kit, preferences, pointer_ref),
+                    );
+                }
                 let id = detail.job.id.clone();
                 let completed = matches!(detail.job.state.as_str(), "completed" | "succeeded");
                 actions = actions.child(
@@ -1707,6 +1827,9 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .child(
                         heading("Operational logs", kit)
                             .key(crate::logs::SECTION_KEY)
+                            .role("heading")
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, kit.c.border_focus)
                             .grow(1.0),
                     )
                     .child(ui_components::status_pill(
@@ -3186,6 +3309,52 @@ mod workflow_tests {
             .iter()
             .filter(|intent| **intent == Intent::Configuration { action })
             .count()
+    }
+
+    #[test]
+    fn run_monitor_shows_recorded_progress_only_for_private_job_details() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.page = Page::Jobs;
+            state.backend.selected_job = Some("fixture-monitor-job".into());
+            state.backend.detail = Load::Ready(
+                serde_json::from_value(serde_json::json!({
+                    "job": {
+                        "id": "fixture-monitor-job",
+                        "app": "intel",
+                        "title": "Synthetic brief",
+                        "operation": "focus_brief",
+                        "state": "running",
+                        "phase": "Preparing claims",
+                        "active_since": "2026-11-12T12:00:00Z",
+                        "error_summary": "",
+                        "private_details_available": true,
+                        "activity_actions_available": false,
+                        "status_only": false
+                    },
+                    "stages": [{ "operation": "claims", "state": "running" }],
+                    "private_details_available": true,
+                    "activity_actions_available": false
+                }))
+                .expect("synthetic job detail"),
+            );
+            let mut runtime = render(state, size);
+            assert!(runtime.find("run-monitor-stage-claims").is_some());
+            assert!(runtime.find("run-monitor-logs").is_some());
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Active since"));
+            assert!(!tree.contains("Finished"));
+
+            runtime.update(|state, _| {
+                let Load::Ready(detail) = &mut state.backend.detail else {
+                    panic!("fixture detail should remain loaded");
+                };
+                detail.job.status_only = true;
+            });
+            runtime.frame(2.0 / 60.0);
+            assert!(runtime.find("run-monitor-stage-claims").is_none());
+            assert!(runtime.find("run-monitor-logs").is_none());
+        }
     }
 
     #[test]

@@ -453,6 +453,40 @@ impl State {
             self.open_job(&job_id);
         }
     }
+
+    pub(crate) fn can_return_to_analysis_runbook(&self, job_id: &str) -> bool {
+        let Load::Ready(dataset) = &self.analysis.profile else {
+            return false;
+        };
+        self.page == crate::app::Page::Jobs
+            && self.analysis_exploration_available()
+            && matches!(&self.backend.detail, Load::Ready(detail)
+                if detail.job.id == job_id
+                    && detail.private_details_available
+                    && detail.job.private_details_available
+                    && !detail.job.status_only)
+            && self
+                .analysis
+                .exploration
+                .as_ref()
+                .is_some_and(|exploration| {
+                    exploration.scope.dataset == dataset.key
+                        && exploration.scope.revision == dataset.revision
+                        && exploration
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.run.job_id == job_id)
+                })
+    }
+
+    pub(crate) fn return_to_analysis_runbook(&mut self, job_id: &str, tx: &mut Tx) {
+        if !self.can_return_to_analysis_runbook(job_id) {
+            return;
+        }
+        self.navigate_destination(crate::app::Page::Brain, tx);
+        self.analysis.data = Some(DataPage::Profile);
+        self.open_analysis_exploration(tx);
+    }
 }
 
 impl Exploration {

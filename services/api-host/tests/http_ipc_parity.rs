@@ -772,7 +772,12 @@ async fn verify_bbk_classic_v4_ipc(client: &Client) {
             initial_hour: 22,
         }),
     };
-    for mode in [GameMode::Control, GameMode::Discovery] {
+    // Control reaches the service to support legacy request retries.
+    // Discovery is rejected by the client before an IPC request.
+    for (mode, expected) in [
+        (GameMode::Control, ClientError::Status(400)),
+        (GameMode::Discovery, ClientError::InvalidRequest),
+    ] {
         let training = SessionCreateRequest {
             simulation: Some(SimulationConfig {
                 mode,
@@ -782,7 +787,7 @@ async fn verify_bbk_classic_v4_ipc(client: &Client) {
         };
         assert_eq!(
             client.bbk_create_session(&training).await.unwrap_err(),
-            ClientError::Status(400),
+            expected,
             "{mode:?} is an offline simulation objective"
         );
     }

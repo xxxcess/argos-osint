@@ -61,6 +61,12 @@ jobs:
           simulator=target/agents/release/bbk-trainer
           "$simulator" simulate --games "$GAMES" --seed 0 > "$output/simulation.json"
           "$simulator" profile-encoder > "$output/encoder-profile.json"
+      - name: Compare the planner and GNN on paired held-out matches
+        run: |
+          set -euo pipefail
+          target/agents/release/bbk-trainer benchmark-policy \
+            --training-games 96 --pairs 48 --seed 42 \
+            > "$RUNNER_TEMP/bbk-observations/planner-vs-gnn.json"
       - name: Upload simulation and profiling evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

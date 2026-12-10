@@ -17,6 +17,43 @@ The default 24 games cover Classic and Control at each of the twelve starting cl
 
 The encoder profile uses a synthetic graph. It measures CPU message passing independently of learned policy quality. A transfer experiment needs trained BBK and analysis heads, matched budgets and held-out task results.
 
+## Compare neural policies in BBK
+
+The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn-gru-tcn` on planner games, then fine-tunes it using wins and losses from sampled games against the planner. Both checkpoints play Classic and Control against the planner from the same held-out starts, once per seat. The policy fuses recurrent memory and a causal window of recent observations with the shared spatial and graph architecture. The runner and its CPU PyTorch dependency are scoped to the offline trainer.
+
+Use the already built release simulator and a Python environment with CPU PyTorch to reproduce one variant:
+
+```sh
+mkdir -p "$out"
+worker=tools/bbk-trainer/neural/runner.py
+variant=cnn-gnn-gru-tcn
+"$bbk" neural-training --games 96 --seed 42 > "$out/neural-training.jsonl"
+python3 "$worker" train --data "$out/neural-training.jsonl" --variant "$variant" \
+  --checkpoint "$out/imitated.pt" --seed 42 --epochs 8
+python3 tools/bbk-trainer/neural/outcome_train.py --trainer "$bbk" \
+  --checkpoint "$out/imitated.pt" --output "$out/outcome-tuned.pt" \
+  --rounds 4 --pairs 48 --seed 17319
+for checkpoint in imitated outcome-tuned; do
+  "$bbk" benchmark-neural --pairs 96 --seed 79013 --variant "$variant" \
+    --python python3 --worker "$worker" --checkpoint "$out/$checkpoint.pt"
+done
+```
+
+Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Outcome training uses sampled actions on the training split and clips updates with PPO. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-checkpoint match JSON files for individual games.
+
+## Test transfer to dataset lens selection
+
+Generate the benchmark cases with the application's deterministic lens and verification code:
+
+```sh
+"$bbk" dataset-fixtures > "$out/dataset-fixtures.jsonl"
+python3 tools/bbk-trainer/neural/dataset_benchmark.py \
+  --fixtures "$out/dataset-fixtures.jsonl" --checkpoint "$out/outcome-tuned.pt" \
+  --output "$out/dataset-transfer.json"
+```
+
+The benchmark covers Change Investigation, Entity Link Review, Model Readiness, and cases where the first action should be to abstain. The BBK-initialized and random-initialized policies fit separate dataset adapters and lens scorers on the same training cases. The BBK model supplies the graph and temporal weights. The tabular input adapter activates those branches with schema relationships and ordered aggregates. The report scores first-lens choices against independent fixture expectations and production verification receipts.
+
 ## Reproduce calibration
 
 ```sh
@@ -57,3 +94,54 @@ The unequal diagnostic added 1,728 matches per ruleset over 108 smaller-versus-l
 ## GitHub Actions
 
 The **BBK observation simulation** workflow tests the standalone simulator and produces exact-head transition, simulation and encoder-profiling artifacts.
+
+### Training mode comparison
+
+The [BBK training mode comparison](../../.github/workflows/bbk-curriculum.yml)
+fits Classic + Control, Classic + Discovery and all three objectives with the
+same architecture, seeds, total games and epochs. All checkpoints face the
+planner on the same held-out starts in all three modes. Discovery uses the
+historical unique-traversable-cell scoring at turn 60 and is available in the
+offline trainer.
+
+The dataset comparison fits equal-capacity adapters to frozen BBK graph and
+temporal encoders from each checkpoint. It also tests a frozen random encoder,
+Deep Sets and the dataset rules baseline. The fixtures score the first lens
+using real verification receipts on held-out synthetic cases. They do not
+measure sequential evidence acquisition.
+
+### Memory and actor-critic pilot
+
+The same workflow runs a one-seed comparison on paired 2v2 and 3v3 starts.
+The GRU comparison resets recurrent state at every decision while carrying
+the same causal convolution history. A receipt probe scores one follow-up
+after an earlier action on synthetic, verifier-backed dataset fixtures.
+
+The tuning stages compare a mean-return baseline with a local value head.
+Three follow-up stages start at that local actor checkpoint. They continue
+against the planner, use a frozen checkpoint pool with a local head, or use
+the same pool with a centralized critic. Each stage scores the same number
+of decisions in each mode, seat, and roster-size stratum, with matched optimizer
+updates. The centralized critic reads team-relative state only from offline
+training records. The exported model contains the observation-only actor.
+
+The learning artifact includes per-stage training budgets, checkpoint hashes,
+match records, CPU round-trip latency and receipt-probe results. It also
+contains the Classic + Discovery versus Classic + Control matchup on the
+existing 144 held-out starts. Those curriculum arms match game counts and
+can differ in training decision counts.
+
+### Dense, MoE, and hybrid head comparison
+
+The architecture trials freeze the same all-mode BBK encoder and fit similarly
+sized dense, top-two routed, and dense-plus-routed scoring heads. Each of three
+paired fit seeds uses the same labeled decisions and seat-swapped planner starts.
+The exported checkpoints work through the existing simulator worker.
+
+Dataset trials fit a shared adapter design with each head on the same
+supervised trajectories. The policy chooses a lens, reveals the next scope,
+or stops with six slots per session. The synthetic scopes replay precomputed
+production verifier receipts. A finding counts once per scope and lens.
+Report verified findings per budgeted step, findings after advancement,
+unsupported actions, and p95 ranking latency on shared inputs. The artifact
+includes per-seed results, candidate checkpoints, and their input fingerprints.

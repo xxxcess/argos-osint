@@ -498,9 +498,12 @@ pub enum GameMode {
     #[default]
     Classic,
     Control,
+    /// Offline simulation objective based on accumulated board coverage.
+    Discovery,
 }
 
 impl GameMode {
+    /// Objectives in the default Classic and Control calibration suite.
     pub const ALL: [Self; 2] = [Self::Classic, Self::Control];
 
     #[must_use]
@@ -508,6 +511,7 @@ impl GameMode {
         match self {
             Self::Classic => "Classic",
             Self::Control => "Control",
+            Self::Discovery => "Discovery",
         }
     }
 }
@@ -558,6 +562,7 @@ pub enum RequestError {
     InvalidVersion,
     InvalidLimit,
     InvalidStartHour,
+    InvalidGameMode,
 }
 
 impl fmt::Display for RequestError {
@@ -569,6 +574,7 @@ impl fmt::Display for RequestError {
             Self::InvalidVersion => "unsupported BBK protocol version",
             Self::InvalidLimit => "page limit is out of range",
             Self::InvalidStartHour => "starting hour must be even and between 0 and 22",
+            Self::InvalidGameMode => "game mode is unavailable in workstation sessions",
         })
     }
 }
@@ -592,6 +598,12 @@ impl SessionCreateRequest {
         }
         if self.simulation.is_some_and(|config| !config.valid_hour()) {
             return Err(RequestError::InvalidStartHour);
+        }
+        if self
+            .simulation
+            .is_some_and(|config| !GameMode::ALL.contains(&config.mode))
+        {
+            return Err(RequestError::InvalidGameMode);
         }
         Ok(())
     }
@@ -2243,6 +2255,15 @@ mod tests {
             simulation: None,
         };
         assert!(create.validate(Ruleset::current()).is_ok());
+        create.simulation = Some(SimulationConfig {
+            mode: GameMode::Discovery,
+            initial_hour: 12,
+        });
+        assert_eq!(
+            create.validate(&RULESET_V4),
+            Err(RequestError::InvalidGameMode)
+        );
+        create.simulation = None;
         create.p2.push(RosterEntry::new(UnitKind::Bomber, false));
         assert_eq!(
             create.validate(Ruleset::current()),

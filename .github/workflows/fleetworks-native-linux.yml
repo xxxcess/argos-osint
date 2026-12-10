@@ -566,6 +566,8 @@ jobs:
             --scene analysis-oracle \
             --scene analysis-stage-blocked \
             --scene analysis-inline-evidence \
+            --scene analysis-product-text-review \
+            --scene analysis-product-spectrum-projection \
             --scene analysis-exploration-entry \
             --scene analysis-exploration-initialize \
             --scene analysis-exploration-explore \

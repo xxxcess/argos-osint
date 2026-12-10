@@ -885,6 +885,7 @@ name = "bbk-trainer"
 version = "0.2.1"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "fleetworks-contracts",
  "rayon",

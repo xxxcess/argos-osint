@@ -52,6 +52,13 @@ impl CellMask {
     fn count(self) -> u16 {
         self.0.iter().map(|row| row.count_ones() as u16).sum()
     }
+
+    fn difference(mut self, cells: Self) -> Self {
+        for (row, remove) in self.0.iter_mut().zip(cells.0) {
+            *row &= !remove;
+        }
+        self
+    }
 }
 
 fn board_cells() -> impl Iterator<Item = Cell> {
@@ -73,6 +80,8 @@ pub(super) struct Environment {
     structures: Vec<Vec<Cell>>,
     blocked: CellMask,
     scores: [u16; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    discovered: Option<[CellMask; 2]>,
     memories: BTreeMap<String, UnitMemory>,
 }
 
@@ -85,6 +94,7 @@ impl Environment {
             structures,
             blocked,
             scores: [0; 2],
+            discovered: (config.mode == GameMode::Discovery).then_some([CellMask::default(); 2]),
             memories: BTreeMap::new(),
         }
     }
@@ -169,6 +179,11 @@ impl Environment {
                 if !memory.bombs.contains(&contact) {
                     memory.bombs.push(contact);
                 }
+            }
+            if let Some(discovered) = &mut self.discovered {
+                let team = observer.team.index();
+                discovered[team].extend(visible.difference(self.blocked));
+                self.scores[team] = discovered[team].count();
             }
         }
     }
@@ -483,6 +498,17 @@ mod tests {
             apply(&state, &Command::EndTurn),
             Err(RejectionCode::GameOver)
         ));
+    }
+
+    #[test]
+    fn discovery_rewards_unique_traversable_cells() {
+        let mut state = match_at(GameMode::Discovery, 12);
+        let initial = state.environment.as_ref().unwrap().scores;
+        assert!(initial.iter().all(|&count| count > 0));
+        for _ in 0..12 {
+            state = apply(&state, &Command::EndTurn).unwrap().state;
+            assert_eq!(state.environment.as_ref().unwrap().scores, initial);
+        }
     }
 
     #[test]

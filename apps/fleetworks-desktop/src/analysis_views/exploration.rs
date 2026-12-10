@@ -22,7 +22,6 @@ use crate::analysis::exploration::PRODUCT_KEY;
 use crate::app::State;
 use crate::icons;
 use crate::material::MetalFinish;
-use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
 use crate::views::heading;
@@ -76,12 +75,6 @@ pub(super) fn dialog(
                 .child(quiet(
                     format!("Revision {}", exploration.scope.revision),
                     kit,
-                ))
-                .child(ui_components::status_pill(
-                    "Rule-based",
-                    Some(&icons::ROUTE),
-                    StatusTone::Cyan,
-                    kit,
                 )),
         )
         .children(exploration.read_error.as_ref().map(|error| {
@@ -122,11 +115,8 @@ pub(super) fn dialog(
     } else if !exploration.checked && exploration.read_error.is_none() {
         body.child(quiet("Looking for a saved exploration…", kit).role("status"))
     } else {
-        body.child(line(
-            "Explore with one eligible lens on this revision.",
-            kit,
-        ))
-        .children(start_action(state, exploration, preferences, kit))
+        body.child(line("Explore this revision one lens at a time.", kit))
+            .children(start_action(state, exploration, preferences, kit))
     };
     layers.extend(ui_components::glass_dialog(
         "analysis-exploration",
@@ -152,7 +142,9 @@ fn start_action(
     let label = if exploration.starting() {
         "Starting exploration…"
     } else if exploration.retrying_start() {
-        "Retry start"
+        "Retry exploration"
+    } else if state.analysis_exploration_next_supported() && exploration.next_job().is_some() {
+        "Explore next lens"
     } else if exploration.snapshot.is_some() {
         "Start new run"
     } else {
@@ -165,7 +157,7 @@ fn start_action(
             .finish(MetalFinish::Fractured)
             .busy(exploration.starting())
             .disabled(exploration.reading() || exploration.changing())
-            .on_press(State::start_analysis_exploration)
+            .on_press_tx(State::start_analysis_exploration)
             .build(kit, preferences, None),
     )
 }
@@ -182,6 +174,18 @@ fn progress(
     let live = Phase::current(run);
     let reviewing = exploration.review_phase.filter(|phase| *phase < live);
     let selected = reviewing.unwrap_or(live);
+    let policy = match snapshot.context.policy_version.as_str() {
+        "rule-based-v1" => "Rules",
+        version if version.starts_with("deep-sets-v1:") => "Fleetworks Dense",
+        _ => "Saved policy",
+    };
+    let followups = snapshot
+        .context
+        .eligible_lenses
+        .iter()
+        .filter(|lens| **lens != run.lens)
+        .map(|lens| lens.label())
+        .collect::<Vec<_>>();
     let rail = Phase::ALL.into_iter().fold(
         rune::row()
             .flex_wrap()
@@ -213,7 +217,23 @@ fn progress(
             )
         },
     );
-    let mut controls = rune::row().flex_wrap().center_y().gap(8.0).child(
+    let mut controls = rune::row().flex_wrap().center_y().gap(8.0);
+    if !crate::analysis::active(run) {
+        controls = controls.children(start_action(state, exploration, preferences, kit));
+    }
+    if selected == Phase::Publish
+        && snapshot.publication.is_some()
+        && crate::analysis::published(run)
+    {
+        controls = controls.child(
+            ActionButton::new("Open product and evidence")
+                .key(PRODUCT_KEY)
+                .icon(&icons::SOURCES)
+                .on_press_tx(State::open_analysis_exploration_product)
+                .build(kit, preferences, None),
+        );
+    }
+    controls = controls.child(
         ActionButton::new("View job")
             .key("analysis-exploration-job")
             .icon(&icons::JOBS)
@@ -249,20 +269,15 @@ fn progress(
                 .build(kit, preferences, None),
         );
     }
-    if !crate::analysis::active(run) {
-        controls = controls.children(start_action(state, exploration, preferences, kit));
-    }
-
     let visual = match selected {
         Phase::Initialize => schema(snapshot, width, kit),
         Phase::Explore => rune::col()
             .gap(8.0)
             .w_full()
-            .child(heading(run.lens.label(), kit))
             .child(line(&snapshot.context.selection_reason, kit))
             .child(schema(snapshot, width, kit)),
         Phase::Verify => verification(snapshot, width, kit),
-        Phase::Publish => publication(snapshot, width, preferences, kit),
+        Phase::Publish => publication(snapshot, width, kit),
     };
     let terminal_reason = if run.status == RunStatus::Failed {
         run.receipts
@@ -276,20 +291,8 @@ fn progress(
         .w_full()
         .min_w(0.0)
         .gap(10.0)
+        .child(quiet(format!("{} · {}", run.lens.label(), policy), kit))
         .child(rail)
-        .child(super::panel(
-            rune::col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(
-                    heading(selected.title(), kit)
-                        .key("analysis-exploration-heading")
-                        .role("heading"),
-                )
-                .child(visual),
-            preferences,
-        ))
         .child(
             rune::row()
                 .flex_wrap()
@@ -313,7 +316,24 @@ fn progress(
                 ),
         )
         .children(terminal_reason.map(|reason| line(reason, kit).role("alert")))
+        .children(
+            (state.analysis_exploration_next_supported() && snapshot.can_advance())
+                .then(|| quiet(format!("Remaining lenses · {}", followups.join(", ")), kit)),
+        )
         .child(controls)
+        .child(super::panel(
+            rune::col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    heading(selected.title(), kit)
+                        .key("analysis-exploration-heading")
+                        .role("heading"),
+                )
+                .child(visual),
+            preferences,
+        ))
         .child(details(exploration, snapshot, kit))
 }
 
@@ -396,12 +416,7 @@ fn verification(snapshot: &AnalysisExploration, width: f32, kit: &Kit) -> El {
         .children(first.map(|(index, finding)| finding_preview(index, finding, width, kit)))
 }
 
-fn publication(
-    snapshot: &AnalysisExploration,
-    width: f32,
-    preferences: ViewPreferences,
-    kit: &Kit,
-) -> El {
+fn publication(snapshot: &AnalysisExploration, width: f32, kit: &Kit) -> El {
     let run = &snapshot.run;
     let panel = rune::col().gap(8.0).w_full().min_w(0.0);
     if snapshot.publication.is_none() || !crate::analysis::published(run) {
@@ -421,15 +436,7 @@ fn publication(
                 Verification::Unsupported | Verification::Rejected
             )
     });
-    panel
-        .children(first.map(|(index, finding)| finding_preview(index, finding, width, kit)))
-        .child(
-            ActionButton::new("Open product and evidence")
-                .key(PRODUCT_KEY)
-                .icon(&icons::SOURCES)
-                .on_press_tx(State::open_analysis_exploration_product)
-                .build(kit, preferences, None),
-        )
+    panel.children(first.map(|(index, finding)| finding_preview(index, finding, width, kit)))
 }
 
 fn finding_preview(index: usize, finding: &Finding, width: f32, kit: &Kit) -> El {

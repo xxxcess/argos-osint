@@ -95,13 +95,11 @@ pub(crate) struct PendingSpend {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Setup {
     pub(crate) rosters: [Vec<RosterEntry>; 2],
-    pub(crate) mode: GameMode,
 }
 
 impl Default for Setup {
     fn default() -> Self {
         Self {
-            mode: GameMode::Classic,
             rosters: [
                 vec![
                     RosterEntry::new(UnitKind::Knight, false),
@@ -216,11 +214,22 @@ impl Timeline {
     pub(crate) fn at_end(&self) -> bool {
         self.selected + 1 >= self.turns.len() && self.next_after_turn.is_none()
     }
+
+    pub(crate) fn can_resume(&self) -> bool {
+        self.turns.first().is_some_and(|turn| is_classic(&turn.end))
+    }
 }
 
 /// A closed turn in an active game must not reveal an opponent's planted squares.
 pub(crate) fn hide_archived_opponent_bombs(view: &mut SessionView) {
     view.bombs.retain(|bomb| bomb.team == view.perspective);
+}
+
+/// A pre-V4 game also uses the Classic objective.
+pub(crate) fn is_classic(view: &SessionView) -> bool {
+    view.environment
+        .as_ref()
+        .is_none_or(|environment| environment.mode == GameMode::Classic)
 }
 
 /// All Apps and BBK presentation state.
@@ -300,7 +309,11 @@ impl BbkState {
     #[must_use]
     pub(crate) fn manual_unit(&self) -> Option<&UnitView> {
         let view = self.view.as_ref()?;
-        if view.status != SessionStatus::Active || self.busy || self.narration.selected.is_some() {
+        if view.status != SessionStatus::Active
+            || !is_classic(view)
+            || self.busy
+            || self.narration.selected.is_some()
+        {
             return None;
         }
         view.active()
@@ -516,11 +529,13 @@ impl State {
         }
     }
 
-    pub(crate) fn bbk_simulation_supported(&self) -> bool {
+    /// Select the Classic V4 environment when the companion supports V4.
+    pub(crate) fn bbk_classic_config(&self) -> Option<SimulationConfig> {
         matches!(&self.bbk.apps, Load::Ready(status) if status.listed().any(|app| {
             app.id == fleetworks_contracts::bbk::BBK_APP_ID
                 && app.capabilities.iter().any(|capability| capability == BBK_SIMULATION_CAPABILITY)
         }))
+        .then(SimulationConfig::default)
     }
 
     pub(crate) fn refresh_apps(&mut self) {
@@ -585,7 +600,7 @@ impl State {
                 .bbk
                 .view
                 .as_ref()
-                .is_some_and(SessionView::autopilot_turn);
+                .is_some_and(|view| is_classic(view) && view.autopilot_turn());
         if autopilot_turn {
             self.bbk_run_autopilot();
             changed = true;
@@ -692,7 +707,7 @@ impl State {
         }
     }
 
-    pub(crate) fn bbk_simulation_preset(&mut self) {
+    pub(crate) fn bbk_toggle_all_autopilot(&mut self) {
         if self.bbk.busy || !self.bbk_setup_autopilot().available {
             return;
         }
@@ -717,11 +732,8 @@ impl State {
         let Some(request_id) = self.bbk_request_id() else {
             return;
         };
-        let simulation = self.bbk_simulation_supported().then_some(SimulationConfig {
-            mode: self.bbk.setup.mode,
-            ..SimulationConfig::default()
-        });
-        let expects_simulation = simulation.is_some();
+        let simulation = self.bbk_classic_config();
+        let expects_v4 = simulation.is_some();
         let request = SessionCreateRequest {
             request_id,
             name: None,
@@ -738,9 +750,9 @@ impl State {
                 state.bbk.game_request = None;
                 match result {
                     Ok(view) => {
-                        if expects_simulation && view.environment.is_none() {
+                        if expects_v4 && view.environment.is_none() {
                             state.bbk.notice = Some(
-                                "This game uses legacy rules. Update the Embedded companion for game modes and unit sight."
+                                "This game uses legacy rules. Update the Embedded companion for terrain and unit sight."
                                     .to_owned(),
                             );
                         }
@@ -1066,7 +1078,7 @@ impl State {
     }
 
     fn bbk_send(&mut self, unit: String, commands: Vec<Command>) {
-        let Some(view) = self.bbk.view.as_ref() else {
+        let Some(view) = self.bbk.view.as_ref().filter(|view| is_classic(view)) else {
             return;
         };
         if self.fixture {
@@ -1196,7 +1208,7 @@ impl State {
         let Some(view) = self.bbk.view.as_ref() else {
             return;
         };
-        if view.status == SessionStatus::Finished {
+        if view.status == SessionStatus::Finished || !is_classic(view) {
             return;
         }
         let request = ControlRequest {
@@ -1376,10 +1388,10 @@ impl State {
 
     /// "Resume current game" opens the authoritative live head, never the scrubbed past.
     pub(crate) fn bbk_resume_from_timeline(&mut self, tx: &mut rune::Tx) {
-        let Some(session) = self.bbk.timeline.as_ref().map(|t| t.session.clone()) else {
+        let Some(timeline) = self.bbk.timeline.as_ref().filter(|t| t.can_resume()) else {
             return;
         };
-        self.open_bbk(Some(session), tx);
+        self.open_bbk(Some(timeline.session.clone()), tx);
     }
 }
 
@@ -1523,7 +1535,7 @@ pub(crate) fn fixture_view(perspective: Team, active: &str, autopilot: bool) -> 
 }
 
 /// Synthetic unit projection from the handoff board at either of its two clock phases.
-fn fixture_simulation_view(midnight: bool, autopilot: bool) -> SessionView {
+fn fixture_v4_view(midnight: bool, autopilot: bool, mode: GameMode) -> SessionView {
     let mut view = fixture_view(Team::P1, "P1-B1", autopilot);
     view.name = "Visibility field".into();
     view.ruleset_version = RULESET_V4.version;
@@ -1540,12 +1552,16 @@ fn fixture_simulation_view(midnight: bool, autopilot: bool) -> SessionView {
     .into_iter()
     .map(|structure| structure.into_iter().map(Cell::from).collect())
     .collect();
-    let control_zone = [[6, 6], [6, 7], [7, 6], [7, 7]]
-        .into_iter()
-        .map(Cell::from)
-        .collect();
+    let control_zone = if mode == GameMode::Control {
+        [[6, 6], [6, 7], [7, 6], [7, 7]]
+            .into_iter()
+            .map(Cell::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut environment = BoardEnvironment {
-        mode: GameMode::Control,
+        mode,
         hour: if midnight { 0 } else { 12 },
         completed_turns: if midnight { 18 } else { 12 },
         sight_radius: if midnight { 5 } else { 8 },
@@ -1555,7 +1571,11 @@ fn fixture_simulation_view(midnight: bool, autopilot: bool) -> SessionView {
         known_cells: Vec::new(),
         last_seen: Vec::new(),
         last_seen_bombs: Vec::new(),
-        scores: [3, 2],
+        scores: if mode == GameMode::Control {
+            [3, 2]
+        } else {
+            [0, 0]
+        },
         observer: Some(observer.id.clone()),
         active_controller: Some(observer.controller),
     };
@@ -1922,11 +1942,14 @@ impl State {
             "v4-setup" => {
                 self.page = crate::app::Page::Apps;
                 self.bbk.screen = Screen::Setup;
-                self.bbk.setup.mode = GameMode::Control;
-                self.bbk_simulation_preset();
+                self.bbk_toggle_autopilot(Team::P1, 1);
+                self.bbk_toggle_autopilot(Team::P2, 0);
             }
             "v4-noon" | "v4-midnight" => {
-                game(self, fixture_simulation_view(scene == "v4-midnight", false));
+                game(
+                    self,
+                    fixture_v4_view(scene == "v4-midnight", false, GameMode::Classic),
+                );
             }
             "game" => game(self, fixture_view(Team::P1, "P1-K1", false)),
             "trace" => {
@@ -2362,7 +2385,7 @@ impl State {
                 self.page = crate::app::Page::Brain;
                 self.bbk.data_open = true;
                 let turns = [false, true].map(|midnight| {
-                    let mut end = fixture_simulation_view(midnight, true);
+                    let mut end = fixture_v4_view(midnight, true, GameMode::Control);
                     end.turn -= 1;
                     TurnRecord {
                         turn: end.turn,
@@ -2718,15 +2741,21 @@ mod tests {
     }
 
     #[test]
-    fn simulation_preset_applies_to_both_rosters_and_new_rows() {
+    fn classic_setup_uses_v4_and_applies_autopilot_to_both_rosters() {
         let mut state = State::fixture();
         assert!(state.seed_bbk_fixture("setup"));
-        assert!(state.bbk_simulation_supported());
-        state.bbk_simulation_preset();
+        assert_eq!(
+            state.bbk_classic_config(),
+            Some(SimulationConfig {
+                mode: GameMode::Classic,
+                initial_hour: 12,
+            })
+        );
+        state.bbk_toggle_all_autopilot();
         assert!(state.bbk.setup.all_autopilot());
         state.bbk_add_unit(Team::P2, UnitKind::Banner);
         assert!(state.bbk.setup.all_autopilot());
-        state.bbk_simulation_preset();
+        state.bbk_toggle_all_autopilot();
         assert!(state
             .bbk
             .setup
@@ -2738,7 +2767,7 @@ mod tests {
             panic!("BBK catalog fixture is available");
         };
         apps.apps[0].capabilities.clear();
-        assert!(!state.bbk_simulation_supported());
+        assert!(state.bbk_classic_config().is_none());
         assert!(
             state.bbk_setup_autopilot().available,
             "legacy companion remains usable"
@@ -2807,14 +2836,41 @@ mod tests {
     }
 
     #[test]
-    fn simulation_sight_and_saved_perspectives_render_at_both_sizes() {
+    fn classic_sight_and_saved_control_replay_render_at_both_sizes() {
         for size in [(1280.0, 800.0), (640.0, 480.0)] {
-            let setup = runtime("v4-setup", size);
-            assert!(setup.find("bbk-rules-selection").is_some());
-            assert!(setup.find("bbk-simulation-preset").is_some());
+            let mut setup = runtime("v4-setup", size);
+            assert!(!setup
+                .elements()
+                .iter()
+                .any(|element| element.label.as_deref() == Some("Game mode")));
+            assert!(setup.find("bbk-all-autopilot").is_some());
+            assert_eq!(
+                text_of(&setup, "bbk-opening-hour").as_deref(),
+                Some("12:00 · Noon")
+            );
+            let switch = "bbk-P1-row-0-autopilot";
+            assert!(setup.find("bbk-P2-row-0-autopilot").is_some());
+            assert!(!setup.state.bbk.setup.rosters[0][0].autopilot);
+            setup.update(|_, tx| {
+                tx.scroll_into_view(switch);
+                tx.focus(switch, true);
+            });
+            setup.frame(0.2);
+            assert!(setup.elements().iter().any(|element| {
+                element.key.as_deref() == Some(switch)
+                    && element.focused
+                    && element.role == "switch"
+            }));
+            setup.key(rune::KeyEvent {
+                key: rune::Key::Text(" ".into()),
+                mods: rune::Mods::default(),
+            });
+            setup.frame(0.3);
+            assert!(setup.state.bbk.setup.rosters[0][0].autopilot);
             let noon = runtime("v4-noon", size);
             assert!(noon.find("bbk-clock").is_some());
-            assert!(noon.find("bbk-score-P1").is_some());
+            assert!(noon.find("bbk-score-P1").is_none());
+            assert!(noon.find("bbk-manual-controls").is_some());
             assert!(noon.find("bbk-board-structure-8-5").is_some());
             assert!(noon.find("P2-K1-avatar").is_some());
             assert!(
@@ -2829,7 +2885,29 @@ mod tests {
             );
             let timeline = runtime("v4-timeline", size);
             assert!(timeline.find("bbk-replay-board-remembered-11-9").is_some());
+            assert!(timeline.find("bbk-score-P1").is_some());
+            assert!(timeline.find("bbk-timeline-play").is_some());
+            assert!(timeline.find("bbk-timeline-resume").is_none());
             assert!(timeline.find("bbk-timeline-next-event").is_none());
+        }
+    }
+
+    #[test]
+    fn older_companion_nonclassic_games_render_read_only() {
+        for mode in [GameMode::Control, GameMode::Discovery] {
+            let mut runtime = runtime("v4-noon", (1280.0, 800.0));
+            runtime.update(|state, _| {
+                state.bbk.view = Some(fixture_v4_view(false, false, mode));
+                state.bbk_board_click(Cell::new(4, 8));
+                state.bbk_end_turn();
+                state.bbk_send("P1-B1".into(), vec![Command::EndTurn]);
+            });
+            runtime.frame(0.2);
+            assert!(runtime.find("bbk-archived-game").is_some());
+            assert!(runtime.find("bbk-manual-controls").is_none());
+            assert!(runtime.find("bbk-pause").is_none());
+            assert!(runtime.state.bbk.pending.is_none());
+            assert!(runtime.state.bbk.fixture_sent.is_empty());
         }
     }
 

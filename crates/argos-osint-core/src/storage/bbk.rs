@@ -191,6 +191,7 @@ struct HeadRow {
 struct ResumeRow {
     session: String,
     sort_key: String,
+    state_json: String,
 }
 
 async fn head(
@@ -733,19 +734,35 @@ pub async fn list(
     })
 }
 
-/// The owner's newest unfinished session, for "Resume game".
+/// The owner's newest unfinished Classic session, for "Resume game".
 pub async fn resumable(repo: &Repository, owner: &str) -> Result<Option<String>, TxError> {
-    let mut result = repo
-        .db()
-        .query(
-            "SELECT record::id(id) AS session, sort_key FROM bbk_session WHERE owner=$owner \
-             AND status != 'finished' ORDER BY sort_key DESC LIMIT 1",
-        )
-        .bind(("owner", owner.to_owned()))
-        .await?
-        .check()?;
-    let rows: Vec<ResumeRow> = result.take(0)?;
-    Ok(rows.into_iter().next().map(|row| row.session))
+    let mut cursor = None;
+    loop {
+        let filter = if cursor.is_some() {
+            "AND sort_key < $cursor"
+        } else {
+            ""
+        };
+        let mut result = repo
+            .db()
+            .query(format!(
+                "SELECT record::id(id) AS session, sort_key, state_json FROM bbk_session \
+                 WHERE owner=$owner AND status != 'finished' {filter} \
+                 ORDER BY sort_key DESC LIMIT 1"
+            ))
+            .bind(("owner", owner.to_owned()))
+            .bind(("cursor", cursor.unwrap_or_default()))
+            .await?
+            .check()?;
+        let rows: Vec<ResumeRow> = result.take(0)?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        if parse_state(&row.state_json)?.is_classic() {
+            return Ok(Some(row.session));
+        }
+        cursor = Some(row.sort_key);
+    }
 }
 
 /// Recorded turns after `after_turn`, oldest first, with their events.

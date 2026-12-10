@@ -902,6 +902,24 @@ impl State {
         }
     }
 
+    pub(crate) fn select_analysis_product_evidence(&mut self, index: usize, tx: &mut Tx) {
+        self.open_analysis_product_evidence(index, None, tx);
+    }
+
+    fn open_analysis_product_evidence(&mut self, index: usize, mark: Option<usize>, tx: &mut Tx) {
+        let Some(modal) = &mut self.analysis.product_modal else {
+            return;
+        };
+        modal.finding = Some(index);
+        modal.mark = mark;
+        modal.view = ProductView::Evidence;
+        self.analysis.expanded.insert(index);
+        self.analysis.picker = None;
+        let key = format!("analysis-finding-{index}");
+        tx.focus(key.clone(), tx.focus_visible());
+        tx.scroll_into_view(key);
+    }
+
     pub(crate) fn select_analysis_product_mark(&mut self, index: usize, mark: usize, tx: &mut Tx) {
         let Some(modal) = &mut self.analysis.product_modal else {
             return;
@@ -931,14 +949,7 @@ impl State {
                 finding.lens.unwrap_or(run.lens),
                 Lens::Resolve | Lens::EntityLinkReview
             );
-            modal.finding = Some(index);
-            modal.mark = Some(mark);
-            modal.view = ProductView::Evidence;
-            self.analysis.expanded.insert(index);
-            self.analysis.picker = None;
-            let key = format!("analysis-finding-{index}");
-            tx.focus(key.clone(), tx.focus_visible());
-            tx.scroll_into_view(key);
+            self.open_analysis_product_evidence(index, Some(mark), tx);
             if matching && example_ids.len() == 2 {
                 for id in example_ids {
                     self.read_analysis_evidence(id);
@@ -1658,6 +1669,24 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_findings_open_their_source_rows_from_the_overview() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            for (scene, action) in [
+                ("product-text-review", "analysis-product-text-clues"),
+                ("product-spectrum-projection", "analysis-product-projection"),
+            ] {
+                let mut runtime = runtime(scene, size);
+                press(&mut runtime, action);
+                press(&mut runtime, "analysis-product-citations");
+                let modal = runtime.state.analysis.product_modal.as_ref().unwrap();
+                assert_eq!(modal.finding, Some(1));
+                assert!(modal.mark.is_none());
+                assert!(runtime.find("analysis-finding-1-evidence-0").is_some());
+            }
+        }
+    }
+
+    #[test]
     fn combined_products_preserve_suggested_roles_and_require_a_model_target() {
         let mut ready = runtime("profile-model", (1280.0, 800.0));
         press(&mut ready, "analysis-product-change_investigation-open");
@@ -1742,6 +1771,46 @@ mod tests {
         ));
         press(&mut runtime, "analysis-exploration-start");
         assert_eq!(runtime.state.analysis.last_request, first);
+    }
+
+    #[test]
+    fn published_exploration_advances_with_the_same_recoverable_request_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("exploration-publish", size);
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some("analysis-exploration-start")
+                        && element.rect[3] > 0.0
+                        && element.visible == element.rect
+                }),
+                "the next lens must be reachable without scrolling at {size:?}"
+            );
+            press(&mut runtime, "analysis-exploration-start");
+            let first = runtime.state.analysis.last_request.clone();
+            let Some(AnalysisRequest::ExplorationNext {
+                previous_job_id,
+                request_id,
+                registration_id,
+            }) = &first
+            else {
+                panic!("expected a continuation of the displayed publication");
+            };
+            assert_eq!(previous_job_id, "fixture-exploration");
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some("analysis-exploration-initialize") && element.focused
+            }));
+            runtime.update(|state, _| state.read_analysis_exploration());
+            runtime.frame(0.5);
+            assert_eq!(
+                runtime.state.analysis.last_request,
+                Some(AnalysisRequest::ExplorationStatus {
+                    request_id: request_id.clone(),
+                    registration_id: registration_id.clone(),
+                })
+            );
+            press(&mut runtime, "analysis-exploration-start");
+            assert_eq!(runtime.state.analysis.last_request, first);
+        }
     }
 
     #[test]

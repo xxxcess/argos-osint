@@ -12,13 +12,13 @@ The file picker previews tentative products from the column headers. After inges
 
 The originating button shows its own job as it queues, builds, verifies, and publishes. Select **Ready · View product** to open that job's **Overview** and **Evidence**. If it fails, **Review and retry** opens the previous configuration. Overview uses the result's data shape to show a distribution, comparison, trend, or small relationship graph. Select a chart mark or edge to open associated evidence. Both views retain the pinned revision and rows scanned. For a saved result that predates chart values, open its table or use **Open analysis setup** to build an updated product from the same scope.
 
-**Explore dataset** opens a private journey for a completed profile. A rule-based policy selects one eligible lens using the saved schema, coverage, and existing role checks. Initialize shows the profile-backed dataset and fields. Explore, Verify, and Publish follow durable receipts for the selected job. Verify checks the source and calculation. Publish opens the verified product when its commit succeeds, or reports that no product qualified. Return to the same dataset revision to reopen its latest journey.
+**Explore dataset** opens a private journey for a completed profile. The Embedded companion includes Fleetworks Dense, a Deep Sets model for compatible Change Investigation and Entity Link Review recommendations. The profile supplies field summaries and candidate-pair evidence. Eligibility comes from the saved schema, coverage, and role checks. The rules baseline covers configurations outside the model's scope. The companion can load another validated checkpoint from `models/analysis-deep-sets.json` in the Embedded state root. The journey records the policy version, follows durable receipts, and opens the verified product when publication succeeds. **Explore next lens** starts a distinct lens when a verified publication leaves one available. A journey covers up to three lenses, with each continuation started by the operator. Return to the same dataset revision to reopen its latest run.
 
 Use **Jobs** for progress, cancellation, retry, and reopening a saved run. **Run stage** requires the completed steps before the selected stage. **Build product** works through Publish for the selected product. **Run all lenses** evaluates the seven primitive lenses within the selected scope.
 
 | Lens | Produces |
 | --- | --- |
-| Spectrum | Field types, missingness and numeric statistics. Bounded distributions and PCA when the full source fits their analysis budget |
+| Spectrum | Field types, missingness, numeric statistics, bounded distributions, and a principal component for a strongly correlated group of measures |
 | Sentinel | Quality findings, with bounded duplicate, leakage and outlier checks |
 | Resolve | Ranked reviewable pairs and candidate links using comparable fields and deterministic similarity |
 | Nexus | Bounded recorded or shared-attribute links, node metrics and paths |
@@ -33,8 +33,10 @@ The stored profile suggests these products as it accumulates evidence for their 
 | Product | Qualifying data and result |
 | --- | --- |
 | Change investigation | A dated field, categorical group, and numeric measure. Compares the latest two observed consecutive UTC weeks and shows eligible counts, within-group change, and the effect of changing group shares. |
-| Entity link review | Shared comparable attributes. Combines field quality, ranked candidate pairs, a side-by-side comparison, and the highest-ranked pair's bounded neighborhood. Recorded links, shared attributes, and candidates retain their own evidence labels. |
+| Entity link review | Shared comparable attributes. Combines field quality, ranked candidate pairs, a side-by-side comparison, and the highest-ranked pair's bounded neighborhood. With selected prose, **Similar text for review** can surface additional pairs with source row links. |
 | Model readiness | An explicitly chosen target. Shows target and split-key coverage, leakage checks, and the proposed holdout. A baseline is evaluated when the split qualifies. Grouped or dated numeric regression can publish its readiness findings before a supported model evaluation is available. |
+
+After source verification, the text review samples up to 12 rows and clips excerpts from one selected prose field at 384 bytes. It uses MiniLM when the local model is already loaded and falls back to word overlap. The saved **Inferred** review retains scores and source row references. Open both rows to compare IDs, amounts, dates, and conflicting wording before resolving identity.
 
 ## Source and storage boundaries
 
@@ -42,7 +44,9 @@ The workstation gets typed operations over the companion’s private IPC. Every 
 
 Companions with `analysis-recommendations-v1` provide separate Recommend, ValidateBuild, Build and BuildStatus requests alongside the original analysis operations. Recommend and ValidateBuild read the completed profile without admitting product work. Build pins the validated recipe, canonical field roles, selected fields and profile revision in the same transaction as the Jobs request. BuildStatus looks up the original request and registration under the workstation's current authority. The saved publication names the exact job and configuration and records the verified input coverage.
 
-The `analysis-exploration-v1` capability adds a single-action exploration run. Admission saves the graph context, eligible lenses, and selection reason with the existing analysis checkpoint. Exact request and job reads recover the bound journey. Revision lookup filters results under current workstation activity authority. The existing pipeline owns execution, cancellation, source checks, and final publication.
+The `analysis-exploration-v1` capability adds a pinned exploration run. Admission saves the graph context, eligible lenses, and selection reason with the existing analysis checkpoint. Exact request and job reads recover the bound run. Revision lookup filters results under current workstation activity authority. The existing pipeline owns execution, cancellation, source checks, and final publication.
+
+With `analysis-exploration-next-v1`, an explicit continuation refers to an authorized published run and its pinned profile. Its successor removes the completed lens from the saved eligible choices and submits a normal Jobs analysis. Repeated requests resolve to the same successor. The existing request status lookup recovers an interrupted submission.
 
 CSV data is hashed and sent in bounded chunks. Import validates UTF-8, header uniqueness, delimiter and row widths. Pick a delimiter to resolve ambiguous headers. The companion removes the temporary transfer after validation, and stores parsed original cell values with logical source row IDs in SurrealDB. Repeating identical bytes and parsing options on the same workstation returns the same revision. The declared transfer maximum is 1 GiB. A bounded parser, staged disk checks, and an owner-specific collection cap also apply.
 
@@ -53,6 +57,8 @@ The companion reuses the Jobs outbox and native worker. Jobs enter analysis when
 ## Scope and evidence
 
 Profiling and full-source reducers scan the pinned SurrealDB records in bounded pages. A large-source statistical output reports its scanned and eligible populations separately. Chart values, counts, units, and evidence references are stored with the verified findings. For large distributions beyond the bounded distinct-value tracker, Spectrum retains numeric summaries and coverage tables. Algorithms that use a 4,096-row or 16 MiB input window report the window and their local limits. Shared attributes and similar records produce candidate observations, while recorded edges require source identifiers.
+
+Spectrum uses the first eight scanned records to choose up to six numeric measures. It keeps explicitly assigned group, order and target fields, and headers that indicate IDs or categories, outside the projection. The online covariance reducer includes every complete row in the scan. It reports a component when at least eight rows and three quarters of scanned records are complete and the first component explains at least 80% of standardized variance. The component reports those counts, field weights and examples from the original revision. Raw values and typed summaries remain visible.
 
 Profile v2 evaluates order, grouping and measure roles together across up to 256 deterministically sampled records. The plan reports the directly evaluated population, usable rows, method and display limits. The date-based Pulse recipe uses Monday UTC weeks and arithmetic means when a measure is selected. It can scan the full source and display up to 12 series-week combinations. Complete, qualified measured series within the analysis window can also produce a forecast.
 

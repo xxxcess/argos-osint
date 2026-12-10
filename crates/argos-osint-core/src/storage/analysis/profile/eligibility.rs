@@ -108,6 +108,27 @@ impl ColumnFacts {
         self.counts.values().any(|&count| (2..=24).contains(&count))
     }
 
+    pub(super) fn policy_signals(&self, rows: u64) -> [f32; 7] {
+        let repeated = self
+            .counts
+            .values()
+            .filter(|&&count| (2..=24).contains(&count))
+            .sum();
+        let largest = self.counts.values().copied().max().unwrap_or(0);
+        let mut signals = [
+            rows.saturating_sub(self.column.missing),
+            self.column.numeric,
+            self.column.temporal,
+            self.column.distinct_at_least,
+            repeated,
+            largest,
+            0,
+        ]
+        .map(|count| count as f32 / rows.max(1) as f32);
+        signals[6] = f32::from(u8::from(self.dated_comparison(rows)));
+        signals
+    }
+
     pub(super) fn dated_comparison(&self, rows: u64) -> bool {
         if !covers(self.column.temporal, rows) {
             return false;

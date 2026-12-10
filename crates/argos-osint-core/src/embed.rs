@@ -179,6 +179,39 @@ pub fn embed_batch(texts: &[&str]) -> Result<Vec<Vec<f32>>> {
     }
 }
 
+/// Embed an ordered batch only when the local model is already loaded. This
+/// never waits for model initialization or downloads. The caller can stop
+/// between forwards to honor a job's cancellation and CPU budget.
+#[must_use]
+pub fn embed_ready_batch(
+    texts: &[&str],
+    checkpoint: impl FnMut() -> bool,
+) -> Option<Vec<Vec<f32>>> {
+    #[cfg(feature = "classifier")]
+    {
+        if !enabled() {
+            return None;
+        }
+        let model = EMBEDDER.get()?.as_ref().ok()?;
+        let mut checkpoint = checkpoint;
+        texts
+            .iter()
+            .map(|text| {
+                if checkpoint() {
+                    model.embed(text).ok()
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "classifier"))]
+    {
+        let _ = (texts, checkpoint);
+        None
+    }
+}
+
 #[cfg(feature = "classifier")]
 fn load(dir: &Path) -> Result<Embedder> {
     let model_path = dir.join(MODEL_FILE);

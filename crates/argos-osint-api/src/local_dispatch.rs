@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use argos_osint_core::analysis::deep_sets::DeepSetsPolicy;
 use argos_osint_core::osint::manual::Tools;
 use argos_osint_core::storage;
 use argos_osint_core::storage::configuration_reset;
@@ -189,6 +190,7 @@ pub struct LocalGateway {
     upload_sessions: Arc<Mutex<HashMap<String, UploadSessionEntry>>>,
     bbk: Option<BbkService>,
     dataset_analysis: bool,
+    analysis_policy: Option<Arc<DeepSetsPolicy>>,
     #[cfg(unix)]
     resource_settings: Option<Arc<EmbeddedResourceSettings>>,
 }
@@ -230,6 +232,7 @@ impl LocalGateway {
             upload_sessions: Arc::new(Mutex::new(HashMap::new())),
             bbk: None,
             dataset_analysis: false,
+            analysis_policy: None,
             #[cfg(unix)]
             resource_settings: None,
         })
@@ -247,6 +250,13 @@ impl LocalGateway {
     pub fn with_dataset_analysis(mut self) -> Self {
         self.dataset_analysis =
             self.capability_config.jobs_enabled && self.services.datasets.is_some();
+        self
+    }
+
+    /// Score validated analysis candidates with the workstation's local model.
+    #[must_use]
+    pub fn with_analysis_policy(mut self, policy: Arc<DeepSetsPolicy>) -> Self {
+        self.analysis_policy = Some(policy);
         self
     }
 
@@ -309,6 +319,8 @@ impl LocalGateway {
                 .push(fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE.to_owned());
             extra_features
                 .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE.to_owned());
+            extra_features
+                .push(fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE.to_owned());
         }
         if self.capability_config.jobs_enabled {
             for (pool, feature) in [

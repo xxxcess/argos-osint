@@ -1304,6 +1304,12 @@ mod native {
                 ("analysis-product-change", |state| {
                     analysis_scene(state, "product-change")
                 }),
+                ("analysis-product-text-review", |state| {
+                    analysis_scene(state, "product-text-review-selected")
+                }),
+                ("analysis-product-spectrum-projection", |state| {
+                    analysis_scene(state, "product-spectrum-projection-selected")
+                }),
                 ("analysis-apps", |state| analysis_scene(state, "apps")),
                 ("analysis-spectrum", |state| {
                     analysis_scene(state, "spectrum")

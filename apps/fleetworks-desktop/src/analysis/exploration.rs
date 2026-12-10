@@ -11,6 +11,7 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::context::Permission;
 use rune::Tx;
 
@@ -60,9 +61,9 @@ impl Phase {
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Initialize => "Initialize knowledge graph",
-            Self::Explore => "Rule-based exploration using lenses",
+            Self::Explore => "Explore with the selected lens",
             Self::Verify => "Verify meaningful findings",
-            Self::Publish => "Publish curated visual products",
+            Self::Publish => "Result",
         }
     }
 
@@ -134,6 +135,13 @@ impl Exploration {
         self.operation == Some(Operation::Start)
     }
 
+    pub(crate) fn next_job(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.can_advance())
+            .map(|snapshot| snapshot.run.job_id.as_str())
+    }
+
     fn accept(&mut self, snapshot: Box<AnalysisExploration>) -> bool {
         let scope = &snapshot.run.scope;
         if scope.dataset != self.scope.dataset || scope.revision != self.scope.revision {
@@ -170,6 +178,18 @@ impl State {
                         .iter()
                         .any(|feature| feature == ANALYSIS_EXPLORATION_FEATURE)
                 })
+    }
+
+    pub(crate) fn analysis_exploration_next_supported(&self) -> bool {
+        self.connection
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| {
+                capabilities
+                    .features
+                    .iter()
+                    .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE)
+            })
     }
 
     pub(crate) fn open_analysis_exploration(&mut self, tx: &mut Tx) {
@@ -213,11 +233,18 @@ impl State {
         let Some(exploration) = &self.analysis.exploration else {
             return;
         };
-        let request = if let Some(AnalysisRequest::ExplorationStart {
-            request_id,
-            registration_id,
-            ..
-        }) = &exploration.start_request
+        let request = if let Some(
+            AnalysisRequest::ExplorationStart {
+                request_id,
+                registration_id,
+                ..
+            }
+            | AnalysisRequest::ExplorationNext {
+                request_id,
+                registration_id,
+                ..
+            },
+        ) = &exploration.start_request
         {
             AnalysisRequest::ExplorationStatus {
                 request_id: request_id.clone(),
@@ -235,10 +262,11 @@ impl State {
         self.send_analysis_exploration(request, Operation::Read);
     }
 
-    pub(crate) fn start_analysis_exploration(&mut self) {
+    pub(crate) fn start_analysis_exploration(&mut self, tx: &mut Tx) {
         if !self.analysis_exploration_available() || !self.analysis_can_run() {
             return;
         }
+        let can_advance = self.analysis_exploration_next_supported();
         let (Some(exploration), Some(registration)) = (
             self.analysis.exploration.as_mut(),
             self.registration.context.as_ref(),
@@ -265,12 +293,25 @@ impl State {
                     return;
                 }
             };
-            AnalysisRequest::ExplorationStart {
-                scope: exploration.scope.clone(),
-                request_id,
-                registration_id: registration.registration_id.clone(),
+            let registration_id = registration.registration_id.clone();
+            if let Some(previous_job_id) = exploration.next_job().filter(|_| can_advance) {
+                AnalysisRequest::ExplorationNext {
+                    previous_job_id: previous_job_id.to_owned(),
+                    request_id,
+                    registration_id,
+                }
+            } else {
+                AnalysisRequest::ExplorationStart {
+                    scope: exploration.scope.clone(),
+                    request_id,
+                    registration_id,
+                }
             }
         };
+        if matches!(request, AnalysisRequest::ExplorationNext { .. }) {
+            tx.focus("analysis-exploration-initialize", tx.focus_visible());
+            tx.scroll_into_view("analysis-exploration-initialize".to_owned());
+        }
         // A lost submission reply must not create a second exploration job.
         exploration.start_request = Some(request.clone());
         self.send_analysis_exploration(request, Operation::Start);

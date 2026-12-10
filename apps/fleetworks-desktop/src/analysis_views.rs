@@ -880,7 +880,7 @@ pub(crate) fn published_dialog(
                 ));
             } else {
                 content = content.child(heading("Findings", kit).role("heading"));
-                let selected = modal.finding.filter(|_| modal.mark.is_some());
+                let selected = modal.finding;
                 let indices = selected
                     .into_iter()
                     .chain((0..run.findings.len()).filter(|&index| Some(index) != selected));
@@ -985,7 +985,8 @@ fn product_overview(
     let mut options: Vec<usize> = run.findings.iter().enumerate().filter_map(|(index, finding)| {
         let graphical = finding.chart.as_ref().is_some_and(|chart| !chart.marks.is_empty())
             || matches!(&finding.data, Some(FindingData::Graph { edges, .. }) if !edges.is_empty());
-        let review_table = run.lens == Lens::EntityLinkReview && finding.stage == Stage::Analyze
+        let review_table = matches!(run.lens, Lens::EntityLinkReview | Lens::Spectrum)
+            && finding.stage == Stage::Analyze
             && matches!(&finding.data, Some(FindingData::Table { .. }));
         (graphical || review_table).then_some(index)
     }).collect();
@@ -1002,6 +1003,7 @@ fn product_overview(
             relationship != prefers_graph,
             finding.stage != priority_stage,
             finding.lens.is_some_and(|lens| lens != run.lens),
+            spectrum_projection(run.lens, finding),
         )
     });
     let mut titles = BTreeSet::new();
@@ -1083,11 +1085,77 @@ fn product_overview(
             layers,
         ));
     }
-    summary = summary
-        .child(heading(&finding.title, kit).role("heading").wrap())
-        .child(quiet(&finding.detail, kit).wrap());
-    if let Some(n) = finding.denominator {
-        summary = summary.child(quiet(format!("{n} observations in this finding"), kit).wrap());
+    let (glyph, tone) = verification_signal(finding.verification);
+    summary = summary.child(heading(&finding.title, kit).role("heading").wrap());
+    summary = summary.child(
+        rune::row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(ui_components::status_pill(
+                finding.verification.label(),
+                Some(glyph),
+                tone,
+                kit,
+            ))
+            .children(
+                finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
+            ),
+    );
+    summary = summary.child(quiet(&finding.detail, kit).wrap());
+
+    let supplement = run
+        .findings
+        .iter()
+        .enumerate()
+        .find_map(|(other, candidate)| {
+            if other == index {
+                return None;
+            }
+            if text_clue(run.lens, candidate) {
+                Some((
+                    other,
+                    "Review text clues",
+                    "analysis-product-text-clues",
+                    &icons::CONNECT,
+                ))
+            } else if spectrum_projection(run.lens, candidate) {
+                Some((
+                    other,
+                    "View numeric projection",
+                    "analysis-product-projection",
+                    &icons::MODELS,
+                ))
+            } else {
+                None
+            }
+        });
+    let mut actions = rune::row().gap(6.0).flex_wrap();
+    if let Some((other, label, key, icon)) = supplement {
+        actions = actions.child(
+            ActionButton::new(label)
+                .key(key)
+                .icon(icon)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_analysis_product_finding(other);
+                    tx.focus("analysis-product-citations".to_owned(), tx.focus_visible());
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    if !finding.evidence.is_empty() {
+        actions = actions.child(
+            ActionButton::new("Review source rows")
+                .key("analysis-product-citations")
+                .icon(&icons::SOURCES)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_analysis_product_evidence(index, tx);
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    if supplement.is_some() || !finding.evidence.is_empty() {
+        summary = summary.child(actions);
     }
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
@@ -1109,6 +1177,29 @@ fn product_overview(
         summary = summary.child(quiet(reason, kit).wrap());
     }
     summary
+}
+
+fn text_clue(lens: Lens, finding: &Finding) -> bool {
+    lens == Lens::EntityLinkReview
+        && finding.stage == Stage::Publish
+        && finding.verification == Verification::Inferred
+}
+
+fn spectrum_projection(lens: Lens, finding: &Finding) -> bool {
+    lens == Lens::Spectrum
+        && finding.stage == Stage::Analyze
+        && finding.verification == Verification::Estimated
+        && matches!(&finding.data, Some(FindingData::Table { .. }))
+}
+
+fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
+    finding.denominator.map(|rows| {
+        if spectrum_projection(lens, finding) {
+            format!("{rows} complete rows in the projection")
+        } else {
+            format!("{rows} observations in this finding")
+        }
+    })
 }
 
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
@@ -2043,8 +2134,8 @@ fn finding_row(
             .wrap(),
             kit,
         ));
-    if let Some(count) = finding.denominator {
-        details = details.child(quiet(format!("{count} records in scope"), kit));
+    if let Some(coverage) = finding_coverage(run.lens, finding) {
+        details = details.child(quiet(coverage, kit).wrap());
     }
     for reason in &finding.limitations {
         details = details.child(glyph_label(&icons::ALERT, quiet(reason, kit).wrap(), kit));

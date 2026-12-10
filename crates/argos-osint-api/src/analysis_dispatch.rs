@@ -17,6 +17,7 @@ use argos_osint_core::storage::tx::RetryPolicy;
 use argos_osint_core::storage::tx::TxError;
 use axum::http::StatusCode;
 use chrono::Utc;
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
@@ -70,7 +71,12 @@ mod exploration;
 enum AnalysisAdmission<'a> {
     Direct,
     Confirmed(&'a str, &'a ProductBuildPlan),
-    Exploration(&'a str, &'a ProductBuildPlan, &'a ExplorationContext),
+    Exploration {
+        key: &'a str,
+        plan: &'a ProductBuildPlan,
+        context: &'a ExplorationContext,
+        previous: Option<&'a AnalysisExploration>,
+    },
 }
 
 impl LocalGateway {
@@ -92,7 +98,8 @@ impl LocalGateway {
         let permission = match request {
             AnalysisRequest::Run { .. }
             | AnalysisRequest::Build { .. }
-            | AnalysisRequest::ExplorationStart { .. } => Permission::SubmitInteractive,
+            | AnalysisRequest::ExplorationStart { .. }
+            | AnalysisRequest::ExplorationNext { .. } => Permission::SubmitInteractive,
             AnalysisRequest::ExplorationStatus { .. }
             | AnalysisRequest::ExplorationJob { .. }
             | AnalysisRequest::LatestExploration { .. } => Permission::ReadWorkstationActivity,
@@ -157,8 +164,26 @@ impl LocalGateway {
                 request_id,
                 registration_id,
             } => {
-                Box::pin(self.start_exploration(&context, scope, &request_id, &registration_id))
-                    .await?
+                Box::pin(self.start_exploration(
+                    &context,
+                    exploration::ExplorationOrigin::Initial(&scope),
+                    &request_id,
+                    &registration_id,
+                ))
+                .await?
+            }
+            AnalysisRequest::ExplorationNext {
+                previous_job_id,
+                request_id,
+                registration_id,
+            } => {
+                Box::pin(self.start_exploration(
+                    &context,
+                    exploration::ExplorationOrigin::Next(&previous_job_id),
+                    &request_id,
+                    &registration_id,
+                ))
+                .await?
             }
             AnalysisRequest::ExplorationStatus {
                 request_id,
@@ -473,9 +498,16 @@ impl LocalGateway {
                         AnalysisAdmission::Confirmed(key, plan) => {
                             analysis::insert_confirmed_build_in(&tx, owner, run, key, plan).await?;
                         }
-                        AnalysisAdmission::Exploration(key, plan, context) => {
-                            analysis::insert_exploration_in(&tx, owner, run, key, plan, context)
-                                .await?;
+                        AnalysisAdmission::Exploration {
+                            key,
+                            plan,
+                            context,
+                            previous,
+                        } => {
+                            analysis::insert_exploration_in(
+                                &tx, owner, run, key, plan, context, previous,
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -504,6 +536,10 @@ impl LocalGateway {
             TxError::Abort(code) if code == "analysis_profile_changed" => {
                 DispatchError::new(StatusCode::CONFLICT, BUILD_PROFILE_CHANGED)
             }
+            TxError::Abort(code) if code == "analysis_exploration_changed" => DispatchError::new(
+                StatusCode::CONFLICT,
+                "The previous exploration is unavailable or has no eligible follow-up.",
+            ),
             _ => crate::internal(error).into(),
         })?;
         Ok(())

@@ -4,8 +4,8 @@
 //! (different sessions progress independently), keeps planning off async worker
 //! threads, and commits every atomic action before acknowledging it. Ownership comes
 //! from the trusted registered workstation, never from request fields. Manual play,
-//! history, replay and Auto pilot operate locally. New simulations re-observe
-//! after each primitive selected by the deterministic planner.
+//! history, replay and Auto pilot operate locally. V4 games re-observe
+//! after each primitive selected by the local policy or deterministic planner.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -47,6 +47,7 @@ use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventRecord;
 use fleetworks_contracts::bbk::FallbackReason;
+use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::HistoryPage;
 use fleetworks_contracts::bbk::HistoryQuery;
 use fleetworks_contracts::bbk::PlanView;
@@ -78,9 +79,16 @@ use sha2::Sha256;
 
 use crate::ApiError;
 
+mod neural_worker;
+
+use neural_worker::NeuralPolicy;
+pub use neural_worker::NeuralPolicyPaths;
+use neural_worker::PreparedChoice;
+
 const PHASE_STARTING: u8 = 0;
 const PHASE_READY: u8 = 1;
 const PHASE_UNAVAILABLE: u8 = 2;
+const NEURAL_FEATURE_SCHEMA_VERSION: u16 = 1;
 
 /// Keep recent turns available to a reconnecting client. Durable results live in history.
 const RECENT_PROGRESS_TURNS: usize = 32;
@@ -93,6 +101,17 @@ fn not_found() -> ApiError {
 
 fn bad_request() -> ApiError {
     ApiError(StatusCode::BAD_REQUEST, "Invalid BBK request")
+}
+
+fn require_classic(state: &GameState) -> Result<(), ApiError> {
+    if state.is_classic() {
+        Ok(())
+    } else {
+        Err(ApiError(
+            StatusCode::CONFLICT,
+            "Saved BBK simulations are read-only",
+        ))
+    }
 }
 
 fn unavailable() -> ApiError {
@@ -114,6 +133,7 @@ struct Inner {
     phase: AtomicU8,
     sessions: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     progress: Mutex<VecDeque<(String, Progress)>>,
+    neural_policy: Option<NeuralPolicy>,
 }
 
 #[derive(Clone)]
@@ -167,12 +187,24 @@ impl BbkService {
     /// Start with the deterministic planner.
     #[must_use]
     pub fn new(repo: Repository) -> Self {
+        Self::with_optional_policy(repo, None)
+    }
+
+    /// Start with an explicitly installed local model pack for simulation games.
+    /// The model is validated on first use and falls back to the planner on failure.
+    #[must_use]
+    pub fn with_neural_policy(repo: Repository, paths: NeuralPolicyPaths) -> Self {
+        Self::with_optional_policy(repo, Some(NeuralPolicy::new(paths)))
+    }
+
+    fn with_optional_policy(repo: Repository, neural_policy: Option<NeuralPolicy>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 repo,
                 phase: AtomicU8::new(PHASE_STARTING),
                 sessions: Mutex::new(HashMap::new()),
                 progress: Mutex::new(VecDeque::new()),
+                neural_policy,
             }),
         }
     }
@@ -198,6 +230,42 @@ impl BbkService {
     /// Stop accepting work. Committed sessions stay available for the next companion.
     pub fn stop(&self) {
         self.inner.phase.store(PHASE_UNAVAILABLE, Ordering::Release);
+        if let Some(policy) = &self.inner.neural_policy {
+            policy.stop();
+        }
+    }
+
+    async fn choose_primitive(
+        &self,
+        session: &str,
+        state: &GameState,
+        observation: Option<Box<SessionView>>,
+    ) -> Option<Selection> {
+        let started = Instant::now();
+        let unit = state.active()?;
+        let observed = perspective::observe(state, &unit.id)?;
+        let candidates = observed_policy::candidates(&observed);
+        let learned = match &self.inner.neural_policy {
+            Some(policy) => {
+                policy
+                    .choose(session, state.revision, &observed, &candidates)
+                    .await
+            }
+            None => Err(FallbackReason::MissingPolicy),
+        };
+        let options = candidates
+            .into_iter()
+            .map(|candidate| DecisionOption {
+                plan: planner::Plan {
+                    commands: vec![candidate.command],
+                    score: candidate.score,
+                },
+                posture: candidate.posture,
+                evidence: None,
+                reason: Some(candidate.reason),
+            })
+            .collect::<Vec<_>>();
+        selection(state, observation, &options, learned, started)
     }
 
     fn begin_progress(
@@ -256,6 +324,7 @@ impl BbkService {
 struct Selection {
     record: AutopilotDecision,
     commands: Vec<Command>,
+    prepared: Option<PreparedChoice>,
 }
 
 struct DecisionOption {
@@ -267,35 +336,46 @@ struct DecisionOption {
 
 /// Use complete deterministic routes only for the recorded legacy rulesets.
 fn decide(state: &GameState, observation: Option<Box<SessionView>>) -> Option<Selection> {
-    let unit = state.active()?;
     let started = Instant::now();
-    let candidates: Vec<_> = if state.has_unit_observations() {
-        let observed = perspective::observe(state, &unit.id)?;
-        observed_policy::candidates(&observed)
-            .into_iter()
-            .map(|candidate| DecisionOption {
-                plan: planner::Plan {
-                    commands: vec![candidate.command],
-                    score: candidate.score,
-                },
-                posture: candidate.posture,
-                evidence: None,
-                reason: Some(candidate.reason),
-            })
-            .collect()
-    } else {
-        autopilot::candidates(state)
-            .into_iter()
-            .map(|candidate| DecisionOption {
-                plan: candidate.plan,
-                posture: candidate.posture,
-                evidence: Some(candidate.evidence),
-                reason: None,
-            })
-            .collect()
+    let candidates: Vec<_> = autopilot::candidates(state)
+        .into_iter()
+        .map(|candidate| DecisionOption {
+            plan: candidate.plan,
+            posture: candidate.posture,
+            evidence: Some(candidate.evidence),
+            reason: None,
+        })
+        .collect();
+    selection(
+        state,
+        observation,
+        &candidates,
+        Err(FallbackReason::MissingPolicy),
+        started,
+    )
+}
+
+fn selection(
+    state: &GameState,
+    observation: Option<Box<SessionView>>,
+    candidates: &[DecisionOption],
+    model: Result<PreparedChoice, FallbackReason>,
+    started: Instant,
+) -> Option<Selection> {
+    let unit = state.active()?;
+    let (prepared, fallback) = match model {
+        Ok(choice) if choice.index < candidates.len().min(MAX_AUTOPILOT_PLANS) => {
+            (Some(choice), None)
+        }
+        Ok(_) => (None, Some(FallbackReason::Malformed)),
+        Err(reason) => (None, Some(reason)),
     };
-    let source = DecisionSource::Fallback;
-    let fallback = Some(FallbackReason::MissingPolicy);
+    let selected_index = prepared.as_ref().map_or(0, |choice| choice.index);
+    let source = if prepared.is_some() {
+        DecisionSource::Autopilot
+    } else {
+        DecisionSource::Fallback
+    };
     let latency_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
     let mut plans = Vec::new();
     let mut projections = Vec::new();
@@ -353,10 +433,11 @@ fn decide(state: &GameState, observation: Option<Box<SessionView>>) -> Option<Se
         });
         route_options.push(option);
     }
-    let selected = candidates.first()?;
+    let selected = candidates.get(selected_index)?;
     let posture = selected.posture;
-    let choice = plans.first()?.choice.clone();
-    let commands = plans.first()?.commands.clone();
+    let plan = plans.get(selected_index)?;
+    let choice = plan.choice.clone();
+    let commands = plan.commands.clone();
     let stage = |kind, choice, options| DecisionStage {
         stage: kind,
         options,
@@ -394,14 +475,18 @@ fn decide(state: &GameState, observation: Option<Box<SessionView>>) -> Option<Se
             ran: 0,
             cut_short: false,
             hidden: false,
-            reason_text: selected.reason.map(str::to_owned),
+            reason_text: fallback.and(selected.reason).map(str::to_owned),
             reason_missing: None,
             reason_ms: None,
             reason_max_tokens: None,
             policy: Some(PolicyDecision {
-                model_version: None,
-                checksum: None,
-                feature_schema: 0,
+                model_version: prepared.as_ref().map(|choice| choice.model_version),
+                checksum: prepared.as_ref().map(|choice| choice.checksum.clone()),
+                feature_schema: if prepared.is_some() {
+                    NEURAL_FEATURE_SCHEMA_VERSION
+                } else {
+                    0
+                },
                 ruleset: state.ruleset,
                 planner_version: if state.has_unit_observations() {
                     observed_policy::VERSION
@@ -415,6 +500,7 @@ fn decide(state: &GameState, observation: Option<Box<SessionView>>) -> Option<Se
             }),
         },
         commands,
+        prepared,
     })
 }
 
@@ -491,7 +577,7 @@ impl BbkService {
             .ok_or_else(not_found)
     }
 
-    /// Start a game. A retried request ID returns the game it already created.
+    /// Start a Classic game. A retried request ID returns the game it already created.
     pub(crate) async fn create(
         &self,
         owner: &str,
@@ -517,6 +603,15 @@ impl BbkService {
                 Team::P1,
                 &existing.meta,
                 autopilot,
+            ));
+        }
+        if request
+            .simulation
+            .is_some_and(|config| config.mode != GameMode::Classic)
+        {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "Only Classic BBK games can be started",
             ));
         }
         let now = chrono::Utc::now();
@@ -645,6 +740,7 @@ impl BbkService {
     ) -> Result<Candidates, ApiError> {
         self.require_ready()?;
         let record = self.load(owner, &query.session).await?;
+        require_classic(&record.state)?;
         let Some(active) = record.state.active() else {
             return Err(ApiError(StatusCode::CONFLICT, "No unit is acting"));
         };
@@ -687,6 +783,7 @@ impl BbkService {
                 autopilot,
             ));
         }
+        require_classic(&record.state)?;
         let manual_allowed = record
             .state
             .unit(&request.unit)
@@ -747,6 +844,7 @@ impl BbkService {
                 .collect();
             return Ok(receipt);
         }
+        require_classic(&record.state)?;
         if !autopilot.available {
             return Ok(rejected(
                 &record,
@@ -771,7 +869,7 @@ impl BbkService {
         }
         let unit = state.active_unit.clone().expect("checked active unit");
         let progress = self.begin_progress(owner, state, &record.meta);
-        let run = Run {
+        let mut run = Run {
             service: self,
             owner,
             session: &request.session,
@@ -783,6 +881,7 @@ impl BbkService {
         };
         let mut current = state.clone();
         let mut total = Outcome::new(current.clone());
+        let mut all_learned = true;
         let unit_perspective = state.has_unit_observations();
         let selection_limit = if unit_perspective {
             observed_policy::MAX_ACTIONS_PER_TURN
@@ -790,7 +889,6 @@ impl BbkService {
             LEGACY_MAX_SELECTIONS
         };
         for selection_index in 0..selection_limit {
-            let decision_state = current.clone();
             let observation = current.active().map(|unit| {
                 Box::new(perspective::project(
                     &current,
@@ -804,12 +902,19 @@ impl BbkService {
                     view: observation.clone(),
                 });
             }
-            let planned = tokio::task::spawn_blocking(move || decide(&decision_state, observation))
-                .await
-                .map_err(crate::internal)?;
+            let planned = if unit_perspective {
+                self.choose_primitive(&request.session, &current, observation)
+                    .await
+            } else {
+                let decision_state = current.clone();
+                tokio::task::spawn_blocking(move || decide(&decision_state, observation))
+                    .await
+                    .map_err(crate::internal)?
+            };
             let Some(Selection {
                 mut record,
                 commands,
+                prepared,
             }) = planned
             else {
                 break;
@@ -820,15 +925,25 @@ impl BbkService {
             progress.push(AutopilotProgressEvent::Route {
                 decision: Some(Box::new(record.clone())),
             });
+            run.source = record.source;
             let step = run
                 .execute(current.clone(), current.revision, &commands, total.accepted)
                 .await?;
             record.ran = u16::try_from(step.accepted).unwrap_or(u16::MAX);
             record.cut_short = step.accepted < commands.len();
-            if let Err(error) =
-                store::record_decision(&self.inner.repo, &request.session, &record).await
-            {
-                tracing::warn!(target: "bbk", %error, "Auto pilot decision not recorded");
+            if step.accepted > 0 || !unit_perspective {
+                all_learned &= record.source == DecisionSource::Autopilot;
+                match store::record_decision(&self.inner.repo, &request.session, &record).await {
+                    Ok(()) => {
+                        if let (Some(policy), Some(choice)) = (&self.inner.neural_policy, &prepared)
+                        {
+                            policy.commit(choice).await;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(target: "bbk", %error, "Auto pilot decision not recorded");
+                    }
+                }
             }
             tracing::debug!(
                 target: "bbk",
@@ -863,6 +978,7 @@ impl BbkService {
                 .as_ref()
                 .is_some_and(|r| r.code == RejectionCode::StaleRevision)
         {
+            run.source = DecisionSource::Fallback;
             let end = run
                 .execute(
                     current.clone(),
@@ -871,9 +987,14 @@ impl BbkService {
                     total.accepted,
                 )
                 .await?;
+            all_learned &= end.accepted == 0;
             total.absorb(end);
         }
-        total.source = DecisionSource::Fallback;
+        total.source = if total.accepted > 0 && all_learned {
+            DecisionSource::Autopilot
+        } else {
+            DecisionSource::Fallback
+        };
         progress.push(AutopilotProgressEvent::Published {
             revision: total.state.revision,
             interrupted: total.interrupted || total.autopilot.iter().any(|choice| choice.cut_short),
@@ -913,6 +1034,7 @@ impl BbkService {
         let lock = self.session_lock(&request.session);
         let _guard = lock.lock().await;
         let record = self.load(owner, &request.session).await?;
+        require_classic(&record.state)?;
         let result = if pause {
             record.state.pause()
         } else {
@@ -1238,6 +1360,180 @@ mod tests {
 
     #[cfg(feature = "embedded")]
     #[tokio::test]
+    async fn saved_control_games_replay_without_allowing_new_turns() {
+        use super::store;
+        use super::BbkService;
+        use super::Run;
+        use argos_osint_core::bbk::perspective::SessionMeta;
+        use argos_osint_core::storage::open::Target;
+        use argos_osint_core::storage::repo::Repository;
+        use axum::http::StatusCode;
+        use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::CommandRequest;
+        use fleetworks_contracts::bbk::ControlRequest;
+        use fleetworks_contracts::bbk::GameMode;
+        use fleetworks_contracts::bbk::HistoryQuery;
+        use fleetworks_contracts::bbk::SessionCreateRequest;
+        use fleetworks_contracts::bbk::SimulationConfig;
+        use fleetworks_contracts::bbk::BBK_PROTOCOL_VERSION;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = Repository::connect(
+            &Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "bbk_archived_control",
+        )
+        .await
+        .unwrap();
+        let service = BbkService::new(repo.clone());
+        assert!(service.start().await);
+        let owner = "ws-a";
+        let availability = service.availability();
+        let create = SessionCreateRequest {
+            request_id: "classic".into(),
+            name: None,
+            p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+            p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+            simulation: Some(SimulationConfig::default()),
+        };
+        let classic = service
+            .create(owner, create.clone(), availability.clone())
+            .await
+            .unwrap();
+        let config = SimulationConfig {
+            mode: GameMode::Control,
+            initial_hour: 22,
+        };
+        let old_create = SessionCreateRequest {
+            request_id: "old-control".into(),
+            simulation: Some(config),
+            ..create
+        };
+        let session = session_id(owner, &old_create.request_id);
+        let meta = SessionMeta {
+            session: session.clone(),
+            name: "Saved control game".into(),
+            created_at: "2026-12-05T15:30:00Z".into(),
+        };
+        let (state, events) =
+            GameState::new_with_simulation(&old_create.p1, &old_create.p2, 9, config);
+        store::create(&repo, owner, &meta, &state, &events)
+            .await
+            .unwrap();
+        let unit = state.active().unwrap();
+        let original = CommandRequest {
+            v: BBK_PROTOCOL_VERSION,
+            session: session.clone(),
+            perspective: unit.team,
+            unit: unit.id.clone(),
+            expected_revision: state.revision,
+            request_id: "prior-turn".into(),
+            controller_epoch: state.controller_epoch,
+            commands: vec![Command::EndTurn],
+        };
+        let run = Run {
+            service: &service,
+            owner,
+            session: &session,
+            batch: &original.request_id,
+            unit: &original.unit,
+            epoch: original.controller_epoch,
+            source: DecisionSource::Manual,
+            progress: None,
+        };
+        let committed = run
+            .execute(state, original.expected_revision, &original.commands, 0)
+            .await
+            .unwrap();
+        assert_eq!(committed.accepted, 1);
+
+        let recovered = service
+            .create(owner, old_create, availability.clone())
+            .await
+            .unwrap();
+        assert_eq!(recovered.environment.unwrap().mode, GameMode::Control);
+        assert_eq!(
+            service.apps(owner).await.unwrap().apps[0].resume_session,
+            Some(classic.session)
+        );
+        let replay = service
+            .command(owner, original, availability.clone())
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.revision, committed.state.revision);
+
+        let active = committed.state.active().unwrap();
+        let command = CommandRequest {
+            v: BBK_PROTOCOL_VERSION,
+            session: session.clone(),
+            perspective: active.team,
+            unit: active.id.clone(),
+            expected_revision: committed.state.revision,
+            request_id: "new-turn".into(),
+            controller_epoch: committed.state.controller_epoch,
+            commands: vec![Command::EndTurn],
+        };
+        let autopilot = AutopilotRequest {
+            session: session.clone(),
+            perspective: command.perspective,
+            expected_revision: command.expected_revision,
+            request_id: "new-autopilot".into(),
+            controller_epoch: command.controller_epoch,
+        };
+        let pause = ControlRequest {
+            session: session.clone(),
+            perspective: command.perspective,
+            request_id: "new-pause".into(),
+            controllers: Vec::new(),
+        };
+        let resume = ControlRequest {
+            request_id: "new-resume".into(),
+            ..pause.clone()
+        };
+        for error in [
+            service
+                .command(owner, command, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .autopilot(owner, autopilot, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .pause(owner, pause, availability.clone())
+                .await
+                .unwrap_err(),
+            service
+                .resume(owner, resume, availability)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.0, StatusCode::CONFLICT);
+        }
+        let playback = service
+            .history(
+                owner,
+                HistoryQuery {
+                    session: session.clone(),
+                    perspective: active.team,
+                    after_turn: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(playback.turns.len(), 2);
+        assert_eq!(
+            service.load(owner, &session).await.unwrap().state,
+            committed.state
+        );
+    }
+
+    #[cfg(feature = "embedded")]
+    #[tokio::test]
     async fn independent_turn_commits_and_publishes_with_owner_and_perspective_scoping() {
         use fleetworks_contracts::bbk::AutopilotProgressEvent;
         use fleetworks_contracts::bbk::AutopilotProgressQuery;
@@ -1494,6 +1790,76 @@ mod tests {
             AutopilotProgressEvent::Execute { events, .. } => events.is_empty(),
             AutopilotProgressEvent::Published { .. } => true,
         }));
+    }
+
+    #[cfg(all(feature = "embedded", unix))]
+    #[tokio::test]
+    async fn configured_policy_executes_a_model_choice_and_replays_its_provenance() {
+        use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::SessionCreateRequest;
+        use fleetworks_contracts::bbk::SimulationConfig;
+
+        let root = tempfile::tempdir().unwrap();
+        let repo = argos_osint_core::storage::repo::Repository::connect(
+            &argos_osint_core::storage::open::Target::Embedded {
+                path: root.path().join("db"),
+            },
+            "argos",
+            "bbk_neural_policy",
+        )
+        .await
+        .unwrap();
+        // With only its own Knight in sight, END_TURN precedes all MOVE options
+        // on the canonical wire even when a move ranks first in the planner.
+        let paths = super::neural_worker::fake_policy_paths(root.path(), r#"{"selected":0}"#);
+        let service = super::BbkService::with_neural_policy(repo.clone(), paths);
+        assert!(service.start().await);
+        let view = service
+            .create(
+                "ws-a",
+                SessionCreateRequest {
+                    request_id: "learned-simulation".into(),
+                    name: None,
+                    p1: vec![RosterEntry::new(UnitKind::Knight, true)],
+                    p2: vec![RosterEntry::new(UnitKind::Knight, true)],
+                    simulation: Some(SimulationConfig::default()),
+                },
+                service.availability(),
+            )
+            .await
+            .unwrap();
+        let request = AutopilotRequest {
+            session: view.session,
+            perspective: view.first_team,
+            expected_revision: view.revision,
+            request_id: "chosen-turn".into(),
+            controller_epoch: view.controller_epoch,
+        };
+        let receipt = service
+            .autopilot("ws-a", request.clone(), service.availability())
+            .await
+            .unwrap();
+        assert_eq!(receipt.accepted, 1);
+        assert_eq!(receipt.source, DecisionSource::Autopilot);
+        assert_eq!(
+            receipt.autopilot[0].chosen().unwrap().commands,
+            [Command::EndTurn]
+        );
+        let provenance = receipt.autopilot[0].policy.as_ref().unwrap();
+        assert_eq!(provenance.model_version, Some(1));
+        assert_eq!(provenance.checksum.as_ref().unwrap().len(), 64);
+        assert!(provenance.fallback.is_none());
+
+        let reopened = super::BbkService::new(repo);
+        assert!(reopened.start().await);
+        let replay = reopened
+            .autopilot("ws-a", request, reopened.availability())
+            .await
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.source, DecisionSource::Autopilot);
+        assert_eq!(replay.revision, receipt.revision);
+        assert_eq!(replay.autopilot, receipt.autopilot);
     }
 
     #[test]

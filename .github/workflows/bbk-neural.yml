@@ -1,0 +1,174 @@
+name: BBK neural policy comparison
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/bbk-neural.yml'
+      - 'tools/bbk-trainer/neural/**'
+      - 'tools/bbk-trainer/src/neural_benchmark.rs'
+      - 'tools/bbk-trainer/src/dataset_fixture.rs'
+      - 'crates/argos-osint-core/src/analysis/deep_sets.rs'
+      - 'crates/argos-osint-core/src/storage/analysis/profile/**'
+      - 'crates/argos-osint-api/src/bbk.rs'
+      - 'crates/argos-osint-api/src/bbk/**'
+      - 'services/api-host/models/analysis-deep-sets.json'
+      - 'services/api-host/src/bbk_service.rs'
+      - 'services/api-host/src/local_ipc.rs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bbk-neural-${{ github.event.pull_request.number || github.ref }}
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Verify source and install the pinned compiler
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-neural
+          workspaces: . -> target/agents
+      - name: Install CPU PyTorch in an isolated environment
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/bbk-venv"
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m pip install \
+            --disable-pip-version-check --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
+      - name: Test neural policies and verify the analysis fixtures
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/bbk-venv/bin/python" -m unittest discover \
+            -s tools/bbk-trainer/neural -p 'test_*.py'
+          python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+          target/agents/release/bbk-trainer validate-dataset-policy \
+            --input services/api-host/models/analysis-deep-sets.json
+          mkdir -p "$RUNNER_TEMP/bbk-neural"
+          target/agents/release/bbk-trainer dataset-fixtures > "$RUNNER_TEMP/bbk-neural/dataset-fixtures.jsonl"
+      - name: Fit the policy by imitation and improve it on game outcomes
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          training="$RUNNER_TEMP/bbk-training.jsonl"
+          trainer=target/agents/release/bbk-trainer
+          worker=tools/bbk-trainer/neural/runner.py
+          variant=cnn-gnn-gru-tcn
+          starting="$output/imitated.pt"
+          tuned="$output/outcome-tuned.pt"
+          mkdir -p "$output"
+          "$trainer" neural-training --games 96 --seed 42 > "$training"
+          "$python" "$worker" train --data "$training" --variant "$variant" \
+            --checkpoint "$starting" --seed 42 --epochs 8 > "$output/imitation.json"
+          "$python" tools/bbk-trainer/neural/outcome_train.py --trainer "$trainer" \
+            --checkpoint "$starting" --output "$tuned" --rounds 4 --pairs 48 --seed 17319 \
+            > "$output/outcome-training.json"
+      - name: Compare both checkpoints against the planner on fresh starts
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          for checkpoint in imitated outcome-tuned; do
+            target/agents/release/bbk-trainer benchmark-neural --pairs 96 --seed 79013 \
+              --variant cnn-gnn-gru-tcn --python "$python" \
+              --worker tools/bbk-trainer/neural/runner.py --checkpoint "$output/$checkpoint.pt" \
+              > "$output/$checkpoint-matches.json"
+          done
+          "$python" tools/bbk-trainer/neural/outcome_report.py "$output" "$SOURCE" \
+            >> "$GITHUB_STEP_SUMMARY"
+      - name: Test transfer to CI dataset fixtures
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" tools/bbk-trainer/neural/dataset_benchmark.py \
+            --fixtures "$output/dataset-fixtures.jsonl" --checkpoint "$output/outcome-tuned.pt" \
+            --output "$output/dataset-transfer.json" \
+            --head-output "$output/analysis-deep-sets.json"
+          if [[ -f "$output/analysis-deep-sets.json" ]]; then
+            target/agents/release/bbk-trainer validate-dataset-policy --input "$output/analysis-deep-sets.json"
+          fi
+      - name: Fit and verify the Embedded Fleetworks MoE pack
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" tools/bbk-trainer/neural/workstation_pack.py \
+            --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE"
+          if [[ -f "$output/analysis-deep-sets.json" ]]; then
+            cp "$output/analysis-deep-sets.json" "$output/workstation-models/models/"
+          fi
+          (
+            cd "$output/workstation-models"
+            find models -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum --check SHA256SUMS
+          )
+      - name: Compare the packaged Fleetworks MoE checkpoint with the planner
+        run: |
+          set -euo pipefail
+          python="$RUNNER_TEMP/bbk-venv/bin/python"
+          output="$RUNNER_TEMP/bbk-neural"
+          "$python" tools/bbk-trainer/neural/workstation_pack.py --benchmark \
+            --trainer target/agents/release/bbk-trainer --output "$output" --source "$SOURCE" \
+            | tee "$output/fleetworks-moe-benchmark.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload comparison reports and workstation model files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: BBK-neural-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bbk-neural/
+          if-no-files-found: error
+          retention-days: 14
+
+  embedded:
+    name: Check Embedded model routing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Prepare the Embedded build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libclang-dev
+          rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bbk-embedded
+          workspaces: . -> target/agents
+      - name: Check the companion's model startup
+        run: python3 scripts/agent_cargo.py check --locked -p argos-api-host --no-default-features --features embedded
+      - name: Test BBK policy decisions and replay
+        run: |
+          ARGOS_SURREAL_MODE=embedded ARGOS_SURREAL_REQUIRED=1 \
+            python3 scripts/agent_cargo.py test --locked -p argos-osint-api --lib --features embedded bbk

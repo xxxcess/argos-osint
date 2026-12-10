@@ -1,0 +1,302 @@
+//! CPU candidate ranking from observed profile sets and paired field evidence.
+
+use std::collections::BTreeMap;
+
+use anyhow::{ensure, Result};
+use fleetworks_contracts::analysis::Lens;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+pub const FEATURE_SCHEMA: &str = "dataset-profile-pairs-v1";
+pub const MAX_ARTIFACT_BYTES: usize = 256 * 1024;
+pub const SUPPORTED_LENSES: [Lens; 3] = [
+    Lens::ChangeInvestigation,
+    Lens::EntityLinkReview,
+    Lens::ModelReadiness,
+];
+
+const WIDTH: usize = 16;
+const COLUMN_WIDTH: usize = 12;
+const PAIR_WIDTH: usize = 4;
+const HEAD_WIDTH: usize = 2 * WIDTH + SUPPORTED_LENSES.len();
+const MAX_FIELDS: usize = 64;
+const MAX_PAIRS: usize = MAX_FIELDS * (MAX_FIELDS - 1) / 2;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateSet {
+    pub lens: Lens,
+    pub eligible: bool,
+    pub columns: Vec<[f32; COLUMN_WIDTH]>,
+    pub pairs: Vec<[f32; PAIR_WIDTH]>,
+}
+
+impl CandidateSet {
+    fn valid(&self) -> bool {
+        SUPPORTED_LENSES.contains(&self.lens)
+            && (1..=MAX_FIELDS).contains(&self.columns.len())
+            && self.pairs.len() <= MAX_PAIRS
+            && self
+                .columns
+                .iter()
+                .flatten()
+                .chain(self.pairs.iter().flatten())
+                .all(|value| (0.0..=1.0).contains(value))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Dense {
+    weights: Vec<Vec<f32>>,
+    bias: Vec<f32>,
+}
+
+impl Dense {
+    fn valid(&self, input: usize, output: usize) -> bool {
+        self.bias.len() == output
+            && self.weights.len() == output
+            && self.weights.iter().all(|row| row.len() == input)
+            && self
+                .bias
+                .iter()
+                .chain(self.weights.iter().flatten())
+                .all(|value| value.abs() <= 64.0)
+    }
+
+    fn output(&self, input: &[f32], index: usize) -> f32 {
+        self.weights[index]
+            .iter()
+            .zip(input)
+            .map(|(weight, value)| weight * value)
+            .sum::<f32>()
+            + self.bias[index]
+    }
+
+    fn pooled<const D: usize>(&self, values: &[[f32; D]]) -> [f32; WIDTH] {
+        let mut pooled = [0.0; WIDTH];
+        if values.is_empty() {
+            return pooled;
+        }
+        for value in values {
+            for (index, result) in pooled.iter_mut().enumerate() {
+                *result += self.output(value, index).max(0.0);
+            }
+        }
+        pooled.map(|sum| sum / values.len() as f32)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Qualification {
+    held_out_cases: usize,
+    supported_cases: usize,
+    correct: usize,
+    unsupported_launches: usize,
+    useful_verified_choices: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Provenance {
+    fixtures_sha256: String,
+    #[serde(rename = "seed")]
+    _seed: u64,
+    training_cases: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParityCase {
+    candidate_sets: Vec<CandidateSet>,
+    expected_logits: Vec<f32>,
+    expected_choice: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Artifact {
+    version: u16,
+    feature_schema: String,
+    lenses: [Lens; SUPPORTED_LENSES.len()],
+    abstain_logit: f32,
+    columns: Dense,
+    pairs: Dense,
+    hidden: Dense,
+    scorer: Dense,
+    provenance: Provenance,
+    qualification: Qualification,
+    parity_cases: Vec<ParityCase>,
+}
+
+/// A verified portable checkpoint. It cannot generate product plans or findings.
+#[derive(Debug)]
+pub struct DeepSetsPolicy {
+    artifact: Artifact,
+    identity: String,
+}
+
+impl DeepSetsPolicy {
+    /// Load the fixed feature schema and confirm inference against the exported cases.
+    pub fn from_json(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            !bytes.is_empty() && bytes.len() <= MAX_ARTIFACT_BYTES,
+            "analysis policy artifact exceeds its byte limit"
+        );
+        let artifact: Artifact = serde_json::from_slice(bytes)?;
+        ensure!(
+            artifact.version == 1
+                && artifact.feature_schema == FEATURE_SCHEMA
+                && artifact.lenses == SUPPORTED_LENSES
+                && artifact.abstain_logit.abs() <= 64.0
+                && artifact.columns.valid(COLUMN_WIDTH, WIDTH)
+                && artifact.pairs.valid(PAIR_WIDTH, WIDTH)
+                && artifact.hidden.valid(HEAD_WIDTH, WIDTH)
+                && artifact.scorer.valid(WIDTH, 1),
+            "analysis policy has an incompatible feature schema or tensor shape"
+        );
+        let gate = &artifact.qualification;
+        let provenance = &artifact.provenance;
+        ensure!(
+            provenance.training_cases > 0
+                && provenance.fixtures_sha256.len() == 64
+                && provenance
+                    .fixtures_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "analysis policy must identify its training fixture export"
+        );
+        ensure!(
+            (1..=gate.held_out_cases).contains(&gate.supported_cases)
+                && gate.correct <= gate.held_out_cases
+                && gate.unsupported_launches <= gate.held_out_cases
+                && (1..=gate.supported_cases.min(gate.correct))
+                    .contains(&gate.useful_verified_choices),
+            "analysis policy has inconsistent held-out fixture counts"
+        );
+        ensure!(
+            (1..=16).contains(&artifact.parity_cases.len()),
+            "analysis policy requires bounded inference parity cases"
+        );
+        let policy = Self {
+            identity: format!("deep-sets-v1:{:x}", Sha256::digest(bytes)),
+            artifact,
+        };
+        for case in &policy.artifact.parity_cases {
+            ensure!(
+                policy.verify_parity(case),
+                "analysis policy failed inference parity"
+            );
+        }
+        Ok(policy)
+    }
+
+    /// Exact artifact identity for a persisted selection receipt.
+    #[must_use]
+    pub fn identity(&self) -> &str {
+        &self.identity
+    }
+
+    /// Return the index of the highest-scoring validated candidate above abstention.
+    #[must_use]
+    pub fn choose(&self, candidates: &[CandidateSet]) -> Option<usize> {
+        let mut best = None;
+        let mut best_score = self.artifact.abstain_logit;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Some(score) = self.score(candidate).filter(|_| candidate.eligible) {
+                if score > best_score {
+                    best_score = score;
+                    best = Some(index);
+                }
+            }
+        }
+        best
+    }
+
+    fn score(&self, candidate: &CandidateSet) -> Option<f32> {
+        if !candidate.valid() {
+            return None;
+        }
+        let lens = SUPPORTED_LENSES
+            .iter()
+            .position(|&lens| lens == candidate.lens)?;
+        let mut input = [0.0; HEAD_WIDTH];
+        input[..WIDTH].copy_from_slice(&self.artifact.columns.pooled(&candidate.columns));
+        input[WIDTH..2 * WIDTH].copy_from_slice(&self.artifact.pairs.pooled(&candidate.pairs));
+        input[2 * WIDTH + lens] = 1.0;
+        let hidden: [f32; WIDTH] =
+            std::array::from_fn(|index| self.artifact.hidden.output(&input, index).max(0.0));
+        Some(self.artifact.scorer.output(&hidden, 0))
+    }
+
+    fn verify_parity(&self, case: &ParityCase) -> bool {
+        if case.candidate_sets.len() != SUPPORTED_LENSES.len()
+            || case.expected_logits.len() != 1 + SUPPORTED_LENSES.len()
+            || (case.expected_logits[0] - self.artifact.abstain_logit).abs() > 1e-5
+        {
+            return false;
+        }
+        let scores_agree = case
+            .candidate_sets
+            .iter()
+            .enumerate()
+            .all(|(index, candidate)| {
+                candidate.lens == SUPPORTED_LENSES[index]
+                    && self.score(candidate).is_some_and(|score| {
+                        (score - case.expected_logits[index + 1]).abs() <= 2e-4
+                    })
+            });
+        scores_agree
+            && self
+                .choose(&case.candidate_sets)
+                .map_or("abstain", |index| case.candidate_sets[index].lens.id())
+                == case.expected_choice
+    }
+}
+
+/// Pair evidence summarizes the same bounded sample used for the product plan.
+/// Fingerprints support aggregate equality counts and never leave the profile.
+pub(crate) fn pair_features(sample: impl Iterator<Item = Option<(u32, u32)>>) -> [f32; PAIR_WIDTH] {
+    let mut counts = BTreeMap::<(u32, u32), u32>::new();
+    let mut rows = 0;
+    let mut shared = 0;
+    let mut agree = 0;
+    for pair in sample {
+        rows += 1;
+        if let Some((left, right)) = pair {
+            shared += 1;
+            agree += u32::from(left == right);
+            *counts.entry((left, right)).or_default() += 1;
+        }
+    }
+    let repeat = counts
+        .values()
+        .filter(|&&count| (2..=24).contains(&count))
+        .sum::<u32>();
+    let largest = counts.values().copied().max().unwrap_or(0);
+    [shared, agree, repeat, largest].map(|count| count as f32 / rows.max(1) as f32)
+}
+
+/// Role bits are properties of the validated plan, separate from column evidence.
+pub(crate) fn field_features(signals: [f32; 7], roles: [bool; 5]) -> [f32; COLUMN_WIDTH] {
+    let mut field = [0.0; COLUMN_WIDTH];
+    field[..7].copy_from_slice(&signals);
+    field[7..].copy_from_slice(&roles.map(|role| f32::from(u8::from(role))));
+    field
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_counts_stay_permutation_invariant_and_ignore_missing_members() {
+        let rows = [Some((21, 21)), None, Some((21, 21)), Some((13, 12))];
+        assert_eq!(pair_features(rows.into_iter()), [0.75, 0.5, 0.5, 0.5]);
+        assert_eq!(
+            pair_features(rows.into_iter()),
+            pair_features(rows.into_iter().rev())
+        );
+    }
+}

@@ -28,6 +28,7 @@ use super::date_time;
 use super::history::Order;
 use super::number;
 use super::numeric;
+use super::pca;
 use super::preview;
 use super::profile;
 use super::reproduces_finding;
@@ -43,6 +44,7 @@ use super::TABLE_LIMIT;
 const DISTINCT_LIMIT: usize = 32;
 const GROUP_LIMIT: usize = 128;
 const WEEK_LIMIT: usize = 12;
+const LEGACY_NUMERIC_LIMIT: &str = "Normalized examples and PCA require a bounded detailed run.";
 
 #[derive(Default)]
 struct NumericSummary {
@@ -269,13 +271,31 @@ pub struct FullSource {
     evidence: Vec<String>,
     missing_evidence: Vec<String>,
     change: Option<ChangeSummary>,
+    projection: Option<pca::Projection>,
 }
 
 impl FullSource {
     /// Start a reduction with the dataset schema and explicitly assigned roles.
     pub fn new(scope: &AnalysisScope, dataset: DatasetRef) -> Result<Self, &'static str> {
+        Self::initialize(scope, dataset, true)
+    }
+
+    /// Start a reduction and collect projection statistics only for Spectrum.
+    pub fn new_for_lens(
+        scope: &AnalysisScope,
+        dataset: DatasetRef,
+        lens: Lens,
+    ) -> Result<Self, &'static str> {
+        Self::initialize(scope, dataset, lens == Lens::Spectrum)
+    }
+
+    fn initialize(
+        scope: &AnalysisScope,
+        dataset: DatasetRef,
+        project_numeric: bool,
+    ) -> Result<Self, &'static str> {
         validate_scope(scope, &dataset)?;
-        let columns = dataset
+        let columns: Vec<_> = dataset
             .fields
             .iter()
             .enumerate()
@@ -293,6 +313,9 @@ impl FullSource {
         let measure = field(scope.target_field.as_deref())
             .filter(|&index| Some(index) != group_field && Some(index) != order_field);
         let change = ChangeSummary::new(scope, &dataset).ok();
+        let projection = project_numeric.then(|| {
+            pca::Projection::new(scope, &dataset, columns.iter().map(|&(index, _)| index))
+        });
         Ok(Self {
             dataset,
             columns,
@@ -308,6 +331,7 @@ impl FullSource {
             evidence: Vec::new(),
             missing_evidence: Vec::new(),
             change,
+            projection,
         })
     }
 
@@ -347,6 +371,9 @@ impl FullSource {
             }
             if let Some(change) = &mut self.change {
                 change.observe(row);
+            }
+            if let Some(projection) = &mut self.projection {
+                projection.observe(row);
             }
         }
         Ok(())
@@ -464,6 +491,13 @@ impl FullSource {
         let mut findings = vec![self.compute(stage, lens)?];
         match (stage, lens) {
             (Stage::Extract, Lens::Spectrum) => findings.extend(self.distributions()),
+            (Stage::Analyze, Lens::Spectrum) => {
+                findings.extend(self.projection.as_ref().and_then(|projection| {
+                    projection
+                        .finding(&self.dataset, self.rows, Some(self.rows))
+                        .map(|finding| finding.with_stage(stage))
+                }));
+            }
             (Stage::Analyze, Lens::Pulse) if self.order_is_time == Some(false) => {
                 findings.extend(self.ordered_points());
             }
@@ -677,7 +711,7 @@ impl FullSource {
         finding.data = table(&["Field", "Numeric rows", "Min", "Max", "Mean"], rows);
         finding
             .limitations
-            .push("Normalized examples and PCA require a bounded detailed run.".to_owned());
+            .push("Normalized row examples are available in a bounded detailed run.".to_owned());
         finding
     }
 
@@ -1042,12 +1076,25 @@ impl FullSource {
     }
 
     fn verify(&self, lens: Lens, upstream: &[Finding]) -> Result<Finding, &'static str> {
-        let expected: Vec<_> = Stage::ALL
+        let mut expected: Vec<_> = Stage::ALL
             .into_iter()
             .take_while(|stage| *stage < Stage::Verify)
             .filter_map(|stage| self.compute_all(stage, lens).ok())
             .flatten()
             .collect();
+        if lens == Lens::Spectrum
+            && upstream.iter().any(|finding| {
+                finding.title == "Numeric summary"
+                    && finding
+                        .limitations
+                        .iter()
+                        .any(|limit| limit == LEGACY_NUMERIC_LIMIT)
+            })
+        {
+            let mut legacy = self.numeric_summary();
+            legacy.limitations = vec![LEGACY_NUMERIC_LIMIT.to_owned()];
+            expected.push(legacy);
+        }
         let candidates: Vec<_> = upstream
             .iter()
             .filter(|finding| verification_candidate(finding))
@@ -1115,7 +1162,8 @@ fn measure_mark(
 
 /// Share rollups with complete small sources and use bounded points on integer windows.
 pub(super) fn window_trend(source: &Source<'_>) -> Option<Finding> {
-    let mut summary = FullSource::new(source.scope, source.dataset.clone()).ok()?;
+    let mut summary =
+        FullSource::new_for_lens(source.scope, source.dataset.clone(), Lens::Pulse).ok()?;
     summary.observe_page(source.rows).ok()?;
     summary.check_groups().ok()?;
     if summary.mixed_order {

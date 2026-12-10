@@ -18,14 +18,15 @@ The companion reports `AppPhase` through `apps_list` after probing BBK storage. 
 
 ## Rules
 
-The native setup uses `RULESET_V4` when the companion advertises simulation support. It offers **Classic** and **Control** with an all-Auto-pilot preset. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Create requests from earlier clients select V3.
+Native games use **Classic**, with per-unit Auto pilot and a preset for both teams. A companion with V4 support starts at noon with unit sight and terrain. Create requests from earlier clients can select V3 by omitting the V4 configuration. Existing V1–V3 games use their stored rulesets and canonical replay hashes. Saved Control games remain available in Data → **BBK** for read-only playback.
 
 In V4, the 14×14 board has one to three connected structures. Structures block movement and line of sight. Lit tiles mark the active unit’s current observation. Last-seen contacts reflect dated observations. The clock advances two hours each completed unit turn, including terminal turns. Sight ranges from five cells at midnight to eight at noon.
 
-| Mode | Objective |
-| --- | --- |
-| Classic | Elimination and the inherited sudden-death rules |
-| Control | Hold the central 2×2 zone uncontested at the end of a pair of turns. More points wins at turn 60. |
+| Mode | Availability | Objective |
+| --- | --- | --- |
+| Classic | Native play and offline training | Elimination and the inherited sudden-death rules |
+| Control | Offline training | Hold the central 2×2 zone uncontested at the end of a pair of turns. More points wins at turn 60. |
+| Discovery | Offline training | Reveal unique traversable cells. More discovered cells wins at turn 60. |
 
 Elimination can finish any mode. V4 uses the V3 unit roster and costs below, with structure-aware targeting and effects.
 
@@ -72,15 +73,17 @@ A third Knight attack is rejected with `attack_limit` and spends nothing. The cl
 
 ## Auto pilot
 
-Toggle **Auto pilot** per unit during setup. A ready Embedded companion runs the deterministic planner independently of the Inbox Assistant.
+Toggle **Auto pilot** per unit during setup. The Embedded companion prefers Fleetworks MoE for V4 when the hybrid model pack is installed. Its shared encoder and combined dense and routed decision head rank eligible actions from the acting unit’s observations and the public environment. The engine validates and commits one action before the worker advances that unit’s memory. BBK receipts identify the actual model and checkpoint for learned decisions.
 
-For V4, the planner receives the acting unit’s visible cells and contacts, its own dated observations, and the public environment. It considers primitive actions, including End Turn, checks the objective and available AP, and ranks the candidates with deterministic scores. The rules engine validates and commits one action before the planner observes again. Older rulesets use their deterministic route planner with team-level bomb visibility.
+The deterministic planner is the training and evaluation baseline. The companion also uses it for legacy rulesets and as a fallback when the model cannot score a V4 decision. Auto pilot runs independently of the Inbox Assistant.
+
+The [neural comparison workflow](../../../.github/workflows/bbk-neural.yml) produces `workstation-models/models/bbk` with the hybrid `fleetworks-moe.pt`, `decision_head.py`, the worker and its manifest. It separately benchmarks the packaged checkpoint against the planner. Use the pack from the companion’s source revision and verify `workstation-models/SHA256SUMS`. Copy `models/bbk` into the Embedded state root, provide a Python virtual environment at `models/bbk/venv` with CPU PyTorch, and restart the companion. An existing pack with `imitated.pt` remains loadable.
 
 The narration uses revision-scoped Observe, Posture, Route, Execute and Published events. It reads the latest authorized observation during a simulation. Projected decisions identify what the unit could act on and why. Data → BBK reads saved turn snapshots and historical policy receipts.
 
 ### Offline simulation
 
-The `bbk-trainer` command records V4 transitions using the same observation and primitive-selection functions as live play. It also retains deterministic V2/V3 balance diagnostics. The separate graph encoder prototype measures synthetic CPU inference. Learned policy rollout follows graph model training, held-out qualification and transfer evaluation. See the [trainer guide](../../../tools/bbk-trainer/README.md).
+The `bbk-trainer` command records V4 transitions using the same observation and candidate contracts as live play. It supports paired starts in Classic, Control and Discovery, including comparison against the planner. It also retains deterministic V2/V3 balance diagnostics and a synthetic encoder profile. See the [trainer guide](../../../tools/bbk-trainer/README.md).
 
 ## Service and storage
 

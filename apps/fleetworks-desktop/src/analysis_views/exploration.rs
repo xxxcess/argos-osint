@@ -211,7 +211,7 @@ fn progress(
         .collect::<Vec<_>>();
     let wide = width >= 720.0;
     let rail = if wide {
-        rune::col().w(162.0).shrink(0.0)
+        rune::col().w(162.0)
     } else {
         rune::row().flex_wrap().w_full()
     };

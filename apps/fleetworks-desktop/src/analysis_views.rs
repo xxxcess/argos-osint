@@ -783,7 +783,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                         .w_full()
                         .gap(12.0)
                         .child(analysis_view.grow(1.0))
-                        .child(profile_view.w(265.0).shrink(0.0)),
+                        .child(profile_view.w(265.0)),
                 )
             } else {
                 body.child(profile_view.w_full())

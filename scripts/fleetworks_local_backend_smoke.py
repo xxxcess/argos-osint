@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from pathlib import Path
 
 IPC_PROTOCOL_VERSION = 2
@@ -54,6 +55,90 @@ DEFAULT_CSV = (
     b"actor-smoke-1,Harbor Beacon Collective,group,[],harbor beacon collective\n"
     b"actor-smoke-2,Northwind Courier Network,organization,[],northwind courier network\n"
 )
+
+
+class SmokeMeasurements:
+    """Bounded observations of this synthetic smoke, not a throughput benchmark."""
+
+    STAGES = frozenset({
+        "resolve_companion", "workspace_setup", "protocol_negotiation", "startup",
+        "registration_and_upload", "seeding", "reindex_admission", "checkpoint_shutdown",
+        "restart_index_recovery", "search_readiness", "shutdown", "rust_client_probe", "cleanup",
+    })
+    OPERATIONS = frozenset({
+        "capabilities", "workstation_readiness", "jobs_list", "registration_ensure",
+        "registration_context", "dataset_upload_start", "dataset_upload_chunk",
+        "dataset_upload_finish", "dataset_upload_cancel", "seed_actors", "reindex_actors",
+        "actors_search",
+    })
+
+    def __init__(self):
+        self.stage = "not_started"
+        self.started = None
+        self.stages = {}
+        self.rpc_by_operation = {}
+        self.failure_type = None
+        self.index_mode = None
+        self.successful_search_rpc_ms = None
+
+    def _finish(self, now, status):
+        if self.started is not None:
+            self.stages[self.stage] = {
+                "status": status, "elapsed_ms": round((now - self.started) * 1000.0, 2),
+            }
+            self.started = None
+
+    def begin(self, stage):
+        if stage not in self.STAGES:
+            raise ValueError("Unknown synthetic smoke measurement stage")
+        now = time.monotonic()
+        self._finish(now, "pass")
+        self.stage, self.started = stage, now
+
+    def complete(self):
+        self._finish(time.monotonic(), "pass")
+        self.stage = "complete"
+
+    def fail(self, error):
+        # Preserve the first failure even if process or directory cleanup also fails.
+        if self.failure_type is None:
+            self._finish(time.monotonic(), "failed")
+            self.failure_type = type(error).__name__
+
+    def record_rpc(self, operation, elapsed_ms, outcome):
+        name = operation if operation in self.OPERATIONS else "other"
+        metrics = self.rpc_by_operation.setdefault(name, {
+            "count": 0, "total_ms": 0, "max_ms": 0,
+            "error_responses": 0, "request_failures": 0,
+        })
+        metrics["count"] += 1
+        metrics["total_ms"] = round(metrics["total_ms"] + elapsed_ms, 2)
+        metrics["max_ms"] = max(metrics["max_ms"], elapsed_ms)
+        metrics["error_responses"] += outcome == "error_response"
+        metrics["request_failures"] += outcome == "request_failure"
+
+    def report(self):
+        return {
+            "schema_version": 1,
+            "fixture": {
+                "id": "local-ipc-two-actor-v1", "rows": 2, "bytes": len(DEFAULT_CSV),
+                "sha256": hashlib.sha256(DEFAULT_CSV).hexdigest(),
+            },
+            "measurement_scope": {
+                "stages": "client wall time including backend work, assertions and 100 ms polling waits",
+                "restart_index_recovery": "restart, handshake, registration and index completion or reuse verification",
+                "rpc": "synchronous request() calls in both stateful sessions; includes backend work and encoding/decoding, not transport-only latency",
+                "rpc_exclusions": "raw pipelined upload/cancel exchanges, handshake, shutdown and Rust probe",
+                "error_responses": "includes expected rejections; does not mean the smoke failed",
+                "request_failures": "request raised before a matching response was accepted",
+                "legacy_rpc_count": "retains its previous selected-call scope",
+            },
+            "stage": self.stage,
+            "stages": self.stages,
+            "rpc_by_operation": self.rpc_by_operation,
+            "index_mode": self.index_mode,
+            "successful_search_rpc_ms": self.successful_search_rpc_ms,
+        }
 
 
 def resolve_companion_binary(*, host=None, app=None):
@@ -249,11 +334,12 @@ class LocalIpcSession:
 
     def __init__(self, binary, state_dir, *, client_name="fleetworks-local-smoke", client_version="0.2.1",
                  log_filter=None, qa_memory_mib=None, isolated_root=None, qa_inference_profile=None,
-                 qa_pack_override=None):
+                 qa_pack_override=None, measurements=None):
         self.binary = Path(binary)
         self.state_dir = Path(state_dir)
         self.client_name = client_name
         self.client_version = client_version
+        self.measurements = measurements
         self._next_request_id = 1
         self.observed_events = []
         self.last_shutdown_ack = None
@@ -348,11 +434,18 @@ class LocalIpcSession:
 
     def request(self, op, *, registration=None, chunk=None):
         started = time.monotonic()
-        expected = self.send_request(op, registration=registration, chunk=chunk)
-        req_id, outcome = self.receive_response()
-        if req_id != expected:
-            raise ValueError(f"Unexpected IPC response ID {req_id} while waiting for {expected}")
-        return outcome, round((time.monotonic() - started) * 1000.0, 2)
+        observed = "request_failure"
+        try:
+            expected = self.send_request(op, registration=registration, chunk=chunk)
+            req_id, outcome = self.receive_response()
+            if req_id != expected:
+                raise ValueError(f"Unexpected IPC response ID {req_id} while waiting for {expected}")
+            observed = "error_response" if outcome.get("outcome") == "err" else "ok"
+        finally:
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            if self.measurements is not None:
+                self.measurements.record_rpc(op.get("op"), elapsed_ms, observed)
+        return outcome, elapsed_ms
 
     def request_json(self, op, *, registration=None):
         outcome, latency_ms = self.request(op, registration=registration)
@@ -555,8 +648,11 @@ def run_rust_client_probe(binary, state_dir, *, probe_bin=None, repo_root=None, 
     return payload
 
 
-def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True, rust_probe_bin=None):
+def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True, rust_probe_bin=None,
+              measurements=None):
     """Execute the full Docker-free local-IPC lifecycle smoke suite against `binary`."""
+    measurements = measurements if measurements is not None else SmokeMeasurements()
+    measurements.begin("workspace_setup")
     binary = Path(binary).resolve()
     cleanup_dir = None
     if state_dir is None:
@@ -569,6 +665,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
 
     try:
         # 1. Verify incompatible IPC protocol versions fail closed with compatible=False.
+        measurements.begin("protocol_negotiation")
         mismatch_dir = root_dir / "version-mismatch"
         mismatch_dir.mkdir(mode=0o700, exist_ok=True)
         mismatch_dir.chmod(0o700)
@@ -582,10 +679,14 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                 # Exiting 0 or non-zero cleanly without hanging or falling back to HTTP is acceptable,
                 # as long as compatible=False was sent first and no fallback occurred.
                 pass
+        except Exception as error:
+            measurements.fail(error)
+            raise
         finally:
             bad_session.close_unconditionally()
 
         # 2. Run stateful local-IPC lifecycle with mid-job Shutdown & same-state-dir restart resume.
+        measurements.begin("startup")
         live_dir = root_dir / "state"
         live_dir.mkdir(mode=0o700, exist_ok=True)
         live_dir.chmod(0o700)
@@ -593,7 +694,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
         peak_rss_bytes = 0
         installation_marker = "install-local-smoke-0001"
 
-        session1 = LocalIpcSession(binary, live_dir)
+        session1 = LocalIpcSession(binary, live_dir, measurements=measurements)
         try:
             t0 = time.monotonic()
             ack1 = session1.hello()
@@ -613,6 +714,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                     f"Capabilities identity mismatch between hello_ack ({capabilities!r}) and RPC ({rpc_caps!r})"
                 )
 
+            measurements.begin("registration_and_upload")
             if check_sockets:
                 socket_check_1 = check_zero_bound_sockets(session1.proc.pid)
             else:
@@ -701,6 +803,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                 "expected_context_revision": registration["context_revision"],
                 "expected_configuration_revision": 0,
             }
+            measurements.begin("seeding")
             seed_receipt, lat = session1.request_json(
                 {
                     "op": "seed_actors",
@@ -733,6 +836,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
 
             # Reuse the same request as normal index observations settle. A caught-up
             # generation is accepted without creating a job.
+            measurements.begin("reindex_admission")
             reindex_request = {
                 "op": "reindex_actors",
                 "args": {"request_id": "smoke-reindex-1", "context": mutation_context},
@@ -761,17 +865,23 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                     raise ValueError("Completed reindex must reuse coverage without creating a job")
             elif not reindex_job_id:
                 raise ValueError("Accepted reindex is missing its job ID")
+            measurements.index_mode = "reused_coverage" if reindex_already_completed else "job_admitted"
+            measurements.begin("checkpoint_shutdown")
             rss1 = read_process_rss_bytes(session1.proc.pid) or 0
             peak_rss_bytes = max(peak_rss_bytes, rss1)
 
             shutdown_ack, exit_code1 = session1.shutdown("smoke_mid_reindex_restart")
             if exit_code1 != 0:
                 raise ValueError(f"Companion session 1 exited non-zero ({exit_code1}) on shutdown")
+        except Exception as error:
+            measurements.fail(error)
+            raise
         finally:
             session1.close_unconditionally()
 
         # 3. Verify the same state directory retains the admitted job or completed reuse.
-        session2 = LocalIpcSession(binary, live_dir)
+        measurements.begin("restart_index_recovery")
+        session2 = LocalIpcSession(binary, live_dir, measurements=measurements)
         try:
             ack2 = session2.hello()
             if ack2.get("compatible") is not True:
@@ -841,6 +951,7 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                     raise TimeoutError(f"Resumed reindex job {reindex_job_id} timed out: {reindex_rows[0]!r}")
                 time.sleep(0.1)
 
+            measurements.begin("search_readiness")
             deadline = time.monotonic() + 30.0
             while True:
                 search_resp, lat = session2.request_json(
@@ -860,21 +971,27 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                     raise TimeoutError(f"Seeded actor was not searchable after restart: {search_resp!r}")
                 time.sleep(0.1)
 
+            measurements.successful_search_rpc_ms = lat
+            measurements.begin("shutdown")
             rss2 = read_process_rss_bytes(session2.proc.pid) or 0
             peak_rss_bytes = max(peak_rss_bytes, rss2)
             shutdown_ack2, exit_code2 = session2.shutdown("smoke_complete")
             if exit_code2 != 0:
                 raise ValueError(f"Companion session 2 exited non-zero ({exit_code2}) on shutdown")
+        except Exception as error:
+            measurements.fail(error)
+            raise
         finally:
             session2.close_unconditionally()
 
         if run_rust_probe:
+            measurements.begin("rust_client_probe")
             probe_dir = root_dir / "rust-probe-state"
             rust_client_probe = run_rust_client_probe(binary, probe_dir, probe_bin=rust_probe_bin)
         else:
             rust_client_probe = {"status": "skipped"}
 
-        return {
+        summary = {
             "status": "pass",
             "non_gui_synthetic_smoke": True,
             "docker_required": False,
@@ -901,9 +1018,21 @@ def run_smoke(binary, *, state_dir=None, check_sockets=True, run_rust_probe=True
                 "machine": platform.machine(),
             },
         }
+    except Exception as error:
+        measurements.fail(error)
+        raise
     finally:
         if cleanup_dir is not None:
-            cleanup_dir.cleanup()
+            if measurements.failure_type is None:
+                measurements.begin("cleanup")
+            try:
+                cleanup_dir.cleanup()
+            except Exception as error:
+                measurements.fail(error)
+                raise
+    measurements.complete()
+    summary["performance"] = measurements.report()
+    return summary
 
 
 def is_ci_bundled_catalog_app(app, output):
@@ -966,6 +1095,8 @@ def main():
     parser.add_argument("--full-bundled-catalog", action="store_true",
                         help="Also run the full offline catalog import on a verified Linux debug PR package")
     args = parser.parse_args()
+    measurements = SmokeMeasurements()
+    measurements.begin("resolve_companion")
     try:
         binary = resolve_companion_binary(host=args.host, app=args.app)
         summary = run_smoke(
@@ -973,9 +1104,30 @@ def main():
             state_dir=args.state_dir,
             run_rust_probe=not args.skip_rust_probe,
             rust_probe_bin=args.rust_probe_bin,
+            measurements=measurements,
         )
-    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError) as error:
+    except Exception as error:
+        measurements.fail(error)
+        summary = {
+            "status": "fail", "non_gui_synthetic_smoke": True,
+            "failure_stage": measurements.stage, "failure_type": measurements.failure_type,
+            "performance": measurements.report(),
+            "platform": {"system": platform.system(), "machine": platform.machine()},
+        }
+        rendered = json.dumps(summary, indent=2)
+        print(rendered, flush=True)
+        if args.output is not None:
+            try:
+                args.output.parent.mkdir(parents=True, exist_ok=True)
+                args.output.write_text(rendered + "\n", encoding="utf-8")
+            except OSError as write_error:
+                print(f"fleetworks-local-backend-smoke: could not write failure report ({type(write_error).__name__})",
+                      file=sys.stderr)
         print(f"fleetworks-local-backend-smoke: {error}", file=sys.stderr)
+        if not isinstance(error, (OSError, ValueError, subprocess.SubprocessError)):
+            # Unexpected contract-shape failures previously exposed a traceback.
+            # Keep that diagnostic on stderr, outside the safe measurement artifact.
+            traceback.print_exc(file=sys.stderr)
         return 1
     rendered = json.dumps(summary, indent=2)
     if args.output is not None:

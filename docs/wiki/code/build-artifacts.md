@@ -62,7 +62,7 @@ Capacity recovery follows [proof-based cache hygiene](contributing.md#build-cach
 | App bundle | macOS ships the desktop and optional companion in `Contents/MacOS/`, a launch plist, and the plist's declared icon in `Contents/Resources/`. Linux ships its executables in `bin/`, a desktop entry in `share/applications/`, and one SVG icon in `share/icons/hicolor/scalable/apps/`. Both archive layouts include the installed manifest and the runtime resources below. The client crate stays engine-free (`verify-engine-free`). |
 | Embedded Assistant resources | All new bundles with Embedded include the target-specific worker, libraries and default GPT-2 Small model under `Contents/Resources/inbox-qa-pack/` (macOS) or `share/fleetworks/resources/inbox-qa-pack/` (Linux). The native `inbox_qa_pack` receipt records the archive and worker manifest digests. [Offline pack contract](../../../deploy/inbox-qa.md#verified-offline-packs) |
 | Startup CSV resources | Both package layouts include the pinned actor catalog and dataset receipt in `datasets/` under their resource root. Packaging verifies the catalog's byte count and SHA-256. A checkout with an actor Git LFS pointer retrieves the pinned media bytes during packaging. Native setup reads the installed catalog for offline seeding. [Dataset pins](../../../datasets/native-defaults.json) |
-| `scripts/fleetworks_local_backend_smoke.py --app <bundle>` | Docker-free synthetic local-IPC smoke against packaged `argos-api-host --role local-ipc` (length-delimited stdio frames, zero sockets, shutdown, then restart checking the same job ID, no duplicate and completion (not proof the job was active at shutdown)) |
+| `scripts/fleetworks_local_backend_smoke.py --app <bundle>` | Docker-free two-actor smoke against packaged `argos-api-host --role local-ipc` over an inherited unnamed Unix stream socket, with zero network sockets. Checks seed completion, index admission, checkpointed shutdown, restart with the same job ID and no duplicate, and reader-visible search. Reports [stage and RPC measurements](#local-ipc-performance-evidence); restart evidence does not prove the job was active at shutdown. |
 | Exact Linux debug package companion verification | The package smoke checks the bundled resources and companion lifecycle. The explicit `--full-bundled-catalog` option adds an offline run that checks effective Embedded RocksDB options, imports and indexes the bundled actor catalog, and checks checkpointed shutdown. Its report includes sampled process RSS, workspace free space, and stage elapsed time. [Packaged QA](../../../scripts/fleetworks_qa_smoke.py) |
 | Embedded desktop development image | A verified Linux x86_64 bundle is the only application content in the `fleetworks-native-embedded` Docker image. The desktop and companion run as separate processes under the same container user. The optional CI job retains a compressed Docker image and checksum in `Fleetworks-Embedded-Desktop-Docker-Archive-*`. [Build and use](../../../apps/fleetworks-desktop/README.md#embedded-desktop-in-docker) |
 | `scripts/fleetworks_verify.py native-ui --agent` | Default `.agent-scratch/native-ui/selected-*/`, or new/empty `--output`; selected `.png`, `.tree.json`, optional `.trace.jsonl`, bounded command logs and `manifest.json` |
@@ -87,6 +87,39 @@ The bundled actor CSV retains its per-record provenance and license notices, inc
 The candidate helper streams build diagnostics on **stderr** and prints the validated app path and result metadata on **stdout**. Its `--open` mode preserves an already running app. A Quick Start source build stages the replacement before asking a matching app to quit and waiting for its companion to exit. Building, packaging, fixture generation, inspected captures and installed GUI approval are separate results.
 
 Hosted packaging uses the checked pack for its exact source revision and target. Quick Start obtains a matching smoke-verified pack for a source build. With `--app-artifact <id> --rebuild-desktop`, it retains the hosted companion and its verified worker together. Older packless app receipts still support verification and replacement. [Mac Quick Start](../../../apps/fleetworks-desktop/README.md#macos-quick-start)
+
+### Local IPC performance evidence
+
+The packaged local-backend smoke retains its existing summary fields and adds a
+`performance` record for the unchanged synthetic two-actor CSV. The fixture ID,
+row and byte counts, and SHA-256 identify the workload. Compare results only with
+matching fixture, platform, build profile, resource settings and index mode;
+use the surrounding CI artifact and package manifest to bind the measurements
+to their source revision, run and attempt.
+
+Stage measurements separate seeding, reindex admission, restart/index recovery,
+and search readiness. They use a monotonic client clock and include the relevant
+submission, queueing, polling and readiness waits. Restart/index recovery also
+includes companion startup and re-registration. Reusing existing index coverage
+is explicitly distinguished from admitting a reindex job. Neither path measures
+isolated index compute time, and a preserved job ID alone does not prove the job
+was still running when shutdown began. The successful reader-visible search RPC
+has its own elapsed measurement.
+
+Per-operation RPC aggregates report bounded counts, total duration, maximum
+duration and error outcomes for synchronous requests. These are client-observed
+round trips, including backend work; they do not isolate IPC transport overhead.
+Raw pipelined upload frames, handshake and shutdown frames are outside that RPC
+aggregate. Deliberately rejected requests remain expected smoke coverage, so an
+error response count alone is not evidence that the smoke failed.
+
+On a caught smoke failure, `--output` retains the failed stage, exception type
+and partial measurements while the command still exits unsuccessfully. The new
+failure record excludes exception text and request payloads. A missing or failed
+stage is not a successful zero-duration measurement. Full catalog seeding stays
+behind `--full-bundled-catalog`; routine catalog staging and the manual 1 GiB
+CSV benchmark remain separate workloads. This actor lifecycle smoke does not
+measure model training or activation.
 
 ### Hosted artifacts and publication
 

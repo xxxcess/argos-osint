@@ -500,6 +500,8 @@ impl State {
         self.analysis.datasets = Load::Ready(vec![source.clone()]);
         self.analysis.use_profile(source.clone());
         self.analysis.workspace = Load::Ready(profile.clone());
+        // Capture the expanded list in this scene. The profile scene starts collapsed.
+        self.analysis.other_products_expanded = scene == "entry";
         let mut exploration = Exploration::new(scope.clone(), source.title.clone());
         exploration.checked = true;
         exploration.open = scene != "entry";

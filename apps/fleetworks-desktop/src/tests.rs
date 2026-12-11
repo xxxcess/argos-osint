@@ -365,6 +365,15 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
     const RAIL: &str = "compact-icon-rail";
     const JOBS: &str = "nav-jobs";
     const TOP_JOBS: &str = "top-tab-jobs";
+    const HOME: &str = "nav-workstation";
+    let has_current_destination_description = |runtime: &Runtime<State>, key: &str| {
+        runtime.accessibility_tree().nodes.iter().any(|(_, node)| {
+            node.author_id() == Some(key)
+                && node
+                    .description()
+                    .is_some_and(|description| description.ends_with("Current destination"))
+        })
+    };
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -404,6 +413,8 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
     assert!(jobs.focusable);
     assert_eq!(jobs.visible, jobs.rect);
     assert!(jobs.path.split('/').any(|part| part == RAIL));
+    assert!(has_current_destination_description(&runtime, HOME));
+    assert!(!has_current_destination_description(&runtime, JOBS));
 
     let focusable = runtime
         .elements()
@@ -420,6 +431,8 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
     assert!(jobs.focused && jobs.focus_visible);
     press(&mut runtime, rune::Key::Text(" ".into()));
     assert_eq!(runtime.state.page, Page::Jobs);
+    assert!(has_current_destination_description(&runtime, JOBS));
+    assert!(!has_current_destination_description(&runtime, HOME));
 
     let resize = |runtime: &mut Runtime<State>, width, now| {
         runtime.set_viewport((width, 800.0), 1.0);
@@ -440,6 +453,7 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
             "{destination:?}"
         );
         assert_eq!(runtime.state.page, Page::Jobs);
+        assert!(has_current_destination_description(&runtime, target));
     }
 
     runtime.update(|state, tx| {

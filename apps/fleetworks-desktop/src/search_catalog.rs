@@ -9,6 +9,7 @@ use fleetworks_contracts::search::ACTOR_BROWSE_PATH;
 use rune::Tx;
 
 use crate::app::Intent;
+use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
@@ -16,6 +17,7 @@ use crate::data_catalog::CatalogOpener;
 
 pub(crate) const ACTOR_CATALOG_TRIGGER: &str = "search-category-actors";
 pub(crate) const ACTOR_SEARCH: &str = "actor-search";
+pub(crate) const ACTOR_CATALOG_SCROLL: &str = "search-category-results";
 #[cfg(test)]
 pub(crate) const ACTOR_SEARCH_INPUT: &str = "actor-search/value/input";
 
@@ -26,6 +28,7 @@ const MAX_ROWS: usize = 480;
 pub(crate) struct ActorCatalog {
     pub(crate) rows: Vec<ActorSearchHit>,
     pub(crate) busy: bool,
+    pub(crate) refreshing: bool,
     pub(crate) error: Option<String>,
     pub(crate) next: Option<String>,
     generation: u64,
@@ -63,6 +66,9 @@ impl State {
         }
         self.actor_catalog_open = true;
         self.load_actor_catalog();
+        if !self.fixture && !self.readiness_pending() {
+            self.refresh_readiness();
+        }
         tx.focus("search-back", tx.focus_visible());
     }
 
@@ -90,33 +96,49 @@ impl State {
     }
 
     pub(crate) fn load_actor_catalog(&mut self) {
+        self.request_actor_catalog(false);
+    }
+
+    pub(crate) fn refresh_actor_catalog(&mut self, tx: &mut Tx) {
+        if self.request_actor_catalog(true) {
+            tx.scroll_to_y(ACTOR_CATALOG_SCROLL, 0.0);
+            if !self.fixture && !self.readiness_pending() {
+                self.refresh_readiness();
+            }
+        }
+    }
+
+    fn request_actor_catalog(&mut self, refresh: bool) -> bool {
         let list = &mut self.actor_catalog;
         if self.page != Page::Brain
             || !self.actor_catalog_open
             || list.busy
-            || list.at_limit()
-            || (!list.rows.is_empty() && list.next.is_none())
+            || (!refresh
+                && (list.refreshing
+                    || list.at_limit()
+                    || (!list.rows.is_empty() && list.next.is_none())))
         {
-            return;
+            return false;
         }
+        list.refreshing = refresh;
         if !self.connected() || !self.permission(Permission::ReadBackend) {
             self.actor_catalog.error =
                 Some("Connect with access to read the actor catalog.".into());
-            return;
+            return false;
         }
         let list = &mut self.actor_catalog;
-        let Ok(query) = ActorBrowseQuery::new(list.next.clone(), PAGE_SIZE) else {
+        let cursor = if refresh { None } else { list.next.clone() };
+        let Ok(query) = ActorBrowseQuery::new(cursor.clone(), PAGE_SIZE) else {
             list.error = Some("The actor catalog returned an invalid continuation.".into());
             list.next = None;
-            return;
+            return false;
         };
         list.error = None;
         list.busy = true;
         let generation = list.generation;
-        let cursor = list.next.clone();
         self.record(Intent::BrowseActors);
         if self.fixture {
-            return;
+            return true;
         }
         let Some((services, client, ui)) = self.services.as_ref().and_then(|services| {
             Some((services, self.client.clone()?, services.ui.get()?.clone()))
@@ -126,7 +148,7 @@ impl State {
                 cursor,
                 Err("Actor catalog is unavailable.".into()),
             );
-            return;
+            return false;
         };
         let epoch = self.connection.epoch;
         let origin = self.origin_revision();
@@ -142,13 +164,19 @@ impl State {
             });
         });
         self.actor_catalog.request = Some(RequestTask(task.abort_handle()));
+        true
     }
 
     /// Complete a browse request from synthetic native fixture data.
     pub fn fixture_actor_catalog(&mut self, page: ActorBrowsePage) {
         if self.fixture {
             let catalog = &self.actor_catalog;
-            self.complete_actor_catalog(catalog.generation, catalog.next.clone(), Ok(page));
+            let cursor = if catalog.refreshing {
+                None
+            } else {
+                catalog.next.clone()
+            };
+            self.complete_actor_catalog(catalog.generation, cursor, Ok(page));
         }
     }
 
@@ -164,8 +192,13 @@ impl State {
         }
         list.busy = false;
         list.request = None;
+        let refreshed = list.refreshing;
         match result {
             Ok(page) if page.rows.len() <= usize::from(PAGE_SIZE) => {
+                if refreshed {
+                    list.rows.clear();
+                    list.refreshing = false;
+                }
                 let before = list.rows.len();
                 for row in page.rows {
                     if !list.at_limit()
@@ -181,6 +214,15 @@ impl State {
             Ok(_) => list.error = Some("The actor catalog returned too many records.".into()),
             Err(error) => list.error = Some(error),
         }
+        if refreshed && list.error.is_none() && matches!(self.brain.results, Load::Idle) {
+            if let Some(id) = self.brain.selected_actor.clone() {
+                if list.rows.iter().any(|row| row.actor_id == id) {
+                    self.retry_dossier();
+                } else {
+                    self.toggle_actor_record(id, None);
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +234,7 @@ mod tests {
 
     const RESULTS: &str = "search-category-results";
     const MORE: &str = "actor-catalog-more";
+    const REFRESH: &str = "actor-catalog-refresh";
 
     fn page(ids: &[&str], next: Option<&str>) -> ActorBrowsePage {
         let rows = ids
@@ -312,6 +355,48 @@ mod tests {
         runtime.frame(0.12);
         assert_eq!(runtime.state.actor_catalog.rows.len(), 20);
         assert!(runtime.find(MORE).is_none());
+    }
+
+    #[test]
+    fn refresh_records_retries_from_the_start_and_replaces_the_previous_page() {
+        let mut runtime = open_catalog((640.0, 480.0));
+        runtime.update(|state, _| {
+            state.fixture_actor_catalog(page(&["actor-1", "actor-2"], None));
+        });
+        runtime.frame(0.02);
+
+        let (x, y) = runtime.find(REFRESH).expect("refresh on the last page");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.04);
+        assert_eq!(browse_requests(&runtime.state), 2);
+        assert!(runtime.find("actor-hit-actor-1").is_some());
+        runtime.update(|state, _| {
+            state.complete_actor_catalog(
+                state.actor_catalog.generation,
+                None,
+                Err("Catalog temporarily unavailable".to_owned()),
+            );
+        });
+        runtime.frame(0.06);
+        assert!(runtime.find("actor-hit-actor-1").is_some());
+        assert!(runtime.find(MORE).is_none());
+
+        let (x, y) = runtime.find(REFRESH).expect("refresh retry");
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.08);
+        assert_eq!(browse_requests(&runtime.state), 3);
+        runtime.update(|state, _| {
+            let mut refreshed = page(&["actor-1", "actor-3"], Some("actor-3"));
+            refreshed.rows[0].label = "Updated actor".to_owned();
+            state.fixture_actor_catalog(refreshed);
+        });
+        runtime.frame(0.10);
+        assert_eq!(runtime.state.actor_catalog.rows[0].label, "Updated actor");
+        assert!(runtime.find("actor-hit-actor-2").is_none());
+        assert!(runtime.find("actor-hit-actor-3").is_some());
+        assert_eq!(runtime.state.actor_catalog.next.as_deref(), Some("actor-3"));
     }
 
     #[test]

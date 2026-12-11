@@ -93,6 +93,7 @@ pub(crate) struct AnalysisState {
     pub(crate) data: Option<DataPage>,
     pub(crate) datasets: Load<Vec<DatasetRef>>,
     pub(crate) profile: Load<DatasetRef>,
+    pub(crate) profile_refresh_error: Option<String>,
     pub(crate) workspace: Load<DatasetProfile>,
     pub(crate) workspace_error: Option<String>,
     pub(crate) other_products_expanded: bool,
@@ -137,6 +138,10 @@ pub(crate) struct AnalysisState {
 }
 
 impl AnalysisState {
+    pub(crate) fn profile_pending(&self) -> bool {
+        self.profile_request.is_some()
+    }
+
     pub(crate) fn current_lens(&self) -> Option<Lens> {
         if let Some(DataPage::Lens(lens)) = self.data {
             Some(lens)
@@ -620,6 +625,22 @@ impl State {
     }
 
     pub(crate) fn select_analysis_dataset(&mut self, key: DatasetKey) {
+        self.read_analysis_dataset(key, false);
+    }
+
+    pub(crate) fn refresh_actor_dataset(&mut self) {
+        if self.analysis.data == Some(DataPage::Profile)
+            && matches!(&self.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors)
+            && !self.analysis.profile_pending()
+        {
+            self.read_analysis_dataset(DatasetKey::Actors, true);
+            if !self.fixture && !self.readiness_pending() {
+                self.refresh_readiness();
+            }
+        }
+    }
+
+    fn read_analysis_dataset(&mut self, key: DatasetKey, retain: bool) {
         if !self.analysis_supported() {
             return;
         }
@@ -637,7 +658,10 @@ impl State {
             self.analysis.scope = None;
         }
         self.analysis.profile_key = Some(key.clone());
-        self.analysis.profile = Load::Loading;
+        self.analysis.profile_refresh_error = None;
+        if !retain {
+            self.analysis.profile = Load::Loading;
+        }
         if self.fixture {
             if let Load::Ready(datasets) = &self.analysis.datasets {
                 if let Some(profile) = datasets.iter().find(|item| item.key == key).cloned() {
@@ -657,15 +681,20 @@ impl State {
                         state.analysis.use_profile(profile);
                         state.refresh_dataset_profile();
                     }
-                    Err(error) => state.analysis.profile = Load::Failed(error),
-                    _ => {
-                        state.analysis.profile =
-                            Load::Failed("Dataset profile unavailable".to_owned())
-                    }
+                    Err(error) => state.fail_analysis_dataset(retain, error),
+                    _ => state.fail_analysis_dataset(retain, "Dataset profile unavailable".into()),
                 }
             });
         if self.analysis.profile_request.is_none() {
-            self.analysis.profile = Load::Failed("Dataset profile unavailable".to_owned());
+            self.fail_analysis_dataset(retain, "Dataset profile unavailable".into());
+        }
+    }
+
+    fn fail_analysis_dataset(&mut self, retain: bool, error: String) {
+        if retain {
+            self.analysis.profile_refresh_error = Some(error);
+        } else {
+            self.analysis.profile = Load::Failed(error);
         }
     }
 
@@ -1550,6 +1579,42 @@ mod tests {
         assert_eq!(ready.state.analysis.last_request, first_request);
         assert_eq!(ready.state.analysis.scope, scope_before);
         assert_eq!(ready.state.analysis.data, Some(DataPage::Profile));
+    }
+
+    #[test]
+    fn actors_studio_refresh_uses_the_current_revision() {
+        let mut view = runtime("actors-profile", (640.0, 480.0));
+        view.update(|state, _| {
+            state.fail_analysis_dataset(true, "Backend is temporarily unavailable".to_owned());
+            let crate::app::Load::Ready(datasets) = &mut state.analysis.datasets else {
+                panic!("fixture dataset catalog");
+            };
+            let actors = datasets
+                .iter_mut()
+                .find(|item| item.key == DatasetKey::Actors)
+                .unwrap();
+            actors.revision = "actors-next-revision".to_owned();
+            actors.row_count = Some(4);
+        });
+        view.frame(0.2);
+        assert!(view
+            .accessibility_json()
+            .to_string()
+            .contains("Could not refresh the dataset"));
+        assert!(view.find("analysis-profile-count").is_some());
+
+        press(&mut view, "analysis-refresh-actors");
+
+        let crate::app::Load::Ready(refreshed) = &view.state.analysis.profile else {
+            panic!("refreshed actor dataset");
+        };
+        assert_eq!(refreshed.revision, "actors-next-revision");
+        assert_eq!(refreshed.row_count, Some(4));
+        assert!(view.state.analysis.profile_refresh_error.is_none());
+        assert!(matches!(
+            view.state.analysis.workspace,
+            crate::app::Load::Idle
+        ));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Confirmed global configuration writes with optimistic backend revisions.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
@@ -12,10 +13,15 @@ use serde::Serialize;
 use crate::app::Intent;
 use crate::app::Load;
 use crate::app::State;
+use crate::backend::ModelCatalogEntry;
 use crate::backend::ModelRoute;
 use crate::backend::ReadRequest;
 use crate::connection::GatewayEffects;
 use crate::connection::RequestTask;
+
+const MAX_MODEL_FALLBACKS: usize = 16;
+pub(crate) const DUPLICATE_MODEL_ROUTE_MESSAGE: &str =
+    "Choose a different primary or remove the duplicate fallback.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigurationAction {
@@ -210,6 +216,81 @@ impl Default for Configuration {
     }
 }
 
+impl Configuration {
+    fn primary_model_route(&self) -> ModelRoute {
+        ModelRoute {
+            provider: self.model_provider.text.trim().to_owned(),
+            model: self.model.text.trim().to_owned(),
+            account: self.model_account.text.trim().to_owned(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn model_fallback_choices(
+        &self,
+        catalog: &[ModelCatalogEntry],
+        fallbacks: &[ModelRoute],
+    ) -> Vec<String> {
+        if fallbacks.len() >= MAX_MODEL_FALLBACKS {
+            return Vec::new();
+        }
+        let primary = self.primary_model_route();
+        let assigned = std::iter::once(&primary)
+            .chain(fallbacks)
+            .map(ModelRoute::assignment_key)
+            .collect::<BTreeSet<_>>();
+        catalog
+            .iter()
+            .filter(|entry| {
+                !assigned.contains(&model_route_key(
+                    &entry.provider,
+                    &entry.account,
+                    &entry.model,
+                ))
+            })
+            .map(fallback_label)
+            .collect()
+    }
+
+    pub(crate) fn has_duplicate_model_routes(&self, fallbacks: &[ModelRoute]) -> bool {
+        duplicate_model_routes(Some(&self.primary_model_route()), fallbacks)
+    }
+}
+
+fn fallback_label(entry: &ModelCatalogEntry) -> String {
+    format!("{} · {}", entry.provider, entry.label())
+}
+
+// The API accepts canonical provider IDs and resolves an omitted account to
+// the provider ID before comparing trimmed account and model names.
+fn model_route_key<'a>(
+    provider: &'a str,
+    account: &'a str,
+    model: &'a str,
+) -> (&'a str, &'a str, &'a str) {
+    let account = if account.is_empty() {
+        provider
+    } else {
+        account.trim()
+    };
+    (provider, account, model.trim())
+}
+
+impl ModelRoute {
+    fn assignment_key(&self) -> (&str, &str, &str) {
+        model_route_key(&self.provider, &self.account, &self.model)
+    }
+}
+
+fn duplicate_model_routes(primary: Option<&ModelRoute>, fallbacks: &[ModelRoute]) -> bool {
+    let mut assigned = BTreeSet::new();
+    primary
+        .into_iter()
+        .chain(fallbacks)
+        .map(ModelRoute::assignment_key)
+        .any(|route| !assigned.insert(route))
+}
+
 impl State {
     pub(crate) fn clear_tool_credential_draft(&mut self) {
         self.configuration.tool_primary.replace_text("");
@@ -319,7 +400,7 @@ impl State {
         let Some(entry) = defaults
             .catalog
             .iter()
-            .find(|entry| format!("{} · {}", entry.provider, entry.label()) == label)
+            .find(|entry| fallback_label(entry) == label)
         else {
             return;
         };
@@ -328,15 +409,23 @@ impl State {
         else {
             return;
         };
-        if routes.len() >= 16 {
+        if routes.len() >= MAX_MODEL_FALLBACKS {
             return;
         }
-        routes.push(ModelRoute {
+        let route = ModelRoute {
             provider: entry.provider.clone(),
             model: entry.model.clone(),
             account: entry.account.clone(),
             extra: BTreeMap::new(),
-        });
+        };
+        let primary = self.configuration.primary_model_route();
+        if std::iter::once(&primary)
+            .chain(&routes)
+            .any(|assigned| assigned.assignment_key() == route.assignment_key())
+        {
+            return;
+        }
+        routes.push(route);
         self.configuration.fallbacks =
             TextEdit::new(serde_json::to_string(&routes).unwrap_or_else(|_| "[]".into()));
         self.configuration.model_picker = None;
@@ -376,13 +465,7 @@ impl State {
             self.configuration.message = Some("Choose a canonical role from this backend".into());
             return;
         }
-        let mut primary = (!clear).then(|| ModelRoute {
-            provider: self.configuration.model_provider.text.trim().to_owned(),
-            model: self.configuration.model.text.trim().to_owned(),
-            account: self.configuration.model_account.text.trim().to_owned(),
-            extra: BTreeMap::new(),
-        });
-        let _ = &primary;
+        let primary = (!clear).then(|| self.configuration.primary_model_route());
         let mut fallbacks: Vec<ModelRoute> = if clear {
             Vec::new()
         } else {
@@ -400,10 +483,7 @@ impl State {
         for route in &mut fallbacks {
             route.extra.clear();
         }
-        if let Some(route) = &mut primary {
-            route.extra.clear();
-        }
-        if fallbacks.len() > 16
+        if fallbacks.len() > MAX_MODEL_FALLBACKS
             || primary.iter().chain(fallbacks.iter()).any(|route| {
                 route.provider.is_empty()
                     || route.model.is_empty()
@@ -416,6 +496,10 @@ impl State {
                 "Each route needs a provider and model, with at most sixteen ordered fallbacks"
                     .into(),
             );
+            return;
+        }
+        if duplicate_model_routes(primary.as_ref(), &fallbacks) {
+            self.configuration.message = Some(DUPLICATE_MODEL_ROUTE_MESSAGE.into());
             return;
         }
         let active_variant_keys = primary
@@ -733,7 +817,59 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::SetModelRole;
+    use super::DUPLICATE_MODEL_ROUTE_MESSAGE;
+    use crate::app::Load;
     use crate::backend::ModelRoute;
+
+    #[test]
+    fn model_assignment_filters_and_rejects_duplicate_routes_before_confirmation() {
+        let mut state = crate::tests::registered_fixture();
+        state.backend.models = Load::Ready(
+            serde_json::from_value(serde_json::json!({
+                "configuration_revision": 2,
+                "roles": ["brain_summary"],
+                "defaults": {"brain_summary": {
+                    "provider": "local",
+                    "model": "model-a",
+                    "fallbacks": [{"provider": "local", "model": "model-b ", "account": "saved"}]
+                }},
+                "catalog": [
+                    {"provider": "local", "model": "model-a", "account": "local", "efforts": []},
+                    {"provider": "local", "model": "model-a", "account": "other", "efforts": []},
+                    {"provider": "local", "model": "model-b", "account": "saved", "efforts": []}
+                ]
+            }))
+            .expect("synthetic catalog"),
+        );
+        state.edit_model_role("brain_summary");
+        let Load::Ready(defaults) = &state.backend.models else {
+            panic!("missing synthetic model defaults");
+        };
+        let fallbacks: Vec<ModelRoute> =
+            serde_json::from_str(&state.configuration.fallbacks.text).expect("saved fallbacks");
+        assert_eq!(
+            state
+                .configuration
+                .model_fallback_choices(&defaults.catalog, &fallbacks),
+            ["local · model-a · other"]
+        );
+
+        let original_fallbacks = state.configuration.fallbacks.text.clone();
+        state.add_model_fallback("local · model-a · local");
+        assert_eq!(state.configuration.fallbacks.text, original_fallbacks);
+
+        state.select_catalog_model("model-b · saved");
+        state.preview_model_role(false);
+        assert!(state.configuration.confirmation.is_none());
+        assert_eq!(
+            state.configuration.message.as_deref(),
+            Some(DUPLICATE_MODEL_ROUTE_MESSAGE)
+        );
+
+        state.reorder_model_fallback(0, 0);
+        state.preview_model_role(false);
+        assert!(state.configuration.confirmation.is_some());
+    }
 
     #[test]
     fn set_model_role_omits_extra_fields_on_routes_for_strict_server_deserializer() {
@@ -770,7 +906,6 @@ mod tests {
     #[test]
     fn transient_configuration_and_refresh_failures_preserve_drafts_last_good_data_and_masked_secrets(
     ) {
-        use crate::app::Load;
         use crate::app::State;
         use crate::backend::ModelDefaults;
         use crate::backend::ProfileSnapshot;

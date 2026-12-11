@@ -2274,7 +2274,12 @@ fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPref
                     })
                     .a11y_hidden(),
             );
-        pill = pill.child(tab);
+        // Rune exposes selection only for item roles. Keep the destination a button.
+        pill = pill.child(if active {
+            tab.description("Current destination")
+        } else {
+            tab
+        });
     }
 
     material::glass(pill, GlassSurface::Control, preferences)
@@ -2293,7 +2298,11 @@ fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El 
         .key("nav-workstation")
         .role("button")
         .label("Home")
-        .description("Fleetworks Workstation Status")
+        .description(if selected {
+            "Fleetworks Workstation Status. Current destination"
+        } else {
+            "Fleetworks Workstation Status"
+        })
         .help("Workstation Status")
         .focusable(true)
         .focus_selected(selected)
@@ -2364,17 +2373,17 @@ fn compact_icon_rail(
         );
     if state.connected() {
         for page in destinations(state) {
-            rail = rail.child(
-                nav_icon(
-                    page.icon(),
-                    page.title(),
-                    !state.showing_gateway_setup_page() && state.page == page,
-                )
+            let active = !state.showing_gateway_setup_page() && state.page == page;
+            let destination = nav_icon(page.icon(), page.title(), active)
                 .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
                 .shortcut_hint(page.shortcut_hint())
                 .key(format!("nav-{}", page.key()))
-                .focus_return(format!("top-tab-{}", page.key())),
-            );
+                .focus_return(format!("top-tab-{}", page.key()));
+            rail = rail.child(if active {
+                destination.description("Current destination")
+            } else {
+                destination
+            });
         }
     } else {
         rail = rail.child(

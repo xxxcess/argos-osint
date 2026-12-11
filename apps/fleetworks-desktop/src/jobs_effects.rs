@@ -104,10 +104,10 @@ impl State {
             self.project_jobs_page();
             return;
         };
-        let keep_ready_jobs = matches!(event, JobsEvent::Poll | JobsEvent::More)
+        let keep_visible_jobs = matches!(event, JobsEvent::Poll | JobsEvent::More)
             && !effect.clear_selection
-            && matches!(self.backend.jobs, Load::Ready(_));
-        if !keep_ready_jobs {
+            && matches!(self.scoped_jobs.status, JobsLoad::Ready | JobsLoad::Failed);
+        if !keep_visible_jobs {
             self.backend.jobs = Load::Loading;
         }
         self.record(Intent::BackendRead {
@@ -252,7 +252,14 @@ impl State {
                 .collect(),
             _ => Vec::new(),
         };
+        let access_rejected = matches!(result, Err(ClientError::Status(401 | 403)));
         if self.scoped_jobs.complete(&ticket, result) {
+            if access_rejected {
+                self.clear_jobs_selection();
+                self.scoped_logs
+                    .select_target(crate::logs::LogTarget::Workstation);
+                self.sync_log_visibility();
+            }
             self.project_jobs_page();
             let completed_active = match &self.backend.jobs {
                 Load::Ready(jobs) => jobs.rows.iter().any(|job| {

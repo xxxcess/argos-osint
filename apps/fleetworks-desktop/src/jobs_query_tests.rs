@@ -1143,6 +1143,116 @@ fn near_end_pauses_after_a_failed_tail_until_the_explicit_retry() {
 }
 
 #[test]
+fn first_jobs_read_failure_stays_visible_during_poll_and_can_be_retried() {
+    let mut state = registered_app();
+    state.page = crate::app::Page::Jobs;
+    state.request_jobs(JobsEvent::Apply);
+    let head = state
+        .scoped_jobs
+        .active_ticket()
+        .expect("initial head")
+        .clone();
+    state.complete_scoped_jobs(head, Err(ClientError::Transport));
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    let (x, y) = runtime.find("jobs-head-retry").expect("visible head retry");
+
+    runtime.update(|state, _| state.request_jobs(JobsEvent::Poll));
+    runtime.frame(0.02);
+    let poll = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("background head retry")
+        .clone();
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("could not reach the configured API"));
+    let reads = runtime.state.scoped_jobs.reads_begun();
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    assert_eq!(runtime.state.scoped_jobs.reads_begun(), reads);
+    runtime.update(move |state, _| state.complete_scoped_jobs(poll, Err(ClientError::Transport)));
+    runtime.frame(0.04);
+
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.06);
+    let retry = runtime
+        .state
+        .scoped_jobs
+        .active_ticket()
+        .expect("manual head retry")
+        .clone();
+    assert_eq!(runtime.state.scoped_jobs.reads_begun(), reads + 1);
+    assert!(retry.query.cursor.is_none());
+    runtime.update(move |state, _| {
+        let current = page(&retry.binding, 3, None);
+        state.complete_scoped_jobs(retry, Ok(current));
+    });
+    runtime.frame(0.08);
+    assert!(runtime.find("activity-job-fixture-job-3").is_some());
+    assert!(runtime.find("jobs-head-retry").is_none());
+}
+
+#[test]
+fn jobs_access_rejection_clears_selected_detail_and_keeps_recovery_visible() {
+    let mut state = state_with_jobs_head(None);
+    state.page = crate::app::Page::Jobs;
+    state.select_job("fixture-job-1");
+    assert!(state.backend.selected_job.is_some());
+    state.request_jobs(JobsEvent::Poll);
+    let poll = state
+        .scoped_jobs
+        .active_ticket()
+        .expect("scoped poll")
+        .clone();
+    state.complete_scoped_jobs(poll, Err(ClientError::Status(403)));
+    assert!(state.backend.selected_job.is_none());
+    assert!(matches!(state.backend.detail, Load::Idle));
+    assert!(state.scoped_logs.rows.is_empty());
+    let reads = state.scoped_jobs.reads_begun();
+    state.request_jobs(JobsEvent::Poll);
+    state.request_jobs(JobsEvent::Apply);
+    assert_eq!(state.scoped_jobs.reads_begun(), reads);
+
+    let mut runtime = Runtime::new(
+        state,
+        crate::app::view,
+        (640.0, 480.0),
+        Env {
+            system_dark: true,
+            scale: 1.0,
+        },
+    );
+    runtime.reduced_motion = true;
+    runtime.frame(0.0);
+    assert!(runtime
+        .accessibility_json()
+        .to_string()
+        .contains("Jobs access changed. Reconnect with current credentials."));
+    assert!(runtime.find("jobs-head-retry").is_none());
+    assert!(runtime.find("activity-job-fixture-job-1").is_none());
+    let (x, y) = runtime
+        .find("jobs-access-workstation")
+        .expect("Workstation recovery action");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.02);
+    assert_eq!(runtime.state.page, crate::app::Page::Workstation);
+}
+
+#[test]
 fn expired_continuation_reloads_jobs_only_after_a_click_and_uses_a_fresh_head() {
     use crate::app::Intent;
     use crate::backend::ReadKind;

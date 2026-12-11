@@ -1247,6 +1247,9 @@ mod native {
                     analysis_scene(state, "profiling")
                 }),
                 ("analysis-profile", |state| analysis_scene(state, "profile")),
+                ("analysis-actors-profile", |state| {
+                    analysis_scene(state, "actors-profile")
+                }),
                 ("analysis-exploration-entry", |state| {
                     analysis_scene(state, "exploration-entry")
                 }),

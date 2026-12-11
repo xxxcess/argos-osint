@@ -710,16 +710,36 @@ fn profile_columns(
 }
 
 fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let actors = matches!(&state.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors);
+    let refreshing = state.analysis.profile_pending();
     let mut body = rune::col()
         .key("analysis-profile")
         .w_full()
         .gap(8.0)
-        .child(data_header(
-            "Dataset Studio",
-            &icons::DATA,
-            preferences,
-            kit,
-        ));
+        .child(
+            data_header("Dataset Studio", &icons::DATA, preferences, kit).children(actors.then(
+                || {
+                    ActionButton::new("Refresh dataset")
+                        .key("analysis-refresh-actors")
+                        .icon(&icons::REFRESH)
+                        .finish(MetalFinish::Gunmetal)
+                        .busy(refreshing)
+                        .disabled(refreshing)
+                        .on_press(State::refresh_actor_dataset)
+                        .build(kit, preferences, None)
+                },
+            )),
+        )
+        .children(state.analysis.profile_refresh_error.as_ref().map(|error| {
+            line(format!("Could not refresh the dataset. {error}"), kit)
+                .role("alert")
+                .wrap()
+        }))
+        .children(
+            actors
+                .then(|| crate::views::actor_seed_notice(state, preferences, kit))
+                .flatten(),
+        );
     let dataset = match &state.analysis.profile {
         Load::Ready(dataset) => dataset,
         Load::Failed(error) => {
@@ -829,7 +849,11 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 "analysis-workspace-error",
                 error,
                 "Retry profile",
-                State::refresh_dataset_profile,
+                if actors {
+                    State::refresh_actor_dataset
+                } else {
+                    State::refresh_dataset_profile
+                },
                 preferences,
                 kit,
             ))

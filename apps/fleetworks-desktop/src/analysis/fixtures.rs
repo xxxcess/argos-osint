@@ -681,6 +681,13 @@ impl State {
                 self.analysis.csv.headers = Load::Ready(source.fields);
                 return true;
             }
+            "actors-profile" => {
+                self.page = Page::Brain;
+                self.analysis.data = Some(DataPage::Profile);
+                self.analysis.use_profile(actors.clone());
+                self.analysis.workspace = Load::Ready(profile_fixture(&actors, false));
+                return true;
+            }
             "profiling" | "profile" | "profile-model" | "build-confirmation" | "build-edited"
             | "build-invalid" | "build-submitting" | "build-waiting" | "build-running"
             | "build-failed" | "build-ready" => {

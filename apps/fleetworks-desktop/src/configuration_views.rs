@@ -7,6 +7,8 @@ use rune_kit::Select;
 
 use crate::app::Load;
 use crate::app::State;
+use crate::backend::ModelRoute;
+use crate::configuration::DUPLICATE_MODEL_ROUTE_MESSAGE;
 use crate::icons;
 use crate::material::MetalFinish;
 use crate::theme::StatusTone;
@@ -89,11 +91,18 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
     if let Some(entry) = selected {
         efforts.extend(entry.efforts.iter().cloned());
     }
-    let fallbacks = defaults
-        .catalog
-        .iter()
-        .map(|entry| format!("{} · {}", entry.provider, entry.label()))
-        .collect::<Vec<_>>();
+    let fallbacks = serde_json::from_str::<Vec<ModelRoute>>(&state.configuration.fallbacks.text);
+    let fallback_choices = fallbacks.as_ref().map_or_else(
+        |_| Vec::new(),
+        |routes| {
+            state
+                .configuration
+                .model_fallback_choices(&defaults.catalog, routes)
+        },
+    );
+    let duplicate_routes = fallbacks
+        .as_ref()
+        .is_ok_and(|routes| state.configuration.has_duplicate_model_routes(routes));
     let mut body = rune::col()
         .gap(10.0)
         .child(model_choice(
@@ -130,9 +139,7 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
             StatusTone::Accent,
             kit,
         ));
-    if let Ok(routes) =
-        serde_json::from_str::<Vec<crate::backend::ModelRoute>>(&state.configuration.fallbacks.text)
-    {
+    if let Ok(routes) = fallbacks {
         let count = routes.len();
         for (index, route) in routes.iter().enumerate() {
             body = body.child(
@@ -184,18 +191,19 @@ pub(crate) fn role_row_editor(state: &State, kit: &Kit, layers: &mut Vec<El>) ->
         state,
         kit,
         ("model-add-fallback", "Add fallback"),
-        &fallbacks,
+        &fallback_choices,
         None,
         State::add_model_fallback,
         layers,
     ))
+    .children(duplicate_routes.then(|| quiet(DUPLICATE_MODEL_ROUTE_MESSAGE, kit).role("alert")))
     .child(
         ActionButton::new("Review assignment")
             .key("model-preview")
             .icon(&icons::SHIELD_CHECK)
             .finish(MetalFinish::GoldCta)
             .busy(matches!(state.configuration.result, Load::Loading))
-            .disabled(!state.permission(Permission::ManageConfiguration))
+            .disabled(duplicate_routes || !state.permission(Permission::ManageConfiguration))
             .on_press(|state: &mut State| state.preview_model_role(false))
             .build(kit, preferences, pointer_ref),
     )

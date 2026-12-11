@@ -1,6 +1,8 @@
 //! Analysis receipts live on the same transactional fence as their Jobs task.
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::ProductBuildAttempt;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::ProductBuildPublication;
@@ -69,7 +71,7 @@ fn covered_stages(run: &AnalysisRun) -> i64 {
 
 /// Create the initial checkpoint in the transaction admitting its Jobs task.
 pub async fn insert_run_in(tx: &Tx, owner: &str, run: &AnalysisRun) -> Result<(), TxError> {
-    insert_run_with_plan(tx, owner, run, None).await
+    insert_run_with_plan(tx, owner, run, None, None).await
 }
 
 /// Create the Jobs checkpoint and confirmed plan under the profile fence.
@@ -80,7 +82,70 @@ pub async fn insert_confirmed_build_in(
     profile_key: &str,
     plan: &ProductBuildPlan,
 ) -> Result<(), TxError> {
-    insert_run_with_plan(tx, owner, run, Some((profile_key, plan))).await
+    insert_run_with_plan(tx, owner, run, Some((profile_key, plan)), None).await
+}
+
+/// Persist the initial profile-backed graph and selected action under the same
+/// fence that admits its Jobs task.
+pub async fn insert_exploration_in(
+    tx: &Tx,
+    owner: &str,
+    run: &AnalysisRun,
+    profile_key: &str,
+    plan: &ProductBuildPlan,
+    context: &ExplorationContext,
+    previous: Option<&AnalysisExploration>,
+) -> Result<(), TxError> {
+    if context.profile_job_id != plan.config.profile_job_id
+        || !context.eligible_lenses.contains(&run.lens)
+    {
+        return Err(invalid("analysis_plan_mismatch"));
+    }
+    if let Some(previous) = previous {
+        confirm_exploration_predecessor(tx, owner, run, context, previous).await?;
+    }
+    let encoded = serde_json::to_string(context).map_err(|_| invalid("analysis_plan_invalid"))?;
+    if encoded.len() > MAX_BUILD_PLAN_BYTES {
+        return Err(invalid("analysis_plan_limit"));
+    }
+    insert_run_with_plan(tx, owner, run, Some((profile_key, plan)), Some(encoded)).await
+}
+
+async fn confirm_exploration_predecessor(
+    tx: &Tx,
+    owner: &str,
+    run: &AnalysisRun,
+    context: &ExplorationContext,
+    previous: &AnalysisExploration,
+) -> Result<(), TxError> {
+    if !previous.can_advance()
+        || previous.context.profile_job_id != context.profile_job_id
+        || context.eligible_lenses.iter().any(|lens| {
+            *lens == previous.run.lens || !previous.context.eligible_lenses.contains(lens)
+        })
+    {
+        return Err(invalid("analysis_exploration_changed"));
+    }
+    let id = &previous.run.job_id;
+    jobs::bump(tx, "job_guard", id).await?;
+    let mut reply = query(
+        tx,
+        tx.query(
+            "SELECT VALUE true FROM ONLY $row WHERE owner=$owner AND source_hash=$source
+             AND exploration != NONE AND published=true AND $job.state='completed'
+             AND !record::exists($retired)",
+        )
+        .bind(("row", rid("analysis_run", id)))
+        .bind(("job", rid("job", id)))
+        .bind(("retired", rid("job_retirement", id)))
+        .bind(("owner", owner.to_owned()))
+        .bind(("source", source_key(&run.scope)?)),
+    )
+    .await?;
+    if take::<Option<bool>>(&mut reply, 0)? != Some(true) {
+        return Err(invalid("analysis_exploration_changed"));
+    }
+    Ok(())
 }
 
 async fn insert_run_with_plan(
@@ -88,6 +153,7 @@ async fn insert_run_with_plan(
     owner: &str,
     run: &AnalysisRun,
     confirmed: Option<(&str, &ProductBuildPlan)>,
+    exploration: Option<String>,
 ) -> Result<(), TxError> {
     lock_admission_in(tx, owner).await?;
     if scoped_dataset_in(tx, owner, &run.scope).await?.is_none() {
@@ -102,11 +168,16 @@ async fn insert_run_with_plan(
         }
         super::profile::confirm_profile_in(tx, owner, profile_key, &plan.config.profile_job_id)
             .await?;
-        let encoded = serde_json::to_string(plan).map_err(|_| invalid("analysis_plan_invalid"))?;
-        if encoded.len() > MAX_BUILD_PLAN_BYTES {
-            return Err(invalid("analysis_plan_limit"));
+        if exploration.is_none() {
+            let encoded =
+                serde_json::to_string(plan).map_err(|_| invalid("analysis_plan_invalid"))?;
+            if encoded.len() > MAX_BUILD_PLAN_BYTES {
+                return Err(invalid("analysis_plan_limit"));
+            }
+            Some(encoded)
+        } else {
+            None
         }
-        Some(encoded)
     } else {
         None
     };
@@ -116,7 +187,8 @@ async fn insert_run_with_plan(
         tx.query(
             "CREATE $row SET owner=$owner, scope_hash=$scope, source_hash=$source,
              lens=$lens, covered=$covered, published=false,
-             saved_at=time::now(), payload=$payload, build_plan=$build_plan RETURN NONE",
+             saved_at=time::now(), payload=$payload, build_plan=$build_plan,
+             exploration=$exploration RETURN NONE",
         )
         .bind(("row", rid("analysis_run", &run.job_id)))
         .bind(("owner", owner.to_owned()))
@@ -125,7 +197,8 @@ async fn insert_run_with_plan(
         .bind(("lens", run.lens.id()))
         .bind(("covered", covered_stages(run)))
         .bind(("payload", encode(run)?))
-        .bind(("build_plan", build_plan)),
+        .bind(("build_plan", build_plan))
+        .bind(("exploration", exploration)),
     )
     .await?;
     Ok(())
@@ -285,6 +358,95 @@ pub async fn read_build_attempt(
         .check()?;
     let row: Option<VisibleBuild> = output.take(0)?;
     row.map(VisibleBuild::decode).transpose()
+}
+
+#[derive(SurrealValue)]
+struct VisibleExploration {
+    payload: String,
+    state: String,
+    exploration: String,
+    published: bool,
+}
+
+impl VisibleExploration {
+    fn decode(self) -> Result<AnalysisExploration> {
+        let run = VisibleRun {
+            payload: self.payload,
+            state: self.state,
+        }
+        .decode()?;
+        let context = serde_json::from_str::<ExplorationContext>(&self.exploration)?;
+        anyhow::ensure!(
+            context.eligible_lenses.contains(&run.lens),
+            "exploration choice and saved run differ"
+        );
+        let mut exploration = AnalysisExploration::new(run, context);
+        if self.published && exploration.run.status == RunStatus::Completed {
+            exploration.publication = Some(PublishedProduct::new(
+                exploration.run.lens,
+                exploration.run.job_id.clone(),
+            ));
+        }
+        Ok(exploration)
+    }
+}
+
+/// Read the pinned graph and current snapshot from one already-authorized job.
+pub async fn read_exploration(
+    repo: &Repository,
+    owner: &str,
+    job_id: &str,
+) -> Result<Option<AnalysisExploration>> {
+    let mut output = repo
+        .db()
+        .query(
+            "SELECT payload, exploration, (published ?? false) AS published, $job.state AS state
+             FROM ONLY $row WHERE owner=$owner AND exploration != NONE
+             AND record::exists($job) AND !record::exists($retired)",
+        )
+        .bind(("row", rid("analysis_run", job_id)))
+        .bind(("job", rid("job", job_id)))
+        .bind(("retired", rid("job_retirement", job_id)))
+        .bind(("owner", owner.to_owned()))
+        .await?
+        .check()?;
+    let row: Option<VisibleExploration> = output.take(0)?;
+    row.map(VisibleExploration::decode).transpose()
+}
+
+/// Find the newest authorized exploration for the selected dataset revision.
+/// Lens-selected roles do not alter this revision-level lookup.
+pub async fn latest_exploration(
+    repo: &Repository,
+    authority_scope: &str,
+    activity_scope: &ActivityScope,
+    scope: &AnalysisScope,
+) -> Result<Option<AnalysisExploration>> {
+    scope.validate()?;
+    jobs_view::validate_activity_scope(authority_scope, activity_scope)?;
+    let membership = jobs_view::activity_membership();
+    let private = jobs_view::activity_private();
+    let mut output = repo
+        .db()
+        .query(format!(
+            "SELECT id, saved_at, payload, exploration, (published ?? false) AS published,
+                type::record('job', record::id(id)).state AS state FROM analysis_run
+             WHERE owner=$activity_node AND source_hash=$source AND exploration != NONE
+             AND record::exists(type::record('job', record::id(id)))
+             AND !record::exists(type::record('job_retirement', record::id(id)))
+             AND ({membership}) AND ({private}) ORDER BY saved_at DESC, id ASC LIMIT 1"
+        ))
+        .bind(("source", source_key(scope)?))
+        .bind(("activity_scope", authority_scope.to_owned()))
+        .bind(("activity_deployment", activity_scope.deployment_id.clone()))
+        .bind(("activity_node", activity_scope.workstation_id.clone()))
+        .await?
+        .check()?;
+    let rows: Vec<VisibleExploration> = output.take(0)?;
+    rows.into_iter()
+        .next()
+        .map(VisibleExploration::decode)
+        .transpose()
 }
 
 async fn find_run(

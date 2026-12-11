@@ -1,51 +1,36 @@
-name: BBK policy calibration and training
+name: BBK observation simulation
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
     paths:
       - '.github/workflows/bbk-policy.yml'
       - 'Cargo.lock'
       - 'crates/argos-osint-core/src/bbk/**'
+      - 'crates/argos-osint-core/src/graph_policy.rs'
       - 'crates/fleetworks-contracts/src/bbk.rs'
       - 'tools/bbk-trainer/**'
   workflow_dispatch:
     inputs:
-      profile:
-        description: Run a smoke check or the full calibration and training pipeline
-        type: choice
-        options: [smoke, train]
-        default: smoke
       games:
-        description: Number of V3 training games (train profile)
+        description: Number of deterministic simulation games
         type: number
-        default: 10000
-      rollouts:
-        description: Search rollouts per decision (train profile)
-        type: number
-        default: 32
+        default: 24
 
 permissions:
   contents: read
 
 concurrency:
-  group: bbk-policy-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name == 'bbk-training' && 'train' || inputs.profile || 'smoke' }}
+  group: bbk-simulation-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-  CARGO_BUILD_JOBS: "2"
-
 jobs:
-  policy:
-    if: github.event.action != 'labeled' || (github.event.label.name == 'bbk-training' && github.event.pull_request.head.repo.full_name == github.repository)
+  simulation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 20
     env:
-      RUN_FULL: ${{ inputs.profile == 'train' || github.event.label.name == 'bbk-training' }}
-      MATCHES: ${{ inputs.games || 10000 }}
-      ROLLOUTS: ${{ inputs.rollouts || 32 }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      GAMES: ${{ inputs.games || 24 }}
       SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -56,73 +41,36 @@ jobs:
       - name: Verify source and install the pinned compiler
         run: |
           set -euo pipefail
-          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE"
           rustup show
       - uses: Swatinem/rust-cache@v2
         with:
-          key: bbk-policy-trainer-release
+          key: bbk-observations
           workspaces: . -> target/agents
-      - name: Test and build the CPU trainer
+      - name: Test the standalone simulator and encoder
+        run: |
+          python3 scripts/agent_cargo.py test --locked -p bbk-trainer
+      - name: Simulate games and profile the encoder
         run: |
           set -euo pipefail
-          python3 scripts/agent_cargo.py test --locked --release -p bbk-trainer
+          [[ "$GAMES" =~ ^[1-9][0-9]{0,3}$ ]]
+          (( GAMES <= 3600 ))
+          output="$RUNNER_TEMP/bbk-observations"
+          mkdir -p "$output"
           python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
-      - name: Calibrate V2 and V3 on paired matches
+          simulator=target/agents/release/bbk-trainer
+          "$simulator" simulate --games "$GAMES" --seed 0 > "$output/simulation.json"
+          "$simulator" profile-encoder > "$output/encoder-profile.json"
+      - name: Compare the planner and GNN on paired held-out matches
         run: |
           set -euo pipefail
-          bbk=target/agents/release/bbk-trainer
-          mkdir -p "$RUNNER_TEMP/bbk-artifacts"
-          if [[ "$RUN_FULL" == true ]]; then
-            "$bbk" balance --suite calibration --seeds 10 --output "$RUNNER_TEMP/bbk-artifacts/balance.json"
-            "$bbk" balance --suite varied --seeds 4 --output "$RUNNER_TEMP/bbk-artifacts/balance-varied.json"
-            "$bbk" balance --suite unequal --seeds 4 --output "$RUNNER_TEMP/bbk-artifacts/balance-unequal.json"
-          else
-            "$bbk" balance --suite smoke --seeds 1 --output "$RUNNER_TEMP/bbk-artifacts/balance.json"
-          fi
-      - name: Generate V3 episodes and distill candidate rankings
-        run: |
-          set -euo pipefail
-          bbk=target/agents/release/bbk-trainer
-          output="$RUNNER_TEMP/bbk-artifacts"
-          if [[ "$RUN_FULL" == true ]]; then
-            [[ "$MATCHES" =~ ^[0-9]+$ && "$ROLLOUTS" =~ ^[0-9]+$ ]]
-            (( MATCHES >= 1000 && MATCHES <= 100000 && ROLLOUTS >= 32 && ROLLOUTS <= 256 ))
-            "$bbk" generate --games "$MATCHES" --rollouts "$ROLLOUTS" \
-              --balance-report "$output/balance.json" --balance-report "$output/balance-varied.json" \
-              --balance-report "$output/balance-unequal.json" \
-              --output "$RUNNER_TEMP/train.bbkdata" > "$output/dataset.json"
-            "$bbk" generate --split held-out --games 100 --rollouts "$ROLLOUTS" \
-              --output "$RUNNER_TEMP/held-out.bbkdata" > "$output/held-out-dataset.json"
-            "$bbk" train --dataset "$RUNNER_TEMP/train.bbkdata" --validation "$RUNNER_TEMP/held-out.bbkdata" \
-              --epochs 3 --output "$output/candidate-policy.bbk" > "$output/training.json"
-          else
-            "$bbk" generate --games 22 --rollouts 4 --horizon 1 \
-              --output "$RUNNER_TEMP/train.bbkdata" > "$output/dataset.json"
-            "$bbk" generate --split held-out --games 2 --rollouts 4 --horizon 1 \
-              --output "$RUNNER_TEMP/held-out.bbkdata" > "$output/held-out-dataset.json"
-            "$bbk" train --dataset "$RUNNER_TEMP/train.bbkdata" --validation "$RUNNER_TEMP/held-out.bbkdata" \
-              --epochs 1 --output "$output/candidate-policy.bbk" > "$output/training.json"
-          fi
-      - name: Qualify the exported model and recheck V3 balance
-        run: |
-          set -euo pipefail
-          bbk=target/agents/release/bbk-trainer
-          output="$RUNNER_TEMP/bbk-artifacts"
-          if [[ "$RUN_FULL" == true ]]; then
-            "$bbk" evaluate --model "$output/candidate-policy.bbk" --seeds 10 --output "$output/qualification.json"
-            "$bbk" balance --model "$output/candidate-policy.bbk" --suite calibration \
-              --seeds 10 --output "$output/post-training-balance.json"
-          else
-            "$bbk" evaluate --model "$output/candidate-policy.bbk" --seeds 1 --output "$output/qualification.json"
-            "$bbk" balance --model "$output/candidate-policy.bbk" --suite smoke \
-              --seeds 1 --output "$output/post-training-balance.json"
-          fi
-      - name: Upload evidence and candidate weights
-        if: always()
+          target/agents/release/bbk-trainer benchmark-policy \
+            --training-games 96 --pairs 48 --seed 42 \
+            > "$RUNNER_TEMP/bbk-observations/planner-vs-gnn.json"
+      - name: Upload simulation and profiling evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: BBK-policy-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
-          path: ${{ runner.temp }}/bbk-artifacts/
-          if-no-files-found: warn
+          name: BBK-observations-${{ env.SOURCE }}-${{ github.run_id }}.${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bbk-observations/
+          if-no-files-found: error
           retention-days: 14

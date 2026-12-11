@@ -352,6 +352,10 @@ impl JobsQueryState {
     pub(crate) fn can_restart(&self) -> bool {
         self.status == JobsLoad::RestartRequired && self.connected() && !self.busy()
     }
+    /// A failed initial read can be retried under the same authorized scope.
+    pub(crate) fn can_retry_head(&self) -> bool {
+        self.status == JobsLoad::Failed && self.connected()
+    }
     /// Whether the user can ask for more rows right now.
     pub fn can_load_more(&self) -> bool {
         self.status == JobsLoad::Ready
@@ -443,6 +447,13 @@ impl JobsQueryState {
 
     pub fn handle(&mut self, event: JobsEvent, now: DateTime<Utc>) -> JobsEffect {
         match event {
+            JobsEvent::Apply | JobsEvent::Clear if !self.connected() => {
+                self.status = JobsLoad::Failed;
+                JobsEffect {
+                    read: None,
+                    clear_selection: true,
+                }
+            }
             JobsEvent::Apply | JobsEvent::Clear => {
                 if matches!(event, JobsEvent::Clear) {
                     // Registration fixes the workstation scope independently of filters.
@@ -478,17 +489,17 @@ impl JobsQueryState {
                     clear_selection: false,
                 }
             }
-            JobsEvent::Poll if self.status != JobsLoad::RestartRequired => {
-                if self.loading_more() {
-                    // Wait for an active tail continuation rather than cancelling it.
-                    JobsEffect::default()
-                } else if self.page.is_none() {
+            JobsEvent::Poll
+                if self.connected() && !self.busy() && self.status != JobsLoad::RestartRequired =>
+            {
+                if self.page.is_none() {
                     let query = self.first_query(now);
                     let read = match query {
                         Ok(query) => {
                             self.applied = Some(query.clone());
                             self.dirty = false;
-                            self.begin_ticket(query, true, false)
+                            // Keep a settled failure visible while the retry is in flight.
+                            self.begin_ticket(query, self.status != JobsLoad::Failed, false)
                         }
                         Err(message) => {
                             self.status = JobsLoad::Failed;
@@ -528,9 +539,6 @@ impl JobsQueryState {
     }
 
     fn first_query(&self, now: DateTime<Utc>) -> Result<JobsQuery, String> {
-        if self.binding.is_none() {
-            return Err("Register this workstation with activity permission first.".into());
-        }
         let field = |edit: &TextEdit| -> Result<Option<String>, String> {
             let value = edit.text.trim();
             if edit.text.len() > 256 || edit.text.chars().any(char::is_control) {

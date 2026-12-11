@@ -3,19 +3,21 @@
 //! - [`rules`]: the authoritative transition function over [`rules::GameState`].
 //! - [`perspective`]: player projections and the belief state planning uses.
 //! - [`planner`]: the deterministic plan shortlist for Auto pilot.
-//! - [`autopilot`]: route features and ranking for the unit-perspective policy.
-//! - [`policy`]: the local BBK policy network.
+//! - [`autopilot`]: deterministic route candidates for earlier rulesets.
+//! - [`observed_policy`]: primitive candidates from a versioned unit observation.
+//! - [`neural_input`]: observation-only decision requests and replies for neural ranking.
 //! - [`graph`]: entity and relation projection stored with each closed turn.
 //!
 //! The engine has no I/O. Storage lives in `storage::bbk`; the numbers live in the
 //! versioned [`fleetworks_contracts::bbk::Ruleset`].
 
 pub mod autopilot;
-mod features;
+mod environment;
 pub mod graph;
+pub mod neural_input;
+pub mod observed_policy;
 pub mod perspective;
 pub mod planner;
-pub mod policy;
 pub mod rules;
 pub mod search;
 

@@ -4,18 +4,23 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ExplorationContext;
+use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildPlan;
+use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
 use serde::Deserialize;
 use serde::Serialize;
 use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
+use crate::analysis::deep_sets::DeepSetsPolicy;
 use crate::osint::manual::DurableToolOutcome;
 
 use super::super::job_dispatch;
@@ -45,6 +50,7 @@ use recommendation::JointSample;
 
 /// Dataset reconnaissance on the same lease and bulk pool as analysis jobs.
 pub const PROFILE_OPERATION: &str = "dataset_profile";
+const MAX_EXPLORATION_LENSES: usize = 3;
 const POLICY_VERSION: &str = "dataset-profile-v2";
 const CHECKPOINT_ROWS: u64 = 1_024;
 const MAX_PROFILE_BYTES: usize = 768 * 1_024;
@@ -219,10 +225,150 @@ pub async fn recommend_product(
     key: &str,
     scope: &AnalysisScope,
 ) -> Result<Option<ProductBuildPlan>> {
+    recommend_product_with_policy(repo, owner, key, scope, None).await
+}
+
+/// Prefer a supported policy decision and retain the same build validation.
+pub async fn recommend_product_with_policy(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<ProductBuildPlan>> {
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
+    if let Some(policy) = policy {
+        if let Some((plan, _)) = recommendation::model_ranked(&profile, policy, |_| true)? {
+            return Ok(Some(plan));
+        }
+    }
     recommendation::suggest(&profile)
+}
+
+/// Select one eligible lens from the pinned profile using the same bounded
+/// recommendation policy and role validation as a direct product build.
+pub async fn plan_exploration(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    source_title: String,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    plan_exploration_with_policy(repo, owner, key, scope, source_title, None).await
+}
+
+/// Choose one validated lens with an optional portable ranking checkpoint.
+pub async fn plan_exploration_with_policy(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    source_title: String,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+        return Ok(None);
+    };
+    select_exploration(profile, scope, source_title, policy, |_| true)
+}
+
+/// Choose only from distinct lenses in the previous run's pinned exploration.
+pub async fn plan_next_exploration(
+    repo: &Repository,
+    owner: &str,
+    key: &str,
+    scope: &AnalysisScope,
+    previous: &AnalysisExploration,
+    policy: Option<&DeepSetsPolicy>,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
+        return Ok(None);
+    };
+    if profile.job_id != previous.context.profile_job_id || !previous.can_advance() {
+        return Ok(None);
+    }
+    select_exploration(
+        profile,
+        scope,
+        previous.context.source_title.clone(),
+        policy,
+        |lens| lens != previous.run.lens && previous.context.eligible_lenses.contains(&lens),
+    )
+}
+
+fn select_exploration(
+    profile: Checkpoint,
+    scope: &AnalysisScope,
+    source_title: String,
+    policy: Option<&DeepSetsPolicy>,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
+    let mut rules = rule_exploration(&profile, scope, &eligible)?.into_iter();
+    let ranked = if let Some(policy) = policy {
+        recommendation::model_ranked(&profile, policy, eligible)?
+            .map(|(plan, lenses)| (plan, lenses, Some(policy.identity())))
+    } else {
+        None
+    };
+    let (selected, ranked_lenses, identity) = if let Some(ranked) = ranked {
+        ranked
+    } else if let Some(plan) = rules.next() {
+        (plan, Vec::new(), None)
+    } else {
+        return Ok(None);
+    };
+    let mut eligible_lenses = vec![selected.config.lens];
+    for lens in ranked_lenses
+        .into_iter()
+        .chain(rules.map(|plan| plan.config.lens))
+    {
+        if !eligible_lenses.contains(&lens) {
+            eligible_lenses.push(lens);
+        }
+    }
+    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
+    let mut exploration = ExplorationContext::new(
+        source_title,
+        profile.job_id,
+        profile.columns.iter().map(ColumnFacts::view).collect(),
+        profile.rows_profiled,
+        eligible_lenses,
+        selected.reason.clone(),
+    );
+    if let Some(identity) = identity {
+        exploration.policy_version = identity.to_owned();
+    }
+    Ok(Some((selected, exploration)))
+}
+
+fn rule_exploration(
+    profile: &Checkpoint,
+    scope: &AnalysisScope,
+    eligible: impl Fn(Lens) -> bool,
+) -> Result<Vec<ProductBuildPlan>> {
+    let mut plans = Vec::new();
+    if let Some(recommended) = recommendation::suggest(profile)? {
+        if eligible(recommended.config.lens) {
+            plans.push(recommended);
+        }
+    }
+    for lens in [Lens::Sentinel, Lens::Spectrum] {
+        if !eligible(lens) || plans.iter().any(|plan| plan.config.lens == lens) {
+            continue;
+        }
+        let config = ProductBuildConfig::new(
+            scope.clone(),
+            lens,
+            RunMode::Continue,
+            profile.job_id.clone(),
+        );
+        if let Ok(plan) = recommendation::plan(profile, config)? {
+            plans.push(plan);
+        }
+    }
+    Ok(plans)
 }
 
 /// Validate an edited configuration against the same completed profile.

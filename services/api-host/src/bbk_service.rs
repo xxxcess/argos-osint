@@ -1,46 +1,12 @@
 //! One BBK service lives on the Embedded companion's existing datastore and private IPC.
 
-use std::io::ErrorKind;
 use std::path::Path;
 
 use argos_osint_api::bbk::BbkService;
-use argos_osint_core::bbk::policy::ModelError;
-use argos_osint_core::bbk::policy::Policy;
-use argos_osint_core::bbk::policy::MODEL_BYTES;
+use argos_osint_api::bbk::NeuralPolicyPaths;
 use argos_osint_core::storage::repo::Repository;
-use fleetworks_contracts::bbk::FallbackReason;
-use tokio::io::AsyncReadExt;
 
-const POLICY_FILE: &str = "bbk-policy.f32";
-
-async fn load_policy(path: &Path) -> Result<Policy, FallbackReason> {
-    // This optional file is read before the companion can serve IPC.
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .await
-        .map_err(|error| match error.kind() {
-            ErrorKind::NotFound => FallbackReason::MissingPolicy,
-            _ => FallbackReason::InvalidPolicy,
-        })?;
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|_| FallbackReason::InvalidPolicy)?;
-    if !metadata.is_file() {
-        return Err(FallbackReason::InvalidPolicy);
-    }
-    let mut bytes = Vec::with_capacity(MODEL_BYTES);
-    file.take(MODEL_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| FallbackReason::InvalidPolicy)?;
-    Policy::from_bytes(&bytes).map_err(|error| match error {
-        ModelError::Incompatible => FallbackReason::IncompatiblePolicy,
-        _ => FallbackReason::InvalidPolicy,
-    })
-}
+const MOE_CHECKPOINT: &str = "fleetworks-moe.pt";
 
 /// Owns the companion's BBK service for its lifetime.
 pub(crate) struct BbkWorker {
@@ -48,19 +14,12 @@ pub(crate) struct BbkWorker {
 }
 
 impl BbkWorker {
-    pub(crate) async fn new(repo: &Repository, state_root: &Path) -> Self {
-        let policy = load_policy(&state_root.join(POLICY_FILE)).await;
-        match &policy {
-            Ok(policy) => tracing::info!(
-                app = "bbk",
-                checksum = policy.checksum(),
-                "BBK policy loaded"
-            ),
-            Err(reason) => tracing::info!(app = "bbk", %reason, "BBK planner fallback ready"),
-        }
-        Self {
-            service: BbkService::with_policy(repo.clone(), policy),
-        }
+    pub(crate) fn new(repo: &Repository, state_root: &Path) -> Self {
+        let service = match installed_policy(state_root) {
+            Some(paths) => BbkService::with_neural_policy(repo.clone(), paths),
+            None => BbkService::new(repo.clone()),
+        };
+        Self { service }
     }
 
     pub(crate) fn service(&self) -> BbkService {
@@ -84,61 +43,22 @@ impl BbkWorker {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::load_policy;
-    use argos_osint_core::bbk::policy::Policy;
-    use argos_osint_core::bbk::policy::PARAMETERS;
-    use fleetworks_contracts::bbk::FallbackReason;
-
-    #[tokio::test]
-    async fn loader_distinguishes_missing_corrupt_and_incompatible_weights() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("bbk-policy.f32");
-        assert_eq!(
-            load_policy(&path).await.unwrap_err(),
-            FallbackReason::MissingPolicy
-        );
-        let model = Policy::from_parameters(&vec![0.0; PARAMETERS]).unwrap();
-        let mut bytes = model.to_bytes();
-        tokio::fs::write(&path, &bytes).await.unwrap();
-        assert_eq!(
-            load_policy(&path).await.unwrap().checksum(),
-            model.checksum()
-        );
-        let index = bytes.len() - 1;
-        bytes[index] ^= 1;
-        tokio::fs::write(&path, &bytes).await.unwrap();
-        assert_eq!(
-            load_policy(&path).await.unwrap_err(),
-            FallbackReason::InvalidPolicy
-        );
-        bytes[8] ^= 1;
-        tokio::fs::write(&path, &bytes).await.unwrap();
-        assert_eq!(
-            load_policy(&path).await.unwrap_err(),
-            FallbackReason::IncompatiblePolicy
-        );
-    }
-
-    #[tokio::test]
-    async fn loader_rejects_directories_and_symlinks() {
-        let root = tempfile::tempdir().unwrap();
-        assert_eq!(
-            load_policy(root.path()).await.unwrap_err(),
-            FallbackReason::InvalidPolicy
-        );
-
-        let checkpoint = root.path().join("checkpoint.bbk");
-        let model = Policy::from_parameters(&vec![0.0; PARAMETERS]).unwrap();
-        tokio::fs::write(&checkpoint, model.to_bytes())
-            .await
-            .unwrap();
-        let path = root.path().join("bbk-policy.f32");
-        tokio::fs::symlink(&checkpoint, &path).await.unwrap();
-        assert_eq!(
-            load_policy(&path).await.unwrap_err(),
-            FallbackReason::InvalidPolicy
-        );
-    }
+fn installed_policy(state_root: &Path) -> Option<NeuralPolicyPaths> {
+    let model = state_root.join("models").join("bbk");
+    let moe = model.join(MOE_CHECKPOINT);
+    let checkpoint = if moe.is_file() && model.join("decision_head.py").is_file() {
+        moe
+    } else {
+        model.join("imitated.pt")
+    };
+    let paths = NeuralPolicyPaths {
+        python: model.join("venv").join("bin").join("python"),
+        runner: model.join("runner.py"),
+        checkpoint,
+    };
+    (paths.python.is_file()
+        && paths.runner.is_file()
+        && model.join("features.py").is_file()
+        && paths.checkpoint.is_file())
+    .then_some(paths)
 }

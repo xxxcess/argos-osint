@@ -19,6 +19,10 @@ pub use crate::apps::APPS_PATH;
 
 /// Stable app identifier listed by [`APPS_PATH`].
 pub const BBK_APP_ID: &str = "bbk";
+/// Companion support for version-4 simulation requests and projections.
+pub const BBK_SIMULATION_CAPABILITY: &str = "bbk.simulation.v4";
+/// Owner-scoped neutral board available for the live game and recorded turns.
+pub const BBK_PUBLIC_VIEW_CAPABILITY: &str = "bbk.public-view.v1";
 /// Display title of the BBK app.
 pub const BBK_TITLE: &str = "BBK";
 /// Full display name of the BBK app.
@@ -206,8 +210,14 @@ pub const RULESET_V3: Ruleset = Ruleset {
     ..RULESET_V2
 };
 
+/// Version 4 adds the optional, unit-observed simulation environment.
+pub const RULESET_V4: Ruleset = Ruleset {
+    version: 4,
+    ..RULESET_V3
+};
+
 impl Ruleset {
-    /// The ruleset new sessions use.
+    /// The ruleset used when a request omits its simulation configuration.
     #[must_use]
     pub fn current() -> &'static Self {
         &RULESET_V3
@@ -220,6 +230,7 @@ impl Ruleset {
             1 => Some(&RULESET_V1),
             2 => Some(&RULESET_V2),
             3 => Some(&RULESET_V3),
+            4 => Some(&RULESET_V4),
             _ => None,
         }
     }
@@ -389,6 +400,59 @@ impl Cell {
             self
         }
     }
+
+    /// Whether the line between cell centers reaches `target` without crossing a blocker.
+    ///
+    /// The target cell itself can be seen even when it blocks the line. On diagonal
+    /// corner crossings, either orthogonal cell can occlude the diagonal.
+    #[must_use]
+    pub fn has_clear_line(self, target: Self, blocked: impl Fn(Self) -> bool) -> bool {
+        let steps_x = u32::from(self.x.abs_diff(target.x));
+        let steps_y = u32::from(self.y.abs_diff(target.y));
+        let delta_x = match target.x.cmp(&self.x) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        let delta_y = match target.y.cmp(&self.y) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        };
+        let mut cell = self;
+        let (mut passed_x, mut passed_y) = (0, 0);
+        while cell != target {
+            let horizontal = (2 * passed_x + 1) * steps_y;
+            let vertical = (2 * passed_y + 1) * steps_x;
+            // Each step stays in the rectangle between the two endpoints.
+            let step_x = |x: u8| x.checked_add_signed(delta_x).expect("between endpoints");
+            let step_y = |y: u8| y.checked_add_signed(delta_y).expect("between endpoints");
+            match horizontal.cmp(&vertical) {
+                std::cmp::Ordering::Less => {
+                    cell.x = step_x(cell.x);
+                    passed_x += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    cell.y = step_y(cell.y);
+                    passed_y += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    let x = step_x(cell.x);
+                    let y = step_y(cell.y);
+                    if blocked(Self::new(x, cell.y)) || blocked(Self::new(cell.x, y)) {
+                        return false;
+                    }
+                    cell = Self::new(x, y);
+                    passed_x += 1;
+                    passed_y += 1;
+                }
+            }
+            if cell != target && blocked(cell) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Who chooses a unit's actions.
@@ -429,6 +493,56 @@ impl RosterEntry {
     }
 }
 
+/// Objective for a game using the unit-observed ruleset.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GameMode {
+    #[default]
+    Classic,
+    Control,
+    /// Offline simulation objective based on accumulated board coverage.
+    Discovery,
+}
+
+impl GameMode {
+    /// Objectives in the default Classic and Control calibration suite.
+    pub const ALL: [Self; 2] = [Self::Classic, Self::Control];
+
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Classic => "Classic",
+            Self::Control => "Control",
+            Self::Discovery => "Discovery",
+        }
+    }
+}
+
+/// Selects the version-4 environment. Older requests omit this configuration.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SimulationConfig {
+    pub mode: GameMode,
+    /// An even hour from 0 through 22, where 0 is midnight.
+    pub initial_hour: u8,
+}
+
+impl Default for SimulationConfig {
+    fn default() -> Self {
+        Self {
+            mode: GameMode::Classic,
+            initial_hour: 12,
+        }
+    }
+}
+
+impl SimulationConfig {
+    #[must_use]
+    pub fn valid_hour(self) -> bool {
+        self.initial_hour < 24 && self.initial_hour.is_multiple_of(2)
+    }
+}
+
 /// Create a session from two locked rosters. Order is the locked turn order.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionCreateRequest {
@@ -437,6 +551,8 @@ pub struct SessionCreateRequest {
     pub name: Option<String>,
     pub p1: Vec<RosterEntry>,
     pub p2: Vec<RosterEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SimulationConfig>,
 }
 
 /// Why a request was malformed before it reached the engine.
@@ -447,6 +563,8 @@ pub enum RequestError {
     InvalidBatch,
     InvalidVersion,
     InvalidLimit,
+    InvalidStartHour,
+    InvalidGameMode,
 }
 
 impl fmt::Display for RequestError {
@@ -457,6 +575,8 @@ impl fmt::Display for RequestError {
             Self::InvalidBatch => "a command batch needs 1 to 16 commands",
             Self::InvalidVersion => "unsupported BBK protocol version",
             Self::InvalidLimit => "page limit is out of range",
+            Self::InvalidStartHour => "starting hour must be even and between 0 and 22",
+            Self::InvalidGameMode => "game mode is unavailable in workstation sessions",
         })
     }
 }
@@ -477,6 +597,15 @@ impl SessionCreateRequest {
             .any(|roster| roster.is_empty() || roster.len() > max)
         {
             return Err(RequestError::InvalidRoster);
+        }
+        if self.simulation.is_some_and(|config| !config.valid_hour()) {
+            return Err(RequestError::InvalidStartHour);
+        }
+        if self
+            .simulation
+            .is_some_and(|config| !GameMode::ALL.contains(&config.mode))
+        {
+            return Err(RequestError::InvalidGameMode);
         }
         Ok(())
     }
@@ -659,11 +788,14 @@ pub struct ControlRequest {
     pub controllers: Vec<UnitControl>,
 }
 
-/// Read one session from one player's perspective.
+/// Read one session as a player or as a neutral observer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionQuery {
     pub session: String,
     pub perspective: Team,
+    /// Request a read-only board independent of either player's observation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
 }
 
 /// Page sessions, newest first.
@@ -690,6 +822,9 @@ impl SessionsQuery {
 pub struct HistoryQuery {
     pub session: String,
     pub perspective: Team,
+    /// Request neutral boards and public events for all recorded turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_turn: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -720,7 +855,7 @@ pub struct BombView {
     pub cell: Cell,
     /// Global turn whose end detonates the bomb.
     pub fuse_ends_turn: u32,
-    /// Still in its planting turn, so both players see it.
+    /// Visible during its planting turn under the selected observation rules.
     pub public: bool,
 }
 
@@ -816,7 +951,60 @@ impl AutopilotAvailability {
     }
 }
 
-/// A session's live head projected for one player.
+/// A previously observed location, with no claim that the unit remains there.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RememberedContact {
+    pub unit: String,
+    pub team: Team,
+    pub kind: UnitKind,
+    pub cell: Cell,
+    pub turn: u32,
+}
+
+/// A bomb seen during its planting turn. Its continued presence is uncertain.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RememberedBomb {
+    pub cell: Cell,
+    pub team: Team,
+    pub turn: u32,
+    pub fuse_ends_turn: u32,
+}
+
+/// Public environment and the selected unit's observation, when available.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BoardEnvironment {
+    pub mode: GameMode,
+    pub hour: u8,
+    pub completed_turns: u32,
+    pub sight_radius: u8,
+    pub structures: Vec<Vec<Cell>>,
+    pub control_zone: Vec<Cell>,
+    pub visible_cells: Vec<Cell>,
+    pub known_cells: Vec<Cell>,
+    pub last_seen: Vec<RememberedContact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_seen_bombs: Vec<RememberedBomb>,
+    /// Control points, indexed by team.
+    pub scores: [u16; 2],
+    pub observer: Option<String>,
+    pub active_controller: Option<Controller>,
+}
+
+impl BoardEnvironment {
+    #[must_use]
+    pub fn is_structure(&self, cell: Cell) -> bool {
+        self.structures
+            .iter()
+            .any(|structure| structure.contains(&cell))
+    }
+
+    #[must_use]
+    pub fn clear_line(&self, from: Cell, to: Cell) -> bool {
+        from.has_clear_line(to, |cell| self.is_structure(cell))
+    }
+}
+
+/// A session board projected for a player or neutral observer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionView {
     pub v: u16,
@@ -828,6 +1016,9 @@ pub struct SessionView {
     pub turn: u32,
     pub status: SessionStatus,
     pub perspective: Team,
+    /// The board shows both rosters without either side's private observations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     pub first_team: Team,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_unit: Option<String>,
@@ -842,6 +1033,8 @@ pub struct SessionView {
     pub controller_epoch: u64,
     #[serde(default)]
     pub autopilot: AutopilotAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<BoardEnvironment>,
 }
 
 impl SessionView {
@@ -1022,8 +1215,11 @@ impl SessionView {
         self.status == SessionStatus::Active
             && self.autopilot.available
             && self
-                .active()
-                .is_some_and(|unit| unit.controller == Controller::Autopilot)
+                .environment
+                .as_ref()
+                .and_then(|environment| environment.active_controller)
+                .or_else(|| self.active().map(|unit| unit.controller))
+                .is_some_and(|controller| controller == Controller::Autopilot)
     }
 }
 
@@ -1048,7 +1244,7 @@ pub enum GhostTrigger {
     TurnEnd,
 }
 
-/// One recorded event. Every event is public once it happened.
+/// One recorded event. Unit-observed games project permitted events before delivery.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EventKind {
@@ -1171,6 +1367,7 @@ pub enum RejectionCode {
     InsufficientAp,
     OutOfBoard,
     NotAdjacent,
+    StructureBlocked,
     Occupied,
     OutOfRange,
     InvalidTarget,
@@ -1197,6 +1394,7 @@ impl RejectionCode {
             Self::InsufficientAp => "Not enough AP",
             Self::OutOfBoard => "That cell is off the board",
             Self::NotAdjacent => "Move one cell at a time, up, down, left or right",
+            Self::StructureBlocked => "That cell has a structure",
             Self::Occupied => "A unit is standing there",
             Self::OutOfRange => "Out of range",
             Self::InvalidTarget => "Not a valid target",
@@ -1612,6 +1810,8 @@ pub struct TurnRecord {
 pub struct HistoryPage {
     pub session: String,
     pub perspective: Team,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     pub live_revision: u64,
     pub turns: Vec<TurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1625,6 +1825,8 @@ pub enum TraceStop {
     Budget,
     /// A unit stands on the cell.
     Blocked,
+    /// A public structure blocks the cell.
+    StructureBlocked,
     /// The cell is not one orthogonal step from the path's end.
     NotAdjacent,
     OutOfBoard,
@@ -1638,6 +1840,7 @@ impl TraceStop {
         match self {
             Self::Budget => "Out of AP",
             Self::Blocked => "Blocked by a unit",
+            Self::StructureBlocked => "Blocked by a structure",
             Self::NotAdjacent => "Trace one cell at a time",
             Self::OutOfBoard => "Off the board",
             Self::Rooted => "Field is on: the Banner cannot move",
@@ -1755,6 +1958,13 @@ impl Trace {
         }
         if !self.end().is_adjacent(cell) {
             return Err(TraceStop::NotAdjacent);
+        }
+        if view
+            .environment
+            .as_ref()
+            .is_some_and(|board| board.is_structure(cell))
+        {
+            return Err(TraceStop::StructureBlocked);
         }
         let mover_left = cell == self.origin;
         if !mover_left && view.occupant(cell).is_some() {
@@ -1912,6 +2122,7 @@ mod tests {
             turn: 1,
             status: SessionStatus::Active,
             perspective: Team::P1,
+            public_view: false,
             first_team: Team::P1,
             active_unit: Some(units[0].id.clone()),
             order: [Vec::new(), Vec::new()],
@@ -1921,6 +2132,7 @@ mod tests {
             outcome: None,
             controller_epoch: 1,
             autopilot: AutopilotAvailability::default(),
+            environment: None,
         }
     }
 
@@ -2035,6 +2247,7 @@ mod tests {
             phase,
             detail: None,
             resume_session: None,
+            capabilities: Vec::new(),
         };
         let status = AppsStatus {
             apps: vec![entry(AppPhase::Starting), entry(AppPhase::Unavailable)],
@@ -2053,8 +2266,18 @@ mod tests {
             name: None,
             p1: vec![RosterEntry::new(UnitKind::Knight, false)],
             p2: vec![RosterEntry::new(UnitKind::Knight, true); 3],
+            simulation: None,
         };
         assert!(create.validate(Ruleset::current()).is_ok());
+        create.simulation = Some(SimulationConfig {
+            mode: GameMode::Discovery,
+            initial_hour: 12,
+        });
+        assert_eq!(
+            create.validate(&RULESET_V4),
+            Err(RequestError::InvalidGameMode)
+        );
+        create.simulation = None;
         create.p2.push(RosterEntry::new(UnitKind::Bomber, false));
         assert_eq!(
             create.validate(Ruleset::current()),

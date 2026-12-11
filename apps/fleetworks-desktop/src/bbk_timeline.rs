@@ -19,6 +19,7 @@ use rune_kit::SegmentedControl;
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::State;
+use crate::bbk::Viewer;
 use crate::bbk_narration;
 use crate::bbk_narration::DetailScope;
 use crate::bbk_views;
@@ -398,10 +399,8 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let Some(timeline) = state.bbk.timeline.as_ref() else {
         return rune::col();
     };
-    let perspective_index = match state.bbk_timeline_perspective() {
-        Team::P1 => 0,
-        Team::P2 => 1,
-    };
+    let viewer = state.bbk_timeline_viewer();
+    let labels = Viewer::labels(viewer == Viewer::Public || state.bbk_public_view_supported());
     let header = rune::row()
         .w_full()
         .gap(12.0)
@@ -411,21 +410,35 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .child(heading(timeline.name.clone(), kit).role("heading"))
         .child(rune::spacer())
         .child(
-            SegmentedControl::new(&["P1 view", "P2 view"], Some(perspective_index))
+            SegmentedControl::new(labels, Some(viewer.index()))
                 .label("Timeline perspective")
                 .fit()
                 .on_pick(|state: &mut State, index, _| {
-                    state.bbk_set_timeline_perspective(if index == 1 { Team::P2 } else { Team::P1 })
+                    state.bbk_set_timeline_viewer(Viewer::from_index(index))
                 })
                 .build(kit),
         )
-        .child(
+        .children(timeline.current().map(|_| {
+            ActionButton::new(if timeline.board_focused {
+                "Show turn details"
+            } else {
+                "Focus board"
+            })
+            .key("bbk-replay-focus")
+            .on_press(|state: &mut State| {
+                if let Some(timeline) = state.bbk.timeline.as_mut() {
+                    timeline.board_focused = !timeline.board_focused;
+                }
+            })
+            .build(kit, preferences, None)
+        }))
+        .children(timeline.can_resume().then(|| {
             ActionButton::new("Resume current game")
                 .key("bbk-timeline-resume")
                 .finish(MetalFinish::Fractured)
                 .on_press_tx(|state: &mut State, tx| state.bbk_resume_from_timeline(tx))
-                .build(kit, preferences, None),
-        )
+                .build(kit, preferences, None)
+        }))
         .children(state.analysis_supported().then(|| {
             crate::analysis_views::source_analyze(
                 fleetworks_contracts::analysis::DatasetKey::Bbk {
@@ -452,7 +465,11 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         return body.child(quiet("Loading recorded turns…", kit).key("bbk-timeline-loading"));
     };
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
-    let size = ((width.min(height - 140.0) - 40.0) / 14.0).clamp(15.0, 34.0);
+    let unit_observed = frame.environment.is_some();
+    let board_size = f32::from(crate::bbk::rules_of(&frame).board_size);
+    let docked = width >= 760.0 && !timeline.board_focused;
+    let board_room = if docked { width - 300.0 } else { width };
+    let size = ((board_room.min(height - 140.0) - 40.0) / board_size).clamp(15.0, 34.0);
     let scope = DetailScope::timeline(
         state,
         &frame,
@@ -473,7 +490,14 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     );
     let label = match (&turn.unit, turn.turn) {
         (_, 0) => "Turn 0 · deployed board".to_owned(),
-        (Some(unit), number) => format!("Turn {number} · {unit} · {}", source_text(turn.source)),
+        (Some(unit), number) => {
+            let source = if unit_observed && turn.source == DecisionSource::Fallback {
+                "Deterministic planner"
+            } else {
+                source_text(turn.source)
+            };
+            format!("Turn {number} · {unit} · {source}")
+        }
         (None, number) => format!("Turn {number}"),
     };
     let label = match timeline.event {
@@ -536,25 +560,26 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 })
                 .build(kit, preferences, None),
         )
-        .child(
-            ActionButton::new("Previous event")
-                .key("bbk-timeline-prev-event")
-                .on_press(|state: &mut State| {
-                    if let Some(timeline) = state.bbk.timeline.as_mut() {
-                        timeline.step_event(-1);
-                    }
+        .children(
+            (!unit_observed && !frame.public_view)
+                .then(|| {
+                    [
+                        ("Previous event", "bbk-timeline-prev-event", -1),
+                        ("Next event", "bbk-timeline-next-event", 1),
+                    ]
+                    .map(|(label, key, direction)| {
+                        ActionButton::new(label)
+                            .key(key)
+                            .on_press(move |state: &mut State| {
+                                if let Some(timeline) = state.bbk.timeline.as_mut() {
+                                    timeline.step_event(direction);
+                                }
+                            })
+                            .build(kit, preferences, None)
+                    })
                 })
-                .build(kit, preferences, None),
-        )
-        .child(
-            ActionButton::new("Next event")
-                .key("bbk-timeline-next-event")
-                .on_press(|state: &mut State| {
-                    if let Some(timeline) = state.bbk.timeline.as_mut() {
-                        timeline.step_event(1);
-                    }
-                })
-                .build(kit, preferences, None),
+                .into_iter()
+                .flatten(),
         );
     // Turn strip: one chip per recorded turn.
     let mut strip = rune::row()
@@ -609,6 +634,41 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                     }
                 }),
         );
+    }
+    let playback = rune::col()
+        .key("bbk-replay-playback")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            rune::row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text(label)
+                        .key("bbk-timeline-label")
+                        .role("status")
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base),
+                )
+                .children((timeline.at_end() && timeline.selected == last).then(|| {
+                    ui_components::status_pill(
+                        "Latest recorded turn",
+                        None,
+                        StatusTone::Neutral,
+                        kit,
+                    )
+                    .key("bbk-timeline-end")
+                })),
+        )
+        .children(bbk_views::environment_bar(&frame, kit))
+        .child(board)
+        .children(bbk_views::environment_legend(&frame, kit))
+        .child(controls)
+        .child(strip);
+    if timeline.board_focused {
+        return body.child(playback);
     }
     let mut log = rune::col()
         .key("bbk-event-log")
@@ -666,37 +726,47 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         );
     }
     if turn.events.is_empty() {
-        log = log.child(quiet("No events in this turn.", kit));
+        let empty = if unit_observed {
+            "No visible events in this turn."
+        } else {
+            "No events in this turn."
+        };
+        log = log.child(quiet(empty, kit));
     }
-    if timeline.at_end() && timeline.selected == last {
-        body = body.child(
-            ui_components::status_pill("Latest recorded turn", None, StatusTone::Neutral, kit)
-                .key("bbk-timeline-end"),
-        );
-    }
-    body.children(
-        turn.unit
-            .as_deref()
-            .and_then(|unit| frame.unit(unit))
-            .map(|unit| {
-                material::glass_panel(
-                    bbk_narration::profile(&scope, unit, frame.autopilot.available).padding(6.0),
-                    preferences,
-                )
-            }),
-    )
-    .child(
-        rune::text(label)
-            .key("bbk-timeline-label")
-            .role("status")
-            .font(kit.ty.body_medium)
-            .color(kit.c.text_base),
-    )
-    .child(board)
-    .child(controls)
-    .child(strip)
-    .child(material::glass_panel(
-        log.padding(10.0).radius(10.0),
+    let inspector = material::glass_panel(
+        rune::col()
+            .key("bbk-replay-inspector")
+            .role("region")
+            .label("Turn details")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .radius(10.0)
+            .gap(8.0)
+            .child(
+                heading("Turn details", kit)
+                    .key("bbk-replay-inspector-heading")
+                    .role("heading"),
+            )
+            .children(
+                turn.unit
+                    .as_deref()
+                    .and_then(|unit| frame.unit(unit))
+                    .map(|unit| bbk_narration::profile(&scope, unit, frame.autopilot.available)),
+            )
+            .child(log),
         preferences,
-    ))
+    );
+    if docked {
+        body.child(
+            rune::row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(playback.w(size * board_size + 2.0))
+                .child(inspector.grow(1.0)),
+        )
+    } else {
+        body.child(playback).child(inspector)
+    }
 }

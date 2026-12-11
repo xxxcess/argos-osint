@@ -16,6 +16,7 @@ use sha2::Sha256;
 use super::analysis_error;
 use super::plan_stages;
 use super::request_conflict;
+use super::AnalysisAdmission;
 use super::DispatchError;
 use super::LocalGateway;
 use super::ResolvedRequest;
@@ -31,9 +32,15 @@ impl LocalGateway {
     ) -> Result<AnalysisResponse, DispatchError> {
         let owner = &context.registered()?.workstation_id;
         let key = profile_key(context, scope)?;
-        let plan = analysis::recommend_product(&self.state.repo, owner, &key, scope)
-            .await
-            .map_err(analysis_error)?;
+        let plan = analysis::recommend_product_with_policy(
+            &self.state.repo,
+            owner,
+            &key,
+            scope,
+            self.analysis_policy.as_deref(),
+        )
+        .await
+        .map_err(analysis_error)?;
         if let Some(plan) = &plan {
             self.authorize_dataset_job(
                 context,
@@ -204,7 +211,7 @@ impl LocalGateway {
                 &run,
                 request_id,
                 &plan.plan_id,
-                Some((&key, &plan)),
+                AnalysisAdmission::Confirmed(&key, &plan),
             )
             .await
         {
@@ -232,7 +239,10 @@ impl LocalGateway {
     }
 }
 
-fn profile_key(context: &ResolvedRequest, scope: &AnalysisScope) -> Result<String, DispatchError> {
+pub(super) fn profile_key(
+    context: &ResolvedRequest,
+    scope: &AnalysisScope,
+) -> Result<String, DispatchError> {
     let registered = context.registered()?;
     let profile_scope = AnalysisScope::new(scope.dataset.clone(), scope.revision.clone());
     analysis::profile_key(

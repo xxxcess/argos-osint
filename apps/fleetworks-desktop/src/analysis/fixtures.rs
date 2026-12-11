@@ -1,7 +1,9 @@
 //! Bounded synthetic replies for the production native views and input tests.
 
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
@@ -10,6 +12,7 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProduct;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
+use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::GraphEdge;
@@ -24,11 +27,15 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
+use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::resource_admission::JobResources;
 use fleetworks_contracts::resource_admission::ResourceVector;
 use fleetworks_contracts::resource_admission::ResourceWait;
 
+use crate::analysis::exploration::Exploration;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
 use crate::analysis::ProductView;
@@ -165,6 +172,73 @@ fn delivery_fixture() -> DatasetRef {
         ],
         48_000,
     )
+}
+
+fn text_review_findings() -> Vec<Finding> {
+    let mut structured = finding(Lens::Resolve);
+    structured.lens = Some(Lens::EntityLinkReview);
+    structured.stage = Stage::Analyze;
+    let mut clues = Finding::new(
+        "Similar text for review".to_owned(),
+        "Compared 10 distinct snippets in incident_note across the 36-row analysis window."
+            .to_owned(),
+        "Text token Jaccard v1".to_owned(),
+        Verification::Inferred,
+    )
+    .with_stage(Stage::Publish);
+    clues.lens = Some(Lens::EntityLinkReview);
+    clues.evidence = ["csv-7", "csv-9", "csv-12", "csv-16"]
+        .map(str::to_owned)
+        .to_vec();
+    clues
+        .limitations
+        .push("Open both source rows to check IDs, amounts, dates and context.".to_owned());
+    let pairs = [(&clues.evidence[0..2], 0.82), (&clues.evidence[2..4], 0.64)];
+    let marks = pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (rows, score))| {
+            let mut mark = ChartMark::numeric(format!("Pair {}", index + 1), *score)?;
+            mark.table_row = Some(index);
+            mark.evidence = rows.to_vec();
+            Some(mark)
+        })
+        .collect();
+    clues.chart = Some(ChartData::new(ChartKind::Dots, "Word overlap", marks));
+    clues.data = Some(table(
+        &["First row", "Second row", "Word overlap"],
+        &[&["csv-7", "csv-9", "0.82"], &["csv-12", "csv-16", "0.64"]],
+    ));
+    vec![structured, clues]
+}
+
+fn spectrum_projection_findings() -> Vec<Finding> {
+    let mut summary = Finding::new(
+        "Numeric summary".to_owned(),
+        "Counts and means use every numeric cell in the selected fields.".to_owned(),
+        "Full-source finite numeric reductions v1".to_owned(),
+        Verification::Observed,
+    );
+    summary.data = Some(table(
+        &["Field", "Numeric rows", "Mean"],
+        &[
+            &["intake_minutes", "5000", "12.6"],
+            &["transit_minutes", "4950", "50.3"],
+        ],
+    ));
+    let mut projection = Finding::new(
+        "First principal component".to_owned(),
+        "Two measures share 95.1% of standardized variance across 4,950 complete rows out of 5,000 scanned.".to_owned(),
+        "Bounded complete-case correlation PCA v2".to_owned(),
+        Verification::Estimated,
+    );
+    projection.denominator = Some(4_950);
+    projection.evidence = ["csv-7", "csv-9"].map(str::to_owned).to_vec();
+    projection.data = Some(table(
+        &["Input field", "Axis weight"],
+        &[&["intake_minutes", "0.707"], &["transit_minutes", "0.707"]],
+    ));
+    vec![summary, projection]
 }
 
 fn profile_fixture(source: &DatasetRef, running: bool) -> DatasetProfile {
@@ -389,11 +463,117 @@ fn change_finding() -> Finding {
 }
 
 impl State {
+    fn seed_exploration_fixture(&mut self, scene: &str) -> bool {
+        let through = match scene {
+            "entry" | "ready" | "initialize" => Stage::Ingest,
+            "explore" | "reconnecting" => Stage::Analyze,
+            "verify" => Stage::Verify,
+            "publish" | "no-finding" => Stage::Publish,
+            _ => return false,
+        };
+        let capabilities = self
+            .connection
+            .capabilities
+            .get_or_insert_with(Default::default);
+        for feature in [
+            ANALYSIS_EXPLORATION_FEATURE,
+            ANALYSIS_EXPLORATION_NEXT_FEATURE,
+        ] {
+            if !capabilities.features.iter().any(|known| known == feature) {
+                capabilities.features.push(feature.to_owned());
+            }
+        }
+        if !capabilities
+            .permissions
+            .contains(&Permission::ReadWorkstationActivity)
+        {
+            capabilities
+                .permissions
+                .push(Permission::ReadWorkstationActivity);
+        }
+
+        let source = delivery_fixture();
+        let profile = profile_fixture(&source, false);
+        let scope = AnalysisScope::new(source.key.clone(), source.revision.clone());
+        self.page = Page::Brain;
+        self.analysis.data = Some(DataPage::Profile);
+        self.analysis.datasets = Load::Ready(vec![source.clone()]);
+        self.analysis.use_profile(source.clone());
+        self.analysis.workspace = Load::Ready(profile.clone());
+        // Capture the expanded list in this scene. The profile scene starts collapsed.
+        self.analysis.other_products_expanded = scene == "entry";
+        let mut exploration = Exploration::new(scope.clone(), source.title.clone());
+        exploration.checked = true;
+        exploration.open = scene != "entry";
+
+        if !matches!(scene, "entry" | "ready") {
+            let mut run = AnalysisRun::new(
+                "fixture-exploration".to_owned(),
+                scope,
+                Lens::Pulse,
+                RunMode::Continue,
+            );
+            run.status = if through == Stage::Publish {
+                RunStatus::Completed
+            } else {
+                RunStatus::Running
+            };
+            for stage in Stage::ALL {
+                let status = if stage < through || run.status == RunStatus::Completed {
+                    StageStatus::Complete
+                } else if stage == through {
+                    StageStatus::Running
+                } else {
+                    StageStatus::Pending
+                };
+                let mut receipt = StageReceipt::new(stage, status);
+                if scene == "no-finding" && stage == Stage::Publish {
+                    receipt.status = StageStatus::Skipped;
+                    receipt.detail = Some("No finding met the support requirements.".to_owned());
+                }
+                if status == StageStatus::Complete {
+                    receipt.rows_read = profile.rows_profiled;
+                    receipt.rows_total = Some(profile.rows_profiled);
+                }
+                run.receipts.push(receipt);
+            }
+            if through >= Stage::Verify && scene != "no-finding" {
+                run.findings.push(delivery_finding());
+            }
+            let context = ExplorationContext::new(
+                source.title,
+                profile.job_id,
+                profile.columns,
+                profile.rows_profiled,
+                vec![Lens::Pulse, Lens::Spectrum],
+                "Dated delivery events support a comparison across weeks.".to_owned(),
+            );
+            let mut snapshot = AnalysisExploration::new(run, context);
+            if scene == "publish" {
+                snapshot.publication = Some(PublishedProduct::new(
+                    Lens::Pulse,
+                    snapshot.run.job_id.clone(),
+                ));
+            }
+            exploration.snapshot = Some(Box::new(snapshot));
+            if scene == "reconnecting" {
+                exploration.read_error = Some("The companion is unavailable.".to_owned());
+            }
+        }
+        self.analysis.exploration = Some(exploration);
+        true
+    }
+
     /// Install one synthetic analysis reply in the normal App, Data or Job view.
     pub fn seed_analysis_fixture(&mut self, scene: &str) -> bool {
         if !self.fixture {
             return false;
         }
+        let (scene, reviewed_finding) = match scene {
+            "product-text-review-selected" => ("product-text-review", Some(1)),
+            "product-spectrum-projection-selected" => ("product-spectrum-projection", Some(1)),
+            _ => (scene, None),
+        };
         self.backend_kind = fleetworks_workstation::native::BackendKind::Local;
         let capabilities = self
             .connection
@@ -418,6 +598,10 @@ impl State {
             if !capabilities.permissions.contains(&permission) {
                 capabilities.permissions.push(permission);
             }
+        }
+
+        if let Some(exploration_scene) = scene.strip_prefix("exploration-") {
+            return self.seed_exploration_fixture(exploration_scene);
         }
 
         let csv = dataset(
@@ -497,6 +681,13 @@ impl State {
                 self.analysis.csv.headers = Load::Ready(source.fields);
                 return true;
             }
+            "actors-profile" => {
+                self.page = Page::Brain;
+                self.analysis.data = Some(DataPage::Profile);
+                self.analysis.use_profile(actors.clone());
+                self.analysis.workspace = Load::Ready(profile_fixture(&actors, false));
+                return true;
+            }
             "profiling" | "profile" | "profile-model" | "build-confirmation" | "build-edited"
             | "build-invalid" | "build-submitting" | "build-waiting" | "build-running"
             | "build-failed" | "build-ready" => {
@@ -528,12 +719,16 @@ impl State {
                 | "product-evidence"
                 | "product-graph"
                 | "product-change"
+                | "product-text-review"
+                | "product-spectrum-projection"
         );
         let lens = match scene {
             "sentinel" => Lens::Sentinel,
             "resolve" => Lens::Resolve,
             "nexus" | "product-graph" => Lens::Nexus,
             "product-change" => Lens::ChangeInvestigation,
+            "product-text-review" => Lens::EntityLinkReview,
+            "product-spectrum-projection" => Lens::Spectrum,
             "ensemble" => Lens::Ensemble,
             "pulse" | "stage-blocked" | "published" | "published-option" | "product-modal"
             | "product-evidence" => Lens::Pulse,
@@ -548,7 +743,32 @@ impl State {
             | "assistant-off" => Lens::Spectrum,
             _ => return false,
         };
-        let source = if blocked {
+        let source = if scene == "product-text-review" {
+            dataset(
+                DatasetKey::Csv {
+                    id: "dock-incidents-fixture".to_owned(),
+                },
+                "dock_incidents.csv",
+                "dock-incidents-20261114",
+                &["incident_id", "location", "incident_note"],
+                36,
+            )
+        } else if scene == "product-spectrum-projection" {
+            dataset(
+                DatasetKey::Csv {
+                    id: "transit-fixture".to_owned(),
+                },
+                "transit_times.csv",
+                "transit-20261114",
+                &[
+                    "shipment_id",
+                    "pickup_date",
+                    "intake_minutes",
+                    "transit_minutes",
+                ],
+                5_000,
+            )
+        } else if blocked {
             actors
         } else if published && scene != "product-graph" {
             delivery_fixture()
@@ -558,7 +778,9 @@ impl State {
         self.analysis.use_profile(source.clone());
         self.analysis.workspace = Load::Ready(profile_fixture(&source, false));
         if let Some(scope) = &mut self.analysis.scope {
-            if published && scene != "product-graph" {
+            if matches!(scene, "product-text-review" | "product-spectrum-projection") {
+                scope.fields.clone_from(&source.fields);
+            } else if published && scene != "product-graph" {
                 scope.group_field = Some(
                     if lens == Lens::ChangeInvestigation {
                         "carrier"
@@ -630,11 +852,13 @@ impl State {
             run.receipts.push(receipt);
         }
         if published {
-            run.findings = vec![match scene {
-                "product-graph" => finding(lens),
-                "product-change" => change_finding(),
-                _ => delivery_finding(),
-            }];
+            run.findings = match scene {
+                "product-graph" => vec![finding(lens)],
+                "product-change" => vec![change_finding()],
+                "product-text-review" => text_review_findings(),
+                "product-spectrum-projection" => spectrum_projection_findings(),
+                _ => vec![delivery_finding()],
+            };
             if let Load::Ready(profile) = &mut self.analysis.workspace {
                 profile
                     .published
@@ -723,8 +947,13 @@ impl State {
                 };
                 self.fixture_workstation_active_jobs(vec![job]);
             }
-            "published-option" | "product-modal" | "product-evidence" | "product-graph"
-            | "product-change" => {
+            "published-option"
+            | "product-modal"
+            | "product-evidence"
+            | "product-graph"
+            | "product-change"
+            | "product-text-review"
+            | "product-spectrum-projection" => {
                 self.page = Page::Brain;
                 self.analysis.data = Some(DataPage::Profile);
                 if scene != "published-option" {
@@ -744,7 +973,7 @@ impl State {
                         } else {
                             ProductView::Overview
                         },
-                        finding: evidence.then_some(0),
+                        finding: evidence.then_some(0).or(reviewed_finding),
                         mark: evidence.then_some(1),
                     });
                 }

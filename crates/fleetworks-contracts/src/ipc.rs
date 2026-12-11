@@ -3301,6 +3301,7 @@ mod tests {
                 name: Some("Game".into()),
                 p1: vec![RosterEntry::new(UnitKind::Knight, false)],
                 p2: vec![RosterEntry::new(UnitKind::Banner, true)],
+                simulation: None,
             }),
             IpcOperation::BbkSessionsList(SessionsQuery {
                 cursor: Some("k".into()),
@@ -3309,10 +3310,12 @@ mod tests {
             IpcOperation::BbkSessionView(SessionQuery {
                 session: "S1".into(),
                 perspective: Team::P2,
+                public_view: false,
             }),
             IpcOperation::BbkHistory(HistoryQuery {
                 session: "S1".into(),
                 perspective: Team::P1,
+                public_view: true,
                 after_turn: Some(3),
                 limit: None,
             }),

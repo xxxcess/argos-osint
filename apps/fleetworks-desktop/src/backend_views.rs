@@ -1,5 +1,7 @@
 //! Allowlisted backend operation cards and workstation-scoped activity.
 
+use chrono::DateTime;
+use chrono::Local;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::readiness::DatasetKind;
 use fleetworks_contracts::readiness::MaintenanceOperation;
@@ -24,6 +26,7 @@ use crate::app::Page;
 use crate::app::SeedStage;
 use crate::app::State;
 use crate::backend::ModelDefaults;
+use crate::backend::ReadRequest;
 use crate::backend::ToolCredentialMetadata;
 use crate::backend::ToolDefinition;
 use crate::configuration::ConfigurationAction;
@@ -74,6 +77,71 @@ fn load_view<T>(
         Load::Failed(error) => Some(line(error.clone(), kit).role("alert")),
         Load::Idle | Load::Ready(_) => None,
     }
+}
+
+fn catalog_read_error<T>(
+    state: &State,
+    load: &Load<T>,
+    request: ReadRequest,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    let kind = request.kind();
+    let (title, detail) = match load {
+        Load::Failed(error) => ("Could not load data", error.clone()),
+        Load::Ready(_) => (
+            "Showing last loaded results",
+            format!("Refresh failed. {}", state.backend.refresh_error(kind)?),
+        ),
+        _ => return None,
+    };
+    let retry = ActionButton::new("Retry")
+        .key("catalog-retry")
+        .finish(MetalFinish::Gunmetal)
+        .busy(state.backend.in_flight(kind))
+        .disabled(!state.permission(Permission::ReadBackend))
+        .on_press(move |state: &mut State| {
+            if !state.backend.in_flight(kind) {
+                state.backend_read(request.clone());
+            }
+        })
+        .build(
+            kit,
+            preferences,
+            (!preferences.matte()).then_some(&state.pointer_offset),
+        );
+    Some(
+        rune::col()
+            .key("catalog-read-recovery")
+            .w_full()
+            .gap(8.0)
+            .child(
+                ui_components::async_status_strip(
+                    "catalog-read-error",
+                    title,
+                    detail,
+                    false,
+                    StatusTone::Warn,
+                    preferences,
+                    kit,
+                )
+                .role("alert"),
+            )
+            .child(rune::row().child(retry)),
+    )
+}
+
+fn catalog_load_view<T>(
+    state: &State,
+    load: &Load<T>,
+    request: ReadRequest,
+    empty: &str,
+    placeholder: impl FnOnce() -> El,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    catalog_read_error(state, load, request, preferences, kit)
+        .or_else(|| load_view(load, empty, placeholder, kit))
 }
 
 fn receipt_placeholder(key: &str, label: &str, preferences: ViewPreferences) -> El {
@@ -225,8 +293,10 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .build(kit)
         .key("tool-search");
     let mut landing = search_landing(search, "tool-search-bar");
-    if let Some(message) = load_view(
+    if let Some(message) = catalog_load_view(
+        state,
         &state.backend.tools,
+        ReadRequest::Tools,
         "Tool availability has not been observed.",
         || {
             ui_components::skeleton_catalog_avatars(
@@ -236,6 +306,7 @@ fn tools(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 preferences,
             )
         },
+        preferences,
         kit,
     ) {
         landing = landing.child(message);
@@ -337,20 +408,23 @@ fn vault(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut Ve
         .build(kit)
         .key("vault-search");
     let mut landing = search_landing(search, "vault-search-bar");
-    if let Some(message) = load_view(
-        &state.backend.profile,
-        "Credential availability has not been observed.",
-        || {
-            ui_components::skeleton_catalog_avatars(
-                "tool-credentials-loading",
-                "Loading provider credentials",
-                VAULT_TILE_WIDTH,
-                preferences,
-            )
-        },
-        kit,
-    ) {
-        landing = landing.child(message);
+    if !state.tool_key_dialog {
+        landing = landing.children(catalog_load_view(
+            state,
+            &state.backend.profile,
+            ReadRequest::Profile,
+            "Credential availability has not been observed.",
+            || {
+                ui_components::skeleton_catalog_avatars(
+                    "tool-credentials-loading",
+                    "Loading provider credentials",
+                    VAULT_TILE_WIDTH,
+                    preferences,
+                )
+            },
+            preferences,
+            kit,
+        ));
     }
     if let Load::Ready(profile) = &state.backend.profile {
         let query = state.vault_search.text.trim().to_lowercase();
@@ -445,6 +519,13 @@ fn tool_key_dialog(state: &State, preferences: ViewPreferences, kit: &Kit, layer
             })
             .padding(16.0)
             .gap(12.0)
+            .children(catalog_read_error(
+                state,
+                &state.backend.profile,
+                ReadRequest::Profile,
+                preferences,
+                kit,
+            ))
             .child(tool_key_editor(state, preferences, kit))
             .child(configuration_status(
                 state,
@@ -518,7 +599,10 @@ fn tool_key_editor(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                     .icon(&icons::SHIELD_CHECK)
                     .finish(MetalFinish::GoldCta)
                     .busy(matches!(state.configuration.result, Load::Loading))
-                    .disabled(!state.permission(Permission::ManageConfiguration))
+                    .disabled(
+                        !state.permission(Permission::ManageConfiguration)
+                            || !matches!(state.backend.profile, Load::Ready(_)),
+                    )
                     .on_press(|state: &mut State| state.preview_tool_credentials())
                     .build(kit, preferences, pointer_ref),
             )
@@ -606,8 +690,10 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
         )
     };
     let mut body = rune::col().gap(12.0).child(header);
-    if let Some(message) = load_view(
+    if let Some(message) = catalog_load_view(
+        state,
         &state.backend.models,
+        ReadRequest::Models,
         "Role assignments have not been observed.",
         || {
             ui_components::skeleton_catalog_avatars(
@@ -617,6 +703,7 @@ fn models(state: &State, preferences: ViewPreferences, kit: &Kit, layers: &mut V
                 preferences,
             )
         },
+        preferences,
         kit,
     ) {
         body = body.child(message);
@@ -942,12 +1029,26 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         None,
         kit,
     ));
-    if state.registration.context.is_none() {
+    let Some(context) = &state.registration.context else {
         return scroll(
             body.child(ui_components::async_status_strip(
                 "jobs-unregistered",
                 "Workstation registration required",
                 "Workstation registration is required to read activity. No global jobs or logs are displayed.",
+                false,
+                StatusTone::Warn,
+                preferences,
+                kit,
+            )),
+            "jobs-body",
+        );
+    };
+    if !state.permission(Permission::ReadWorkstationActivity) {
+        return scroll(
+            body.child(ui_components::async_status_strip(
+                "jobs-permission-required",
+                "Activity access required",
+                "Ask your operator for permission to view this workstation’s activity.",
                 false,
                 StatusTone::Warn,
                 preferences,
@@ -973,7 +1074,7 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     ) {
         body = body.child(message);
     }
-    if state.scoped_jobs.can_restart() && state.permission(Permission::ReadWorkstationActivity) {
+    if state.scoped_jobs.can_restart() {
         body = body.child(
             ActionButton::new("Reload Jobs")
                 .key("jobs-restart")
@@ -983,6 +1084,36 @@ fn jobs_list(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     if state.scoped_jobs.can_restart() {
                         state.request_jobs(crate::jobs_query::JobsEvent::Apply);
                     }
+                })
+                .build(kit, preferences, pointer_ref),
+        );
+    }
+    if state.scoped_jobs.can_retry_head() {
+        body = body.child(
+            ActionButton::new("Retry")
+                .key("jobs-head-retry")
+                .icon(&icons::REFRESH)
+                .finish(MetalFinish::ObsidianPill)
+                .disabled(state.scoped_jobs.busy())
+                .on_press(|state: &mut State| {
+                    if state.scoped_jobs.can_retry_head() && !state.scoped_jobs.busy() {
+                        state.request_jobs(crate::jobs_query::JobsEvent::Poll);
+                    }
+                })
+                .build(kit, preferences, pointer_ref),
+        );
+    }
+    if state
+        .scoped_jobs
+        .access_rejected(context, state.connection.epoch, state.origin_revision())
+    {
+        body = body.child(
+            ActionButton::new("Open Workstation")
+                .key("jobs-access-workstation")
+                .finish(MetalFinish::ObsidianPill)
+                .on_press_tx(|state: &mut State, tx| {
+                    state.navigate_destination(Page::Workstation, tx);
+                    tx.focus("nav-workstation", tx.focus_visible());
                 })
                 .build(kit, preferences, pointer_ref),
         );
@@ -1039,6 +1170,13 @@ fn activity_job_key(id: &str) -> String {
     format!("activity-job-{id}")
 }
 
+fn job_timestamp(label: &str, value: &str) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(value)
+        .ok()?
+        .with_timezone(&Local);
+    Some(format!("{label} {}", at.format("%b %-d, %Y · %-I:%M %p")))
+}
+
 fn job_row(
     state: &State,
     job: &crate::backend::ActivityJob,
@@ -1059,6 +1197,19 @@ fn job_row(
         ""
     };
     let metadata = format!("{} · {}{visibility}", job.app, truncate_id(&job.id, 24));
+    let private = job.private_details_available && !job.status_only;
+    let phase = job.visible_phase().trim();
+    let timeline = if private {
+        let at = job_timestamp("Finished", &job.finished_at)
+            .or_else(|| job_timestamp("Active since", &job.active_since));
+        match (phase.is_empty() || phase.eq_ignore_ascii_case(activity), at) {
+            (true, at) => at,
+            (false, Some(at)) => Some(format!("{phase} · {at}")),
+            (false, None) => Some(phase.to_owned()),
+        }
+    } else {
+        None
+    };
     let tile_content = rune::row()
         .w_full()
         .padding(7.0)
@@ -1076,9 +1227,8 @@ fn job_row(
                         .color(theme::hex(theme::TEXT_PRIMARY))
                         .wrap(),
                 )
-                .child(
-                    quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)),
-                ),
+                .child(quiet(&metadata, kit).label(format!("{} · {}{visibility}", job.app, job.id)))
+                .children(timeline.map(|timeline| quiet(timeline, kit))),
         )
         .child(ui_components::status_pill(activity, None, tone, kit))
         .child(
@@ -1384,6 +1534,87 @@ fn job_resources_panel(detail: &crate::backend::JobDetail, kit: &Kit) -> Option<
     )))
 }
 
+fn run_monitor(
+    state: &State,
+    detail: &crate::backend::JobDetail,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let job = &detail.job;
+    let times = [
+        job_timestamp("Active since", &job.active_since),
+        job_timestamp("Finished", &job.finished_at),
+    ];
+    let stages = detail
+        .stages
+        .iter()
+        .filter(|stage| !stage.operation.is_empty());
+    let can_read = state.permission(Permission::ReadWorkstationActivity);
+    let latest_attempt = state
+        .scoped_logs
+        .rows
+        .iter()
+        .find(|row| can_read && row.job_id == job.id && !row.attempt_id.is_empty());
+    let logs = can_read.then(|| {
+        ActionButton::new("Jump to logs")
+            .key("run-monitor-logs")
+            .finish(MetalFinish::Gunmetal)
+            .on_press_tx(|_: &mut State, tx| {
+                tx.scroll_into_view(crate::logs::SECTION_KEY);
+                tx.focus(crate::logs::SECTION_KEY, tx.focus_visible());
+            })
+            .build(
+                kit,
+                preferences,
+                (!preferences.matte()).then_some(&state.pointer_offset),
+            )
+    });
+    rune::col()
+        .key("run-monitor")
+        .w_full()
+        .gap(6.0)
+        .child(
+            rune::row()
+                .flex_wrap()
+                .center_y()
+                .gap(8.0)
+                .child(heading("Run monitor", kit).role("heading").grow(1.0))
+                .children(logs),
+        )
+        .children(times.into_iter().flatten().map(|at| quiet(at, kit)))
+        .children(latest_attempt.map(|row| {
+            quiet(
+                format!(
+                    "Latest logged attempt · {}",
+                    truncate_id(&row.attempt_id, 40)
+                ),
+                kit,
+            )
+            .label(format!("Latest logged attempt · {}", row.attempt_id))
+        }))
+        .children(stages.map(|stage| {
+            let name = fleetworks_contracts::job_display_name(&stage.operation, "");
+            let status = if stage.state.is_empty() {
+                "Unavailable"
+            } else {
+                job_state_label(&stage.state)
+            };
+            let tone = if stage.state == "completed" {
+                StatusTone::Ok
+            } else {
+                state_tone(&stage.state)
+            };
+            rune::row()
+                .key(format!("run-monitor-stage-{}", stage.operation))
+                .w_full()
+                .flex_wrap()
+                .center_y()
+                .gap(6.0)
+                .child(quiet(name, kit).grow(1.0))
+                .child(ui_components::status_pill(status, None, tone, kit))
+        }))
+}
+
 fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let back = ActionButton::new("Back to jobs")
@@ -1404,7 +1635,11 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
             }
         })
         .build(kit, preferences, pointer_ref);
-    let mut actions = rune::row().key("job-logs-actions").gap(8.0).center_y();
+    let mut actions = rune::row()
+        .key("job-logs-actions")
+        .flex_wrap()
+        .gap(8.0)
+        .center_y();
     let mut action_feedback = Vec::new();
     let mut detail_col = rune::col().gap(12.0);
     if let Some(message) = load_view(
@@ -1485,12 +1720,26 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 kit,
             ));
         } else {
-            details = details.children(job_resources_panel(detail, kit));
+            details = details
+                .child(run_monitor(state, detail, preferences, kit))
+                .children(job_resources_panel(detail, kit));
             if !error_summary.is_empty() {
                 details = details.child(line(error_summary, kit).role("alert"));
             }
             if state.analysis_supported() && detail.job.operation == crate::analysis::JOB_OPERATION
             {
+                if state.can_return_to_analysis_runbook(&detail.job.id) {
+                    let id = detail.job.id.clone();
+                    actions = actions.child(
+                        ActionButton::new("Return to runbook")
+                            .key("analysis-job-return-runbook")
+                            .icon(&icons::OBSERVE)
+                            .on_press_tx(move |state: &mut State, tx| {
+                                state.return_to_analysis_runbook(&id, tx)
+                            })
+                            .build(kit, preferences, pointer_ref),
+                    );
+                }
                 let id = detail.job.id.clone();
                 let completed = matches!(detail.job.state.as_str(), "completed" | "succeeded");
                 actions = actions.child(
@@ -1707,6 +1956,9 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                     .child(
                         heading("Operational logs", kit)
                             .key(crate::logs::SECTION_KEY)
+                            .role("heading")
+                            .focusable(true)
+                            .focus_ring(2.0, 2.0, kit.c.border_focus)
                             .grow(1.0),
                     )
                     .child(ui_components::status_pill(
@@ -3095,6 +3347,7 @@ mod workflow_tests {
     use crate::app::State;
     use crate::backend::AccountMetadata;
     use crate::backend::ProfileSnapshot;
+    use crate::backend::ReadKind;
     use crate::backend::ToolCatalog;
     use crate::backend::ToolCredentialMetadata;
     use crate::backend::ToolDefinition;
@@ -3189,6 +3442,95 @@ mod workflow_tests {
     }
 
     #[test]
+    fn catalog_errors_keep_loaded_results_and_retry_only_the_failed_read() {
+        for (page, kind, item) in [
+            (Page::Tools, ReadKind::Tools, "tool-fixture"),
+            (Page::Vault, ReadKind::Profile, "tool-key-open-newsdata"),
+            (
+                Page::Models,
+                ReadKind::Models,
+                "model-role-edit-brain_summary",
+            ),
+        ] {
+            let mut state = if page == Page::Models {
+                model_assignment_fixture()
+            } else {
+                tool_vault_fixture(page)
+            };
+            state.backend.revisions.insert(kind, 1);
+            state.complete_backend_read(kind, 1, Err("Synthetic refresh failure".into()));
+            let mut runtime = render(state, (640.0, 480.0));
+            assert!(runtime.find(item).is_some(), "{page:?} keeps its catalog");
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Showing last loaded results"), "{page:?}");
+            assert!(tree.contains("Synthetic refresh failure"), "{page:?}");
+            runtime.state.intents.clear();
+            click(&mut runtime, "catalog-retry");
+            assert_eq!(runtime.state.intents, [Intent::BackendRead { kind }]);
+
+            runtime.update(|state, _| {
+                state
+                    .backend
+                    .failed(kind, "Synthetic first-read failure".into());
+                state.intents.clear();
+            });
+            runtime.frame(2.0 / 60.0);
+            let tree = runtime.accessibility_json().to_string();
+            assert!(runtime.find(item).is_none(), "{page:?}");
+            assert!(tree.contains("Could not load data"), "{page:?}");
+            assert!(tree.contains("Synthetic first-read failure"), "{page:?}");
+            click(&mut runtime, "catalog-retry");
+            assert_eq!(runtime.state.intents, [Intent::BackendRead { kind }]);
+        }
+    }
+
+    #[test]
+    fn run_monitor_shows_recorded_progress_only_for_private_job_details() {
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.page = Page::Jobs;
+            state.backend.selected_job = Some("fixture-monitor-job".into());
+            state.backend.detail = Load::Ready(
+                serde_json::from_value(serde_json::json!({
+                    "job": {
+                        "id": "fixture-monitor-job",
+                        "app": "intel",
+                        "title": "Synthetic brief",
+                        "operation": "focus_brief",
+                        "state": "running",
+                        "phase": "Preparing claims",
+                        "active_since": "2026-11-12T12:00:00Z",
+                        "error_summary": "",
+                        "private_details_available": true,
+                        "activity_actions_available": false,
+                        "status_only": false
+                    },
+                    "stages": [{ "operation": "claims", "state": "running" }],
+                    "private_details_available": true,
+                    "activity_actions_available": false
+                }))
+                .expect("synthetic job detail"),
+            );
+            let mut runtime = render(state, size);
+            assert!(runtime.find("run-monitor-stage-claims").is_some());
+            assert!(runtime.find("run-monitor-logs").is_some());
+            let tree = runtime.accessibility_json().to_string();
+            assert!(tree.contains("Active since"));
+            assert!(!tree.contains("Finished"));
+
+            runtime.update(|state, _| {
+                let Load::Ready(detail) = &mut state.backend.detail else {
+                    panic!("fixture detail should remain loaded");
+                };
+                detail.job.status_only = true;
+            });
+            runtime.frame(2.0 / 60.0);
+            assert!(runtime.find("run-monitor-stage-claims").is_none());
+            assert!(runtime.find("run-monitor-logs").is_none());
+        }
+    }
+
+    #[test]
     fn tool_box_filters_avatars_with_full_names_and_bounded_previews() {
         for size in [(640.0, 480.0), (1440.0, 860.0)] {
             let mut runtime = render(tool_vault_fixture(Page::Tools), size);
@@ -3261,6 +3603,38 @@ mod workflow_tests {
         click(&mut runtime, "tool-key-open-newsdata");
         assert!(!runtime.state.tool_key_dialog);
         assert!(runtime.state.configuration.tool_provider.text.is_empty());
+    }
+
+    #[test]
+    fn vault_retry_preserves_the_open_masked_key_draft() {
+        const DRAFT: &str = "synthetic-primary-rotation";
+        let mut runtime = render(tool_vault_fixture(Page::Vault), (640.0, 480.0));
+        click(&mut runtime, "tool-key-open-newsdata");
+        click(&mut runtime, "tool-key-primary/value/input");
+        runtime.paste(DRAFT);
+        runtime.frame(1.0 / 60.0);
+        runtime.update(|state, _| {
+            state.backend.revisions.insert(ReadKind::Profile, 1);
+            state.complete_backend_read(
+                ReadKind::Profile,
+                1,
+                Err("Synthetic refresh failure".into()),
+            );
+            state.intents.clear();
+        });
+        runtime.frame(2.0 / 60.0);
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Showing last loaded results"));
+        assert!(!tree.contains(DRAFT));
+        click(&mut runtime, "catalog-retry");
+        assert!(runtime.state.tool_key_dialog);
+        assert_eq!(runtime.state.configuration.tool_primary.text, DRAFT);
+        assert_eq!(
+            runtime.state.intents,
+            [Intent::BackendRead {
+                kind: ReadKind::Profile,
+            }]
+        );
     }
 
     #[test]

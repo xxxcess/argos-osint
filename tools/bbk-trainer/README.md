@@ -1,6 +1,58 @@
-# BBK policy trainer
+# BBK calibration and simulation
 
-The offline trainer builds the same BBK engine, feature encoder and inference code used by the Embedded companion. The runtime policy is a 256×128×64×1 FP32 network with 41,217 parameters. The exported file includes the ruleset and schema versions and an integrity digest.
+`bbk-trainer` builds the pure BBK engine and deterministic planner used by the Embedded companion. It produces seeded games and unit-local transition data for the graph-policy work.
+
+## Simulate version 4
+
+```sh
+python3 scripts/agent_cargo.py build --locked --release -p bbk-trainer
+bbk=target/agents/release/bbk-trainer
+out=.agent-scratch/bbk
+"$bbk" simulate --games 24 --seed 0 --transitions "$out/transitions.jsonl"
+"$bbk" simulate --games 24 --seed 0 --split held-out
+"$bbk" profile-encoder
+```
+
+The default 24 games cover Classic and Control at each of the twelve starting clock phases. The simulator varies rosters, rotates unit order, and streams optional JSONL to a file. Each record contains the actor’s current and next observations, the bounded primitive candidates, selected index, closed-turn flag and terminal outcome or truncation. The report groups outcomes, decisions and objective scores by mode. The held-out split reserves separate roster pairings and seed space.
+
+The encoder profile uses a synthetic graph. It measures CPU message passing independently of learned policy quality. A transfer experiment needs trained BBK and analysis heads, matched budgets and held-out task results.
+
+## Compare neural policies in BBK
+
+The [neural comparison workflow](../../.github/workflows/bbk-neural.yml) fits `cnn-gnn-gru-tcn` on planner games, then fine-tunes it using wins and losses from sampled games against the planner. Both checkpoints play Classic and Control against the planner from the same held-out starts, once per seat. The policy fuses recurrent memory and a causal window of recent observations with the shared spatial and graph architecture. The runner and its CPU PyTorch dependency are scoped to the offline trainer.
+
+Use the already built release simulator and a Python environment with CPU PyTorch to reproduce one variant:
+
+```sh
+mkdir -p "$out"
+worker=tools/bbk-trainer/neural/runner.py
+variant=cnn-gnn-gru-tcn
+"$bbk" neural-training --games 96 --seed 42 > "$out/neural-training.jsonl"
+python3 "$worker" train --data "$out/neural-training.jsonl" --variant "$variant" \
+  --checkpoint "$out/imitated.pt" --seed 42 --epochs 8
+python3 tools/bbk-trainer/neural/outcome_train.py --trainer "$bbk" \
+  --checkpoint "$out/imitated.pt" --output "$out/outcome-tuned.pt" \
+  --rounds 4 --pairs 48 --seed 17319
+for checkpoint in imitated outcome-tuned; do
+  "$bbk" benchmark-neural --pairs 96 --seed 79013 --variant "$variant" \
+    --python python3 --worker "$worker" --checkpoint "$out/$checkpoint.pt"
+done
+```
+
+Each model ranks the same engine-generated shortlist from the active unit's observation and route features. Outcome training uses sampled actions on the training split and clips updates with PPO. The comparison counts wins, draws, and turn limits on held-out games. It reports round-trip latency for observation encoding, process transport, and policy inference. See `comparison.json` in the run artifact for aggregate results and the per-checkpoint match JSON files for individual games.
+
+## Test transfer to dataset lens selection
+
+Generate the benchmark cases with the application's deterministic lens and verification code:
+
+```sh
+"$bbk" dataset-fixtures > "$out/dataset-fixtures.jsonl"
+python3 tools/bbk-trainer/neural/dataset_benchmark.py \
+  --fixtures "$out/dataset-fixtures.jsonl" --checkpoint "$out/outcome-tuned.pt" \
+  --output "$out/dataset-transfer.json"
+```
+
+The benchmark covers Change Investigation, Entity Link Review, Model Readiness, and cases where the first action should be to abstain. The BBK-initialized and random-initialized policies fit separate dataset adapters and lens scorers on the same training cases. The BBK model supplies the graph and temporal weights. The tabular input adapter activates those branches with schema relationships and ordered aggregates. The report scores first-lens choices against independent fixture expectations and production verification receipts.
 
 ## Reproduce calibration
 
@@ -39,43 +91,57 @@ In canonical V3 3v3 matches, combined-arms Knight–Bomber–Banner won 246 of 4
 
 The unequal diagnostic added 1,728 matches per ruleset over 108 smaller-versus-larger roster pairings. The smaller side won 425 V2 games and 498 V3 games. V2 and V3 recorded five and three stalls, with median lengths of 26 and 19 unit turns. V3 had 74 deaths that rewarded multiple fields.
 
-## Train and evaluate
-
-Complete the three balance suites before generating more than 1,000 games. Each episode records both players' decisions, teacher scores, ranks and the engine outcome. The training split includes explicit Knight entry, Bomber standoff, allied death, enemy scaling, overlapping fields, relocation and acquired-ghost situations. Held-out data reserves both seeds and roster pairings. Each game runs separately, and training reads candidate groups in bounded batches.
-
-```sh
-"$bbk" generate --games 10000 --rollouts 32 \
-  --balance-report "$out/balance.json" \
-  --balance-report "$out/balance-varied.json" \
-  --balance-report "$out/balance-unequal.json" \
-  --output "$out/train.bbkdata"
-"$bbk" generate --split held-out --games 100 --rollouts 32 \
-  --output "$out/held-out.bbkdata"
-"$bbk" train --dataset "$out/train.bbkdata" --validation "$out/held-out.bbkdata" \
-  --epochs 3 --output "$out/candidate-policy.bbk"
-"$bbk" evaluate --model "$out/candidate-policy.bbk" --seeds 10 \
-  --output "$out/qualification.json"
-"$bbk" balance --model "$out/candidate-policy.bbk" --suite calibration --seeds 10 \
-  --output "$out/post-training-balance.json"
-```
-
-Use `--jobs` to set the simulator's worker limit. Each worker holds one game and its bounded search tree. Generation and training use a local binary dataset. Size grows with decisions and candidate rows, so larger runs need more disk space.
-
-For another round, pass `--checkpoint` to `generate` to mix in checkpoint decisions, `--checkpoint` to `train` to warm-start optimized weights, and `--previous-model` to `evaluate` for a head-to-head comparison. The qualification report includes held-out wins, losses, draws, stalls, action rejections, ranking latency and class results. Competitive improvement requires a positive lower 95% bound on the paired win-minus-loss score against the deterministic planner, at least ten seeds per held-out pairing and zero rejected policy actions. Review qualification and the policy-driven balance report before including weights with a release.
-
-### Local training smoke
-
-A one-epoch run used 22 training games across open play and all seven Banner scenarios, with 444 decisions and 3,988 route candidates. Two held-out games contributed 57 decisions for validation. The export was 164,922 bytes.
-
-| Held-out opponent | Wins | Losses | Draws | Stalls |
-| --- | ---: | ---: | ---: | ---: |
-| Deterministic planner | 63 | 64 | 1 | 0 |
-| Random legal route | 96 | 31 | 1 | 0 |
-| Offensive | 63 | 65 | 0 | 0 |
-| Defensive | 103 | 11 | 12 | 2 |
-
-The small checkpoint completed 512 evaluation games and attempted 46,432 actions without a rejection. Ranking a decision's candidates took at most 0.401 ms at the 95th percentile across the four evaluation lanes on the local Linux host. The process peaked at about 4.8 MB RSS. The paired planner win-minus-loss interval was −10.9 to +9.3 percentage points. The checkpoint did not meet the promotion criteria.
-
 ## GitHub Actions
 
-**BBK policy calibration and training** runs the small smoke profile on relevant pull requests. Maintainers can apply the `bbk-training` label to a same-repository PR for a full run. Once GitHub has registered the workflow on the default branch, its **Run workflow** menu also offers the smoke and train profiles, game count and rollout budget. The workflow caches build dependencies and retains the JSON receipts and candidate weights as run artifacts.
+The **BBK observation simulation** workflow tests the standalone simulator and produces exact-head transition, simulation and encoder-profiling artifacts.
+
+### Training mode comparison
+
+The [BBK training mode comparison](../../.github/workflows/bbk-curriculum.yml)
+fits Classic + Control, Classic + Discovery and all three objectives with the
+same architecture, seeds, total games and epochs. All checkpoints face the
+planner on the same held-out starts in all three modes. Discovery uses the
+historical unique-traversable-cell scoring at turn 60 and is available in the
+offline trainer.
+
+The dataset comparison fits equal-capacity adapters to frozen BBK graph and
+temporal encoders from each checkpoint. It also tests a frozen random encoder,
+Deep Sets and the dataset rules baseline. The fixtures score the first lens
+using real verification receipts on held-out synthetic cases. They do not
+measure sequential evidence acquisition.
+
+### Memory and actor-critic pilot
+
+The same workflow runs a one-seed comparison on paired 2v2 and 3v3 starts.
+The GRU comparison resets recurrent state at every decision while carrying
+the same causal convolution history. A receipt probe scores one follow-up
+after an earlier action on synthetic, verifier-backed dataset fixtures.
+
+The tuning stages compare a mean-return baseline with a local value head.
+Three follow-up stages start at that local actor checkpoint. They continue
+against the planner, use a frozen checkpoint pool with a local head, or use
+the same pool with a centralized critic. Each stage scores the same number
+of decisions in each mode, seat, and roster-size stratum, with matched optimizer
+updates. The centralized critic reads team-relative state only from offline
+training records. The exported model contains the observation-only actor.
+
+The learning artifact includes per-stage training budgets, checkpoint hashes,
+match records, CPU round-trip latency and receipt-probe results. It also
+contains the Classic + Discovery versus Classic + Control matchup on the
+existing 144 held-out starts. Those curriculum arms match game counts and
+can differ in training decision counts.
+
+### Dense, MoE, and hybrid head comparison
+
+The architecture trials freeze the same all-mode BBK encoder and fit similarly
+sized dense, top-two routed, and dense-plus-routed scoring heads. Each of three
+paired fit seeds uses the same labeled decisions and seat-swapped planner starts.
+The exported checkpoints work through the existing simulator worker.
+
+Dataset trials fit a shared adapter design with each head on the same
+supervised trajectories. The policy chooses a lens, reveals the next scope,
+or stops with six slots per session. The synthetic scopes replay precomputed
+production verifier receipts. A finding counts once per scope and lens.
+Report verified findings per budgeted step, findings after advancement,
+unsupported actions, and p95 ranking latency on shared inputs. The artifact
+includes per-seed results, candidate checkpoints, and their input fingerprints.

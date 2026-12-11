@@ -22,6 +22,24 @@ pub fn apps_starting(state: &mut State) {
 pub fn setup(state: &mut State) {
     seed(state, "setup");
 }
+pub fn simulation_setup(state: &mut State) {
+    seed(state, "v4-setup");
+}
+pub fn simulation_noon(state: &mut State) {
+    seed(state, "v4-noon");
+}
+pub fn simulation_midnight(state: &mut State) {
+    seed(state, "v4-midnight");
+}
+pub fn simulation_timeline(state: &mut State) {
+    seed(state, "v4-public-timeline");
+}
+pub fn simulation_player_timeline(state: &mut State) {
+    seed(state, "v4-timeline");
+}
+pub fn simulation_public(state: &mut State) {
+    seed(state, "v4-public");
+}
 pub fn game(state: &mut State) {
     seed(state, "game");
 }

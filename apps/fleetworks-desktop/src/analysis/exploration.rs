@@ -1,0 +1,540 @@
+//! Live presentation state for the companion's pinned exploration job.
+
+use std::time::Duration;
+
+use fleetworks_contracts::analysis::AnalysisExploration;
+use fleetworks_contracts::analysis::AnalysisRequest;
+use fleetworks_contracts::analysis::AnalysisResponse;
+use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::RunStatus;
+use fleetworks_contracts::analysis::Stage;
+use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
+use fleetworks_contracts::context::Permission;
+use rune::Tx;
+
+use crate::app::Load;
+use crate::app::State;
+use crate::connection::RequestTask;
+
+use super::DataPage;
+use super::ProductModal;
+use super::ProductView;
+
+pub(crate) const ENTRY_KEY: &str = "analysis-exploration-open";
+pub(crate) const PRODUCT_KEY: &str = "analysis-exploration-product";
+
+/// The exploration view projects its own four milestones from persisted job receipts.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Phase {
+    Initialize,
+    Explore,
+    Verify,
+    Publish,
+}
+
+impl Phase {
+    pub(crate) const ALL: [Self; 4] =
+        [Self::Initialize, Self::Explore, Self::Verify, Self::Publish];
+
+    pub(crate) fn from_stage(stage: Stage) -> Option<Self> {
+        match stage {
+            Stage::Ingest => Some(Self::Initialize),
+            Stage::Extract | Stage::Vet | Stage::Organize | Stage::Analyze => Some(Self::Explore),
+            Stage::Verify => Some(Self::Verify),
+            Stage::Publish => Some(Self::Publish),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn current(run: &AnalysisRun) -> Self {
+        run.receipts
+            .iter()
+            .filter(|receipt| receipt.status != StageStatus::Pending)
+            .filter_map(|receipt| Self::from_stage(receipt.stage))
+            .max()
+            .unwrap_or(Self::Initialize)
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Initialize => "Initialize knowledge graph",
+            Self::Explore => "Explore with the selected lens",
+            Self::Verify => "Verify meaningful findings",
+            Self::Publish => "Result",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Initialize => "Initialize",
+            Self::Explore => "Explore",
+            Self::Verify => "Verify",
+            Self::Publish => "Publish",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Operation {
+    Read,
+    Start,
+    Cancel,
+}
+
+pub(crate) struct Exploration {
+    pub(crate) scope: AnalysisScope,
+    pub(crate) source_title: String,
+    pub(crate) open: bool,
+    pub(crate) snapshot: Option<Box<AnalysisExploration>>,
+    pub(crate) review_phase: Option<Phase>,
+    pub(crate) details: bool,
+    pub(crate) checked: bool,
+    pub(crate) read_error: Option<String>,
+    pub(crate) action_error: Option<String>,
+    request: Option<RequestTask>,
+    operation: Option<Operation>,
+    start_request: Option<AnalysisRequest>,
+    next_poll_at: f64,
+}
+
+impl Exploration {
+    pub(crate) fn new(scope: AnalysisScope, source_title: String) -> Self {
+        Self {
+            scope,
+            source_title,
+            open: false,
+            snapshot: None,
+            review_phase: None,
+            details: false,
+            checked: false,
+            read_error: None,
+            action_error: None,
+            request: None,
+            operation: None,
+            start_request: None,
+            next_poll_at: 0.0,
+        }
+    }
+
+    pub(crate) fn reading(&self) -> bool {
+        self.operation == Some(Operation::Read)
+    }
+
+    pub(crate) fn changing(&self) -> bool {
+        matches!(self.operation, Some(Operation::Start | Operation::Cancel))
+    }
+
+    pub(crate) fn retrying_start(&self) -> bool {
+        self.start_request.is_some()
+    }
+
+    pub(crate) fn starting(&self) -> bool {
+        self.operation == Some(Operation::Start)
+    }
+
+    pub(crate) fn next_job(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| snapshot.can_advance())
+            .map(|snapshot| snapshot.run.job_id.as_str())
+    }
+
+    fn accept(&mut self, snapshot: Box<AnalysisExploration>) -> bool {
+        let scope = &snapshot.run.scope;
+        if scope.dataset != self.scope.dataset || scope.revision != self.scope.revision {
+            return false;
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|prior| prior.run.job_id != snapshot.run.job_id)
+        {
+            self.review_phase = None;
+            self.details = false;
+        }
+        self.snapshot = Some(snapshot);
+        true
+    }
+}
+
+impl State {
+    pub(crate) fn analysis_exploration_available(&self) -> bool {
+        self.analysis_exploration_supported() && self.analysis.profile_completed()
+    }
+
+    fn analysis_exploration_supported(&self) -> bool {
+        self.analysis_supported()
+            && self.permission(Permission::ReadWorkstationActivity)
+            && self
+                .connection
+                .capabilities
+                .as_ref()
+                .is_some_and(|capabilities| {
+                    capabilities
+                        .features
+                        .iter()
+                        .any(|feature| feature == ANALYSIS_EXPLORATION_FEATURE)
+                })
+    }
+
+    pub(crate) fn analysis_exploration_next_supported(&self) -> bool {
+        self.connection
+            .capabilities
+            .as_ref()
+            .is_some_and(|capabilities| {
+                capabilities
+                    .features
+                    .iter()
+                    .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE)
+            })
+    }
+
+    pub(crate) fn open_analysis_exploration(&mut self, tx: &mut Tx) {
+        if !self.analysis_exploration_available() || self.analysis.data != Some(DataPage::Profile) {
+            return;
+        }
+        let Load::Ready(dataset) = &self.analysis.profile else {
+            return;
+        };
+        let scope = AnalysisScope::new(dataset.key.clone(), dataset.revision.clone());
+        if self
+            .analysis
+            .exploration
+            .as_ref()
+            .is_none_or(|exploration| exploration.scope != scope)
+        {
+            self.analysis.exploration_generation =
+                self.analysis.exploration_generation.wrapping_add(1);
+            self.analysis.exploration = Some(Exploration::new(scope, dataset.title.clone()));
+        }
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.open = true;
+        }
+        self.read_analysis_exploration();
+        tx.focus(ENTRY_KEY, tx.focus_visible());
+    }
+
+    pub(crate) fn hide_analysis_exploration(&mut self) {
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.open = false;
+        }
+    }
+
+    pub(crate) fn close_analysis_exploration(&mut self, tx: &mut Tx) {
+        self.hide_analysis_exploration();
+        tx.focus(ENTRY_KEY, tx.focus_visible());
+        tx.scroll_into_view(ENTRY_KEY.to_owned());
+    }
+
+    pub(crate) fn read_analysis_exploration(&mut self) {
+        let Some(exploration) = &self.analysis.exploration else {
+            return;
+        };
+        let request = if let Some(
+            AnalysisRequest::ExplorationStart {
+                request_id,
+                registration_id,
+                ..
+            }
+            | AnalysisRequest::ExplorationNext {
+                request_id,
+                registration_id,
+                ..
+            },
+        ) = &exploration.start_request
+        {
+            AnalysisRequest::ExplorationStatus {
+                request_id: request_id.clone(),
+                registration_id: registration_id.clone(),
+            }
+        } else if let Some(snapshot) = &exploration.snapshot {
+            AnalysisRequest::ExplorationJob {
+                job_id: snapshot.run.job_id.clone(),
+            }
+        } else {
+            AnalysisRequest::LatestExploration {
+                scope: exploration.scope.clone(),
+            }
+        };
+        self.send_analysis_exploration(request, Operation::Read);
+    }
+
+    pub(crate) fn start_analysis_exploration(&mut self, tx: &mut Tx) {
+        if !self.analysis_exploration_available() || !self.analysis_can_run() {
+            return;
+        }
+        let can_advance = self.analysis_exploration_next_supported();
+        let (Some(exploration), Some(registration)) = (
+            self.analysis.exploration.as_mut(),
+            self.registration.context.as_ref(),
+        ) else {
+            return;
+        };
+        if !exploration.open
+            || !exploration.checked
+            || exploration.operation.is_some()
+            || exploration
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| super::active(&snapshot.run))
+        {
+            return;
+        }
+        let request = if let Some(request) = &exploration.start_request {
+            request.clone()
+        } else {
+            let request_id = match crate::platform::request_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    exploration.action_error = Some(error.to_string());
+                    return;
+                }
+            };
+            let registration_id = registration.registration_id.clone();
+            if let Some(previous_job_id) = exploration.next_job().filter(|_| can_advance) {
+                AnalysisRequest::ExplorationNext {
+                    previous_job_id: previous_job_id.to_owned(),
+                    request_id,
+                    registration_id,
+                }
+            } else {
+                AnalysisRequest::ExplorationStart {
+                    scope: exploration.scope.clone(),
+                    request_id,
+                    registration_id,
+                }
+            }
+        };
+        if matches!(request, AnalysisRequest::ExplorationNext { .. }) {
+            tx.focus("analysis-exploration-initialize", tx.focus_visible());
+            tx.scroll_into_view("analysis-exploration-initialize".to_owned());
+        }
+        // A lost submission reply must not create a second exploration job.
+        exploration.start_request = Some(request.clone());
+        self.send_analysis_exploration(request, Operation::Start);
+    }
+
+    pub(crate) fn cancel_analysis_exploration(&mut self) {
+        let Some(snapshot) = self
+            .analysis
+            .exploration
+            .as_ref()
+            .and_then(|exploration| exploration.snapshot.as_ref())
+            .filter(|snapshot| self.analysis_can_cancel(snapshot.run.status))
+        else {
+            return;
+        };
+        let request_id = match crate::platform::request_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if let Some(exploration) = &mut self.analysis.exploration {
+                    exploration.action_error = Some(error.to_string());
+                }
+                return;
+            }
+        };
+        self.send_analysis_exploration(
+            AnalysisRequest::Cancel {
+                job_id: snapshot.run.job_id.clone(),
+                request_id,
+            },
+            Operation::Cancel,
+        );
+    }
+
+    fn send_analysis_exploration(&mut self, request: AnalysisRequest, operation: Operation) {
+        if !self.analysis_exploration_supported() {
+            return;
+        }
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        if exploration.operation.is_some() {
+            return;
+        }
+        exploration.operation = Some(operation);
+        if operation != Operation::Read {
+            exploration.action_error = None;
+        }
+        let generation = self.analysis.exploration_generation;
+        let task = self.analysis_request(request, move |state, result| {
+            if state.analysis.exploration_generation != generation {
+                return;
+            }
+            if let Some(exploration) = &mut state.analysis.exploration {
+                let refresh = operation == Operation::Cancel && result.is_ok();
+                exploration.complete(operation, result);
+                if refresh {
+                    state.read_analysis_exploration();
+                }
+            }
+        });
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.request = task;
+            if exploration.request.is_none() {
+                exploration.operation = None;
+                if !self.fixture {
+                    exploration
+                        .complete(operation, Err("The companion is unavailable.".to_owned()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_analysis_exploration(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if !self.analysis_exploration_supported() {
+            return false;
+        }
+        let Some(exploration) = self.analysis.exploration.as_mut().filter(|exploration| {
+            exploration.open
+                && exploration
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| super::active(&snapshot.run))
+        }) else {
+            return false;
+        };
+        tx.wake_after(Duration::from_secs_f64(super::POLL_SECONDS));
+        if exploration.operation.is_some() || now < exploration.next_poll_at {
+            return false;
+        }
+        exploration.next_poll_at = now + super::POLL_SECONDS;
+        self.read_analysis_exploration();
+        true
+    }
+
+    pub(crate) fn open_analysis_exploration_product(&mut self, tx: &mut Tx) {
+        let Some(snapshot) = self
+            .analysis
+            .exploration
+            .as_ref()
+            .filter(|exploration| exploration.open)
+            .and_then(|exploration| exploration.snapshot.as_ref())
+        else {
+            return;
+        };
+        let Some(publication) = &snapshot.publication else {
+            return;
+        };
+        if !self.analysis_exploration_supported()
+            || !super::published(&snapshot.run)
+            || publication.job_id != snapshot.run.job_id
+            || publication.lens != snapshot.run.lens
+        {
+            return;
+        }
+        let modal = ProductModal {
+            title: publication.lens.label().to_owned(),
+            run: Load::Ready(snapshot.run.clone()),
+            view: ProductView::Overview,
+            finding: None,
+            mark: None,
+            job_id: publication.job_id.clone(),
+            scope: Some(snapshot.run.scope.clone()),
+            exact_scope: true,
+            lens: Some(publication.lens),
+            opener: PRODUCT_KEY.to_owned(),
+        };
+        self.show_analysis_output(modal, tx);
+    }
+
+    pub(crate) fn open_analysis_exploration_job(&mut self, tx: &mut Tx) {
+        if let Some(job_id) = self
+            .analysis
+            .exploration
+            .as_ref()
+            .and_then(|exploration| exploration.snapshot.as_ref())
+            .map(|snapshot| snapshot.run.job_id.clone())
+        {
+            self.navigate_destination(crate::app::Page::Jobs, tx);
+            self.open_job(&job_id);
+        }
+    }
+
+    pub(crate) fn can_return_to_analysis_runbook(&self, job_id: &str) -> bool {
+        let Load::Ready(dataset) = &self.analysis.profile else {
+            return false;
+        };
+        self.page == crate::app::Page::Jobs
+            && self.analysis_exploration_available()
+            && matches!(&self.backend.detail, Load::Ready(detail)
+                if detail.job.id == job_id
+                    && detail.private_details_available
+                    && detail.job.private_details_available
+                    && !detail.job.status_only)
+            && self
+                .analysis
+                .exploration
+                .as_ref()
+                .is_some_and(|exploration| {
+                    exploration.scope.dataset == dataset.key
+                        && exploration.scope.revision == dataset.revision
+                        && exploration
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.run.job_id == job_id)
+                })
+    }
+
+    pub(crate) fn return_to_analysis_runbook(&mut self, job_id: &str, tx: &mut Tx) {
+        if !self.can_return_to_analysis_runbook(job_id) {
+            return;
+        }
+        self.navigate_destination(crate::app::Page::Brain, tx);
+        self.analysis.data = Some(DataPage::Profile);
+        self.open_analysis_exploration(tx);
+    }
+}
+
+impl Exploration {
+    fn complete(&mut self, operation: Operation, result: Result<AnalysisResponse, String>) {
+        self.request = None;
+        self.operation = None;
+        let error = match (operation, result) {
+            (
+                Operation::Start | Operation::Read,
+                Ok(AnalysisResponse::Exploration(Some(snapshot))),
+            ) => {
+                if self.accept(snapshot) {
+                    self.checked = true;
+                    if self.start_request.is_some() {
+                        self.action_error = None;
+                    }
+                    self.start_request = None;
+                    self.read_error = None;
+                    return;
+                }
+                "The companion returned a different dataset revision.".to_owned()
+            }
+            (Operation::Read, Ok(AnalysisResponse::Exploration(None)))
+                if self.snapshot.is_none() =>
+            {
+                self.checked = true;
+                self.read_error = None;
+                return;
+            }
+            (Operation::Cancel, Ok(AnalysisResponse::Run(run))) => {
+                if let Some(snapshot) = self.snapshot.as_mut().filter(|snapshot| {
+                    run.job_id == snapshot.run.job_id && run.scope == snapshot.run.scope
+                }) {
+                    snapshot.run = run;
+                    if snapshot.run.status == RunStatus::Cancelled {
+                        snapshot.publication = None;
+                    }
+                    return;
+                }
+                "The companion returned a different exploration job.".to_owned()
+            }
+            (_, Err(error)) => error,
+            _ => "The exploration job is unavailable.".to_owned(),
+        };
+        if operation == Operation::Read {
+            self.read_error = Some(error);
+        } else {
+            self.action_error = Some(error);
+        }
+    }
+}

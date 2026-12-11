@@ -46,6 +46,7 @@ use crate::views::line;
 use crate::views::quiet;
 
 pub(crate) mod build;
+mod exploration;
 mod visuals;
 
 fn identity(lens: Lens) -> (&'static Icon, &'static str, &'static str) {
@@ -214,7 +215,10 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
         .for_view(state.fixture, cx.is_reduced_motion());
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
-        Some(DataPage::Profile) => profile_page(state, preferences, kit),
+        Some(DataPage::Profile) => {
+            exploration::dialog(state, cx, preferences, kit, layers);
+            profile_page(state, cx, preferences, kit)
+        }
         Some(DataPage::OpeningJob) => opening_job(state, preferences, kit),
         Some(DataPage::Lens(lens)) => {
             let compact = cx
@@ -340,7 +344,15 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 ))
                 .child(field_chips(headers, kit));
             if !products.is_empty() {
-                options = options.child(product_list(None, &products, preferences, kit));
+                options = options
+                    .child(heading("Possible products", kit).role("heading"))
+                    .child(
+                        product_list("analysis-product-list").children(
+                            products
+                                .iter()
+                                .map(|product| product_row(None, product, preferences, kit)),
+                        ),
+                    );
             }
         }
         Load::Loading => {
@@ -424,145 +436,158 @@ fn product_signal(status: ProductStatus) -> (&'static str, StatusTone) {
     }
 }
 
-fn product_list(
+fn product_list(key: &'static str) -> El {
+    rune::col().key(key).role("list").w_full().gap(6.0)
+}
+
+fn product_row(
     state: Option<&State>,
+    product: &DatasetProduct,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let lens = product.lens;
+    let ready = state.is_some_and(|state| state.analysis.published_product(lens).is_some());
+    let (status, tone) = if ready {
+        ("Ready", StatusTone::Ok)
+    } else {
+        product_signal(product.status)
+    };
+    let mut row = rune::row()
+        .key(format!("analysis-product-{}", lens.id()))
+        .role("listitem")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(avatar(identity(lens).0, kit))
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    rune::row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(heading(product.title.clone(), kit).wrap())
+                        .child(
+                            ui_components::status_pill(status, None, tone, kit)
+                                .key(format!("analysis-product-{}-status", lens.id())),
+                        ),
+                )
+                .child(quiet(product.reason.clone(), kit).wrap()),
+        );
+    if let Some(state) = state {
+        let slot = ProductBuildAction::Lens(lens);
+        let tracked = state
+            .analysis
+            .builds
+            .attempt(state.analysis.scope.as_ref(), slot);
+        let resuming = state.analysis.current_run(lens).is_some();
+        if state.product_build_supported()
+            && (tracked.is_some()
+                || (state.analysis.profile_completed()
+                    && !lens.requires_target()
+                    && matches!(
+                        product.status,
+                        ProductStatus::Available | ProductStatus::Recommended
+                    )))
+        {
+            row = row.child(build::button(
+                state,
+                slot,
+                format!("Build {}", product.title.to_lowercase()),
+                preferences,
+                kit,
+            ));
+        }
+        let action = if ready {
+            Some(if tracked.is_some() {
+                "View latest product"
+            } else {
+                "View product"
+            })
+        } else {
+            match product.status {
+                ProductStatus::Recommended | ProductStatus::Available => Some("Open"),
+                ProductStatus::NeedsInput => Some("Configure"),
+                _ => None,
+            }
+        };
+        if let Some(label) = action {
+            row = row.child(
+                ActionButton::new(label)
+                    .key(format!("analysis-product-{}-open", lens.id()))
+                    .icon(&icons::CHEVRON_RIGHT)
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press_tx(move |state: &mut State, tx| {
+                        if ready {
+                            state.open_published_product(lens, tx);
+                        } else {
+                            state.open_analysis_product(lens, !resuming, tx);
+                        }
+                    })
+                    .build(kit, preferences, None),
+            );
+        }
+    }
+    panel(row, preferences)
+}
+
+fn studio_products(
+    state: &State,
     products: &[DatasetProduct],
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let mut list = rune::col()
-        .key("analysis-product-list")
-        .role("list")
-        .w_full()
-        .gap(6.0);
-    if let Some(state) = state {
-        list = list.child(build::recommendation(state, preferences, kit));
-    }
-    for product in products {
-        let lens = product.lens;
-        let ready = state.is_some_and(|state| state.analysis.published_product(lens).is_some());
-        let (status, tone) = if ready {
-            ("Ready", StatusTone::Ok)
-        } else {
-            product_signal(product.status)
-        };
-        let mut row = rune::row()
-            .key(format!("analysis-product-{}", lens.id()))
-            .role("listitem")
-            .w_full()
-            .min_w(0.0)
-            .center_y()
-            .gap(8.0)
-            .flex_wrap()
-            .child(avatar(identity(lens).0, kit))
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        rune::row()
-                            .gap(6.0)
-                            .flex_wrap()
-                            .center_y()
-                            .child(heading(product.title.clone(), kit).wrap())
-                            .child(
-                                ui_components::status_pill(status, None, tone, kit)
-                                    .key(format!("analysis-product-{}-status", lens.id())),
-                            ),
-                    )
-                    .child(quiet(product.reason.clone(), kit).wrap()),
-            );
-        if let Some(state) = state {
-            let slot = ProductBuildAction::Lens(lens);
-            let tracked = state
-                .analysis
-                .builds
-                .attempt(state.analysis.scope.as_ref(), slot);
-            let resuming = state.analysis.current_run(lens).is_some();
-            if state.product_build_supported()
-                && (tracked.is_some()
-                    || (state.analysis.profile_completed()
-                        && !lens.requires_target()
-                        && matches!(
-                            product.status,
-                            ProductStatus::Available | ProductStatus::Recommended
-                        )))
-            {
-                row = row.child(build::button(
-                    state,
-                    slot,
-                    format!("Build {}", product.title.to_lowercase()),
-                    preferences,
-                    kit,
-                ));
-            }
-            let action = if ready {
-                Some(if tracked.is_some() {
-                    "View latest product"
-                } else {
-                    "View product"
-                })
-            } else {
-                match product.status {
-                    ProductStatus::Recommended | ProductStatus::Available => Some("Open"),
-                    ProductStatus::NeedsInput => Some("Configure"),
-                    _ => None,
-                }
-            };
-            if let Some(label) = action {
-                row = row.child(
-                    ActionButton::new(label)
-                        .key(format!("analysis-product-{}-open", lens.id()))
-                        .icon(&icons::CHEVRON_RIGHT)
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            if ready {
-                                state.open_published_product(lens, tx);
-                            } else {
-                                state.open_analysis_product(lens, !resuming, tx);
-                            }
-                        })
-                        .build(kit, preferences, None),
-                );
-            }
-        }
-        list = list.child(panel(row, preferences));
-    }
-    rune::col()
-        .gap(6.0)
+    let recommended = products
+        .iter()
+        .filter(|product| product.status == ProductStatus::Recommended);
+    let mut other = products
+        .iter()
+        .filter(|product| product.status != ProductStatus::Recommended)
+        .filter(|product| {
+            product.status != ProductStatus::Unsupported
+                || state.analysis.published_product(product.lens).is_some()
+        })
+        .peekable();
+    let sections = rune::col()
+        .gap(8.0)
         .w_full()
         .min_w(0.0)
-        .child(heading("Possible products", kit).role("heading"))
-        .child(list)
-}
-
-fn workspace_ribbon(profile: Option<&DatasetProfile>, kit: &Kit) -> El {
-    let profiled = profile.is_some_and(|profile| profile.status == RunStatus::Completed);
-    let mut ribbon = rune::row()
-        .key("analysis-workspace-stages")
-        .w_full()
-        .gap(5.0)
-        .flex_wrap();
-    for (index, (name, glyph)) in [
-        ("Ingest", &icons::PAPERCLIP),
-        ("Profile", &icons::MODELS),
-        ("Analyze", &icons::OBSERVE),
-        ("Verify", &icons::SHIELD_CHECK),
-        ("Publish", stage_glyph(Stage::Publish)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (icon, tone) = match index {
-            0 => (&icons::CHECK, StatusTone::Ok),
-            1 if profiled => (&icons::CHECK, StatusTone::Ok),
-            1 => (glyph, StatusTone::Accent),
-            _ => (glyph, StatusTone::Neutral),
-        };
-        ribbon = ribbon.child(ui_components::status_pill(name, Some(icon), tone, kit));
+        .child(heading("Recommended products", kit).role("heading"))
+        .child(
+            product_list("analysis-product-list")
+                .child(build::recommendation(state, preferences, kit))
+                .children(
+                    recommended.map(|product| product_row(Some(state), product, preferences, kit)),
+                ),
+        );
+    if other.peek().is_none() {
+        return sections;
     }
-    ribbon
+
+    let expanded = state.analysis.other_products_expanded;
+    let mut disclosure = rune::col().gap(6.0).child(disclosure_header(
+        "analysis-other-products",
+        &icons::APPS,
+        "Other products".to_owned(),
+        expanded,
+        |state: &mut State| {
+            state.analysis.other_products_expanded = !state.analysis.other_products_expanded;
+        },
+        kit,
+    ));
+    if expanded {
+        disclosure = disclosure
+            .child(product_list("analysis-other-product-list").children(
+                other.map(|product| product_row(Some(state), product, preferences, kit)),
+            ));
+    }
+    sections.child(panel(disclosure, preferences))
 }
 
 fn profile_progress(
@@ -684,12 +709,37 @@ fn profile_columns(
     panel(columns, preferences)
 }
 
-fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) -> El {
+    let actors = matches!(&state.analysis.profile, Load::Ready(dataset) if dataset.key == DatasetKey::Actors);
+    let refreshing = state.analysis.profile_pending();
     let mut body = rune::col()
         .key("analysis-profile")
         .w_full()
         .gap(8.0)
-        .child(data_header("Datasets", &icons::DATA, preferences, kit));
+        .child(
+            data_header("Dataset Studio", &icons::DATA, preferences, kit).children(actors.then(
+                || {
+                    ActionButton::new("Refresh dataset")
+                        .key("analysis-refresh-actors")
+                        .icon(&icons::REFRESH)
+                        .finish(MetalFinish::Gunmetal)
+                        .busy(refreshing)
+                        .disabled(refreshing)
+                        .on_press(State::refresh_actor_dataset)
+                        .build(kit, preferences, None)
+                },
+            )),
+        )
+        .children(state.analysis.profile_refresh_error.as_ref().map(|error| {
+            line(format!("Could not refresh the dataset. {error}"), kit)
+                .role("alert")
+                .wrap()
+        }))
+        .children(
+            actors
+                .then(|| crate::views::actor_seed_notice(state, preferences, kit))
+                .flatten(),
+        );
     let dataset = match &state.analysis.profile {
         Load::Ready(dataset) => dataset,
         Load::Failed(error) => {
@@ -736,41 +786,6 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             ),
     );
 
-    match &state.analysis.workspace {
-        Load::Ready(profile) => {
-            body = body
-                .child(workspace_ribbon(Some(profile), kit))
-                .child(profile_progress(
-                    profile,
-                    state.analysis.workspace_error.as_deref(),
-                    preferences,
-                    kit,
-                ));
-            body = body.child(product_list(
-                Some(state),
-                &profile.products,
-                preferences,
-                kit,
-            ));
-            body = body.child(profile_columns(state, profile, preferences, kit));
-        }
-        Load::Failed(error) => {
-            body = body.child(status_retry(
-                "analysis-workspace-error",
-                error,
-                "Retry profile",
-                State::refresh_dataset_profile,
-                preferences,
-                kit,
-            ));
-        }
-        _ => {
-            body = body
-                .child(workspace_ribbon(None, kit))
-                .child(quiet("Opening stored profile…", kit).role("status"));
-        }
-    }
-
     let mut manual = rune::col()
         .gap(6.0)
         .min_w(0.0)
@@ -792,7 +807,61 @@ fn profile_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
         manual = manual.child(list);
     }
-    body.child(panel(manual, preferences))
+    let manual = panel(manual, preferences);
+    match &state.analysis.workspace {
+        Load::Ready(profile) => {
+            let profile_view = rune::col()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(heading("Dataset profile", kit).role("heading"))
+                .child(profile_progress(
+                    profile,
+                    state.analysis.workspace_error.as_deref(),
+                    preferences,
+                    kit,
+                ))
+                .child(profile_columns(state, profile, preferences, kit));
+            let mut analysis_view = rune::col().min_w(0.0).gap(8.0);
+            if state.analysis_exploration_available() {
+                analysis_view = analysis_view.child(exploration::entry(preferences, kit));
+            }
+            analysis_view = analysis_view
+                .child(studio_products(state, &profile.products, preferences, kit))
+                .child(manual);
+            if cx
+                .layout_size("app-shell")
+                .is_some_and(|size| size[0] >= 1080.0)
+            {
+                body.child(
+                    rune::row()
+                        .w_full()
+                        .gap(12.0)
+                        .child(analysis_view.grow(1.0))
+                        .child(profile_view.w(265.0)),
+                )
+            } else {
+                body.child(profile_view.w_full())
+                    .child(analysis_view.w_full())
+            }
+        }
+        Load::Failed(error) => body
+            .child(status_retry(
+                "analysis-workspace-error",
+                error,
+                "Retry profile",
+                if actors {
+                    State::refresh_actor_dataset
+                } else {
+                    State::refresh_dataset_profile
+                },
+                preferences,
+                kit,
+            ))
+            .child(manual),
+        _ => body
+            .child(quiet("Opening stored profile…", kit).role("status"))
+            .child(manual),
+    }
 }
 
 fn opening_job(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -873,7 +942,7 @@ pub(crate) fn published_dialog(
                 ));
             } else {
                 content = content.child(heading("Findings", kit).role("heading"));
-                let selected = modal.finding.filter(|_| modal.mark.is_some());
+                let selected = modal.finding;
                 let indices = selected
                     .into_iter()
                     .chain((0..run.findings.len()).filter(|&index| Some(index) != selected));
@@ -978,7 +1047,8 @@ fn product_overview(
     let mut options: Vec<usize> = run.findings.iter().enumerate().filter_map(|(index, finding)| {
         let graphical = finding.chart.as_ref().is_some_and(|chart| !chart.marks.is_empty())
             || matches!(&finding.data, Some(FindingData::Graph { edges, .. }) if !edges.is_empty());
-        let review_table = run.lens == Lens::EntityLinkReview && finding.stage == Stage::Analyze
+        let review_table = matches!(run.lens, Lens::EntityLinkReview | Lens::Spectrum)
+            && finding.stage == Stage::Analyze
             && matches!(&finding.data, Some(FindingData::Table { .. }));
         (graphical || review_table).then_some(index)
     }).collect();
@@ -995,6 +1065,7 @@ fn product_overview(
             relationship != prefers_graph,
             finding.stage != priority_stage,
             finding.lens.is_some_and(|lens| lens != run.lens),
+            spectrum_projection(run.lens, finding),
         )
     });
     let mut titles = BTreeSet::new();
@@ -1076,23 +1147,89 @@ fn product_overview(
             layers,
         ));
     }
-    summary = summary
-        .child(heading(&finding.title, kit).role("heading").wrap())
-        .child(quiet(&finding.detail, kit).wrap());
-    if let Some(n) = finding.denominator {
-        summary = summary.child(quiet(format!("{n} observations in this finding"), kit).wrap());
+    let (glyph, tone) = verification_signal(finding.verification);
+    summary = summary.child(heading(&finding.title, kit).role("heading").wrap());
+    summary = summary.child(
+        rune::row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(ui_components::status_pill(
+                finding.verification.label(),
+                Some(glyph),
+                tone,
+                kit,
+            ))
+            .children(
+                finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
+            ),
+    );
+    summary = summary.child(quiet(&finding.detail, kit).wrap());
+
+    let supplement = run
+        .findings
+        .iter()
+        .enumerate()
+        .find_map(|(other, candidate)| {
+            if other == index {
+                return None;
+            }
+            if text_clue(run.lens, candidate) {
+                Some((
+                    other,
+                    "Review text clues",
+                    "analysis-product-text-clues",
+                    &icons::CONNECT,
+                ))
+            } else if spectrum_projection(run.lens, candidate) {
+                Some((
+                    other,
+                    "View numeric projection",
+                    "analysis-product-projection",
+                    &icons::MODELS,
+                ))
+            } else {
+                None
+            }
+        });
+    let mut actions = rune::row().gap(6.0).flex_wrap();
+    if let Some((other, label, key, icon)) = supplement {
+        actions = actions.child(
+            ActionButton::new(label)
+                .key(key)
+                .icon(icon)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_analysis_product_finding(other);
+                    tx.focus("analysis-product-citations".to_owned(), tx.focus_visible());
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    if !finding.evidence.is_empty() {
+        actions = actions.child(
+            ActionButton::new("Review source rows")
+                .key("analysis-product-citations")
+                .icon(&icons::SOURCES)
+                .on_press_tx(move |state: &mut State, tx| {
+                    state.select_analysis_product_evidence(index, tx);
+                })
+                .build(kit, preferences, None),
+        );
+    }
+    if supplement.is_some() || !finding.evidence.is_empty() {
+        summary = summary.child(actions);
     }
     let mark = modal.mark.filter(|_| modal.finding == Some(index));
     let chart_width = width - 48.0;
     if let Some(chart) = &finding.chart {
-        if let Some(chart) = visuals::chart(chart, index, chart_width, mark, kit) {
+        if let Some(chart) = visuals::chart(chart, index, chart_width, mark, true, kit) {
             summary = summary.child(chart);
         } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
             summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
         }
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
         summary = summary.child(
-            visuals::relationship_graph(nodes, edges, index, chart_width, mark, kit)
+            visuals::relationship_graph(nodes, edges, index, chart_width, mark, true, kit)
                 .unwrap_or_else(|| graph(nodes, edges, None, kit)),
         );
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
@@ -1102,6 +1239,29 @@ fn product_overview(
         summary = summary.child(quiet(reason, kit).wrap());
     }
     summary
+}
+
+fn text_clue(lens: Lens, finding: &Finding) -> bool {
+    lens == Lens::EntityLinkReview
+        && finding.stage == Stage::Publish
+        && finding.verification == Verification::Inferred
+}
+
+fn spectrum_projection(lens: Lens, finding: &Finding) -> bool {
+    lens == Lens::Spectrum
+        && finding.stage == Stage::Analyze
+        && finding.verification == Verification::Estimated
+        && matches!(&finding.data, Some(FindingData::Table { .. }))
+}
+
+fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
+    finding.denominator.map(|rows| {
+        if spectrum_projection(lens, finding) {
+            format!("{rows} complete rows in the projection")
+        } else {
+            format!("{rows} observations in this finding")
+        }
+    })
 }
 
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
@@ -2036,8 +2196,8 @@ fn finding_row(
             .wrap(),
             kit,
         ));
-    if let Some(count) = finding.denominator {
-        details = details.child(quiet(format!("{count} records in scope"), kit));
+    if let Some(coverage) = finding_coverage(run.lens, finding) {
+        details = details.child(quiet(coverage, kit).wrap());
     }
     for reason in &finding.limitations {
         details = details.child(glyph_label(&icons::ALERT, quiet(reason, kit).wrap(), kit));

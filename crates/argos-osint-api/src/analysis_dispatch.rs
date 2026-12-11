@@ -17,12 +17,14 @@ use argos_osint_core::storage::tx::RetryPolicy;
 use argos_osint_core::storage::tx::TxError;
 use axum::http::StatusCode;
 use chrono::Utc;
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::CsvUploadRequest;
 use fleetworks_contracts::analysis::DatasetProfile;
+use fleetworks_contracts::analysis::ExplorationContext;
 use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildPlan;
 use fleetworks_contracts::analysis::RunMode;
@@ -62,6 +64,20 @@ const BUILD_PROFILE_CHANGED: &str =
 
 #[path = "analysis_builds.rs"]
 mod builds;
+#[path = "analysis_exploration.rs"]
+mod exploration;
+
+#[derive(Clone, Copy)]
+enum AnalysisAdmission<'a> {
+    Direct,
+    Confirmed(&'a str, &'a ProductBuildPlan),
+    Exploration {
+        key: &'a str,
+        plan: &'a ProductBuildPlan,
+        context: &'a ExplorationContext,
+        previous: Option<&'a AnalysisExploration>,
+    },
+}
 
 impl LocalGateway {
     pub(super) async fn dispatch_analysis(
@@ -80,9 +96,13 @@ impl LocalGateway {
             .validate()
             .map_err(|_| DispatchError::bad_request("Invalid analysis request"))?;
         let permission = match request {
-            AnalysisRequest::Run { .. } | AnalysisRequest::Build { .. } => {
-                Permission::SubmitInteractive
-            }
+            AnalysisRequest::Run { .. }
+            | AnalysisRequest::Build { .. }
+            | AnalysisRequest::ExplorationStart { .. }
+            | AnalysisRequest::ExplorationNext { .. } => Permission::SubmitInteractive,
+            AnalysisRequest::ExplorationStatus { .. }
+            | AnalysisRequest::ExplorationJob { .. }
+            | AnalysisRequest::LatestExploration { .. } => Permission::ReadWorkstationActivity,
             AnalysisRequest::UploadStart(_) => Permission::MaintainBackend,
             _ => Permission::ReadWorkstationActivity,
         };
@@ -138,6 +158,45 @@ impl LocalGateway {
             } => {
                 self.analysis_build_status(&context, &request_id, &registration_id)
                     .await?
+            }
+            AnalysisRequest::ExplorationStart {
+                scope,
+                request_id,
+                registration_id,
+            } => {
+                Box::pin(self.start_exploration(
+                    &context,
+                    exploration::ExplorationOrigin::Initial(&scope),
+                    &request_id,
+                    &registration_id,
+                ))
+                .await?
+            }
+            AnalysisRequest::ExplorationNext {
+                previous_job_id,
+                request_id,
+                registration_id,
+            } => {
+                Box::pin(self.start_exploration(
+                    &context,
+                    exploration::ExplorationOrigin::Next(&previous_job_id),
+                    &request_id,
+                    &registration_id,
+                ))
+                .await?
+            }
+            AnalysisRequest::ExplorationStatus {
+                request_id,
+                registration_id,
+            } => {
+                self.exploration_status(&context, &request_id, &registration_id)
+                    .await?
+            }
+            AnalysisRequest::ExplorationJob { job_id } => {
+                self.exploration_job(&context, &job_id).await?
+            }
+            AnalysisRequest::LatestExploration { scope } => {
+                self.latest_exploration(&context, &scope).await?
             }
             AnalysisRequest::Run {
                 scope,
@@ -382,8 +441,14 @@ impl LocalGateway {
         let input_hash = format!("{:x}", Sha256::digest(input));
         let mut run = AnalysisRun::new(job_id.clone(), scope, lens, mode);
         plan_stages(&mut run, prior.as_ref())?;
-        self.enqueue_analysis(context, &run, request_id, &input_hash, None)
-            .await?;
+        self.enqueue_analysis(
+            context,
+            &run,
+            request_id,
+            &input_hash,
+            AnalysisAdmission::Direct,
+        )
+        .await?;
         self.analysis_status(context, &job_id).await
     }
 
@@ -393,7 +458,7 @@ impl LocalGateway {
         run: &AnalysisRun,
         request_id: &str,
         input_hash: &str,
-        confirmed: Option<(&str, &ProductBuildPlan)>,
+        origin: AnalysisAdmission<'_>,
     ) -> Result<(), DispatchError> {
         let repo = &self.state.repo;
         let owner = &context.registered()?.workstation_id;
@@ -426,10 +491,24 @@ impl LocalGateway {
                     .record_in(&tx, job.id, job.operation, created)
                     .await?;
                 if created {
-                    if let Some((key, plan)) = confirmed {
-                        analysis::insert_confirmed_build_in(&tx, owner, run, key, plan).await?;
-                    } else {
-                        analysis::insert_run_in(&tx, owner, run).await?;
+                    match origin {
+                        AnalysisAdmission::Direct => {
+                            analysis::insert_run_in(&tx, owner, run).await?
+                        }
+                        AnalysisAdmission::Confirmed(key, plan) => {
+                            analysis::insert_confirmed_build_in(&tx, owner, run, key, plan).await?;
+                        }
+                        AnalysisAdmission::Exploration {
+                            key,
+                            plan,
+                            context,
+                            previous,
+                        } => {
+                            analysis::insert_exploration_in(
+                                &tx, owner, run, key, plan, context, previous,
+                            )
+                            .await?;
+                        }
                     }
                 }
                 Ok(())
@@ -457,6 +536,10 @@ impl LocalGateway {
             TxError::Abort(code) if code == "analysis_profile_changed" => {
                 DispatchError::new(StatusCode::CONFLICT, BUILD_PROFILE_CHANGED)
             }
+            TxError::Abort(code) if code == "analysis_exploration_changed" => DispatchError::new(
+                StatusCode::CONFLICT,
+                "The previous exploration is unavailable or has no eligible follow-up.",
+            ),
             _ => crate::internal(error).into(),
         })?;
         Ok(())

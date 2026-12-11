@@ -16,6 +16,8 @@ On native **Data**, select **Actors**. Its **Search actors** field queries actor
 
 Native requests ten records on opening the list and uses the returned cursor to load ten more when the reader scrolls to the end. **Load more** offers the same continuation when the whole page fits on screen. The list retains up to 480 actors. Return to the search field to narrow a larger catalog.
 
+**Refresh records** reloads the catalog from the first page. If that read fails, the last loaded records stay visible while the reader retries. **Analyze** opens the Actors dataset in Dataset Studio, where **Refresh dataset** looks up the current source revision. When the workstation reports a paused or running seed, both views flag that the records may be incomplete and link to Jobs.
+
 ## Ownership and entry points
 
 | Source | Responsibility |

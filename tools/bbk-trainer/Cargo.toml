@@ -1,6 +1,6 @@
 [package]
 name = "bbk-trainer"
-description = "Offline BBK policy calibration, training and evaluation"
+description = "Offline BBK calibration and unit-observed simulation"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,9 +9,9 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 fleetworks-contracts = { path = "../../crates/fleetworks-contracts" }
-ndarray = "0.17"
 rayon = "1.12"
 serde.workspace = true
 serde_json.workspace = true

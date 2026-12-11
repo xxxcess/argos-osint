@@ -207,6 +207,7 @@ impl Narration {
         }
         self.trim(view.turn);
         let record = self.ensure(view.turn, active, view);
+        let unit_observed = view.environment.is_some();
         let mut frame = view.clone();
         for event in &progress.events {
             match event {
@@ -216,9 +217,18 @@ impl Narration {
                         if let Some(observed) = observed.as_deref().filter(|present| {
                             present.perspective == view.perspective
                                 && present.session == view.session
+                                && (!unit_observed
+                                    || (present.environment.is_some()
+                                        && present.turn == view.turn
+                                        && present.active_unit == view.active_unit
+                                        && present.revision >= frame.revision))
                         }) {
-                            record.observation = Some(Observation::from_view(observed, active));
+                            let observer = observed.active().unwrap_or(active);
+                            record.observation = Some(Observation::from_view(observed, observer));
                             record.observed_view = Some(Box::new(observed.clone()));
+                            if unit_observed {
+                                frame = observed.clone();
+                            }
                         }
                     }
                 }
@@ -237,10 +247,12 @@ impl Narration {
                 AutopilotProgressEvent::Execute { revision, events } => {
                     record.stage = Some(Stage::Execute);
                     record.remember_events(events);
-                    for event in events.iter().filter(|event| event.turn == view.turn) {
-                        frame.apply_recorded(&event.kind);
+                    if !unit_observed {
+                        for event in events.iter().filter(|event| event.turn == view.turn) {
+                            frame.apply_recorded(&event.kind);
+                        }
+                        frame.revision = *revision;
                     }
-                    frame.revision = *revision;
                 }
                 AutopilotProgressEvent::Published {
                     interrupted,
@@ -847,7 +859,15 @@ fn stage_box(
     let (id, title, icon) = match stage {
         Stage::Observe => ("observe", "Observe", &icons::OBSERVE),
         Stage::Posture => ("posture", "Posture", &icons::COMMAND),
-        Stage::Route => ("route", "Route selection", &icons::ROUTE),
+        Stage::Route => (
+            "route",
+            if scope.view.environment.is_some() {
+                "Action selection"
+            } else {
+                "Route selection"
+            },
+            &icons::ROUTE,
+        ),
         Stage::Execute => ("execute", "Execution", &icons::BOLT),
         Stage::Published => ("published", "Published actions", &icons::CHECK),
     };
@@ -1116,10 +1136,15 @@ fn route_view(scope: &DetailScope<'_>, decision: &AutopilotDecision, previewable
         }
         let row_id = format!("bbk-route-{}", option.label);
         let row_key = scope.key(&row_id, decision.revision);
+        let candidate = if scope.view.environment.is_some() {
+            "Action"
+        } else {
+            "Route"
+        };
         let (open, mut head) = scope.heading(
             row_key.clone(),
             &row_id,
-            &format!("Route {label}, rank {}", index + 1),
+            &format!("{candidate} {label}, rank {}", index + 1),
             chips,
         );
         if previewable {
@@ -1548,7 +1573,10 @@ pub(crate) fn panel(
             .source
             .filter(|_| record.profile.controller == Controller::Autopilot)
         {
-            let (label, tone) = if source == DecisionSource::Fallback {
+            let (label, tone) = if view.environment.is_some() && source == DecisionSource::Fallback
+            {
+                ("Deterministic planner", StatusTone::Neutral)
+            } else if source == DecisionSource::Fallback {
                 ("Planner fallback", StatusTone::Warn)
             } else if record
                 .decision

@@ -992,9 +992,7 @@ fn relations_stay_bounded_and_scope_bomb_edges_to_the_owner() {
 }
 
 #[test]
-fn numerical_candidates_and_teacher_use_only_the_actors_observation() {
-    use super::policy::Policy;
-    use super::policy::PARAMETERS;
+fn legacy_routes_and_teacher_use_only_the_actors_observation() {
     use super::search;
     use super::search::SearchConfig;
 
@@ -1027,25 +1025,11 @@ fn numerical_candidates_and_teacher_use_only_the_actors_observation() {
     let masked = autopilot::candidates(&trapped);
     assert_eq!(
         offered, masked,
-        "hidden bombs and live RNG cannot change routes or features"
+        "hidden bombs and live RNG cannot change the deterministic routes"
     );
     assert!(offered
         .iter()
         .any(|route| route.plan.commands == [Command::EndTurn]));
-    assert!(offered
-        .iter()
-        .flat_map(|route| &route.features)
-        .all(|value| (-1.0..=1.0).contains(value)));
-
-    // An identical neural score retains the deterministic plan order.
-    let equal = Policy::from_parameters(&vec![0.0; PARAMETERS]).unwrap();
-    let neural = autopilot::rank(&offered, Some(&equal));
-    assert_eq!(neural[0].index, 0);
-    assert!(neural.iter().all(|entry| entry.score == Some(0.0)));
-    let fallback = autopilot::rank(&offered, None);
-    assert_eq!(fallback[0].index, 0);
-    assert!(fallback.iter().all(|entry| entry.score.is_none()));
-
     let config = SearchConfig {
         rollouts: 12,
         max_turns: 2,
@@ -1166,10 +1150,12 @@ fn ruleset_v2_caps_knight_attacks_at_two_per_own_turn_and_resets_next_turn() {
     );
     assert_eq!(view.unit("P1-K1").unwrap().attacks, 2);
     let plans = planner::shortlist(&perspective::belief_state(&state, Team::P1), v2());
-    assert!(plans.iter().all(|plan| !plan
-        .commands
-        .iter()
-        .any(|command| matches!(command, Command::Attack { .. }))));
+    assert!(plans.iter().all(|plan| {
+        !plan
+            .commands
+            .iter()
+            .any(|command| matches!(command, Command::Attack { .. }))
+    }));
     act(&mut state, Command::EndTurn);
     act(&mut state, Command::EndTurn);
     assert_eq!(state.active_unit.as_deref(), Some("P1-K1"));

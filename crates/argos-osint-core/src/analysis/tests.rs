@@ -2,6 +2,7 @@ use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::GraphEdgeKind;
 
+use super::pca;
 use super::run_full_stage;
 use super::run_stage;
 use super::AnalysisRow;
@@ -11,6 +12,7 @@ use super::Finding;
 use super::FindingData;
 use super::FullSource;
 use super::Lens;
+use super::Source;
 use super::Stage;
 use super::StageStatus;
 use super::Verification;
@@ -111,6 +113,153 @@ fn full_source_products_include_the_suffix_and_verify_their_stored_evidence() {
             StageStatus::Failed,
         );
     }
+}
+
+#[test]
+fn spectrum_projection_uses_late_rows_and_verifies_across_page_boundaries() {
+    let (dataset, scope) = numeric_spectrum_fixture();
+    let rows: Vec<_> = (0..5_000)
+        .map(|index| {
+            let left = index % 4;
+            let (left, right) = if index < 4_096 {
+                (left, [1, 0, 0, 1][left])
+            } else {
+                (left * 100, left * 200)
+            };
+            numeric_spectrum_row(index, left, Some(right.to_string()))
+        })
+        .collect();
+    let scan = |page_size| {
+        let mut source =
+            FullSource::new_for_lens(&scope, dataset.clone(), Lens::Spectrum).expect("valid scope");
+        for page in rows.chunks(page_size) {
+            source.observe_page(page).expect("valid page");
+        }
+        source
+    };
+    let window = run_stage(
+        Stage::Analyze,
+        Lens::Spectrum,
+        &scope,
+        &dataset,
+        &rows[..4_096],
+        Some(5_000),
+        &[],
+    );
+    assert!(window
+        .findings
+        .iter()
+        .all(|finding| finding.title != "First principal component"));
+    let source = scan(64);
+    let mut output = source.run_stage(Stage::Analyze, Lens::Spectrum, &[]);
+    let projection = output
+        .findings
+        .iter()
+        .find(|finding| finding.title == "First principal component")
+        .expect("the correlated suffix produces an eligible projection");
+    assert_eq!(projection.denominator, Some(5_000));
+    assert_eq!(projection.verification, Verification::Estimated);
+    assert_eq!(projection.evidence[0], rows[0].id);
+    let Some(FindingData::Table { rows, .. }) = &projection.data else {
+        panic!("expected component weights");
+    };
+    assert_eq!(
+        rows.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(),
+        ["voltage", "current"],
+    );
+    let replay = scan(47);
+    let verified = replay.run_stage(Stage::Verify, Lens::Spectrum, &output.findings);
+    assert_eq!(verified.receipt.status, StageStatus::Complete);
+    assert_eq!(verified.findings[0].verification, Verification::Verified);
+
+    let numeric_summary = output.findings.first_mut().expect("numeric summary");
+    numeric_summary.limitations =
+        vec!["Normalized examples and PCA require a bounded detailed run.".to_owned()];
+    let legacy = replay.run_stage(Stage::Verify, Lens::Spectrum, &output.findings[..1]);
+    assert_eq!(legacy.receipt.status, StageStatus::Complete);
+}
+
+#[test]
+fn spectrum_projection_requires_complete_numeric_support_and_keeps_source_scope() {
+    let (dataset, scope) = numeric_spectrum_fixture();
+    let mut rows: Vec<_> = (0..16)
+        .map(|index| numeric_spectrum_row(index, index, Some((index * 100).to_string())))
+        .collect();
+    let analyze = |rows: &[AnalysisRow]| {
+        run_stage(
+            Stage::Analyze,
+            Lens::Spectrum,
+            &scope,
+            &dataset,
+            rows,
+            Some(40),
+            &[],
+        )
+    };
+    let output = analyze(&rows);
+    let projection = output
+        .findings
+        .iter()
+        .find(|finding| finding.title == "First principal component")
+        .expect("scaled copies should share one component");
+    assert!(projection.detail.contains("100.0%"));
+    assert_eq!(projection.denominator, Some(16));
+    assert!(projection
+        .limitations
+        .iter()
+        .any(|limit| limit.contains("16 of 40")));
+
+    rows[15].values[6] = Some("unavailable".to_owned());
+    assert!(analyze(&rows)
+        .findings
+        .iter()
+        .all(|finding| finding.title != "First principal component"));
+    for row in &mut rows[8..] {
+        row.values[6] = None;
+    }
+    let sparse = analyze(&rows);
+    assert!(sparse
+        .findings
+        .iter()
+        .all(|finding| finding.title != "First principal component"));
+    assert!(sparse
+        .findings
+        .iter()
+        .any(|finding| finding.title == "Normalized feature preview"));
+}
+
+fn numeric_spectrum_fixture() -> (DatasetRef, AnalysisScope) {
+    let (mut dataset, mut scope, _) = fixture();
+    dataset.fields = [
+        "asset_id",
+        "category_code",
+        "position",
+        "series",
+        "later",
+        "voltage",
+        "current",
+    ]
+    .map(str::to_owned)
+    .into();
+    scope.order_field = Some("position".to_owned());
+    scope.group_field = Some("series".to_owned());
+    scope.target_field = Some("later".to_owned());
+    (dataset, scope)
+}
+
+fn numeric_spectrum_row(index: usize, voltage: usize, current: Option<String>) -> AnalysisRow {
+    let mut values = [
+        (1_000 + index).to_string(),
+        (index % 3).to_string(),
+        index.to_string(),
+        (index % 5).to_string(),
+        (voltage * 2).to_string(),
+        voltage.to_string(),
+    ]
+    .map(Some)
+    .to_vec();
+    values.push(current);
+    AnalysisRow::new(format!("csv/{index}"), values)
 }
 
 #[test]
@@ -248,10 +397,8 @@ fn full_run_fans_out_with_one_profile_and_verifies_every_lens() {
         .iter()
         .any(|finding| finding.lens == Some(Lens::Pulse)
             && finding.verification == Verification::Estimated));
-    assert!(findings.iter().any(|finding| {
-        finding.lens == Some(Lens::Spectrum)
-            && finding.title == "First principal component"
-            && finding.detail.contains("100.0%")
+    assert!(!findings.iter().any(|finding| {
+        finding.lens == Some(Lens::Spectrum) && finding.title == "First principal component"
     }));
     assert!(findings
         .iter()
@@ -265,6 +412,33 @@ fn full_run_fans_out_with_one_profile_and_verifies_every_lens() {
             "{lens:?} lacks verification"
         );
     }
+}
+
+#[test]
+fn spectrum_replays_a_legacy_projection_without_reusing_it_for_new_findings() {
+    let (dataset, scope, rows) = fixture();
+    let total = Some(rows.len() as u64);
+    let source = Source {
+        scope: &scope,
+        dataset: &dataset,
+        rows: &rows,
+        total_rows: total,
+        fields: (0..dataset.fields.len()).collect(),
+    };
+    let legacy = pca::legacy_first_component(&source, &[1, 2])
+        .expect("legacy method included numeric role fields")
+        .with_stage(Stage::Analyze);
+    let output = run_stage(
+        Stage::Verify,
+        Lens::Spectrum,
+        &scope,
+        &dataset,
+        &rows,
+        total,
+        &[legacy],
+    );
+    assert_eq!(output.receipt.status, StageStatus::Complete);
+    assert_eq!(output.findings[0].verification, Verification::Verified);
 }
 
 #[test]

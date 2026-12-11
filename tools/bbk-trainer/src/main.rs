@@ -1,27 +1,39 @@
-//! Offline simulations and policy training on the same pure BBK engine the app uses.
+//! Offline BBK and dataset policy benchmarks using the pure application engines.
 
+#[allow(dead_code, unused_imports)]
+#[path = "../../../crates/argos-osint-core/src/analysis.rs"]
+mod analysis;
 // The backend crate also builds RocksDB and workstation services. Compile only
 // the engine modules for this offline binary, with the workspace lockfile.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
 mod bbk;
-mod dataset;
+mod dataset_fixture;
+mod gnn_benchmark;
+#[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
+mod graph_policy;
 mod matches;
+mod neural_benchmark;
 mod report;
-mod train;
+mod simulation;
 
 use std::fs;
+use std::io;
 use std::io::BufWriter;
-use std::io::Read;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 use anyhow::Result;
+use clap::Args;
 use clap::Parser;
 use clap::Subcommand;
 use serde::Serialize;
+
+use crate::neural_benchmark::Worker;
+use crate::neural_benchmark::WorkerMode;
+use crate::simulation::MatchSchedule;
 
 #[derive(Parser)]
 #[command(about, version)]
@@ -30,9 +42,48 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args)]
+struct NeuralMatchArgs {
+    #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+    mode_suite: simulation::ModeSuite,
+    /// Balance 2v2 and 3v3 within each mode.
+    #[arg(long)]
+    squads: bool,
+    #[arg(long, default_value = "python3")]
+    python: PathBuf,
+    #[arg(long)]
+    worker: PathBuf,
+    #[arg(long)]
+    checkpoint: PathBuf,
+    /// Play a frozen greedy checkpoint from the opposite seat.
+    #[arg(long)]
+    opponent_checkpoint: Option<PathBuf>,
+    #[arg(long, value_enum)]
+    variant: neural_benchmark::Variant,
+}
+
+impl NeuralMatchArgs {
+    fn schedule(&self, pairs: u32, seed: u64) -> Result<MatchSchedule> {
+        MatchSchedule::new(pairs, seed, self.mode_suite, self.squads)
+    }
+
+    fn spawn(&self, mode: WorkerMode) -> Result<(Worker, Option<Worker>)> {
+        let spawn = |checkpoint: &Path, mode| {
+            Worker::spawn(&self.python, &self.worker, checkpoint, self.variant, mode)
+        };
+        let learner = spawn(&self.checkpoint, mode)?;
+        let opponent = self
+            .opponent_checkpoint
+            .as_deref()
+            .map(|checkpoint| spawn(checkpoint, WorkerMode::Greedy))
+            .transpose()?;
+        Ok((learner, opponent))
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Compare the same seeded games under V2 and V3.
+    /// Compare seeded games under V2 and V3 using deterministic policies.
     Balance {
         #[arg(long, value_enum, default_value_t = matches::Suite::Calibration)]
         suite: matches::Suite,
@@ -41,65 +92,71 @@ enum Command {
         seeds: u16,
         #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
         jobs: u8,
-        /// Re-run the same matrix with this model on both teams under V3.
-        #[arg(long)]
-        model: Option<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
-    /// Write versioned V3, search-labelled candidate groups from complete games.
-    Generate {
-        #[arg(long, value_enum, default_value_t = dataset::Split::Train)]
-        split: dataset::Split,
-        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    /// Run version-4 games and optionally emit unit-local transitions as JSONL.
+    Simulate {
+        #[arg(long, default_value_t = simulation::DEFAULT_GAMES, value_parser = clap::value_parser!(u32).range(1..=100_000))]
         games: u32,
-        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=256))]
-        rollouts: u16,
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=8))]
-        horizon: u8,
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-        jobs: u8,
         #[arg(long, default_value_t = 0)]
         seed: u64,
-        /// Repeat for the completed calibration, varied and unequal V2/V3 suites.
+        #[arg(long, value_enum, default_value_t = simulation::Split::Train)]
+        split: simulation::Split,
         #[arg(long)]
-        balance_report: Vec<PathBuf>,
-        /// Optionally mix in self-play by an existing checkpoint.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        #[arg(long)]
-        output: PathBuf,
+        transitions: Option<PathBuf>,
     },
-    /// Fit candidate rankings on CPU and export native-compatible FP32 weights.
-    Train {
-        #[arg(long)]
-        dataset: PathBuf,
-        #[arg(long)]
-        validation: Option<PathBuf>,
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=40))]
-        epochs: u8,
-        #[arg(long, default_value_t = 128, value_parser = clap::value_parser!(u16).range(1..=512))]
-        batch_size: u16,
-        #[arg(long, default_value_t = 5)]
+    /// Train a graph policy readout and compare it with the planner on paired held-out games.
+    BenchmarkPolicy {
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u32).range(1..=512))]
+        training_games: u32,
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+        pairs: u32,
+        #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long)]
-        output: PathBuf,
     },
-    /// Evaluate a candidate against independent held-out opponents.
-    Evaluate {
-        #[arg(long)]
-        model: PathBuf,
-        #[arg(long)]
-        previous_model: Option<PathBuf>,
-        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=128))]
-        seeds: u16,
-        #[arg(long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(1..=8))]
-        jobs: u8,
-        #[arg(long)]
-        output: PathBuf,
+    /// Export observation-only planner decisions for offline neural training as JSONL.
+    NeuralTraining {
+        #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u32).range(1..=512))]
+        games: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long, value_enum, default_value_t = simulation::ModeSuite::ClassicControl)]
+        mode_suite: simulation::ModeSuite,
     },
+    /// Compare a trained neural policy with the planner or a frozen checkpoint.
+    BenchmarkNeural {
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+        pairs: u32,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Reset recurrent memory for each decision, retaining the temporal window.
+        #[arg(long)]
+        reset_gru: bool,
+        #[command(flatten)]
+        matchup: NeuralMatchArgs,
+    },
+    /// Sample a trained neural policy on training starts and emit JSONL.
+    RolloutNeural {
+        #[arg(long, default_value_t = 48, value_parser = clap::value_parser!(u32).range(1..=256))]
+        pairs: u32,
+        #[arg(long, default_value_t = 17319)]
+        seed: u64,
+        /// Export pooled authoritative squad state to the trainer's JSONL.
+        #[arg(long, requires = "squads")]
+        centralized_critic: bool,
+        #[command(flatten)]
+        matchup: NeuralMatchArgs,
+    },
+    /// Export synthetic dataset cases with production lens verification receipts.
+    DatasetFixtures,
+    /// Validate an exported dataset decision model and its cross-runtime probes.
+    ValidateDatasetPolicy {
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Profile the message-passing inference prototype on a synthetic graph.
+    ProfileEncoder,
 }
 
 fn main() -> Result<()> {
@@ -108,89 +165,90 @@ fn main() -> Result<()> {
             suite,
             seeds,
             jobs,
-            model,
             output,
-        } => {
-            let model = load_model(model.as_deref())?;
-            let result = report::balance(suite, seeds, jobs, model.as_ref())?;
-            write_json(&output, &result)
-        }
-        Command::Generate {
-            split,
+        } => write_json(&output, &report::balance(suite, seeds, jobs)?),
+        Command::Simulate {
             games,
-            rollouts,
-            horizon,
-            jobs,
             seed,
-            balance_report,
-            checkpoint,
-            output,
+            split,
+            transitions,
         } => {
-            if games > 1000 || !balance_report.is_empty() {
-                report::verify_calibration(&balance_report)?;
-            }
-            let checkpoint = load_model(checkpoint.as_deref())?;
-            let summary = dataset::generate(
-                &output,
-                dataset::Generation {
-                    split,
-                    games,
-                    rollouts,
-                    horizon,
-                    jobs,
-                    seed,
-                },
-                checkpoint.as_ref(),
-            )?;
-            println!("{}", serde_json::to_string(&summary)?);
+            let report = if let Some(path) = transitions {
+                write_file(&path, |writer| {
+                    simulation::simulate(games, seed, split, Some(writer))
+                })?
+            } else {
+                simulation::simulate(games, seed, split, None)?
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Command::Train {
-            dataset,
-            validation,
-            checkpoint,
-            epochs,
-            batch_size,
+        Command::BenchmarkPolicy {
+            training_games,
+            pairs,
             seed,
-            output,
         } => {
-            let checkpoint = load_model(checkpoint.as_deref())?;
-            let (model, receipt) = train::train(
-                &dataset,
-                validation.as_deref(),
-                checkpoint.as_ref(),
-                epochs,
-                usize::from(batch_size),
-                seed,
-            )?;
-            write_file(&output, |writer| Ok(writer.write_all(&model.to_bytes())?))?;
-            println!("{}", serde_json::to_string(&receipt)?);
+            let report = simulation::benchmark_policy(training_games, pairs, seed)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
-        Command::Evaluate {
-            model,
-            previous_model,
-            seeds,
-            jobs,
-            output,
+        Command::NeuralTraining {
+            games,
+            seed,
+            mode_suite,
         } => {
-            let candidate = load_model(Some(&model))?.context("candidate model required")?;
-            let previous = load_model(previous_model.as_deref())?;
-            let result = report::evaluate(&candidate, previous.as_ref(), seeds, jobs)?;
-            write_json(&output, &result)
+            let mut output = BufWriter::new(io::stdout().lock());
+            simulation::write_neural_training(games, seed, mode_suite, &mut output)
+        }
+        Command::BenchmarkNeural {
+            pairs,
+            seed,
+            reset_gru,
+            matchup,
+        } => {
+            let schedule = matchup.schedule(pairs, seed)?;
+            let mode = if reset_gru {
+                WorkerMode::GreedyResetGru
+            } else {
+                WorkerMode::Greedy
+            };
+            let (worker, opponent) = matchup.spawn(mode)?;
+            let report = simulation::benchmark_neural(schedule, matchup.variant, worker, opponent)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(())
+        }
+        Command::RolloutNeural {
+            pairs,
+            seed,
+            centralized_critic,
+            matchup,
+        } => {
+            let schedule = matchup.schedule(pairs, seed)?;
+            let (worker, opponent) = matchup.spawn(WorkerMode::Sample(seed))?;
+            let mut output = BufWriter::new(io::stdout().lock());
+            simulation::write_neural_rollout(
+                schedule,
+                worker,
+                opponent,
+                centralized_critic,
+                &mut output,
+            )
+        }
+        Command::DatasetFixtures => dataset_fixture::write_fixtures(),
+        Command::ValidateDatasetPolicy { input } => {
+            let bytes = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
+            analysis::deep_sets::DeepSetsPolicy::from_json(&bytes)
+                .context("validate the dataset model and its inference probes")?;
+            Ok(())
+        }
+        Command::ProfileEncoder => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&graph_policy::profile_fixture()?)?
+            );
+            Ok(())
         }
     }
-}
-
-fn load_model(path: Option<&Path>) -> Result<Option<bbk::policy::Policy>> {
-    path.map(|path| {
-        let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let mut bytes = Vec::with_capacity(bbk::policy::MODEL_BYTES);
-        file.take((bbk::policy::MODEL_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        bbk::policy::Policy::from_bytes(&bytes).with_context(|| format!("load {}", path.display()))
-    })
-    .transpose()
 }
 
 fn write_json(output: &Path, value: &impl Serialize) -> Result<()> {

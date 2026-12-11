@@ -1,4 +1,4 @@
-//! Seeded matches used by calibration, dataset generation and qualification.
+//! Seeded legacy matches used by the V2/V3 calibration reports.
 
 use anyhow::Context as _;
 use anyhow::Result;
@@ -22,10 +22,6 @@ use serde::Serialize;
 use crate::bbk::autopilot;
 use crate::bbk::perspective;
 use crate::bbk::planner;
-use crate::bbk::policy::Policy;
-use crate::bbk::policy::INPUTS;
-use crate::bbk::search;
-use crate::bbk::search::SearchConfig;
 use crate::bbk::Actor;
 use crate::bbk::GameState;
 
@@ -331,30 +327,13 @@ fn set(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Contestant<'a> {
+pub(crate) enum Contestant {
     Legacy,
     Planner,
     Random,
     Offensive,
     Defensive,
     Sacrifice,
-    Neural(&'a Policy),
-    Teacher,
-}
-
-impl Contestant<'_> {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Legacy => "historical_top_plan",
-            Self::Planner => "deterministic_planner",
-            Self::Random => "random_legal_route",
-            Self::Offensive => "offensive",
-            Self::Defensive => "defensive",
-            Self::Sacrifice => "intentional_ally_sacrifice",
-            Self::Neural(_) => "policy_network",
-            Self::Teacher => "search_teacher",
-        }
-    }
 }
 
 #[derive(Default)]
@@ -378,7 +357,6 @@ pub(crate) struct Stats {
     pub sacrifice_attempts_by_team: [u32; 2],
     pub commands: [u64; 2],
     pub rejections: [u64; 2],
-    pub model_micros: [Vec<u128>; 2],
 }
 
 impl Stats {
@@ -452,36 +430,16 @@ impl Stats {
     }
 }
 
-pub(crate) struct Decision {
-    pub turn: u32,
-    pub team: Team,
-    pub rows: Vec<Row>,
-    pub selected: usize,
-}
-
-pub(crate) struct Row {
-    pub features: [f32; INPUTS],
-    pub score: f32,
-    pub rank: usize,
-}
-
 pub(crate) struct Played {
     pub outcome: Option<Outcome>,
     pub turns: u32,
     pub first: Team,
     pub stats: Stats,
-    pub decisions: Vec<Decision>,
 }
 
-pub(crate) fn play(
-    rules: &Ruleset,
-    trial: &Trial,
-    contestants: [Contestant<'_>; 2],
-    teacher: Option<SearchConfig>,
-) -> Result<Played> {
+pub(crate) fn play(rules: &Ruleset, trial: &Trial, contestants: [Contestant; 2]) -> Result<Played> {
     let (mut state, mut stats) = trial.setup(rules)?;
     let mut random = Random(mix(trial.seed ^ 0x517c_c1b7_2722_0a95));
-    let mut decisions = Vec::new();
     let mut tracked_turn = 0;
     let mut attempts = 0;
     while state.status == SessionStatus::Active && state.turn <= TURN_LIMIT {
@@ -497,7 +455,7 @@ pub(crate) fn play(
         attempts += 1;
         let (commands, sacrifice) = if attempts >= REPLAN_LIMIT {
             (vec![Command::EndTurn], false)
-        } else if matches!(contestant, Contestant::Legacy) && teacher.is_none() {
+        } else if matches!(contestant, Contestant::Legacy) {
             let belief = perspective::belief_state(&state, team);
             let plan = planner::shortlist(&belief, rules).into_iter().next();
             (
@@ -510,44 +468,7 @@ pub(crate) fn play(
                 !candidates.is_empty(),
                 "no routes for active unit {unit_id}"
             );
-            let scores = teacher
-                .map(|config| search::score_candidates(&state, &candidates, random.next(), config));
-            let selected = select(
-                contestant,
-                &candidates,
-                scores.as_deref(),
-                &mut stats.model_micros[team.index()],
-                &mut random,
-            );
-            if let Some(scores) = scores {
-                anyhow::ensure!(
-                    candidates.len() == scores.len()
-                        && scores.iter().all(|value| value.is_finite()),
-                    "invalid search scores"
-                );
-                let mut ranks = vec![0; candidates.len()];
-                let mut indices: Vec<_> = (0..candidates.len()).collect();
-                indices.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-                for (rank, index) in indices.into_iter().enumerate() {
-                    ranks[index] = rank;
-                }
-                let rows = candidates
-                    .iter()
-                    .zip(scores)
-                    .zip(ranks)
-                    .map(|((candidate, score), rank)| Row {
-                        features: candidate.features,
-                        score,
-                        rank,
-                    })
-                    .collect();
-                decisions.push(Decision {
-                    turn,
-                    team,
-                    rows,
-                    selected,
-                });
-            }
+            let selected = select(contestant, &candidates, &mut random);
             let candidate = &candidates[selected];
             let sacrifice = matches!(contestant, Contestant::Sacrifice)
                 && candidate.evidence.ally_deaths > 0
@@ -591,15 +512,12 @@ pub(crate) fn play(
         turns: state.turn.min(TURN_LIMIT),
         first: state.first_team,
         stats,
-        decisions,
     })
 }
 
 fn select(
-    contestant: Contestant<'_>,
+    contestant: Contestant,
     candidates: &[autopilot::Candidate],
-    scores: Option<&[f32]>,
-    model_micros: &mut Vec<u128>,
     random: &mut Random,
 ) -> usize {
     match contestant {
@@ -619,22 +537,6 @@ fn select(
                 candidate.evidence.ally_deaths > 0 && candidate.evidence.allied_ghosts > 0
             })
             .unwrap_or(0),
-        Contestant::Neural(policy) => {
-            let start = std::time::Instant::now();
-            let ranking = autopilot::rank(candidates, Some(policy));
-            model_micros.push(start.elapsed().as_micros());
-            ranking.first().map_or(0, |score| score.index)
-        }
-        Contestant::Teacher => scores
-            .and_then(|scores| {
-                scores
-                    .iter()
-                    .enumerate()
-                    .max_by(|(a_index, a), (b_index, b)| {
-                        a.total_cmp(b).then_with(|| b_index.cmp(a_index))
-                    })
-            })
-            .map_or(0, |(index, _)| index),
     }
 }
 

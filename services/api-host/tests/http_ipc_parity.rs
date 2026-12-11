@@ -60,6 +60,7 @@ use argos_osint_core::storage::repo::Repository;
 use argos_osint_core::storage::server;
 use argos_osint_core::storage::setup_jobs as core_setup_jobs;
 use fleetworks_contracts::actor_index::ActorIndexLimits;
+use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
@@ -76,6 +77,8 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
+use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_RECOMMENDATIONS_FEATURE;
 use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::bbk::AppPhase;
@@ -87,6 +90,7 @@ use fleetworks_contracts::bbk::Command as BbkCommand;
 use fleetworks_contracts::bbk::CommandRequest as BbkCommandRequest;
 use fleetworks_contracts::bbk::ControlRequest as BbkControlRequest;
 use fleetworks_contracts::bbk::Controller as BbkController;
+use fleetworks_contracts::bbk::GameMode;
 use fleetworks_contracts::bbk::HistoryQuery as BbkHistoryQuery;
 use fleetworks_contracts::bbk::RejectionCode;
 use fleetworks_contracts::bbk::RosterEntry;
@@ -94,6 +98,7 @@ use fleetworks_contracts::bbk::SessionCreateRequest;
 use fleetworks_contracts::bbk::SessionQuery;
 use fleetworks_contracts::bbk::SessionStatus;
 use fleetworks_contracts::bbk::SessionsQuery;
+use fleetworks_contracts::bbk::SimulationConfig;
 use fleetworks_contracts::bbk::UnitControl as BbkUnitControl;
 use fleetworks_contracts::bbk::UnitKind;
 use fleetworks_contracts::bbk::BBK_APP_ID;
@@ -756,8 +761,102 @@ const BBK_OPERATIONS: [&str; 11] = [
     "bbk_resume",
 ];
 
-/// BBK over IPC: health-gated listing, idempotent create, confirmed command, replayed and
-/// stale requests, history without private state, pause/resume and independent Auto pilot. Distributed HTTP answers 404 for every Apps route.
+async fn verify_bbk_classic_v4_ipc(client: &Client) {
+    let create = SessionCreateRequest {
+        request_id: "parity-bbk-v4".into(),
+        name: Some("Classic fixture".into()),
+        p1: vec![RosterEntry::new(UnitKind::Knight, false)],
+        p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+        simulation: Some(SimulationConfig {
+            mode: GameMode::Classic,
+            initial_hour: 22,
+        }),
+    };
+    // Control reaches the service to support legacy request retries.
+    // Discovery is rejected by the client before an IPC request.
+    for (mode, expected) in [
+        (GameMode::Control, ClientError::Status(400)),
+        (GameMode::Discovery, ClientError::InvalidRequest),
+    ] {
+        let training = SessionCreateRequest {
+            simulation: Some(SimulationConfig {
+                mode,
+                initial_hour: 22,
+            }),
+            ..create.clone()
+        };
+        assert_eq!(
+            client.bbk_create_session(&training).await.unwrap_err(),
+            expected,
+            "{mode:?} is an offline simulation objective"
+        );
+    }
+    let created = client.bbk_create_session(&create).await.expect("create V4");
+    let view = client
+        .bbk_session(&SessionQuery {
+            session: created.session,
+            perspective: created.first_team,
+            public_view: false,
+        })
+        .await
+        .expect("resume in the first unit's perspective");
+    let active = view.active().expect("active unit is visible");
+    let board = view.environment.as_ref().expect("V4 board projection");
+    assert_eq!(view.ruleset_version, 4);
+    assert_eq!(
+        (board.mode, board.hour, board.sight_radius),
+        (GameMode::Classic, 22, 5)
+    );
+    assert!(board.control_zone.is_empty());
+    assert!(board.visible_cells.contains(&active.cell));
+    assert_eq!(board.observer.as_deref(), Some(active.id.as_str()));
+    assert_eq!(
+        view.units.len(),
+        1,
+        "the distant enemy is outside unit sight"
+    );
+    let public = client
+        .bbk_session(&SessionQuery {
+            session: view.session.clone(),
+            perspective: created.first_team,
+            public_view: true,
+        })
+        .await
+        .expect("read V4 Public board through Embedded IPC");
+    assert!(public.public_view);
+    assert_eq!(public.units.len(), 2);
+    assert!(public.bombs.is_empty());
+    assert!(public.environment.unwrap().observer.is_none());
+    let command = BbkCommandRequest {
+        v: BBK_PROTOCOL_VERSION,
+        session: view.session.clone(),
+        perspective: active.team,
+        unit: active.id.clone(),
+        expected_revision: view.revision,
+        request_id: "parity-bbk-v4-close".into(),
+        controller_epoch: view.controller_epoch,
+        commands: vec![BbkCommand::EndTurn],
+    };
+    let ended = client.bbk_command(&command).await.expect("close a V4 turn");
+    assert_eq!(ended.accepted, 1);
+    let replay = client
+        .bbk_command(&command)
+        .await
+        .expect("reconcile the close");
+    assert!(replay.replayed);
+    assert_eq!(replay.revision, ended.revision);
+    for receipt in [ended, replay] {
+        let view = receipt.view;
+        let board = view.environment.expect("V4 board projection");
+        assert_eq!(
+            (board.hour, board.completed_turns, board.sight_radius),
+            (0, 1, 5)
+        );
+    }
+}
+
+/// BBK over IPC covers the live and replayed commands, history, control and autopilot.
+/// Distributed HTTP answers 404 for every Apps route.
 async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport) {
     let create = SessionCreateRequest {
         request_id: format!("parity-bbk-{transport}"),
@@ -767,6 +866,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             RosterEntry::new(UnitKind::Knight, false),
         ],
         p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+        simulation: None,
     };
     if transport == "ipc" {
         let apps = client.apps().await.expect("apps over IPC");
@@ -795,6 +895,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .bbk_session(&SessionQuery {
                 session: session.clone(),
                 perspective,
+                public_view: false,
             })
             .await
             .expect("read BBK session");
@@ -836,6 +937,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .bbk_history(&BbkHistoryQuery {
                 session: session.clone(),
                 perspective,
+                public_view: false,
                 after_turn: None,
                 limit: None,
             })
@@ -921,6 +1023,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         assert!(
             matches!(progress.events.last(), Some(AutopilotProgressEvent::Published { revision, .. }) if *revision == receipt.revision)
         );
+        Box::pin(verify_bbk_classic_v4_ipc(client)).await;
     } else {
         let missing = ClientError::Status(404);
         assert_eq!(client.apps().await.unwrap_err(), missing);
@@ -938,6 +1041,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         let query = SessionQuery {
             session: "bbk-missing".to_owned(),
             perspective: fleetworks_contracts::bbk::Team::P1,
+            public_view: false,
         };
         assert_eq!(client.bbk_session(&query).await.unwrap_err(), missing);
         let progress = AutopilotProgressQuery {
@@ -1626,6 +1730,162 @@ async fn verify_confirmed_analysis_builds(
     (status, *first)
 }
 
+async fn verify_analysis_exploration(
+    base: &Client,
+    client: &Client,
+    scope: &AnalysisScope,
+    registration_id: &str,
+) -> (AnalysisRequest, Box<AnalysisExploration>) {
+    let capabilities: Capabilities = client.get(CAPABILITIES_PATH).await.unwrap();
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_EXPLORATION_FEATURE));
+    assert!(capabilities
+        .features
+        .iter()
+        .any(|feature| feature == ANALYSIS_EXPLORATION_NEXT_FEATURE));
+    let request_id = "explore-current-revision".to_owned();
+    let latest = AnalysisRequest::LatestExploration {
+        scope: scope.clone(),
+    };
+    let status = AnalysisRequest::ExplorationStatus {
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    for request in [&latest, &status] {
+        assert_eq!(
+            client.analysis(request.clone()).await,
+            Ok(AnalysisResponse::Exploration(None))
+        );
+    }
+    let start = AnalysisRequest::ExplorationStart {
+        scope: scope.clone(),
+        request_id: request_id.clone(),
+        registration_id: registration_id.to_owned(),
+    };
+    let AnalysisResponse::Exploration(Some(started)) =
+        client.analysis(start.clone()).await.unwrap()
+    else {
+        panic!("expected the admitted journey");
+    };
+    let AnalysisResponse::Exploration(Some(replayed)) = client.analysis(start).await.unwrap()
+    else {
+        panic!("expected the same admitted journey");
+    };
+    assert_eq!(replayed.run.job_id, started.run.job_id);
+    assert_eq!(started.run.lens, Lens::Ensemble);
+    assert_eq!(started.context.rows_profiled, 4);
+    assert!(started.context.eligible_lenses.contains(&started.run.lens));
+    assert_eq!(started.context.policy_version, "rule-based-v1");
+    assert_eq!(started.run.scope.revision, scope.revision);
+
+    let stale_scope = AnalysisScope::new(scope.dataset.clone(), "other-revision".to_owned());
+    assert_eq!(
+        client
+            .analysis(AnalysisRequest::ExplorationStart {
+                scope: stale_scope,
+                request_id,
+                registration_id: registration_id.to_owned(),
+            })
+            .await,
+        Err(ClientError::Status(409)),
+    );
+
+    let other_context = register_analysis_workstation(
+        base,
+        "analysis-exploration-other-registration",
+        "install-analysis-explorer-other-0003",
+    )
+    .await;
+    let other = base.with_registered_context(&other_context).unwrap();
+    let exact_job = AnalysisRequest::ExplorationJob {
+        job_id: started.run.job_id.clone(),
+    };
+    assert_eq!(
+        other.analysis(exact_job.clone()).await,
+        Err(ClientError::Status(404))
+    );
+    assert_eq!(
+        other.analysis(latest.clone()).await,
+        Ok(AnalysisResponse::Exploration(None))
+    );
+
+    await_analysis_completion(client, &started.run.job_id).await;
+    let AnalysisResponse::Exploration(Some(completed)) = client.analysis(exact_job).await.unwrap()
+    else {
+        panic!("expected a completed journey");
+    };
+    let publication = completed
+        .publication
+        .as_ref()
+        .expect("verified publication");
+    assert_eq!(publication.job_id, completed.run.job_id);
+    assert_eq!(publication.lens, completed.run.lens);
+    assert_eq!(completed.context, started.context);
+    assert_eq!(
+        client.analysis(latest.clone()).await,
+        Ok(AnalysisResponse::Exploration(Some(completed.clone())))
+    );
+    assert_eq!(
+        client.analysis(status).await,
+        Ok(AnalysisResponse::Exploration(Some(completed.clone())))
+    );
+    let next = |request_id: &str, registration_id: &str| AnalysisRequest::ExplorationNext {
+        previous_job_id: completed.run.job_id.clone(),
+        request_id: request_id.to_owned(),
+        registration_id: registration_id.to_owned(),
+    };
+    assert_eq!(
+        other
+            .analysis(next("other-next", &other_context.registration_id))
+            .await,
+        Err(ClientError::Status(404))
+    );
+    let next_request = next("explore-next", registration_id);
+    let duplicate = next("explore-next-concurrent", registration_id);
+    let (successor, concurrent) = tokio::join!(
+        Box::pin(client.analysis(next_request.clone())),
+        Box::pin(client.analysis(duplicate)),
+    );
+    let (
+        AnalysisResponse::Exploration(Some(successor)),
+        AnalysisResponse::Exploration(Some(concurrent)),
+    ) = (successor.unwrap(), concurrent.unwrap())
+    else {
+        panic!("expected both requests to resolve to a continuation")
+    };
+    assert_eq!(successor.run.job_id, concurrent.run.job_id);
+    assert_ne!(successor.run.lens, completed.run.lens);
+    assert_eq!(successor.run.scope.revision, scope.revision);
+    assert_eq!(
+        successor.context.profile_job_id,
+        completed.context.profile_job_id
+    );
+    assert!(successor.context.eligible_lenses.iter().all(|lens| {
+        *lens != completed.run.lens && completed.context.eligible_lenses.contains(lens)
+    }));
+    await_analysis_completion(client, &successor.run.job_id).await;
+    let next_status = AnalysisRequest::ExplorationStatus {
+        request_id: "explore-next".to_owned(),
+        registration_id: registration_id.to_owned(),
+    };
+    let AnalysisResponse::Exploration(Some(continued)) =
+        client.analysis(next_status.clone()).await.unwrap()
+    else {
+        panic!("expected published continuation");
+    };
+    assert_eq!(continued.run.job_id, successor.run.job_id);
+    assert!(continued.publication.is_some());
+    for request in [latest, next_request] {
+        assert_eq!(
+            client.analysis(request).await,
+            Ok(AnalysisResponse::Exploration(Some(continued.clone())))
+        );
+    }
+    (next_status, continued)
+}
+
 #[tokio::test]
 async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     let home = tempfile::tempdir().expect("analysis companion home");
@@ -1661,11 +1921,19 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
             name: Some("Analysis fixture".to_owned()),
             p1: vec![RosterEntry::new(UnitKind::Knight, false)],
             p2: vec![RosterEntry::new(UnitKind::Bomber, false)],
+            simulation: None,
         })
         .await
         .expect("create BBK analysis source");
     let published = Box::pin(verify_analysis_ipc(&base, &registration, fixtures.path())).await;
     let (confirmed_status, confirmed) = Box::pin(verify_confirmed_analysis_builds(
+        &registered,
+        &published.scope,
+        &registration.registration_id,
+    ))
+    .await;
+    let (exploration_status, exploration) = Box::pin(verify_analysis_exploration(
+        &base,
         &registered,
         &published.scope,
         &registration.registration_id,
@@ -1689,6 +1957,10 @@ async fn analysis_jobs_publish_over_embedded_ipc_and_survive_restart() {
     assert_eq!(
         client.analysis(confirmed_status).await,
         Ok(AnalysisResponse::BuildAttempt(Some(Box::new(confirmed))))
+    );
+    assert_eq!(
+        client.analysis(exploration_status).await,
+        Ok(AnalysisResponse::Exploration(Some(exploration)))
     );
     assert_eq!(
         dataset_profile(&client, &profile_scope).await,

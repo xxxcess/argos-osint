@@ -1946,6 +1946,7 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .finish(MetalFinish::Gunmetal)
         .on_press_tx(State::return_from_actor_catalog)
         .build(kit, preferences, None);
+    let browsing = matches!(state.brain.results, Load::Idle);
     let header = rune::row()
         .center_y()
         .gap(12.0)
@@ -1959,6 +1960,16 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 preferences,
                 kit,
             )
+        }))
+        .children(browsing.then(|| {
+            ActionButton::new("Refresh records")
+                .key("actor-catalog-refresh")
+                .icon(&icons::REFRESH)
+                .finish(MetalFinish::Gunmetal)
+                .busy(state.actor_catalog.busy && state.actor_catalog.refreshing)
+                .disabled(state.actor_catalog.busy)
+                .on_press_tx(State::refresh_actor_catalog)
+                .build(kit, preferences, None)
         }));
     let search = TextInput::new(&state.brain.query)
         .label("Search actors")
@@ -1971,7 +1982,6 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
         .key(crate::search_catalog::ACTOR_SEARCH);
-    let browsing = matches!(state.brain.results, Load::Idle);
     let results = if browsing {
         actor_catalog_records(state, preferences, kit)
     } else {
@@ -1990,22 +2000,60 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .pt(18.0)
                 .gap(10.0)
                 .child(header)
-                .child(search),
+                .child(search)
+                .children(actor_seed_notice(state, preferences, kit)),
         )
         .child(
-            scroll(results.key("actor-results"), "search-category-results")
-                .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
-                .on_at_bottom(move |state: &mut State, at_bottom| {
-                    // A page that fits may start at the bottom. It still offers Load more.
-                    if browsing
-                        && at_bottom
-                        && scrolled.get()
-                        && state.actor_catalog.continue_automatically()
-                    {
-                        state.load_actor_catalog();
-                    }
-                }),
+            scroll(
+                results.key("actor-results"),
+                crate::search_catalog::ACTOR_CATALOG_SCROLL,
+            )
+            .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
+            .on_at_bottom(move |state: &mut State, at_bottom| {
+                // A page that fits may start at the bottom. It still offers Load more.
+                if browsing
+                    && at_bottom
+                    && scrolled.get()
+                    && state.actor_catalog.continue_automatically()
+                {
+                    state.load_actor_catalog();
+                }
+            }),
         )
+}
+
+pub(crate) fn actor_seed_notice(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    let check = crate::startup_checks::scoped_readiness(state)?
+        .checks
+        .iter()
+        .find(|check| check.id == ReadinessCheckId::ActorCatalog)?;
+    if !state.readiness_check_fresh(check) {
+        return None;
+    }
+    let message = match check.reason_code.as_str() {
+        "database_seed_paused" => "Actor seeding is paused. Records may be incomplete.",
+        "database_seed_running" => "Actor seeding is in progress. Records may be incomplete.",
+        _ => return None,
+    };
+    Some(
+        rune::row()
+            .key("actor-seed-notice")
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(quiet(message, kit).role("status").wrap())
+            .child(
+                ActionButton::new("View Jobs")
+                    .key("actor-seed-jobs")
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press_tx(|state: &mut State, tx| state.navigate_destination(Page::Jobs, tx))
+                    .build(kit, preferences, None),
+            ),
+    )
 }
 
 fn actor_search_results(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -2172,6 +2220,9 @@ fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit)
         return list.child(ui_components::skeleton_actor_results(preferences, kit));
     } else if catalog.rows.is_empty() {
         return list.child(quiet("No actors in the catalog.", kit));
+    }
+    if catalog.refreshing {
+        return list;
     }
     if catalog.at_limit() && catalog.next.is_some() {
         return list.child(quiet(

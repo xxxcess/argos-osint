@@ -28,6 +28,9 @@ pub struct AppEntry {
     /// The registered workstation's newest resumable session, when supported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_session: Option<String>,
+    /// App-specific capabilities advertised by the serving companion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 impl AppEntry {

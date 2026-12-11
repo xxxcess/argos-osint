@@ -30,6 +30,7 @@ const MAX_MARKS: usize = 32;
 struct Marks<'a> {
     finding: usize,
     selected: Option<usize>,
+    interactive: bool,
     kit: &'a Kit,
 }
 
@@ -44,6 +45,12 @@ impl Marks<'_> {
 
     fn button(&self, index: usize, label: String) -> El {
         let finding = self.finding;
+        if !self.interactive {
+            return rune::row()
+                .key(format!("analysis-visual-{finding}-{index}"))
+                .role("group")
+                .label(label);
+        }
         rune::row()
             .key(format!("analysis-visual-{finding}-{index}"))
             .role("button")
@@ -173,6 +180,7 @@ pub(super) fn chart(
     finding: usize,
     width: f32,
     selected: Option<usize>,
+    interactive: bool,
     kit: &Kit,
 ) -> Option<El> {
     if !(220.0..=1024.0).contains(&width) || !(1..=MAX_MARKS).contains(&data.marks.len()) {
@@ -181,6 +189,7 @@ pub(super) fn chart(
     let marks = Marks {
         finding,
         selected,
+        interactive,
         kit,
     };
     let plot_width = width - INSET * 2.0;
@@ -634,6 +643,7 @@ pub(super) fn relationship_graph(
     finding: usize,
     width: f32,
     selected: Option<usize>,
+    interactive: bool,
     kit: &Kit,
 ) -> Option<El> {
     if !(260.0..=1024.0).contains(&width)
@@ -664,6 +674,7 @@ pub(super) fn relationship_graph(
     let marks = Marks {
         finding,
         selected,
+        interactive,
         kit,
     };
     let plot_width = width - INSET * 2.0;

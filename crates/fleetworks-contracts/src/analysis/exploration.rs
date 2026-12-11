@@ -1,0 +1,92 @@
+//! Authorized exploration receipts for the Data journey.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::AnalysisRun;
+use super::Lens;
+use super::ProfileColumn;
+use super::PublishedProduct;
+use super::RunStatus;
+use super::Stage;
+use super::StageStatus;
+
+/// Observed dataset-to-field graph and the policy choice used to start a run.
+/// The profile contains schema and aggregate counts only.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ExplorationContext {
+    pub source_title: String,
+    pub profile_job_id: String,
+    pub observed_fields: Vec<ProfileColumn>,
+    pub rows_profiled: u64,
+    /// Lenses available when this run was selected, including the selected lens.
+    /// A successor drops the previous lens from this list.
+    pub eligible_lenses: Vec<Lens>,
+    pub selection_reason: String,
+    pub policy_version: String,
+}
+
+impl ExplorationContext {
+    #[must_use]
+    pub fn new(
+        source_title: String,
+        profile_job_id: String,
+        observed_fields: Vec<ProfileColumn>,
+        rows_profiled: u64,
+        eligible_lenses: Vec<Lens>,
+        selection_reason: String,
+    ) -> Self {
+        Self {
+            source_title,
+            profile_job_id,
+            observed_fields,
+            rows_profiled,
+            eligible_lenses,
+            selection_reason,
+            policy_version: "rule-based-v1".to_owned(),
+        }
+    }
+}
+
+/// An exact Jobs snapshot with the initial graph and fenced publication.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AnalysisExploration {
+    pub run: AnalysisRun,
+    pub context: ExplorationContext,
+    /// Present only after the verified result and Jobs completion commit together.
+    pub publication: Option<PublishedProduct>,
+}
+
+impl AnalysisExploration {
+    #[must_use]
+    pub fn new(run: AnalysisRun, context: ExplorationContext) -> Self {
+        Self {
+            run,
+            context,
+            publication: None,
+        }
+    }
+
+    /// Whether this run has a fenced publication and leaves another eligible lens.
+    #[must_use]
+    pub fn can_advance(&self) -> bool {
+        self.run.status == RunStatus::Completed
+            && self.publication.as_ref().is_some_and(|publication| {
+                publication.job_id == self.run.job_id && publication.lens == self.run.lens
+            })
+            && [Stage::Verify, Stage::Publish].into_iter().all(|stage| {
+                self.run.receipts.iter().any(|receipt| {
+                    receipt.stage == stage && receipt.status == StageStatus::Complete
+                })
+            })
+            && self
+                .context
+                .eligible_lenses
+                .iter()
+                .any(|lens| *lens != self.run.lens)
+    }
+}

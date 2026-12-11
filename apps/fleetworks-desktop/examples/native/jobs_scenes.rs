@@ -4,11 +4,13 @@ use chrono::DateTime;
 use chrono::Utc;
 use fleetworks_contracts::context::ActivityScope;
 use fleetworks_contracts::context::Permission;
+use fleetworks_contracts::operational_logs::LogPage;
 use fleetworks_contracts::ClientError;
 use fleetworks_desktop::app::Intent;
 use fleetworks_desktop::app::Load;
 use fleetworks_desktop::backend::ActivityJob;
 use fleetworks_desktop::backend::JobDetail;
+use fleetworks_desktop::backend::JobStage;
 use fleetworks_desktop::backend::ReadKind;
 use fleetworks_desktop::jobs_query::JobsDashboardCounts;
 use fleetworks_desktop::jobs_query::JobsEvent;
@@ -16,6 +18,8 @@ use fleetworks_desktop::jobs_query::JobsPage;
 use fleetworks_desktop::jobs_query::JobsStatusFilter;
 use fleetworks_desktop::jobs_query::JobsTicket;
 use fleetworks_desktop::jobs_query::JobsTime;
+use fleetworks_desktop::logs::LogReply;
+use fleetworks_desktop::logs::LogTarget;
 use fleetworks_desktop::Page;
 use fleetworks_desktop::State;
 use rune::TextEdit;
@@ -157,6 +161,69 @@ fn setup(state: &mut State) {
     state.page = Page::Jobs;
     state.sync_jobs_binding();
 }
+
+pub fn run_monitor(state: &mut State) {
+    setup(state);
+    let mut job = row("synthetic-monitor-job", "intel", "intel_brief", "running");
+    job.title = "Prepare port advisory brief".into();
+    job.phase = "Reviewing claims".into();
+    job.active_since = "2026-11-12T11:58:00Z".into();
+    install(state, vec![job.clone()]);
+    state.backend.selected_job = Some(job.id.clone());
+    state.scoped_logs.window_focused = true;
+    state.sync_log_binding();
+    state.scoped_logs.select_target(LogTarget::Job {
+        id: job.id.clone(),
+        descendants: false,
+    });
+    let page: LogPage = serde_json::from_value(serde_json::json!({
+        "rows": [{
+            "id": "synthetic-monitor-event",
+            "ts": "2026-11-12T12:00:00Z",
+            "severity": "info",
+            "app": "intel",
+            "event_type": "stage",
+            "message": "Saved 12 claims for evidence review.",
+            "job_id": job.id.clone(),
+            "task_id": "synthetic-monitor-claims",
+            "attempt_id": "synthetic-claims-attempt-2",
+            "run_id": "synthetic-monitor-run"
+        }],
+        "counts": {"total": 1, "info": 1, "warn": 0, "error": 0, "debug": 0},
+        "apps": ["intel"],
+        "apps_complete": true,
+        "available": true,
+        "private_logs_only": true,
+        "shared_private_logs_available": false,
+        "has_more": false
+    }))
+    .expect("synthetic run monitor summaries");
+    let ticket = state
+        .scoped_logs
+        .refresh()
+        .expect("fixture registered scope");
+    state
+        .scoped_logs
+        .complete(&ticket, Ok(LogReply::Page(page)));
+    state.backend.detail = Load::Ready(JobDetail {
+        job,
+        stages: vec![
+            JobStage {
+                operation: "intel_brief_body".into(),
+                state: "completed".into(),
+            },
+            JobStage {
+                operation: "intel_brief_claims".into(),
+                state: "running".into(),
+            },
+        ],
+        private_details_available: true,
+        activity_actions_available: false,
+        maintenance_result: None,
+        resources: Default::default(),
+    });
+}
+
 pub fn grouped_list(state: &mut State) {
     setup(state);
     let rows = [

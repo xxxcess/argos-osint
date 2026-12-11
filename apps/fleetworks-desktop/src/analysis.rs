@@ -1816,7 +1816,13 @@ mod tests {
     #[test]
     fn exploration_keeps_a_reviewed_stage_while_live_receipts_advance() {
         let mut runtime = runtime("exploration-verify", (1280.0, 800.0));
+        assert!(runtime
+            .find("analysis-exploration-receipt-Verify")
+            .is_some());
         press(&mut runtime, "analysis-exploration-initialize");
+        assert!(runtime
+            .find("analysis-exploration-receipt-Verify")
+            .is_none());
         runtime.update(|state, _| {
             let exploration = state
                 .analysis
@@ -1840,6 +1846,9 @@ mod tests {
             Some(Phase::Initialize)
         );
         press(&mut runtime, "analysis-exploration-live");
+        assert!(runtime
+            .find("analysis-exploration-receipt-Publish")
+            .is_some());
         assert_eq!(
             runtime
                 .state

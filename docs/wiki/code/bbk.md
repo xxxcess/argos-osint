@@ -96,6 +96,8 @@ The `bbk-trainer` command records V4 transitions using the same observation and 
 
 The timeline shows recorded turn-end frames. V4 playback uses the acting unit’s closed-turn observation and projected events. The other team sees the public game state. Legacy timelines also step individual events by replaying the recorded effects into the view.
 
+Wide replay windows show playback and the selected turn details side by side. Compact windows stack the details below the board. Use **Focus board** to hide the details while keeping the playback controls. Switching perspective clears the previous projection and restores the selected recorded turn when it is available in the new view.
+
 ## Verification
 
 - `bbk-trainer` tests and the BBK observation simulation workflow exercise the pure engine and deterministic observation policy used by the companion.

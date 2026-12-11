@@ -1,4 +1,4 @@
-//! Four-slide dataset exploration review inside the selected Data profile.
+//! Receipt-backed analysis runbook for the selected dataset revision.
 
 use fleetworks_contracts::analysis::AnalysisExploration;
 use fleetworks_contracts::analysis::Finding;
@@ -31,13 +31,36 @@ use crate::views::quiet;
 use super::visuals;
 
 pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
-    rune::row().w_full().child(
-        ActionButton::new("Explore dataset")
-            .key(ENTRY_KEY)
-            .icon(&icons::OBSERVE)
-            .finish(MetalFinish::GoldCta)
-            .on_press_tx(State::open_analysis_exploration)
-            .build(kit, preferences, None),
+    super::panel(
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .center_y()
+            .flex_wrap()
+            .gap(9.0)
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(heading("Analysis Runbook", kit).role("heading"))
+                    .child(
+                        quiet(
+                            "Start an exploration or review saved evidence for this revision.",
+                            kit,
+                        )
+                        .wrap(),
+                    ),
+            )
+            .child(
+                ActionButton::new("Open runbook")
+                    .key(ENTRY_KEY)
+                    .icon(&icons::OBSERVE)
+                    .finish(MetalFinish::GoldCta)
+                    .on_press_tx(State::open_analysis_exploration)
+                    .build(kit, preferences, None),
+            ),
+        preferences,
     )
 }
 
@@ -120,7 +143,7 @@ pub(super) fn dialog(
     };
     layers.extend(ui_components::glass_dialog(
         "analysis-exploration",
-        "Explore dataset",
+        "Analysis Runbook",
         width,
         crate::views::scroll_contents(body, "analysis-exploration-scroll").h(height),
         true,
@@ -186,12 +209,14 @@ fn progress(
         .filter(|lens| **lens != run.lens)
         .map(|lens| lens.label())
         .collect::<Vec<_>>();
+    let wide = width >= 720.0;
+    let rail = if wide {
+        rune::col().w(162.0)
+    } else {
+        rune::row().flex_wrap().w_full()
+    };
     let rail = Phase::ALL.into_iter().fold(
-        rune::row()
-            .flex_wrap()
-            .gap(6.0)
-            .role("group")
-            .label("Exploration stages"),
+        rail.gap(6.0).role("group").label("Runbook stages"),
         |rail, phase| {
             let key = format!(
                 "analysis-exploration-{}",
@@ -202,19 +227,35 @@ fn progress(
             } else {
                 MetalFinish::Gunmetal
             };
-            rail.child(
-                ActionButton::new(phase.label())
-                    .key(key)
-                    .finish(finish)
-                    .disabled(phase > live)
-                    .on_press(move |state: &mut State| {
-                        if let Some(exploration) = &mut state.analysis.exploration {
-                            exploration.review_phase = (phase < live).then_some(phase);
-                        }
-                    })
-                    .build(kit, preferences, None)
-                    .checked(selected == phase),
-            )
+            let button = ActionButton::new(phase.label())
+                .key(key)
+                .finish(finish)
+                .disabled(phase > live)
+                .on_press(move |state: &mut State| {
+                    if let Some(exploration) = &mut state.analysis.exploration {
+                        exploration.review_phase = (phase < live).then_some(phase);
+                    }
+                })
+                .build(kit, preferences, None)
+                .checked(selected == phase);
+            if wide {
+                let receipt = run.receipts.iter().rev().find(|receipt| {
+                    Phase::from_stage(receipt.stage) == Some(phase)
+                        && receipt.status != StageStatus::Pending
+                });
+                rail.child(
+                    rune::col()
+                        .w_full()
+                        .gap(3.0)
+                        .child(button.w_full())
+                        .child(quiet(
+                            receipt.map_or("Pending", |item| item.status.label()),
+                            kit,
+                        )),
+                )
+            } else {
+                rail.child(button)
+            }
         },
     );
     let mut controls = rune::row().flex_wrap().center_y().gap(8.0);
@@ -269,15 +310,16 @@ fn progress(
                 .build(kit, preferences, None),
         );
     }
+    let visual_width = if wide { width - 174.0 } else { width };
     let visual = match selected {
-        Phase::Initialize => schema(snapshot, width, kit),
+        Phase::Initialize => schema(snapshot, visual_width, kit),
         Phase::Explore => rune::col()
             .gap(8.0)
             .w_full()
             .child(line(&snapshot.context.selection_reason, kit))
-            .child(schema(snapshot, width, kit)),
-        Phase::Verify => verification(snapshot, width, kit),
-        Phase::Publish => publication(snapshot, width, kit),
+            .child(schema(snapshot, visual_width, kit)),
+        Phase::Verify => verification(snapshot, visual_width, kit),
+        Phase::Publish => publication(snapshot, visual_width, kit),
     };
     let terminal_reason = if run.status == RunStatus::Failed {
         run.receipts
@@ -287,12 +329,36 @@ fn progress(
     } else {
         None
     };
+    let stage = super::panel(
+        rune::col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                heading(selected.title(), kit)
+                    .key("analysis-exploration-heading")
+                    .role("heading")
+                    .wrap(),
+            )
+            .child(stage_receipts(snapshot, selected, kit))
+            .child(visual),
+        preferences,
+    );
+    let stage_layout = if wide {
+        rune::row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .child(rail)
+            .child(stage.grow(1.0))
+    } else {
+        rune::col().w_full().gap(8.0).child(rail).child(stage)
+    };
     rune::col()
         .w_full()
         .min_w(0.0)
         .gap(10.0)
         .child(quiet(format!("{} · {}", run.lens.label(), policy), kit))
-        .child(rail)
         .child(
             rune::row()
                 .flex_wrap()
@@ -321,20 +387,62 @@ fn progress(
                 .then(|| quiet(format!("Remaining lenses · {}", followups.join(", ")), kit)),
         )
         .child(controls)
-        .child(super::panel(
-            rune::col()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .child(
-                    heading(selected.title(), kit)
-                        .key("analysis-exploration-heading")
-                        .role("heading"),
-                )
-                .child(visual),
-            preferences,
-        ))
+        .child(stage_layout)
         .child(details(exploration, snapshot, kit))
+}
+
+fn stage_receipts(snapshot: &AnalysisExploration, phase: Phase, kit: &Kit) -> El {
+    let receipts = snapshot.run.receipts.iter().filter(|receipt| {
+        Phase::from_stage(receipt.stage) == Some(phase) && receipt.status != StageStatus::Pending
+    });
+    let mut receipts = receipts.peekable();
+    let mut view = rune::col()
+        .key("analysis-exploration-stage-receipts")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .role("group")
+        .label("Saved stage receipts");
+    if receipts.peek().is_none() {
+        return view.child(quiet("No saved receipt for this stage yet.", kit).wrap());
+    }
+    for receipt in receipts {
+        view = view
+            .child(
+                rune::row()
+                    .key(format!(
+                        "analysis-exploration-receipt-{}",
+                        receipt.stage.label()
+                    ))
+                    .flex_wrap()
+                    .center_y()
+                    .gap(6.0)
+                    .child(ui_components::status_pill(
+                        receipt.status.label(),
+                        Some(super::stage_icon(receipt.stage, receipt.status)),
+                        super::stage_tone(receipt.status),
+                        kit,
+                    ))
+                    .child(
+                        quiet(
+                            format!(
+                                "{} · {} rows read",
+                                receipt.stage.label(),
+                                receipt.rows_read
+                            ),
+                            kit,
+                        )
+                        .wrap(),
+                    ),
+            )
+            .children(
+                receipt
+                    .detail
+                    .as_ref()
+                    .map(|detail| quiet(detail, kit).wrap()),
+            );
+    }
+    view
 }
 
 fn activity(snapshot: &AnalysisExploration, phase: Phase) -> String {
@@ -476,7 +584,7 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
         .child(super::disclosure_header(
             "analysis-exploration-details",
             &icons::SOURCES,
-            "Details".to_owned(),
+            "Run details".to_owned(),
             exploration.details,
             |state: &mut State| {
                 if let Some(exploration) = &mut state.analysis.exploration {
@@ -495,23 +603,7 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
                 format!("Profile {}", snapshot.context.profile_job_id),
                 kit,
             ))
-            .child(quiet(format!("Job {}", snapshot.run.job_id), kit));
-        for receipt in &snapshot.run.receipts {
-            if receipt.status != StageStatus::Pending {
-                view = view.child(quiet(
-                    format!(
-                        "{} · {} · {} rows read",
-                        receipt.stage.label(),
-                        receipt.status.label(),
-                        receipt.rows_read
-                    ),
-                    kit,
-                ));
-                if let Some(detail) = &receipt.detail {
-                    view = view.child(quiet(detail, kit));
-                }
-            }
-        }
+            .child(quiet(format!("Job {}", snapshot.run.job_id), kit).wrap());
     }
     view
 }

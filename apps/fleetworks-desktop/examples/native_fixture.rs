@@ -1865,6 +1865,7 @@ mod native {
                     inbox_notice_actions(state, QaPhase::Ready);
                 }),
                 ("jobs-grouped-list", jobs_scenes::grouped_list),
+                ("run-monitor", jobs_scenes::run_monitor),
                 ("jobs-filters-ready", jobs_scenes::filters_ready),
                 ("jobs-page-two", jobs_scenes::page_two),
                 ("jobs-no-matches", jobs_scenes::no_matches),

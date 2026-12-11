@@ -419,6 +419,20 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 })
                 .build(kit),
         )
+        .children(timeline.current().map(|_| {
+            ActionButton::new(if timeline.board_focused {
+                "Show turn details"
+            } else {
+                "Focus board"
+            })
+            .key("bbk-replay-focus")
+            .on_press(|state: &mut State| {
+                if let Some(timeline) = state.bbk.timeline.as_mut() {
+                    timeline.board_focused = !timeline.board_focused;
+                }
+            })
+            .build(kit, preferences, None)
+        }))
         .children(timeline.can_resume().then(|| {
             ActionButton::new("Resume current game")
                 .key("bbk-timeline-resume")
@@ -454,7 +468,9 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let [width, height] = cx.layout_size("page-content").unwrap_or([1000.0, 700.0]);
     let unit_observed = frame.environment.is_some();
     let board_size = f32::from(crate::bbk::rules_of(&frame).board_size);
-    let size = ((width.min(height - 140.0) - 40.0) / board_size).clamp(15.0, 34.0);
+    let docked = width >= 760.0 && !timeline.board_focused;
+    let board_room = if docked { width - 300.0 } else { width };
+    let size = ((board_room.min(height - 140.0) - 40.0) / board_size).clamp(15.0, 34.0);
     let scope = DetailScope::timeline(
         state,
         &frame,
@@ -620,6 +636,41 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 }),
         );
     }
+    let playback = rune::col()
+        .key("bbk-replay-playback")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            rune::row()
+                .gap(8.0)
+                .center_y()
+                .flex_wrap()
+                .child(
+                    rune::text(label)
+                        .key("bbk-timeline-label")
+                        .role("status")
+                        .font(kit.ty.body_medium)
+                        .color(kit.c.text_base),
+                )
+                .children((timeline.at_end() && timeline.selected == last).then(|| {
+                    ui_components::status_pill(
+                        "Latest recorded turn",
+                        None,
+                        StatusTone::Neutral,
+                        kit,
+                    )
+                    .key("bbk-timeline-end")
+                })),
+        )
+        .children(bbk_views::environment_bar(&frame, kit))
+        .child(board)
+        .children(bbk_views::environment_legend(&frame, kit))
+        .child(controls)
+        .child(strip);
+    if timeline.board_focused {
+        return body.child(playback);
+    }
     let mut log = rune::col()
         .key("bbk-event-log")
         .role("log")
@@ -683,37 +734,40 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         };
         log = log.child(quiet(empty, kit));
     }
-    if timeline.at_end() && timeline.selected == last {
-        body = body.child(
-            ui_components::status_pill("Latest recorded turn", None, StatusTone::Neutral, kit)
-                .key("bbk-timeline-end"),
-        );
-    }
-    body.children(
-        turn.unit
-            .as_deref()
-            .and_then(|unit| frame.unit(unit))
-            .map(|unit| {
-                material::glass_panel(
-                    bbk_narration::profile(&scope, unit, frame.autopilot.available).padding(6.0),
-                    preferences,
-                )
-            }),
-    )
-    .child(
-        rune::text(label)
-            .key("bbk-timeline-label")
-            .role("status")
-            .font(kit.ty.body_medium)
-            .color(kit.c.text_base),
-    )
-    .children(bbk_views::environment_bar(&frame, kit))
-    .child(board)
-    .children(bbk_views::environment_legend(&frame, kit))
-    .child(controls)
-    .child(strip)
-    .child(material::glass_panel(
-        log.padding(10.0).radius(10.0),
+    let inspector = material::glass_panel(
+        rune::col()
+            .key("bbk-replay-inspector")
+            .role("region")
+            .label("Turn details")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .radius(10.0)
+            .gap(8.0)
+            .child(
+                heading("Turn details", kit)
+                    .key("bbk-replay-inspector-heading")
+                    .role("heading"),
+            )
+            .children(
+                turn.unit
+                    .as_deref()
+                    .and_then(|unit| frame.unit(unit))
+                    .map(|unit| bbk_narration::profile(&scope, unit, frame.autopilot.available)),
+            )
+            .child(log),
         preferences,
-    ))
+    );
+    if docked {
+        body.child(
+            rune::row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(playback.w(size * board_size + 2.0))
+                .child(inspector.grow(1.0)),
+        )
+    } else {
+        body.child(playback).child(inspector)
+    }
 }

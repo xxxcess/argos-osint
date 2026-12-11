@@ -154,6 +154,29 @@ pub fn project(
     project_board(state, viewer, observer, meta, autopilot)
 }
 
+/// Project a neutral board with both rosters and no bombs or player observations.
+#[must_use]
+pub fn project_public(
+    state: &GameState,
+    viewer: Team,
+    meta: &SessionMeta,
+    autopilot: AutopilotAvailability,
+) -> SessionView {
+    let mut view = project_board(state, viewer, None, meta, autopilot);
+    if state.has_unit_observations() {
+        let rules = Ruleset::for_version(state.ruleset).unwrap_or(Ruleset::current());
+        let radius = state.field_radius(rules);
+        view.units = state
+            .units
+            .iter()
+            .map(|unit| unit_view(unit, radius))
+            .collect();
+    }
+    view.public_view = true;
+    view.bombs.clear();
+    view
+}
+
 /// Project a recorded frame from the named unit's perspective.
 #[must_use]
 pub fn project_for_unit(
@@ -225,6 +248,7 @@ fn project_board(
         turn: state.turn,
         status: state.status,
         perspective: viewer,
+        public_view: false,
         first_team: state.first_team,
         active_unit: state.active_unit.clone(),
         order: state.order.clone(),
@@ -251,6 +275,16 @@ pub fn project_events(
     if !state.has_unit_observations() {
         return events.to_vec();
     }
+    project_observed_events(observer, events)
+}
+
+/// Withhold private action details and canonical sequence gaps from every Public replay.
+#[must_use]
+pub fn project_public_events(events: &[EventRecord]) -> Vec<EventRecord> {
+    project_observed_events(None, events)
+}
+
+fn project_observed_events(observer: Option<&str>, events: &[EventRecord]) -> Vec<EventRecord> {
     let mut projected = Vec::new();
     let mut sequence = BTreeMap::new();
     let mut offsets = BTreeMap::<(u64, bool), u64>::new();
@@ -313,4 +347,56 @@ pub fn belief_state(state: &GameState, viewer: Team) -> GameState {
     // The planted-bomb counter would reveal hidden bombs; planned bombs get placeholder IDs.
     belief.next_bomb = PLANNED_BOMB_BASE;
     belief
+}
+
+#[cfg(test)]
+mod public_tests {
+    use fleetworks_contracts::bbk::Cell;
+    use fleetworks_contracts::bbk::RosterEntry;
+    use fleetworks_contracts::bbk::SimulationConfig;
+
+    use super::project_public;
+    use super::AutopilotAvailability;
+    use super::Bomb;
+    use super::GameState;
+    use super::SessionMeta;
+    use super::Team;
+    use super::UnitKind;
+
+    #[test]
+    fn public_projection_keeps_both_rosters_and_omits_bombs() {
+        let (mut state, _) = GameState::new_with_simulation(
+            &[RosterEntry::new(UnitKind::Bomber, false)],
+            &[RosterEntry::new(UnitKind::Bomber, false)],
+            9,
+            SimulationConfig::default(),
+        );
+        let planter = state.active().unwrap().clone();
+        state.bombs.push(Bomb {
+            id: "BM1".to_owned(),
+            team: planter.team,
+            planter: planter.id,
+            cell: Cell::new(6, 6),
+            planted_turn: state.turn,
+            fuse_ends_turn: state.turn + 3,
+        });
+        for viewer in [Team::P1, Team::P2] {
+            let view = project_public(
+                &state,
+                viewer,
+                &SessionMeta::default(),
+                AutopilotAvailability::ready(),
+            );
+            assert!(view.public_view);
+            assert_eq!(view.units.len(), state.units.len());
+            assert!(view.units.iter().any(|unit| unit.team == Team::P1));
+            assert!(view.units.iter().any(|unit| unit.team == Team::P2));
+            assert_eq!(view.active_unit, state.active_unit);
+            assert!(view.bombs.is_empty());
+            let environment = view.environment.unwrap();
+            assert!(environment.observer.is_none());
+            assert!(environment.visible_cells.is_empty());
+            assert!(environment.last_seen_bombs.is_empty());
+        }
+    }
 }

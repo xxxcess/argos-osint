@@ -344,7 +344,15 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 ))
                 .child(field_chips(headers, kit));
             if !products.is_empty() {
-                options = options.child(product_list(None, &products, preferences, kit));
+                options = options
+                    .child(heading("Possible products", kit).role("heading"))
+                    .child(
+                        product_list("analysis-product-list").children(
+                            products
+                                .iter()
+                                .map(|product| product_row(None, product, preferences, kit)),
+                        ),
+                    );
             }
         }
         Load::Loading => {
@@ -428,127 +436,158 @@ fn product_signal(status: ProductStatus) -> (&'static str, StatusTone) {
     }
 }
 
-fn product_list(
+fn product_list(key: &'static str) -> El {
+    rune::col().key(key).role("list").w_full().gap(6.0)
+}
+
+fn product_row(
     state: Option<&State>,
+    product: &DatasetProduct,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> El {
+    let lens = product.lens;
+    let ready = state.is_some_and(|state| state.analysis.published_product(lens).is_some());
+    let (status, tone) = if ready {
+        ("Ready", StatusTone::Ok)
+    } else {
+        product_signal(product.status)
+    };
+    let mut row = rune::row()
+        .key(format!("analysis-product-{}", lens.id()))
+        .role("listitem")
+        .w_full()
+        .min_w(0.0)
+        .center_y()
+        .gap(8.0)
+        .flex_wrap()
+        .child(avatar(identity(lens).0, kit))
+        .child(
+            rune::col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    rune::row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(heading(product.title.clone(), kit).wrap())
+                        .child(
+                            ui_components::status_pill(status, None, tone, kit)
+                                .key(format!("analysis-product-{}-status", lens.id())),
+                        ),
+                )
+                .child(quiet(product.reason.clone(), kit).wrap()),
+        );
+    if let Some(state) = state {
+        let slot = ProductBuildAction::Lens(lens);
+        let tracked = state
+            .analysis
+            .builds
+            .attempt(state.analysis.scope.as_ref(), slot);
+        let resuming = state.analysis.current_run(lens).is_some();
+        if state.product_build_supported()
+            && (tracked.is_some()
+                || (state.analysis.profile_completed()
+                    && !lens.requires_target()
+                    && matches!(
+                        product.status,
+                        ProductStatus::Available | ProductStatus::Recommended
+                    )))
+        {
+            row = row.child(build::button(
+                state,
+                slot,
+                format!("Build {}", product.title.to_lowercase()),
+                preferences,
+                kit,
+            ));
+        }
+        let action = if ready {
+            Some(if tracked.is_some() {
+                "View latest product"
+            } else {
+                "View product"
+            })
+        } else {
+            match product.status {
+                ProductStatus::Recommended | ProductStatus::Available => Some("Open"),
+                ProductStatus::NeedsInput => Some("Configure"),
+                _ => None,
+            }
+        };
+        if let Some(label) = action {
+            row = row.child(
+                ActionButton::new(label)
+                    .key(format!("analysis-product-{}-open", lens.id()))
+                    .icon(&icons::CHEVRON_RIGHT)
+                    .finish(MetalFinish::Gunmetal)
+                    .on_press_tx(move |state: &mut State, tx| {
+                        if ready {
+                            state.open_published_product(lens, tx);
+                        } else {
+                            state.open_analysis_product(lens, !resuming, tx);
+                        }
+                    })
+                    .build(kit, preferences, None),
+            );
+        }
+    }
+    panel(row, preferences)
+}
+
+fn studio_products(
+    state: &State,
     products: &[DatasetProduct],
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
-    let mut list = rune::col()
-        .key("analysis-product-list")
-        .role("list")
-        .w_full()
-        .gap(6.0);
-    if let Some(state) = state {
-        list = list.child(build::recommendation(state, preferences, kit));
-    }
-    for product in products {
-        let lens = product.lens;
-        let ready = state.is_some_and(|state| state.analysis.published_product(lens).is_some());
-        let (status, tone) = if ready {
-            ("Ready", StatusTone::Ok)
-        } else {
-            product_signal(product.status)
-        };
-        let mut row = rune::row()
-            .key(format!("analysis-product-{}", lens.id()))
-            .role("listitem")
-            .w_full()
-            .min_w(0.0)
-            .center_y()
-            .gap(8.0)
-            .flex_wrap()
-            .child(avatar(identity(lens).0, kit))
-            .child(
-                rune::col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(3.0)
-                    .child(
-                        rune::row()
-                            .gap(6.0)
-                            .flex_wrap()
-                            .center_y()
-                            .child(heading(product.title.clone(), kit).wrap())
-                            .child(
-                                ui_components::status_pill(status, None, tone, kit)
-                                    .key(format!("analysis-product-{}-status", lens.id())),
-                            ),
-                    )
-                    .child(quiet(product.reason.clone(), kit).wrap()),
-            );
-        if let Some(state) = state {
-            let slot = ProductBuildAction::Lens(lens);
-            let tracked = state
-                .analysis
-                .builds
-                .attempt(state.analysis.scope.as_ref(), slot);
-            let resuming = state.analysis.current_run(lens).is_some();
-            if state.product_build_supported()
-                && (tracked.is_some()
-                    || (state.analysis.profile_completed()
-                        && !lens.requires_target()
-                        && matches!(
-                            product.status,
-                            ProductStatus::Available | ProductStatus::Recommended
-                        )))
-            {
-                row = row.child(build::button(
-                    state,
-                    slot,
-                    format!("Build {}", product.title.to_lowercase()),
-                    preferences,
-                    kit,
-                ));
-            }
-            let action = if ready {
-                Some(if tracked.is_some() {
-                    "View latest product"
-                } else {
-                    "View product"
-                })
-            } else {
-                match product.status {
-                    ProductStatus::Recommended | ProductStatus::Available => Some("Open"),
-                    ProductStatus::NeedsInput => Some("Configure"),
-                    _ => None,
-                }
-            };
-            if let Some(label) = action {
-                row = row.child(
-                    ActionButton::new(label)
-                        .key(format!("analysis-product-{}-open", lens.id()))
-                        .icon(&icons::CHEVRON_RIGHT)
-                        .finish(MetalFinish::Gunmetal)
-                        .on_press_tx(move |state: &mut State, tx| {
-                            if ready {
-                                state.open_published_product(lens, tx);
-                            } else {
-                                state.open_analysis_product(lens, !resuming, tx);
-                            }
-                        })
-                        .build(kit, preferences, None),
-                );
-            }
-        }
-        list = list.child(panel(row, preferences));
-    }
-    rune::col()
-        .gap(6.0)
+    let recommended = products
+        .iter()
+        .filter(|product| product.status == ProductStatus::Recommended);
+    let mut other = products
+        .iter()
+        .filter(|product| product.status != ProductStatus::Recommended)
+        .filter(|product| {
+            product.status != ProductStatus::Unsupported
+                || state.analysis.published_product(product.lens).is_some()
+        })
+        .peekable();
+    let sections = rune::col()
+        .gap(8.0)
         .w_full()
         .min_w(0.0)
+        .child(heading("Recommended products", kit).role("heading"))
         .child(
-            heading(
-                if state.is_some() {
-                    "Choose a product"
-                } else {
-                    "Possible products"
-                },
-                kit,
-            )
-            .role("heading"),
-        )
-        .child(list)
+            product_list("analysis-product-list")
+                .child(build::recommendation(state, preferences, kit))
+                .children(
+                    recommended.map(|product| product_row(Some(state), product, preferences, kit)),
+                ),
+        );
+    if other.peek().is_none() {
+        return sections;
+    }
+
+    let expanded = state.analysis.other_products_expanded;
+    let mut disclosure = rune::col().gap(6.0).child(disclosure_header(
+        "analysis-other-products",
+        &icons::APPS,
+        "Other products".to_owned(),
+        expanded,
+        |state: &mut State| {
+            state.analysis.other_products_expanded = !state.analysis.other_products_expanded;
+        },
+        kit,
+    ));
+    if expanded {
+        disclosure = disclosure
+            .child(product_list("analysis-other-product-list").children(
+                other.map(|product| product_row(Some(state), product, preferences, kit)),
+            ));
+    }
+    sections.child(panel(disclosure, preferences))
 }
 
 fn profile_progress(
@@ -767,12 +806,7 @@ fn profile_page(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit
                 analysis_view = analysis_view.child(exploration::entry(preferences, kit));
             }
             analysis_view = analysis_view
-                .child(product_list(
-                    Some(state),
-                    &profile.products,
-                    preferences,
-                    kit,
-                ))
+                .child(studio_products(state, &profile.products, preferences, kit))
                 .child(manual);
             if cx
                 .layout_size("app-shell")

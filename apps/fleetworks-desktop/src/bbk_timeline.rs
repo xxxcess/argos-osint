@@ -19,6 +19,7 @@ use rune_kit::SegmentedControl;
 use crate::accessibility::ViewPreferences;
 use crate::app::Load;
 use crate::app::State;
+use crate::bbk::Viewer;
 use crate::bbk_narration;
 use crate::bbk_narration::DetailScope;
 use crate::bbk_views;
@@ -398,10 +399,8 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
     let Some(timeline) = state.bbk.timeline.as_ref() else {
         return rune::col();
     };
-    let perspective_index = match state.bbk_timeline_perspective() {
-        Team::P1 => 0,
-        Team::P2 => 1,
-    };
+    let viewer = state.bbk_timeline_viewer();
+    let labels = Viewer::labels(viewer == Viewer::Public || state.bbk_public_view_supported());
     let header = rune::row()
         .w_full()
         .gap(12.0)
@@ -411,11 +410,11 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .child(heading(timeline.name.clone(), kit).role("heading"))
         .child(rune::spacer())
         .child(
-            SegmentedControl::new(&["P1 view", "P2 view"], Some(perspective_index))
+            SegmentedControl::new(labels, Some(viewer.index()))
                 .label("Timeline perspective")
                 .fit()
                 .on_pick(|state: &mut State, index, _| {
-                    state.bbk_set_timeline_perspective(if index == 1 { Team::P2 } else { Team::P1 })
+                    state.bbk_set_timeline_viewer(Viewer::from_index(index))
                 })
                 .build(kit),
         )
@@ -562,7 +561,7 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
                 .build(kit, preferences, None),
         )
         .children(
-            (!unit_observed)
+            (!unit_observed && !frame.public_view)
                 .then(|| {
                     [
                         ("Previous event", "bbk-timeline-prev-event", -1),

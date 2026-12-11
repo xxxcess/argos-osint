@@ -95,6 +95,7 @@ pub(crate) struct AnalysisState {
     pub(crate) profile: Load<DatasetRef>,
     pub(crate) workspace: Load<DatasetProfile>,
     pub(crate) workspace_error: Option<String>,
+    pub(crate) other_products_expanded: bool,
     pub(crate) show_all_products: bool,
     pub(crate) product_modal: Option<ProductModal>,
     pub(crate) scope: Option<AnalysisScope>,
@@ -195,6 +196,7 @@ impl AnalysisState {
         self.workspace_request = None;
         self.workspace = Load::Idle;
         self.workspace_error = None;
+        self.other_products_expanded = false;
         self.show_all_products = false;
     }
 
@@ -1524,7 +1526,6 @@ mod tests {
 
         let mut ready = runtime("profile", size);
         assert!(ready.find("analysis-recommendation").is_some());
-        assert!(ready.find("analysis-product-oracle").is_some());
         let scope_before = ready.state.analysis.scope.clone();
         press(&mut ready, "analysis-build-recommended");
         assert!(ready.find("product-build-dialog").is_some());
@@ -1549,6 +1550,38 @@ mod tests {
         assert_eq!(ready.state.analysis.last_request, first_request);
         assert_eq!(ready.state.analysis.scope, scope_before);
         assert_eq!(ready.state.analysis.data, Some(DataPage::Profile));
+    }
+
+    #[test]
+    fn dataset_studio_discloses_other_products_and_hides_unavailable_ones() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut view = runtime("profile", size);
+            assert!(view.find("analysis-product-pulse").is_some());
+            assert!(view.find("analysis-product-ensemble").is_none());
+
+            press(&mut view, "analysis-other-products");
+            assert!(view.find("analysis-product-ensemble-open").is_some());
+            assert!(view.find("analysis-product-oracle").is_none());
+            assert!(view.find("analysis-product-pulse-open").is_some());
+
+            press(&mut view, "analysis-other-products");
+            assert!(view.find("analysis-product-ensemble").is_none());
+            assert!(view.find("analysis-product-pulse").is_some());
+
+            press(&mut view, "analysis-other-products");
+            view.update(|state, _| {
+                let crate::app::Load::Ready(mut dataset) = state.analysis.profile.clone() else {
+                    panic!("fixture dataset profile");
+                };
+                let workspace = state.analysis.workspace.clone();
+                dataset.revision = "next-revision".to_owned();
+                state.analysis.use_profile(dataset);
+                state.analysis.workspace = workspace;
+            });
+            view.frame(0.5);
+            assert!(view.find("analysis-other-products").is_some());
+            assert!(view.find("analysis-product-ensemble").is_none());
+        }
     }
 
     #[test]
@@ -1608,6 +1641,7 @@ mod tests {
             // As if a previous temporal product had chosen a numeric measure.
             state.set_analysis_role(FieldRole::Target, Some("delivery_minutes".to_owned()));
         });
+        press(&mut runtime, "analysis-other-products");
         press(&mut runtime, "analysis-product-oracle-open");
         assert_eq!(
             runtime.state.analysis.data,
@@ -1689,6 +1723,7 @@ mod tests {
     #[test]
     fn combined_products_preserve_suggested_roles_and_require_a_model_target() {
         let mut ready = runtime("profile-model", (1280.0, 800.0));
+        press(&mut ready, "analysis-other-products");
         press(&mut ready, "analysis-product-change_investigation-open");
         assert_eq!(
             ready.state.analysis.data,

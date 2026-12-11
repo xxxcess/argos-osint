@@ -69,6 +69,7 @@ use fleetworks_contracts::bbk::Team;
 use fleetworks_contracts::bbk::TurnRecord;
 use fleetworks_contracts::bbk::AUTOPILOT_RECORD_VERSION;
 use fleetworks_contracts::bbk::BBK_APP_ID;
+use fleetworks_contracts::bbk::BBK_PUBLIC_VIEW_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_SIMULATION_CAPABILITY;
 use fleetworks_contracts::bbk::BBK_SUBTITLE;
 use fleetworks_contracts::bbk::BBK_TITLE;
@@ -562,7 +563,10 @@ impl BbkService {
                 id: BBK_APP_ID.to_owned(),
                 title: BBK_TITLE.to_owned(),
                 subtitle: BBK_SUBTITLE.to_owned(),
-                capabilities: vec![BBK_SIMULATION_CAPABILITY.to_owned()],
+                capabilities: vec![
+                    BBK_SIMULATION_CAPABILITY.to_owned(),
+                    BBK_PUBLIC_VIEW_CAPABILITY.to_owned(),
+                ],
                 phase,
                 detail,
                 resume_session,
@@ -657,7 +661,12 @@ impl BbkService {
     ) -> Result<SessionView, ApiError> {
         self.require_ready()?;
         let record = self.load(owner, &query.session).await?;
-        Ok(perspective::project(
+        let project = if query.public_view {
+            perspective::project_public
+        } else {
+            perspective::project
+        };
+        Ok(project(
             &record.state,
             query.perspective,
             &record.meta,
@@ -686,6 +695,26 @@ impl BbkService {
         let turns = turns
             .into_iter()
             .map(|turn| {
+                if query.public_view {
+                    return TurnRecord {
+                        turn: turn.turn,
+                        unit: (!turn.unit.is_empty()).then_some(turn.unit),
+                        controller: turn.controller,
+                        source: turn.source,
+                        end: perspective::project_public(
+                            &turn.state,
+                            query.perspective,
+                            &record.meta,
+                            AutopilotAvailability::default(),
+                        ),
+                        events: perspective::project_public_events(&turn.events),
+                        autopilot: turn
+                            .decisions
+                            .iter()
+                            .map(|decision| decision.project(decision.team.other()))
+                            .collect(),
+                    };
+                }
                 let observer = turn
                     .state
                     .unit(&turn.unit)
@@ -726,6 +755,7 @@ impl BbkService {
         Ok(HistoryPage {
             session: query.session,
             perspective: query.perspective,
+            public_view: query.public_view,
             live_revision: record.state.revision,
             turns,
             next_after_turn,
@@ -1519,6 +1549,7 @@ mod tests {
                 HistoryQuery {
                     session: session.clone(),
                     perspective: active.team,
+                    public_view: false,
                     after_turn: None,
                     limit: None,
                 },
@@ -1679,6 +1710,7 @@ mod tests {
                     HistoryQuery {
                         session: view.session.clone(),
                         perspective,
+                        public_view: false,
                         after_turn: None,
                         limit: None,
                     },
@@ -1703,8 +1735,11 @@ mod tests {
         use fleetworks_contracts::bbk::AutopilotProgressEvent;
         use fleetworks_contracts::bbk::AutopilotProgressQuery;
         use fleetworks_contracts::bbk::AutopilotRequest;
+        use fleetworks_contracts::bbk::HistoryQuery;
         use fleetworks_contracts::bbk::SessionCreateRequest;
+        use fleetworks_contracts::bbk::SessionQuery;
         use fleetworks_contracts::bbk::SimulationConfig;
+        use fleetworks_contracts::bbk::Team;
 
         let root = tempfile::tempdir().unwrap();
         let repo = argos_osint_core::storage::repo::Repository::connect(
@@ -1757,6 +1792,61 @@ mod tests {
         assert!(receipt.autopilot.iter().all(|decision| {
             decision.ran == 1 && decision.plans.iter().all(|plan| plan.commands.len() == 1)
         }));
+
+        let query = SessionQuery {
+            session: view.session.clone(),
+            perspective: Team::P1,
+            public_view: true,
+        };
+        let public = service
+            .view("ws-a", query.clone(), service.availability())
+            .await
+            .expect("owner's Public board");
+        assert!(public.public_view);
+        assert_eq!(public.revision, receipt.revision);
+        assert!(public.units.iter().any(|unit| unit.team == Team::P1));
+        assert!(public.units.iter().any(|unit| unit.team == Team::P2));
+        assert!(public.bombs.is_empty());
+        let environment = public.environment.expect("public terrain and clock");
+        assert!(environment.observer.is_none());
+        assert!(environment.visible_cells.is_empty());
+        assert!(environment.known_cells.is_empty());
+        assert!(environment.last_seen.is_empty());
+        assert!(environment.last_seen_bombs.is_empty());
+        assert_eq!(
+            service
+                .view("ws-b", query, service.availability())
+                .await
+                .unwrap_err()
+                .0,
+            axum::http::StatusCode::NOT_FOUND
+        );
+        let history = HistoryQuery {
+            session: view.session.clone(),
+            perspective: Team::P1,
+            public_view: true,
+            after_turn: None,
+            limit: None,
+        };
+        let public = service.history("ws-a", history.clone()).await.unwrap();
+        assert!(public.public_view);
+        assert!(public.turns.iter().all(|turn| {
+            turn.end.public_view
+                && turn.end.bombs.is_empty()
+                && turn.end.units.iter().any(|unit| unit.team == Team::P1)
+                && turn.end.units.iter().any(|unit| unit.team == Team::P2)
+        }));
+        let decision = public
+            .turns
+            .iter()
+            .flat_map(|turn| &turn.autopilot)
+            .next()
+            .expect("public identity for a recorded decision");
+        assert_eq!(decision, &receipt.autopilot[0].project(team.other()));
+        assert_eq!(
+            service.history("ws-b", history).await.unwrap_err().0,
+            axum::http::StatusCode::NOT_FOUND
+        );
 
         let query = AutopilotProgressQuery {
             session: view.session,

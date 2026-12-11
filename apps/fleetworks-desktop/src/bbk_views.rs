@@ -5,6 +5,7 @@ use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
+use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;
@@ -39,6 +40,7 @@ use crate::bbk;
 use crate::bbk::BoardMode;
 use crate::bbk::PendingSpend;
 use crate::bbk::Screen;
+use crate::bbk::Viewer;
 use crate::bbk_narration;
 use crate::icons;
 use crate::material;
@@ -105,7 +107,7 @@ fn fields_at(view: &SessionView, cell: Cell) -> [u8; 2] {
     for unit in &view.units {
         if unit.alive
             && view.environment.as_ref().is_none_or(|environment| {
-                environment.visible_cells.contains(&cell)
+                (view.public_view || environment.visible_cells.contains(&cell))
                     && !environment.is_structure(cell)
                     && environment.clear_line(unit.cell, cell)
             })
@@ -222,24 +224,26 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
         if environment.control_zone.contains(&cell) {
             parts.push("Control zone".into());
         }
-        parts.push(
-            if environment.visible_cells.contains(&cell) {
-                "In sight"
-            } else if environment.known_cells.contains(&cell) {
-                "Previously observed"
-            } else {
-                "Unobserved"
+        if !view.public_view {
+            parts.push(
+                if environment.visible_cells.contains(&cell) {
+                    "In sight"
+                } else if environment.known_cells.contains(&cell) {
+                    "Previously observed"
+                } else {
+                    "Unobserved"
+                }
+                .to_owned(),
+            );
+            if let Some(contact) = remembered_at(view, cell) {
+                parts.push(format!(
+                    "{} {} {} last seen on turn {}",
+                    team_name(contact.team),
+                    contact.kind.title(),
+                    contact.unit,
+                    contact.turn
+                ));
             }
-            .to_owned(),
-        );
-        if let Some(contact) = remembered_at(view, cell) {
-            parts.push(format!(
-                "{} {} {} last seen on turn {}",
-                team_name(contact.team),
-                contact.kind.title(),
-                contact.unit,
-                contact.turn
-            ));
         }
     }
     if let Some(unit) = view.occupant(cell) {
@@ -274,6 +278,9 @@ fn cell_label(view: &SessionView, cell: Cell) -> String {
 }
 
 fn remembered_at(view: &SessionView, cell: Cell) -> Option<&RememberedContact> {
+    if view.public_view {
+        return None;
+    }
     let environment = view.environment.as_ref()?;
     if environment.visible_cells.contains(&cell) {
         return None;
@@ -347,7 +354,9 @@ pub(crate) fn board(
                 StatusTone::Cyan
                     .fg()
                     .alpha(if variant { 0.16 } else { 0.13 })
-            } else if environment.is_some_and(|env| !env.known_cells.contains(&cell)) {
+            } else if !view.public_view
+                && environment.is_some_and(|env| !env.known_cells.contains(&cell))
+            {
                 kit.c.layer_01.alpha(if variant { 0.44 } else { 0.33 })
             } else if variant {
                 theme::hex(theme::SURFACE)
@@ -997,6 +1006,18 @@ fn clock_label(hour: u8) -> String {
 }
 
 pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
+    let public_board = || {
+        ui_components::status_pill(
+            "Public board",
+            Some(&icons::OBSERVE),
+            StatusTone::Neutral,
+            kit,
+        )
+        .key("bbk-public-board")
+    };
+    if view.public_view && view.environment.is_none() {
+        return Some(public_board());
+    }
     let environment = view.environment.as_ref()?;
     let mut row = rune::row()
         .key("bbk-environment")
@@ -1020,7 +1041,9 @@ pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
             )
             .key("bbk-clock"),
         );
-    if let Some(observer) = &environment.observer {
+    if view.public_view {
+        row = row.child(public_board());
+    } else if let Some(observer) = &environment.observer {
         row = row.child(
             ui_components::status_pill(
                 format!("{observer} · {}-cell sight", environment.sight_radius),
@@ -1032,7 +1055,7 @@ pub(crate) fn environment_bar(view: &SessionView, kit: &Kit) -> Option<El> {
         );
     } else {
         row = row.child(ui_components::status_pill(
-            "Public board",
+            "No current observation",
             Some(&icons::OBSERVE),
             StatusTone::Neutral,
             kit,
@@ -1060,7 +1083,10 @@ pub(crate) fn environment_legend(view: &SessionView, kit: &Kit) -> Option<El> {
         ("Unobserved", kit.c.layer_01.alpha(0.44)),
         ("Structure", theme::hex(theme::BORDER_SUBTLE)),
     ];
-    for (label, color) in states {
+    for (label, color) in states
+        .into_iter()
+        .filter(|(label, _)| !view.public_view || *label == "Structure")
+    {
         legend = legend.child(
             rune::row()
                 .center_y()
@@ -1797,10 +1823,8 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
     let board_size = bbk::rules_of(view).board_size;
     let size = cell_size(board_room, height - board_chrome, board_size);
     let board_width = size * f32::from(board_size) + 2.0;
-    let perspective_index = match state.bbk.perspective() {
-        Team::P1 => 0,
-        Team::P2 => 1,
-    };
+    let viewer = state.bbk.viewer();
+    let labels = Viewer::labels(view.public_view || state.bbk_public_view_supported());
     let header = rune::row()
         .w_full()
         .gap(12.0)
@@ -1817,11 +1841,11 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         .child(heading(view.name.clone(), kit).role("heading"))
         .children((!compact).then(rune::spacer))
         .child(
-            SegmentedControl::new(&["P1 view", "P2 view"], Some(perspective_index))
+            SegmentedControl::new(labels, Some(viewer.index()))
                 .label("Viewing perspective")
                 .fit()
                 .on_pick(|state: &mut State, index, _| {
-                    state.bbk_set_perspective(if index == 1 { Team::P2 } else { Team::P1 })
+                    state.bbk_set_viewer(Viewer::from_index(index))
                 })
                 .build(kit),
         )
@@ -1881,7 +1905,7 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         display_view,
         Overlay {
             trace: state.bbk.trace.as_ref(),
-            cursor: state.bbk.cursor,
+            cursor: state.bbk.cursor.filter(|_| !view.public_view),
             mode: Some(state.bbk.mode),
             interactive: state.bbk.manual_unit().is_some(),
             recent: &board_events,
@@ -1927,23 +1951,32 @@ fn game(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &Kit) 
         preferences,
         kit,
     );
-    let observer_switch = view
-        .environment
-        .as_ref()
-        .filter(|environment| environment.observer.is_none())
-        .and(view.active_unit.as_ref())
-        .and_then(|unit| {
-            [Team::P1, Team::P2]
-                .into_iter()
-                .find(|team| *team != view.perspective && view.order[team.index()].contains(unit))
-        })
-        .map(|team| {
-            ActionButton::new(format!("View {} unit", team.label()))
-                .key("bbk-active-view")
-                .icon(&icons::OBSERVE)
-                .on_press(move |state: &mut State| state.bbk_set_perspective(team))
-                .build(kit, preferences, None)
-        });
+    let active_player = if view.public_view {
+        view.active()
+            .filter(|unit| {
+                classic
+                    && view.status == SessionStatus::Active
+                    && unit.controller == Controller::Manual
+            })
+            .map(|unit| unit.team)
+    } else {
+        view.environment
+            .as_ref()
+            .filter(|environment| environment.observer.is_none())
+            .and(view.active_unit.as_ref())
+            .and_then(|unit| {
+                [Team::P1, Team::P2].into_iter().find(|team| {
+                    *team != view.perspective && view.order[team.index()].contains(unit)
+                })
+            })
+    };
+    let observer_switch = active_player.map(|team| {
+        ActionButton::new(format!("View {} unit", team.label()))
+            .key("bbk-active-view")
+            .icon(&icons::OBSERVE)
+            .on_press(move |state: &mut State| state.bbk_set_perspective(team))
+            .build(kit, preferences, None)
+    });
     let side = rune::col()
         .key("bbk-side-column")
         .w_full()

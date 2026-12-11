@@ -5,6 +5,7 @@ use fleetworks_contracts::bbk::AppEntry;
 use fleetworks_contracts::bbk::AutopilotDecision;
 use fleetworks_contracts::bbk::Cell;
 use fleetworks_contracts::bbk::Command;
+use fleetworks_contracts::bbk::Controller;
 use fleetworks_contracts::bbk::DecisionSource;
 use fleetworks_contracts::bbk::DecisionStage;
 use fleetworks_contracts::bbk::EventKind;

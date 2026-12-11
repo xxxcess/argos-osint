@@ -89,12 +89,12 @@ The `bbk-trainer` command records V4 transitions using the same observation and 
 
 - `argos_osint_api::bbk::BbkService` serializes each session, validates turn, controller epoch, AP and rules, and commits each atomic action before acknowledging it. Retrying a committed request ID reconciles its accepted steps with the live board without applying them again. An Auto pilot retry also restores the batch's saved decisions in the requested perspective. A stale revision is rejected without spending AP or drawing RNG.
 - Tables (schema version 17): `bbk_session` (private live head), `bbk_turn` (immutable end-of-turn snapshot + canonical hash), `bbk_action`, `bbk_decision` (one Auto pilot selection per row, keyed by the starting revision and written after action commit), `bbk_event` (ordered causal log), `bbk_entity`, `bbk_relation` (versioned per-turn relations: occupies, relative_to, inside_field, controls_ghost, threatens, blast_exposure, and V3 ghost acquisition).
-- The registered workstation receives projected views. V4 exposes the active unit’s own observation or the public environment for the other team. Private snapshots retain canonical replay state and V4 skips global entity and relation indexing.
+- The registered workstation receives projected views. V4 player views follow the acting unit’s observation. **Public** shows both sides’ unit positions on one board, with team colors, terrain and the game clock. The observer board supports live Auto pilot and keeps its perspective between turns. Switch to a player view to issue manual moves. Bombs, private observations and policy input and output stay outside the Public view. Private snapshots retain canonical replay state and V4 skips global entity and relation indexing.
 - BBK tables sit outside the OSINT memory graph and its retention policies.
 
 ## Timeline frames
 
-The timeline shows recorded turn-end frames. V4 playback uses the acting unit’s closed-turn observation and projected events. The other team sees the public game state. Legacy timelines also step individual events by replaying the recorded effects into the view.
+The timeline shows recorded turn-end frames. **Public** shows both sides at each recorded turn end and includes public events and Auto pilot identity and source. V4 player playback uses the acting unit’s closed-turn observation and projected events. Legacy player timelines also step individual events by replaying the recorded effects into the view.
 
 Wide replay windows show playback and the selected turn details side by side. Compact windows stack the details below the board. Use **Focus board** to hide the details while keeping the playback controls. Switching perspective clears the previous projection and restores the selected recorded turn when it is available in the new view.
 

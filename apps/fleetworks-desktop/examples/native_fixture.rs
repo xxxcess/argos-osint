@@ -1359,6 +1359,11 @@ mod native {
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
+                (
+                    "bbk-v4-player-timeline",
+                    bbk_scenes::simulation_player_timeline,
+                ),
+                ("bbk-v4-public", bbk_scenes::simulation_public),
                 ("bbk-game", bbk_scenes::game),
                 ("bbk-trace", bbk_scenes::trace),
                 ("bbk-confirm", bbk_scenes::confirm),

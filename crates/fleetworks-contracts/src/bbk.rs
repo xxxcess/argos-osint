@@ -21,6 +21,8 @@ pub use crate::apps::APPS_PATH;
 pub const BBK_APP_ID: &str = "bbk";
 /// Companion support for version-4 simulation requests and projections.
 pub const BBK_SIMULATION_CAPABILITY: &str = "bbk.simulation.v4";
+/// Owner-scoped neutral board available for the live game and recorded turns.
+pub const BBK_PUBLIC_VIEW_CAPABILITY: &str = "bbk.public-view.v1";
 /// Display title of the BBK app.
 pub const BBK_TITLE: &str = "BBK";
 /// Full display name of the BBK app.
@@ -786,11 +788,14 @@ pub struct ControlRequest {
     pub controllers: Vec<UnitControl>,
 }
 
-/// Read one session from one player's perspective.
+/// Read one session as a player or as a neutral observer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionQuery {
     pub session: String,
     pub perspective: Team,
+    /// Request a read-only board independent of either player's observation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
 }
 
 /// Page sessions, newest first.
@@ -817,6 +822,9 @@ impl SessionsQuery {
 pub struct HistoryQuery {
     pub session: String,
     pub perspective: Team,
+    /// Request neutral boards and public events for all recorded turns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_turn: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -996,7 +1004,7 @@ impl BoardEnvironment {
     }
 }
 
-/// A session's live head projected for one player.
+/// A session board projected for a player or neutral observer.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionView {
     pub v: u16,
@@ -1008,6 +1016,9 @@ pub struct SessionView {
     pub turn: u32,
     pub status: SessionStatus,
     pub perspective: Team,
+    /// The board shows both rosters without either side's private observations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     pub first_team: Team,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_unit: Option<String>,
@@ -1799,6 +1810,8 @@ pub struct TurnRecord {
 pub struct HistoryPage {
     pub session: String,
     pub perspective: Team,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_view: bool,
     pub live_revision: u64,
     pub turns: Vec<TurnRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2109,6 +2122,7 @@ mod tests {
             turn: 1,
             status: SessionStatus::Active,
             perspective: Team::P1,
+            public_view: false,
             first_team: Team::P1,
             active_unit: Some(units[0].id.clone()),
             order: [Vec::new(), Vec::new()],

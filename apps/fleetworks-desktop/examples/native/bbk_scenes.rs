@@ -32,7 +32,13 @@ pub fn simulation_midnight(state: &mut State) {
     seed(state, "v4-midnight");
 }
 pub fn simulation_timeline(state: &mut State) {
+    seed(state, "v4-public-timeline");
+}
+pub fn simulation_player_timeline(state: &mut State) {
     seed(state, "v4-timeline");
+}
+pub fn simulation_public(state: &mut State) {
+    seed(state, "v4-public");
 }
 pub fn game(state: &mut State) {
     seed(state, "game");

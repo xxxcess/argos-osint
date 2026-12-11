@@ -796,6 +796,7 @@ async fn verify_bbk_classic_v4_ipc(client: &Client) {
         .bbk_session(&SessionQuery {
             session: created.session,
             perspective: created.first_team,
+            public_view: false,
         })
         .await
         .expect("resume in the first unit's perspective");
@@ -814,6 +815,18 @@ async fn verify_bbk_classic_v4_ipc(client: &Client) {
         1,
         "the distant enemy is outside unit sight"
     );
+    let public = client
+        .bbk_session(&SessionQuery {
+            session: view.session.clone(),
+            perspective: created.first_team,
+            public_view: true,
+        })
+        .await
+        .expect("read V4 Public board through Embedded IPC");
+    assert!(public.public_view);
+    assert_eq!(public.units.len(), 2);
+    assert!(public.bombs.is_empty());
+    assert!(public.environment.unwrap().observer.is_none());
     let command = BbkCommandRequest {
         v: BBK_PROTOCOL_VERSION,
         session: view.session.clone(),
@@ -882,6 +895,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .bbk_session(&SessionQuery {
                 session: session.clone(),
                 perspective,
+                public_view: false,
             })
             .await
             .expect("read BBK session");
@@ -923,6 +937,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
             .bbk_history(&BbkHistoryQuery {
                 session: session.clone(),
                 perspective,
+                public_view: false,
                 after_turn: None,
                 limit: None,
             })
@@ -1026,6 +1041,7 @@ async fn bbk_parity(client: &Client, transport: &str, report: &mut ParityReport)
         let query = SessionQuery {
             session: "bbk-missing".to_owned(),
             perspective: fleetworks_contracts::bbk::Team::P1,
+            public_view: false,
         };
         assert_eq!(client.bbk_session(&query).await.unwrap_err(), missing);
         let progress = AutopilotProgressQuery {

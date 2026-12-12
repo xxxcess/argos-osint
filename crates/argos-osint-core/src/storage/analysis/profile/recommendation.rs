@@ -23,12 +23,13 @@ use super::Checkpoint;
 use super::POLICY_VERSION;
 use crate::analysis;
 use crate::analysis::deep_sets;
+use crate::analysis::deep_sets::sampled_policy::Observation;
+use crate::analysis::deep_sets::sampled_policy::SAMPLE_ROWS;
 use crate::analysis::deep_sets::CandidateSet;
 use crate::analysis::deep_sets::DeepSetsPolicy;
 
 const RECOMMENDATION_POLICY: &str = "dataset-recommendation-v1";
 const RECIPE_VERSION: &str = "dataset-product-recipe-v1";
-const SAMPLE_ROWS: usize = 256;
 const ROLE_CANDIDATES: usize = 6;
 const MIN_TREND_ROWS: u64 = 5;
 const MIN_LABELED_ROWS: u64 = 40;
@@ -418,7 +419,60 @@ fn measure_hint(column: &ColumnFacts) -> bool {
     ])
 }
 
-/// Rank only actual validated plans from a complete CSV profile sample.
+/// Training and inference use the same profiled fields and bottom-k sample.
+pub(super) fn sampled_observation(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+) -> Option<Observation> {
+    let rows = profile.rows_profiled;
+    if rows <= SAMPLE_ROWS as u64
+        || profile.total_rows != Some(rows)
+        || profile.joint_sample.0.len() != SAMPLE_ROWS
+        || plan.coverage.evaluated_rows != SAMPLE_ROWS as u64
+    {
+        return None;
+    }
+    let fields = candidate_features(profile, &plan.config);
+    let overflow = profile
+        .columns
+        .iter()
+        .filter(|column| {
+            column.distinct_overflow && plan.config.scope.fields.contains(&column.column.name)
+        })
+        .count();
+    let strongest = fields
+        .pairs
+        .iter()
+        .map(|pair| pair[2])
+        .fold(0.0_f32, f32::max);
+    let period_support = if let Some(order) = &plan.config.scope.order_field {
+        let dates = profile
+            .columns
+            .iter()
+            .find(|column| &column.column.name == order)?;
+        let mut weeks = dates.recent_weeks.iter().rev();
+        let ((last, n), (previous, m)) = weeks.next().zip(weeks.next())?;
+        if last.checked_sub(*previous) != Some(1) {
+            return None;
+        }
+        // Scale within the compared period so long histories do not drown out recent weeks.
+        (*n.min(m)) as f32 / (*n + *m) as f32
+    } else {
+        0.0
+    };
+    Some(Observation {
+        context: [
+            SAMPLE_ROWS as f32 / rows as f32,
+            plan.coverage.eligible_rows as f32 / SAMPLE_ROWS as f32,
+            overflow as f32 / fields.columns.len().max(1) as f32,
+            strongest,
+            period_support,
+        ],
+        fields,
+    })
+}
+
+/// Rank only validated plans. The full and sampled paths have separate weights.
 pub(super) fn model_ranked(
     profile: &Checkpoint,
     policy: &DeepSetsPolicy,
@@ -426,7 +480,7 @@ pub(super) fn model_ranked(
 ) -> Result<Option<(ProductBuildPlan, Vec<Lens>)>> {
     if !matches!(profile.scope.dataset, DatasetKey::Csv { .. })
         || profile.rows_profiled == 0
-        || profile.rows_profiled != profile.joint_sample.0.len() as u64
+        || profile.joint_sample.0.len() as u64 != profile.rows_profiled.min(SAMPLE_ROWS as u64)
     {
         return Ok(None);
     }
@@ -435,6 +489,28 @@ pub(super) fn model_ranked(
         if let Ok(plan) = plan(profile, config)? {
             plans.push(plan);
         }
+    }
+    if profile.rows_profiled > SAMPLE_ROWS as u64 {
+        let Some(model) = policy.sampled() else {
+            return Ok(None);
+        };
+        let mut scored: Vec<_> = plans
+            .into_iter()
+            .filter_map(|plan| {
+                let observation = sampled_observation(profile, &plan)?;
+                let score = model.rank(&observation)?;
+                Some((score, plan))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let lenses = scored.iter().map(|(_, plan)| plan.config.lens).collect();
+        return Ok(scored.into_iter().next().map(|(_, mut plan)| {
+            plan.reason = format!(
+                "Ranked from a stable {SAMPLE_ROWS}-row sample of {} profiled records. {}",
+                profile.rows_profiled, plan.reason
+            );
+            (plan, lenses)
+        }));
     }
     let candidates: Vec<_> = plans
         .iter()
@@ -1008,8 +1084,8 @@ pub(super) fn plan(
         result.config.mode,
         RECIPE_VERSION,
     ))?;
-    result.config_hash = super::super::hash(&[&canonical]);
-    result.plan_id = super::super::hash(&[
+    result.config_hash = super::hash(&[&canonical]);
+    result.plan_id = super::hash(&[
         &result.config_hash,
         &profile.job_id,
         POLICY_VERSION,

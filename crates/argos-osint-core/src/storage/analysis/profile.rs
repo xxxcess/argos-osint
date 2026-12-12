@@ -10,13 +10,9 @@ use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetProfile;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::ExplorationContext;
-use fleetworks_contracts::analysis::Lens;
 use fleetworks_contracts::analysis::ProductBuildConfig;
 use fleetworks_contracts::analysis::ProductBuildPlan;
-use fleetworks_contracts::analysis::RunMode;
 use fleetworks_contracts::analysis::RunStatus;
-use serde::Deserialize;
-use serde::Serialize;
 use surrealdb::types::RecordId;
 use surrealdb::types::SurrealValue;
 
@@ -43,51 +39,22 @@ use super::ScopeError;
 use super::MAX_ANALYSIS_PAGE_ROWS;
 use super::SOURCE_CHANGED;
 
+mod checkpoint;
+mod continuation;
 mod eligibility;
 mod recommendation;
+use checkpoint::Checkpoint;
+use checkpoint::POLICY_VERSION;
+use continuation::select_exploration;
 use eligibility::ColumnFacts;
-use recommendation::JointSample;
 
 /// Dataset reconnaissance on the same lease and bulk pool as analysis jobs.
 pub const PROFILE_OPERATION: &str = "dataset_profile";
-const MAX_EXPLORATION_LENSES: usize = 3;
-const POLICY_VERSION: &str = "dataset-profile-v2";
 const CHECKPOINT_ROWS: u64 = 1_024;
 const MAX_PROFILE_BYTES: usize = 768 * 1_024;
 const COVERAGE_MISMATCH: &str = "dataset_profile_coverage_mismatch";
 
-#[derive(Debug, Deserialize, Serialize)]
-struct Checkpoint {
-    scope: AnalysisScope,
-    job_id: String,
-    rows_profiled: u64,
-    total_rows: Option<u64>,
-    stored_value_bytes: u64,
-    columns: Vec<ColumnFacts>,
-    #[serde(default)]
-    joint_sample: JointSample,
-    next_cursor: Option<String>,
-}
-
 impl Checkpoint {
-    fn new(scope: AnalysisScope, dataset: &DatasetRef, job_id: String) -> Self {
-        Self {
-            scope,
-            job_id,
-            rows_profiled: 0,
-            total_rows: dataset.row_count,
-            stored_value_bytes: 0,
-            columns: dataset
-                .fields
-                .iter()
-                .cloned()
-                .map(ColumnFacts::new)
-                .collect(),
-            joint_sample: JointSample::default(),
-            next_cursor: None,
-        }
-    }
-
     fn view(self, state: &str) -> DatasetProfile {
         let status = match state {
             "running" | "reconciling" => RunStatus::Running,
@@ -271,7 +238,7 @@ pub async fn plan_exploration_with_policy(
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    select_exploration(profile, scope, source_title, policy, |_| true)
+    select_exploration(profile, scope, source_title, policy, None)
 }
 
 /// Choose only from distinct lenses in the previous run's pinned exploration.
@@ -286,102 +253,13 @@ pub async fn plan_next_exploration(
     let Some(profile) = completed_checkpoint(repo, owner, key, scope).await? else {
         return Ok(None);
     };
-    if profile.job_id != previous.context.profile_job_id || !previous.can_advance() {
-        return Ok(None);
-    }
-    let Some((plan, mut selection)) = select_exploration(
+    select_exploration(
         profile,
         scope,
         previous.context.source_title.clone(),
         policy,
-        |lens| lens != previous.run.lens && previous.context.eligible_lenses.contains(&lens),
-    )?
-    else {
-        return Ok(None);
-    };
-    selection.previous_job_id = Some(previous.run.job_id.clone());
-    Ok(Some((plan, selection)))
-}
-
-fn select_exploration(
-    profile: Checkpoint,
-    scope: &AnalysisScope,
-    source_title: String,
-    policy: Option<&DeepSetsPolicy>,
-    eligible: impl Fn(Lens) -> bool,
-) -> Result<Option<(ProductBuildPlan, ExplorationContext)>> {
-    let mut rules = rule_exploration(&profile, scope, &eligible)?.into_iter();
-    let ranked = if let Some(policy) = policy {
-        recommendation::model_ranked(&profile, policy, eligible)?
-            .map(|(plan, lenses)| (plan, lenses, Some(policy.identity())))
-    } else {
-        None
-    };
-    let (selected, ranked_lenses, identity) = if let Some(ranked) = ranked {
-        ranked
-    } else if let Some(plan) = rules.next() {
-        (plan, Vec::new(), None)
-    } else {
-        return Ok(None);
-    };
-    let mut eligible_lenses = vec![selected.config.lens];
-    for lens in ranked_lenses
-        .into_iter()
-        .chain(rules.map(|plan| plan.config.lens))
-    {
-        if !eligible_lenses.contains(&lens) {
-            eligible_lenses.push(lens);
-        }
-    }
-    eligible_lenses.truncate(MAX_EXPLORATION_LENSES);
-    let mut exploration = ExplorationContext::new(
-        source_title,
-        profile.job_id,
-        profile.columns.iter().map(ColumnFacts::view).collect(),
-        profile.rows_profiled,
-        eligible_lenses,
-        selected.reason.clone(),
-    );
-    if let Some(identity) = identity {
-        exploration.policy_version = identity.to_owned();
-    }
-    Ok(Some((selected, exploration)))
-}
-
-fn rule_exploration(
-    profile: &Checkpoint,
-    scope: &AnalysisScope,
-    eligible: impl Fn(Lens) -> bool,
-) -> Result<Vec<ProductBuildPlan>> {
-    let mut plans = Vec::new();
-    if let Some(recommended) = recommendation::suggest(profile)? {
-        if eligible(recommended.config.lens) {
-            plans.push(recommended);
-        }
-    }
-    for config in recommendation::combined_configs(profile).filter(|config| eligible(config.lens)) {
-        if plans.iter().any(|plan| plan.config.lens == config.lens) {
-            continue;
-        }
-        if let Ok(plan) = recommendation::plan(profile, config)? {
-            plans.push(plan);
-        }
-    }
-    for lens in [Lens::Sentinel, Lens::Spectrum] {
-        if !eligible(lens) || plans.iter().any(|plan| plan.config.lens == lens) {
-            continue;
-        }
-        let config = ProductBuildConfig::new(
-            scope.clone(),
-            lens,
-            RunMode::Continue,
-            profile.job_id.clone(),
-        );
-        if let Ok(plan) = recommendation::plan(profile, config)? {
-            plans.push(plan);
-        }
-    }
-    Ok(plans)
+        Some(previous),
+    )
 }
 
 /// Validate an edited configuration against the same completed profile.

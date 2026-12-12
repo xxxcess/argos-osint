@@ -21,6 +21,7 @@ use fleetworks_contracts::readiness::ReadinessCheckId;
 use tokio::time::Instant;
 
 use super::analysis_evidence;
+use super::question::ProductTopic;
 use super::require;
 use super::storage_error;
 use super::QaTarget;
@@ -150,6 +151,7 @@ pub(super) async fn activity(
     state: &ApiState,
     context: &ResolvedRequest,
     source: &ChatSourceReference,
+    topic: Option<ProductTopic>,
 ) -> Result<ActivityFact<'static>, ApiError> {
     let scope = activity_api::scope_for_request(&state.repo, context, None).await?;
     let row = activity_api::authorized_job(&state.repo, context, &scope, &source.id).await?;
@@ -180,7 +182,12 @@ pub(super) async fn activity(
         let read = analysis::read_run(&state.repo, owner, &source.id);
         fact.reason = match tokio::time::timeout(Duration::from_millis(350), read).await {
             Ok(Ok(Some(run))) if run.job_id == source.id => {
-                analysis_evidence::explanation(&run).map(Cow::Owned)
+                let evidence =
+                    analysis_evidence::explanation(&run, topic.unwrap_or(ProductTopic::Summary));
+                if evidence.is_some() {
+                    fact.label = analysis_evidence::publication_label(&run);
+                }
+                evidence.map(Cow::Owned)
             }
             _ => None,
         };
@@ -208,7 +215,7 @@ pub(super) async fn indexing_activity(
             };
             target
         };
-        let mut fact = activity(state, context, &source).await.ok()?;
+        let mut fact = activity(state, context, &source, None).await.ok()?;
         if fact.check != Some(check) || fact.status == "unknown" {
             return None;
         }
@@ -344,7 +351,7 @@ pub(crate) async fn related_activity_request(
     let result = async {
         match source.kind {
             ChatSourceKind::Job => {
-                let activity = activity(state, context, source).await?;
+                let activity = activity(state, context, source, None).await?;
                 let Some(check) = activity.check else {
                     return Ok(QaRelatedActivity::NoRelatedActivity);
                 };
@@ -355,7 +362,7 @@ pub(crate) async fn related_activity_request(
                     current_status(target, state, setting.generation, check.as_str(), deadline)
                         .await;
                 if status.is_some() {
-                    self::activity(state, context, source).await?;
+                    self::activity(state, context, source, None).await?;
                 }
                 Ok(status.unwrap_or(QaRelatedActivity::TriageUnavailable))
             }

@@ -23,7 +23,10 @@ STAGES = (
     ("local-continued", "local", "local-value", ()),
     ("self-play", "local", "local-value", ("imitation", "local-value")),
     ("centralized", "centralized", "local-value", ("imitation", "local-value")),
+    ("planner-rematch", "local", "self-play", ()),
+    ("league-rematch", "local", "self-play", ("self-play", "centralized")),
 )
+ROLLOUT_SEEDS = {"imitation": 17319, "local-value": 17321, "self-play": 17323}
 
 
 def digest(path):
@@ -67,13 +70,14 @@ def paired_schedule(report):
 
 
 def train(args, name, critic, checkpoints, start, opponents):
+    seed = ROLLOUT_SEEDS[start]
     command = [
         sys.executable, str(NEURAL / "outcome_train.py"), "--trainer", str(args.trainer),
         "--checkpoint", str(checkpoints[start]), "--output", str(checkpoints[name]),
         "--mode-suite", "all", "--squads", "--critic", critic,
         "--rounds", str(ROUNDS), "--epochs-per-round", str(args.epochs_per_round),
         "--pairs", str(args.rollout_pairs), "--decisions-per-round", str(args.decisions_per_round),
-        "--seed", "17319" if start == "imitation" else "17321",
+        "--seed", str(seed),
     ]
     for opponent in opponents:
         command.extend(("--opponent-checkpoint", str(checkpoints[opponent])))
@@ -81,6 +85,7 @@ def train(args, name, critic, checkpoints, start, opponents):
     budget = [entry["training_decisions"] for entry in report["rounds"]]
     expected = [digest(checkpoints[opponent]) for opponent in opponents] if opponents else [None] * ROUNDS
     if (budget != [args.decisions_per_round] * ROUNDS
+            or [entry["seed"] for entry in report["rounds"]] != list(range(seed, seed + ROUNDS))
             or report["optimizer_steps"] != ROUNDS * args.epochs_per_round
             or report["starting_checkpoint_sha256"] != digest(checkpoints[start])
             or report["actor_checkpoint_sha256"] != digest(checkpoints[name])
@@ -95,7 +100,7 @@ def win_cells(records, opponent="planner_win"):
     return "/".join(str(counts[key]) for key in ("gnn_win", opponent, "draw", "truncated"))
 
 
-def summary(args, matches, probe, duel):
+def summary(args, matches, probe, duel, rematch):
     print("## BBK learning pilot\n")
     print(f"Curriculum source `{args.source}`. One training seed schedule. "
           f"Each tuning stage scored {ROUNDS * args.decisions_per_round:,} decisions "
@@ -111,7 +116,11 @@ def summary(args, matches, probe, duel):
         inference = report["inference"]
         print(f"| {name} | {' | '.join(groups)} | {inference['decisions']:,} "
               f"| {inference['p95_round_trip_us'] / 1000:.3f} |")
-    print("\n### Receipt follow-up probe\n")
+    print("\n### Second generation against its matched control\n")
+    print("Both actors start from the same first-generation self-play checkpoint. "
+          "Only the training opponents differ. League wins, planner-trained wins, "
+          f"draws and truncations on paired starts: {win_cells(rematch['matches'], 'opponent_win')}.\n")
+    print("### Receipt follow-up probe\n")
     print("One scored follow-up after a scripted action on held-out synthetic datasets. "
           "Both policies use the same frozen graph and temporal weights.\n")
     print("| GRU | Receipt lag | Correct / decisions | New verified / decision | Repeats | Blocked | Unsupported executions |")
@@ -176,6 +185,9 @@ def main():
     for name, report in matches.items():
         if paired_schedule(report) != reference:
             raise ValueError(f"{name} evaluated different held-out starts")
+    rematch = play(args, "league-duel", checkpoints["league-rematch"], opponent=checkpoints["planner-rematch"])
+    if paired_schedule(rematch) != reference:
+        raise ValueError("league duel used different held-out starts")
 
     probe_path = args.output / "receipt-memory.json"
     subprocess.run(
@@ -197,7 +209,12 @@ def main():
         "classic-discovery-outcome": digest(memory_checkpoint),
         "classic-control-outcome": digest(control / "outcome-tuned.pt"),
     }, indent=2) + "\n", encoding="utf-8")
-    summary(args, matches, probe, duel)
+    summary(args, matches, probe, duel, rematch)
+
+    # The architecture summary also imports this script on a runner without PyTorch.
+    from league_transfer import compare
+
+    compare(control / "dataset-fixtures.jsonl", checkpoints, args.output)
 
 
 if __name__ == "__main__":

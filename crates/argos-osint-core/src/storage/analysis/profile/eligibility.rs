@@ -27,6 +27,9 @@ pub(super) struct ColumnFacts {
     counts: BTreeMap<u64, u64>,
     pub(super) distinct_overflow: bool,
     pub(super) weeks: BTreeSet<i64>,
+    // Bounded separately from the distinct-week sketch, including on long or unsorted histories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) recent_weeks: BTreeMap<i64, u64>,
     pub(super) integer_values: u64,
 }
 
@@ -44,6 +47,7 @@ impl ColumnFacts {
             counts: BTreeMap::new(),
             distinct_overflow: false,
             weeks: BTreeSet::new(),
+            recent_weeks: BTreeMap::new(),
             integer_values: 0,
         }
     }
@@ -60,9 +64,13 @@ impl ColumnFacts {
         self.integer_values += u64::from(integer);
         if let Some(time) = time {
             self.column.temporal += 1;
+            let week = (time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS);
+            *self.recent_weeks.entry(week).or_default() += 1;
+            if self.recent_weeks.len() > 2 {
+                self.recent_weeks.pop_first();
+            }
             if self.weeks.len() < MAX_TRACKED_VALUES {
-                self.weeks
-                    .insert((time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS));
+                self.weeks.insert(week);
             }
         }
 

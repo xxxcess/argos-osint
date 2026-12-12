@@ -4,7 +4,11 @@ const DELIVERY: &[u8] = include_bytes!("delivery_events.csv.gz");
 const SUPPLIERS: &[u8] = include_bytes!("suppliers.csv");
 const CHURN: &[u8] = include_bytes!("churn.csv");
 
-pub(super) async fn run(client: &Client, directory: &Path) -> Vec<AnalysisRun> {
+pub(super) async fn run(
+    client: &Client,
+    directory: &Path,
+    registration_id: &str,
+) -> Vec<AnalysisRun> {
     // These tests run in Linux native CI, which provides gzip. Store the original
     // fixture bytes in compressed form to keep the repository fixture small.
     let compressed = directory.join("handoff-delivery.csv.gz");
@@ -46,6 +50,37 @@ pub(super) async fn run(client: &Client, directory: &Path) -> Vec<AnalysisRun> {
         assert_eq!(profile.total_rows, Some(count));
         match lens {
             Lens::ChangeInvestigation => {
+                // Do not supply a recipe to this first run. Check the packaged
+                // policy independently of the explicit computation test below.
+                let request = AnalysisRequest::ExplorationStart {
+                    scope: scope.clone(),
+                    registration_id: registration_id.to_owned(),
+                    request_id: "studio-sampled-delivery".to_owned(),
+                };
+                let AnalysisResponse::Exploration(Some(started)) =
+                    client.analysis(request).await.unwrap()
+                else {
+                    panic!("expected sampled delivery exploration");
+                };
+                assert!(started
+                    .context
+                    .policy_version
+                    .starts_with("deep-sets-sample-v1:"));
+                assert_eq!(started.run.lens, Lens::ChangeInvestigation);
+                assert_eq!(started.context.rows_profiled, count);
+                assert!(started.context.selection_reason.contains("256-row sample"));
+                let checked = await_analysis_with_timeout(
+                    client,
+                    &started.run.job_id,
+                    Duration::from_secs(180),
+                )
+                .await;
+                assert!(checked
+                    .receipts
+                    .iter()
+                    .any(|receipt| receipt.stage == Stage::Verify
+                        && receipt.status == StageStatus::Complete
+                        && receipt.rows_read == count));
                 scope.fields = ["event_time", "region", "delivery_minutes", "carrier"]
                     .into_iter()
                     .map(str::to_owned)

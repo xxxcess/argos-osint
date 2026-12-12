@@ -194,7 +194,12 @@ async fn dataset_studio_csv_products_survive_restart() {
     )
     .await;
     let client = base.with_registered_context(&registration).unwrap();
-    let runs = Box::pin(studio_regression::run(&client, data.path())).await;
+    let runs = Box::pin(studio_regression::run(
+        &client,
+        data.path(),
+        &registration.registration_id,
+    ))
+    .await;
     drop(client);
     drop(base);
     assert!(ipc.shutdown("studio-restart").await.unwrap().checkpointed);

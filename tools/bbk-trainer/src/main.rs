@@ -15,6 +15,8 @@ mod graph_policy;
 mod matches;
 mod neural_benchmark;
 mod report;
+#[allow(dead_code)]
+mod sampled;
 mod simulation;
 
 use std::fs;
@@ -150,6 +152,11 @@ enum Command {
     },
     /// Export synthetic dataset cases with production lens verification receipts.
     DatasetFixtures,
+    /// Export independent sampled profile scenarios, or replay a fitted policy against them.
+    SampledFixtures {
+        #[arg(long)]
+        validate: Option<PathBuf>,
+    },
     /// Validate an exported dataset decision model and its cross-runtime probes.
     ValidateDatasetPolicy {
         #[arg(long)]
@@ -234,6 +241,7 @@ fn main() -> Result<()> {
                 &mut output,
             )
         }
+        Command::SampledFixtures { validate } => sampled::run(validate.as_deref()),
         Command::DatasetFixtures => dataset_fixture::write_fixtures(),
         Command::ValidateDatasetPolicy { input } => {
             let bytes = fs::read(&input).with_context(|| format!("read {}", input.display()))?;

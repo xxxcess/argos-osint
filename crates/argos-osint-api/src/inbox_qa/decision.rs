@@ -19,6 +19,10 @@ use fleetworks_contracts::qa_worker::QaDialogueKind;
 use fleetworks_contracts::qa_worker::QaWorkerPlan;
 use fleetworks_contracts::readiness::ReadinessCheckId;
 
+use super::analysis_evidence;
+use super::question;
+use super::question::ProductTopic;
+
 pub(super) const COMPARE_JOB_ROUTE: &str = "compare-index-job";
 pub(super) const INDEX_HISTORY_ROUTE: &str = "index-history";
 
@@ -51,10 +55,8 @@ pub fn next_routes(
     };
     match thread {
         Some(QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }) => {
-            return cited()
-                .any(|fact| &fact.reference == source)
-                .then(|| source_next_routes(source))
-                .flatten();
+            let fact = cited().find(|fact| &fact.reference == source)?;
+            return source_next_routes(source, &fact.label, &evidence.request.question);
         }
         Some(QaThreadScope::General) => {
             return general_next_routes(
@@ -95,8 +97,38 @@ pub fn next_routes(
     Some([refresh, second])
 }
 
-fn source_next_routes(source: &ChatSourceReference) -> Option<[QaNextRoute; 2]> {
+fn source_next_routes(
+    source: &ChatSourceReference,
+    label: &str,
+    answered: &str,
+) -> Option<[QaNextRoute; 2]> {
     let prompts = match source.kind {
+        ChatSourceKind::Job
+            if matches!(
+                label,
+                analysis_evidence::PUBLISHED | analysis_evidence::WITH_BREAKDOWN
+            ) =>
+        {
+            let summary = ("product-summary", "What did this analysis find?");
+            let coverage = ("product-coverage", "How many rows were checked?");
+            let breakdown = ("product-breakdown", "Show the breakdown.");
+            match question::product_topic(answered) {
+                Some(ProductTopic::Coverage) if label == analysis_evidence::WITH_BREAKDOWN => {
+                    [summary, breakdown]
+                }
+                Some(ProductTopic::Coverage) => [
+                    summary,
+                    ("job-status", "What is the current status of this job?"),
+                ],
+                Some(ProductTopic::Breakdown) => [summary, coverage],
+                _ if label == analysis_evidence::WITH_BREAKDOWN => [breakdown, coverage],
+                Some(ProductTopic::Summary) => [
+                    coverage,
+                    ("job-status", "What is the current status of this job?"),
+                ],
+                _ => [summary, coverage],
+            }
+        }
         ChatSourceKind::Job => [
             ("job-status", "What is the current status of this job?"),
             ("job-progress", "What percentage of this job is complete?"),
@@ -568,5 +600,48 @@ mod tests {
         evidence.request.question.push_str(" No suggestions.");
         assert!(next_routes(&evidence, &reply, true, None).is_none());
         assert!(next_routes(&evidence, job, false, Some(&job_thread)).is_none());
+    }
+
+    #[test]
+    fn publication_routes_keep_the_selected_job_and_narrow_the_next_read() {
+        let selected = ChatSourceReference::new(ChatSourceKind::Job, "product-42".into()).unwrap();
+        let job_thread = QaThreadScope::Source {
+            source: selected.clone(),
+        };
+        let job = "Dataset publication with breakdown is completed.";
+        let mut evidence = FrozenEvidence {
+            request: QaWorkerRequest::new(
+                "turn".into(),
+                "snapshot".into(),
+                "What did this analysis find?".into(),
+                vec![QaPassage::new("job".into(), job.into())],
+            ),
+            sources: vec![Source {
+                opaque_id: "job".into(),
+                reference: selected.clone(),
+                label: analysis_evidence::WITH_BREAKDOWN.into(),
+                observed_at: "2026-11-28T15:00:00Z".into(),
+                provenance: Some(QaEvidenceProvenance::Current),
+                measurement: None,
+                whole_passage: false,
+            }],
+            sampled_at_ms: 1,
+        };
+        let [breakdown, coverage] = next_routes(&evidence, job, false, Some(&job_thread)).unwrap();
+        assert_eq!(breakdown.source.as_ref(), Some(&selected));
+        assert_eq!(coverage.source.as_ref(), Some(&selected));
+        assert_eq!(
+            question::product_topic(&breakdown.prompt),
+            Some(ProductTopic::Breakdown)
+        );
+        assert_eq!(
+            question::product_topic(&coverage.prompt),
+            Some(ProductTopic::Coverage)
+        );
+        evidence.request.question = breakdown.prompt;
+        assert_eq!(
+            next_routes(&evidence, job, false, Some(&job_thread)).unwrap()[0].id,
+            "product-summary"
+        );
     }
 }

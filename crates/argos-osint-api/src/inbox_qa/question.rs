@@ -117,6 +117,50 @@ pub(super) fn classify_general(question: &str) -> Question {
     }
 }
 
+/// Only a question about the selected job may narrow a publication read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ProductTopic {
+    Summary,
+    Coverage,
+    Change,
+    Breakdown,
+    Links,
+    Leakage,
+}
+
+pub(super) fn product_topic(question: &str) -> Option<ProductTopic> {
+    let normalized = normalized_question(question);
+    let text = trim_sentence_end(&normalized);
+    let text = text.strip_suffix(" no suggestions").map_or(text, |value| {
+        value.trim_end_matches([' ', ',', '.', '?', ';'])
+    });
+    let text = without_closing_courtesy(without_opening_courtesy(text));
+    match strip_any_suffix(text, CURRENT_TIME).unwrap_or(text) {
+        "what did this analysis find"
+        | "what did the analysis find"
+        | "summarize this analysis"
+        | "summarize this product"
+        | "explain this product"
+        | "what evidence supports this product" => Some(ProductTopic::Summary),
+        "how many rows were checked"
+        | "how much of the dataset was analyzed"
+        | "what was the coverage" => Some(ProductTopic::Coverage),
+        "what changed overall"
+        | "what drove the change"
+        | "how much did the group mix contribute" => Some(ProductTopic::Change),
+        "show the breakdown"
+        | "what is the subgroup breakdown"
+        | "which subgroup contributed most" => Some(ProductTopic::Breakdown),
+        "are these links confirmed"
+        | "why were these records linked"
+        | "what evidence supports this match" => Some(ProductTopic::Links),
+        "is there target leakage"
+        | "what was available after the cutoff"
+        | "why was model evaluation blocked" => Some(ProductTopic::Leakage),
+        _ => None,
+    }
+}
+
 /// A selected anchor is the whole scope. A name or qualifier for a different
 /// subject cannot redirect the request or turn it into an explanation of the anchor.
 pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Question {
@@ -126,19 +170,7 @@ pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Q
     let words = terms(current);
     let intent = classify_with_source(question, Some(source.kind));
     match source.kind {
-        ChatSourceKind::Job
-            if matches!(
-                current,
-                "what did this analysis find"
-                    | "what did the analysis find"
-                    | "summarize this analysis"
-                    | "summarize this product"
-                    | "explain this product"
-                    | "what evidence supports this product"
-            ) =>
-        {
-            Question::ExplainSelected
-        }
+        ChatSourceKind::Job if product_topic(question).is_some() => Question::ExplainSelected,
         ChatSourceKind::Job
             if !includes(&words, &["cycle", "readiness", "indexing"])
                 && !words.windows(2).any(|pair| {
@@ -1694,6 +1726,11 @@ mod tests {
                 Question::ContextStatus(ChatSourceKind::Job),
             ),
             ("What happened with this job?", Question::ExplainSelected),
+            ("What drove the change?", Question::ExplainSelected),
+            ("Show the breakdown, please.", Question::ExplainSelected),
+            ("Are these links confirmed?", Question::ExplainSelected),
+            ("Is there target leakage?", Question::ExplainSelected),
+            ("How many rows were checked?", Question::ExplainSelected),
             (
                 "Show the selected job's logs.",
                 Question::ContextLogs(ChatSourceKind::Job),
@@ -1708,6 +1745,7 @@ mod tests {
             "Why did the indexing job fail?",
             "Which job failed?",
             "How far along is job other-job?",
+            "Show the breakdown for another job.",
             "How far along is this job, and what is RAM?",
         ] {
             assert_eq!(

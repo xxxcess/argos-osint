@@ -239,7 +239,7 @@ impl Kind {
 enum Request {
     Settings,
     Update(QaSettingsUpdate),
-    Submit(QaTurnRequest),
+    Submit(Box<QaTurnRequest>),
     Latest,
     History,
     Events(QaEventQuery),
@@ -1878,7 +1878,7 @@ impl State {
         let request = if qa.resume {
             Some(Request::Latest)
         } else if let Some(pending) = &qa.pending {
-            generator_ready.then(|| Request::Submit(pending.request.clone()))
+            generator_ready.then(|| Request::Submit(Box::new(pending.request.clone())))
         } else if self.inbox.open
             && supports_history
             && !self.supports_inbox_threads()
@@ -2586,7 +2586,7 @@ impl State {
         origin: SubmissionOrigin,
         tx: &mut Tx,
     ) -> bool {
-        let dispatched = self.dispatch_inbox_qa(Request::Submit(request.clone()));
+        let dispatched = self.dispatch_inbox_qa(Request::Submit(Box::new(request.clone())));
         // Synthetic shortcut replays show the queued question without a companion request.
         let simulated = self.fixture
             && (origin == SubmissionOrigin::Shortcut

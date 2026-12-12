@@ -235,6 +235,7 @@ pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
         .map(|path| Model::load(&std::fs::read(path)?))
         .transpose()?;
     let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut evaluated = 0;
     let mut useful = [0; 2];
     let mut unsupported = 0;
     for (split, start, count) in [
@@ -252,6 +253,7 @@ pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
                 .collect::<Result<Vec<_>>>()?;
             for case in cases {
                 if let Some(model) = &model {
+                    evaluated += 1;
                     if let Some((_, best)) = case
                         .examples
                         .iter()
@@ -273,14 +275,14 @@ pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
             }
         }
     }
-    if model.is_some() {
+    if let Some(model) = model {
         writeln!(
             out,
-            "480 held-out scenarios, useful choices {useful:?}, unsupported {unsupported}"
+            "{evaluated} held-out scenarios, useful choices {useful:?}, unsupported {unsupported}"
         )?;
         ensure!(
-            unsupported == 0 && useful.iter().all(|&v| v > 0),
-            "sampled replay failed"
+            model.replay_matches(evaluated, useful, unsupported),
+            "sampled replay disagrees with the qualified checkpoint"
         );
     }
     out.flush()?;

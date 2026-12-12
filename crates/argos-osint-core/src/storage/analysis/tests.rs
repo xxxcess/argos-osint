@@ -6,6 +6,7 @@ use fleetworks_contracts::analysis::{
     StageReceipt, StageStatus,
 };
 use fleetworks_contracts::bbk::{Command, DecisionSource, RosterEntry, Ruleset, UnitKind};
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::bbk::perspective::SessionMeta;

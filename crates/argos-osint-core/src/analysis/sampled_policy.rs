@@ -103,6 +103,17 @@ impl Model {
         Ok(model)
     }
 
+    pub(crate) fn replay_matches(
+        &self,
+        cases: usize,
+        useful: [usize; 2],
+        unsupported: usize,
+    ) -> bool {
+        self.weights.held_out_cases == cases
+            && self.weights.useful == useful
+            && self.weights.unsupported == unsupported
+    }
+
     fn score(&self, observation: &Observation) -> Option<f32> {
         let fields = &observation.fields;
         if !fields.valid()

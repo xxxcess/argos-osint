@@ -100,12 +100,6 @@ def descendants(root):
             yield from descendants(child)
 
 
-def install_gated_pack(home, args):
-    digests = json.loads(args.digests.read_text())
-    require(digests["target"] == "x86_64-unknown-linux-gnu", "expected a Linux x86_64 worker pack")
-    worker, pointer = install_gated_fixture(args.archive, home / "inbox-qa-pack", args.gated_worker, digests)
-    return worker, pointer, digests
-
 
 def companion_proxy(home, app, pack_override=None, *, legacy=False):
     proxy = home / "argos-api-host"
@@ -326,7 +320,7 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
-def test_window(app, registry, atspi, home, worker, pointer, digests, journal, output, *, legacy):
+def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
     def find(key, *, button=False, label=None):
         # Match the process we launched, even if another application is registered.
         for window in app_roots(app, registry):
@@ -480,11 +474,6 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     button("maintenance-cancel")
     wait_for(lambda: find("screen-brain") if find("actor-seed-wizard-dialog") is None else None,
              app, "Data after cancelling the actor CSV wizard", timeout=4)
-    if pointer is not None:
-        state = home / ".fleetworks/local-backend/embedded"
-        fd = os.open(state / "qa-pack.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w") as file:
-            json.dump(pointer, file)
     button("nav-workstation")
     button("open-workstation-settings")
     button("settings-category-resources", "Computer")
@@ -568,10 +557,6 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                 and capabilities[0].get("supports_threads") is True
                 and not any(row.get("op") == "qa_turn_submit" for row in records),
                 "the exact companion did not open Guided General with a fresh conversation")
-        companion = companions[0]
-        initial_thinking = set()
-        wait_for(lambda: release_gate(companion, worker, initial_thinking=initial_thinking), app,
-                 "guided worker with its initial Thinking gate released", timeout=30)
         subprocess.run(["scrot", "--overwrite", str(output / "general-starters.png")], check=True, timeout=5)
         click_node(starter)
 
@@ -584,7 +569,6 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
             return turns[0]["turn_id"]
 
         turn_id = wait_for(admitted, app, "one accepted Guided General question", timeout=10)
-        release_gate(companion, worker)
 
         def finished():
             require(admitted() == turn_id, "the active General turn changed")
@@ -614,7 +598,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
                        check=True, timeout=5)
         result = {
             "source_sha": digests["source_sha"], "target": digests["target"], "graphical": "x11",
-            "guided_inbox_negotiated": True, "starter": prompt,
+            "guided_inbox_negotiated": True, "bundled_worker": True, "starter": prompt,
             "source_id": catalog[1], "terminal_state": answer["state"],
             "terminal_events": answer["terminal_events"],
         }
@@ -1139,20 +1123,25 @@ def main():
     require(not any(output.iterdir()), "evidence directory must be empty")
     guided_output = output / "guided"
     guided_output.mkdir()
-    run_window(args, pyatspi, guided_output, legacy=False)
-    run_window(args, pyatspi, output, legacy=True)
+    digests = json.loads(args.digests.read_text())
+    require(digests["target"] == "x86_64-unknown-linux-gnu", "expected a Linux x86_64 worker pack")
+    bundled_worker = bundled_inbox_worker(args.app, digests)
+    require(bundled_worker is not None, "Guided General requires the verified bundled worker")
+    run_window(args, pyatspi, guided_output, digests, legacy=False)
+    run_window(args, pyatspi, output, digests, legacy=True)
 
 
-def run_window(args, pyatspi, output, *, legacy):
+def run_window(args, pyatspi, output, digests, *, legacy):
     with tempfile.TemporaryDirectory(prefix="fleetworks-qa-linux-gui-") as directory:
         home = Path(directory).resolve()
         runtime = home / "run"
         runtime.mkdir(mode=0o700)
-        worker, pointer, digests = install_gated_pack(home, args)
-        has_bundled_pack = bundled_inbox_worker(args.app, digests) is not None
-        proxy, journal, companion_stderr = companion_proxy(
-            home, args.app, pointer if has_bundled_pack else None, legacy=legacy,
-        )
+        worker = pointer = None
+        if legacy:
+            worker, pointer = install_gated_fixture(
+                args.archive, home / "inbox-qa-pack", args.gated_worker, digests,
+            )
+        proxy, journal, companion_stderr = companion_proxy(home, args.app, pointer, legacy=legacy)
         desktop_stderr = home / "desktop-stderr.log"
         environment = {**os.environ, "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
@@ -1170,8 +1159,8 @@ def run_window(args, pyatspi, output, *, legacy):
                 stderr=stderr_file,
             ) as app:
                 try:
-                    test_window(app, pyatspi.Registry, pyatspi, home, worker,
-                                None if has_bundled_pack else pointer, digests, journal, output, legacy=legacy)
+                    test_window(app, pyatspi.Registry, pyatspi, worker,
+                                digests, journal, output, legacy=legacy)
                 except Exception as error:
                     try:
                         retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)

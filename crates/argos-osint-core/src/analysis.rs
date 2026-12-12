@@ -2,8 +2,11 @@
 
 use std::collections::BTreeSet;
 
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::ChartKind;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
@@ -13,6 +16,8 @@ use fleetworks_contracts::analysis::StageReceipt;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS;
+use sha2::Digest;
+use sha2::Sha256;
 
 // The offline fixture runner includes this pure module without the datastore.
 #[path = "analysis/composition.rs"]
@@ -56,6 +61,21 @@ pub(crate) const TABLE_LIMIT: usize = 12;
 pub struct StageOutput {
     pub receipt: StageReceipt,
     pub findings: Vec<Finding>,
+}
+
+/// Assign stable run-scoped identities to new, deterministic findings.
+///
+/// The hash includes the complete finding and its run, but excludes ordering
+/// and the ID itself. Identical observations within a run share an identity.
+pub fn identify_findings(job_id: &str, findings: &mut [Finding]) -> serde_json::Result<()> {
+    for finding in findings {
+        if finding.id.is_some() {
+            continue;
+        }
+        let encoded = serde_json::to_vec(&("analysis-finding-v1", job_id, &*finding))?;
+        finding.id = Some(format!("{:x}", Sha256::digest(encoded)));
+    }
+    Ok(())
 }
 
 /// Validates the pinned dataset and that user-selected columns exist in its schema.
@@ -156,6 +176,11 @@ pub fn run_stage(
         total_rows,
         fields,
     };
+    receipt.coverage = Some(AnalysisCoverage::new(
+        CoverageMethod::Window,
+        receipt.rows_read,
+        total_rows,
+    ));
     let mut findings = match stage {
         Stage::Ingest | Stage::Extract | Stage::Vet | Stage::Organize | Stage::Analyze => {
             let result = compute(stage, lens, &source);
@@ -262,6 +287,9 @@ pub fn run_full_stage(
             })
             .collect();
         let mut output = run_stage(stage, lens, scope, dataset, rows, total_rows, &relevant);
+        if receipt.coverage.is_none() {
+            receipt.coverage = output.receipt.coverage;
+        }
         match output.receipt.status {
             StageStatus::Complete => complete += 1,
             StageStatus::Skipped => skipped += 1,
@@ -391,14 +419,27 @@ pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool 
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
     }
-    if saved.chart.is_none() && recomputed.chart.is_some() {
-        // Checkpoints written before charts can still verify their original output.
-        let mut expected = recomputed.clone();
-        expected.chart = None;
-        expected == *saved
-    } else {
-        recomputed == saved
+    if recomputed == saved {
+        return true;
     }
+    let mut expected = recomputed.clone();
+    expected.id.clone_from(&saved.id);
+    if saved.chart.is_none() {
+        // Checkpoints written before charts can still verify their original output.
+        expected.chart = None;
+    } else if saved.id.is_none()
+        && saved.method == composition::WEEKLY_CHANGE_METHOD
+        && saved
+            .chart
+            .as_ref()
+            .is_some_and(|chart| chart.kind == ChartKind::Paired && chart.x_label.is_none())
+    {
+        // Older weekly comparisons recorded the same chart without its group axis label.
+        if let Some(chart) = &mut expected.chart {
+            chart.x_label = None;
+        }
+    }
+    expected == *saved
 }
 
 fn verify(

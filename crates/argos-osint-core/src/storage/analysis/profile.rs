@@ -289,13 +289,18 @@ pub async fn plan_next_exploration(
     if profile.job_id != previous.context.profile_job_id || !previous.can_advance() {
         return Ok(None);
     }
-    select_exploration(
+    let Some((plan, mut selection)) = select_exploration(
         profile,
         scope,
         previous.context.source_title.clone(),
         policy,
         |lens| lens != previous.run.lens && previous.context.eligible_lenses.contains(&lens),
-    )
+    )?
+    else {
+        return Ok(None);
+    };
+    selection.previous_job_id = Some(previous.run.job_id.clone());
+    Ok(Some((plan, selection)))
 }
 
 fn select_exploration(
@@ -352,6 +357,14 @@ fn rule_exploration(
     if let Some(recommended) = recommendation::suggest(profile)? {
         if eligible(recommended.config.lens) {
             plans.push(recommended);
+        }
+    }
+    for config in recommendation::combined_configs(profile).filter(|config| eligible(config.lens)) {
+        if plans.iter().any(|plan| plan.config.lens == config.lens) {
+            continue;
+        }
+        if let Ok(plan) = recommendation::plan(profile, config)? {
+            plans.push(plan);
         }
     }
     for lens in [Lens::Sentinel, Lens::Spectrum] {

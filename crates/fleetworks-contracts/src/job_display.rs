@@ -33,6 +33,16 @@ pub fn job_display_name(operation: &str, title: &str) -> String {
     name[..name.floor_char_boundary(MAX_NAME_BYTES)].to_owned()
 }
 
+/// Returns the whole percentage of recorded work, rounded down. A zero total
+/// or a completed count above the total cannot support a percentage.
+#[must_use]
+pub fn progress_percentage(done: u64, total: u64) -> Option<u8> {
+    if total == 0 || done > total {
+        return None;
+    }
+    Some((u128::from(done) * 100 / u128::from(total)) as u8)
+}
+
 fn short_name(name: &str) -> String {
     let name = name
         .split_whitespace()

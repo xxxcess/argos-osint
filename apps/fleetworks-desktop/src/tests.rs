@@ -106,7 +106,7 @@ fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
             .filter(|el| {
                 el.key
                     .as_deref()
-                    .is_some_and(|key| key.starts_with("top-tab-"))
+                    .is_some_and(|key| key.starts_with("nav-") && key != "nav-workstation")
             })
             .map(|el| (el.key.as_deref().expect("destination key"), el.rect))
             .collect();
@@ -116,36 +116,31 @@ fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
                 element
                     .key
                     .as_deref()
-                    .is_some_and(|key| key.starts_with("top-tab-"))
+                    .is_some_and(|key| key.starts_with("nav-") && key != "nav-workstation")
             })
             .map(|element| element.label.as_deref().expect("destination label"))
             .collect();
-        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs"]);
+        assert_eq!(labels, ["Data", "Vault", "Roles", "Tools", "Jobs", "Apps"]);
         let status = runtime
             .presented("workstation-status-controls")
             .expect("workstation status controls");
         assert_eq!(runtime.find("assistant-dock").is_some(), assistant);
-        runtime.update(|_, tx| tx.focus("top-tab-brain", true));
+        runtime.update(|_, tx| tx.focus("nav-brain", true));
         runtime.frame(0.2);
-        runtime.key(rune::KeyEvent {
-            key: rune::Key::Tab,
-            mods: rune::Mods::default(),
-        });
-        runtime.frame(0.3);
-        assert!(status_check_element(&runtime, "top-tab-vault").focused);
-        for page in [
-            Page::Brain,
-            Page::Vault,
-            Page::Models,
-            Page::Tools,
-            Page::Brain,
-            Page::Jobs,
+        // Rune's sidebar follows selection. Arrow keys both move focus and
+        // select the destination, as they do in the native window.
+        for (page, input) in [
+            (Page::Brain, rune::Key::Enter),
+            (Page::Vault, rune::Key::Down),
+            (Page::Brain, rune::Key::Up),
+            (Page::Vault, rune::Key::Down),
+            (Page::Models, rune::Key::Down),
+            (Page::Tools, rune::Key::Down),
+            (Page::Jobs, rune::Key::Down),
         ] {
-            let key = format!("top-tab-{}", page.key());
-            runtime.update(|_, tx| tx.focus(key.clone(), true));
-            runtime.frame(1.0 / 60.0);
+            let key = format!("nav-{}", page.key());
             runtime.key(rune::KeyEvent {
-                key: rune::Key::Enter,
+                key: input,
                 mods: rune::Mods::default(),
             });
             runtime.frame(0.0);
@@ -180,7 +175,7 @@ fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
                 "the previous destination must leave on the input frame"
             );
             let selected = status_check_element(&runtime, &key);
-            assert_eq!(selected.role, "button");
+            assert_eq!(selected.role, "listitem");
             assert!(selected.focused && selected.item_selected, "{selected:?}");
             assert!(runtime.find("context-rail").is_none());
             for (key, rect) in &anchors {
@@ -237,17 +232,10 @@ fn primary_navigation_and_status_controls_stay_anchored_across_destinations() {
 }
 
 #[test]
-fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
+fn host_metrics_and_inbox_share_the_toolbar_without_overlap() {
     use crate::workstation_dashboard::HostMetrics;
 
-    for (width, in_navigation, values_shown) in [
-        (640.0, false, true),
-        (859.0, false, true),
-        (860.0, true, false),
-        (1010.0, true, true),
-        (1180.0, true, true),
-        (1440.0, true, true),
-    ] {
+    for width in [640.0, 859.0, 860.0, 1010.0, 1180.0, 1440.0] {
         let mut state = registered_fixture();
         state.seed_inbox_drawer_fixture();
         state.inbox.open = false;
@@ -287,50 +275,21 @@ fn host_metrics_and_inbox_share_the_wide_tabs_row_without_overlap() {
         for key in ["CPU", "MEM", "DSK"] {
             let badge = status_check_element(&runtime, key);
             assert_eq!(badge.rect, badge.visible, "resource {key} at {width}");
-            assert_eq!(
-                runtime.find(&format!("{key}-value")).is_some(),
-                values_shown
-            );
+            assert!(runtime.find(&format!("{key}-value")).is_some());
         }
-        let owner = if in_navigation {
-            "route-tabs-bar"
-        } else {
-            "toolbar"
-        };
+        let owner = "toolbar";
         assert!(metrics.path.split('/').any(|part| part == owner));
         assert!(bell.path.split('/').any(|part| part == owner));
         assert!(folder.path.contains("/workstation-folder-controls/"));
         let center = |rect: [f32; 4], axis| rect[axis] + rect[axis + 2] / 2.0;
         assert!((center(metrics.rect, 1) - center(bell.rect, 1)).abs() < 0.5);
         assert!(metrics.rect[0] + metrics.rect[2] <= bell.rect[0] + 0.5);
-        if in_navigation {
-            let tabs = status_check_element(&runtime, "floating-route-tabs").rect;
-            let band = status_check_element(&runtime, "route-tabs-bar").rect;
-            assert!(
-                (tabs[0] - band[0] - 20.0).abs() < 0.5,
-                "tabs left-aligned at {width}"
-            );
-            assert!(
-                (center(tabs, 1) - center(bell.rect, 1)).abs() < 0.5,
-                "controls on the tab row at {width}"
-            );
-            assert!(
-                tabs[0] + tabs[2] + 6.0 <= metrics.rect[0],
-                "tabs and metrics fit at {width}"
-            );
-            let activity = status_check_element(&runtime, "activity-slot").rect;
-            assert!(tabs[0] + tabs[2] <= activity[0]);
-            assert!(activity[0] + activity[2] <= metrics.rect[0]);
-            assert!(!runtime
-                .elements()
-                .iter()
-                .any(|element| element.text.as_deref() == Some("Online")));
-        }
+        assert!(runtime.find("floating-route-tabs").is_none());
     }
 }
 
 #[test]
-fn moving_the_inbox_bell_to_the_navigation_row_keeps_keyboard_focus() {
+fn inbox_bell_keeps_keyboard_focus_on_resize() {
     let mut runtime = Runtime::new(
         registered_fixture(),
         app::view,
@@ -364,7 +323,6 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
     const TOGGLE: &str = "sidebar-toggle";
     const RAIL: &str = "compact-icon-rail";
     const JOBS: &str = "nav-jobs";
-    const TOP_JOBS: &str = "top-tab-jobs";
     const HOME: &str = "nav-workstation";
     let has_current_destination_description = |runtime: &Runtime<State>, key: &str| {
         runtime.accessibility_tree().nodes.iter().any(|(_, node)| {
@@ -439,13 +397,11 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
         runtime.frame(now);
         runtime.frame(now + 0.02);
     };
-    for (width, now, target) in [(900.0, 1.0, TOP_JOBS), (840.0, 2.0, JOBS)] {
+    for (width, now) in [(900.0, 1.0), (840.0, 2.0)] {
         resize(&mut runtime, width, now);
-        assert_eq!(runtime.find(RAIL).is_some(), target == JOBS);
-        assert_eq!(
-            runtime.find("floating-route-tabs").is_some(),
-            target == TOP_JOBS
-        );
+        assert!(runtime.find(RAIL).is_some());
+        assert!(runtime.find("floating-route-tabs").is_none());
+        let target = JOBS;
         let destination = status_check_element(&runtime, target);
         assert_eq!(destination.rect, destination.visible, "{destination:?}");
         assert!(
@@ -476,7 +432,7 @@ fn collapsed_sidebar_keeps_destination_focus_when_the_navigation_surface_changes
 }
 
 #[test]
-fn resource_scope_is_visible_with_and_without_primary_navigation() {
+fn resource_scope_is_visible_across_widths() {
     for width in [859.0, 860.0] {
         let mut state = registered_fixture();
         state.registration.context = None;
@@ -493,10 +449,7 @@ fn resource_scope_is_visible_with_and_without_primary_navigation() {
         runtime.set_system_reduced_motion(true);
         runtime.frame(0.0);
         runtime.frame(0.1);
-        assert_eq!(
-            runtime.find("floating-route-tabs").is_some(),
-            width >= 860.0
-        );
+        assert!(runtime.find("floating-route-tabs").is_none());
         let scope = status_check_element(&runtime, "resource-scope");
         assert_eq!(scope.text.as_deref(), Some("Backend-wide"));
         assert_eq!(scope.rect, scope.visible);

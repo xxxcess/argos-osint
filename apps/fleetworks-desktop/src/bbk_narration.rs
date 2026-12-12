@@ -223,6 +223,17 @@ impl Narration {
                                         && present.active_unit == view.active_unit
                                         && present.revision >= frame.revision))
                         }) {
+                            if record
+                                .decision
+                                .as_ref()
+                                .is_some_and(|decision| decision.revision < observed.revision)
+                            {
+                                // A fresh primitive has begun. Do not pair its observation
+                                // with the previous revision's posture or choice.
+                                record.decision = None;
+                                record.posture = None;
+                                record.source = None;
+                            }
                             let observer = observed.active().unwrap_or(active);
                             record.observation = Some(Observation::from_view(observed, observer));
                             record.observed_view = Some(Box::new(observed.clone()));
@@ -353,6 +364,12 @@ impl Details {
         if !self.expanded.remove(key) {
             self.expanded.insert(key.clone());
         }
+    }
+
+    pub(crate) fn open_recorded(&mut self, turn: &TurnRecord, revision: u64, row: &str) {
+        self.expanded.insert(DisclosureKey::new(
+            &turn.end, turn.turn, revision, "history-", row,
+        ));
     }
 
     pub(crate) fn live_preview(
@@ -530,7 +547,7 @@ impl<'a> DetailScope<'a> {
                             .font(self.kit.ty.mono)
                             .color(self.kit.c.text_muted)
                             .selectable(true)
-                            .wrap(),
+                            .wrap_anywhere(),
                     ),
             )
             .child(
@@ -603,7 +620,21 @@ impl<'a> DetailScope<'a> {
             decision.revision,
             &caption,
             quiet(caption.clone(), self.kit),
-            || recorded_policy(&recorded, decision),
+            || {
+                if recorded.hide_opponent_plants {
+                    let mut redacted = decision.clone();
+                    if let Some(observed) = redacted
+                        .policy
+                        .as_mut()
+                        .and_then(|policy| policy.observation.as_mut())
+                    {
+                        bbk::hide_archived_opponent_bombs(observed);
+                    }
+                    recorded_policy(&recorded, &redacted)
+                } else {
+                    recorded_policy(&recorded, decision)
+                }
+            },
         )
     }
 }
@@ -617,17 +648,6 @@ pub(crate) fn expand_fixture(state: &mut State, turn: u32, revision: u64, row: &
         .details
         .expanded
         .insert(DisclosureKey::new(view, turn, revision, "live-", row));
-}
-
-pub(crate) fn expand_recorded_fixture(
-    state: &mut State,
-    turn: &TurnRecord,
-    revision: u64,
-    row: &str,
-) {
-    state.bbk.details.expanded.insert(DisclosureKey::new(
-        &turn.end, turn.turn, revision, "history-", row,
-    ));
 }
 
 fn motion(preferences: ViewPreferences, effect: Transition) -> Transition {
@@ -1600,6 +1620,18 @@ pub(crate) fn panel(
                     ui_components::status_pill(label, Some(&icons::CPU), tone, kit)
                         .key("bbk-narration-source"),
                 );
+            }
+        }
+        if !record.hidden_plan {
+            if let Some(evidence) = record.decision.as_ref().and_then(|decision| {
+                crate::bbk_timeline::interpretation::Evidence::from_decision(
+                    decision,
+                    view,
+                    turn,
+                    &record.profile.id,
+                )
+            }) {
+                stages = stages.child(evidence.live(kit));
             }
         }
         if let Some(observation) = &record.observation {

@@ -1235,7 +1235,7 @@ pub(crate) fn outcome_text(outcome: Outcome) -> String {
 }
 
 /// One plan step, e.g. `MOVE [6, 7]` or `ATTACK P2-K1`.
-fn step_text(command: &Command) -> String {
+pub(crate) fn step_text(command: &Command) -> String {
     match command {
         Command::Move { to } => format!("MOVE {to}"),
         Command::Attack { target } => format!("ATTACK {target}"),

@@ -77,6 +77,9 @@ mod native {
     use fleetworks_desktop::backend::ToolCredentialMetadata;
     use fleetworks_desktop::backend::ToolDefinition;
     use fleetworks_desktop::brain::ActorDossier;
+    use fleetworks_desktop::brain::Association;
+    use fleetworks_desktop::brain::AssociationLabel;
+    use fleetworks_desktop::brain::ProfileField;
     use fleetworks_desktop::configuration::ConfigurationSaved;
     use fleetworks_desktop::connection::ConnectionStatus;
     use fleetworks_desktop::local_backend::BinaryDiscoveryStatus;
@@ -427,37 +430,122 @@ mod native {
         let mut index = IndexStatus::unknown("2026-01-01T00:00:00Z".into());
         index.state = IndexState::Ready;
         index.generation = Some("synthetic-generation-1".into());
-        let hit = ActorSearchHit::new(
-            "synthetic-actor-1".into(),
-            "Harbor Union".into(),
-            1,
-            "synthetic-generation-1".into(),
-        );
-        state.brain.results = Load::Ready(ActorSearchResponse::new(vec![hit], index));
+        let rows = [
+            ("synthetic-actor-1", "Cooperative", "Canada"),
+            ("synthetic-actor-11", "Association", "Ireland"),
+            ("synthetic-actor-2", "Public body", "Canada"),
+        ]
+        .map(|(id, kind, country)| {
+            let name = if id == "synthetic-actor-2" {
+                "Harbor Planning Council"
+            } else {
+                "Harbor Union"
+            };
+            let mut hit =
+                ActorSearchHit::new(id.into(), name.into(), 1, "synthetic-generation-1".into());
+            hit.actor_type = Some(kind.into());
+            hit.countries = vec![country.into()];
+            hit
+        });
+        state.brain.results = Load::Ready(ActorSearchResponse::new(rows.to_vec(), index));
     }
 
     fn brain_dossier(state: &mut State) {
         brain_ready(state);
+        state.brain.selected_actor = Some("synthetic-actor-1".into());
         populate_dossier(state);
     }
 
+    fn synthetic_link(
+        id: &str,
+        label: &str,
+        relationship: &str,
+        date: Option<&str>,
+    ) -> Association {
+        Association {
+            node: AssociationLabel {
+                id: id.into(),
+                label: label.into(),
+                revision: "fixture-v1".into(),
+            },
+            relationship: AssociationLabel {
+                id: format!("link-{id}"),
+                label: relationship.into(),
+                revision: String::new(),
+            },
+            recorded_at: date.map(str::to_owned),
+        }
+    }
+
     fn populate_dossier(state: &mut State) {
-        state.brain.selected_actor = Some("synthetic-actor-1".into());
-        state.brain.showing_detail = true;
-        state.brain.dossier = Load::Ready(ActorDossier {
-            id: "synthetic-actor-1".into(),
-            display_name: "Harbor Union".into(),
-            subtype: "Synthetic organization".into(),
+        let Some(id) = state.brain.selected_actor.clone() else {
+            return;
+        };
+        let linked = id == "synthetic-actor-1";
+        let second = id == "synthetic-actor-11";
+        let mut dossier = ActorDossier {
+            display_name: if linked || second {
+                "Harbor Union".into()
+            } else {
+                "Synthetic catalog actor".into()
+            },
+            subtype: if linked {
+                "Cooperative".into()
+            } else if second {
+                "Association".into()
+            } else {
+                "Public body".into()
+            },
             identity_state: "active".into(),
+            catalog_source_id: Some("synthetic-catalog".into()),
             description: Some("A synthetic actor used only for native verification.".into()),
-            aliases: vec!["Harbor".into()],
+            aliases: Vec::new(),
             metadata: Vec::new(),
             claims: Vec::new(),
             briefs: Vec::new(),
             inferences: Vec::new(),
-            gaps: vec!["No additional records in this bounded synthetic fixture.".into()],
+            gaps: Vec::new(),
             truncated: false,
-        });
+            id,
+        };
+        if linked {
+            dossier.aliases.push("Harbor Cooperative".into());
+            dossier.metadata = [
+                ("country_of_origin", "Canada"),
+                ("countries_operated_in", "Canada · Ireland"),
+            ]
+            .map(|(key, value)| ProfileField {
+                key: key.into(),
+                value: Some(value.into()),
+            })
+            .to_vec();
+            dossier.claims = vec![
+                synthetic_link(
+                    "claim-1",
+                    "Quay lease",
+                    "concerns",
+                    Some("2026-10-10T10:00:00Z"),
+                ),
+                synthetic_link(
+                    "claim-2",
+                    "Storage permit",
+                    "concerns",
+                    Some("2026-11-05T13:00:00Z"),
+                ),
+            ];
+            dossier.briefs = vec![
+                synthetic_link("brief-1", "December brief", "mentioned_in", None),
+                synthetic_link("brief-2", "Port review", "mentioned_in", None),
+            ];
+            dossier.inferences = vec![synthetic_link(
+                "inference-1",
+                "Capacity increase",
+                "concerns",
+                None,
+            )];
+        }
+        state.brain.showing_detail = true;
+        state.brain.dossier = Load::Ready(dossier);
     }
 
     fn reply(state: &mut State, intent: &Intent) {
@@ -1070,16 +1158,65 @@ mod native {
         }
     }
 
+    fn analysis_studio_assistant(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        assert!(state.seed_analysis_fixture("studio-delivery"));
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.seed_inbox_qa_drawer_fixture();
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "fixture-exploration".into())
+            .expect("fixture publication job");
+        let scope = QaThreadScope::SourceInstance {
+            source: job.clone(),
+            instance_id: "fixture-studio-conversation".into(),
+        };
+        let title = "Delivery change investigation";
+        let question = "How did delivery times change?";
+        let answer = "Mean North delivery time rose from 54 to 72 minutes. The current evidence does not show why.";
+        let mut turn = QaTurn::queued(
+            "fixture-studio-qa-turn".into(),
+            "fixture-studio-qa-request".into(),
+            question.into(),
+        );
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 4;
+        turn.accepted_at = Some(1_767_225_628);
+        turn.completed_at = Some(1_767_225_630);
+        turn.reply = Some(answer.into());
+        turn.findings.push(QaFinding::new(
+            job,
+            title.into(),
+            answer.into(),
+            0,
+            answer.len() as u32,
+            "2026-01-01T00:00:28Z".into(),
+        ));
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(
+                scope.clone(),
+                title.into(),
+                1_767_225_630_000,
+            )],
+            vec![turn],
+            scope,
+        );
+        state.fixture_enable_guided_inbox();
+    }
+
     fn inbox_qa_general_thread_scene(state: &mut State) {
         registered(state);
         triage_connection(state, QaPhase::Ready);
         state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
         state.seed_inbox_qa_drawer_fixture();
+        // The compatibility scene exercises collapse on companions with
+        // the original transcript strip. Guided General has its own capture.
         state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
     }
 
     fn inbox_qa_general_starters(state: &mut State) {
         inbox_qa_general_thread_scene(state);
+        state.fixture_enable_guided_inbox();
         if let Some(capabilities) = &mut state.connection.capabilities {
             capabilities
                 .features
@@ -1089,6 +1226,47 @@ mod native {
             memory_percent: Some(92.0),
             ..Default::default()
         });
+    }
+
+    fn inbox_qa_long_citations(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.seed_inbox_qa_drawer_fixture();
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "job".repeat(42))
+            .expect("fixture long job identifier");
+        let scope = QaThreadScope::SourceInstance {
+            source: source.clone(),
+            instance_id: "fixture-long-citations".into(),
+        };
+        let evidence = "Unavailable".repeat(24);
+        let mut turn = QaTurn::queued(
+            "fixture-long-citation-turn".into(),
+            "fixture-long-citation-request".into(),
+            "What did this job find?".into(),
+        );
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 4;
+        turn.reply = Some(evidence.clone());
+        turn.findings.push(QaFinding::new(
+            source,
+            "EvidenceIDWW".repeat(10),
+            evidence.clone(),
+            0,
+            evidence.len() as u32,
+            "2026-01-01T00:00:28Z".into(),
+        ));
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(
+                scope.clone(),
+                "WorkstationWWW".repeat(8),
+                1_767_225_630_000,
+            )],
+            vec![turn],
+            scope,
+        );
+        state.fixture_enable_guided_inbox();
     }
 
     fn inbox_qa_job_follow_up(state: &mut State) {
@@ -1265,6 +1443,28 @@ mod native {
                 ("analysis-exploration-publish", |state| {
                     analysis_scene(state, "exploration-publish")
                 }),
+                ("analysis-studio-delivery", |state| {
+                    analysis_scene(state, "studio-delivery")
+                }),
+                ("analysis-studio-suppliers", |state| {
+                    analysis_scene(state, "studio-suppliers")
+                }),
+                ("analysis-studio-explore", |state| {
+                    analysis_scene(state, "studio-explore")
+                }),
+                ("analysis-studio-long-text", |state| {
+                    analysis_scene(state, "studio-long-text")
+                }),
+                ("analysis-studio-focus", |state| {
+                    analysis_scene(state, "studio-focus")
+                }),
+                ("analysis-studio-compact-evidence", |state| {
+                    analysis_scene(state, "studio-compact-evidence")
+                }),
+                ("analysis-studio-assistant", analysis_studio_assistant),
+                ("analysis-studio-churn", |state| {
+                    analysis_scene(state, "studio-churn")
+                }),
                 ("analysis-exploration-no-finding", |state| {
                     analysis_scene(state, "exploration-no-finding")
                 }),
@@ -1362,6 +1562,12 @@ mod native {
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
+                ("bbk-studio-why", bbk_scenes::studio_why),
+                ("bbk-studio-long-name", bbk_scenes::studio_long_name),
+                ("bbk-studio-alternative", bbk_scenes::studio_alternative),
+                ("bbk-studio-unavailable", bbk_scenes::studio_unavailable),
+                ("bbk-studio-laboratory", bbk_scenes::studio_laboratory),
+                ("bbk-studio-results", bbk_scenes::studio_results),
                 (
                     "bbk-v4-player-timeline",
                     bbk_scenes::simulation_player_timeline,
@@ -1584,7 +1790,10 @@ mod native {
                         Some(QaTurnLimitation::CapabilityUnavailable),
                     );
                 }),
-                ("inbox-qa-answered", inbox_qa_answered),
+                ("inbox-qa-answered", |state| {
+                    inbox_qa_answered(state);
+                    state.fixture_enable_guided_inbox();
+                }),
                 ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-job-follow-up", inbox_qa_job_follow_up),
                 ("inbox-qa-stopped", inbox_qa_stopped),
@@ -1628,6 +1837,7 @@ mod native {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
                 ("inbox-qa-general-starters", inbox_qa_general_starters),
+                ("inbox-qa-long-citations", inbox_qa_long_citations),
                 ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
                 ("inbox-qa-threads-open-from-strip", |state| {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
@@ -1822,6 +2032,23 @@ mod native {
                 }),
                 ("brain-search-ready", brain_ready),
                 ("brain-dossier", brain_dossier),
+                ("brain-connections", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Associations;
+                }),
+                ("brain-connections-long-text", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Associations;
+                    if let Load::Ready(actor) = &mut state.brain.dossier {
+                        actor.display_name = "MetroHarborInfrastructure".repeat(5);
+                        actor.claims[0].node.label = "ForeshoreRehabilitationPermit".repeat(5);
+                        actor.claims[0].node.id = "0123456789ABCDEF".repeat(8);
+                    }
+                }),
+                ("brain-timeline", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Timeline;
+                }),
                 ("brain-search-indexing", |state| {
                     brain_ready(state);
                     if let Load::Ready(response) = &mut state.brain.results {

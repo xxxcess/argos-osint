@@ -142,18 +142,21 @@ sys.stderr.flush()
         )
 
     def test_observer_cli_parser_and_companion_proxy_wire_stderr_log(self):
-        stderr_log, companion, journal, rest = observer.parse_cli_args(
-            ["--stderr-log", "/tmp/err.log", "/bin/companion", "/tmp/journal.jsonl", "--ipc-fd", "5"]
+        stderr_log, legacy_inbox, companion, journal, rest = observer.parse_cli_args(
+            ["--legacy-inbox", "--stderr-log", "/tmp/err.log",
+             "/bin/companion", "/tmp/journal.jsonl", "--ipc-fd", "5"]
         )
         self.assertEqual(stderr_log, Path("/tmp/err.log"))
+        self.assertTrue(legacy_inbox)
         self.assertEqual(companion, "/bin/companion")
         self.assertEqual(journal, Path("/tmp/journal.jsonl"))
         self.assertEqual(rest, ["--ipc-fd", "5"])
 
-        legacy_stderr, legacy_companion, legacy_journal, legacy_rest = observer.parse_cli_args(
+        legacy_stderr, legacy_inbox, legacy_companion, legacy_journal, legacy_rest = observer.parse_cli_args(
             ["/bin/companion", "/tmp/journal.jsonl", "--ipc-fd", "5"]
         )
         self.assertIsNone(legacy_stderr)
+        self.assertFalse(legacy_inbox)
         self.assertEqual(legacy_companion, "/bin/companion")
         self.assertEqual(legacy_journal, Path("/tmp/journal.jsonl"))
         self.assertEqual(legacy_rest, ["--ipc-fd", "5"])
@@ -168,6 +171,52 @@ sys.stderr.flush()
         self.assertIn("--stderr-log", proxy_text)
         self.assertIn(str(companion_stderr), proxy_text)
         self.assertEqual(journal_path, self.root / "qa-ipc-journal.jsonl")
+
+    def test_observer_projects_only_two_legacy_settings_flags(self):
+        settings = {
+            "supports_guided_inbox": True, "supports_threads": True,
+            "supports_next_routes": True, "supports_thread_deletion": True,
+            "phase": "ready", "generation": 5, "model_target": "gpt2-small",
+        }
+        expected_capability = {
+            "op": "qa_settings_capabilities",
+            "supports_guided_inbox": True, "supports_threads": True,
+        }
+        for operation in ("qa_settings", "qa_settings_update"):
+            with self.subTest(operation=operation):
+                frame = {
+                    "frame": "response",
+                    "body": {"request_id": 42, "outcome": {
+                        "outcome": "ok", "data": {"payload": "json", "value": dict(settings)},
+                    }},
+                }
+                raw = observer.encode_frame(frame)
+                forwarded, actual = observer.settings_response(raw, frame, operation, legacy_inbox=False)
+                self.assertEqual(forwarded, raw)
+                self.assertEqual(actual, expected_capability)
+                projected, actual = observer.settings_response(raw, frame, operation, legacy_inbox=True)
+                self.assertEqual(actual, expected_capability)
+                _, decoded = observer.read_wire_frame(io.BytesIO(projected))
+                self.assertEqual(decoded["body"]["request_id"], 42)
+                self.assertEqual(decoded["body"]["outcome"]["data"]["value"], {
+                    **settings, "supports_guided_inbox": False, "supports_threads": False,
+                })
+
+    def test_observer_passes_unmatched_and_failed_settings_replies_byte_for_byte(self):
+        for operation, outcome in [
+            (None, {"outcome": "ok", "data": {"payload": "json", "value": {}}}),
+            ("qa_events", {"outcome": "ok", "data": {"payload": "json", "value": {}}}),
+            ("qa_settings", {"outcome": "err", "data": {"status": 403, "code": "forbidden"}}),
+            ("qa_settings_update", {"outcome": "ok", "data": {"payload": "empty"}}),
+            ("qa_settings_update", {"outcome": "ok", "data": {"payload": "json", "value": []}}),
+        ]:
+            with self.subTest(operation=operation, outcome=outcome):
+                frame = {"frame": "response", "body": {"request_id": 42, "outcome": outcome}}
+                raw = observer.encode_frame(frame)
+                self.assertEqual(
+                    observer.settings_response(raw, frame, operation, legacy_inbox=True),
+                    (raw, None),
+                )
 
 
 if __name__ == "__main__":

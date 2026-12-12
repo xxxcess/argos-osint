@@ -13,6 +13,7 @@ import threading
 from fleetworks_local_backend_smoke import encode_frame, read_wire_frame, spawn_ipc_child, transport_attestation
 
 OBSERVED = {"seed_actors", "qa_turn_submit", "qa_events", "qa_cancel"}
+SETTINGS_OPERATIONS = {"qa_settings", "qa_settings_update"}
 MAX_RECORDS = 128
 AUDIT_REQUEST_ID = 1 << 63
 MAX_STDERR_SEGMENT_BYTES = 1024 * 1024
@@ -33,6 +34,29 @@ def memory_observation(findings):
                 and type(value) is int and 0 <= value <= 1000 and len(observed_at) <= 40):
             return {"value": value, "observed_at": observed_at}
     return None
+
+
+def settings_response(raw, decoded, operation, *, legacy_inbox):
+    """Read the real capability and optionally project only its settings flags."""
+    if operation not in SETTINGS_OPERATIONS:
+        return raw, None
+    outcome = decoded["body"]["outcome"]
+    data = outcome.get("data")
+    if outcome.get("outcome") != "ok" or not isinstance(data, dict) or data.get("payload") != "json":
+        return raw, None
+    settings = data.get("value")
+    if not isinstance(settings, dict):
+        return raw, None
+    actual = {
+        "op": "qa_settings_capabilities",
+        "supports_guided_inbox": settings.get("supports_guided_inbox") is True,
+        "supports_threads": settings.get("supports_threads") is True,
+    }
+    if legacy_inbox:
+        settings["supports_guided_inbox"] = False
+        settings["supports_threads"] = False
+        raw = encode_frame(decoded)
+    return raw, actual
 
 
 def _open_private_log(path):
@@ -75,7 +99,7 @@ def drain_companion_stderr(pipe, log_path, *, max_segment_bytes=MAX_STDERR_SEGME
             pass
 
 
-def observe(companion, journal, args, *, stderr_log=None):
+def observe(companion, journal, args, *, stderr_log=None, legacy_inbox=False):
     fd_index = args.index("--ipc-fd")
     upstream = socket.socket(fileno=int(args[fd_index + 1]))
     upstream.set_inheritable(False)
@@ -108,7 +132,7 @@ def observe(companion, journal, args, *, stderr_log=None):
                         operation = body["op"]["op"]
                         if body["request_id"] == AUDIT_REQUEST_ID:
                             raise ValueError("Fixture IPC audit request ID collided")
-                        if operation in OBSERVED:
+                        if operation in OBSERVED or operation in SETTINGS_OPERATIONS:
                             registration = body.get("registration") if operation == "qa_cancel" else None
                             with lock:
                                 if len(pending) >= MAX_RECORDS:
@@ -127,6 +151,7 @@ def observe(companion, journal, args, *, stderr_log=None):
         input_thread = threading.Thread(target=client_requests, daemon=True)
         recorded = 0
         audit_sent = False
+        recorded_capability = False
         try:
             with downstream, downstream.makefile("rb") as backend_reader:
                 output.write(json.dumps({"companion_pid": actual.pid}) + "\n")
@@ -140,16 +165,22 @@ def observe(companion, journal, args, *, stderr_log=None):
                             raise ValueError("Fixture relay socket differs from packaged companion")
                         output.write(json.dumps({"transport_attestation": attested}) + "\n")
                     audited = kind == "response" and body["request_id"] == AUDIT_REQUEST_ID
-                    # Forward the production packets unchanged. The private audit is a read on the same socket.
-                    if not audited:
-                        upstream.sendall(raw)
                     if kind != "response":
+                        upstream.sendall(raw)
                         continue
                     with lock:
                         observed = pending.pop(body["request_id"], None)
-                    if observed is None:
+                    operation, registration = observed if observed is not None else (None, None)
+                    raw, capability = settings_response(raw, decoded, operation, legacy_inbox=legacy_inbox)
+                    if capability is not None and not recorded_capability:
+                        output.write(json.dumps(capability) + "\n")
+                        recorded_capability = True
+                    # Aside from the opt-in settings projection, keep the production packets
+                    # unchanged. The private audit uses the same socket without a GUI response.
+                    if not audited:
+                        upstream.sendall(raw)
+                    if operation is None or operation in SETTINGS_OPERATIONS:
                         continue
-                    operation, registration = observed
                     outcome = body["outcome"]
                     if outcome.get("outcome") != "ok":
                         if audited:
@@ -168,6 +199,7 @@ def observe(companion, journal, args, *, stderr_log=None):
                     output.write(json.dumps({
                         "op": operation,
                         "turn_id": turn["turn_id"],
+                        "general_thread": turn.get("thread") == {"kind": "general"},
                         "state": turn["state"],
                         "cursor": turn["cursor"],
                         "findings": [finding_digest(finding) for finding in turn["findings"]],
@@ -218,11 +250,18 @@ def observe(companion, journal, args, *, stderr_log=None):
 
 
 def parse_cli_args(argv):
-    if len(argv) >= 4 and argv[0] == "--stderr-log":
-        return Path(argv[1]), argv[2], Path(argv[3]), argv[4:]
-    return None, argv[0], Path(argv[1]), argv[2:]
+    stderr_log = None
+    legacy_inbox = False
+    while argv and argv[0] in {"--stderr-log", "--legacy-inbox"}:
+        if argv[0] == "--stderr-log":
+            stderr_log = Path(argv[1])
+            argv = argv[2:]
+        else:
+            legacy_inbox = True
+            argv = argv[1:]
+    return stderr_log, legacy_inbox, argv[0], Path(argv[1]), argv[2:]
 
 
 if __name__ == "__main__":
-    stderr_log, companion, journal, rest = parse_cli_args(sys.argv[1:])
-    raise SystemExit(observe(companion, journal, rest, stderr_log=stderr_log))
+    stderr_log, legacy_inbox, companion, journal, rest = parse_cli_args(sys.argv[1:])
+    raise SystemExit(observe(companion, journal, rest, stderr_log=stderr_log, legacy_inbox=legacy_inbox))

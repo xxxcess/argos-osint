@@ -591,6 +591,38 @@ async fn qa_job_thread_anchor_stays_private_when_the_question_ignores_its_attach
         Err(TxError::Abort(reason)) if reason == "inbox_qa:id_conflict"
     ));
 
+    let instance = |id: &str| QaThreadScope::SourceInstance {
+        source: source.clone(),
+        instance_id: id.into(),
+    };
+    let first_launch = instance("source-launch-1");
+    let second_launch = instance("source-launch-2");
+    assert!(
+        qa::threads::prepare_admission(&repo, &actor, Some(&first_launch))
+            .await
+            .is_err()
+    );
+    let opened = qa::threads::open_scope(&repo, &actor, &first_launch)
+        .await
+        .unwrap();
+    let retry = qa::threads::open_scope(&repo, &actor, &first_launch)
+        .await
+        .unwrap();
+    let fresh = qa::threads::open_scope(&repo, &actor, &second_launch)
+        .await
+        .unwrap();
+    assert_eq!(opened.scope, retry.scope);
+    assert_eq!(opened.updated_at, retry.updated_at);
+    assert_ne!(opened.scope, fresh.scope);
+    assert!(qa::threads::history(&repo, &actor, &fresh.scope)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(qa::threads::open_scope(&repo, &stranger, &second_launch)
+        .await
+        .is_err());
+    assert_eq!(qa::threads::list(&repo, &actor).await.unwrap().len(), 3);
+
     associate(&repo, &other, "thread-job", "reuse-other-node", "task").await;
     assert!(qa::threads::list(&repo, &actor).await.unwrap().is_empty());
     assert!(qa::latest(&repo, &actor).await.unwrap().is_none());

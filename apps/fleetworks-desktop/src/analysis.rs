@@ -1460,16 +1460,23 @@ pub(crate) mod product_build;
 mod tests {
     use fleetworks_contracts::analysis::AnalysisRequest;
     use fleetworks_contracts::analysis::AnalysisResponse;
+    use fleetworks_contracts::analysis::ChartData;
+    use fleetworks_contracts::analysis::ChartKind;
+    use fleetworks_contracts::analysis::ChartMark;
     use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::Finding;
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::Stage;
     use fleetworks_contracts::analysis::StageStatus;
+    use fleetworks_contracts::analysis::Verification;
 
+    use crate::app::Load;
     use crate::app::Page;
     use crate::app::State;
 
     use super::exploration::Phase;
+    use super::exploration::EVIDENCE_BACK_KEY;
     use super::DataPage;
     use super::FieldRole;
 
@@ -1911,6 +1918,329 @@ mod tests {
             press(&mut runtime, "analysis-exploration-start");
             assert_eq!(runtime.state.analysis.last_request, first);
         }
+    }
+
+    #[test]
+    fn studio_moves_between_findings_without_changing_the_run_scope() {
+        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        let source = runtime.state.analysis.scope.clone();
+        assert!(runtime.find("analysis-product-coverage").is_some());
+        press(&mut runtime, "analysis-studio-next-step");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Publish));
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(runtime.state.analysis.scope, source);
+        press(&mut runtime, "analysis-exploration-verify");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Verify));
+        assert_eq!(exploration.review_step, 0);
+        assert!(runtime
+            .find("analysis-exploration-receipt-Verify")
+            .is_some());
+    }
+
+    #[test]
+    fn studio_restores_a_bookmarked_finding_by_identity() {
+        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-next-step");
+        press(&mut runtime, "analysis-studio-save-position");
+        press(&mut runtime, "analysis-exploration-verify");
+        press(&mut runtime, "analysis-studio-resume-position");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Publish));
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(
+            exploration
+                .bookmark
+                .as_ref()
+                .and_then(|bookmark| bookmark.finding_id.as_deref()),
+            Some("studio-delivery-1"),
+        );
+    }
+
+    #[test]
+    fn studio_resume_preserves_an_uncertain_continuation_request() {
+        let mut runtime = runtime("exploration-publish", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-save-position");
+        press(&mut runtime, "analysis-exploration-start");
+        let pending = runtime.state.analysis.last_request.clone();
+        assert!(matches!(
+            pending,
+            Some(AnalysisRequest::ExplorationNext { .. })
+        ));
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-resume-position") && !element.focusable
+        }));
+        runtime.update(State::restore_analysis_position);
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_phase,
+            None,
+        );
+
+        press(&mut runtime, "analysis-exploration-start");
+        assert_eq!(runtime.state.analysis.last_request, pending);
+    }
+
+    #[test]
+    fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
+        let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-filter");
+        press(&mut runtime, "analysis-studio-filter-1");
+        assert!(runtime.find("analysis-visual-0-0").is_none());
+        assert!(runtime.find("analysis-visual-0-1").is_some());
+        press(&mut runtime, "analysis-studio-group-1");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(exploration.studio.filter, None);
+        assert_eq!(exploration.studio.selected_mark, None);
+        press(&mut runtime, "analysis-studio-table");
+        assert!(runtime.find("analysis-studio-table-row-0").is_some());
+        assert!(runtime.find("analysis-chart-1").is_none());
+    }
+
+    #[test]
+    fn studio_keeps_ordered_axes_distinct_from_groups_and_labels_series_filters() {
+        let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        runtime.update(|state, _| {
+            let exploration = state.analysis.exploration.as_mut().unwrap();
+            let run = &mut exploration.snapshot.as_mut().unwrap().run;
+            run.lens = Lens::Pulse;
+            run.scope.group_field = Some("Carrier".into());
+            let marks = [("Atlas", 54), ("Boreal", 72)]
+                .into_iter()
+                .map(|(series, value)| {
+                    let mut mark = ChartMark::new("2026-08-24", value.into());
+                    mark.position = Some(0);
+                    mark.section = Some(series.into());
+                    mark
+                })
+                .collect();
+            let mut chart = ChartData::new(ChartKind::Line, "Mean duration_minutes", marks);
+            chart.x_label = Some("Week starting (UTC)".into());
+            let mut weekly = Finding::new(
+                "Observed weekly trend".into(),
+                "Each series shows the mean for its carrier and week.".into(),
+                "UTC week buckets".into(),
+                Verification::Observed,
+            )
+            .with_stage(Stage::Analyze);
+            weekly.chart = Some(chart);
+            let mut distribution = Finding::new(
+                "Duration distribution".into(),
+                "Durations are counted in bins.".into(),
+                "Bucket counts".into(),
+                Verification::Observed,
+            )
+            .with_stage(Stage::Analyze);
+            let mut mark = ChartMark::new("[0, 60)", 12.into());
+            mark.bounds = Some([0.into(), 60.into()]);
+            let mut chart = ChartData::new(ChartKind::Histogram, "Records", vec![mark]);
+            chart.x_label = Some("duration_minutes".into());
+            distribution.chart = Some(chart);
+            run.findings = vec![weekly, distribution];
+        });
+        runtime.frame(0.5);
+        assert!(runtime.find("analysis-studio-group-1").is_none());
+        let elements = runtime.elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-finding-0")
+                && element.label.as_deref() == Some("Observed weekly trend")
+        }));
+        assert!(elements
+            .iter()
+            .any(|element| { element.text.as_deref() == Some("Week starting (UTC)") }));
+        assert!(!elements.iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Grouped by"))
+        }));
+
+        press(&mut runtime, "analysis-studio-filter");
+        let elements = runtime.elements();
+        for (key, label) in [
+            ("analysis-studio-filter-0", "Atlas · 2026-08-24"),
+            ("analysis-studio-filter-1", "Boreal · 2026-08-24"),
+        ] {
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.label.as_deref() == Some(label)
+            }));
+        }
+        press(&mut runtime, "analysis-studio-filter-1");
+        assert!(runtime.find("analysis-visual-0-0").is_none());
+        assert!(runtime.find("analysis-visual-0-1").is_some());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-filter")
+                && element.label.as_deref() == Some("Filter · Boreal · 2026-08-24")
+        }));
+    }
+
+    #[test]
+    fn studio_shared_edges_keep_the_same_meaning_in_graph_table_and_inspector() {
+        let mut runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let label = "S01 · North Pier Supply ↔ 18 Bay St · Shared attribute";
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .filter(|element| element.text.as_deref() == Some(label))
+                .count()
+                >= 2
+        );
+
+        press(&mut runtime, "analysis-studio-table");
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-table-row-0")
+                && element.label.as_deref() == Some(label)
+        }));
+    }
+
+    #[test]
+    fn studio_compact_evidence_returns_to_the_same_finding() {
+        let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
+        assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
+        assert!(runtime.find("analysis-studio-workspace").is_none());
+        press(&mut runtime, "analysis-studio-evidence-back");
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .studio
+                .selected_mark,
+            Some(0),
+        );
+    }
+
+    #[test]
+    fn studio_compact_evidence_returns_focus_to_the_opening_mark_or_row() {
+        for (view, opener) in [
+            ("analysis-studio-chart", "analysis-visual-0-1"),
+            ("analysis-studio-table", "analysis-studio-table-row-1"),
+        ] {
+            let mut runtime = runtime("studio-delivery", (640.0, 480.0));
+            press(&mut runtime, view);
+            press(&mut runtime, opener);
+            assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
+            press(&mut runtime, EVIDENCE_BACK_KEY);
+            runtime.frame(1.0);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(opener)
+                    && element.focused
+                    && element.visible[3] > 0.0
+            }));
+        }
+    }
+
+    #[test]
+    fn studio_sidebar_finding_label_stays_inside_its_button() {
+        let runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let elements = runtime.elements();
+        let (button_index, button) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, element)| element.key.as_deref() == Some("analysis-studio-finding-1"))
+            .unwrap();
+        assert_eq!(button.label.as_deref(), Some("Highest-ranked candidate"));
+        for child in elements
+            .iter()
+            .filter(|element| element.parent == Some(button_index))
+        {
+            let [x, _, width, _] = child.rect;
+            assert!(x >= button.rect[0] && x + width <= button.rect[0] + button.rect[2]);
+        }
+    }
+
+    #[test]
+    fn compact_import_wraps_long_unbroken_filenames_headers_and_errors() {
+        let mut runtime = runtime("import", (640.0, 480.0));
+        let filename = format!("{}.csv", "W".repeat(120));
+        let field = "M".repeat(100);
+        let error = format!("Invalid header {}", "Z".repeat(120));
+        runtime.update(|state, _| {
+            state.analysis.csv.path = Some(filename.clone().into());
+            state.analysis.csv.headers = Load::Ready(vec![field.clone()]);
+            state.analysis.csv.error = Some(error.clone());
+        });
+        runtime.frame(0.5);
+        let [panel_x, _, panel_width, _] = runtime.presented("analysis-import-options").unwrap().0;
+        let elements = runtime.elements();
+        for value in [&filename, &field, &error] {
+            let element = elements
+                .iter()
+                .find(|element| element.text.as_ref() == Some(value))
+                .unwrap();
+            let [x, _, width, height] = element.rect;
+            assert!(
+                height > 25.0 && x >= panel_x && x + width <= panel_x + panel_width,
+                "long CSV text should wrap inside its panel: {:?}",
+                element.rect
+            );
+        }
+    }
+
+    #[test]
+    fn studio_contains_long_labels_in_compact_and_docked_workspaces() {
+        for (size, docked) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
+            let mut runtime = runtime("studio-long-text", size);
+            runtime.update(|state, _| {
+                if docked {
+                    state.seed_inbox_qa_drawer_fixture();
+                }
+            });
+            runtime.frame(0.5);
+            runtime.frame(1.0);
+            assert_eq!(runtime.state.inbox_is_docked(), docked);
+
+            let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+            let findings = &exploration.snapshot.as_ref().unwrap().run.findings;
+            let group = findings[1]
+                .chart
+                .as_ref()
+                .unwrap()
+                .x_label
+                .as_deref()
+                .unwrap();
+            let [panel_x, _, panel_width, _] =
+                runtime.presented("analysis-studio-workspace").unwrap().0;
+            let elements = runtime.elements();
+            let heading = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("analysis-exploration-heading"))
+                .unwrap();
+            assert_eq!(heading.text.as_ref(), Some(&findings[0].title));
+            assert!(heading.rect[3] > 25.0);
+            assert!(heading.rect[0] + heading.rect[2] <= panel_x + panel_width);
+
+            let (button_index, button) = elements
+                .iter()
+                .enumerate()
+                .find(|(_, element)| element.key.as_deref() == Some("analysis-studio-group-1"))
+                .unwrap();
+            assert_eq!(button.label, Some(format!("Group by {group}")));
+            let label = elements
+                .iter()
+                .find(|element| element.parent == Some(button_index) && element.role == "text")
+                .unwrap();
+            assert!(button.rect[0] + button.rect[2] <= panel_x + panel_width);
+            assert!(label.rect[0] + label.rect[2] <= button.rect[0] + button.rect[2]);
+        }
+    }
+
+    #[test]
+    fn data_catalog_keeps_ingest_next_to_the_filter() {
+        let runtime = runtime("data-collections", (640.0, 480.0));
+        assert!(runtime.find(crate::data_catalog::INGEST).is_some());
+        assert!(runtime.find("data-ingest-strip").is_none());
     }
 
     #[test]

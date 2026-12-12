@@ -36,6 +36,8 @@ use super::TABLE_LIMIT;
 
 const GROUP_LIMIT: usize = 128;
 const NEIGHBOR_LIMIT: usize = 24;
+pub(super) const WEEKLY_CHANGE_METHOD: &str =
+    "UTC weekly means and symmetric within-group and mix decomposition v1";
 
 #[derive(Default)]
 struct Measures {
@@ -72,6 +74,28 @@ struct Week {
     eligible: Measures,
     groups: BTreeMap<String, Measures>,
     excess_groups: bool,
+    breakdown: BTreeMap<String, Week>,
+    breakdown_groups: usize,
+}
+
+type DatedWeek<'a> = (NaiveDate, &'a Week);
+
+impl Week {
+    fn observe_group(&mut self, name: &str, amount: f64, row_id: &str) {
+        if self.excess_groups || self.groups.len() == GROUP_LIMIT && !self.groups.contains_key(name)
+        {
+            self.excess_groups = true;
+            return;
+        }
+        self.eligible.observe(amount, row_id);
+        if let Some(group) = self.groups.get_mut(name) {
+            group.observe(amount, row_id);
+        } else {
+            let mut group = Measures::default();
+            group.observe(amount, row_id);
+            self.groups.insert(name.to_owned(), group);
+        }
+    }
 }
 
 /// Keeps the two most recent observed UTC weeks regardless of storage order.
@@ -79,8 +103,10 @@ struct Week {
 pub(super) struct ChangeSummary {
     order_field: usize,
     group_field: usize,
+    group_name: String,
     measure_field: usize,
     measure_name: String,
+    breakdown_field: Option<(usize, String)>,
     scanned: u64,
     undated: u64,
     weeks: BTreeMap<NaiveDate, Week>,
@@ -103,11 +129,23 @@ impl ChangeSummary {
         {
             return Err("Choose distinct date, group, and measure fields.");
         }
+        // A single additional selected column is an explicit breakdown.
+        // An empty field selection retains the original three-role method.
+        let mut extra = scope.fields.iter().filter_map(|name| {
+            field(Some(name))
+                .filter(|index| ![order_field, group_field, measure_field].contains(index))
+        });
+        let breakdown_field = extra
+            .next()
+            .filter(|_| extra.next().is_none())
+            .map(|index| (index, preview(&dataset.fields[index])));
         Ok(Self {
             order_field,
             group_field,
             measure_field,
+            group_name: preview(&dataset.fields[group_field]),
             measure_name: preview(&dataset.fields[measure_field]),
+            breakdown_field,
             scanned: 0,
             undated: 0,
             weeks: BTreeMap::new(),
@@ -146,23 +184,28 @@ impl ChangeSummary {
         else {
             return;
         };
-        if week.excess_groups
-            || week.groups.len() == GROUP_LIMIT && !week.groups.contains_key(group)
-        {
-            week.excess_groups = true;
+        week.observe_group(group, amount, &row.id);
+        if week.excess_groups {
             return;
         }
-        week.eligible.observe(amount, &row.id);
-        if let Some(summary) = week.groups.get_mut(group) {
-            summary.observe(amount, &row.id);
-        } else {
-            let mut summary = Measures::default();
-            summary.observe(amount, &row.id);
-            week.groups.insert(group.to_owned(), summary);
+        if let Some((field, _)) = &self.breakdown_field {
+            let subweek = week.breakdown.entry(group.to_owned()).or_default();
+            subweek.dated += 1;
+            subweek.observed_days |= 1 << weekday;
+            if let Some(name) = cell(row, *field) {
+                if !subweek.groups.contains_key(name) {
+                    if week.breakdown_groups == GROUP_LIMIT {
+                        subweek.excess_groups = true;
+                    } else {
+                        week.breakdown_groups += 1;
+                    }
+                }
+                subweek.observe_group(name, amount, &row.id);
+            }
         }
     }
 
-    pub(super) fn finding(&self) -> Result<Finding, &'static str> {
+    fn weeks(&self) -> Result<(DatedWeek<'_>, DatedWeek<'_>), &'static str> {
         let mut weeks = self.weeks.iter();
         let (Some((&first_date, first)), Some((&last_date, last))) = (weeks.next(), weeks.next())
         else {
@@ -173,6 +216,53 @@ impl ChangeSummary {
                 "The most recent observed weeks are separated by a gap. Choose an ordered field with consecutive weeks.",
             );
         }
+        Ok(((first_date, first), (last_date, last)))
+    }
+
+    pub(super) fn finding(&self) -> Result<Finding, &'static str> {
+        let ((first_date, first), (last_date, last)) = self.weeks()?;
+        self.finding_for_weeks(first_date, first, last_date, last, None)
+    }
+
+    pub(super) fn breakdown_finding(&self) -> Option<Finding> {
+        let (_, field) = self.breakdown_field.as_ref()?;
+        let ((first_date, first), (last_date, last)) = self.weeks().ok()?;
+        let ranked = first.groups.iter().filter_map(|(name, earlier)| {
+            let later = last.groups.get(name)?;
+            let change = GroupChange::new(
+                name,
+                Some(earlier),
+                Some(later),
+                first.eligible.count,
+                last.eligible.count,
+            );
+            Some((change.total().abs(), name))
+        });
+        let (magnitude, parent) = ranked.max_by(|(left, left_name), (right, right_name)| {
+            left.total_cmp(right)
+                .then_with(|| right_name.cmp(left_name))
+        })?;
+        if magnitude == 0.0 {
+            return None;
+        }
+        self.finding_for_weeks(
+            first_date,
+            first.breakdown.get(parent)?,
+            last_date,
+            last.breakdown.get(parent)?,
+            Some((parent, field)),
+        )
+        .ok()
+    }
+
+    fn finding_for_weeks(
+        &self,
+        first_date: NaiveDate,
+        first: &Week,
+        last_date: NaiveDate,
+        last: &Week,
+        breakdown: Option<(&str, &str)>,
+    ) -> Result<Finding, &'static str> {
         if first.excess_groups || last.excess_groups {
             return Err(
                 "Change investigation supports up to 128 eligible groups per week. Choose a coarser group field.",
@@ -219,8 +309,12 @@ impl ChangeSummary {
         let before = first.eligible.mean();
         let after = last.eligible.mean();
         let measure = &self.measure_name;
+        let title = breakdown.map_or_else(
+            || format!("Change in mean {measure}"),
+            |(parent, _)| format!("Change in mean {measure} within {}", preview(parent)),
+        );
         let mut finding = Finding::new(
-            format!("Change in mean {measure}"),
+            title,
             format!(
                 "Mean {measure} changed from {} to {} from {first_date} to {last_date}. Within-group changes contributed {} and the changing group mix contributed {}.",
                 number(before),
@@ -228,11 +322,17 @@ impl ChangeSummary {
                 number(within),
                 number(mix),
             ),
-            "UTC weekly means and symmetric within-group and mix decomposition v1".to_owned(),
+            WEEKLY_CHANGE_METHOD.to_owned(),
             Verification::Observed,
         )
         .with_stage(Stage::Analyze);
         finding.denominator = Some(first.eligible.count + last.eligible.count);
+        if let Some((parent, field)) = breakdown {
+            finding.limitations.push(format!(
+                "Breakdown by {field} for {}. This was the recurring group with the largest absolute contribution to the overall change. The chart includes only records with a usable breakdown value.",
+                preview(parent),
+            ));
+        }
         finding.limitations.push(format!(
             "Complete scan of {} stored rows, including {} without a usable date. Earlier week: {} of {} records eligible, across {} observed days. Later week: {} of {} records eligible, across {} observed days. Eligibility requires a group and numeric measure.",
             self.scanned,
@@ -298,6 +398,11 @@ impl ChangeSummary {
             }
         }
         let mut chart = ChartData::new(ChartKind::Paired, measure.clone(), marks);
+        chart.x_label = Some(
+            breakdown
+                .map_or(self.group_name.as_str(), |(_, field)| field)
+                .to_owned(),
+        );
         chart.comparison_labels = Some([first_date.to_string(), last_date.to_string()]);
         finding.chart = Some(chart);
         finding.data = table(
@@ -370,7 +475,9 @@ pub(super) fn change_investigation(source: &Source<'_>) -> Result<Vec<Finding>, 
     for row in source.rows {
         summary.observe(row);
     }
-    Ok(vec![summary.finding()?])
+    let mut findings = vec![summary.finding()?];
+    findings.extend(summary.breakdown_finding());
+    Ok(findings)
 }
 
 pub(super) fn entity_link_review(source: &Source<'_>) -> Result<Vec<Finding>, &'static str> {
@@ -646,10 +753,15 @@ pub(super) fn model_readiness(source: &Source<'_>) -> Result<Vec<Finding>, &'sta
     );
 
     let mut findings = vec![readiness];
+    let cutoff_check = order.and_then(|cutoff| future_features(source, cutoff, target, group));
+    let unavailable = cutoff_check.is_some();
+    findings.extend(cutoff_check);
     let evaluation = if leakage {
         Err(
             "The quality check found an exact copy of the target. Review the candidate fields before evaluating.",
         )
+    } else if unavailable {
+        Err("A selected field is recorded after the time cutoff. Exclude it before evaluating.")
     } else if group.is_some() && order.is_some() {
         Err("Evaluation requires a holdout that preserves both time and entity boundaries.")
     } else if split_hint.is_some() {
@@ -669,6 +781,124 @@ pub(super) fn model_readiness(source: &Source<'_>) -> Result<Vec<Finding>, &'sta
         )),
     }
     Ok(findings)
+}
+
+/// Screen timestamp features against the declared prediction clock. A column
+/// with inconsistent values needs a different check: this one requires every
+/// populated value to have a usable, later date and matched cutoff.
+fn future_features(
+    source: &Source<'_>,
+    cutoff: usize,
+    target: usize,
+    group: Option<usize>,
+) -> Option<Finding> {
+    let mut rows = Vec::new();
+    let mut marks = Vec::new();
+    let mut chart_field = None;
+    let mut evidence = BTreeSet::new();
+    let mut count = 0;
+    for field in source
+        .fields
+        .iter()
+        .copied()
+        .filter(|field| *field != cutoff && *field != target && Some(*field) != group)
+    {
+        let mut observed = BTreeMap::<&str, (u64, u64)>::new();
+        let mut populated = 0;
+        let mut future = 0;
+        let mut first_example = None;
+        for row in source.rows {
+            let value = cell(row, field);
+            let after_cutoff = value
+                .and_then(history::date_time)
+                .zip(cell(row, cutoff).and_then(history::date_time))
+                .is_some_and(|(value, cutoff)| value > cutoff);
+            populated += u64::from(value.is_some());
+            future += u64::from(after_cutoff);
+            if after_cutoff {
+                first_example.get_or_insert(&row.id);
+            }
+            if let Some(label) = cell(row, target) {
+                let (present, total) = observed.entry(label).or_default();
+                *total += 1;
+                *present += u64::from(value.is_some());
+            }
+        }
+        if populated == 0 || future != populated {
+            continue;
+        }
+        count += 1;
+        if rows.len() >= TABLE_LIMIT {
+            continue;
+        }
+        let field = preview(&source.dataset.fields[field]);
+        let charted = chart_field.is_none();
+        if charted {
+            chart_field = Some(field.clone());
+        }
+        let summary = |label: &str, present: u64, total: u64| {
+            vec![
+                field.clone(),
+                label.to_owned(),
+                present.to_string(),
+                total.to_string(),
+                future.to_string(),
+            ]
+        };
+        rows.push(summary(
+            "All scanned rows",
+            populated,
+            source.rows.len() as u64,
+        ));
+        for (label, (present, total)) in observed.into_iter().take(TABLE_LIMIT - rows.len()) {
+            if charted {
+                let percent = 100.0 * present as f64 / total as f64;
+                if let Some(mut mark) = ChartMark::numeric(preview(label), percent) {
+                    mark.count = Some(present);
+                    mark.denominator = Some(total);
+                    mark.table_row = Some(rows.len());
+                    marks.push(mark);
+                }
+            }
+            rows.push(summary(&preview(label), present, total));
+        }
+        if let Some(id) = first_example.filter(|_| evidence.len() < EVIDENCE_LIMIT) {
+            evidence.insert(id.clone());
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let mut finding = source.finding(
+        "Features unavailable at prediction time",
+        format!(
+            "{count} selected fields contain populated dates exclusively after {} on the scanned rows. Exclude these fields before evaluating a model at that cutoff.",
+            preview(&source.dataset.fields[cutoff])
+        ),
+        "Observed feature availability against the declared time cutoff v1",
+        Verification::Observed,
+    );
+    finding.evidence = evidence.into_iter().collect();
+    finding.data = table(
+        &[
+            "Feature",
+            "Target value",
+            "Populated",
+            "Records",
+            "After cutoff (all scanned)",
+        ],
+        rows,
+    );
+    if let Some(field) = chart_field.filter(|_| !marks.is_empty()) {
+        let mut chart = ChartData::new(ChartKind::Bars, format!("{field} populated (%)"), marks);
+        chart.x_label = Some("Target value".to_owned());
+        finding.chart = Some(chart);
+    }
+    finding.limitations.push(
+        "Uses the selected order field as the prediction cutoff. This screen only checks fully parseable date features on the scanned rows and does not establish availability of the remaining fields."
+            .to_owned(),
+    );
+    Some(finding)
 }
 
 fn likely_dependent_field<'a>(
@@ -722,7 +952,9 @@ fn likely_dependent_field<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::identify_findings;
     use crate::analysis::run_stage;
+    use fleetworks_contracts::analysis::CoverageMethod;
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::StageStatus;
 
@@ -774,9 +1006,20 @@ mod tests {
                 upstream,
             )
         };
-        let analysis = run(Stage::Analyze, &[]);
+        let mut analysis = run(Stage::Analyze, &[]);
         assert_eq!(analysis.receipt.status, StageStatus::Complete);
+        let coverage = analysis.receipt.coverage.expect("observed source coverage");
+        assert_eq!(coverage.method, CoverageMethod::Window);
+        assert_eq!(coverage.rows_examined, rows.len() as u64);
+        identify_findings("change-1", &mut analysis.findings).unwrap();
         let finding = &analysis.findings[0];
+        let stable_id = finding.id.clone();
+        let mut recomputed = run(Stage::Analyze, &[]).findings;
+        identify_findings("change-1", &mut recomputed).unwrap();
+        assert_eq!(recomputed[0].id, stable_id);
+        let mut another_run = run(Stage::Analyze, &[]).findings;
+        identify_findings("change-2", &mut another_run).unwrap();
+        assert_ne!(another_run[0].id, stable_id);
         assert_eq!(finding.denominator, Some(6));
         let Some(FindingData::Table { rows, .. }) = &finding.data else {
             panic!("change investigation should present the paired values and contributions");
@@ -801,7 +1044,21 @@ mod tests {
             run(Stage::Verify, &reloaded).receipt.status,
             StageStatus::Complete
         );
-        reloaded[0].chart.as_mut().expect("paired chart").marks[0]
+        reloaded[0].chart.as_mut().expect("paired chart").x_label = None;
+        assert_eq!(
+            run(Stage::Verify, &reloaded).receipt.status,
+            StageStatus::Failed
+        );
+        reloaded[0].id = None;
+        assert_eq!(
+            run(Stage::Verify, &reloaded).receipt.status,
+            StageStatus::Complete
+        );
+        reloaded[0]
+            .chart
+            .as_mut()
+            .expect("legacy paired chart")
+            .marks[0]
             .evidence
             .push("another-revision".to_owned());
         assert_eq!(

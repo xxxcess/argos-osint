@@ -367,8 +367,39 @@ def require_two_pass(turn, events, *, profile=DEFAULT_INFERENCE_PROFILE):
     return trace
 
 
+GUIDED_STARTERS = {
+    "cpu": "How much CPU are we using?",
+    "job-progress": "How far along is the running job?",
+    "memory": "How much memory is in use?",
+    "notifications": "How many unread notifications are in my Inbox?",
+    "resources": "What is our resource usage?",
+    "running-jobs": "What jobs are running?",
+    "status": "What is the current workstation status?",
+}
+
+
+def general_question(guided, starter, legacy_question):
+    """Only the guided protocol sends the canonical question and starter identifier."""
+    if guided:
+        return {"question": GUIDED_STARTERS[starter], "starter": starter}
+    return {"question": legacy_question}
+
+
+def source_thread(source, launch_id=None):
+    if launch_id is None:
+        return {"kind": "source", "source": source}
+    return {"kind": "source_instance", "source": source, "instance_id": launch_id}
+
+
+def source_thread_open_payload(scope):
+    payload = {"source": scope["source"]}
+    if "instance_id" in scope:
+        payload["launch_id"] = scope["instance_id"]
+    return payload
+
+
 def settled_turn(request, context, case, question, *, source=None, inbox_notifications=None, mode="operational",
-                 next_route=None, thread=None, shortcut=False, profile=DEFAULT_INFERENCE_PROFILE):
+                 next_route=None, thread=None, starter=None, shortcut=False, profile=DEFAULT_INFERENCE_PROFILE):
     prefix = SHORTCUT_REQUEST_ID_PREFIX if shortcut else ""
     payload = {"request_id": f"{prefix}inbox-qa-smoke-{case}", "context": context, "question": question}
     if source is not None:
@@ -377,6 +408,8 @@ def settled_turn(request, context, case, question, *, source=None, inbox_notific
         payload["inbox_notifications"] = inbox_notifications
     if next_route is not None:
         payload["next_route"] = next_route
+    if starter is not None:
+        payload["starter"] = starter
     if thread is not None:
         payload["thread"] = thread
     accepted = request("turns", payload, expected=(200, 201, 202))
@@ -656,9 +689,10 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
             "The synthetic seed did not establish a running job with committed rows")
     evidence["started_with_running_seed"] = True
 
-    scope = {"kind": "source", "source": source}
+    guided = ready.get("supports_guided_inbox", False)
+    scope = source_thread(source, "qa-smoke-attach-expiry" if guided else None)
     general = GENERAL_THREAD
-    opened = request("open_thread", {"source": source})
+    opened = request("open_thread", source_thread_open_payload(scope))
     require(opened["scope"] == scope and opened["title"] == "Seed Actor Catalog",
             "The notification failed to open its short-named job thread")
     payload = {"request_id": f"{SHORTCUT_REQUEST_ID_PREFIX}qa-attached-job-expired-thinking",
@@ -743,13 +777,13 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
                 "The synthetic job finished before the General progress check")
         general_progress = finish_scoped_turn({
             "request_id": "qa-general-implicit-job-progress", "context": context,
-            "thread": general, "question": "How far along is the running job?",
+            "thread": general, **general_question(guided, "job-progress", "How far along is the running job?"),
         }, release)
         _, general_rows = check_progress(general_progress, before_general, job())
 
         overview = finish_scoped_turn({
             "request_id": "qa-general-workstation-overview", "context": context,
-            "thread": general, "question": "What is our workstation status right now?",
+            "thread": general, **general_question(guided, "status", "What is our workstation status right now?"),
         }, release)
         health = next((entry for entry in overview["findings"] if entry["source"] == {
             "kind": "readiness", "id": "workstation_status_checks",
@@ -770,13 +804,18 @@ def attached_job_expiry_keeps_generator(session, registration, request, model, e
         general_context = require_context(overview)
         require(general_context["window_tokens"] == DEFAULT_INFERENCE_PROFILE["writing_input_target"],
                 "A short General overview needed the expanded Writing context")
-        logs = finish_scoped_turn({
+        logs_request = {
             "request_id": "qa-general-forbidden-job-logs", "context": context,
             "thread": general, "question": "Could you show the latest log for our running job?",
-        }, release)
-        require(is_subject_clarification(logs),
-                "General used operational logs to answer a direct request for them")
-        general_turns = [logs, overview, general_progress]
+        }
+        general_turns = [overview, general_progress]
+        if guided:
+            request("turns", logs_request, expected=400)
+        else:
+            logs = finish_scoped_turn(logs_request, release)
+            require(is_subject_clarification(logs),
+                    "General used operational logs to answer a direct request for them")
+            general_turns.insert(0, logs)
         require(not any(turn.get("used_previous_exchange") for turn in general_turns)
                 and request("thread_history", general) == list(map(archived_turn, general_turns)),
                 "General reused a previous exchange or failed to retain each reply's own evidence")
@@ -1895,7 +1934,18 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
             require(frame is None and session.proc.wait(timeout=40) == 0,
                     "The companion did not fail closed on a caller-selected model")
         else:
-            _, exit_code = session.shutdown()
+            try:
+                _, exit_code = session.shutdown()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                ack = sanitized_shutdown_ack(session.last_shutdown_ack)
+                diagnostics = {
+                    "shutdown_timeout": "process_exit" if isinstance(error, subprocess.TimeoutExpired) else "ack",
+                    "shutdown_ack": ack,
+                }
+                if ack is not None and sys.platform == "linux":
+                    diagnostics["shutdown_wait_snapshot"] = post_ack_wait_summary(Path(f"/proc/{session.proc.pid}"))
+                print(json.dumps(diagnostics), file=sys.stderr, flush=True)
+                raise
             require(exit_code == 0, "companion shutdown failed after QA")
     except Exception:
         report_diagnostics(session.stderr_excerpt())
@@ -1995,14 +2045,23 @@ def exercise_threads(request, context):
             "Embedded did not advertise saved conversations and deletion")
     gateway = {"kind": "readiness", "id": "gateway"}
     search = {"kind": "readiness", "id": "actor_search"}
-    gateway_scope = {"kind": "source", "source": gateway}
-    empty_scope = {"kind": "source", "source": search}
+    guided = settings.get("supports_guided_inbox", False)
+    gateway_scope = source_thread(gateway, "qa-smoke-open-gateway" if guided else None)
+    empty_scope = source_thread(search, "qa-smoke-open-search" if guided else None)
     general = GENERAL_THREAD
     for scope in (gateway_scope, empty_scope, gateway_scope):
-        opened = request("open_thread", {"source": scope["source"]})
+        opened = request("open_thread", source_thread_open_payload(scope))
         require(opened["scope"] == scope and opened["title"], "Ask Assistant did not open the selected source")
-    require(len(request("threads")) == 2, "Reopening one source created a duplicate thread")
+    require(len(request("threads")) == 2, "Retrying an open created a duplicate thread")
     require(request("thread_history", empty_scope) == [], "The empty source acquired unrelated messages")
+    if guided:
+        fresh_scope = source_thread(gateway, "qa-smoke-open-gateway-again")
+        fresh = request("open_thread", source_thread_open_payload(fresh_scope))
+        require(fresh["scope"] == fresh_scope and len(request("threads")) == 3,
+                "A second Ask Assistant launch reused the previous conversation")
+        require(request("thread_history", fresh_scope) == [], "The new conversation started with prior messages")
+        request("delete_thread", {"context": context, "scope": fresh_scope,
+                                  "expected_updated_at": fresh["updated_at"]})
 
     authored = settled_turn(
         request, context, "gateway-in-thread", READINESS_NOTIFICATION_QUESTION,
@@ -2037,27 +2096,49 @@ def exercise_threads(request, context):
             "A readiness thread answered with evidence from outside its attached source")
 
     question = settled_turn(
-        request, context, "general-memory", "How much memory is the workstation using?", thread=general,
+        request, context, "general-memory", thread=general,
+        **general_question(guided, "memory", "How much memory is the workstation using?"),
     )
     cited_metric(question, "memory", "memory usage")
-    require(has_scoped_next_routes(question, general),
-            "General's pressure answer did not offer two distinct unattached prompts")
+    general_turns = [question]
+    if guided:
+        cpu = settled_turn(
+            request, context, "general-cpu", thread=general,
+            **general_question(True, "cpu", "What is the current CPU utilization?"),
+        )
+        require(has_scoped_next_routes(cpu, general), "General CPU did not offer verified Next routes")
+        route = cpu["next_routes"][0]
+        selection = {"turn_id": cpu["turn_id"], "route_id": route["id"]}
+        request("turns", {
+            "request_id": "qa-general-altered-next", "context": context, "thread": general,
+            "question": "What can I do on this workstation?", "next_route": selection,
+        }, expected=404)
+        suggested = settled_turn(request, context, "general-verified-next", route["prompt"],
+                                 thread=general, next_route=selection)
+        require(suggested["thread"] == general and not suggested.get("used_previous_exchange"),
+                "Guided Next changed scope or reused an earlier answer")
+        general_turns.extend([cpu, suggested])
+    else:
+        require(has_scoped_next_routes(question, general),
+                "General's pressure answer did not offer two distinct unattached prompts")
     notifications = settled_turn(
-        request, context, "general-inbox-notifications", NOTIFICATION_QUESTION,
+        request, context, "general-inbox-notifications",
         mode="dialogue", thread=general, inbox_notifications=NOTIFICATION_GROUPS,
+        **general_question(guided, "notifications", NOTIFICATION_QUESTION),
     )
     require(notifications["thread"] == general and notifications["reply"] == NOTIFICATION_REPLY,
             "General changed the attached Inbox notification priorities or counts")
-    follow_up = settled_turn(
-        request, context, "general-recall", "Can you repeat your last answer?", mode="dialogue", thread=general,
-    )
-    require(follow_up["thread"] == general and is_subject_clarification(follow_up),
-            "General reused the previous turn")
-    off_topic = settled_turn(
-        request, context, "general-off-topic", "what is 5 * 5?", mode="dialogue", thread=general,
-    )
-    require(off_topic["thread"] == general and is_subject_clarification(off_topic),
-            "Explicit General answered outside Inbox activity and workstation pressure")
+    general_turns.append(notifications)
+    for label, prompt in (("general-recall", "Can you repeat your last answer?"),
+                          ("general-off-topic", "what is 5 * 5?")):
+        if guided:
+            request("turns", {"request_id": f"qa-{label}", "context": context,
+                              "thread": general, "question": prompt}, expected=400)
+        else:
+            turn = settled_turn(request, context, label, prompt, mode="dialogue", thread=general)
+            require(turn["thread"] == general and is_subject_clarification(turn),
+                    "Explicit General answered outside its approved evidence")
+            general_turns.append(turn)
 
     removed = settled_turn(
         request, context, "delete-saved-search-thread", "Is actor search ready?",
@@ -2076,8 +2157,10 @@ def exercise_threads(request, context):
 
     expected = {
         "source": [turn["turn_id"] for turn in (cross_scope, refreshed, authored)],
-        "general": [turn["turn_id"] for turn in (off_topic, follow_up, notifications, question)],
+        "general": [turn["turn_id"] for turn in reversed(general_turns)],
         "deletion": deletion,
+        "deleted_request": {"request_id": removed["request_id"], "context": context,
+                            "question": removed["question"], "source": search, "thread": empty_scope},
     }
     verify_thread_history(request, gateway_scope, empty_scope, expected)
     return gateway_scope, empty_scope, expected
@@ -2197,11 +2280,20 @@ def named_default_startup(args, binary, digests):
             require(authorize(reopened) == context, "Companion restart did not recover the same registration")
             verify_thread_history(request, *thread_evidence)
             _, removed_scope, expected = thread_evidence
-            reopened_thread = request("open_thread", {"source": removed_scope["source"]})
-            require(reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
-                    "Reopening a deleted thread reused its prior version")
-            request("delete_thread", expected["deletion"], expected=409)
-            require(reopened_thread in request("threads") and request("thread_history", removed_scope) == [],
+            request("turns", expected["deleted_request"], expected=404)
+            deletion = expected["deletion"]
+            replacement_scope = removed_scope
+            if removed_scope["kind"] == "source_instance":
+                request("open_thread", source_thread_open_payload(removed_scope), expected=404)
+                replacement_scope = source_thread(removed_scope["source"], "qa-smoke-reopen-search")
+            reopened_thread = request("open_thread", source_thread_open_payload(replacement_scope))
+            require(reopened_thread["scope"] == replacement_scope
+                    and reopened_thread["updated_at"] > deletion["expected_updated_at"],
+                    "Opening a replacement for a deleted thread reused its prior version")
+            if replacement_scope != removed_scope:
+                request("delete_thread", deletion)
+            request("delete_thread", {**deletion, "scope": replacement_scope}, expected=409)
+            require(reopened_thread in request("threads") and request("thread_history", replacement_scope) == [],
                     "A stale delete affected the newly opened empty thread")
             settings = request("settings")
             request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})

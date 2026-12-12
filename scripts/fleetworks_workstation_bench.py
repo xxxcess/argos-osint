@@ -153,7 +153,7 @@ def paused_seed_fixture(session, registration):
 
 
 def read_turn(request, context, case, question, *, source=None, job_notification=False, thread=None,
-              shortcut=False):
+              starter=None, shortcut=False):
     started = time.monotonic()
     prefix = qa.SHORTCUT_REQUEST_ID_PREFIX if shortcut else ""
     payload = {"request_id": f"{prefix}workstation-bench-{case}", "context": context, "question": question}
@@ -163,6 +163,8 @@ def read_turn(request, context, case, question, *, source=None, job_notification
         payload["job_notification"] = True
     if thread is not None:
         payload["thread"] = thread
+    if starter is not None:
+        payload["starter"] = starter
     accepted = request("turns", payload, expected=(200, 201, 202, 429))
     admitted_at = time.monotonic()
     if accepted is None:
@@ -455,12 +457,13 @@ def run_iteration(args, binary, target, profile_overrides):
         prepare_pack(args, state, target)
         memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
         installation_marker = secrets.token_hex(32)
+        log_filter = "info,argos_api_host::local_ipc::embedded=debug"
         with ExitStack() as initial_session:
             session, registration, request = initial_session.enter_context(
                 qa.embedded_qa_session(
                     binary, state, qa_memory_mib=memory_limit, isolated_root=root,
                     installation_marker=installation_marker, inference_profile=profile_overrides or None,
-                    log_filter="info,argos_api_host::local_ipc::embedded=debug",
+                    log_filter=log_filter,
                 )
             )
             context = qa.authorize(registration)
@@ -480,6 +483,11 @@ def run_iteration(args, binary, target, profile_overrides):
                        f"The selected model did not warm a verified worker ({settings.get('availability_reason')})")
             warm_ms = round(1000 * (time.monotonic() - started), 1)
             related_activity = check_related_activity(session, registration, request)
+            guided = settings.get("supports_guided_inbox", False)
+            if guided:
+                request("turns", {"request_id": "workstation-bench-general-free-text",
+                                  "context": context, "thread": qa.GENERAL_THREAD,
+                                  "question": "What is 5 * 5?"}, expected=400)
             for warmup in range(args.warmup_turns):
                 read_turn(request, context, f"warmup-{warmup}", "Hi!")
             previous_memory = None
@@ -495,6 +503,9 @@ def run_iteration(args, binary, target, profile_overrides):
                 case_oracle = oracle
                 source = None
                 thread = qa.GENERAL_THREAD if key.startswith("general-") else None
+                starter = {"general-resource-pressure": "resources",
+                           "general-running-jobs": "running-jobs"}.get(key)
+                submission = qa.general_question(guided and starter is not None, starter, question)
                 shortcut = key.endswith("-shortcut")
                 previous_reading = previous_memory
                 if key == "job-progress":
@@ -503,8 +514,8 @@ def run_iteration(args, binary, target, profile_overrides):
                 elif key == "paused-job-details-shortcut":
                     job, pause_log = paused_seed_fixture(session, registration)
                     source = {"kind": "job", "id": job["id"]}
-                    paused_scope = {"kind": "source", "source": source}
-                    opened = request("open_thread", {"source": source})
+                    paused_scope = qa.source_thread(source, "workstation-bench-paused-seed" if guided else None)
+                    opened = request("open_thread", qa.source_thread_open_payload(paused_scope))
                     qa.require(opened["scope"] == paused_scope, "The paused seed opened the wrong thread")
                     thread = paused_scope
                 elif key in {"job-progress-reattached", "paused-job-notification-shortcut", "paused-job-logs"}:
@@ -522,8 +533,9 @@ def run_iteration(args, binary, target, profile_overrides):
                                    and case_oracle["checks"]["gateway"] == "ready",
                                    "The mixed overview must run before the catalog blocker is seeded")
                 turn, timings, admitted_to_worker = read_turn(
-                    request, context, key, question, source=source, thread=thread, shortcut=shortcut,
+                    request, context, key, source=source, thread=thread, shortcut=shortcut,
                     job_notification=source is not None and (thread is None or kind == "job_notification"),
+                    **submission,
                 )
                 if kind in {"catalog", "overview", "blockers"}:
                     case_oracle["checks_after"] = observe_readiness(session, registration)
@@ -534,8 +546,13 @@ def run_iteration(args, binary, target, profile_overrides):
                         row["errors"].append("the answer did not belong to the submitted thread")
                     if shortcut or thread == qa.GENERAL_THREAD:
                         row["next_routes"] = turn.get("next_routes")
-                        if not qa.has_scoped_next_routes(turn, thread):
-                            row["errors"].append("the answer did not offer two distinct prompts for its scope")
+                        routes_required = thread != qa.GENERAL_THREAD or not guided
+                        if (routes_required or row["next_routes"]) and not qa.has_scoped_next_routes(turn, thread):
+                            row["errors"].append("the offered prompts did not match the answer's scope")
+                        if guided and thread == qa.GENERAL_THREAD and any(
+                            route["prompt"] == turn["question"] for route in row["next_routes"] or ()
+                        ):
+                            row["errors"].append("General suggested the question it just answered")
                     if thread == qa.GENERAL_THREAD and turn.get("used_previous_exchange"):
                         row["errors"].append("General reused another turn")
                     if thread == paused_scope:
@@ -586,7 +603,7 @@ def run_iteration(args, binary, target, profile_overrides):
         try:
             with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
                                         isolated_root=restart_root, installation_marker=installation_marker,
-                                        inference_profile=profile_overrides or None
+                                        inference_profile=profile_overrides or None, log_filter=log_filter
                                         ) as (_, reopened, request):
                 qa.require(qa.authorize(reopened) == context,
                            "The benchmark restart did not recover the registration")

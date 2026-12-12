@@ -12,7 +12,7 @@ BBK is the first Fleetworks **app**. It runs inside the Embedded companion on th
 | --- | --- |
 | **Apps** tab | A primary destination (shortcut ⌘7 / Ctrl+7) shown when the Embedded backend serves apps to a registered workstation. Lists only apps whose service reports `ready`. |
 | Workstation Status | An **Apps** row below Active work and Activity. Same health gate. Starting or unavailable apps are not listed; the row says why. |
-| Data → **BBK** | A collection beside Actors. Paged sessions, newest first, then a read-only timeline. |
+| Data → **BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
 
 The companion reports `AppPhase` through `apps_list` after probing BBK storage. The native client polls while Workstation Status or Apps is open.
 
@@ -96,7 +96,17 @@ The `bbk-trainer` command records V4 transitions using the same observation and 
 
 The timeline shows recorded turn-end frames. **Public** shows both sides at each recorded turn end and includes public events and Auto pilot identity and source. V4 player playback uses the acting unit’s closed-turn observation and projected events. Legacy player timelines also step individual events by replaying the recorded effects into the view.
 
-Wide replay windows show playback and the selected turn details side by side. Compact windows stack the details below the board. Use **Focus board** to hide the details while keeping the playback controls. Switching perspective clears the previous projection and restores the selected recorded turn when it is available in the new view.
+Use **Save place** to bookmark a turn and **Jump to turn** to revisit it or select any loaded turn. Bookmarks expire when the replay closes or its perspective changes. Wide replay windows show playback and the selected turn details side by side. Compact windows stack the details below the board. Use **Focus board** to hide the details while keeping the playback controls. Switching perspective clears the previous projection and restores the selected recorded turn when it is available in the new view.
+
+### Why this move?
+
+The live inspector and replay use the same local formatter. **Why this move?** reads the unit’s recorded observation, action points, source and selected plan. It checks the session, turn, revision, ruleset, unit and viewer before showing a comparison. It opens no chat and never waits for a language model. The formatter identifies missing reasons and labels a recorded planner fallback. Raw policy scores carry no likelihood interpretation.
+
+Select a decision, then **Compare options** to return to its pre-choice board. Another route previews the saved commands on that same observation. V4 records individual commands. Its AP costs come from the recorded ruleset and remaining free steps. Older routes may also have projected damage and threat. **Back to outcome** restores the saved board. The action log and interruption count describe what actually ran. Changing turn or perspective discards the preview. Public, manual and missing records retain their permitted event history without inventing private options.
+
+### Laboratory
+
+Open **Laboratory** from the sessions list or replay to inspect an offline comparison. Copy the command to run the release trainer separately with the extracted workstation model pack. Import a trainer `benchmark-neural` report against the planner or a workflow `fleetworks-moe-matches.json` report. Review paired starts, mirrored seats, rules, objective and squad settings before comparing results, decision counts, inference latency and Discovery coverage. New reports include shared limits, per-mode elapsed decision time at p95, Control rounds and Discovery coverage percentages. Older reports keep their recorded counts and identify missing metrics. The desktop does not train or activate a model. A better simulation result alone does not establish an improvement in dataset analysis.
 
 ## Verification
 

@@ -69,7 +69,7 @@ pub(super) fn validate_binding(request: &QaTurnRequest) -> Result<(), TxError> {
     match request.thread.as_ref() {
         None => Ok(()),
         Some(QaThreadScope::General) if request.source.is_none() => Ok(()),
-        Some(QaThreadScope::Source { source })
+        Some(QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. })
             if supported_anchor(source) && request.source.as_ref() == Some(source) =>
         {
             Ok(())
@@ -81,7 +81,9 @@ pub(super) fn validate_binding(request: &QaTurnRequest) -> Result<(), TxError> {
 async fn authorize_anchor_in(tx: &Tx, actor: &Actor, scope: &QaThreadScope) -> Result<(), TxError> {
     match scope {
         QaThreadScope::General => Ok(()),
-        QaThreadScope::Source { source } if supported_anchor(source) => {
+        QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }
+            if supported_anchor(source) =>
+        {
             if !private_subject(source)
                 || private_subjects_visible_in(tx, actor, std::iter::once(source.id.as_str()))
                     .await?
@@ -144,7 +146,7 @@ pub async fn prepare_admission(
     actor: &Actor,
     scope: Option<&QaThreadScope>,
 ) -> Result<Option<AdmissionFence>, TxError> {
-    let Some(scope @ QaThreadScope::Source { .. }) = scope else {
+    let Some(scope) = scope.filter(|scope| scope.source().is_some()) else {
         return Ok(None);
     };
     let owner = actor.key()?;
@@ -159,7 +161,9 @@ pub async fn prepare_admission(
             authorize_anchor_in(&tx, actor, scope).await?;
             let thread = record_id(owner, state.history_generation, scope)?;
             let erased_version = erasure_version_in(&tx, &thread).await?;
-            if erased_version.is_some() && thread_in(&tx, &thread).await?.is_none() {
+            if (erased_version.is_some() || matches!(scope, QaThreadScope::SourceInstance { .. }))
+                && thread_in(&tx, &thread).await?.is_none()
+            {
                 return Err(abort("missing"));
             }
             Ok(Some(AdmissionFence {
@@ -218,9 +222,9 @@ async fn prune_invisible_job_threads_in(
     for row in rows {
         let scope: QaThreadScope =
             serde_json::from_str(&row.scope).map_err(|_| abort("invalid_store"))?;
-        if let QaThreadScope::Source { source } = scope {
+        if let Some(source) = scope.source() {
             if source.kind == ChatSourceKind::Job {
-                job_threads.push((row.id, source.id));
+                job_threads.push((row.id, source.id.clone()));
             }
         }
     }
@@ -282,7 +286,9 @@ async fn reserve(
         }
         return Ok((id, row.updated_at));
     }
-    if !explicit_open && erasure_version_in(tx, &id).await?.is_some() {
+    let erased = erasure_version_in(tx, &id).await?.is_some();
+    let instance = matches!(scope, QaThreadScope::SourceInstance { .. });
+    if (!explicit_open && (instance || erased)) || (instance && erased) {
         return Err(abort("missing"));
     }
     let mut rows = jobs::run(
@@ -305,7 +311,7 @@ async fn reserve(
     let mut total =
         jobs::take::<Option<i64>>(&mut rows, 1)?.ok_or_else(|| abort("invalid_store"))?;
     let floor = jobs::take::<Option<i64>>(&mut rows, 2)?.unwrap_or_default();
-    let general_slot = matches!(scope, QaThreadScope::Source { .. })
+    let general_slot = scope.source().is_some()
         && thread_in(tx, &record_id(owner, generation, &QaThreadScope::General)?)
             .await?
             .is_none();
@@ -342,13 +348,28 @@ pub async fn open(
     actor: &Actor,
     source: &ChatSourceReference,
 ) -> Result<QaThread, TxError> {
+    open_scope(
+        repo,
+        actor,
+        &QaThreadScope::Source {
+            source: source.clone(),
+        },
+    )
+    .await
+}
+
+/// Open a typed source instance. Its launch identity makes retries idempotent.
+pub async fn open_scope(
+    repo: &Repository,
+    actor: &Actor,
+    scope: &QaThreadScope,
+) -> Result<QaThread, TxError> {
+    if scope.source().is_none() || scope.validate().is_err() {
+        return Err(abort("missing"));
+    }
     let owner = actor.key()?;
-    let scope = QaThreadScope::Source {
-        source: source.clone(),
-    };
     Ok(write(repo, |tx| {
         let owner = &owner;
-        let scope = &scope;
         async move {
             actor.validate_in(&tx).await?;
             let state = settings_in(&tx).await?;
@@ -503,7 +524,9 @@ async fn visible_title_in(
 ) -> Result<String, TxError> {
     match scope {
         QaThreadScope::General => Ok("General".to_owned()),
-        QaThreadScope::Source { source } if supported_anchor(source) => {
+        QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }
+            if supported_anchor(source) =>
+        {
             if source.kind == ChatSourceKind::Readiness {
                 return Ok(source.id.clone());
             }
@@ -560,10 +583,16 @@ pub async fn list(repo: &Repository, actor: &Actor) -> Result<Vec<QaThread>, TxE
             for (row, scope) in rows.into_iter().zip(scopes) {
                 let title = match &scope {
                     QaThreadScope::General => Some("General".to_owned()),
-                    QaThreadScope::Source { source } if source.kind == ChatSourceKind::Job => {
+                    QaThreadScope::Source { source }
+                    | QaThreadScope::SourceInstance { source, .. }
+                        if source.kind == ChatSourceKind::Job =>
+                    {
                         jobs.get(&source.id).cloned()
                     }
-                    QaThreadScope::Source { source } if supported_anchor(source) => {
+                    QaThreadScope::Source { source }
+                    | QaThreadScope::SourceInstance { source, .. }
+                        if supported_anchor(source) =>
+                    {
                         Some(source.id.clone())
                     }
                     _ => None,

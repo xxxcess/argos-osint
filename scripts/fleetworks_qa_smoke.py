@@ -1934,7 +1934,18 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
             require(frame is None and session.proc.wait(timeout=40) == 0,
                     "The companion did not fail closed on a caller-selected model")
         else:
-            _, exit_code = session.shutdown()
+            try:
+                _, exit_code = session.shutdown()
+            except (TimeoutError, subprocess.TimeoutExpired) as error:
+                ack = sanitized_shutdown_ack(session.last_shutdown_ack)
+                diagnostics = {
+                    "shutdown_timeout": "process_exit" if isinstance(error, subprocess.TimeoutExpired) else "ack",
+                    "shutdown_ack": ack,
+                }
+                if ack is not None and sys.platform == "linux":
+                    diagnostics["shutdown_wait_snapshot"] = post_ack_wait_summary(Path(f"/proc/{session.proc.pid}"))
+                print(json.dumps(diagnostics), file=sys.stderr, flush=True)
+                raise
             require(exit_code == 0, "companion shutdown failed after QA")
     except Exception:
         report_diagnostics(session.stderr_excerpt())

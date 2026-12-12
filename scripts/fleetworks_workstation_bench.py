@@ -457,12 +457,13 @@ def run_iteration(args, binary, target, profile_overrides):
         prepare_pack(args, state, target)
         memory_limit = qa.FIXTURE_MODEL_MEMORY_MIB
         installation_marker = secrets.token_hex(32)
+        log_filter = "info,argos_api_host::local_ipc::embedded=debug"
         with ExitStack() as initial_session:
             session, registration, request = initial_session.enter_context(
                 qa.embedded_qa_session(
                     binary, state, qa_memory_mib=memory_limit, isolated_root=root,
                     installation_marker=installation_marker, inference_profile=profile_overrides or None,
-                    log_filter="info,argos_api_host::local_ipc::embedded=debug",
+                    log_filter=log_filter,
                 )
             )
             context = qa.authorize(registration)
@@ -602,7 +603,7 @@ def run_iteration(args, binary, target, profile_overrides):
         try:
             with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
                                         isolated_root=restart_root, installation_marker=installation_marker,
-                                        inference_profile=profile_overrides or None
+                                        inference_profile=profile_overrides or None, log_filter=log_filter
                                         ) as (_, reopened, request):
                 qa.require(qa.authorize(reopened) == context,
                            "The benchmark restart did not recover the registration")

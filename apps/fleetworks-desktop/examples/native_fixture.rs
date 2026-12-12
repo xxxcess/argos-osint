@@ -1209,12 +1209,14 @@ mod native {
         triage_connection(state, QaPhase::Ready);
         state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
         state.seed_inbox_qa_drawer_fixture();
+        // The compatibility scene exercises collapse on companions with
+        // the original transcript strip. Guided General has its own capture.
         state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
-        state.fixture_enable_guided_inbox();
     }
 
     fn inbox_qa_general_starters(state: &mut State) {
         inbox_qa_general_thread_scene(state);
+        state.fixture_enable_guided_inbox();
         if let Some(capabilities) = &mut state.connection.capabilities {
             capabilities
                 .features

@@ -330,7 +330,7 @@ jobs:
             --scene inbox-qa-thread-collapsed \
             --scene inbox-qa-thread-reopened \
             --scene inbox-qa-thread-list \
-            --scene inbox-qa-general-collapsed \
+            --scene inbox-qa-general-starters --scene inbox-qa-general-collapsed \
             --scene inbox-qa-threads-open-from-strip \
             --scene inbox-qa-thread-delete-confirm \
             --scene jobs-assistant-explain \

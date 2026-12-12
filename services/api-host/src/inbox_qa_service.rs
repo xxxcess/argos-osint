@@ -46,6 +46,9 @@ const WARM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const TURN_TIMEOUT: Duration = Duration::from_secs(30);
 const OPERATIONAL_COMMIT_RESERVE_MS: i64 = 500;
+// A timer can become ready one scheduler tick before the IPC reader publishes a frame.
+// Keep this bounded well inside the independent operational commit reserve.
+const WORKER_CUTOFF_GRACE: Duration = Duration::from_millis(10);
 const WORKER_EVENT_BUFFER: usize = 4;
 const WARM_RETRY: Duration = Duration::from_secs(10);
 
@@ -918,7 +921,7 @@ impl Executor {
                 // A frame or completed worker result that is already ready at the
                 // cutoff still owns the separate commit reserve. Consume it before
                 // expiring the turn so scheduler jitter cannot discard valid work.
-                () = tokio::time::sleep_until(deadline) => {
+                () = tokio::time::sleep_until(deadline + WORKER_CUTOFF_GRACE) => {
                     if uses_fresh_evidence(evidence) {
                         tracing::info!(
                             qa_turn_stage = "writing_deadline",

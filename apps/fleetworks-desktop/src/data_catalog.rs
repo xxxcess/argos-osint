@@ -67,7 +67,7 @@ fn csv_datasets(state: &State) -> impl Iterator<Item = (&str, &DatasetRef)> {
     })
 }
 
-fn csv_avatar_key(id: &str) -> String {
+fn csv_row_key(id: &str) -> String {
     format!("analysis-dataset-{id}")
 }
 
@@ -106,7 +106,7 @@ impl State {
                 .any(|(candidate, dataset)| {
                     id == candidate && matches_name(&dataset.title, &filter)
                 })
-                .then(|| csv_avatar_key(id)),
+                .then(|| csv_row_key(id)),
             _ => None,
         };
         tx.focus(
@@ -137,12 +137,16 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
 
     let mut count = 0;
     let mut visible = 0;
-    let mut datasets = avatar_grid("Ingested datasets");
+    let mut datasets = rune::col()
+        .w_full()
+        .gap(4.0)
+        .role("list")
+        .label("Ingested datasets");
     for (id, dataset) in csv_datasets(state) {
         count += 1;
         if matches_name(&dataset.title, &filter) {
             visible += 1;
-            datasets = datasets.child(csv_avatar(id, dataset, kit));
+            datasets = datasets.child(csv_row(id, dataset, kit));
         }
     }
 
@@ -233,11 +237,14 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                                 .flex_wrap()
                                 .center_y()
                                 .gap(8.0)
+                                .key("data-catalog-toolbar")
+                                .child(views::heading("Datasets", kit).role("heading"))
+                                .child(rune::spacer())
                                 .child(
                                     rune::col()
                                         .grow(1.0)
-                                        .min_w(170.0)
-                                        .max_w(560.0)
+                                        .min_w(156.0)
+                                        .max_w(300.0)
                                         .child(name_filter(state, kit)),
                                 )
                                 .children(can_ingest.then(|| {
@@ -312,17 +319,50 @@ fn actors_avatar(kit: &Kit) -> El {
         .on_press_tx(State::open_actor_catalog)
 }
 
-fn csv_avatar(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
+fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
     let key = dataset.key.clone();
-    avatar(
-        csv_avatar_key(id),
-        &dataset.title,
-        &icons::PAPERCLIP,
-        148.0,
-        kit,
-    )
-    .help(dataset.title.clone())
-    .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx))
+    // Only show metadata for this exact catalog entry. A previously opened
+    // run may belong to an older revision, or to another dataset entirely.
+    let rows = dataset.row_count.map_or_else(
+        || "Rows unknown".to_owned(),
+        |count| format!("{count} rows"),
+    );
+    let fields = format!("{} fields", dataset.fields.len());
+    rune::row()
+        .key(csv_row_key(id))
+        .role("button")
+        .label(dataset.title.clone())
+        .description(format!("{rows}, {fields}. Open Studio"))
+        .help(dataset.title.clone())
+        .focusable(true)
+        .focus_ring(2.0, 2.0, kit.c.border_focus)
+        .w_full()
+        .center_y()
+        .padding(12.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(kit.c.layer_01)
+        .hover(kit.c.layer_02)
+        .child(
+            rune::icon(&icons::PAPERCLIP, 16.0)
+                .color(StatusTone::Accent.fg())
+                .a11y_hidden(),
+        )
+        .child(
+            views::heading(&dataset.title, kit)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(views::quiet(rows, kit).a11y_hidden())
+        .child(views::quiet(fields, kit).a11y_hidden())
+        .child(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(kit.c.text_muted)
+                .a11y_hidden(),
+        )
+        .on_press_tx(move |state: &mut State, tx| state.open_analysis_profile(key.clone(), tx))
 }
 
 pub(crate) fn avatar(

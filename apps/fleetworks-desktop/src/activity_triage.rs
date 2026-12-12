@@ -108,7 +108,8 @@ pub(crate) fn explain_job_button(
 ) -> Option<El> {
     let source = state.triage_job_source()?;
     Some(
-        ActionButton::icon_only("Ask Assistant", &icons::ASSISTANT_EXPLAIN)
+        ActionButton::new("Go to thread")
+            .icon(&icons::ASSISTANT_EXPLAIN)
             .key(JOB_EXPLAIN)
             .finish(MetalFinish::Fractured)
             .disabled(!state.can_start_inbox_explanation())
@@ -307,7 +308,7 @@ mod tests {
         let buttons: Vec<_> = runtime
             .elements()
             .into_iter()
-            .filter(|element| !element.exiting && element.label.as_deref() == Some("Ask Assistant"))
+            .filter(|element| !element.exiting && element.label.as_deref() == Some("Go to thread"))
             .collect();
         assert_eq!(buttons.len(), 1);
         let button = &buttons[0];
@@ -315,7 +316,7 @@ mod tests {
         assert_eq!(button.help.as_deref(), Some("goto thread"));
         assert_eq!(button.role, "button");
         assert!(button.text.is_none());
-        assert!((button.rect[2] - button.rect[3]).abs() < 0.5);
+        assert!(button.rect[2] > button.rect[3]);
 
         press(&mut runtime, JOB_EXPLAIN, 0.5);
         assert_shortcut_response(&runtime, "How far along is it?");

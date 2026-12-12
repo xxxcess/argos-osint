@@ -20,15 +20,12 @@ use rune::Transition;
 use rune_kit::Collapsible;
 use rune_kit::Dialog;
 use rune_kit::Kit;
-use rune_kit::SegmentedControl;
 use rune_kit::TextInput;
 
 use crate::accessibility::ViewPreferences;
-use crate::app::DossierFacet;
 use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
-use crate::brain::Association;
 use crate::connection::ConnectionStatus;
 use crate::icons;
 use crate::local_backend::assess_local_capabilities;
@@ -1917,6 +1914,8 @@ pub(crate) fn search_landing(search: El, bar_key: &'static str) -> El {
         .child(rune::col().key(bar_key).w_frac(0.5).child(search))
 }
 
+mod actors;
+
 fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
     let preferences = state
         .accessibility
@@ -1932,20 +1931,15 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_press_tx(State::return_from_actor_catalog)
         .build(kit, preferences, None);
     let browsing = matches!(state.brain.results, Load::Idle);
+    let width = cx.layout_size("page-content").map_or(440.0, |size| size[0]);
+    let compact = (width < 810.0).then_some(width);
     let header = rune::row()
+        .w_full()
         .center_y()
-        .gap(12.0)
+        .gap(8.0)
         .flex_wrap()
         .child(back)
-        .child(heading("Actors", kit).role("heading"))
-        .children(state.analysis_supported().then(|| {
-            crate::analysis_views::source_analyze(
-                fleetworks_contracts::analysis::DatasetKey::Actors,
-                "analysis-actors-analyze",
-                preferences,
-                kit,
-            )
-        }))
+        .child(heading("Actors Studio", kit).role("heading").grow(1.0))
         .children(browsing.then(|| {
             ActionButton::new("Refresh records")
                 .key("actor-catalog-refresh")
@@ -1955,6 +1949,14 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .disabled(state.actor_catalog.busy)
                 .on_press_tx(State::refresh_actor_catalog)
                 .build(kit, preferences, None)
+        }))
+        .children(state.analysis_supported().then(|| {
+            crate::analysis_views::source_analyze(
+                fleetworks_contracts::analysis::DatasetKey::Actors,
+                "analysis-actors-analyze",
+                preferences,
+                kit,
+            )
         }));
     let search = TextInput::new(&state.brain.query)
         .label("Search actors")
@@ -1967,13 +1969,59 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
         .on_submit(|state: &mut State, _| state.search_now())
         .build(kit)
         .key(crate::search_catalog::ACTOR_SEARCH);
-    let results = if browsing {
-        actor_catalog_records(state, preferences, kit)
+    let records = if browsing {
+        actor_catalog_records(state, preferences, kit, compact)
     } else {
-        actor_search_results(state, preferences, kit)
+        actor_search_results(state, preferences, kit, compact)
+    };
+    let rows = actors::loaded(state);
+    let results = if compact.is_some() && !rows.is_empty() {
+        rune::col()
+            .child(
+                Collapsible::new(format!("Coverage · {} loaded", rows.len()), false)
+                    .ghost()
+                    .child(actors::coverage(state, kit))
+                    .build(kit),
+            )
+            .child(records)
+    } else {
+        records
     };
     let scrolled = Rc::new(Cell::new(false));
     let offset = Rc::clone(&scrolled);
+    let list = scroll(
+        results.key("actor-results"),
+        crate::search_catalog::ACTOR_CATALOG_SCROLL,
+    )
+    .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
+    .on_at_bottom(move |state: &mut State, at_bottom| {
+        // A page that fits may start at the bottom. It still offers Load more.
+        if browsing && at_bottom && scrolled.get() && state.actor_catalog.continue_automatically() {
+            state.load_actor_catalog();
+        }
+    });
+    let body = if compact.is_some() {
+        list
+    } else {
+        let rail = (width * 0.29).clamp(260.0, 344.0);
+        let pane = if state.brain.showing_detail {
+            dossier(state, preferences, kit, width - rail)
+        } else {
+            actors::coverage(state, kit)
+        };
+        rune::row()
+            .w_full()
+            .min_h(0.0)
+            .grow(1.0)
+            .child(rune::col().w(rail).h_full().child(list))
+            .child(
+                rune::col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h_full()
+                    .child(scroll(rune::col().child(pane), "actor-studio-scroll")),
+            )
+    };
     rune::col()
         .w_full()
         .h_full()
@@ -1988,23 +2036,7 @@ fn brain(state: &State, cx: &mut Cx<State>, kit: &Kit) -> El {
                 .child(search)
                 .children(actor_seed_notice(state, preferences, kit)),
         )
-        .child(
-            scroll(
-                results.key("actor-results"),
-                crate::search_catalog::ACTOR_CATALOG_SCROLL,
-            )
-            .on_scroll_offset(move |position| offset.set(position.offset[1] > 0.0))
-            .on_at_bottom(move |state: &mut State, at_bottom| {
-                // A page that fits may start at the bottom. It still offers Load more.
-                if browsing
-                    && at_bottom
-                    && scrolled.get()
-                    && state.actor_catalog.continue_automatically()
-                {
-                    state.load_actor_catalog();
-                }
-            }),
-        )
+        .child(body)
 }
 
 pub(crate) fn actor_seed_notice(
@@ -2041,7 +2073,12 @@ pub(crate) fn actor_seed_notice(
     )
 }
 
-fn actor_search_results(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn actor_search_results(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    compact: Option<f32>,
+) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let mut list = rune::col().w_full().gap(8.0);
     match &state.brain.results {
@@ -2056,6 +2093,7 @@ fn actor_search_results(state: &State, preferences: ViewPreferences, kit: &Kit) 
                 rune::col()
                     .gap(8.0)
                     .child(line(error.clone(), kit).key("search-error").role("alert"))
+                    .child(actors::browse(preferences, kit))
                     .child(
                         ActionButton::new("Retry search")
                             .key("search-retry")
@@ -2084,7 +2122,17 @@ fn actor_search_results(state: &State, preferences: ViewPreferences, kit: &Kit) 
                 list = list.child(quiet("No matching actors.", kit).key("search-empty"));
             }
             for (index, hit) in response.rows.iter().enumerate() {
-                list = list.child(actor_record(state, hit, Some(index), preferences, kit));
+                list = list.child(actor_record(
+                    state,
+                    hit,
+                    Some(index),
+                    preferences,
+                    kit,
+                    compact,
+                ));
+            }
+            if !current || response.rows.is_empty() {
+                list = list.child(actors::browse(preferences, kit));
             }
             if response.truncated {
                 list = list.child(quiet(
@@ -2103,12 +2151,13 @@ fn actor_record(
     index: Option<usize>,
     preferences: ViewPreferences,
     kit: &Kit,
+    compact: Option<f32>,
 ) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
-    let selected = index.is_some() && state.brain.highlighted == index;
     let expanded = state.brain.showing_detail
         && state.brain.selected_actor.as_deref() == Some(hit.actor_id.as_str());
+    let selected = expanded || (index.is_some() && state.brain.highlighted == index);
     let id = hit.actor_id.clone();
     let key_id = id.clone();
     let tile = material::interactive_tile(
@@ -2128,19 +2177,20 @@ fn actor_record(
             .child(
                 rune::col()
                     .grow(1.0)
+                    .min_w(0.0)
                     .gap(2.0)
                     .child(
                         rune::text(hit.label.clone())
                             .font(kit.ty.ui_medium)
-                            .color(theme::hex(theme::TEXT_PRIMARY)),
+                            .color(kit.c.text_base)
+                            .truncate(),
                     )
-                    .child(quiet(
-                        hit.summary
-                            .clone()
-                            .or_else(|| hit.actor_type.clone())
-                            .unwrap_or_else(|| hit.actor_id.clone()),
-                        kit,
-                    )),
+                    .child(
+                        rune::text(hit.actor_id.clone())
+                            .font(kit.ty.small)
+                            .color(kit.c.text_muted)
+                            .truncate(),
+                    ),
             )
             .child(
                 rune::icon(
@@ -2166,16 +2216,20 @@ fn actor_record(
     )
     .key(format!("actor-hit-{}", hit.actor_id))
     .role("button")
-    .label(hit.label.clone())
+    .label(format!("{} · {}", hit.label, hit.actor_id))
     .expanded(expanded)
     .focusable(true)
     .focus_ring(2.0, 2.0, theme::hex(theme::ACCENT_HIGHLIGHT))
     .press(theme::hex(theme::SELECTION_SURFACE))
-    .on_press(move |state: &mut State| state.toggle_actor_record(id.clone(), index))
+    .on_press_tx(move |state: &mut State, tx| {
+        state.toggle_actor_record(id.clone(), index);
+        tx.scroll_to_y("actor-studio-scroll", 0.0);
+    })
     .on_key(move |state: &mut State, event, tx| {
         if event.key == rune::Key::Enter && event.mods == rune::Mods::default() {
             if !tx.key_repeat() {
                 state.toggle_actor_record(key_id.clone(), index);
+                tx.scroll_to_y("actor-studio-scroll", 0.0);
             }
             true
         } else {
@@ -2187,17 +2241,22 @@ fn actor_record(
         .w_full()
         .gap(8.0)
         .child(tile);
-    if expanded {
-        record = record.child(dossier(state, preferences, kit));
+    if let Some(width) = compact.filter(|_| expanded) {
+        record = record.child(dossier(state, preferences, kit, width));
     }
     record
 }
 
-fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
+fn actor_catalog_records(
+    state: &State,
+    preferences: ViewPreferences,
+    kit: &Kit,
+    compact: Option<f32>,
+) -> El {
     let catalog = &state.actor_catalog;
     let mut list = rune::col().w_full().gap(8.0);
     for hit in &catalog.rows {
-        list = list.child(actor_record(state, hit, None, preferences, kit));
+        list = list.child(actor_record(state, hit, None, preferences, kit, compact));
     }
     if let Some(error) = &catalog.error {
         list = list.child(line(error, kit).role("alert"));
@@ -2233,7 +2292,7 @@ fn actor_catalog_records(state: &State, preferences: ViewPreferences, kit: &Kit)
     list
 }
 
-fn dossier(state: &State, preferences: crate::accessibility::ViewPreferences, kit: &Kit) -> El {
+fn dossier(state: &State, preferences: ViewPreferences, kit: &Kit, width: f32) -> El {
     let pointer_ref = (!preferences.matte()).then_some(&state.pointer_offset);
     let shadow_ref = (!preferences.matte()).then_some(&state.shadow_offset);
     let body = match &state.brain.dossier {
@@ -2268,129 +2327,14 @@ fn dossier(state: &State, preferences: crate::accessibility::ViewPreferences, ki
                     })
                     .build(kit, preferences, pointer_ref),
             ),
-        Load::Ready(actor) => {
-            let facet_idx = match state.brain_facet {
-                DossierFacet::Overview => 0,
-                DossierFacet::Associations => 1,
-            };
-            let facet_picker =
-                SegmentedControl::new(&["Overview", "Associations"], Some(facet_idx))
-                    .label("Dossier facet")
-                    .fit()
-                    .on_pick(|state: &mut State, index, _| {
-                        state.brain_facet = if index == 1 {
-                            DossierFacet::Associations
-                        } else {
-                            DossierFacet::Overview
-                        };
-                    })
-                    .build(kit);
-
-            let mut card_body = rune::col()
-                .padding(12.0)
-                .gap(12.0)
-                .child(
-                    rune::col()
-                        .w_full()
-                        .gap(10.0)
-                        .child(
-                            rune::col()
-                                .grow(1.0)
-                                .gap(4.0)
-                                .child(heading(actor.display_name.clone(), kit).key("dossier-name"))
-                                .child(
-                                    rune::row()
-                                        .gap(6.0)
-                                        .child(ui_components::status_pill(
-                                            actor.subtype.clone(),
-                                            None,
-                                            StatusTone::Violet,
-                                            kit,
-                                        ))
-                                        .child(ui_components::status_pill(
-                                            actor.identity_state.clone(),
-                                            None,
-                                            StatusTone::Cyan,
-                                            kit,
-                                        )),
-                                ),
-                        )
-                        .child(facet_picker),
-                )
-                .child(quiet(actor.id.clone(), kit));
-
-            match state.brain_facet {
-                DossierFacet::Overview => {
-                    card_body = card_body.child(line(
-                        actor
-                            .description
-                            .clone()
-                            .unwrap_or_else(|| "Description unavailable".into()),
-                        kit,
-                    ));
-                    if !actor.aliases.is_empty() {
-                        let mut alias_box = rune::col().gap(4.0);
-                        for alias in actor.aliases.iter().take(50) {
-                            alias_box = alias_box.child(line(alias.clone(), kit));
-                        }
-                        card_body = card_body.child(
-                            Collapsible::new(format!("Aliases ({})", actor.aliases.len()), true)
-                                .ghost()
-                                .child(alias_box)
-                                .build(kit),
-                        );
-                    }
-                    if !actor.metadata.is_empty() {
-                        let mut meta_box = rune::col().gap(4.0);
-                        for field in actor.metadata.iter().take(50) {
-                            meta_box = meta_box.child(quiet(
-                                format!(
-                                    "{}: {}",
-                                    field.key,
-                                    field.value.as_deref().unwrap_or("Unavailable")
-                                ),
-                                kit,
-                            ));
-                        }
-                        card_body = card_body.child(
-                            Collapsible::new(
-                                format!("Attributes ({})", actor.metadata.len()),
-                                true,
-                            )
-                            .ghost()
-                            .child(meta_box)
-                            .build(kit),
-                        );
-                    }
-                }
-                DossierFacet::Associations => {
-                    for (name, rows) in [
-                        ("Claims", &actor.claims),
-                        ("Briefs", &actor.briefs),
-                        ("Inferences", &actor.inferences),
-                    ] {
-                        card_body = card_body.child(associations(name, rows, kit));
-                    }
-                }
-            }
-            for gap in &actor.gaps {
-                card_body = card_body.child(quiet(gap.clone(), kit));
-            }
-            if actor.truncated {
-                card_body = card_body.child(quiet(
-                    "The server bounded this dossier; some associated records are not loaded.",
-                    kit,
-                ));
-            }
-            material::luminous_card(
-                card_body,
-                StatusTone::Violet,
-                false,
-                preferences,
-                pointer_ref,
-                shadow_ref,
-            )
-        }
+        Load::Ready(actor) => material::luminous_card(
+            actors::detail(state, actor, (width - 112.0).max(0.0), preferences, kit),
+            StatusTone::Violet,
+            false,
+            preferences,
+            pointer_ref,
+            shadow_ref,
+        ),
     };
     rune::col()
         .key("actor-dossier")
@@ -2402,25 +2346,6 @@ fn dossier(state: &State, preferences: crate::accessibility::ViewPreferences, ki
         // The disclosure owns the entrance. Loading and resolved content share its position.
         .instant_changes()
         .child(body.w_full())
-}
-
-fn associations(label: &str, rows: &[Association], kit: &Kit) -> El {
-    let mut body = rune::col()
-        .gap(6.0)
-        .child(heading(format!("{label} ({})", rows.len()), kit));
-    for row in rows.iter().take(50) {
-        body = body.child(line(
-            format!("{} · {}", row.node.label, row.relationship.label),
-            kit,
-        ));
-    }
-    if rows.len() > 50 {
-        body = body.child(quiet(
-            "Additional loaded records are outside this bounded preview.",
-            kit,
-        ));
-    }
-    body
 }
 
 #[cfg(test)]

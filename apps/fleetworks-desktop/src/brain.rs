@@ -13,6 +13,7 @@ pub struct ActorDossier {
     pub display_name: String,
     pub subtype: String,
     pub identity_state: String,
+    pub catalog_source_id: Option<String>,
     pub description: Option<String>,
     pub aliases: Vec<String>,
     pub metadata: Vec<ProfileField>,
@@ -40,6 +41,16 @@ pub struct Association {
 pub struct AssociationLabel {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// Selection stays local to one authoritative dossier response.
+#[derive(Default)]
+pub(crate) struct StudioSelection {
+    pub evidence: Option<usize>,
+    pub compare: Option<String>,
+    pub list: bool,
 }
 
 /// One outstanding search plus the latest pending query, fenced by query revision.
@@ -50,6 +61,7 @@ pub struct Brain {
     pub selected_actor: Option<String>,
     pub dossier: Load<ActorDossier>,
     pub showing_detail: bool,
+    pub(crate) studio: StudioSelection,
     pub(crate) query_revision: u64,
     pub(crate) detail_revision: u64,
     pub(crate) pending_at: Option<f64>,
@@ -65,6 +77,7 @@ impl Default for Brain {
             selected_actor: None,
             dossier: Load::Idle,
             showing_detail: false,
+            studio: StudioSelection::default(),
             query_revision: 0,
             detail_revision: 0,
             pending_at: None,
@@ -86,6 +99,7 @@ impl Brain {
         self.detail_revision = self.detail_revision.wrapping_add(1);
         self.selected_actor = None;
         self.dossier = Load::Idle;
+        self.studio = StudioSelection::default();
         self.pending_at = (!self.query.text.trim().is_empty()).then_some(now + 0.2);
         self.results = if self.pending_at.is_some() {
             Load::Pending
@@ -140,7 +154,9 @@ impl Brain {
         if revision != self.detail_revision {
             return;
         }
+        self.studio = StudioSelection::default();
         self.dossier = match result {
+            // The gateway may have resolved a canonical redirect since discovery.
             Ok(dossier) => Load::Ready(dossier),
             Err(error) => Load::Failed(error),
         };

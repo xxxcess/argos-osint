@@ -76,6 +76,8 @@ struct Week {
     breakdown_groups: usize,
 }
 
+type DatedWeek<'a> = (NaiveDate, &'a Week);
+
 impl Week {
     fn observe_group(&mut self, name: &str, amount: f64, row_id: &str) {
         if self.excess_groups || self.groups.len() == GROUP_LIMIT && !self.groups.contains_key(name)
@@ -99,6 +101,7 @@ impl Week {
 pub(super) struct ChangeSummary {
     order_field: usize,
     group_field: usize,
+    group_name: String,
     measure_field: usize,
     measure_name: String,
     breakdown_field: Option<(usize, String)>,
@@ -138,6 +141,7 @@ impl ChangeSummary {
             order_field,
             group_field,
             measure_field,
+            group_name: preview(&dataset.fields[group_field]),
             measure_name: preview(&dataset.fields[measure_field]),
             breakdown_field,
             scanned: 0,
@@ -199,7 +203,7 @@ impl ChangeSummary {
         }
     }
 
-    fn weeks(&self) -> Result<((NaiveDate, &Week), (NaiveDate, &Week)), &'static str> {
+    fn weeks(&self) -> Result<(DatedWeek<'_>, DatedWeek<'_>), &'static str> {
         let mut weeks = self.weeks.iter();
         let (Some((&first_date, first)), Some((&last_date, last))) = (weeks.next(), weeks.next())
         else {
@@ -392,6 +396,11 @@ impl ChangeSummary {
             }
         }
         let mut chart = ChartData::new(ChartKind::Paired, measure.clone(), marks);
+        chart.x_label = Some(
+            breakdown
+                .map_or(self.group_name.as_str(), |(_, field)| field)
+                .to_owned(),
+        );
         chart.comparison_labels = Some([first_date.to_string(), last_date.to_string()]);
         finding.chart = Some(chart);
         finding.data = table(

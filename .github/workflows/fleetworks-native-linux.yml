@@ -475,7 +475,7 @@ jobs:
             --scene logs-workstation-loaded --scene logs-cursor-changed --scene logs-display-cap \
             --scene logs-export-partial --scene logs-cohort-unavailable \
             --scene models-edit-preview --scene redesign-models --scene tool-provider-keys \
-            --scene brain-search-ready --scene brain-dossier --scene brain-search-indexing --scene brain-search-error \
+            --scene brain-search-ready --scene brain-dossier --scene brain-connections --scene brain-timeline --scene brain-search-indexing --scene brain-search-error \
             --script "brain-search-ready=$scripts/brain-search-open.json" \
             --script-expect-key brain-search-ready=dossier-name \
             --script "redesign-models=$scripts/models-role-open.json" \
@@ -513,6 +513,8 @@ jobs:
             --scene bbk-v4-noon \
             --scene bbk-v4-midnight \
             --scene bbk-v4-timeline \
+            --scene bbk-studio-why --scene bbk-studio-alternative --scene bbk-studio-unavailable \
+            --scene bbk-studio-laboratory --scene bbk-studio-results \
             --scene bbk-game \
             --scene bbk-trace \
             --scene bbk-confirm \
@@ -574,6 +576,8 @@ jobs:
             --scene analysis-exploration-verify \
             --scene analysis-exploration-publish \
             --scene analysis-studio-delivery \
+            --scene analysis-studio-explore --scene analysis-studio-focus \
+            --scene analysis-studio-compact-evidence \
             --scene analysis-studio-suppliers \
             --scene analysis-studio-churn \
             --scene analysis-studio-assistant \

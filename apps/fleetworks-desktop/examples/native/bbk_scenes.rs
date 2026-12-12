@@ -34,6 +34,21 @@ pub fn simulation_midnight(state: &mut State) {
 pub fn simulation_timeline(state: &mut State) {
     seed(state, "v4-public-timeline");
 }
+pub fn studio_why(state: &mut State) {
+    seed(state, "studio-why");
+}
+pub fn studio_alternative(state: &mut State) {
+    seed(state, "studio-alternative");
+}
+pub fn studio_unavailable(state: &mut State) {
+    seed(state, "studio-unavailable");
+}
+pub fn studio_laboratory(state: &mut State) {
+    seed(state, "studio-laboratory");
+}
+pub fn studio_results(state: &mut State) {
+    seed(state, "studio-results");
+}
 pub fn simulation_player_timeline(state: &mut State) {
     seed(state, "v4-timeline");
 }

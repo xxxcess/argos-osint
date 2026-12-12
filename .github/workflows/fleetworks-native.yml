@@ -148,7 +148,7 @@ jobs:
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/fixtures" \
             --scene redesign-setup --scene workstation-offline --scene atlas-offline --scene brain-search-ready \
-            --scene brain-dossier --scene brain-search-indexing --scene brain-search-error \
+            --scene brain-dossier --scene brain-connections --scene brain-timeline --scene brain-search-indexing --scene brain-search-error \
             --scene tools-offline --scene models-setup --scene profile-setup \
             --scene workspaces-offline --scene jobs-offline \
             --size 1280x800 --size 640x480 --scale 1 --scale 2 \
@@ -232,6 +232,8 @@ jobs:
           python3 scripts/fleetworks_verify.py native-ui --agent --require-clean \
             --revision "$FLEETWORKS_HEAD" --output "$RUNNER_TEMP/fleetworks-native-evidence/bbk" \
             --scene bbk-confirm --scene bbk-hidden-bomb-p2 --scene bbk-timeline \
+            --scene bbk-studio-why --scene bbk-studio-alternative --scene bbk-studio-unavailable \
+            --scene bbk-studio-laboratory --scene bbk-studio-results \
             --size 1280x800 --size 640x480 --scale 1
       - name: Capture Inbox QA production views
         if: inputs.inbox-qa

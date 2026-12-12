@@ -38,6 +38,7 @@ use fleetworks_contracts::resource_admission::ResourceVector;
 use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::exploration::Exploration;
+use crate::analysis::exploration::Phase;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
 use crate::analysis::ProductView;
@@ -467,7 +468,7 @@ fn change_finding() -> Finding {
 /// Synthetic responses shaped like the outputs of the corresponding CSV regressions.
 fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static str)> {
     let (name, fields, count, lens, reason) = match scene {
-        "studio-delivery" => (
+        "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence" => (
             "delivery_events.csv",
             &["event_time", "carrier", "region", "shipment_id", "delivery_minutes"][..],
             48_000,
@@ -526,6 +527,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
                 .collect(),
             );
             chart.comparison_labels = Some(["Aug 17".to_owned(), "Aug 24".to_owned()]);
+            chart.x_label = Some("region".to_owned());
             overall.chart = Some(chart);
             overall.denominator = Some(48_000);
             overall
@@ -537,6 +539,24 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
                 "Matched weekly means weighted by carrier volume".into(),
                 Verification::Observed,
             ).with_stage(Stage::Analyze);
+            let mut chart = ChartData::new(
+                ChartKind::Paired,
+                "minutes",
+                [("Carrier A", 50, 60), ("Carrier B", 58, 84)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (carrier, before, after))| {
+                        let mut mark = ChartMark::new(carrier, after.into());
+                        mark.comparison = Some(before.into());
+                        mark.count = Some(6_000);
+                        mark.table_row = Some(index);
+                        mark
+                    })
+                    .collect(),
+            );
+            chart.comparison_labels = Some(["Aug 17".to_owned(), "Aug 24".to_owned()]);
+            chart.x_label = Some("carrier".to_owned());
+            carriers.chart = Some(chart);
             carriers.denominator = Some(12_000);
             carriers.data = Some(table(
                 &["Carrier", "Aug 17", "Aug 24", "Contribution"],
@@ -645,9 +665,14 @@ impl State {
             "entry" | "ready" | "initialize" => Stage::Ingest,
             "explore" | "reconnecting" => Stage::Analyze,
             "verify" => Stage::Verify,
-            "publish" | "no-finding" | "studio-delivery" | "studio-suppliers" | "studio-churn" => {
-                Stage::Publish
-            }
+            "publish"
+            | "no-finding"
+            | "studio-delivery"
+            | "studio-suppliers"
+            | "studio-churn"
+            | "studio-explore"
+            | "studio-focus"
+            | "studio-compact-evidence" => Stage::Publish,
             _ => return false,
         };
         let capabilities = self
@@ -758,6 +783,15 @@ impl State {
             if scene == "reconnecting" {
                 exploration.read_error = Some("The companion is unavailable.".to_owned());
             }
+        }
+        match scene {
+            "studio-explore" => exploration.review_phase = Some(Phase::Explore),
+            "studio-focus" => exploration.studio.focus = true,
+            "studio-compact-evidence" => {
+                exploration.studio.selected_mark = Some(0);
+                exploration.studio.show_evidence = true;
+            }
+            _ => {}
         }
         self.analysis.exploration = Some(exploration);
         true

@@ -1637,6 +1637,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
         .build(kit, preferences, pointer_ref);
     let mut actions = rune::row()
         .key("job-logs-actions")
+        .min_w(0.0)
         .flex_wrap()
         .gap(8.0)
         .center_y();
@@ -1743,7 +1744,7 @@ fn job_logs(state: &State, preferences: ViewPreferences, kit: &Kit, detail_width
                 let id = detail.job.id.clone();
                 let completed = matches!(detail.job.state.as_str(), "completed" | "succeeded");
                 actions = actions.child(
-                    ActionButton::new("View findings")
+                    ActionButton::new("Open Studio")
                         .key("analysis-job-findings")
                         .icon(&icons::OBSERVE)
                         .on_press_tx(move |state: &mut State, tx| {

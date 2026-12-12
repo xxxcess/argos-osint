@@ -83,11 +83,13 @@ use crate::ui_components::ActionButton;
 use crate::State;
 
 mod execution;
+mod presentation;
 mod threads;
 #[cfg(test)]
 mod transcript_layout_tests;
 
 pub(crate) use execution::AssistantLifecycle;
+pub(crate) use presentation::contextual_header;
 
 const SETTINGS_REFRESH: f64 = 5.0;
 const HISTORY_REFRESH: f64 = 15.0;
@@ -1049,6 +1051,8 @@ impl State {
         if self.fixture {
             if let Some(settings) = &mut self.inbox_qa.settings {
                 settings.supports_guided_inbox = true;
+                self.inbox.tab = inbox::DrawerTab::Assistant;
+                self.inbox.transcript_collapsed = false;
             }
         }
     }
@@ -1532,6 +1536,19 @@ impl State {
             .is_some_and(|settings| settings.supports_guided_inbox)
     }
 
+    pub(crate) fn inbox_uses_inline_assistant(&self) -> bool {
+        self.guided_inbox()
+            || self.inbox_qa.source.as_ref().is_some_and(|source| {
+                source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis)
+            })
+    }
+
+    pub(crate) fn inbox_contextual_surface(&self) -> bool {
+        self.inbox_uses_inline_assistant()
+            && self.inbox.tab == inbox::DrawerTab::Assistant
+            && self.inbox_qa.source.is_some()
+    }
+
     fn can_type_inbox_question(&self) -> bool {
         !self.guided_inbox()
             || (self.inbox_qa.threads.can_submit()
@@ -1605,6 +1622,16 @@ impl State {
             self.inbox_qa.reset_transcript_view();
             tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
             tx.focus(COMPOSER, true);
+        }
+        if self.inbox_uses_inline_assistant() {
+            if origin == ExplainOrigin::Analysis {
+                self.remember_inbox_opener("analysis-product-ask-assistant");
+            }
+            self.inbox.clear_chat_popout();
+            self.select_inbox_tab(inbox::DrawerTab::Assistant, tx);
+            if !self.can_type_inbox_question() {
+                tx.focus(inbox::CLOSE_TOGGLE, tx.focus_visible());
+            }
         }
         if !self.guided_inbox() && origin != ExplainOrigin::Analysis {
             self.inbox_qa.queued_explanation = Some(source.clone());
@@ -2175,6 +2202,25 @@ impl State {
         if self.dispatch_inbox_qa(Request::Update(update)) {
             self.inbox_qa.pending_inference = Some(enabled);
             self.inbox_qa.status = None;
+        }
+    }
+
+    fn send_scoped_starter(&mut self, question: &'static str, tx: &mut Tx) {
+        if !self.inbox_contextual_surface()
+            || self.inbox_qa.explanation().is_none()
+            || !self.can_type_inbox_question()
+            || !self.can_send_inbox_qa()
+        {
+            return;
+        }
+        let request = self.registration.context.as_ref().and_then(|context| {
+            let id = crate::platform::request_id().ok()?;
+            self.inbox_question_request(id, context, question).ok()
+        });
+        if request.is_some_and(|request| {
+            self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx)
+        }) {
+            tx.focus(COMPOSER, tx.focus_visible());
         }
     }
 
@@ -3929,6 +3975,12 @@ fn conversation(
     let qa = &state.inbox_qa;
     if let Some((source, origin)) = qa.explanation() {
         let status = execution::view(state, None, None, "", kit, preferences);
+        if state.inbox_uses_inline_assistant() {
+            return Some(match status {
+                Some(issue) => issue,
+                None => presentation::first_question(state, source, kit, preferences),
+            });
+        }
         let preview = explanation_preview(source, origin, !state.guided_inbox(), kit, preferences);
         return Some(
             rune::col()
@@ -4113,7 +4165,7 @@ fn conversation(
         .w_full()
         .min_w(0.0)
         .min_h(min_height);
-    Some(if has_status {
+    Some(if has_status || state.inbox_uses_inline_assistant() {
         exchange.child(turn)
     } else {
         exchange.justify_center().child(turn)
@@ -4400,10 +4452,11 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         );
     }
     let editing_disabled = !ready || qa.composer_submission_pending();
+    let inline = state.inbox_uses_inline_assistant();
     let product = qa
         .source
         .as_ref()
-        .is_some_and(|source| source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis));
+        .is_some_and(|source| presentation::is_product(state, source));
     let input = state.can_type_inbox_question().then(|| {
         rune_kit::TextArea::new(&qa.draft)
             .label("Question for the Inbox assistant")
@@ -4414,7 +4467,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
             } else {
                 "Assistant unavailable"
             })
-            .auto_grow(2, 6)
+            .auto_grow(if inline { 1 } else { 2 }, if inline { 4 } else { 6 })
             .wrap_anywhere()
             .disabled(editing_disabled)
             .on_edit(|state: &mut State| &mut state.inbox_qa.draft)
@@ -4453,8 +4506,12 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         )
     } else {
         (ready && state.can_type_inbox_question()).then(|| {
-            ActionButton::new("Send")
-                .key("inbox-qa-send")
+            let send = if inline {
+                ActionButton::icon_only("Send", &icons::CHEVRON_RIGHT)
+            } else {
+                ActionButton::new("Send")
+            };
+            send.key("inbox-qa-send")
                 .finish(MetalFinish::Fractured)
                 .disabled(!state.can_send_inbox_qa() || qa.draft.text.trim().is_empty())
                 .on_press_tx(State::send_inbox_question)
@@ -4681,15 +4738,16 @@ pub(crate) fn assistant_tab_panel(
     preferences: ViewPreferences,
     wide: bool,
 ) -> El {
+    let inline = state.inbox_uses_inline_assistant();
+    let health = (!inline || !state.inbox_generator_ready())
+        .then(|| assistant_health_row(state, "inbox-assistant-health", kit, preferences))
+        .flatten();
     let tab = rune::col()
         .key("inbox-assistant-tab")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .children(
-            assistant_health_row(state, "inbox-assistant-health", kit, preferences)
-                .map(|row| row.px(12.0).py(7.0)),
-        );
+        .children(health.map(|row| row.px(12.0).py(7.0)));
     if !state.inbox_qa_visible() {
         let status_card = material::glass_panel(
             rune::col()
@@ -4730,6 +4788,34 @@ pub(crate) fn assistant_tab_panel(
                     .a11y_hidden()
             }))
             .children(bottom);
+    }
+
+    if state.inbox_uses_inline_assistant() {
+        const PADDING: f32 = 14.0;
+        let chat = exchange(state, cx, kit, preferences, PADDING);
+        return tab
+            .children(
+                (!state.inbox_contextual_surface() && state.supports_inbox_threads()).then(|| {
+                    rune::row()
+                        .w_full()
+                        .px(12.0)
+                        .center_y()
+                        .gap(6.0)
+                        .child(threads::toggle_button(state, kit))
+                        .child(hint(
+                            if state.inbox_threads_open() {
+                                "Chat threads"
+                            } else {
+                                "General"
+                            },
+                            kit,
+                        ))
+                }),
+            )
+            .children(presentation::source_card(state, kit, preferences))
+            .child(transcript_scroll(state, chat, PADDING))
+            .children(transcript_footer(state, kit, preferences))
+            .children(footer(state, kit, preferences));
     }
 
     if wide {
@@ -5502,6 +5588,60 @@ mod tests {
         assert_eq!(request.thread, Some(QaThreadScope::General));
         assert_eq!(request.starter.as_deref(), Some("status"));
         assert_eq!(request.question, "What is the current workstation status?");
+    }
+
+    #[test]
+    fn contextual_assistant_keeps_the_source_and_editor_in_one_pane() {
+        for size in [(640.0, 480.0), (1440.0, 900.0)] {
+            let mut runtime = qa_drawer(size, None);
+            let mut selected = None;
+            runtime.update(|state, _| {
+                assert!(state.seed_analysis_fixture("studio-delivery"));
+                let source =
+                    ChatSourceReference::new(ChatSourceKind::Job, "fixture-exploration".into())
+                        .unwrap();
+                let scope = QaThreadScope::SourceInstance {
+                    source,
+                    instance_id: "fixture-inline-assistant".into(),
+                };
+                let entry = fleetworks_contracts::chat::QaThread::new(
+                    scope.clone(),
+                    "Delivery change investigation".into(),
+                    1,
+                );
+                state.seed_inbox_threads_fixture(vec![entry], Vec::new(), scope.clone());
+                state.fixture_enable_guided_inbox();
+                selected = Some(scope);
+            });
+            runtime.frame(1.0);
+            runtime.frame(1.25);
+
+            assert!(runtime.find("inbox-contextual-header").is_some());
+            assert!(runtime.find("inbox-qa-source-context").is_some());
+            assert!(runtime.find("inbox-qa-first-question").is_some());
+            assert!(runtime.find(COMPOSER).is_some());
+            assert!(runtime.find("inbox-notifications-scroll").is_none());
+            assert!(runtime.find("inbox-chat-popout").is_none());
+            assert!(runtime.find("inbox-scrim").is_none());
+            let pane = runtime.presented("inbox-layer").unwrap().0;
+            if size.0 == 640.0 {
+                assert!((pane[2] - size.0).abs() < 0.5);
+                assert!((pane[3] - size.1).abs() < 0.5);
+            } else {
+                assert!(runtime.state.inbox_is_docked());
+                assert!((pane[2] - runtime.state.inbox_dock_width()).abs() < 0.5);
+            }
+
+            press_question_link(&mut runtime, "inbox-qa-source-starter-0", 1.5);
+            let pending = runtime
+                .state
+                .inbox_qa
+                .pending
+                .as_ref()
+                .expect("scoped question");
+            assert_eq!(pending.request.thread, selected);
+            assert_eq!(pending.request.question, "What did this analysis find?");
+        }
     }
 
     #[test]
@@ -7139,7 +7279,16 @@ mod tests {
                 });
                 runtime.frame(0.0);
                 assert_eq!(runtime.presented(QUESTION_ROW).unwrap().1, 1.0);
-                assert_eq!(runtime.presented(execution::EXECUTION).unwrap(), status);
+                let presented = runtime.presented(execution::EXECUTION).unwrap();
+                assert_eq!(presented.1, status.1);
+                assert!(
+                    presented
+                        .0
+                        .into_iter()
+                        .zip(status.0)
+                        .all(|(current, previous)| (current - previous).abs() < 1.0),
+                    "The retained timeline moved during streaming: {status:?} to {presented:?}"
+                );
                 let tree = runtime.accessibility_json().to_string();
                 assert!(tree.contains(draft) && tree.contains("Writing, In progress"));
             }

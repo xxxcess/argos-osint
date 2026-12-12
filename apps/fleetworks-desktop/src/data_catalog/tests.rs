@@ -55,7 +55,7 @@ fn focused(runtime: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
-fn filter_matches_only_dataset_names_and_keeps_inline_ingest_at_both_widths() {
+fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths() {
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
         let mut runtime = runtime(size);
         assert!(runtime.find(ACTOR_CATALOG_TRIGGER).is_some());
@@ -66,6 +66,11 @@ fn filter_matches_only_dataset_names_and_keeps_inline_ingest_at_both_widths() {
         assert!(runtime.find(ACTOR_SEARCH_INPUT).is_none());
         let [filter_x, filter_y, filter_w, filter_h] = runtime.presented(FILTER).unwrap().0;
         let [ingest_x, ingest_y, ingest_w, ingest_h] = runtime.presented(INGEST).unwrap().0;
+        let [left, _, width, _] = runtime.presented("data-catalog-toolbar").unwrap().0;
+        assert!(
+            (left + width - ingest_x - ingest_w).abs() < 1.0,
+            "Ingest aligns to the right edge at {size:?}"
+        );
         assert!(ingest_w > ingest_h, "Ingest CSV is a labelled button");
         assert!(ingest_x >= filter_x + filter_w - 0.5);
         assert!(((filter_y + filter_h / 2.0) - (ingest_y + ingest_h / 2.0)).abs() < 1.0);

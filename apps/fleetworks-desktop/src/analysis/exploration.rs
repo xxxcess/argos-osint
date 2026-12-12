@@ -8,6 +8,7 @@ use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::Finding;
+use fleetworks_contracts::analysis::FindingData;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
@@ -125,6 +126,28 @@ enum Operation {
     Cancel,
 }
 
+/// Presentation state for one saved run. Switching runs resets all filters and selections.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StudioView {
+    pub(crate) focus: bool,
+    pub(crate) table: bool,
+    pub(crate) selected_mark: Option<usize>,
+    pub(crate) filter: Option<usize>,
+    pub(crate) show_evidence: bool,
+    pub(crate) show_menu: bool,
+    pub(crate) show_findings: bool,
+    pub(crate) show_filters: bool,
+}
+
+impl StudioView {
+    fn reset_finding(&mut self) {
+        self.selected_mark = None;
+        self.filter = None;
+        self.show_evidence = false;
+        self.show_filters = false;
+    }
+}
+
 pub(crate) struct Exploration {
     pub(crate) scope: AnalysisScope,
     pub(crate) source_title: String,
@@ -132,6 +155,7 @@ pub(crate) struct Exploration {
     pub(crate) snapshot: Option<Box<AnalysisExploration>>,
     pub(crate) review_phase: Option<Phase>,
     pub(crate) review_step: usize,
+    pub(crate) studio: StudioView,
     pub(crate) entry_offset: (f32, f32),
     /// Remaining admissions for an explicitly started automatic exploration.
     pub(crate) automatic_remaining: u8,
@@ -160,6 +184,7 @@ impl Exploration {
             snapshot: None,
             review_phase: None,
             review_step: 0,
+            studio: StudioView::default(),
             entry_offset: (0.0, 0.0),
             automatic_remaining: 0,
             details: false,
@@ -214,9 +239,19 @@ impl Exploration {
         {
             self.review_phase = None;
             self.review_step = 0;
+            self.studio = StudioView::default();
             self.entry_offset = (0.0, 0.0);
             self.details = false;
             self.evidence_path = false;
+        } else if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|prior| prior.run.findings != snapshot.run.findings)
+        {
+            // A refreshed run may replace the finding list before verification. Row indices
+            // from the previous snapshot cannot identify evidence in the replacement.
+            self.review_step = 0;
+            self.studio.reset_finding();
         }
         self.snapshot = Some(snapshot);
         true
@@ -440,6 +475,7 @@ impl State {
         };
         exploration.review_phase = None;
         exploration.review_step = 0;
+        exploration.studio.reset_finding();
         exploration.entry_offset = (0.0, 0.0);
         if let Some(snapshot) = &exploration.snapshot {
             let key = Phase::current(&snapshot.run).key();
@@ -448,6 +484,80 @@ impl State {
         }
         if refresh {
             self.read_analysis_exploration();
+        }
+    }
+
+    pub(crate) fn select_studio_finding(&mut self, phase: Phase, step: usize) {
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        let Some(snapshot) = &exploration.snapshot else {
+            return;
+        };
+        let previous = exploration.review_step;
+        if !exploration.open || step >= stage_findings(snapshot, phase).len() {
+            return;
+        }
+        exploration.review_phase = Some(phase);
+        exploration.review_step = step;
+        exploration.studio.reset_finding();
+        exploration.studio.show_findings = false;
+        exploration.entry_offset = (0.0, if step >= previous { 14.0 } else { -14.0 });
+    }
+
+    pub(crate) fn select_studio_mark(
+        &mut self,
+        finding: usize,
+        mark: usize,
+        inspect_separately: bool,
+        tx: &mut Tx,
+    ) {
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        let Some(snapshot) = &exploration.snapshot else {
+            return;
+        };
+        let phase = exploration
+            .review_phase
+            .unwrap_or_else(|| Phase::current(&snapshot.run));
+        let findings = stage_findings(snapshot, phase);
+        let Some((current, selected)) = findings.get(exploration.review_step) else {
+            return;
+        };
+        if !exploration.open || *current != finding {
+            return;
+        }
+        let valid_mark = selected
+            .chart
+            .as_ref()
+            .is_some_and(|chart| mark < chart.marks.len())
+            || matches!(&selected.data, Some(FindingData::Graph { edges, .. }) if mark < edges.len())
+            || matches!(&selected.data, Some(FindingData::Table { rows, .. }) if mark < rows.len());
+        if !valid_mark {
+            return;
+        }
+        exploration.studio.selected_mark = Some(mark);
+        if inspect_separately {
+            exploration.studio.show_evidence = true;
+            tx.focus("analysis-studio-evidence-back", tx.focus_visible());
+            tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+        }
+    }
+
+    pub(crate) fn open_studio_source_examples(
+        &mut self,
+        finding: usize,
+        mark: Option<usize>,
+        tx: &mut Tx,
+    ) {
+        self.open_analysis_exploration_product(tx);
+        if self.analysis.product_modal.is_some() {
+            if let Some(mark) = mark {
+                self.select_analysis_product_mark(finding, mark, tx);
+            } else {
+                self.select_analysis_product_evidence(finding, tx);
+            }
         }
     }
 
@@ -466,6 +576,7 @@ impl State {
         exploration.review_phase = Some(phase);
         if previous != phase {
             exploration.review_step = 0;
+            exploration.studio.reset_finding();
             let direction = if phase > previous { 1.0 } else { -1.0 };
             exploration.entry_offset = (18.0 * direction, 0.0);
         }
@@ -803,6 +914,7 @@ impl Exploration {
             return;
         }
         self.review_phase = Some(phase);
+        self.studio.reset_finding();
         let step = bookmark.finding_id.as_ref().and_then(|id| {
             stage_findings(snapshot, phase)
                 .iter()

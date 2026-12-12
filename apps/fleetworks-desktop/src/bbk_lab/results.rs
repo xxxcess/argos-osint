@@ -1,0 +1,207 @@
+//! Compare policies on the same mode, with explicit denominators.
+
+use fleetworks_contracts::bbk::GameMode;
+use rune::El;
+use rune_kit::Kit;
+
+use super::fact;
+use super::index;
+use super::panel;
+use super::report::Totals;
+use super::row;
+use super::Lab;
+use super::OBJECTIVES;
+use crate::accessibility::ViewPreferences;
+use crate::theme::StatusTone;
+use crate::views::heading;
+use crate::views::line;
+use crate::views::quiet;
+
+struct Measure {
+    name: &'static str,
+    values: [f64; 2],
+    percentage: bool,
+}
+
+fn primary(mode: GameMode, t: &Totals, measured: bool) -> Option<Measure> {
+    if t.finished() == 0 {
+        return None;
+    }
+    let (name, counts, denominator, percentage) = match mode {
+        GameMode::Classic => (
+            "Wins per completed game",
+            t.wins.map(u64::from),
+            u64::from(t.finished()),
+            true,
+        ),
+        GameMode::Discovery if !measured => (
+            "Unique cells per game",
+            t.scores,
+            u64::from(t.finished()),
+            false,
+        ),
+        GameMode::Discovery => (
+            "Traversable cells revealed",
+            t.scores,
+            t.opportunities,
+            true,
+        ),
+        GameMode::Control if measured => ("Scoring rounds held", t.scores, t.opportunities, true),
+        GameMode::Control => return None,
+    };
+    (denominator > 0).then(|| Measure {
+        name,
+        percentage,
+        values: counts
+            .map(|n| n as f64 * if percentage { 100.0 } else { 1.0 } / denominator as f64),
+    })
+}
+
+fn bars(candidate: &str, values: [f64; 2], unit: &str, kit: &Kit) -> El {
+    let scale = if unit == "%" {
+        100.0
+    } else {
+        values[0].max(values[1]).max(0.001)
+    };
+    let mut chart = rune::col().w_full().gap(6.0);
+    for ((label, tone), value) in [(candidate, StatusTone::Cyan), ("Planner", StatusTone::Warn)]
+        .into_iter()
+        .zip(values)
+    {
+        let fraction = (value / scale).clamp(0.0, 1.0) as f32;
+        let mut bar = rune::row().h(7.0).w_full().radius(4.0).fill(kit.c.layer_02);
+        if fraction > 0.0 {
+            bar = bar.child(
+                rune::row()
+                    .grow(fraction)
+                    .h(7.0)
+                    .radius(4.0)
+                    .fill(tone.fg()),
+            );
+        }
+        if fraction < 1.0 {
+            bar = bar.child(rune::row().grow(1.0 - fraction));
+        }
+        let display = if unit == " ms" {
+            format!("{value:.3} ms")
+        } else {
+            format!("{value:.1}{unit}")
+        };
+        chart = chart
+            .child(
+                row()
+                    .child(line(label, kit).color(tone.fg()))
+                    .child(rune::spacer())
+                    .child(heading(display, kit)),
+            )
+            .child(bar.a11y_hidden());
+    }
+    chart
+}
+
+pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPreferences) -> El {
+    let Some(report) = &lab.report else {
+        let status = if lab.request.is_some() {
+            "Checking mirrored starts and timing data…"
+        } else {
+            "Import a benchmark-neural report against the planner. Laboratory has the command for a new run."
+        };
+        return panel(rune::col().child(line(status, kit)), preferences);
+    };
+    let t = &report.totals[index(lab.mode)];
+    let mut body = rune::col().w_full().gap(12.0);
+    if fixture {
+        body = body.child(
+            heading("Synthetic fixture · Example results", kit).color(StatusTone::Warn.fg()),
+        );
+    }
+    if t.pairs == 0 {
+        let available = OBJECTIVES
+            .iter()
+            .filter(|&&mode| report.totals[index(mode)].pairs > 0)
+            .map(|mode| mode.label())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return body.child(line(
+            format!(
+                "No {} games. Choose {available} or import another report.",
+                lab.mode.label()
+            ),
+            kit,
+        ));
+    }
+    let title = format!(
+        "{} · {} mirrored pairs · {} completed · {} incomplete",
+        lab.mode.label(),
+        t.pairs,
+        t.finished(),
+        t.truncated
+    );
+    let mut comparison = rune::col().child(heading(title, kit));
+    if let Some(metric) = primary(lab.mode, t, report.evaluation.is_some()) {
+        let delta = metric.values[0] - metric.values[1];
+        let (unit, difference) = if metric.percentage {
+            ("%", "percentage points")
+        } else {
+            (" cells", "cells")
+        };
+        comparison = comparison
+            .child(line(metric.name, kit))
+            .child(bars(&report.candidate, metric.values, unit, kit))
+            .child(quiet(
+                format!("Candidate {delta:+.1} {difference} vs planner · Completed games only"),
+                kit,
+            ));
+    } else {
+        comparison = comparison.child(line(
+            "No scored rounds available for comparison. Review the match counts below.",
+            kit,
+        ));
+    }
+    comparison = comparison
+        .child(fact(
+            "Outcomes",
+            format!(
+                "{} candidate wins · {} planner wins · {} draws",
+                t.wins[0], t.wins[1], t.draws
+            ),
+            kit,
+        ))
+        .child(fact(
+            "All attempts",
+            format!("{} decisions · {} turns", t.decisions, t.turns),
+            kit,
+        ));
+    body = body.child(panel(comparison, preferences));
+    let inference = &report.inference;
+    let mut cost = rune::col().child(heading("Decision time · Lower is faster", kit));
+    if let Some(e) = &report.evaluation {
+        if let Some(timing) = e.modes.iter().find(|timing| timing.mode == lab.mode) {
+            let [candidate, planner] = timing.decisions;
+            if candidate != 0 && planner != 0 {
+                cost = cost.child(line(format!("{} CPU p95 · {candidate} candidate and {planner} planner decisions", lab.mode.label()), kit))
+                    .child(bars(&report.candidate, timing.p95_decision_us.map(|us| us as f64 / 1000.0), " ms", kit))
+                    .child(quiet("Both clocks include candidate generation. The neural clock includes worker transport.", kit));
+            } else {
+                cost = cost.child(quiet(
+                    "Insufficient decisions for a timing comparison.",
+                    kit,
+                ));
+            }
+        }
+        cost = cost
+            .child(fact("Shared limits", format!("{} actions per unit turn · {} turns per game", e.max_actions_per_unit_turn, e.max_unit_turns), kit))
+            .child(quiet("Strict evaluation · No fallback or rejected choices in a successful run. Either failure stops the benchmark.", kit));
+    } else {
+        cost = cost.child(quiet("Earlier report · Planner latency, budgets, fallback and rejection counts unavailable. Run the current trainer for paired timings and objective percentages.", kit));
+    }
+    let roster = if report.squads {
+        "Squad schedule"
+    } else {
+        "Mixed rosters"
+    };
+    body.child(panel(cost, preferences))
+        .child(quiet(format!("Worker round trip across all modes · {} decisions · p50 {} µs · p95 {} µs", inference.decisions, inference.p50_round_trip_us, inference.p95_round_trip_us), kit))
+        .child(quiet(format!("V4 · Planner v{} · Seed {} · {roster} · {}", report.planner, report.seed, report.provenance), kit))
+        .child(quiet("Local report · Identity unverified. Results describe this sample only. Transfer to dataset analysis is untested. Deployment unchanged.", kit))
+}

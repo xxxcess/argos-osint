@@ -117,7 +117,10 @@ pub(super) async fn run(client: &Client, directory: &Path) -> Vec<AnalysisRun> {
                     .findings
                     .iter()
                     .filter_map(|finding| finding.chart.as_ref())
-                    .flat_map(|chart| &chart.marks)
+                    .find(|chart| chart.x_label.as_deref() == Some("region"))
+                    .expect("region comparison")
+                    .marks
+                    .iter()
                     .find(|mark| mark.label == "North" && mark.comparison.is_some())
                     .expect("North comparison across two weeks");
                 assert_eq!(
@@ -148,6 +151,13 @@ pub(super) async fn run(client: &Client, directory: &Path) -> Vec<AnalysisRun> {
                     .iter()
                     .find(|finding| finding.title == "Change in mean delivery_minutes within North")
                     .expect("carrier breakdown of the North change");
+                assert_eq!(
+                    carriers
+                        .chart
+                        .as_ref()
+                        .and_then(|chart| chart.x_label.as_deref()),
+                    Some("carrier")
+                );
                 let Some(FindingData::Table { rows, .. }) = &carriers.data else {
                     panic!("expected typed carrier contributions");
                 };

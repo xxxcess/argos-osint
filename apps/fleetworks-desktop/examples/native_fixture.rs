@@ -77,6 +77,9 @@ mod native {
     use fleetworks_desktop::backend::ToolCredentialMetadata;
     use fleetworks_desktop::backend::ToolDefinition;
     use fleetworks_desktop::brain::ActorDossier;
+    use fleetworks_desktop::brain::Association;
+    use fleetworks_desktop::brain::AssociationLabel;
+    use fleetworks_desktop::brain::ProfileField;
     use fleetworks_desktop::configuration::ConfigurationSaved;
     use fleetworks_desktop::connection::ConnectionStatus;
     use fleetworks_desktop::local_backend::BinaryDiscoveryStatus;
@@ -427,37 +430,122 @@ mod native {
         let mut index = IndexStatus::unknown("2026-01-01T00:00:00Z".into());
         index.state = IndexState::Ready;
         index.generation = Some("synthetic-generation-1".into());
-        let hit = ActorSearchHit::new(
-            "synthetic-actor-1".into(),
-            "Harbor Union".into(),
-            1,
-            "synthetic-generation-1".into(),
-        );
-        state.brain.results = Load::Ready(ActorSearchResponse::new(vec![hit], index));
+        let rows = [
+            ("synthetic-actor-1", "Cooperative", "Canada"),
+            ("synthetic-actor-11", "Association", "Ireland"),
+            ("synthetic-actor-2", "Public body", "Canada"),
+        ]
+        .map(|(id, kind, country)| {
+            let name = if id == "synthetic-actor-2" {
+                "Harbor Planning Council"
+            } else {
+                "Harbor Union"
+            };
+            let mut hit =
+                ActorSearchHit::new(id.into(), name.into(), 1, "synthetic-generation-1".into());
+            hit.actor_type = Some(kind.into());
+            hit.countries = vec![country.into()];
+            hit
+        });
+        state.brain.results = Load::Ready(ActorSearchResponse::new(rows.to_vec(), index));
     }
 
     fn brain_dossier(state: &mut State) {
         brain_ready(state);
+        state.brain.selected_actor = Some("synthetic-actor-1".into());
         populate_dossier(state);
     }
 
+    fn synthetic_link(
+        id: &str,
+        label: &str,
+        relationship: &str,
+        date: Option<&str>,
+    ) -> Association {
+        Association {
+            node: AssociationLabel {
+                id: id.into(),
+                label: label.into(),
+                revision: "fixture-v1".into(),
+            },
+            relationship: AssociationLabel {
+                id: format!("link-{id}"),
+                label: relationship.into(),
+                revision: String::new(),
+            },
+            recorded_at: date.map(str::to_owned),
+        }
+    }
+
     fn populate_dossier(state: &mut State) {
-        state.brain.selected_actor = Some("synthetic-actor-1".into());
-        state.brain.showing_detail = true;
-        state.brain.dossier = Load::Ready(ActorDossier {
-            id: "synthetic-actor-1".into(),
-            display_name: "Harbor Union".into(),
-            subtype: "Synthetic organization".into(),
+        let Some(id) = state.brain.selected_actor.clone() else {
+            return;
+        };
+        let linked = id == "synthetic-actor-1";
+        let second = id == "synthetic-actor-11";
+        let mut dossier = ActorDossier {
+            display_name: if linked || second {
+                "Harbor Union".into()
+            } else {
+                "Synthetic catalog actor".into()
+            },
+            subtype: if linked {
+                "Cooperative".into()
+            } else if second {
+                "Association".into()
+            } else {
+                "Public body".into()
+            },
             identity_state: "active".into(),
+            catalog_source_id: Some("synthetic-catalog".into()),
             description: Some("A synthetic actor used only for native verification.".into()),
-            aliases: vec!["Harbor".into()],
+            aliases: Vec::new(),
             metadata: Vec::new(),
             claims: Vec::new(),
             briefs: Vec::new(),
             inferences: Vec::new(),
-            gaps: vec!["No additional records in this bounded synthetic fixture.".into()],
+            gaps: Vec::new(),
             truncated: false,
-        });
+            id,
+        };
+        if linked {
+            dossier.aliases.push("Harbor Cooperative".into());
+            dossier.metadata = [
+                ("country_of_origin", "Canada"),
+                ("countries_operated_in", "Canada · Ireland"),
+            ]
+            .map(|(key, value)| ProfileField {
+                key: key.into(),
+                value: Some(value.into()),
+            })
+            .to_vec();
+            dossier.claims = vec![
+                synthetic_link(
+                    "claim-1",
+                    "Quay lease",
+                    "concerns",
+                    Some("2026-10-10T10:00:00Z"),
+                ),
+                synthetic_link(
+                    "claim-2",
+                    "Storage permit",
+                    "concerns",
+                    Some("2026-11-05T13:00:00Z"),
+                ),
+            ];
+            dossier.briefs = vec![
+                synthetic_link("brief-1", "December brief", "mentioned_in", None),
+                synthetic_link("brief-2", "Port review", "mentioned_in", None),
+            ];
+            dossier.inferences = vec![synthetic_link(
+                "inference-1",
+                "Capacity increase",
+                "concerns",
+                None,
+            )];
+        }
+        state.brain.showing_detail = true;
+        state.brain.dossier = Load::Ready(dossier);
     }
 
     fn reply(state: &mut State, intent: &Intent) {
@@ -1318,6 +1406,15 @@ mod native {
                 ("analysis-studio-suppliers", |state| {
                     analysis_scene(state, "studio-suppliers")
                 }),
+                ("analysis-studio-explore", |state| {
+                    analysis_scene(state, "studio-explore")
+                }),
+                ("analysis-studio-focus", |state| {
+                    analysis_scene(state, "studio-focus")
+                }),
+                ("analysis-studio-compact-evidence", |state| {
+                    analysis_scene(state, "studio-compact-evidence")
+                }),
                 ("analysis-studio-assistant", analysis_studio_assistant),
                 ("analysis-studio-churn", |state| {
                     analysis_scene(state, "studio-churn")
@@ -1419,6 +1516,11 @@ mod native {
                 ("bbk-v4-noon", bbk_scenes::simulation_noon),
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
+                ("bbk-studio-why", bbk_scenes::studio_why),
+                ("bbk-studio-alternative", bbk_scenes::studio_alternative),
+                ("bbk-studio-unavailable", bbk_scenes::studio_unavailable),
+                ("bbk-studio-laboratory", bbk_scenes::studio_laboratory),
+                ("bbk-studio-results", bbk_scenes::studio_results),
                 (
                     "bbk-v4-player-timeline",
                     bbk_scenes::simulation_player_timeline,
@@ -1882,6 +1984,14 @@ mod native {
                 }),
                 ("brain-search-ready", brain_ready),
                 ("brain-dossier", brain_dossier),
+                ("brain-connections", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Associations;
+                }),
+                ("brain-timeline", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Timeline;
+                }),
                 ("brain-search-indexing", |state| {
                     brain_ready(state);
                     if let Load::Ready(response) = &mut state.brain.results {

@@ -186,16 +186,13 @@ impl Page {
     }
 }
 
-/// Primary destinations in navigation order: [`Page::ALL`], then Apps when the backend serves them.
-pub(crate) fn destinations(state: &State) -> Vec<Page> {
-    let mut pages: Vec<Page> = Page::ALL
+/// Keep navigation stable across backends. Apps explains its requirements
+/// when this workstation cannot use the Embedded catalog.
+fn destinations() -> impl Iterator<Item = Page> {
+    Page::ALL
         .into_iter()
         .filter(|page| *page != Page::Seed)
-        .collect();
-    if state.apps_supported() {
-        pages.push(Page::Apps);
-    }
-    pages
+        .chain([Page::Apps])
 }
 
 /// Active progressive disclosure stage on `Actor Maintenance`.
@@ -212,6 +209,9 @@ pub enum DossierFacet {
     #[default]
     Overview,
     Associations,
+    Timeline,
+    Compare,
+    Brief,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1564,7 +1564,7 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.connected() {
         if let Some(page) = Page::ALL
             .into_iter()
-            .chain(state.apps_supported().then_some(Page::Apps))
+            .chain([Page::Apps])
             .find(|page| page.shortcut().is_some_and(|digit| event.is_command(digit)))
         {
             state.navigate_destination(page, tx);
@@ -1614,8 +1614,7 @@ pub(crate) fn surface_transition(reduced_motion: bool, mut transition: Transitio
 }
 
 pub(crate) fn workspace_header_bottom(cx: &Cx<State>) -> f32 {
-    cx.layout_with("route-tabs-bar", |rect| rect[1] + rect[3])
-        .or_else(|| cx.layout_with("toolbar", |rect| rect[1] + rect[3]))
+    cx.layout_with("toolbar", |rect| rect[1] + rect[3])
         .unwrap_or(TOOLBAR_HEIGHT)
 }
 
@@ -1639,14 +1638,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let main_width = cx.layout_size("main-area").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let connected_routes = state.connected() && !gateway_page;
-    // Leave room for the tabs, three metric icons and Inbox badge.
-    let route_status_density = main_width
-        .filter(|width| {
-            *width >= 600.0 && shell_width.is_some_and(|width| width >= 860.0) && connected_routes
-        })
-        .map(TelemetryDensity::for_route_width);
-    let show_compact_rail = compact_shell
-        || (connected_routes && !state.sidebar.is_open() && route_status_density.is_none());
+    let show_compact_rail = compact_shell || (connected_routes && !state.sidebar.is_open());
     let mut selected_rail_kit = kit.clone();
     selected_rail_kit.c.pressed = theme::hex(theme::MOLTEN_SELECTION);
     selected_rail_kit.c.text_base = theme::hex(theme::MOLTEN_ACCENT);
@@ -1676,13 +1668,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                     .py(10.0)
                     .gap(8.0)
                     .center_y()
-                    .child(workstation_home(state, 34.0, &kit))
+                    .child(workstation_home(state, 34.0, true, &kit))
                     .child(rune::spacer())
                     .child(ui_components::status_dot(connection_tone, preferences)),
             );
 
         if state.connected() {
-            for page in destinations(state) {
+            for page in destinations() {
                 let selected = !gateway_page && state.page == page;
                 let mut row_builder = SidebarRow::new(page.title())
                     .icon(page.icon())
@@ -1697,6 +1689,15 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 sidebar = sidebar.child(
                     row_builder
                         .build(row_kit(selected))
+                        .on_key(move |state: &mut State, event, tx| {
+                            if event.key != Key::Enter || event.mods != rune::Mods::default() {
+                                return false;
+                            }
+                            if !tx.key_repeat() {
+                                state.navigate_destination(page, tx);
+                            }
+                            true
+                        })
                         .shortcut_hint(page.shortcut_hint())
                         .key(format!("nav-{}", page.key())),
                 );
@@ -1722,10 +1723,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .build(&kit)
     });
 
-    let inbox_docked = state.inbox.is_docked() && !state.has_active_confirmation();
+    let inbox_docked = state.inbox_is_docked() && !state.has_active_confirmation();
     let workspace_room = main_width.map(|width| {
         if inbox_docked {
-            width - crate::inbox::DRAWER_WIDTH
+            width - state.inbox_dock_width()
         } else {
             width
         }
@@ -1767,9 +1768,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         preferences,
         assistant_placement,
         inbox_limits_assistant,
-        route_status_density.is_none(),
+        TelemetryDensity::for_toolbar_width(shell_width.unwrap_or(640.0)),
     );
-    let mut route_tabs_band: Option<El> = None;
     if connected_routes {
         let shows_resource_scope = !matches!(
             state.page,
@@ -1802,59 +1802,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .font(kit.ty.small_medium)
                 .color(kit.c.text_accent)
         };
-        if let Some(density) = route_status_density {
-            // The navigation band spans the workspace and docks. Keep route-specific scope
-            // inside the page so either rail can resize without moving the destination buttons.
-            route_tabs_band = Some(
-                rune::row()
-                    .key("route-tabs-bar")
-                    .w_full()
-                    .h(48.0)
-                    .pl(20.0)
-                    .pr(12.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(floating_route_tabs(state, &kit, preferences))
-                    .child(activity_slot())
-                    .child(rune::spacer())
-                    .child(workstation_status_controls(
-                        state,
-                        &kit,
-                        preferences,
-                        density,
-                    )),
-            );
-            if shows_resource_scope {
-                content = content.child(
-                    rune::row()
-                        .w_full()
-                        .transition(Transition::none())
-                        .px(20.0)
-                        .pt(2.0)
-                        .pb(6.0)
-                        .center_y()
-                        .child(scope()),
-                );
-            }
-        } else if shows_resource_scope {
-            let scope_bar = rune::row()
-                .w_full()
-                .transition(Transition::none())
-                .px(20.0)
-                .py(10.0)
-                .gap(10.0)
-                .center_y()
-                .child(scope())
-                .child(rune::spacer())
-                .child(activity_slot())
-                .child(ui_components::status_pill(
-                    "Online",
-                    None,
-                    connection_tone,
-                    &kit,
-                ));
+        if shows_resource_scope {
             content = content.child(
-                material::glass(scope_bar, GlassSurface::Chrome, preferences).backdrop_blur(0.0),
+                rune::row()
+                    .w_full()
+                    .transition(Transition::none())
+                    .px(20.0)
+                    .py(6.0)
+                    .center_y()
+                    .child(scope())
+                    .child(rune::spacer())
+                    .child(activity_slot()),
             );
         }
     }
@@ -1961,16 +1919,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if inbox_docked {
         workspace_body = workspace_body.child(crate::inbox::dock(state, cx, &kit, preferences));
     }
-    let mut workspace_shell = rune::col()
+    let workspace_shell = rune::col()
         .key("workspace-shell")
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        .min_h(0.0);
-    if let Some(top_band) = route_tabs_band {
-        workspace_shell = workspace_shell.child(top_band);
-    }
-    workspace_shell = workspace_shell.child(workspace_body);
+        .min_h(0.0)
+        .child(workspace_body);
     main = main.child(workspace_shell);
 
     if state.connected() && state.page == Page::Brain {
@@ -2076,7 +2031,7 @@ fn workstation_toolbar(
     preferences: ViewPreferences,
     assistant_placement: crate::assistant::Placement,
     inbox_limits_assistant: bool,
-    show_status_controls: bool,
+    density: TelemetryDensity,
 ) -> Toolbar {
     let show_assistant =
         state.assistant.enabled && state.connected() && !state.showing_gateway_setup_page();
@@ -2099,11 +2054,12 @@ fn workstation_toolbar(
         };
         trailing = trailing.child(material::glass_control(toggle.w(24.0), preferences));
     }
-    Toolbar::new().trailing(trailing.children(
-        show_status_controls.then(|| {
-            workstation_status_controls(state, kit, preferences, TelemetryDensity::Labeled)
-        }),
-    ))
+    Toolbar::new().trailing(trailing.child(workstation_status_controls(
+        state,
+        kit,
+        preferences,
+        density,
+    )))
 }
 
 #[derive(Clone, Copy)]
@@ -2114,11 +2070,10 @@ enum TelemetryDensity {
 }
 
 impl TelemetryDensity {
-    fn for_route_width(width: f32) -> Self {
-        // Account for the tab group and the widest Inbox badge.
-        if width >= 980.0 {
+    fn for_toolbar_width(width: f32) -> Self {
+        if width >= 540.0 {
             Self::Labeled
-        } else if width >= 812.0 {
+        } else if width >= 420.0 {
             Self::Values
         } else {
             Self::Icons
@@ -2216,76 +2171,7 @@ fn toolbar_telemetry(state: &State, kit: &rune_kit::Kit, density: TelemetryDensi
         }))
 }
 
-fn floating_route_tabs(state: &State, kit: &rune_kit::Kit, preferences: ViewPreferences) -> El {
-    let mut pill = rune::row()
-        .key("floating-route-tabs")
-        .role("navigation")
-        .label("Primary destinations")
-        .px(4.0)
-        .py(3.0)
-        .gap(2.0)
-        .center_y()
-        .radius(12.0);
-
-    for page in destinations(state) {
-        let label = page.title();
-        let active = state.page == page;
-        let tab = rune::row()
-            .key(format!("top-tab-{}", page.key()))
-            .focus_return(format!("nav-{}", page.key()))
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .focus_selected(active)
-            .focus_ring(2.0, 2.0, kit.c.border_focus)
-            .px(10.0)
-            .py(5.0)
-            .radius(8.0)
-            .center()
-            .fill(if active {
-                theme::hex(theme::MOLTEN_SELECTION)
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            .hover(if active {
-                theme::hex(theme::MOLTEN_SELECTION)
-            } else {
-                kit.c.layer_02
-            })
-            .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
-            .on_key(move |state: &mut State, event, tx| {
-                let activate =
-                    event.key == Key::Enter || matches!(&event.key, Key::Text(text) if text == " ");
-                if activate && event.mods == rune::Mods::default() {
-                    if !tx.key_repeat() {
-                        state.navigate_destination(page, tx);
-                    }
-                    return true;
-                }
-                false
-            })
-            .child(
-                rune::text(label)
-                    .font(kit.ty.small_medium)
-                    .color(if active {
-                        theme::hex(theme::MOLTEN_ACCENT)
-                    } else {
-                        kit.c.text_muted
-                    })
-                    .a11y_hidden(),
-            );
-        // Rune exposes selection only for item roles. Keep the destination a button.
-        pill = pill.child(if active {
-            tab.description("Current destination")
-        } else {
-            tab
-        });
-    }
-
-    material::glass(pill, GlassSurface::Control, preferences)
-}
-
-fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El {
+fn workstation_home(state: &State, mark_height: f32, labeled: bool, kit: &rune_kit::Kit) -> El {
     let selected = !state.showing_gateway_setup_page()
         && (!state.connected()
             || matches!(
@@ -2307,7 +2193,11 @@ fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El 
         .focusable(true)
         .focus_selected(selected)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
-        .size(mark_height + 8.0, mark_height + 8.0)
+        .size(
+            mark_height + if labeled { 68.0 } else { 8.0 },
+            mark_height + 8.0,
+        )
+        .gap(6.0)
         .center()
         .radius(999.0)
         .fill(if selected {
@@ -2317,6 +2207,12 @@ fn workstation_home(state: &State, mark_height: f32, kit: &rune_kit::Kit) -> El 
         })
         .hover(kit.c.pressed)
         .child(crate::startup::rail_mark(mark_height).a11y_hidden())
+        .children(labeled.then(|| {
+            rune::text("Status")
+                .font(kit.ty.body_medium)
+                .color(kit.c.text_base)
+                .a11y_hidden()
+        }))
         .on_press_tx(go_home)
         .on_key(move |state: &mut State, event, tx| {
             if event.key != Key::Enter || event.mods != rune::Mods::default() {
@@ -2364,7 +2260,7 @@ fn compact_icon_rail(
         .px(6.0)
         .gap(6.0)
         .items_center()
-        .child(workstation_home(state, 28.0, kit))
+        .child(workstation_home(state, 28.0, false, kit))
         .child(
             rune::col()
                 .py(4.0)
@@ -2372,13 +2268,12 @@ fn compact_icon_rail(
                 .child(ui_components::status_dot(connection_tone, preferences)),
         );
     if state.connected() {
-        for page in destinations(state) {
+        for page in destinations() {
             let active = !state.showing_gateway_setup_page() && state.page == page;
             let destination = nav_icon(page.icon(), page.title(), active)
                 .on_press_tx(move |state: &mut State, tx| state.navigate_destination(page, tx))
                 .shortcut_hint(page.shortcut_hint())
-                .key(format!("nav-{}", page.key()))
-                .focus_return(format!("top-tab-{}", page.key()));
+                .key(format!("nav-{}", page.key()));
             rail = rail.child(if active {
                 destination.description("Current destination")
             } else {

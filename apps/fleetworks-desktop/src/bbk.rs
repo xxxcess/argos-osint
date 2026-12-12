@@ -6,6 +6,9 @@
 //! [`PendingSpend`] first; only [`State::bbk_confirm_spend`] sends it. End Turn is not
 //! an AP spend and sends directly.
 
+#[path = "bbk_lab.rs"]
+pub(crate) mod lab;
+
 use std::future::Future;
 
 use fleetworks_contracts::bbk::ActionKind;
@@ -207,6 +210,13 @@ pub(crate) struct Timeline {
     /// Revision of the Auto pilot decision whose input and output row is expanded.
     pub(crate) expanded: Option<u64>,
     pub(crate) board_focused: bool,
+    /// Compare the selected policy route on its own pre-choice observation only.
+    pub(crate) decision_revision: Option<u64>,
+    pub(crate) preview_route: Option<usize>,
+    pub(crate) details_only: bool,
+    /// Turn numbers only. Bookmarks expire with this replay or perspective.
+    pub(crate) saved_turns: Vec<u32>,
+    pub(crate) jumping: bool,
     /// A recorded turn to restore when a new perspective finishes loading.
     restore_turn: Option<u32>,
 }
@@ -234,7 +244,24 @@ impl Timeline {
         }
     }
 
+    pub(crate) fn reset_preview(&mut self) {
+        self.decision_revision = None;
+        self.preview_route = None;
+        self.expanded = None;
+    }
+
+    pub(crate) fn select_turn(&mut self, index: usize) {
+        if index < self.turns.len() {
+            self.reset_preview();
+            self.selected = index;
+            self.event = None;
+            self.playing = false;
+            self.jumping = false;
+        }
+    }
+
     pub(crate) fn step(&mut self, delta: i32) {
+        self.reset_preview();
         if self.turns.is_empty() {
             return;
         }
@@ -255,6 +282,7 @@ impl Timeline {
         if count == 0 || turn.end.public_view || turn.end.environment.is_some() {
             return;
         }
+        self.reset_preview();
         self.event = Some(match (self.event, delta < 0) {
             (None, false) => 0,
             (None, true) => count - 1,
@@ -321,6 +349,7 @@ pub(crate) fn is_classic(view: &SessionView) -> bool {
 /// All Apps and BBK presentation state.
 #[derive(Default)]
 pub(crate) struct BbkState {
+    pub(crate) lab: lab::Lab,
     pub(crate) apps: Load<AppsStatus>,
     apps_request: Option<RequestTask>,
     pub(crate) apps_refresh_at: f64,
@@ -362,6 +391,10 @@ pub(crate) struct BbkState {
 }
 
 impl BbkState {
+    pub(crate) fn loading_history(&self) -> bool {
+        self.history_request.is_some()
+    }
+
     /// The displayed player or neutral observer.
     #[must_use]
     pub(crate) fn viewer(&self) -> Viewer {
@@ -1401,6 +1434,7 @@ impl State {
     // ---- Data → BBK ----------------------------------------------------------------------
 
     pub(crate) fn open_bbk_data(&mut self) {
+        self.bbk.lab = lab::Lab::default();
         self.bbk.data_open = true;
         self.bbk.timeline = None;
         self.bbk.sessions = Load::Loading;
@@ -1410,6 +1444,7 @@ impl State {
     }
 
     pub(crate) fn close_bbk_data(&mut self) {
+        self.bbk.lab = lab::Lab::default();
         self.bbk.data_open = false;
         self.bbk.timeline = None;
         self.bbk.sessions_request = None;
@@ -1490,13 +1525,17 @@ impl State {
             timeline.selected = 0;
             timeline.event = None;
             timeline.playing = false;
-            timeline.expanded = None;
+            timeline.reset_preview();
+            timeline.details_only = false;
+            timeline.jumping = false;
+            timeline.saved_turns.clear();
         }
         self.bbk_load_history(None);
     }
 
     /// Load recorded turns. Playback never computes, rolls or spends anything.
     pub(crate) fn bbk_load_history(&mut self, after_turn: Option<u32>) {
+        self.bbk.timeline_error = None;
         let Some(timeline) = self.bbk.timeline.as_ref() else {
             return;
         };
@@ -1528,10 +1567,11 @@ impl State {
                         if page.session == timeline.session
                             && page.perspective == viewer.team()
                             && page.public_view == viewer.public()
-                            && page
-                                .turns
-                                .iter()
-                                .all(|turn| turn.end.public_view == viewer.public()) =>
+                            && page.turns.iter().all(|turn| {
+                                turn.end.public_view == viewer.public()
+                                    && turn.end.perspective == viewer.team()
+                                    && turn.end.session == timeline.session
+                            }) =>
                     {
                         let first_page = after_turn.is_none();
                         if first_page {
@@ -2493,7 +2533,15 @@ impl State {
                     self.bbk_board_drag(cell);
                 }
             }
-            "autopilot-io-timeline" => {
+            "studio-laboratory" | "studio-results" => {
+                self.page = crate::app::Page::Brain;
+                self.bbk.data_open = true;
+                return lab::seed(self, scene.trim_start_matches("studio-"));
+            }
+            "autopilot-io-timeline"
+            | "studio-why"
+            | "studio-alternative"
+            | "studio-unavailable" => {
                 // Data → BBK: P1's Bomber turn with its recorded decision expanded. Turn 4
                 // predates decision records and says so.
                 use fleetworks_contracts::bbk::DecisionSource;
@@ -2587,7 +2635,39 @@ impl State {
                     expanded: Some(decision.revision),
                     ..Timeline::default()
                 });
-                self.reveal_control("bbk-decision-18-route-source");
+                if scene == "autopilot-io-timeline" {
+                    self.reveal_control("bbk-decision-18-route-source");
+                } else if let Some(timeline) = &mut self.bbk.timeline {
+                    timeline.expanded = None;
+                    let turn = &mut timeline.turns[1];
+                    let mut recorded = fixture_policy(false);
+                    recorded.turn = turn.turn;
+                    recorded.revision = 18;
+                    recorded.ran = 2;
+                    recorded.cut_short = true;
+                    if let Some(policy) = &mut recorded.policy {
+                        policy.ruleset = turn.end.ruleset_version;
+                        policy.routes[1].ap_cost = 5;
+                        policy.routes[1].enemy_damage = 0;
+                        if let Some(view) = &mut policy.observation {
+                            view.turn = turn.turn;
+                            view.revision = recorded.revision;
+                            timeline.turns[0].end = view.as_ref().clone();
+                        }
+                    }
+                    let turn = &mut timeline.turns[1];
+                    turn.end.units[1].cell = Cell::new(7, 10);
+                    turn.end.units[1].ap = 3;
+                    turn.autopilot = vec![recorded];
+                    match scene {
+                        "studio-unavailable" => turn.autopilot.clear(),
+                        "studio-alternative" => {
+                            timeline.decision_revision = Some(18);
+                            timeline.preview_route = Some(0);
+                        }
+                        _ => {}
+                    }
+                }
             }
             "v4-timeline" | "v4-public-timeline" => {
                 use fleetworks_contracts::bbk::DecisionSource;
@@ -2657,6 +2737,13 @@ impl State {
                     let mut replanned = fixture_policy(false);
                     replanned.decision = "D22_2".into();
                     replanned.revision = 22;
+                    if let Some(view) = replanned
+                        .policy
+                        .as_mut()
+                        .and_then(|policy| policy.observation.as_mut())
+                    {
+                        view.revision = replanned.revision;
+                    }
                     if let Some(route) = replanned.policy.as_mut().and_then(|policy| {
                         policy.routes.iter_mut().find(|route| route.choice == "A2")
                     }) {
@@ -3109,6 +3196,145 @@ mod tests {
             assert!(timeline.find("bbk-timeline-resume").is_none());
             assert!(timeline.find("bbk-timeline-next-event").is_none());
         }
+    }
+
+    #[test]
+    fn studio_preview_uses_the_observation_then_restores_the_recorded_outcome() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("studio-why", size);
+            let original = replay.state.bbk.timeline.as_ref().unwrap().frame().unwrap();
+            assert!(text_of(&replay, "bbk-why-observation")
+                .unwrap()
+                .contains("5 AP"));
+            assert!(text_of(&replay, "bbk-why-estimate")
+                .unwrap()
+                .contains("0 AP left"));
+            assert!(text_of(&replay, "bbk-why-outcome")
+                .unwrap()
+                .contains("interrupted"));
+            if size.0 == 640.0 {
+                press_with_keyboard(&mut replay, "bbk-replay-details");
+                assert!(replay.find("bbk-replay-board-cell-0-0").is_none());
+                assert!(replay.find("bbk-why").is_some());
+            }
+            press_with_keyboard(&mut replay, "bbk-why-compare");
+            assert!(text_of(&replay, "bbk-timeline-label")
+                .unwrap()
+                .contains("before decision r18"));
+            press_with_keyboard(&mut replay, "bbk-why-route-0");
+            assert!(text_of(&replay, "bbk-timeline-label")
+                .unwrap()
+                .contains("Unplayed alternative"));
+            assert!(text_of(&replay, "bbk-why-preview-facts")
+                .unwrap()
+                .contains("2 AP"));
+            press_with_keyboard(&mut replay, "bbk-why-compare");
+            assert_eq!(
+                replay.state.bbk.timeline.as_ref().unwrap().frame(),
+                Some(original)
+            );
+            assert!(replay.state.bbk.fixture_sent.is_empty());
+            assert!(replay.find("bbk-why-preview").is_none());
+        }
+    }
+
+    #[test]
+    fn studio_bookmarks_are_local_to_the_open_perspective() {
+        let mut replay = runtime("studio-why", (1280.0, 800.0));
+        press_with_keyboard(&mut replay, "bbk-save-place");
+        press_with_keyboard(&mut replay, "bbk-timeline-prev");
+        press_with_keyboard(&mut replay, "bbk-jump");
+        press_with_keyboard(&mut replay, "bbk-jump-saved-5");
+        assert_eq!(replay.state.bbk.timeline.as_ref().unwrap().selected, 1);
+        replay.update(|state, _| state.bbk_set_timeline_viewer(Viewer::Player(Team::P2)));
+        assert!(replay
+            .state
+            .bbk
+            .timeline
+            .as_ref()
+            .unwrap()
+            .saved_turns
+            .is_empty());
+        assert!(replay.state.bbk.fixture_sent.is_empty());
+    }
+
+    #[test]
+    fn studio_drops_stale_or_unauthorized_explanations() {
+        for scene in ["studio-unavailable", "v4-public-timeline"] {
+            let replay = runtime(scene, (1280.0, 800.0));
+            assert!(replay.find("bbk-why-unavailable").is_some());
+            assert!(replay.find("bbk-why-compare").is_none());
+        }
+        let mut replay = runtime("studio-alternative", (1280.0, 800.0));
+        assert!(replay.find("bbk-why-preview").is_some());
+        replay.update(|state, _| {
+            let timeline = state.bbk.timeline.as_mut().unwrap();
+            let decision = &mut timeline.turns[1].autopilot[0];
+            let view = decision
+                .policy
+                .as_mut()
+                .unwrap()
+                .observation
+                .as_mut()
+                .unwrap();
+            view.session = "other-session".into();
+        });
+        replay.frame(0.6);
+        assert!(replay.find("bbk-why-preview").is_none());
+        assert!(replay.find("bbk-why-choice").is_none());
+        assert!(replay.find("bbk-decision-18").is_none());
+        press_with_keyboard(&mut replay, "bbk-timeline-prev");
+        assert!(replay
+            .state
+            .bbk
+            .timeline
+            .as_ref()
+            .unwrap()
+            .preview_route
+            .is_none());
+        let mut manual = runtime("timeline", (1280.0, 800.0));
+        press_with_keyboard(&mut manual, "bbk-timeline-prev");
+        assert!(text_of(&manual, "bbk-why-unavailable")
+            .unwrap()
+            .contains("Manual turn"));
+        assert!(manual.find("bbk-why-compare").is_none());
+    }
+
+    #[test]
+    fn studio_prices_v4_options_without_inventing_legacy_projections() {
+        let mut replay = runtime("studio-why", (1280.0, 800.0));
+        replay.update(|state, _| {
+            let timeline = state.bbk.timeline.as_mut().unwrap();
+            let turn = &mut timeline.turns[1];
+            let mut observed = fixture_v4_view(false, true, GameMode::Classic);
+            observed.turn = turn.turn;
+            observed.revision = 18;
+            turn.end = observed.clone();
+            let decision = &mut turn.autopilot[0];
+            let policy = decision.policy.as_mut().unwrap();
+            policy.ruleset = observed.ruleset_version;
+            policy.observation = Some(Box::new(observed));
+            policy.routes.clear();
+            decision.plans[1].commands = vec![Command::Move {
+                to: Cell::new(4, 8),
+            }];
+            decision.plans[0].commands = vec![Command::EndTurn];
+        });
+        replay.frame(0.4);
+        assert_eq!(
+            text_of(&replay, "bbk-why-estimate").as_deref(),
+            Some("Projected · 4 AP left")
+        );
+        assert!(text_of(&replay, "bbk-why-tradeoff")
+            .unwrap()
+            .contains("0 AP"));
+        let fallback = runtime("autopilot-fallback", (1280.0, 800.0));
+        assert!(text_of(&fallback, "bbk-why-source")
+            .unwrap()
+            .contains("Planner"));
+        assert!(runtime("autopilot-opponent", (1280.0, 800.0))
+            .find("bbk-live-why")
+            .is_none());
     }
 
     #[test]

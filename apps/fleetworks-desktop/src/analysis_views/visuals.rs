@@ -27,10 +27,20 @@ use crate::views::quiet;
 const INSET: f32 = 8.0;
 const MAX_MARKS: usize = 32;
 
+#[derive(Clone, Copy)]
+enum MarkAction {
+    None,
+    Product,
+    Studio {
+        single: Option<usize>,
+        open_inspector: bool,
+    },
+}
+
 struct Marks<'a> {
     finding: usize,
     selected: Option<usize>,
-    interactive: bool,
+    action: MarkAction,
     kit: &'a Kit,
 }
 
@@ -45,14 +55,22 @@ impl Marks<'_> {
 
     fn button(&self, index: usize, label: String) -> El {
         let finding = self.finding;
-        if !self.interactive {
+        if matches!(self.action, MarkAction::None) {
             return rune::row()
                 .key(format!("analysis-visual-{finding}-{index}"))
                 .role("group")
                 .label(label);
         }
+        let action = self.action;
+        let source_index = match action {
+            MarkAction::Studio {
+                single: Some(index),
+                ..
+            } => index,
+            _ => index,
+        };
         rune::row()
-            .key(format!("analysis-visual-{finding}-{index}"))
+            .key(format!("analysis-visual-{finding}-{source_index}"))
             .role("button")
             .label(label)
             .description("View evidence")
@@ -63,8 +81,14 @@ impl Marks<'_> {
             .cursor(Cursor::Pointer)
             .hover(self.kit.c.hover)
             .press(self.kit.c.pressed)
-            .on_press_tx(move |state: &mut State, tx| {
-                state.select_analysis_product_mark(finding, index, tx);
+            .on_press_tx(move |state: &mut State, tx| match action {
+                MarkAction::Product => {
+                    state.select_analysis_product_mark(finding, source_index, tx)
+                }
+                MarkAction::Studio { open_inspector, .. } => {
+                    state.select_studio_mark(finding, source_index, open_inspector, tx);
+                }
+                MarkAction::None => {}
             })
     }
 }
@@ -183,13 +207,57 @@ pub(super) fn chart(
     interactive: bool,
     kit: &Kit,
 ) -> Option<El> {
+    chart_with_action(
+        data,
+        finding,
+        width,
+        selected,
+        if interactive {
+            MarkAction::Product
+        } else {
+            MarkAction::None
+        },
+        kit,
+    )
+}
+
+pub(super) fn studio_chart(
+    data: &ChartData,
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    single: Option<usize>,
+    open_inspector: bool,
+    kit: &Kit,
+) -> Option<El> {
+    let action = MarkAction::Studio {
+        single,
+        open_inspector,
+    };
+    if let Some(single) = single {
+        let mut filtered = data.clone();
+        filtered.marks = vec![data.marks.get(single)?.clone()];
+        chart_with_action(&filtered, finding, width, selected.map(|_| 0), action, kit)
+    } else {
+        chart_with_action(data, finding, width, selected, action, kit)
+    }
+}
+
+fn chart_with_action(
+    data: &ChartData,
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    action: MarkAction,
+    kit: &Kit,
+) -> Option<El> {
     if !(220.0..=1024.0).contains(&width) || !(1..=MAX_MARKS).contains(&data.marks.len()) {
         return None;
     }
     let marks = Marks {
         finding,
         selected,
-        interactive,
+        action,
         kit,
     };
     let plot_width = width - INSET * 2.0;
@@ -290,10 +358,12 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
         if let Some(count) = coverage(mark) {
             name = name.child(quiet(count, kit).truncate());
         }
+        let studio = matches!(marks.action, MarkAction::Studio { .. });
+        let height = if studio && width >= 580.0 { 53.0 } else { 28.0 };
         let mut row = marks
             .button(index, mark_description(mark, data))
             .w_full()
-            .min_h(28.0)
+            .min_h(height)
             .gap(6.0)
             .px(6.0)
             .center_y();
@@ -646,6 +716,53 @@ pub(super) fn relationship_graph(
     interactive: bool,
     kit: &Kit,
 ) -> Option<El> {
+    graph_with_action(
+        nodes,
+        edges,
+        finding,
+        width,
+        selected,
+        if interactive {
+            MarkAction::Product
+        } else {
+            MarkAction::None
+        },
+        kit,
+    )
+}
+
+pub(super) fn studio_graph(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    open_inspector: bool,
+    kit: &Kit,
+) -> Option<El> {
+    graph_with_action(
+        nodes,
+        edges,
+        finding,
+        width,
+        selected,
+        MarkAction::Studio {
+            single: None,
+            open_inspector,
+        },
+        kit,
+    )
+}
+
+fn graph_with_action(
+    nodes: &[GraphNode],
+    edges: &[GraphEdge],
+    finding: usize,
+    width: f32,
+    selected: Option<usize>,
+    action: MarkAction,
+    kit: &Kit,
+) -> Option<El> {
     if !(260.0..=1024.0).contains(&width)
         || !(2..=10).contains(&nodes.len())
         || !(1..=nodes.len() + 2).contains(&edges.len())
@@ -674,7 +791,7 @@ pub(super) fn relationship_graph(
     let marks = Marks {
         finding,
         selected,
-        interactive,
+        action,
         kit,
     };
     let plot_width = width - INSET * 2.0;

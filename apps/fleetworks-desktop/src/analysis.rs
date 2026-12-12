@@ -1952,6 +1952,43 @@ mod tests {
     }
 
     #[test]
+    fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
+        let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-filter");
+        press(&mut runtime, "analysis-studio-filter-1");
+        assert!(runtime.find("analysis-visual-0-0").is_none());
+        assert!(runtime.find("analysis-visual-0-1").is_some());
+        press(&mut runtime, "analysis-studio-group-1");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(exploration.studio.filter, None);
+        assert_eq!(exploration.studio.selected_mark, None);
+        press(&mut runtime, "analysis-studio-table");
+        assert!(runtime.find("analysis-studio-table-row-0").is_some());
+        assert!(runtime.find("analysis-chart-1").is_none());
+    }
+
+    #[test]
+    fn studio_compact_evidence_returns_to_the_same_finding() {
+        let mut runtime = runtime("studio-compact-evidence", (640.0, 480.0));
+        assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
+        assert!(runtime.find("analysis-studio-workspace").is_none());
+        press(&mut runtime, "analysis-studio-evidence-back");
+        assert!(runtime.find("analysis-studio-workspace").is_some());
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .studio
+                .selected_mark,
+            Some(0),
+        );
+    }
+
+    #[test]
     fn data_catalog_keeps_ingest_next_to_the_filter() {
         let runtime = runtime("data-collections", (640.0, 480.0));
         assert!(runtime.find(crate::data_catalog::INGEST).is_some());

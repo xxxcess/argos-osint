@@ -727,7 +727,7 @@ impl State {
             }
             _ => "Could not delete this chat thread. Try again.",
         });
-        let visible_list = self.inbox.shows_assistant_thread_list()
+        let visible_list = self.shows_assistant_thread_list()
             || (self.inline_inbox_transcript_visible() && keep_list);
         if self.inbox.open && visible_list && focus_on_target {
             if remove {
@@ -753,7 +753,7 @@ impl State {
             Request::Open(threads.scope.clone(), opening.clone())
         } else if !self.inbox.open {
             return false;
-        } else if (transcript_list_open || self.inbox.shows_assistant_thread_list())
+        } else if (transcript_list_open || self.shows_assistant_thread_list())
             && threads.list_read == ReadState::Needed
         {
             Request::List
@@ -861,6 +861,12 @@ impl State {
                     }
                     qa.threads.refresh_entry(thread);
                     qa.threads.opening = None;
+                    if self.inbox_contextual_surface()
+                        && self.can_type_inbox_question()
+                        && tx.focused() == Some(inbox::CLOSE_TOGGLE)
+                    {
+                        tx.focus(COMPOSER, tx.focus_visible());
+                    }
                 }
                 Err(error) if unavailable(error) => self.drop_unavailable_thread(&scope, tx),
                 _ => qa.threads.open_failed = true,

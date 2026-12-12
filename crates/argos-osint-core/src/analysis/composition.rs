@@ -36,6 +36,8 @@ use super::TABLE_LIMIT;
 
 const GROUP_LIMIT: usize = 128;
 const NEIGHBOR_LIMIT: usize = 24;
+pub(super) const WEEKLY_CHANGE_METHOD: &str =
+    "UTC weekly means and symmetric within-group and mix decomposition v1";
 
 #[derive(Default)]
 struct Measures {
@@ -320,7 +322,7 @@ impl ChangeSummary {
                 number(within),
                 number(mix),
             ),
-            "UTC weekly means and symmetric within-group and mix decomposition v1".to_owned(),
+            WEEKLY_CHANGE_METHOD.to_owned(),
             Verification::Observed,
         )
         .with_stage(Stage::Analyze);
@@ -1042,7 +1044,21 @@ mod tests {
             run(Stage::Verify, &reloaded).receipt.status,
             StageStatus::Complete
         );
-        reloaded[0].chart.as_mut().expect("paired chart").marks[0]
+        reloaded[0].chart.as_mut().expect("paired chart").x_label = None;
+        assert_eq!(
+            run(Stage::Verify, &reloaded).receipt.status,
+            StageStatus::Failed
+        );
+        reloaded[0].id = None;
+        assert_eq!(
+            run(Stage::Verify, &reloaded).receipt.status,
+            StageStatus::Complete
+        );
+        reloaded[0]
+            .chart
+            .as_mut()
+            .expect("legacy paired chart")
+            .marks[0]
             .evidence
             .push("another-revision".to_owned());
         assert_eq!(

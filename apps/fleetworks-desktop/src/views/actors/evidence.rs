@@ -288,9 +288,12 @@ fn inspector(row: &Record<'_>, timeline: bool, preferences: ViewPreferences, kit
             ActionButton::new(label)
                 .key("actor-evidence-switch")
                 .finish(MetalFinish::Gunmetal)
-                .on_press(move |state: &mut State| {
+                .on_press_tx(move |state: &mut State, tx| {
                     state.brain.studio.evidence = Some(index);
                     state.brain_facet = facet;
+                    let key = format!("actor-evidence-{index}");
+                    tx.scroll_into_view(key.clone());
+                    tx.focus(key, tx.focus_visible());
                 })
                 .build(kit, preferences, None),
         )
@@ -523,6 +526,10 @@ mod tests {
         click(&mut runtime, "actor-evidence-switch");
         assert_eq!(runtime.state.brain_facet, DossierFacet::Timeline);
         assert_eq!(runtime.state.brain.studio.evidence, Some(3));
+        assert!(runtime
+            .elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("actor-evidence-3") && element.focused));
         assert!(runtime.find("actor-undated").is_some());
         click(&mut runtime, "actor-tab-Compare");
         assert!(runtime.find("actor-comparison").is_some());

@@ -2148,6 +2148,8 @@ def exercise_threads(request, context):
         "source": [turn["turn_id"] for turn in (cross_scope, refreshed, authored)],
         "general": [turn["turn_id"] for turn in reversed(general_turns)],
         "deletion": deletion,
+        "deleted_request": {"request_id": removed["request_id"], "context": context,
+                            "question": removed["question"], "source": search, "thread": empty_scope},
     }
     verify_thread_history(request, gateway_scope, empty_scope, expected)
     return gateway_scope, empty_scope, expected
@@ -2267,12 +2269,20 @@ def named_default_startup(args, binary, digests):
             require(authorize(reopened) == context, "Companion restart did not recover the same registration")
             verify_thread_history(request, *thread_evidence)
             _, removed_scope, expected = thread_evidence
-            reopened_thread = request("open_thread", source_thread_open_payload(removed_scope))
-            require(reopened_thread["scope"] == removed_scope
-                    and reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
-                    "Reopening a deleted thread reused its prior version")
-            request("delete_thread", expected["deletion"], expected=409)
-            require(reopened_thread in request("threads") and request("thread_history", removed_scope) == [],
+            request("turns", expected["deleted_request"], expected=404)
+            deletion = expected["deletion"]
+            replacement_scope = removed_scope
+            if removed_scope["kind"] == "source_instance":
+                request("open_thread", source_thread_open_payload(removed_scope), expected=404)
+                replacement_scope = source_thread(removed_scope["source"], "qa-smoke-reopen-search")
+            reopened_thread = request("open_thread", source_thread_open_payload(replacement_scope))
+            require(reopened_thread["scope"] == replacement_scope
+                    and reopened_thread["updated_at"] > deletion["expected_updated_at"],
+                    "Opening a replacement for a deleted thread reused its prior version")
+            if replacement_scope != removed_scope:
+                request("delete_thread", deletion)
+            request("delete_thread", {**deletion, "scope": replacement_scope}, expected=409)
+            require(reopened_thread in request("threads") and request("thread_history", replacement_scope) == [],
                     "A stale delete affected the newly opened empty thread")
             settings = request("settings")
             request("settings", {"context": context, "expected_revision": settings["revision"], "enabled": False})

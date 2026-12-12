@@ -2784,7 +2784,7 @@ impl State {
                         autopilot: vec![initial, replanned],
                     };
                     for row in ["bbk-decision-21", "bbk-route-A2"] {
-                        crate::bbk_narration::expand_recorded_fixture(self, &record, 21, row);
+                        self.bbk.details.open_recorded(&record, 21, row);
                     }
                     self.bbk.timeline = Some(Timeline {
                         session: summary.session.clone(),
@@ -3235,6 +3235,23 @@ mod tests {
             );
             assert!(replay.state.bbk.fixture_sent.is_empty());
             assert!(replay.find("bbk-why-preview").is_none());
+        }
+    }
+
+    #[test]
+    fn studio_view_record_opens_the_saved_decision_at_both_sizes() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut replay = runtime("studio-why", size);
+            if size.0 == 640.0 {
+                press_with_keyboard(&mut replay, "bbk-replay-details");
+            }
+            assert!(replay.find("bbk-decision-18-stage-route").is_none());
+            press_with_keyboard(&mut replay, "bbk-why-record");
+            assert!(replay.find("bbk-decision-18-stage-route").is_some());
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-decision-18") && element.focused
+            }));
+            assert!(replay.state.bbk.fixture_sent.is_empty());
         }
     }
 

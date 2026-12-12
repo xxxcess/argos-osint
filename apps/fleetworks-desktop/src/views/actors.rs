@@ -225,7 +225,9 @@ pub(super) fn detail(
             control("actor-tab-Catalog", "Catalog", false, kit).on_press_tx(
                 move |state: &mut State, tx| {
                     state.toggle_actor_record(id.clone(), state.brain.highlighted);
-                    tx.focus(format!("actor-hit-{id}"), tx.focus_visible());
+                    let key = format!("actor-hit-{id}");
+                    tx.scroll_into_view(key.clone());
+                    tx.focus(key, tx.focus_visible());
                 },
             ),
         );

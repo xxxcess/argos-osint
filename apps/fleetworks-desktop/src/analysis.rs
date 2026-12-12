@@ -1470,6 +1470,7 @@ mod tests {
     use crate::app::State;
 
     use super::exploration::Phase;
+    use super::exploration::EVIDENCE_BACK_KEY;
     use super::DataPage;
     use super::FieldRole;
 
@@ -1952,6 +1953,35 @@ mod tests {
     }
 
     #[test]
+    fn studio_resume_preserves_an_uncertain_continuation_request() {
+        let mut runtime = runtime("exploration-publish", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-save-position");
+        press(&mut runtime, "analysis-exploration-start");
+        let pending = runtime.state.analysis.last_request.clone();
+        assert!(matches!(
+            pending,
+            Some(AnalysisRequest::ExplorationNext { .. })
+        ));
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-resume-position") && !element.focusable
+        }));
+        runtime.update(State::restore_analysis_position);
+        assert_eq!(
+            runtime
+                .state
+                .analysis
+                .exploration
+                .as_ref()
+                .unwrap()
+                .review_phase,
+            None,
+        );
+
+        press(&mut runtime, "analysis-exploration-start");
+        assert_eq!(runtime.state.analysis.last_request, pending);
+    }
+
+    #[test]
     fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
         let mut runtime = runtime("studio-explore", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-filter");
@@ -1986,6 +2016,26 @@ mod tests {
                 .selected_mark,
             Some(0),
         );
+    }
+
+    #[test]
+    fn studio_compact_evidence_returns_focus_to_the_opening_mark_or_row() {
+        for (view, opener) in [
+            ("analysis-studio-chart", "analysis-visual-0-1"),
+            ("analysis-studio-table", "analysis-studio-table-row-1"),
+        ] {
+            let mut runtime = runtime("studio-delivery", (640.0, 480.0));
+            press(&mut runtime, view);
+            press(&mut runtime, opener);
+            assert!(runtime.find("analysis-studio-evidence-inspector").is_some());
+            press(&mut runtime, EVIDENCE_BACK_KEY);
+            runtime.frame(1.0);
+            assert!(runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(opener)
+                    && element.focused
+                    && element.visible[3] > 0.0
+            }));
+        }
     }
 
     #[test]

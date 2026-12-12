@@ -39,6 +39,7 @@ use fleetworks_contracts::resource_admission::ResourceWait;
 
 use crate::analysis::exploration::Exploration;
 use crate::analysis::exploration::Phase;
+use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::DataPage;
 use crate::analysis::ProductModal;
 use crate::analysis::ProductView;
@@ -789,7 +790,7 @@ impl State {
             "studio-focus" => exploration.studio.focus = true,
             "studio-compact-evidence" => {
                 exploration.studio.selected_mark = Some(0);
-                exploration.studio.show_evidence = true;
+                exploration.studio.evidence_opener = Some(EVIDENCE_KEY.to_owned());
             }
             _ => {}
         }

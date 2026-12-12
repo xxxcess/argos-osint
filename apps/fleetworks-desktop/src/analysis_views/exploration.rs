@@ -23,6 +23,8 @@ use crate::analysis::exploration::Phase;
 use crate::analysis::exploration::StudioView;
 use crate::analysis::exploration::BACK_KEY;
 use crate::analysis::exploration::ENTRY_KEY;
+use crate::analysis::exploration::EVIDENCE_BACK_KEY;
+use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::exploration::PRODUCT_KEY;
 use crate::app::State;
 use crate::icons;
@@ -378,19 +380,18 @@ fn progress(
     .key(format!("analysis-studio-stage-{}-{step}", selected.key()))
     .animated_changes()
     .transition(transition);
-    if !inspector && exploration.studio.show_evidence && can_inspect {
+    if !inspector && exploration.studio.evidence_opener.is_some() && can_inspect {
         if let Some((index, finding)) = chosen {
             return rune::col()
                 .w_full()
                 .gap(10.0)
                 .child(
                     ActionButton::new("Back to analysis")
-                        .key("analysis-studio-evidence-back")
+                        .key(EVIDENCE_BACK_KEY)
                         .icon(&icons::CHEVRON_LEFT)
                         .on_press_tx(|state: &mut State, tx| {
                             if let Some(view) = &mut state.analysis.exploration {
-                                view.studio.show_evidence = false;
-                                tx.focus("analysis-studio-open-evidence", tx.focus_visible());
+                                view.studio.leave_evidence(tx);
                             }
                         })
                         .build(kit, preferences, None),
@@ -529,7 +530,7 @@ fn progress(
     .on_press(|state: &mut State| {
         if let Some(exploration) = &mut state.analysis.exploration {
             exploration.studio.focus = !exploration.studio.focus;
-            exploration.studio.show_evidence = false;
+            exploration.studio.evidence_opener = None;
         }
     })
     .build(kit, preferences, None);
@@ -1094,13 +1095,11 @@ fn finding_step(
     if !docked_inspector {
         content = content.child(
             ActionButton::new("Evidence")
-                .key("analysis-studio-open-evidence")
+                .key(EVIDENCE_KEY)
                 .icon(&icons::SOURCES)
                 .on_press_tx(|state: &mut State, tx| {
                     if let Some(exploration) = &mut state.analysis.exploration {
-                        exploration.studio.show_evidence = true;
-                        tx.focus("analysis-studio-evidence-back", tx.focus_visible());
-                        tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+                        exploration.studio.inspect_evidence(EVIDENCE_KEY, tx);
                     }
                 })
                 .build(kit, preferences, None),
@@ -1366,8 +1365,9 @@ fn studio_table_item(
     separate: bool,
     kit: &Kit,
 ) -> El {
+    let key = format!("analysis-studio-table-row-{index}");
     rune::row()
-        .key(format!("analysis-studio-table-row-{index}"))
+        .key(key.clone())
         .role("button")
         .label(&label)
         .checked(selected)
@@ -1384,7 +1384,7 @@ fn studio_table_item(
         })
         .hover(kit.c.hover)
         .on_press_tx(move |state: &mut State, tx| {
-            state.select_studio_mark(finding, index, separate, tx)
+            state.select_studio_mark(finding, index, separate.then_some(key.as_str()), tx)
         })
         .child(line(label, kit).wrap().a11y_hidden())
 }

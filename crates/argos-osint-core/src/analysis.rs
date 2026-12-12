@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
@@ -418,14 +419,25 @@ pub(super) fn reproduces_finding(recomputed: &Finding, saved: &Finding) -> bool 
     if recomputed.stage != saved.stage || recomputed.title != saved.title {
         return false;
     }
-    if recomputed.id == saved.id && (saved.chart.is_some() || recomputed.chart.is_none()) {
-        return recomputed == saved;
+    if recomputed == saved {
+        return true;
     }
     let mut expected = recomputed.clone();
     expected.id.clone_from(&saved.id);
     if saved.chart.is_none() {
         // Checkpoints written before charts can still verify their original output.
         expected.chart = None;
+    } else if saved.id.is_none()
+        && saved.method == composition::WEEKLY_CHANGE_METHOD
+        && saved
+            .chart
+            .as_ref()
+            .is_some_and(|chart| chart.kind == ChartKind::Paired && chart.x_label.is_none())
+    {
+        // Older weekly comparisons recorded the same chart without its group axis label.
+        if let Some(chart) = &mut expected.chart {
+            chart.x_label = None;
+        }
     }
     expected == *saved
 }

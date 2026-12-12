@@ -273,7 +273,7 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
 fn name_filter(state: &State, kit: &Kit) -> El {
     let field = TextInput::new(&state.data_catalog.filter)
         .label("Filter datasets by name")
-        .placeholder("Filter datasets by name")
+        .placeholder("Filter datasets")
         .leading_icon(kit.glyph.search)
         .width(None)
         .on_edit(|state: &mut State| &mut state.data_catalog.filter)

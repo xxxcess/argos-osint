@@ -33,6 +33,8 @@ use super::ProductView;
 pub(crate) const ENTRY_KEY: &str = "analysis-exploration-open";
 pub(crate) const BACK_KEY: &str = "analysis-exploration-back";
 pub(crate) const PRODUCT_KEY: &str = "analysis-exploration-product";
+pub(crate) const EVIDENCE_KEY: &str = "analysis-studio-open-evidence";
+pub(crate) const EVIDENCE_BACK_KEY: &str = "analysis-studio-evidence-back";
 
 /// Studio navigation projects five views from the source and persisted receipts.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -133,7 +135,7 @@ pub(crate) struct StudioView {
     pub(crate) table: bool,
     pub(crate) selected_mark: Option<usize>,
     pub(crate) filter: Option<usize>,
-    pub(crate) show_evidence: bool,
+    pub(crate) evidence_opener: Option<String>,
     pub(crate) show_menu: bool,
     pub(crate) show_findings: bool,
     pub(crate) show_filters: bool,
@@ -143,8 +145,21 @@ impl StudioView {
     fn reset_finding(&mut self) {
         self.selected_mark = None;
         self.filter = None;
-        self.show_evidence = false;
+        self.evidence_opener = None;
         self.show_filters = false;
+    }
+
+    pub(crate) fn inspect_evidence(&mut self, opener: &str, tx: &mut Tx) {
+        self.evidence_opener = Some(opener.to_owned());
+        tx.focus(EVIDENCE_BACK_KEY, tx.focus_visible());
+        tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+    }
+
+    pub(crate) fn leave_evidence(&mut self, tx: &mut Tx) {
+        if let Some(opener) = self.evidence_opener.take() {
+            tx.scroll_into_view(opener.as_str());
+            tx.focus(opener, tx.focus_visible());
+        }
     }
 }
 
@@ -340,6 +355,7 @@ impl State {
         Some(format!("{:x}", Sha256::digest(scope)))
     }
 
+    /// Wait for a pending admission to settle before reading any saved job.
     pub(crate) fn can_save_analysis_position(&self) -> bool {
         self.analysis
             .exploration
@@ -350,6 +366,7 @@ impl State {
                     && !exploration.bookmark_loading
                     && !exploration.changing()
                     && !exploration.reading()
+                    && !exploration.retrying_start()
             })
             && (self.fixture
                 || (self.workspaces.container.is_some()
@@ -509,7 +526,7 @@ impl State {
         &mut self,
         finding: usize,
         mark: usize,
-        inspect_separately: bool,
+        evidence_opener: Option<&str>,
         tx: &mut Tx,
     ) {
         let Some(exploration) = &mut self.analysis.exploration else {
@@ -538,10 +555,8 @@ impl State {
             return;
         }
         exploration.studio.selected_mark = Some(mark);
-        if inspect_separately {
-            exploration.studio.show_evidence = true;
-            tx.focus("analysis-studio-evidence-back", tx.focus_visible());
-            tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+        if let Some(opener) = evidence_opener {
+            exploration.studio.inspect_evidence(opener, tx);
         }
     }
 

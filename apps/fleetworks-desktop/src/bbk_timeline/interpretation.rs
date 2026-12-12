@@ -401,9 +401,12 @@ impl<'a> Review<'a> {
             .on_press_tx(move |state: &mut State, tx| {
                 if let Some(timeline) = &mut state.bbk.timeline {
                     timeline.playing = false;
-                    let key = format!("bbk-decision-{revision}");
-                    tx.scroll_into_view(key.clone());
-                    tx.focus(key, tx.focus_visible());
+                    if let Some(turn) = timeline.current() {
+                        let key = format!("bbk-decision-{revision}");
+                        state.bbk.details.open_recorded(turn, revision, &key);
+                        tx.scroll_into_view(key.clone());
+                        tx.focus(key, tx.focus_visible());
+                    }
                 }
             })
             .build(kit, preferences, None);

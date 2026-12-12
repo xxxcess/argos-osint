@@ -341,7 +341,7 @@ impl State {
     pub(super) fn open_inbox_source_thread(&mut self, source: SelectedSource, tx: &mut Tx) -> bool {
         let request = QaOpenThreadRequest::new(source.reference.clone()).ok();
         let request = if self.guided_inbox() {
-            if self.inbox_qa.threads.opening.is_some() {
+            if self.inbox_qa.threads.opening.is_some() && !self.inbox_qa.threads.open_failed {
                 return false;
             }
             let Ok(launch_id) = crate::platform::request_id() else {
@@ -1885,6 +1885,70 @@ mod tests {
             assert_eq!(pending.question, "What happened with this readiness check?");
             assert!(!state.submit_queued_inbox_explanation(tx));
         });
+    }
+
+    #[test]
+    fn a_failed_guided_open_does_not_block_a_new_source_action() {
+        use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
+
+        use crate::inbox_qa::ExplainOrigin;
+
+        let mut state = crate::tests::registered_fixture();
+        state.backend_kind = BackendKind::Local;
+        state.connection.origin = TextEdit::new("local://embedded");
+        let capabilities = state.connection.capabilities.as_mut().unwrap();
+        capabilities.features.push(QA_TRIAGE_FEATURE.into());
+        capabilities.permissions.push(Permission::SubmitInteractive);
+        state.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 1, 1, true), None);
+        state.seed_inbox_threads_fixture(vec![], vec![], QaThreadScope::General);
+        state.fixture_enable_guided_inbox();
+        state.fixture = false;
+        assert!(state.sync_inbox_qa_binding());
+        state.fixture = true;
+        let mut runtime = Runtime::new(
+            state,
+            crate::app::view,
+            (640.0, 480.0),
+            Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        );
+        let former =
+            ChatSourceReference::new(ChatSourceKind::Job, "fixture-job-one".into()).unwrap();
+        let next = ChatSourceReference::new(ChatSourceKind::Job, "fixture-job-two".into()).unwrap();
+        runtime.update(|state, tx| {
+            state.fixture = false;
+            state.explain_inbox_source(&former, "First job", ExplainOrigin::Job, tx);
+            state.fixture = true;
+            let scope = state.inbox_qa.threads.opening.as_ref().unwrap().scope();
+            assert_eq!(scope.source(), Some(&former));
+            let ticket = Ticket {
+                epoch: state.connection.epoch,
+                origin_revision: state.origin_revision,
+                request_revision: state.inbox_qa.threads.revision,
+            };
+            state.receive_inbox_threads(ticket, Reply::Open(scope, Err(ClientError::Timeout)), tx);
+        });
+        runtime.frame(1.0);
+        assert!(runtime.find("inbox-qa-thread-retry").is_some());
+        runtime.update(|state, tx| {
+            state.close_inbox(tx);
+            state.fixture = false;
+            state.explain_inbox_source(&next, "Second job", ExplainOrigin::Job, tx);
+            state.fixture = true;
+        });
+        runtime.frame(1.25);
+
+        let threads = &runtime.state.inbox_qa.threads;
+        let scope = threads.opening.as_ref().unwrap().scope();
+        assert_eq!(scope.source(), Some(&next));
+        assert!(!threads.open_failed);
+        assert!(runtime.find("inbox-contextual-header").is_some());
+        assert!(runtime.find("inbox-qa-thread-retry").is_none());
+        let tree = runtime.accessibility_json().to_string();
+        assert!(tree.contains("Opening chat thread"));
+        assert!(!tree.contains("This source is unavailable."));
     }
 
     #[test]

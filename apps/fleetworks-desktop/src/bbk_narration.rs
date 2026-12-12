@@ -366,6 +366,12 @@ impl Details {
         }
     }
 
+    pub(crate) fn open_recorded(&mut self, turn: &TurnRecord, revision: u64, row: &str) {
+        self.expanded.insert(DisclosureKey::new(
+            &turn.end, turn.turn, revision, "history-", row,
+        ));
+    }
+
     pub(crate) fn live_preview(
         &self,
         view: &SessionView,
@@ -642,17 +648,6 @@ pub(crate) fn expand_fixture(state: &mut State, turn: u32, revision: u64, row: &
         .details
         .expanded
         .insert(DisclosureKey::new(view, turn, revision, "live-", row));
-}
-
-pub(crate) fn expand_recorded_fixture(
-    state: &mut State,
-    turn: &TurnRecord,
-    revision: u64,
-    row: &str,
-) {
-    state.bbk.details.expanded.insert(DisclosureKey::new(
-        &turn.end, turn.turn, revision, "history-", row,
-    ));
 }
 
 fn motion(preferences: ViewPreferences, effect: Transition) -> Transition {

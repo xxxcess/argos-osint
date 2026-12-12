@@ -4042,7 +4042,14 @@ fn conversation(
                         .w_full()
                         .min_h(min_height)
                         .center()
-                        .child(status),
+                        .gap(12.0)
+                        .child(status)
+                        .children(
+                            (state.guided_inbox()
+                                && matches!(qa.status, Some(QaStatus::Composer(_))))
+                            .then(|| starter_questions(state, kit, preferences, 0.0))
+                            .flatten(),
+                        ),
                 )
             },
         );
@@ -4531,18 +4538,17 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         content = content.child(hint("A newer exchange is running.", kit).role("status"));
     }
     if !state.can_type_inbox_question() && qa.displayed_active().is_none() {
-        let guidance = if qa
-            .selected_thread()
-            .and_then(QaThreadScope::source)
-            .is_some()
-        {
-            "This source is unavailable."
-        } else if ready {
-            "Choose a suggested question. Open a job or product to ask in your own words."
-        } else {
-            "Assistant unavailable."
+        let guidance = match qa.selected_thread().and_then(QaThreadScope::source) {
+            Some(source) if !state.can_ask_about_inbox_source(source) => {
+                Some("This source is unavailable.")
+            }
+            Some(_) => None,
+            None if ready => {
+                Some("Choose a suggested question. Open a job or product to ask in your own words.")
+            }
+            None => Some("Assistant unavailable."),
         };
-        content = content.child(hint(guidance, kit));
+        content = content.children(guidance.map(|text| hint(text, kit)));
     }
     footer_layer(content.child(message_row), preferences)
 }
@@ -5588,6 +5594,49 @@ mod tests {
         assert_eq!(request.thread, Some(QaThreadScope::General));
         assert_eq!(request.starter.as_deref(), Some("status"));
         assert_eq!(request.question, "What is the current workstation status?");
+    }
+
+    #[test]
+    fn guided_general_offers_current_starters_after_an_observation_conflict() {
+        let mut runtime = qa_drawer((640.0, 480.0), None);
+        runtime.update(|state, _| {
+            state.fixture = false;
+            assert!(state.sync_inbox_qa_binding());
+            state.fixture = true;
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+            state.apply_host_metrics(Ok(crate::workstation_dashboard::HostMetrics {
+                memory_percent: Some(94.0),
+                ..Default::default()
+            }));
+        });
+        runtime.frame(1.0);
+        press_question_link(&mut runtime, "inbox-qa-starter-memory", 1.25);
+        let rejected = runtime
+            .state
+            .inbox_qa
+            .pending
+            .as_ref()
+            .expect("memory question")
+            .request
+            .clone();
+        runtime.update(|state, _| {
+            state.apply_host_metrics(Err("No fresh host reading".to_owned()));
+        });
+        receive_fixture_qa_reply(&mut runtime, Reply::Submit(Err(ClientError::Status(409))));
+        runtime.frame(1.75);
+
+        assert!(runtime
+            .accessibility_json()
+            .to_string()
+            .contains("Question not sent"));
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.find("inbox-qa-starter-memory").is_none());
+        press_question_link(&mut runtime, "inbox-qa-starter-status", 2.0);
+        let replacement = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_ne!(replacement.request_id, rejected.request_id);
+        assert_eq!(replacement.thread, Some(QaThreadScope::General));
+        assert_eq!(replacement.starter.as_deref(), Some("status"));
     }
 
     #[test]

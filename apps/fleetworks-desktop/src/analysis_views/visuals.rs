@@ -69,8 +69,9 @@ impl Marks<'_> {
             } => index,
             _ => index,
         };
+        let key = format!("analysis-visual-{finding}-{source_index}");
         rune::row()
-            .key(format!("analysis-visual-{finding}-{source_index}"))
+            .key(key.clone())
             .role("button")
             .label(label)
             .description("View evidence")
@@ -86,7 +87,12 @@ impl Marks<'_> {
                     state.select_analysis_product_mark(finding, source_index, tx)
                 }
                 MarkAction::Studio { open_inspector, .. } => {
-                    state.select_studio_mark(finding, source_index, open_inspector, tx);
+                    state.select_studio_mark(
+                        finding,
+                        source_index,
+                        open_inspector.then_some(key.as_str()),
+                        tx,
+                    );
                 }
                 MarkAction::None => {}
             })

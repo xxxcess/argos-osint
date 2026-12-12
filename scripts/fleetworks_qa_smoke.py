@@ -1881,7 +1881,7 @@ def run_catalog(args):
 @contextmanager
 def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_mib=FIXTURE_MODEL_MEMORY_MIB,
                         isolated_root=None, inference_profile=None, pack_override=None, installation_marker=None,
-                        log_filter=None):
+                        log_filter=None, shutdown_timeout=20):
     session = embedded.LocalIpcSession(binary, state, client_name="fleetworks-qa-smoke",
                                        qa_memory_mib=qa_memory_mib, isolated_root=isolated_root,
                                        qa_inference_profile=inference_profile, qa_pack_override=pack_override,
@@ -1935,7 +1935,7 @@ def embedded_qa_session(binary, state, *, reject_model_target=False, qa_memory_m
                     "The companion did not fail closed on a caller-selected model")
         else:
             try:
-                _, exit_code = session.shutdown()
+                _, exit_code = session.shutdown(timeout=shutdown_timeout)
             except (TimeoutError, subprocess.TimeoutExpired) as error:
                 ack = sanitized_shutdown_ack(session.last_shutdown_ack)
                 diagnostics = {

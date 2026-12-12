@@ -79,6 +79,10 @@ PROMPT_MARKERS = ("earlier user", "earlier assistant", "current user", "approved
 SENTENCE_END = re.compile(r"[.!?]+(?:\s+|$)")
 MAX_APP_MANIFEST_BYTES = 1024 * 1024
 PAUSED_SEED_ROWS = 8_192
+# A restarted companion can reclaim the retained actor-seed lease while the
+# model pack warms. Give that bounded cleanup time to checkpoint before the
+# harness treats a missing shutdown acknowledgement as a product failure.
+RESTART_SHUTDOWN_TIMEOUT_SECONDS = 45
 # Adjacent follow-ups use the same registration. The measured run crosses its history limit.
 MAX_WARMUP_TURNS = 3
 MAX_ITERATIONS = 10
@@ -603,7 +607,8 @@ def run_iteration(args, binary, target, profile_overrides):
         try:
             with qa.embedded_qa_session(binary, state, qa_memory_mib=memory_limit,
                                         isolated_root=restart_root, installation_marker=installation_marker,
-                                        inference_profile=profile_overrides or None, log_filter=log_filter
+                                        inference_profile=profile_overrides or None, log_filter=log_filter,
+                                        shutdown_timeout=RESTART_SHUTDOWN_TIMEOUT_SECONDS,
                                         ) as (_, reopened, request):
                 qa.require(qa.authorize(reopened) == context,
                            "The benchmark restart did not recover the registration")

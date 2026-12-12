@@ -2,6 +2,7 @@
 //! model execution, evidence, and the authoritative latest exchange.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -311,6 +312,7 @@ impl HistoryDirection {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum ExplainOrigin {
     Job,
+    Analysis,
     Notification,
 }
 
@@ -437,6 +439,7 @@ pub(crate) struct InboxQa {
     recovery: Option<QuestionRecovery>,
     recovery_outcomes: VecDeque<(String, RecoveryOutcome)>,
     draft: TextEdit,
+    scoped_drafts: HashMap<QaThreadScope, TextEdit>,
     source: Option<SelectedSource>,
     status: Option<QaStatus>,
     settings_loaded: bool,
@@ -473,6 +476,7 @@ impl Default for InboxQa {
             recovery: None,
             recovery_outcomes: VecDeque::new(),
             draft: TextEdit::new(""),
+            scoped_drafts: HashMap::new(),
             source: None,
             status: None,
             settings_loaded: false,
@@ -596,6 +600,7 @@ impl InboxQa {
         self.recovery = None;
         self.recovery_outcomes.clear();
         self.draft = TextEdit::new("");
+        self.scoped_drafts.clear();
         self.source = None;
     }
 
@@ -1035,6 +1040,16 @@ impl State {
         self.inbox_qa.apply_settings(settings, self.clock);
         self.inbox_qa.adopt(turn);
         self.inbox_qa.resume = false;
+    }
+
+    /// Exercise the guided Inbox contract in an effects-disabled native fixture.
+    #[doc(hidden)]
+    pub fn fixture_enable_guided_inbox(&mut self) {
+        if self.fixture {
+            if let Some(settings) = &mut self.inbox_qa.settings {
+                settings.supports_guided_inbox = true;
+            }
+        }
     }
 
     /// Install synthetic retained transcript exchanges for a native fixture.
@@ -1511,6 +1526,21 @@ impl State {
                     && self.inbox_qa.active().is_none()))
     }
 
+    fn guided_inbox(&self) -> bool {
+        self.inbox_qa_settings()
+            .is_some_and(|settings| settings.supports_guided_inbox)
+    }
+
+    fn can_type_inbox_question(&self) -> bool {
+        !self.guided_inbox()
+            || (self.inbox_qa.threads.can_submit()
+                && self
+                    .inbox_qa
+                    .selected_thread()
+                    .and_then(QaThreadScope::source)
+                    .is_some_and(|source| self.can_ask_about_inbox_source(source)))
+    }
+
     fn can_ask_about_inbox_source(&self, source: &ChatSourceReference) -> bool {
         matches!(source.kind, ChatSourceKind::Job | ChatSourceKind::Readiness)
             && self.permits_chat_source(source)
@@ -1531,7 +1561,8 @@ impl State {
             return;
         }
         let qa = &self.inbox_qa;
-        if self.inbox.open
+        if !self.guided_inbox()
+            && self.inbox.open
             && !self.inbox_threads_open()
             && qa.selected_thread().and_then(QaThreadScope::source) == Some(source)
             && (qa.displayed_pending().is_some() || qa.displayed_active().is_some())
@@ -1539,11 +1570,16 @@ impl State {
             return;
         }
         if !self.inbox.open
-            && matches!(origin, ExplainOrigin::Job)
+            && matches!(origin, ExplainOrigin::Job | ExplainOrigin::Analysis)
             && source.kind == ChatSourceKind::Job
             && !self.has_active_confirmation()
         {
-            self.open_inbox_from(crate::activity_triage::JOB_EXPLAIN);
+            let opener = if origin == ExplainOrigin::Analysis {
+                "analysis-product-ask-assistant"
+            } else {
+                crate::activity_triage::JOB_EXPLAIN
+            };
+            self.open_inbox_from(opener);
             if self.fixture {
                 self.inbox_qa.resume = false;
             }
@@ -1569,8 +1605,10 @@ impl State {
             tx.scroll_to_y(crate::inbox::SCROLL, 0.0);
             tx.focus(COMPOSER, true);
         }
-        self.inbox_qa.queued_explanation = Some(source.clone());
-        self.submit_queued_inbox_explanation(tx);
+        if !self.guided_inbox() && origin != ExplainOrigin::Analysis {
+            self.inbox_qa.queued_explanation = Some(source.clone());
+            self.submit_queued_inbox_explanation(tx);
+        }
     }
 
     fn clear_inbox_qa_source(&mut self, tx: &mut Tx) {
@@ -2140,7 +2178,10 @@ impl State {
     }
 
     fn send_inbox_question(&mut self, tx: &mut Tx) {
-        if !self.can_send_inbox_qa() || self.inbox_qa.draft.is_composing() {
+        if !self.can_send_inbox_qa()
+            || !self.can_type_inbox_question()
+            || self.inbox_qa.draft.is_composing()
+        {
             return;
         }
         let question = self.inbox_qa.draft.text.trim();
@@ -2179,6 +2220,9 @@ impl State {
     }
 
     fn next_route_fills_composer(&self, route: &QaNextRoute) -> bool {
+        if self.guided_inbox() {
+            return false;
+        }
         match self.inbox_qa.selected_thread() {
             Some(scope) => scope == &QaThreadScope::General,
             None => route.source.is_none() && self.inbox_qa.source.is_none(),
@@ -2355,8 +2399,40 @@ impl State {
             ));
             return;
         };
-        if self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx) {
+        if self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx)
+            && self.can_type_inbox_question()
+        {
             tx.focus(COMPOSER, tx.focus_visible());
+        }
+    }
+
+    fn activate_starter_question(&mut self, key: &str, prompt: &str, tx: &mut Tx) {
+        if !self.inbox.open || !self.empty_general_thread() || !self.can_send_inbox_qa() {
+            return;
+        }
+        if !self.guided_inbox() {
+            if self.can_prefill_inbox_composer() {
+                self.prefill_inbox_composer(prompt.to_owned(), tx);
+            }
+            return;
+        }
+        let Some(prompt) = QaTurnRequest::starter_prompt(key) else {
+            return;
+        };
+        let Some(context) = self.registration.context.as_ref() else {
+            return;
+        };
+        let request = crate::platform::request_id().ok().and_then(|id| {
+            self.inbox_question_request(id, context, prompt)
+                .and_then(|request| request.with_starter(key.to_owned()))
+                .ok()
+        });
+        if !request.is_some_and(|request| {
+            self.submit_inbox_request(request, SubmissionOrigin::NextRoute, tx)
+        }) {
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "Could not send the question. Try again.",
+            ));
         }
     }
 
@@ -3293,7 +3369,35 @@ fn starter_questions(
     if !state.empty_general_thread() {
         return None;
     }
-    let enabled = state.can_send_inbox_qa() && state.can_prefill_inbox_composer();
+    let guided = state.guided_inbox();
+    let enabled = state.can_send_inbox_qa() && (guided || state.can_prefill_inbox_composer());
+    let briefing = guided.then(|| {
+        let unresolved = crate::startup_checks::scoped_readiness(state).map_or(0, |readiness| {
+            readiness
+                .checks
+                .iter()
+                .filter(|check| {
+                    check.state != ReadinessState::Ready
+                        && state.readiness_check_applies(check)
+                        && state.readiness_check_fresh(check)
+                })
+                .count()
+        });
+        let detail = if unresolved > 0 {
+            format!("Unresolved workstation checks: {unresolved}.")
+        } else {
+            "Review available workstation status and activity.".into()
+        };
+        material::glass_panel(
+            rune::col()
+                .key("inbox-qa-general-briefing")
+                .padding(10.0)
+                .gap(4.0)
+                .child(rune::text("Workstation briefing").font(kit.ty.small_medium))
+                .child(rune::text(detail).font(kit.ty.small).wrap_anywhere()),
+            preferences,
+        )
+    });
     Some(
         rune::col()
             .key(STARTER_QUESTIONS)
@@ -3304,24 +3408,24 @@ fn starter_questions(
             .min_h(min_height)
             .justify_center()
             .gap(4.0)
-            .children(state.inbox_starter_questions().map(|(key, prompt)| {
-                question_link(
-                    format!("inbox-qa-starter-{key}"),
-                    prompt,
-                    enabled,
-                    move |state: &mut State, tx| {
-                        if state.inbox.open
-                            && state.empty_general_thread()
-                            && state.can_send_inbox_qa()
-                            && state.can_prefill_inbox_composer()
-                        {
-                            state.prefill_inbox_composer(prompt.to_owned(), tx);
-                        }
-                    },
-                    kit,
-                    preferences,
-                )
-            })),
+            .children(briefing)
+            .children(
+                state
+                    .inbox_starter_questions()
+                    .take(if guided { 2 } else { 5 })
+                    .map(|(key, prompt)| {
+                        question_link(
+                            format!("inbox-qa-starter-{key}"),
+                            prompt,
+                            enabled,
+                            move |state: &mut State, tx| {
+                                state.activate_starter_question(key, prompt, tx);
+                            },
+                            kit,
+                            preferences,
+                        )
+                    }),
+            ),
     )
 }
 
@@ -3611,14 +3715,20 @@ fn response_time(milliseconds: u64, kit: &Kit) -> El {
 fn explanation_preview(
     source: &SelectedSource,
     origin: ExplainOrigin,
+    can_remove: bool,
     kit: &Kit,
     preferences: ViewPreferences,
 ) -> El {
     let (glyph, glyph_key) = match origin {
         ExplainOrigin::Job => (&icons::JOBS, "inbox-qa-explain-job-icon"),
+        ExplainOrigin::Analysis => (&icons::JOBS, "inbox-qa-explain-analysis-icon"),
         ExplainOrigin::Notification => (&icons::INBOX, "inbox-qa-explain-inbox-icon"),
     };
-    let kind = citation_kind(source.reference.kind);
+    let kind = if origin == ExplainOrigin::Analysis {
+        "Product"
+    } else {
+        citation_kind(source.reference.kind)
+    };
     let (title, label) = if source.title.is_empty() {
         (kind, kind.to_owned())
     } else {
@@ -3674,12 +3784,10 @@ fn explanation_preview(
                 .gap(6.0)
                 .center_y()
                 .child(name)
-                .child(remove_source_button(
-                    source.reference.kind,
-                    &label,
-                    false,
-                    kit,
-                )),
+                .children(
+                    can_remove
+                        .then(|| remove_source_button(source.reference.kind, &label, false, kit)),
+                ),
         )
 }
 
@@ -3722,7 +3830,7 @@ fn conversation(
     let qa = &state.inbox_qa;
     if let Some((source, origin)) = qa.explanation() {
         let status = execution::view(state, None, None, "", kit, preferences);
-        let preview = explanation_preview(source, origin, kit, preferences);
+        let preview = explanation_preview(source, origin, !state.guided_inbox(), kit, preferences);
         return Some(
             rune::col()
                 .w_full()
@@ -4193,39 +4301,47 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         );
     }
     let editing_disabled = !ready || qa.composer_submission_pending();
-    let input = rune_kit::TextArea::new(&qa.draft)
-        .label("Question for the Inbox assistant")
-        .placeholder(if ready || qa.displayed_active().is_some() {
-            "Ask a question"
-        } else {
-            "Assistant unavailable"
-        })
-        .auto_grow(2, 6)
-        .wrap_anywhere()
-        .disabled(editing_disabled)
-        .on_edit(|state: &mut State| &mut state.inbox_qa.draft)
-        .on_key(|state: &mut State, event: &KeyEvent, tx| {
-            if state.dismiss_docked_inbox_on_escape(event, tx) {
-                return true;
-            }
-            if event.key != Key::Enter {
-                return false;
-            }
-            if assistant::enter_action(event.mods.shift, state.inbox_qa.draft.is_composing())
-                != assistant::EnterAction::Send
-            {
-                return false;
-            }
-            if !tx.key_repeat() {
-                state.send_inbox_question(tx);
-            }
-            true
-        })
-        .build(kit)
-        .key(COMPOSER)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
+    let product = qa
+        .source
+        .as_ref()
+        .is_some_and(|source| source.origin == SourceOrigin::Explain(ExplainOrigin::Analysis));
+    let input = state.can_type_inbox_question().then(|| {
+        rune_kit::TextArea::new(&qa.draft)
+            .label("Question for the Inbox assistant")
+            .placeholder(if ready && product {
+                "Ask about this product"
+            } else if ready || qa.displayed_active().is_some() {
+                "Ask a question"
+            } else {
+                "Assistant unavailable"
+            })
+            .auto_grow(2, 6)
+            .wrap_anywhere()
+            .disabled(editing_disabled)
+            .on_edit(|state: &mut State| &mut state.inbox_qa.draft)
+            .on_key(|state: &mut State, event: &KeyEvent, tx| {
+                if state.dismiss_docked_inbox_on_escape(event, tx) {
+                    return true;
+                }
+                if event.key != Key::Enter {
+                    return false;
+                }
+                if assistant::enter_action(event.mods.shift, state.inbox_qa.draft.is_composing())
+                    != assistant::EnterAction::Send
+                {
+                    return false;
+                }
+                if !tx.key_repeat() {
+                    state.send_inbox_question(tx);
+                }
+                true
+            })
+            .build(kit)
+            .key(COMPOSER)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+    });
     let command = if let Some(turn) = qa.displayed_active() {
         let turn_id = turn.turn_id.clone();
         Some(
@@ -4237,7 +4353,7 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
                 .build(kit, preferences, None),
         )
     } else {
-        ready.then(|| {
+        (ready && state.can_type_inbox_question()).then(|| {
             ActionButton::new("Send")
                 .key("inbox-qa-send")
                 .finish(MetalFinish::Fractured)
@@ -4250,13 +4366,27 @@ fn footer_content(state: &State, kit: &Kit, preferences: ViewPreferences) -> El 
         .w_full()
         .gap(7.0)
         .center_y()
-        .child(input)
+        .children(input)
         .children(command);
     if qa.active().is_some() && qa.displayed_active().is_none() {
         content =
             content.child(hint("An answer is running in another thread.", kit).role("status"));
     } else if qa.displayed_active().is_some() && state.browsed_inbox_qa_turn().is_some() {
         content = content.child(hint("A newer exchange is running.", kit).role("status"));
+    }
+    if !state.can_type_inbox_question() && qa.displayed_active().is_none() {
+        let guidance = if qa
+            .selected_thread()
+            .and_then(QaThreadScope::source)
+            .is_some()
+        {
+            "This source is unavailable."
+        } else if ready {
+            "Choose a suggested question. Open a job or product to ask in your own words."
+        } else {
+            "Assistant unavailable."
+        };
+        content = content.child(hint(guidance, kit));
     }
     footer_layer(content.child(message_row), preferences)
 }
@@ -4273,6 +4403,9 @@ fn remove_source_button(kind: ChatSourceKind, label: &str, disabled: bool, kit: 
 }
 
 fn source_control(state: &State, kit: &Kit, preferences: ViewPreferences) -> Option<El> {
+    if state.guided_inbox() {
+        return None;
+    }
     let ready = state.inbox_generator_ready();
     let qa = &state.inbox_qa;
     if !state.permission(Permission::SubmitInteractive)
@@ -5238,6 +5371,24 @@ mod tests {
     }
 
     #[test]
+    fn guided_general_submits_a_starter_without_an_editor() {
+        let mut runtime = qa_drawer((1280.0, 800.0), None);
+        runtime.update(|state, _| {
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+        });
+        runtime.frame(1.0);
+        assert!(runtime.find("inbox-qa-general-briefing").is_some());
+        assert!(runtime.find(COMPOSER).is_none());
+        assert!(runtime.find("inbox-qa-pin-source").is_none());
+        press_question_link(&mut runtime, "inbox-qa-starter-status", 1.25);
+        let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
+        assert_eq!(request.thread, Some(QaThreadScope::General));
+        assert_eq!(request.starter.as_deref(), Some("status"));
+        assert_eq!(request.question, "What is the current workstation status?");
+    }
+
+    #[test]
     fn general_next_prefills_editable_text_without_a_signed_submission() {
         const LINK: &str = "inbox-qa-next-0";
         const EXISTING_DRAFT: &str = "My original question";
@@ -5760,6 +5911,7 @@ mod tests {
                     });
                     runtime.frame(now);
                 }
+                ExplainOrigin::Analysis => unreachable!("this fixture covers legacy sources"),
                 ExplainOrigin::Notification => {
                     press_disclosure(runtime, "inbox-item-1-explain", now)
                 }
@@ -5856,6 +6008,7 @@ mod tests {
             assert_eq!(source.id, JOB_ID);
             let expected = match origin {
                 ExplainOrigin::Job => "How far along is it?",
+                ExplainOrigin::Analysis => unreachable!("this fixture covers legacy sources"),
                 ExplainOrigin::Notification => "What happened with this job?",
             };
             assert_eq!(request.question, expected);

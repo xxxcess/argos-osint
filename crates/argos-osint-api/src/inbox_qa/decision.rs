@@ -50,14 +50,17 @@ pub fn next_routes(
         })
     };
     match thread {
-        Some(QaThreadScope::Source { source }) => {
+        Some(QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. }) => {
             return cited()
                 .any(|fact| &fact.reference == source)
                 .then(|| source_next_routes(source))
                 .flatten();
         }
         Some(QaThreadScope::General) => {
-            return general_next_routes(cited().map(|fact| fact.reference.kind));
+            return general_next_routes(
+                cited().map(|fact| fact.reference.kind),
+                &evidence.request.question,
+            );
         }
         Some(_) => return None,
         None => {}
@@ -110,7 +113,10 @@ fn source_next_routes(source: &ChatSourceReference) -> Option<[QaNextRoute; 2]> 
     route_pair(prompts, Some(source))
 }
 
-fn general_next_routes(kinds: impl Iterator<Item = ChatSourceKind>) -> Option<[QaNextRoute; 2]> {
+fn general_next_routes(
+    kinds: impl Iterator<Item = ChatSourceKind>,
+    answered: &str,
+) -> Option<[QaNextRoute; 2]> {
     let (mut metrics, mut jobs, mut readiness) = (false, false, false);
     for kind in kinds {
         metrics |= kind == ChatSourceKind::HostMetric;
@@ -151,9 +157,13 @@ fn general_next_routes(kinds: impl Iterator<Item = ChatSourceKind>) -> Option<[Q
     ]
     .into_iter()
     .filter_map(|(matched, pair)| matched.then_some(pair));
-    let [first, alternate] = available.next()?;
-    let second = available.next().map_or(alternate, |pair| pair[0]);
-    route_pair([first, second], None)
+    let groups: Vec<_> = available.by_ref().collect();
+    let mut ranked = groups
+        .iter()
+        .map(|pair| pair[0])
+        .chain(groups.iter().map(|pair| pair[1]))
+        .filter(|(_, prompt)| !prompt.eq_ignore_ascii_case(answered.trim()));
+    route_pair([ranked.next()?, ranked.next()?], None)
 }
 
 fn route_pair(

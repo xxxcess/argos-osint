@@ -1441,21 +1441,6 @@ fn workstation_connection_control(state: &State, preferences: ViewPreferences, k
         .children(expanded.then(|| workstation_connection_actions(state, preferences, kit)))
 }
 
-pub(crate) fn data_ingest_control(preferences: ViewPreferences, kit: &Kit) -> El {
-    floating_action_avatar(
-        "data-ingest-strip",
-        workstation_button(
-            ActionButton::icon_only("Ingest", &icons::PAPERCLIP)
-                .key(crate::data_catalog::INGEST)
-                .finish(MetalFinish::FracturedAvatar(StatusTone::Info)),
-            preferences,
-            kit,
-            State::open_analysis_import,
-        )
-        .help("Ingest"),
-    )
-}
-
 fn floating_action_avatar(key: &str, avatar: El) -> El {
     rune::el()
         .key(key)

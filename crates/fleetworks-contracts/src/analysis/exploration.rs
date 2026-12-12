@@ -26,6 +26,9 @@ pub struct ExplorationContext {
     pub eligible_lenses: Vec<Lens>,
     pub selection_reason: String,
     pub policy_version: String,
+    /// Run that this selection followed, when a verified run was advanced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_job_id: Option<String>,
 }
 
 impl ExplorationContext {
@@ -46,6 +49,7 @@ impl ExplorationContext {
             eligible_lenses,
             selection_reason,
             policy_version: "rule-based-v1".to_owned(),
+            previous_job_id: None,
         }
     }
 }
@@ -88,5 +92,28 @@ impl AnalysisExploration {
                 .eligible_lenses
                 .iter()
                 .any(|lens| *lens != self.run.lens)
+    }
+
+    /// Explain a terminal run that cannot start another exploration stage.
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<&'static str> {
+        match self.run.status {
+            RunStatus::Cancelled => Some("Exploration cancelled."),
+            RunStatus::Failed
+                if self.run.receipts.iter().any(|receipt| {
+                    receipt.stage == Stage::Analyze && receipt.status == StageStatus::Skipped
+                }) =>
+            {
+                Some("This lens produced no supported finding.")
+            }
+            RunStatus::Failed => Some("The run failed. Open its stage receipts for details."),
+            RunStatus::Completed if self.publication.is_none() => {
+                Some("No verified publication was saved for this run.")
+            }
+            RunStatus::Completed if !self.can_advance() => {
+                Some("No unused compatible lenses remain for this revision.")
+            }
+            _ => None,
+        }
     }
 }

@@ -1914,6 +1914,51 @@ mod tests {
     }
 
     #[test]
+    fn studio_moves_between_findings_without_changing_the_run_scope() {
+        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        let source = runtime.state.analysis.scope.clone();
+        assert!(runtime.find("analysis-product-coverage").is_some());
+        press(&mut runtime, "analysis-studio-next-step");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Publish));
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(runtime.state.analysis.scope, source);
+        press(&mut runtime, "analysis-exploration-verify");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Verify));
+        assert_eq!(exploration.review_step, 0);
+        assert!(runtime
+            .find("analysis-exploration-receipt-Verify")
+            .is_some());
+    }
+
+    #[test]
+    fn studio_restores_a_bookmarked_finding_by_identity() {
+        let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
+        press(&mut runtime, "analysis-studio-next-step");
+        press(&mut runtime, "analysis-studio-save-position");
+        press(&mut runtime, "analysis-exploration-verify");
+        press(&mut runtime, "analysis-studio-resume-position");
+        let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+        assert_eq!(exploration.review_phase, Some(Phase::Publish));
+        assert_eq!(exploration.review_step, 1);
+        assert_eq!(
+            exploration
+                .bookmark
+                .as_ref()
+                .and_then(|bookmark| bookmark.finding_id.as_deref()),
+            Some("studio-delivery-1"),
+        );
+    }
+
+    #[test]
+    fn data_catalog_keeps_ingest_next_to_the_filter() {
+        let runtime = runtime("data-collections", (640.0, 480.0));
+        assert!(runtime.find(crate::data_catalog::INGEST).is_some());
+        assert!(runtime.find("data-ingest-strip").is_none());
+    }
+
+    #[test]
     fn exploration_keeps_a_reviewed_stage_while_live_receipts_advance() {
         let mut runtime = runtime("exploration-verify", (1280.0, 800.0));
         assert!(runtime

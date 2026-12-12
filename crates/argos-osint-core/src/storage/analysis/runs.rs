@@ -98,6 +98,8 @@ pub async fn insert_exploration_in(
 ) -> Result<(), TxError> {
     if context.profile_job_id != plan.config.profile_job_id
         || !context.eligible_lenses.contains(&run.lens)
+        || context.previous_job_id.as_deref()
+            != previous.map(|previous| previous.run.job_id.as_str())
     {
         return Err(invalid("analysis_plan_mismatch"));
     }
@@ -650,8 +652,10 @@ pub async fn save_run_for_worker(
                 if run.receipts.iter().any(|receipt| {
                     receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
                 }) {
-                    let findings = Box::pin(graph::publish_in(&tx, &owner, run)).await?;
+                    let mut findings = Box::pin(graph::publish_in(&tx, &owner, run)).await?;
                     if !findings.is_empty() {
+                        crate::analysis::identify_findings(&run.job_id, &mut findings)
+                            .map_err(|_| invalid("analysis_payload_invalid"))?;
                         let mut published = run.clone();
                         published.findings.extend(findings);
                         payload = encode(&published)?;

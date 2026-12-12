@@ -725,6 +725,7 @@ async fn settings_value(
     ));
     settings.supports_next_routes = availability.is_some();
     settings.supports_threads = availability.is_some();
+    settings.supports_guided_inbox = availability.is_some();
     settings.supports_thread_deletion = availability.is_some();
     Ok(settings)
 }
@@ -850,6 +851,12 @@ pub(crate) async fn submit_request(
         }
     }
     let general = thread == Some(&QaThreadScope::General);
+    if general && request.next_route.is_none() && request.starter.is_none() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "Choose a suggested General question",
+        ));
+    }
     if general
         && request.inbox_notifications.as_ref().is_some_and(|groups| {
             groups.iter().any(|group| {
@@ -2638,7 +2645,7 @@ pub(crate) async fn open_thread_request(
         context.permits(Permission::ReadWorkstationActivity),
     );
     let actor = require(context, permission, None)?;
-    let thread = store::threads::open(&state.repo, &actor, &request.source)
+    let thread = store::threads::open_scope(&state.repo, &actor, &request.scope())
         .await
         .map_err(storage_error)?;
     context.revalidate(&state.repo).await?;

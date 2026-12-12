@@ -431,11 +431,7 @@ pub(super) fn model_ranked(
         return Ok(None);
     }
     let mut plans = Vec::new();
-    for config in [change_config(profile), link_config(profile)]
-        .into_iter()
-        .flatten()
-        .filter(|config| eligible(config.lens))
-    {
+    for config in combined_configs(profile).filter(|config| eligible(config.lens)) {
         if let Ok(plan) = plan(profile, config)? {
             plans.push(plan);
         }
@@ -456,6 +452,12 @@ pub(super) fn model_ranked(
     Ok(Some((plans.swap_remove(selected), lenses)))
 }
 
+pub(super) fn combined_configs(profile: &Checkpoint) -> impl Iterator<Item = ProductBuildConfig> {
+    [change_config(profile), link_config(profile)]
+        .into_iter()
+        .flatten()
+}
+
 fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let rows = profile.rows_profiled;
     let dates: Vec<_> = choices(
@@ -470,7 +472,7 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
     let groups: Vec<_> = choices(
         profile,
         |column| column.eligible_group(rows) && !column.identifier_or_label(),
-        |column| rows - column.column.missing,
+        |column| column.column.distinct_at_least,
         |column| column.named(&["region", "carrier", "site", "group", "category"]),
     )
     .into_iter()
@@ -495,6 +497,14 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
         .flatten()
         .cloned()
         .collect();
+    if let Some(field) = groups
+        .iter()
+        .flatten()
+        .copied()
+        .find(|index| !scope.fields.contains(&profile.columns[*index].column.name))
+    {
+        scope.fields.push(role_name(profile, field));
+    }
     Some(ProductBuildConfig::new(
         scope,
         Lens::ChangeInvestigation,
@@ -513,17 +523,18 @@ fn link_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
                 && column.column.distinct_at_least >= 2
                 && column.comparable_block()
                 && column.named(&[
-                    "entity", "vendor", "supplier", "code", "id", "name", "company",
+                    "entity", "vendor", "supplier", "code", "id", "name", "company", "address",
+                    "domain",
                 ])
         },
-        |column| column.column.distinct_at_least,
-        |column| column.named(&["entity", "vendor", "supplier"]),
+        |column| column.groups() as u64,
+        |column| column.named(&["address", "domain", "supplier"]),
     )
     .into_iter()
-    .take(2)
+    .take(3)
     .map(|index| role_name(profile, index))
     .collect();
-    if scope.fields.len() != 2 {
+    if scope.fields.len() < 2 {
         return None;
     }
     Some(ProductBuildConfig::new(

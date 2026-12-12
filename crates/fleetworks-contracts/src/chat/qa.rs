@@ -236,6 +236,9 @@ pub struct QaSettings {
     /// The companion stores durable, source-scoped Inbox conversations.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_threads: bool,
+    /// The companion supports guided General and fresh source launches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub supports_guided_inbox: bool,
     /// The companion accepts deleting a saved source conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_thread_deletion: bool,
@@ -264,6 +267,7 @@ impl QaSettings {
             decision: None,
             supports_next_routes: false,
             supports_threads: false,
+            supports_guided_inbox: false,
             supports_thread_deletion: false,
         }
     }
@@ -617,6 +621,9 @@ pub struct QaTurnRequest {
     /// A follow-up selected from a retained verified turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_route: Option<QaNextSelection>,
+    /// A starter prompt selected from the General workstation briefing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starter: Option<String>,
 }
 
 impl fmt::Debug for QaTurnRequest {
@@ -642,6 +649,7 @@ impl QaTurnRequest {
             inbox_notifications: None,
             job_notification: false,
             next_route: None,
+            starter: None,
         };
         request.validate()?;
         Ok(request)
@@ -675,6 +683,33 @@ impl QaTurnRequest {
         Ok(self)
     }
 
+    /// Bind a General question to an approved starter intent.
+    pub fn with_starter(mut self, starter: String) -> Result<Self, ChatInputError> {
+        self.starter = Some(starter);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Return the canonical prompt for a published starter intent.
+    #[must_use]
+    pub fn starter_prompt(starter: &str) -> Option<&'static str> {
+        Some(match starter {
+            "notifications" => "How many unread notifications are in my Inbox?",
+            "unresolved-checks" => "Which status checks are unresolved?",
+            "jobs" => "What is the current job activity?",
+            "cpu" => "How much CPU are we using?",
+            "memory" => "How much memory is in use?",
+            "disk" => "How much disk space is being used at the moment?",
+            "resources" => "What is our resource usage?",
+            "status" => "What is the current workstation status?",
+            "catalog" => "Does the catalog need seeding?",
+            "status-checks" => "Show me the workstation status checks.",
+            "running-jobs" => "What jobs are running?",
+            "queued-jobs" => "How many jobs are queued on this workstation?",
+            _ => return None,
+        })
+    }
+
     /// Bind this question to a saved conversation after adding any verified Next selection.
     pub fn with_thread(mut self, scope: QaThreadScope) -> Result<Self, ChatInputError> {
         self.thread = Some(scope);
@@ -699,6 +734,14 @@ impl QaTurnRequest {
         if let Some(selection) = &self.next_route {
             selection.validate()?;
             if self.job_notification || self.inbox_notifications.is_some() {
+                return Err(ChatInputError::InvalidNextRoute);
+            }
+        }
+        if let Some(starter) = &self.starter {
+            if self.thread != Some(QaThreadScope::General)
+                || self.next_route.is_some()
+                || Self::starter_prompt(starter) != Some(self.question.as_str())
+            {
                 return Err(ChatInputError::InvalidNextRoute);
             }
         }

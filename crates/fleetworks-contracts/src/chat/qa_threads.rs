@@ -28,14 +28,21 @@ pub const QA_MAX_THREADS: usize = 16;
 #[non_exhaustive]
 pub enum QaThreadScope {
     General,
-    Source { source: ChatSourceReference },
+    Source {
+        source: ChatSourceReference,
+    },
+    /// A source opened explicitly with a distinct launch identity.
+    SourceInstance {
+        source: ChatSourceReference,
+        instance_id: String,
+    },
 }
 
 impl fmt::Debug for QaThreadScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::General => f.write_str("General"),
-            Self::Source { .. } => f.write_str("Source(..)"),
+            Self::Source { .. } | Self::SourceInstance { .. } => f.write_str("Source(..)"),
         }
     }
 }
@@ -46,12 +53,17 @@ impl QaThreadScope {
     pub fn source(&self) -> Option<&ChatSourceReference> {
         match self {
             Self::General => None,
-            Self::Source { source } => Some(source),
+            Self::Source { source } | Self::SourceInstance { source, .. } => Some(source),
         }
     }
 
     /// Check the scope shape before the backend independently resolves its source.
     pub fn validate(&self) -> Result<(), ChatInputError> {
+        if let Self::SourceInstance { instance_id, .. } = self {
+            if !super::request_id(instance_id) {
+                return Err(ChatInputError::InvalidRequestId);
+            }
+        }
         self.source().map_or(Ok(()), validate_source)
     }
 }
@@ -63,12 +75,14 @@ fn validate_source(source: &ChatSourceReference) -> Result<(), ChatInputError> {
     source.validate()
 }
 
-/// Open or resume the conversation for one authorized source.
+/// Open an authorized source thread. A launch ID requests a new conversation.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct QaOpenThreadRequest {
     pub source: ChatSourceReference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
 }
 
 impl fmt::Debug for QaOpenThreadRequest {
@@ -80,14 +94,38 @@ impl fmt::Debug for QaOpenThreadRequest {
 impl QaOpenThreadRequest {
     /// Construct a request for one job or readiness check.
     pub fn new(source: ChatSourceReference) -> Result<Self, ChatInputError> {
-        let request = Self { source };
+        let request = Self {
+            source,
+            launch_id: None,
+        };
         request.validate()?;
         Ok(request)
     }
 
-    /// Validate the typed source before dispatch.
+    /// Bind the open request to one deliberate source activation and its retries.
+    pub fn with_launch_id(mut self, launch_id: String) -> Result<Self, ChatInputError> {
+        self.launch_id = Some(launch_id);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Return the same identity on each retry of this launch.
+    #[must_use]
+    pub fn scope(&self) -> QaThreadScope {
+        match &self.launch_id {
+            Some(instance_id) => QaThreadScope::SourceInstance {
+                source: self.source.clone(),
+                instance_id: instance_id.clone(),
+            },
+            None => QaThreadScope::Source {
+                source: self.source.clone(),
+            },
+        }
+    }
+
+    /// Validate the typed source and launch identity before dispatch.
     pub fn validate(&self) -> Result<(), ChatInputError> {
-        validate_source(&self.source)
+        self.scope().validate()
     }
 }
 

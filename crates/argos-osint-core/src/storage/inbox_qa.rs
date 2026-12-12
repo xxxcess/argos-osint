@@ -612,7 +612,7 @@ impl Exchange {
             Some(QaDialogueKind::Operational | QaDialogueKind::Clarification)
         );
         match thread {
-            QaThreadScope::Source { source } => {
+            QaThreadScope::Source { source } | QaThreadScope::SourceInstance { source, .. } => {
                 scoped_reply
                     && evidence
                         .sources

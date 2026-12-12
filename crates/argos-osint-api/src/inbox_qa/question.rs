@@ -127,6 +127,19 @@ pub(super) fn classify_source(question: &str, source: &ChatSourceReference) -> Q
     let intent = classify_with_source(question, Some(source.kind));
     match source.kind {
         ChatSourceKind::Job
+            if matches!(
+                current,
+                "what did this analysis find"
+                    | "what did the analysis find"
+                    | "summarize this analysis"
+                    | "summarize this product"
+                    | "explain this product"
+                    | "what evidence supports this product"
+            ) =>
+        {
+            Question::ExplainSelected
+        }
+        ChatSourceKind::Job
             if !includes(&words, &["cycle", "readiness", "indexing"])
                 && !words.windows(2).any(|pair| {
                     matches!(

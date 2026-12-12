@@ -339,12 +339,22 @@ impl State {
     }
 
     pub(super) fn open_inbox_source_thread(&mut self, source: SelectedSource, tx: &mut Tx) -> bool {
-        let Ok(request) = QaOpenThreadRequest::new(source.reference.clone()) else {
+        let request = QaOpenThreadRequest::new(source.reference.clone()).ok();
+        let request = if self.guided_inbox() {
+            if self.inbox_qa.threads.opening.is_some() {
+                return false;
+            }
+            let Ok(launch_id) = crate::platform::request_id() else {
+                return false;
+            };
+            request.and_then(|request| request.with_launch_id(launch_id).ok())
+        } else {
+            request
+        };
+        let Some(request) = request else {
             return false;
         };
-        let scope = QaThreadScope::Source {
-            source: source.reference.clone(),
-        };
+        let scope = request.scope();
         if self.inbox_qa.threads.is_deleting(&scope) {
             return false;
         }
@@ -425,12 +435,14 @@ impl State {
         self.set_inbox_thread(scope, source, opening, tx.clock());
         if !self.inbox.transcript_collapsed {
             tx.scroll_to_y(inbox::SCROLL, 0.0);
-            let focus =
-                if self.permission(Permission::SubmitInteractive) && self.inbox_generator_ready() {
-                    COMPOSER
-                } else {
-                    THREAD_TOGGLE
-                };
+            let focus = if self.permission(Permission::SubmitInteractive)
+                && self.inbox_generator_ready()
+                && self.can_type_inbox_question()
+            {
+                COMPOSER
+            } else {
+                THREAD_TOGGLE
+            };
             tx.focus(focus, tx.focus_visible());
         }
         self.poll_inbox_threads(tx.clock(), tx);
@@ -443,6 +455,7 @@ impl State {
         opening: Option<QaOpenThreadRequest>,
         now: f64,
     ) {
+        let guided = self.guided_inbox();
         let qa = &mut self.inbox_qa;
         qa.cancel_queued_explanation();
         let same_scope = scope == qa.threads.scope;
@@ -453,7 +466,22 @@ impl State {
         };
         if !same_scope {
             qa.history = TranscriptHistory::default();
-            qa.draft = rune::TextEdit::new("");
+            let restored = qa
+                .scoped_drafts
+                .remove(&scope)
+                .unwrap_or_else(|| rune::TextEdit::new(""));
+            let mut previous = std::mem::replace(&mut qa.draft, restored);
+            if guided
+                && qa.threads.scope.source().is_some()
+                && !previous.text.trim().is_empty()
+                && qa.scoped_drafts.len() < QA_MAX_THREADS
+            {
+                // The active editor may hold a platform composition. Save only committed text.
+                qa.scoped_drafts.insert(
+                    qa.threads.scope.clone(),
+                    rune::TextEdit::new(std::mem::take(&mut previous.text)),
+                );
+            }
         } else {
             qa.history.select(None);
         }
@@ -859,6 +887,7 @@ impl State {
             .entries
             .retain(|entry| &entry.scope != scope);
         self.select_general_inbox_thread(tx);
+        self.inbox_qa.scoped_drafts.remove(scope);
         if keep_list {
             self.inbox_qa.threads.list_open = true;
             if !self.inbox.transcript_collapsed {
@@ -1058,6 +1087,9 @@ fn thread_list_content(
 fn thread_row_key(scope: &QaThreadScope) -> Option<String> {
     match scope {
         QaThreadScope::General => Some(GENERAL_ROW.to_owned()),
+        QaThreadScope::SourceInstance { instance_id, .. } => {
+            Some(format!("inbox-qa-thread-instance-{instance_id}"))
+        }
         QaThreadScope::Source { source, .. } => {
             let prefix = if source.kind == ChatSourceKind::Job {
                 "job"
@@ -1085,8 +1117,12 @@ fn thread_row(
     let threads = &state.inbox_qa.threads;
     let glyph = match scope {
         QaThreadScope::General => &icons::CHAT_THREADS,
-        QaThreadScope::Source { source, .. } if source.kind == ChatSourceKind::Job => &icons::JOBS,
-        QaThreadScope::Source { .. } => &icons::INBOX,
+        QaThreadScope::Source { source, .. } | QaThreadScope::SourceInstance { source, .. }
+            if source.kind == ChatSourceKind::Job =>
+        {
+            &icons::JOBS
+        }
+        QaThreadScope::Source { .. } | QaThreadScope::SourceInstance { .. } => &icons::INBOX,
         _ => return rune::row().a11y_hidden(),
     };
     let selected = *scope == threads.scope;

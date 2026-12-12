@@ -32,9 +32,9 @@ The stored profile suggests these products as it accumulates evidence for their 
 
 | Product | Qualifying data and result |
 | --- | --- |
-| Change investigation | A dated field, categorical group, and numeric measure. Compares the latest two observed consecutive UTC weeks and shows eligible counts, within-group change, and the effect of changing group shares. |
+| Change investigation | A dated field, categorical group, and numeric measure. Compares the latest two observed consecutive UTC weeks and shows eligible counts, within-group change, and the effect of changing group shares. Select one additional categorical field to break down the recurring group with the largest contribution. |
 | Entity link review | Shared comparable attributes. Combines field quality, ranked candidate pairs, a side-by-side comparison, and the highest-ranked pair's bounded neighborhood. With selected prose, **Similar text for review** can surface additional pairs with source row links. |
-| Model readiness | An explicitly chosen target. Shows target and split-key coverage, leakage checks, and the proposed holdout. A baseline is evaluated when the split qualifies. Grouped or dated numeric regression can publish its readiness findings before a supported model evaluation is available. |
+| Model readiness | An explicitly chosen target. Shows target and split-key coverage, leakage checks, and the proposed holdout. When the order field is a prediction cutoff, the check screens date features whose populated values all come later. It reports feature coverage by target value and blocks evaluation until the future feature is excluded. A baseline is evaluated when the split qualifies. |
 
 After source verification, the text review samples up to 12 rows and clips excerpts from one selected prose field at 384 bytes. It uses MiniLM when the local model is already loaded and falls back to word overlap. The saved **Inferred** review retains scores and source row references. Open both rows to compare IDs, amounts, dates, and conflicting wording before resolving identity.
 
@@ -57,6 +57,8 @@ The companion reuses the Jobs outbox and native worker. Jobs enter analysis when
 ## Scope and evidence
 
 Profiling and full-source reducers scan the pinned SurrealDB records in bounded pages. A large-source statistical output reports its scanned and eligible populations separately. Chart values, counts, units, and evidence references are stored with the verified findings. For large distributions beyond the bounded distinct-value tracker, Spectrum retains numeric summaries and coverage tables. Algorithms that use a 4,096-row or 16 MiB input window report the window and their local limits. Shared attributes and similar records produce candidate observations, while recorded edges require source identifiers.
+
+New stage receipts identify the input method and actual rows examined. A source window can contain the entire revision when the data fits within its limits. Check the examined count against the recorded total when available. The finding denominator describes the population used in a particular calculation and can be smaller. New findings have stable IDs scoped to their run. Historical findings remain readable without these links.
 
 Spectrum uses the first eight scanned records to choose up to six numeric measures. It keeps explicitly assigned group, order and target fields, and headers that indicate IDs or categories, outside the projection. The online covariance reducer includes every complete row in the scan. It reports a component when at least eight rows and three quarters of scanned records are complete and the first component explains at least 80% of standardized variance. The component reports those counts, field weights and examples from the original revision. Raw values and typed summaries remain visible.
 

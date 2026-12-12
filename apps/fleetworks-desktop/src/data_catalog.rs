@@ -159,7 +159,10 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                 Load::Ready(_) => rune::col()
                     .gap(4.0)
                     .child(views::quiet("No ingested datasets yet", kit))
-                    .children(can_ingest.then(|| views::quiet("Select Ingest to add a CSV.", kit))),
+                    .children(
+                        can_ingest
+                            .then(|| views::quiet("Select Ingest CSV to add a dataset.", kit)),
+                    ),
                 Load::Failed(_) => rune::el(),
                 _ => loading(kit),
             };
@@ -207,9 +210,6 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
         );
     }
 
-    if can_ingest {
-        catalog = catalog.child(rune::el().h(52.0).a11y_hidden());
-    }
     let offset = Rc::clone(&state.data_catalog.scroll);
     rune::el()
         .key("data-catalog")
@@ -228,10 +228,25 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .pt(18.0)
                         .gap(4.0)
                         .child(
-                            rune::col()
+                            rune::row()
                                 .w_full()
-                                .max_w(560.0)
-                                .child(name_filter(state, kit)),
+                                .flex_wrap()
+                                .center_y()
+                                .gap(8.0)
+                                .child(
+                                    rune::col()
+                                        .grow(1.0)
+                                        .min_w(170.0)
+                                        .max_w(560.0)
+                                        .child(name_filter(state, kit)),
+                                )
+                                .children(can_ingest.then(|| {
+                                    ActionButton::new("Ingest CSV")
+                                        .key(INGEST)
+                                        .icon(&icons::PAPERCLIP)
+                                        .on_press_tx(State::open_analysis_import)
+                                        .build(kit, preferences, None)
+                                })),
                         )
                         .children((count >= MAX_CSV_DATASETS).then(|| {
                             views::quiet(
@@ -246,7 +261,6 @@ pub(crate) fn view(state: &State, preferences: ViewPreferences, kit: &Kit) -> El
                         .on_scroll_offset(move |position| offset.set(position.offset[1])),
                 ),
         )
-        .children(can_ingest.then(|| views::data_ingest_control(preferences, kit)))
 }
 
 fn name_filter(state: &State, kit: &Kit) -> El {

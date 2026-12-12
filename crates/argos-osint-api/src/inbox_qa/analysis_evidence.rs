@@ -3,6 +3,7 @@
 use std::fmt::Write;
 
 use fleetworks_contracts::analysis::AnalysisRun;
+use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::FindingData;
@@ -98,6 +99,12 @@ pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
             " Graph previews show {recorded} recorded, {shared} shared-attribute, and {candidate} candidate links."
         );
     }
+    if let Some(values) = reproducible
+        .iter()
+        .find_map(|finding| chart_summary(finding))
+    {
+        let _ = write!(text, " {values}");
+    }
     let mut evidence = Vec::with_capacity(2);
     for id in std::iter::once(first)
         .chain(verification)
@@ -114,6 +121,42 @@ pub(super) fn explanation(run: &AnalysisRun) -> Option<String> {
         let _ = write!(text, " Evidence row IDs include {}.", evidence.join(", "));
     }
     Some(text)
+}
+
+fn chart_summary(finding: &Finding) -> Option<String> {
+    if finding.stage != Stage::Analyze || finding.verification != Verification::Observed {
+        return None;
+    }
+    let chart = finding.chart.as_ref()?;
+    let unit = match chart.unit.to_ascii_lowercase().as_str() {
+        "minutes" => "minutes",
+        "seconds" => "seconds",
+        "records" => "records",
+        "percent" | "%" => "percent",
+        _ => return None,
+    };
+    let (start, end) = match chart.kind {
+        ChartKind::Line if chart.marks.len() > 1 => {
+            let first = chart.marks.first()?;
+            let last = chart.marks.last()?;
+            if first
+                .position
+                .zip(last.position)
+                .is_none_or(|(a, b)| a >= b)
+            {
+                return None;
+            }
+            (&first.value, &last.value)
+        }
+        ChartKind::Paired if chart.marks.len() == 1 => {
+            let mark = chart.marks.first()?;
+            (mark.comparison.as_ref()?, &mark.value)
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "The first and last displayed measurements are {start} and {end} {unit}."
+    ))
 }
 
 fn group_sizes(finding: &Finding) -> Option<(u64, u64)> {

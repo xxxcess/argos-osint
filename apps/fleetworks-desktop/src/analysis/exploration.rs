@@ -7,13 +7,19 @@ use fleetworks_contracts::analysis::AnalysisRequest;
 use fleetworks_contracts::analysis::AnalysisResponse;
 use fleetworks_contracts::analysis::AnalysisRun;
 use fleetworks_contracts::analysis::AnalysisScope;
+use fleetworks_contracts::analysis::Finding;
 use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
+use fleetworks_contracts::analysis::Verification;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_FEATURE;
 use fleetworks_contracts::analysis::ANALYSIS_EXPLORATION_NEXT_FEATURE;
 use fleetworks_contracts::context::Permission;
+use fleetworks_workstation::native::canonical_target_origin;
+use fleetworks_workstation::native::AnalysisBookmark;
 use rune::Tx;
+use sha2::Digest;
+use sha2::Sha256;
 
 use crate::app::Load;
 use crate::app::State;
@@ -24,11 +30,13 @@ use super::ProductModal;
 use super::ProductView;
 
 pub(crate) const ENTRY_KEY: &str = "analysis-exploration-open";
+pub(crate) const BACK_KEY: &str = "analysis-exploration-back";
 pub(crate) const PRODUCT_KEY: &str = "analysis-exploration-product";
 
-/// The exploration view projects its own four milestones from persisted job receipts.
+/// Studio navigation projects five views from the source and persisted receipts.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Phase {
+    Ingest,
     Initialize,
     Explore,
     Verify,
@@ -36,8 +44,13 @@ pub(crate) enum Phase {
 }
 
 impl Phase {
-    pub(crate) const ALL: [Self; 4] =
-        [Self::Initialize, Self::Explore, Self::Verify, Self::Publish];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Ingest,
+        Self::Initialize,
+        Self::Explore,
+        Self::Verify,
+        Self::Publish,
+    ];
 
     pub(crate) fn from_stage(stage: Stage) -> Option<Self> {
         match stage {
@@ -60,19 +73,47 @@ impl Phase {
 
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Self::Initialize => "Initialize knowledge graph",
-            Self::Explore => "Explore with the selected lens",
-            Self::Verify => "Verify meaningful findings",
-            Self::Publish => "Result",
+            Self::Ingest => "Dataset intake",
+            Self::Initialize => "Understand the source",
+            Self::Explore => "Explore meaningful patterns",
+            Self::Verify => "Verify the evidence",
+            Self::Publish => "Products",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Initialize => "Initialize",
+            Self::Ingest => "Ingest",
+            Self::Initialize => "Understand",
             Self::Explore => "Explore",
             Self::Verify => "Verify",
-            Self::Publish => "Publish",
+            Self::Publish => "Products",
+        }
+    }
+
+    fn bookmark_stage(self) -> Stage {
+        match self {
+            Self::Ingest => Stage::Ingest,
+            Self::Initialize => Stage::Extract,
+            Self::Explore => Stage::Analyze,
+            Self::Verify => Stage::Verify,
+            Self::Publish => Stage::Publish,
+        }
+    }
+
+    fn from_bookmark(stage: Stage) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|phase| phase.bookmark_stage() == stage)
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Ingest => "analysis-exploration-ingest",
+            Self::Initialize => "analysis-exploration-initialize",
+            Self::Explore => "analysis-exploration-explore",
+            Self::Verify => "analysis-exploration-verify",
+            Self::Publish => "analysis-exploration-publish",
         }
     }
 }
@@ -90,7 +131,17 @@ pub(crate) struct Exploration {
     pub(crate) open: bool,
     pub(crate) snapshot: Option<Box<AnalysisExploration>>,
     pub(crate) review_phase: Option<Phase>,
+    pub(crate) review_step: usize,
+    pub(crate) entry_offset: (f32, f32),
+    /// Remaining admissions for an explicitly started automatic exploration.
+    pub(crate) automatic_remaining: u8,
     pub(crate) details: bool,
+    pub(crate) evidence_path: bool,
+    pub(crate) bookmark: Option<AnalysisBookmark>,
+    pub(crate) bookmark_error: Option<String>,
+    pub(crate) bookmark_loading: bool,
+    restoring_bookmark: Option<AnalysisBookmark>,
+    pub(crate) bookmark_live: Option<Box<AnalysisExploration>>,
     pub(crate) checked: bool,
     pub(crate) read_error: Option<String>,
     pub(crate) action_error: Option<String>,
@@ -108,7 +159,16 @@ impl Exploration {
             open: false,
             snapshot: None,
             review_phase: None,
+            review_step: 0,
+            entry_offset: (0.0, 0.0),
+            automatic_remaining: 0,
             details: false,
+            evidence_path: false,
+            bookmark: None,
+            bookmark_error: None,
+            bookmark_loading: false,
+            restoring_bookmark: None,
+            bookmark_live: None,
             checked: false,
             read_error: None,
             action_error: None,
@@ -153,7 +213,10 @@ impl Exploration {
             .is_none_or(|prior| prior.run.job_id != snapshot.run.job_id)
         {
             self.review_phase = None;
+            self.review_step = 0;
+            self.entry_offset = (0.0, 0.0);
             self.details = false;
+            self.evidence_path = false;
         }
         self.snapshot = Some(snapshot);
         true
@@ -214,12 +277,206 @@ impl State {
             exploration.open = true;
         }
         self.read_analysis_exploration();
-        tx.focus(ENTRY_KEY, tx.focus_visible());
+        self.analysis_bookmark_effect(None);
+        tx.focus(BACK_KEY, tx.focus_visible());
+        tx.scroll_into_view(BACK_KEY.to_owned());
+    }
+
+    fn analysis_bookmark_scope(&self) -> Option<String> {
+        let exploration = self.analysis.exploration.as_ref()?;
+        let context = self.registration.context.as_ref()?;
+        if !self.analysis_exploration_supported() {
+            return None;
+        }
+        let origin = canonical_target_origin(&self.connection.origin.text).ok()?;
+        let scope = serde_json::to_vec(&(
+            self.backend_kind,
+            origin,
+            &context.deployment_id,
+            &context.registration_id,
+            &context.workstation_id,
+            context.registration_revision,
+            context.scope_revision,
+            &context.access_epoch,
+            &exploration.scope.dataset,
+            &exploration.scope.revision,
+        ))
+        .ok()?;
+        Some(format!("{:x}", Sha256::digest(scope)))
+    }
+
+    pub(crate) fn can_save_analysis_position(&self) -> bool {
+        self.analysis
+            .exploration
+            .as_ref()
+            .is_some_and(|exploration| {
+                exploration.open
+                    && exploration.snapshot.is_some()
+                    && !exploration.bookmark_loading
+                    && !exploration.changing()
+                    && !exploration.reading()
+            })
+            && (self.fixture
+                || (self.workspaces.container.is_some()
+                    && self.analysis_bookmark_scope().is_some()))
+    }
+
+    pub(crate) fn save_analysis_position(&mut self) {
+        if !self.can_save_analysis_position() {
+            return;
+        }
+        let Some(exploration) = &self.analysis.exploration else {
+            return;
+        };
+        let Some(snapshot) = &exploration.snapshot else {
+            return;
+        };
+        let phase = exploration
+            .review_phase
+            .unwrap_or_else(|| Phase::current(&snapshot.run));
+        let finding_id = stage_findings(snapshot, phase)
+            .get(exploration.review_step)
+            .and_then(|(_, finding)| finding.id.clone());
+        self.analysis_bookmark_effect(Some(AnalysisBookmark {
+            job_id: snapshot.run.job_id.clone(),
+            stage: phase.bookmark_stage(),
+            finding_id,
+        }));
+    }
+
+    fn analysis_bookmark_effect(&mut self, save: Option<AnalysisBookmark>) {
+        if self.fixture {
+            if let (Some(exploration), Some(bookmark)) = (&mut self.analysis.exploration, save) {
+                exploration.bookmark = Some(bookmark);
+            }
+            return;
+        }
+        let (Some(key), Some(container), Some(services)) = (
+            self.analysis_bookmark_scope(),
+            self.workspaces.container.clone(),
+            &self.services,
+        ) else {
+            return;
+        };
+        let Some(ui) = services.ui.get().cloned() else {
+            return;
+        };
+        let generation = self.analysis.exploration_generation;
+        let origin_revision = self.origin_revision();
+        if let Some(exploration) = &mut self.analysis.exploration {
+            if exploration.bookmark_loading {
+                return;
+            }
+            exploration.bookmark_loading = true;
+            exploration.bookmark_error = None;
+        }
+        services.runtime.spawn(async move {
+            let storage_key = key.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                if let Some(bookmark) = save {
+                    container.save_analysis_bookmark(&storage_key, bookmark)?;
+                }
+                container.analysis_bookmark(&storage_key)
+            })
+            .await;
+            ui.update(move |state, _| {
+                if state.analysis.exploration_generation != generation
+                    || state.origin_revision() != origin_revision
+                    || state.analysis_bookmark_scope().as_ref() != Some(&key)
+                {
+                    return;
+                }
+                let Some(exploration) = &mut state.analysis.exploration else {
+                    return;
+                };
+                exploration.bookmark_loading = false;
+                match result {
+                    Ok(Ok(bookmark)) => exploration.bookmark = bookmark,
+                    _ => {
+                        exploration.bookmark_error =
+                            Some("The saved position could not be accessed.".to_owned())
+                    }
+                }
+            });
+        });
+    }
+
+    pub(crate) fn restore_analysis_position(&mut self, tx: &mut Tx) {
+        if !self.can_save_analysis_position() {
+            return;
+        }
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        let Some(bookmark) = exploration.bookmark.clone() else {
+            return;
+        };
+        exploration.automatic_remaining = 0;
+        if self.fixture
+            && exploration
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.run.job_id == bookmark.job_id)
+        {
+            exploration.apply_bookmark(&bookmark);
+            tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+            return;
+        }
+        let job_id = bookmark.job_id.clone();
+        exploration.restoring_bookmark = Some(bookmark);
+        self.send_analysis_exploration(AnalysisRequest::ExplorationJob { job_id }, Operation::Read);
+        tx.scroll_to_y("analysis-exploration-scroll", 0.0);
+    }
+
+    pub(crate) fn return_to_analysis_live(&mut self, tx: &mut Tx) {
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        let refresh = if let Some(live) = exploration.bookmark_live.take() {
+            exploration.snapshot = Some(live);
+            true
+        } else {
+            false
+        };
+        exploration.review_phase = None;
+        exploration.review_step = 0;
+        exploration.entry_offset = (0.0, 0.0);
+        if let Some(snapshot) = &exploration.snapshot {
+            let key = Phase::current(&snapshot.run).key();
+            tx.focus(key, tx.focus_visible());
+            tx.scroll_into_view(key.to_owned());
+        }
+        if refresh {
+            self.read_analysis_exploration();
+        }
+    }
+
+    pub(crate) fn select_analysis_stage(&mut self, phase: Phase, tx: &mut Tx) {
+        let Some(exploration) = &mut self.analysis.exploration else {
+            return;
+        };
+        let Some(snapshot) = &exploration.snapshot else {
+            return;
+        };
+        let live = Phase::current(&snapshot.run);
+        if !exploration.open || phase > live {
+            return;
+        }
+        let previous = exploration.review_phase.unwrap_or(live);
+        exploration.review_phase = Some(phase);
+        if previous != phase {
+            exploration.review_step = 0;
+            let direction = if phase > previous { 1.0 } else { -1.0 };
+            exploration.entry_offset = (18.0 * direction, 0.0);
+        }
+        tx.focus(phase.key(), tx.focus_visible());
+        tx.scroll_to_y("analysis-exploration-scroll", 0.0);
     }
 
     pub(crate) fn hide_analysis_exploration(&mut self) {
         if let Some(exploration) = &mut self.analysis.exploration {
             exploration.open = false;
+            exploration.automatic_remaining = 0;
         }
     }
 
@@ -260,6 +517,22 @@ impl State {
             }
         };
         self.send_analysis_exploration(request, Operation::Read);
+    }
+
+    pub(crate) fn start_automatic_analysis_exploration(&mut self, tx: &mut Tx) {
+        if !self.analysis_exploration_next_supported() {
+            return;
+        }
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.automatic_remaining = 3;
+        }
+        self.start_analysis_exploration(tx);
+    }
+
+    pub(crate) fn stop_automatic_analysis_exploration(&mut self) {
+        if let Some(exploration) = &mut self.analysis.exploration {
+            exploration.automatic_remaining = 0;
+        }
     }
 
     pub(crate) fn start_analysis_exploration(&mut self, tx: &mut Tx) {
@@ -312,12 +585,16 @@ impl State {
             tx.focus("analysis-exploration-initialize", tx.focus_visible());
             tx.scroll_into_view("analysis-exploration-initialize".to_owned());
         }
+        if exploration.start_request.is_none() {
+            exploration.automatic_remaining = exploration.automatic_remaining.saturating_sub(1);
+        }
         // A lost submission reply must not create a second exploration job.
         exploration.start_request = Some(request.clone());
         self.send_analysis_exploration(request, Operation::Start);
     }
 
     pub(crate) fn cancel_analysis_exploration(&mut self) {
+        self.stop_automatic_analysis_exploration();
         let Some(snapshot) = self
             .analysis
             .exploration
@@ -387,6 +664,31 @@ impl State {
     pub(super) fn poll_analysis_exploration(&mut self, now: f64, tx: &mut Tx) -> bool {
         if !self.analysis_exploration_supported() {
             return false;
+        }
+        let can_continue = self.analysis_exploration_next_supported() && self.analysis_can_run();
+        if let Some(exploration) = &mut self.analysis.exploration {
+            if exploration.automatic_remaining > 0
+                && exploration.open
+                && exploration.operation.is_none()
+                && exploration.start_request.is_none()
+                && exploration
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !super::active(&snapshot.run))
+            {
+                if exploration.review_phase.is_some() {
+                    return false;
+                }
+                if can_continue
+                    && exploration.read_error.is_none()
+                    && exploration.action_error.is_none()
+                    && exploration.next_job().is_some()
+                {
+                    self.start_analysis_exploration(tx);
+                    return true;
+                }
+                exploration.automatic_remaining = 0;
+            }
         }
         let Some(exploration) = self.analysis.exploration.as_mut().filter(|exploration| {
             exploration.open
@@ -490,15 +792,57 @@ impl State {
 }
 
 impl Exploration {
+    fn apply_bookmark(&mut self, bookmark: &AnalysisBookmark) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let Some(phase) = Phase::from_bookmark(bookmark.stage) else {
+            return;
+        };
+        if snapshot.run.job_id != bookmark.job_id || phase > Phase::current(&snapshot.run) {
+            return;
+        }
+        self.review_phase = Some(phase);
+        let step = bookmark.finding_id.as_ref().and_then(|id| {
+            stage_findings(snapshot, phase)
+                .iter()
+                .position(|(_, finding)| finding.id.as_ref() == Some(id))
+        });
+        self.review_step = step.unwrap_or(0);
+        self.bookmark_error = if bookmark.finding_id.is_some() && step.is_none() {
+            Some("The saved finding is unavailable. Opened the saved stage.".to_owned())
+        } else {
+            None
+        };
+        self.entry_offset = (0.0, 0.0);
+    }
+
     fn complete(&mut self, operation: Operation, result: Result<AnalysisResponse, String>) {
         self.request = None;
         self.operation = None;
+        let bookmark = self.restoring_bookmark.take();
         let error = match (operation, result) {
             (
                 Operation::Start | Operation::Read,
                 Ok(AnalysisResponse::Exploration(Some(snapshot))),
             ) => {
-                if self.accept(snapshot) {
+                let live = bookmark.as_ref().and_then(|bookmark| {
+                    self.snapshot
+                        .as_ref()
+                        .filter(|prior| prior.run.job_id != bookmark.job_id)
+                        .cloned()
+                });
+                if bookmark
+                    .as_ref()
+                    .is_none_or(|bookmark| bookmark.job_id == snapshot.run.job_id)
+                    && self.accept(snapshot)
+                {
+                    if let Some(bookmark) = &bookmark {
+                        if self.bookmark_live.is_none() {
+                            self.bookmark_live = live;
+                        }
+                        self.apply_bookmark(bookmark);
+                    }
                     self.checked = true;
                     if self.start_request.is_some() {
                         self.action_error = None;
@@ -507,7 +851,11 @@ impl Exploration {
                     self.read_error = None;
                     return;
                 }
-                "The companion returned a different dataset revision.".to_owned()
+                if bookmark.is_some() {
+                    "The bookmarked run does not match this dataset revision.".to_owned()
+                } else {
+                    "The companion returned a different dataset revision.".to_owned()
+                }
             }
             (Operation::Read, Ok(AnalysisResponse::Exploration(None)))
                 if self.snapshot.is_none() =>
@@ -537,4 +885,42 @@ impl Exploration {
             self.action_error = Some(error);
         }
     }
+}
+
+pub(crate) fn stage_findings(
+    snapshot: &AnalysisExploration,
+    phase: Phase,
+) -> Vec<(usize, &Finding)> {
+    let run = &snapshot.run;
+    if phase < Phase::Explore
+        || (phase == Phase::Publish && (snapshot.publication.is_none() || !super::published(run)))
+    {
+        return Vec::new();
+    }
+    let mut findings: Vec<_> = run
+        .findings
+        .iter()
+        .enumerate()
+        .filter(|(_, finding)| {
+            let for_lens = finding.lens.is_none_or(|lens| lens == run.lens);
+            let computation = finding.stage < Stage::Verify;
+            let supported = !matches!(
+                finding.verification,
+                Verification::Unsupported | Verification::Rejected
+            );
+            for_lens
+                && match phase {
+                    Phase::Explore => computation,
+                    Phase::Verify => finding.stage <= Stage::Verify,
+                    Phase::Publish => computation && supported,
+                    _ => false,
+                }
+        })
+        .collect();
+    findings.sort_by_key(|(_, finding)| {
+        let preferred_stage = finding.stage == super::lens_stage(run.lens);
+        let visual = finding.chart.is_some() || finding.data.is_some();
+        (!preferred_stage, !visual)
+    });
+    findings
 }

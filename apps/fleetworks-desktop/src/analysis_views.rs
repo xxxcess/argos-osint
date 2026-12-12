@@ -20,6 +20,8 @@ use fleetworks_contracts::analysis::RunStatus;
 use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use fleetworks_contracts::analysis::Verification;
+use fleetworks_contracts::chat::ChatSourceKind;
+use fleetworks_contracts::chat::ChatSourceReference;
 use fleetworks_workstation::native::ProductBuildAction;
 use rune::Cx;
 use rune::El;
@@ -216,7 +218,9 @@ pub(crate) fn data_page(state: &State, cx: &Cx<State>, kit: &Kit, layers: &mut V
     let content = match state.analysis.data {
         Some(DataPage::Import) => import_page(state, preferences, kit),
         Some(DataPage::Profile) => {
-            exploration::dialog(state, cx, preferences, kit, layers);
+            if let Some(journey) = exploration::page(state, cx, preferences, kit) {
+                return journey;
+            }
             profile_page(state, cx, preferences, kit)
         }
         Some(DataPage::OpeningJob) => opening_job(state, preferences, kit),
@@ -1050,7 +1054,8 @@ fn product_overview(
         let review_table = matches!(run.lens, Lens::EntityLinkReview | Lens::Spectrum)
             && finding.stage == Stage::Analyze
             && matches!(&finding.data, Some(FindingData::Table { .. }));
-        (graphical || review_table).then_some(index)
+        let supported = !matches!(finding.verification, Verification::Unsupported | Verification::Rejected);
+        (supported && (graphical || review_table)).then_some(index)
     }).collect();
     options.sort_by_key(|&index| {
         let finding = &run.findings[index];
@@ -1082,12 +1087,22 @@ fn product_overview(
             .findings
             .iter()
             .enumerate()
-            .find(|(_, finding)| finding.stage == Stage::Analyze && finding.data.is_some())
+            .find(|(_, finding)| {
+                finding.stage == Stage::Analyze
+                    && finding.data.is_some()
+                    && !matches!(
+                        finding.verification,
+                        Verification::Unsupported | Verification::Rejected
+                    )
+            })
             .or_else(|| {
-                run.findings
-                    .iter()
-                    .enumerate()
-                    .find(|(_, finding)| finding.data.is_some())
+                run.findings.iter().enumerate().find(|(_, finding)| {
+                    finding.data.is_some()
+                        && !matches!(
+                            finding.verification,
+                            Verification::Unsupported | Verification::Rejected
+                        )
+                })
             });
         let mut summary = rune::col().gap(8.0).w_full().min_w(0.0);
         if let Some((_, finding)) = legacy {
@@ -1264,14 +1279,64 @@ fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
     })
 }
 
+fn ask_product(
+    state: &State,
+    run: &AnalysisRun,
+    title: &str,
+    preferences: ViewPreferences,
+    kit: &Kit,
+) -> Option<El> {
+    if !analysis::published(run) || !state.can_start_inbox_explanation() {
+        return None;
+    }
+    let source = ChatSourceReference::new(ChatSourceKind::Job, run.job_id.clone()).ok()?;
+    let title = title.to_owned();
+    Some(
+        ActionButton::new("Ask Assistant")
+            .key("analysis-product-ask-assistant")
+            .icon(&icons::ASSISTANT_EXPLAIN)
+            .on_press_tx(move |state: &mut State, tx| {
+                state.explain_inbox_source(
+                    &source,
+                    &title,
+                    crate::inbox_qa::ExplainOrigin::Analysis,
+                    tx,
+                );
+            })
+            .build(kit, preferences, None),
+    )
+}
+
 fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
     let receipt = run
         .receipts
         .iter()
-        .find(|receipt| receipt.stage == Stage::Publish)?;
-    let coverage = receipt.rows_total.map_or_else(
-        || format!("{} rows scanned", receipt.rows_read),
-        |total| format!("{} of {total} rows scanned", receipt.rows_read),
+        .find(|receipt| receipt.stage == Stage::Verify && receipt.status == StageStatus::Complete)
+        .or_else(|| {
+            run.receipts.iter().find(|receipt| {
+                receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
+            })
+        })?;
+    let coverage = receipt.coverage.as_ref().map_or_else(
+        || match receipt.rows_total {
+            Some(total) => format!(
+                "{} of {total} rows examined · Coverage method unavailable",
+                receipt.rows_read
+            ),
+            None => format!("{} rows examined · Total unknown", receipt.rows_read),
+        },
+        |coverage| match coverage.total_rows {
+            Some(total) => format!(
+                "{} of {total} rows examined · {}",
+                coverage.rows_examined,
+                coverage.method.label()
+            ),
+            None => format!(
+                "{} rows examined · {} · Total unknown",
+                coverage.rows_examined,
+                coverage.method.label()
+            ),
+        },
     );
     Some(quiet(coverage, kit).key("analysis-product-coverage").wrap())
 }
@@ -1763,7 +1828,8 @@ fn lens_page(
                     )
                     .key("analysis-product-published"),
                 )
-                .children(published_coverage(run, kit)),
+                .children(published_coverage(run, kit))
+                .children(ask_product(state, run, title, preferences, kit)),
         );
     } else {
         body = body.child(plan_preview(lens, preferences, kit));

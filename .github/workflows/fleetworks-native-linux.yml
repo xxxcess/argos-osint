@@ -573,6 +573,10 @@ jobs:
             --scene analysis-exploration-explore \
             --scene analysis-exploration-verify \
             --scene analysis-exploration-publish \
+            --scene analysis-studio-delivery \
+            --scene analysis-studio-suppliers \
+            --scene analysis-studio-churn \
+            --scene analysis-studio-assistant \
             --scene analysis-exploration-no-finding \
             --scene analysis-exploration-reconnecting \
             --scene analysis-jobs-running \
@@ -743,6 +747,18 @@ jobs:
           python3 scripts/fleetworks_verify.py timed --phase linux-native-http-ipc-parity -- \
             python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} \
               -p argos-api-host --features embedded --test http_ipc_parity -- --nocapture --test-threads=1
+
+      - name: Verify the three Dataset Studio CSV fixtures with packaged Embedded
+        if: inputs.profile == 'debug'
+        env:
+          ARGOS_SURREAL_MODE: embedded
+          ARGOS_SURREAL_REQUIRED: "1"
+          FLEETWORKS_PARITY_REQUIRE_COMPANION: "1"
+          FLEETWORKS_PARITY_COMPANION_PATH: ${{ runner.temp }}/linux-native-extract/Fleetworks-linux-x86_64/bin/argos-api-host
+        run: |
+          python3 scripts/fleetworks_verify.py timed --phase linux-native-dataset-studio -- \
+            python3 scripts/agent_cargo.py test --locked --target ${{ matrix.target }} \
+              -p argos-api-host --features embedded --test dataset_studio -- --nocapture --test-threads=1
 
       - name: Include phase timings in Linux native evidence
         if: always()

@@ -1070,12 +1070,59 @@ mod native {
         }
     }
 
+    fn analysis_studio_assistant(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        assert!(state.seed_analysis_fixture("studio-delivery"));
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.seed_inbox_qa_drawer_fixture();
+        let job = ChatSourceReference::new(ChatSourceKind::Job, "fixture-exploration".into())
+            .expect("fixture publication job");
+        let scope = QaThreadScope::SourceInstance {
+            source: job.clone(),
+            instance_id: "fixture-studio-conversation".into(),
+        };
+        let title = "Delivery change investigation";
+        let question = "How did delivery times change?";
+        let answer = "Mean North delivery time rose from 54 to 72 minutes. The current evidence does not show why.";
+        let mut turn = QaTurn::queued(
+            "fixture-studio-qa-turn".into(),
+            "fixture-studio-qa-request".into(),
+            question.into(),
+        );
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 4;
+        turn.accepted_at = Some(1_767_225_628);
+        turn.completed_at = Some(1_767_225_630);
+        turn.reply = Some(answer.into());
+        turn.findings.push(QaFinding::new(
+            job,
+            title.into(),
+            answer.into(),
+            0,
+            answer.len() as u32,
+            "2026-01-01T00:00:28Z".into(),
+        ));
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(
+                scope.clone(),
+                title.into(),
+                1_767_225_630_000,
+            )],
+            vec![turn],
+            scope,
+        );
+        state.fixture_enable_guided_inbox();
+    }
+
     fn inbox_qa_general_thread_scene(state: &mut State) {
         registered(state);
         triage_connection(state, QaPhase::Ready);
         state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
         state.seed_inbox_qa_drawer_fixture();
         state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+        state.fixture_enable_guided_inbox();
     }
 
     fn inbox_qa_general_starters(state: &mut State) {
@@ -1264,6 +1311,16 @@ mod native {
                 }),
                 ("analysis-exploration-publish", |state| {
                     analysis_scene(state, "exploration-publish")
+                }),
+                ("analysis-studio-delivery", |state| {
+                    analysis_scene(state, "studio-delivery")
+                }),
+                ("analysis-studio-suppliers", |state| {
+                    analysis_scene(state, "studio-suppliers")
+                }),
+                ("analysis-studio-assistant", analysis_studio_assistant),
+                ("analysis-studio-churn", |state| {
+                    analysis_scene(state, "studio-churn")
                 }),
                 ("analysis-exploration-no-finding", |state| {
                     analysis_scene(state, "exploration-no-finding")
@@ -1584,7 +1641,10 @@ mod native {
                         Some(QaTurnLimitation::CapabilityUnavailable),
                     );
                 }),
-                ("inbox-qa-answered", inbox_qa_answered),
+                ("inbox-qa-answered", |state| {
+                    inbox_qa_answered(state);
+                    state.fixture_enable_guided_inbox();
+                }),
                 ("inbox-qa-sources", inbox_qa_answered),
                 ("inbox-qa-job-follow-up", inbox_qa_job_follow_up),
                 ("inbox-qa-stopped", inbox_qa_stopped),

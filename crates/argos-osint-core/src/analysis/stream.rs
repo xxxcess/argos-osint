@@ -8,11 +8,13 @@ use chrono::DateTime;
 use chrono::Datelike;
 use chrono::Days;
 use chrono::NaiveDate;
+use fleetworks_contracts::analysis::AnalysisCoverage;
 use fleetworks_contracts::analysis::AnalysisRow;
 use fleetworks_contracts::analysis::AnalysisScope;
 use fleetworks_contracts::analysis::ChartData;
 use fleetworks_contracts::analysis::ChartKind;
 use fleetworks_contracts::analysis::ChartMark;
+use fleetworks_contracts::analysis::CoverageMethod;
 use fleetworks_contracts::analysis::DatasetKey;
 use fleetworks_contracts::analysis::DatasetRef;
 use fleetworks_contracts::analysis::Finding;
@@ -426,6 +428,11 @@ impl FullSource {
         let mut receipt = StageReceipt::new(stage, StageStatus::Complete);
         receipt.rows_read = self.rows;
         receipt.rows_total = Some(self.rows);
+        receipt.coverage = Some(AnalysisCoverage::new(
+            CoverageMethod::FullScan,
+            self.rows,
+            receipt.rows_total,
+        ));
         let findings = match stage {
             Stage::Verify => match self.verify(lens, upstream) {
                 Ok(finding) => vec![finding],
@@ -500,6 +507,13 @@ impl FullSource {
             }
             (Stage::Analyze, Lens::Pulse) if self.order_is_time == Some(false) => {
                 findings.extend(self.ordered_points());
+            }
+            (Stage::Analyze, Lens::ChangeInvestigation) => {
+                findings.extend(
+                    self.change
+                        .as_ref()
+                        .and_then(ChangeSummary::breakdown_finding),
+                );
             }
             _ => {}
         }

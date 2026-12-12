@@ -483,7 +483,8 @@ impl Verification {
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Finding {
-    /// Content-derived identity within its run. Legacy findings have no addressable ID.
+    /// Content-derived identity from the run that computed the finding.
+    /// A continuation preserves IDs for inherited findings. Legacy findings may lack IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub stage: Stage,

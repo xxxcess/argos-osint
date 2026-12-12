@@ -20,7 +20,7 @@ use super::super::repo::Repository;
 use super::super::tx::{run_tx, RetryPolicy, Tx, TxError};
 use super::{graph, hash, scoped_dataset_in, SOURCE_CHANGED};
 
-const ALGORITHM_VERSION: &str = "deterministic-v3";
+const ALGORITHM_VERSION: &str = "deterministic-v4";
 const MAX_ACTIVE_RUNS: i64 = 8;
 const MAX_ARTIFACT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BUILD_PLAN_BYTES: usize = 32 * 1024;
@@ -37,6 +37,7 @@ fn scope_key_for(scope: &AnalysisScope, version: &str) -> Result<String, TxError
 fn compatible_scope_keys(scope: &AnalysisScope) -> Result<Vec<String>, TxError> {
     Ok(vec![
         scope_key(scope)?,
+        scope_key_for(scope, "deterministic-v3")?,
         scope_key_for(scope, "deterministic-v2")?,
         scope_key_for(scope, "deterministic-v1")?,
     ])
@@ -657,6 +658,12 @@ pub async fn save_run_for_worker(
                         crate::analysis::identify_findings(&run.job_id, &mut findings)
                             .map_err(|_| invalid("analysis_payload_invalid"))?;
                         let mut published = run.clone();
+                        findings.retain(|finding| {
+                            !published
+                                .findings
+                                .iter()
+                                .any(|saved| saved.id == finding.id)
+                        });
                         published.findings.extend(findings);
                         payload = encode(&published)?;
                     }

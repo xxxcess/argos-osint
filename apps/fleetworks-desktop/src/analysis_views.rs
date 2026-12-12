@@ -318,7 +318,8 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                     line(name, kit)
                         .key("analysis-selected-csv")
                         .min_w(0.0)
-                        .wrap()
+                        .shrink()
+                        .wrap_anywhere()
                 })),
         )
         .child(
@@ -362,7 +363,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         Load::Loading => {
             options = options.child(quiet("Reading file headers…", kit).role("status"));
         }
-        Load::Failed(error) => options = options.child(quiet(error, kit).wrap()),
+        Load::Failed(error) => options = options.child(quiet(error, kit).wrap_anywhere()),
         _ => {}
     }
     options = options.child(
@@ -396,7 +397,8 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 line(error, kit)
                     .role("alert")
                     .key("analysis-import-error")
-                    .wrap(),
+                    .shrink()
+                    .wrap_anywhere(),
                 kit,
             ))
             .child(quiet("Reselect the file or set its delimiter.", kit).wrap());
@@ -420,11 +422,14 @@ fn field_chips(fields: &[String], kit: &Kit) -> El {
         .fold(rune::row().gap(5.0).flex_wrap().w_full(), |row, field| {
             row.child(
                 quiet(field.clone(), kit)
+                    .max_w(280.0)
+                    .min_w(0.0)
+                    .shrink()
                     .px(5.0)
                     .py(2.0)
                     .radius(4.0)
                     .fill(kit.c.layer_02)
-                    .wrap(),
+                    .wrap_anywhere(),
             )
         })
 }
@@ -2465,7 +2470,8 @@ fn value_table(
                         .role("columnheader")
                         .min_w(0.0)
                         .grow(1.0)
-                        .wrap()
+                        .shrink()
+                        .wrap_anywhere()
                         .font(kit.ty.small_medium)
                         .color(kit.c.text_base),
                 )
@@ -2506,7 +2512,8 @@ fn value_table(
                     .role("cell")
                     .min_w(0.0)
                     .grow(1.0)
-                    .wrap()
+                    .shrink()
+                    .wrap_anywhere()
                     .selectable(true),
             );
         }

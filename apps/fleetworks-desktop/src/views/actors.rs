@@ -258,7 +258,12 @@ pub(super) fn detail(
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
-                .child(heading(&actor.display_name, kit).key("dossier-name"))
+                .child(
+                    heading(&actor.display_name, kit)
+                        .key("dossier-name")
+                        .max_w(width)
+                        .wrap_anywhere(),
+                )
                 .child(status_pill(&actor.subtype, None, StatusTone::Violet, kit))
                 .child(status_pill(
                     &actor.identity_state,
@@ -267,7 +272,7 @@ pub(super) fn detail(
                     kit,
                 )),
         )
-        .child(quiet(&actor.id, kit))
+        .child(quiet(&actor.id, kit).wrap_anywhere())
         .child(tabs);
     if actor.truncated {
         card = card.child(
@@ -281,7 +286,9 @@ pub(super) fn detail(
     }
     if !actor.gaps.is_empty() {
         card = card.child(
-            quiet(format!("Coverage gaps · {}", actor.gaps.join(" · ")), kit).key("actor-gaps"),
+            quiet(format!("Coverage gaps · {}", actor.gaps.join(" · ")), kit)
+                .key("actor-gaps")
+                .wrap_anywhere(),
         );
     }
     match state.brain_facet {
@@ -294,14 +301,14 @@ pub(super) fn detail(
 fn attribute(label: &str, value: &str, kit: &Kit) -> El {
     rune::col()
         .gap(2.0)
-        .child(quiet(label, kit))
-        .child(line(value, kit))
+        .child(quiet(label, kit).wrap_anywhere())
+        .child(line(value, kit).wrap_anywhere())
 }
 
 fn profile(actor: &ActorDossier, kit: &Kit) -> El {
     let mut body = rune::col()
         .gap(10.0)
-        .child(line(available(actor.description.as_deref()), kit))
+        .child(line(available(actor.description.as_deref()), kit).wrap_anywhere())
         .child(evidence::counts(actor, kit))
         .child(attribute(
             "Aliases",
@@ -342,7 +349,7 @@ fn profile(actor: &ActorDossier, kit: &Kit) -> El {
 
 fn projected(row: &ActorSearchHit, kit: &Kit) -> El {
     panel(kit)
-        .child(heading(&row.label, kit))
+        .child(heading(&row.label, kit).wrap_anywhere())
         .child(attribute("Canonical ID", &row.actor_id, kit))
         .child(attribute("Type", available(row.actor_type.as_deref()), kit))
         .child(attribute(

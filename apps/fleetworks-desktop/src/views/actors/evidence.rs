@@ -124,14 +124,17 @@ pub(super) fn view(
     if brief {
         body = body
             .child(heading("Brief preview · loaded dossier only", kit).key("actor-brief"))
-            .child(line(available(actor.description.as_deref()), kit))
-            .child(quiet(
-                format!(
-                    "Catalog source · {}  /  Unpublished",
-                    available(actor.catalog_source_id.as_deref())
-                ),
-                kit,
-            ));
+            .child(line(available(actor.description.as_deref()), kit).wrap_anywhere())
+            .child(
+                quiet(
+                    format!(
+                        "Catalog source · {}  /  Unpublished",
+                        available(actor.catalog_source_id.as_deref())
+                    ),
+                    kit,
+                )
+                .wrap_anywhere(),
+            );
     }
     body = body.child(counts(actor, kit));
     if rows.is_empty() {
@@ -221,7 +224,7 @@ pub(super) fn view(
                 rune::text(&row.link.node.label)
                     .font(kit.ty.body)
                     .color(kit.c.text_base)
-                    .wrap(),
+                    .wrap_anywhere(),
             );
         if brief {
             tile = tile.child(
@@ -231,7 +234,7 @@ pub(super) fn view(
                 ))
                 .font(kit.ty.small)
                 .color(kit.c.text_muted)
-                .wrap(),
+                .wrap_anywhere(),
             );
         }
         body = body.child(tile);
@@ -264,26 +267,37 @@ fn inspector(row: &Record<'_>, timeline: bool, preferences: ViewPreferences, kit
                 .flex_wrap()
                 .center_y()
                 .child(status_pill(row.kind.label(), None, row.kind.tone(), kit))
-                .child(heading(&link.node.label, kit).min_w(0.0).grow(1.0)),
+                .child(
+                    heading(&link.node.label, kit)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .wrap_anywhere(),
+                ),
         )
         .child(line(row.kind.meaning(), kit))
-        .child(quiet(
-            format!(
-                "{} · {}  /  Recorded · {}",
-                link.relationship.label,
-                link.relationship.id,
-                date_label(row)
-            ),
-            kit,
-        ))
-        .child(quiet(
-            format!(
-                "Source · {}  /  Revision · {}",
-                link.node.id,
-                available(Some(&link.node.revision))
-            ),
-            kit,
-        ))
+        .child(
+            quiet(
+                format!(
+                    "{} · {}  /  Recorded · {}",
+                    link.relationship.label,
+                    link.relationship.id,
+                    date_label(row)
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        )
+        .child(
+            quiet(
+                format!(
+                    "Source · {}  /  Revision · {}",
+                    link.node.id,
+                    available(Some(&link.node.revision))
+                ),
+                kit,
+            )
+            .wrap_anywhere(),
+        )
         .child(
             ActionButton::new(label)
                 .key("actor-evidence-switch")
@@ -368,6 +382,8 @@ fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, k
                 .child(rune::text(row.kind.label()).font(kit.ty.small).color(ink))
                 .child(
                     rune::text(&row.link.node.label)
+                        .w_full()
+                        .align(rune::Align::Center)
                         .font(kit.ty.ui_medium)
                         .color(kit.c.text_base)
                         .truncate(),
@@ -399,6 +415,8 @@ fn map(actor: &ActorDossier, rows: &[Record<'_>], selected: usize, width: f32, k
                 )
                 .child(
                     rune::text(&actor.display_name)
+                        .w_full()
+                        .align(rune::Align::Center)
                         .font(kit.ty.ui_medium)
                         .color(kit.c.text_base)
                         .truncate(),
@@ -475,6 +493,75 @@ mod tests {
         state.brain.complete_dossier(first, Ok(dossier()));
         assert_eq!(state.brain.studio.evidence, Some(1));
         assert!(matches!(state.brain.dossier,Load::Ready(actor) if actor.id == "second"));
+    }
+
+    #[test]
+    fn long_actor_evidence_text_stays_inside_the_dossier_and_map_tiles() {
+        let name = "WW".repeat(52);
+        let evidence = "MM".repeat(52);
+        let source = "0123456789ABCDEF".repeat(8);
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut state = crate::tests::registered_fixture();
+            state.fixture_show_actor_search();
+            state.brain.results = Load::Ready(crate::tests::brain_search_response_fixture());
+            state.toggle_actor(0);
+            let mut actor = dossier();
+            actor.display_name.clone_from(&name);
+            actor.claims[0].node.label.clone_from(&evidence);
+            actor.claims[0].node.id.clone_from(&source);
+            state
+                .brain
+                .complete_dossier(state.brain.detail_revision, Ok(actor));
+            state.brain_facet = DossierFacet::Associations;
+            let mut runtime = Runtime::new(
+                state,
+                crate::app::view,
+                size,
+                Env {
+                    system_dark: true,
+                    scale: 1.0,
+                },
+            );
+            runtime.frame(0.0);
+            runtime.frame(0.25);
+            let elements = runtime.elements();
+            let panel = |key: &str| {
+                elements
+                    .iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key} at {size:?}"))
+            };
+            let contained = |content: &[f32; 4], bounds: &[f32; 4]| {
+                content[0] >= bounds[0] && content[0] + content[2] <= bounds[0] + bounds[2]
+            };
+            let title = panel("dossier-name");
+            assert_eq!(title.text.as_deref(), Some(name.as_str()));
+            assert!(contained(&title.rect, &panel("actor-dossier").rect));
+            assert!(title.rect[3] > 24.0, "the complete title wraps at {size:?}");
+            let tile = panel("actor-evidence-0");
+            let tile_text = elements
+                .iter()
+                .find(|element| {
+                    element.text.as_deref() == Some(evidence.as_str())
+                        && element.path.starts_with(&tile.path)
+                })
+                .expect("the map tile retains the full evidence label");
+            assert!(contained(&tile_text.rect, &tile.rect));
+            let source_text = elements
+                .iter()
+                .find(|element| {
+                    element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("Source · ") && text.contains(&source))
+                })
+                .expect("the inspector preserves the full source ID");
+            assert!(contained(&source_text.rect, &panel("actor-inspector").rect));
+            assert!(
+                source_text.rect[3] > 24.0,
+                "the source ID wraps at {size:?}"
+            );
+        }
     }
 
     #[test]

@@ -252,8 +252,11 @@ impl<'a> Evidence<'a> {
             .as_deref()
             .filter(|_| self.decision.source == DecisionSource::Fallback)
         {
-            block =
-                block.child(quiet(format!("Planner reason · {reason}"), kit).key("bbk-why-reason"));
+            block = block.child(
+                quiet(format!("Planner reason · {reason}"), kit)
+                    .key("bbk-why-reason")
+                    .wrap_anywhere(),
+            );
         } else {
             block = block.child(
                 quiet(

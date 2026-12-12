@@ -1635,7 +1635,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     let shell_width = cx.layout_size("app-shell").map(|size| size[0]);
     let compact_shell = shell_width.is_some_and(|width| width < 820.0);
-    let main_width = cx.layout_size("main-area").map(|size| size[0]);
+    let workspace_width = cx.layout_size("workspace-shell").map(|size| size[0]);
     let gateway_page = state.showing_gateway_setup_page();
     let connected_routes = state.connected() && !gateway_page;
     let show_compact_rail = compact_shell || (connected_routes && !state.sidebar.is_open());
@@ -1723,21 +1723,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .build(&kit)
     });
 
-    let inbox_docked = state.inbox_is_docked() && !state.has_active_confirmation();
-    let workspace_room = main_width.map(|width| {
-        if inbox_docked {
-            width - state.inbox_dock_width()
-        } else {
-            width
-        }
-    });
+    let inbox_dock_width = state
+        .inbox_dock_width()
+        .filter(|_| !state.has_active_confirmation());
+    let workspace_room = workspace_width.map(|width| width - inbox_dock_width.unwrap_or(0.0));
     let assistant_room = if state.assistant.enabled && state.connected() && !gateway_page {
         workspace_room
     } else {
         None
     };
     // A floating Assistant would intercept workspace input next to an open Inbox.
-    let inbox_limits_assistant = inbox_docked
+    let inbox_limits_assistant = inbox_dock_width.is_some()
         && assistant_room
             .is_some_and(|room| room < crate::assistant::MIN_CENTER + crate::assistant::DOCK_WIDTH);
     let assistant_placement = if inbox_limits_assistant {
@@ -1856,12 +1852,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         screen
     };
     let content = content.child(screen);
-    let mut main = rune::row()
-        .key("main-area")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .on_layout_tx(State::track_inbox_dock_room);
+    let mut main = rune::row().key("main-area").w_full().h_full().min_h(0.0);
     if show_compact_rail {
         main = main.child(chrome(compact_icon_rail(
             state,
@@ -1916,8 +1907,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         crate::assistant::Placement::Hidden => {}
     }
-    if inbox_docked {
-        workspace_body = workspace_body.child(crate::inbox::dock(state, cx, &kit, preferences));
+    if let Some(width) = inbox_dock_width {
+        workspace_body =
+            workspace_body.child(crate::inbox::dock(state, cx, &kit, preferences, width));
     }
     let workspace_shell = rune::col()
         .key("workspace-shell")
@@ -1925,6 +1917,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .on_layout_tx(State::track_inbox_dock_room)
         .child(workspace_body);
     main = main.child(workspace_shell);
 

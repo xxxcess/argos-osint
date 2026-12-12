@@ -150,7 +150,8 @@ pub(super) fn source_card(state: &State, kit: &Kit, preferences: ViewPreferences
                         rune::text(title)
                             .font(kit.ty.small_medium)
                             .color(kit.c.std_text)
-                            .wrap(),
+                            .w_full()
+                            .wrap_anywhere(),
                     )
                     .children(dataset.map(|dataset| hint(dataset, kit))),
                 preferences,

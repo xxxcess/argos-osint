@@ -2540,6 +2540,7 @@ impl State {
             }
             "autopilot-io-timeline"
             | "studio-why"
+            | "studio-long-name"
             | "studio-alternative"
             | "studio-unavailable" => {
                 // Data → BBK: P1's Bomber turn with its recorded decision expanded. Turn 4
@@ -2661,6 +2662,9 @@ impl State {
                     turn.autopilot = vec![recorded];
                     match scene {
                         "studio-unavailable" => turn.autopilot.clear(),
+                        "studio-long-name" => {
+                            timeline.name = "W".repeat(fleetworks_contracts::bbk::MAX_LABEL_LEN);
+                        }
                         "studio-alternative" => {
                             timeline.decision_revision = Some(18);
                             timeline.preview_route = Some(0);
@@ -3257,6 +3261,26 @@ mod tests {
             }));
             assert!(replay.state.bbk.fixture_sent.is_empty());
         }
+    }
+
+    #[test]
+    fn replay_wraps_a_maximum_length_session_name_inside_the_compact_header() {
+        let replay = runtime("studio-long-name", (640.0, 480.0));
+        let elements = replay.elements();
+        let title = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("bbk-timeline-name"))
+            .expect("session title");
+        let timeline = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("bbk-timeline"))
+            .expect("replay");
+        assert_eq!(
+            title.text.as_ref().map(String::len),
+            Some(fleetworks_contracts::bbk::MAX_LABEL_LEN)
+        );
+        assert!(title.rect[0] + title.rect[2] <= timeline.rect[0] + timeline.rect[2]);
+        assert!(title.rect[3] > 24.0);
     }
 
     #[test]

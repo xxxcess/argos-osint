@@ -59,7 +59,9 @@ const MAX_SEEN_JOB_EVENTS: usize = 200;
 pub(crate) const MAX_TRACKED_JOBS: usize = 512;
 const DAY_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 pub(crate) const DRAWER_WIDTH: f32 = 440.0;
-const ASSISTANT_DOCK_WIDTH: f32 = 320.0;
+const LEGACY_DOCK_WIDTH: f32 = 480.0;
+const ASSISTANT_DOCK_MIN_WIDTH: f32 = 320.0;
+const ASSISTANT_DOCK_WIDTH: f32 = 360.0;
 const ASSISTANT_DOCK_RADIUS: f32 = 14.0;
 const FLOATING_DRAWER_MIN_HEIGHT: f32 = 600.0;
 const FLOATING_DRAWER_GAP: f32 = 12.0;
@@ -243,8 +245,8 @@ pub struct Inbox {
     pub(crate) transcript_at_bottom: bool,
     side_chat_available: bool,
     chat_popout: Option<ChatPopoutOpener>,
-    dock_available: bool,
-    inline_dock_available: bool,
+    legacy_dock_width: Option<f32>,
+    inline_dock_width: Option<f32>,
     focus_on_open: bool,
     focus_return: Option<&'static str>,
     query: TextEdit,
@@ -437,10 +439,6 @@ impl Inbox {
         self.selected = None;
         self.focus_on_open = false;
         self.clear_focus_return();
-    }
-
-    pub(crate) fn is_docked(&self) -> bool {
-        self.open && self.dock_available
     }
 
     pub(crate) fn clear_focus_return(&mut self) {
@@ -803,20 +801,19 @@ impl State {
         }
     }
 
-    pub(crate) fn inbox_dock_width(&self) -> f32 {
+    pub(crate) fn inbox_dock_width(&self) -> Option<f32> {
+        if !self.inbox.open {
+            return None;
+        }
         if self.inbox_uses_inline_assistant() {
-            ASSISTANT_DOCK_WIDTH
+            self.inbox.inline_dock_width
         } else {
-            DRAWER_WIDTH
+            self.inbox.legacy_dock_width
         }
     }
 
     pub(crate) fn inbox_is_docked(&self) -> bool {
-        if self.inbox_uses_inline_assistant() {
-            self.inbox.open && self.inbox.inline_dock_available
-        } else {
-            self.inbox.is_docked()
-        }
+        self.inbox_dock_width().is_some()
     }
 
     pub(crate) fn shows_assistant_thread_list(&self) -> bool {
@@ -824,18 +821,19 @@ impl State {
     }
 
     pub(crate) fn track_inbox_dock_room(&mut self, [_, _, width, height]: [f32; 4], tx: &mut Tx) {
-        let fits = |dock_width| {
-            width >= crate::assistant::MIN_CENTER + dock_width && height >= MIN_DOCK_HEIGHT
+        let available = width - crate::assistant::MIN_CENTER;
+        let dock_width = |minimum, preferred: f32| {
+            (available >= minimum && height >= MIN_DOCK_HEIGHT).then(|| available.min(preferred))
         };
-        let legacy = fits(DRAWER_WIDTH);
-        let inline = fits(ASSISTANT_DOCK_WIDTH);
-        if (self.inbox.dock_available, self.inbox.inline_dock_available) == (legacy, inline) {
+        let legacy = dock_width(DRAWER_WIDTH, LEGACY_DOCK_WIDTH);
+        let inline = dock_width(ASSISTANT_DOCK_MIN_WIDTH, ASSISTANT_DOCK_WIDTH);
+        if (self.inbox.legacy_dock_width, self.inbox.inline_dock_width) == (legacy, inline) {
             tx.live_only();
             return;
         }
         let previously_docked = self.inbox_is_docked();
-        self.inbox.dock_available = legacy;
-        self.inbox.inline_dock_available = inline;
+        self.inbox.legacy_dock_width = legacy;
+        self.inbox.inline_dock_width = inline;
         self.inbox.tab_entry_offset = 0.0;
         if self.inbox.open
             && previously_docked != self.inbox_is_docked()
@@ -1431,7 +1429,7 @@ pub(crate) fn drawer(
         .a11y_hidden();
     let popout = state
         .chat_popout_active()
-        .then(|| chat_popout(state, cx, kit, preferences, edge_inset));
+        .then(|| chat_popout(state, cx, kit, preferences, DRAWER_WIDTH + edge_inset));
     Some(
         rune::el()
             .key("inbox-layer")
@@ -1461,13 +1459,18 @@ pub(crate) fn drawer(
     )
 }
 
-pub(crate) fn dock(state: &State, cx: &Cx<State>, kit: &Kit, preferences: ViewPreferences) -> El {
+pub(crate) fn dock(
+    state: &State,
+    cx: &Cx<State>,
+    kit: &Kit,
+    preferences: ViewPreferences,
+    width: f32,
+) -> El {
     let height = cx
         .layout_with("main-area", |rect| rect[3])
         .unwrap_or(MIN_DOCK_HEIGHT);
     let inline = state.inbox_uses_inline_assistant();
     let radius = if inline { ASSISTANT_DOCK_RADIUS } else { 0.0 };
-    let width = state.inbox_dock_width();
     let panel_width = if inline { width - 8.0 } else { width };
     let panel = panel(state, cx, kit, preferences, height, radius, panel_width);
     let panel = material::inbox_surface(panel, !inline, preferences);
@@ -1488,7 +1491,7 @@ pub(crate) fn dock(state: &State, cx: &Cx<State>, kit: &Kit, preferences: ViewPr
         dock.child(panel).children(
             state
                 .chat_popout_active()
-                .then(|| chat_popout(state, cx, kit, preferences, 0.0)),
+                .then(|| chat_popout(state, cx, kit, preferences, width)),
         )
     }
 }
@@ -1498,7 +1501,7 @@ fn chat_popout(
     cx: &Cx<State>,
     kit: &Kit,
     preferences: ViewPreferences,
-    edge_inset: f32,
+    drawer_inset: f32,
 ) -> El {
     let frame = rune::col()
         .key("inbox-chat-popout")
@@ -1507,7 +1510,7 @@ fn chat_popout(
         .pin(
             None,
             None,
-            Some(DRAWER_WIDTH + edge_inset + FLOATING_DRAWER_GAP),
+            Some(drawer_inset + FLOATING_DRAWER_GAP),
             Some(FLOATING_DRAWER_GAP),
         )
         .w(CHAT_POPOUT_WIDTH)
@@ -3456,7 +3459,7 @@ mod tests {
             assert!(focused(&runtime, CLOSE_TOGGLE));
             assert!(center[2] >= crate::assistant::MIN_CENTER);
             assert!((center[0] + center[2] - panel[0]).abs() < 0.5);
-            assert!((open_bounds[2] - center[2] - DRAWER_WIDTH).abs() < 0.5);
+            assert!((open_bounds[2] - center[2] - LEGACY_DOCK_WIDTH).abs() < 0.5);
             assert!((panel[0] + panel[2] - main[0] - main[2]).abs() < 0.5);
             assert_eq!(page(&runtime).path, before.path);
             assert!((page(&runtime).scrolled[1] - before.scrolled[1]).abs() < 0.5);

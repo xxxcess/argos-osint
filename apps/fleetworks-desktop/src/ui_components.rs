@@ -36,6 +36,7 @@ pub(crate) struct ActionButton {
     label: String,
     icon_glyph: Option<&'static Icon>,
     show_label: bool,
+    truncate_label: bool,
     finish: MetalFinish,
     busy: bool,
     shimmer: bool,
@@ -51,6 +52,7 @@ impl ActionButton {
             label: label.into(),
             icon_glyph: None,
             show_label: true,
+            truncate_label: false,
             finish: MetalFinish::Gunmetal,
             busy: false,
             shimmer: false,
@@ -75,6 +77,11 @@ impl ActionButton {
 
     pub(crate) fn icon(mut self, glyph: &'static Icon) -> Self {
         self.icon_glyph = Some(glyph);
+        self
+    }
+
+    pub(crate) fn truncate_label(mut self) -> Self {
+        self.truncate_label = true;
         self
     }
 
@@ -165,12 +172,15 @@ impl ActionButton {
         }
 
         if self.show_label {
-            content = content.child(
-                text(self.label)
-                    .font(kit.ty.ui_medium)
-                    .color(ink)
-                    .a11y_hidden(),
-            );
+            let label = text(self.label)
+                .font(kit.ty.ui_medium)
+                .color(ink)
+                .a11y_hidden();
+            content = content.child(if self.truncate_label {
+                label.truncate()
+            } else {
+                label
+            });
         }
 
         if let Some((status_label, tone)) = self.status {

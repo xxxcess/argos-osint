@@ -1228,6 +1228,47 @@ mod native {
         });
     }
 
+    fn inbox_qa_long_citations(state: &mut State) {
+        registered(state);
+        triage_connection(state, QaPhase::Ready);
+        state.seed_inbox_qa_fixture(gpt2_settings(QaPhase::Ready), None);
+        state.seed_inbox_qa_drawer_fixture();
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "job".repeat(42))
+            .expect("fixture long job identifier");
+        let scope = QaThreadScope::SourceInstance {
+            source: source.clone(),
+            instance_id: "fixture-long-citations".into(),
+        };
+        let evidence = "Unavailable".repeat(24);
+        let mut turn = QaTurn::queued(
+            "fixture-long-citation-turn".into(),
+            "fixture-long-citation-request".into(),
+            "What did this job find?".into(),
+        );
+        turn.thread = Some(scope.clone());
+        turn.state = QaTurnState::Answered;
+        turn.cursor = 4;
+        turn.reply = Some(evidence.clone());
+        turn.findings.push(QaFinding::new(
+            source,
+            "EvidenceIDWW".repeat(10),
+            evidence.clone(),
+            0,
+            evidence.len() as u32,
+            "2026-01-01T00:00:28Z".into(),
+        ));
+        state.seed_inbox_threads_fixture(
+            vec![QaThread::new(
+                scope.clone(),
+                "WorkstationWWW".repeat(8),
+                1_767_225_630_000,
+            )],
+            vec![turn],
+            scope,
+        );
+        state.fixture_enable_guided_inbox();
+    }
+
     fn inbox_qa_job_follow_up(state: &mut State) {
         registered(state);
         state.seed_inbox_qa_drawer_fixture();
@@ -1411,6 +1452,9 @@ mod native {
                 ("analysis-studio-explore", |state| {
                     analysis_scene(state, "studio-explore")
                 }),
+                ("analysis-studio-long-text", |state| {
+                    analysis_scene(state, "studio-long-text")
+                }),
                 ("analysis-studio-focus", |state| {
                     analysis_scene(state, "studio-focus")
                 }),
@@ -1519,6 +1563,7 @@ mod native {
                 ("bbk-v4-midnight", bbk_scenes::simulation_midnight),
                 ("bbk-v4-timeline", bbk_scenes::simulation_timeline),
                 ("bbk-studio-why", bbk_scenes::studio_why),
+                ("bbk-studio-long-name", bbk_scenes::studio_long_name),
                 ("bbk-studio-alternative", bbk_scenes::studio_alternative),
                 ("bbk-studio-unavailable", bbk_scenes::studio_unavailable),
                 ("bbk-studio-laboratory", bbk_scenes::studio_laboratory),
@@ -1792,6 +1837,7 @@ mod native {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::List);
                 }),
                 ("inbox-qa-general-starters", inbox_qa_general_starters),
+                ("inbox-qa-long-citations", inbox_qa_long_citations),
                 ("inbox-qa-general-collapsed", inbox_qa_general_thread_scene),
                 ("inbox-qa-threads-open-from-strip", |state| {
                     inbox_qa_thread_scene(state, InboxQaThreadScene::Conversation);
@@ -1989,6 +2035,15 @@ mod native {
                 ("brain-connections", |state| {
                     brain_dossier(state);
                     state.brain_facet = app::DossierFacet::Associations;
+                }),
+                ("brain-connections-long-text", |state| {
+                    brain_dossier(state);
+                    state.brain_facet = app::DossierFacet::Associations;
+                    if let Load::Ready(actor) = &mut state.brain.dossier {
+                        actor.display_name = "MetroHarborInfrastructure".repeat(5);
+                        actor.claims[0].node.label = "ForeshoreRehabilitationPermit".repeat(5);
+                        actor.claims[0].node.id = "0123456789ABCDEF".repeat(8);
+                    }
                 }),
                 ("brain-timeline", |state| {
                     brain_dossier(state);

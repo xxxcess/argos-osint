@@ -469,7 +469,8 @@ fn change_finding() -> Finding {
 /// Synthetic responses shaped like the outputs of the corresponding CSV regressions.
 fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static str)> {
     let (name, fields, count, lens, reason) = match scene {
-        "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence" => (
+        "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence"
+        | "studio-long-text" => (
             "delivery_events.csv",
             &["event_time", "carrier", "region", "shipment_id", "delivery_minutes"][..],
             48_000,
@@ -492,7 +493,7 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         ),
         _ => return None,
     };
-    let source = dataset(
+    let mut source = dataset(
         DatasetKey::Csv {
             id: scene.to_owned(),
         },
@@ -653,6 +654,15 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
         }
         _ => return None,
     };
+    if scene == "studio-long-text" {
+        source.title = format!(
+            "{}.csv",
+            "QuarterlyDeliveryPerformanceReconciliation".repeat(3)
+        );
+        findings[0].title = "WarehousesReportingDeliveryTurnaroundByCarrier".repeat(3);
+        findings[1].chart.as_mut().unwrap().x_label =
+            Some("CarrierOperationalIdentifier".repeat(3));
+    }
     for (index, finding) in findings.iter_mut().enumerate() {
         finding.lens = Some(lens);
         finding.id = Some(format!("{scene}-{index}"));
@@ -673,6 +683,7 @@ impl State {
             | "studio-churn"
             | "studio-explore"
             | "studio-focus"
+            | "studio-long-text"
             | "studio-compact-evidence" => Stage::Publish,
             _ => return false,
         };
@@ -786,7 +797,9 @@ impl State {
             }
         }
         match scene {
-            "studio-explore" => exploration.review_phase = Some(Phase::Explore),
+            "studio-explore" | "studio-long-text" => {
+                exploration.review_phase = Some(Phase::Explore)
+            }
             "studio-focus" => exploration.studio.focus = true,
             "studio-compact-evidence" => {
                 exploration.studio.selected_mark = Some(0);

@@ -37,6 +37,9 @@ pub fn simulation_timeline(state: &mut State) {
 pub fn studio_why(state: &mut State) {
     seed(state, "studio-why");
 }
+pub fn studio_long_name(state: &mut State) {
+    seed(state, "studio-long-name");
+}
 pub fn studio_alternative(state: &mut State) {
     seed(state, "studio-alternative");
 }

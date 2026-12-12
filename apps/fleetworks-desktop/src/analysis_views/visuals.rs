@@ -292,11 +292,15 @@ fn chart_with_action(
         data.unit.as_str()
     };
     if !axis.is_empty() {
-        body = body.child(quiet(axis, kit));
+        body = body.child(quiet(axis, kit).wrap_anywhere());
     }
     body = body.child(plot);
     if let Some(mark) = selected.and_then(|index| data.marks.get(index)) {
-        body = body.child(quiet(mark_description(mark, data), kit).role("status"));
+        body = body.child(
+            quiet(mark_description(mark, data), kit)
+                .role("status")
+                .wrap_anywhere(),
+        );
     }
     Some(body)
 }
@@ -334,8 +338,18 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
             rune::row()
                 .flex_wrap()
                 .gap(10.0)
-                .child(quiet(format!("○ {before}"), kit))
-                .child(quiet(format!("● {after}"), kit)),
+                .child(
+                    quiet(format!("○ {before}"), kit)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
+                .child(
+                    quiet(format!("● {after}"), kit)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                ),
         );
     }
     if data.kind == ChartKind::Dots && data.marks.iter().any(|mark| mark.bounds.is_some()) {
@@ -345,7 +359,7 @@ fn horizontal(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     for (index, (mark, value)) in data.marks.iter().zip(values).enumerate() {
         if mark.section.as_deref() != previous_section {
             if let Some(section) = &mark.section {
-                body = body.child(heading(section, kit));
+                body = body.child(heading(section, kit).wrap_anywhere());
             }
             previous_section = mark.section.as_deref();
         }
@@ -643,7 +657,7 @@ fn ordered(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
         body = body.child(frame);
     }
     if let Some(label) = &data.x_label {
-        body = body.child(quiet(label, kit));
+        body = body.child(quiet(label, kit).wrap_anywhere());
     }
     Some(body)
 }
@@ -704,7 +718,12 @@ fn histogram(data: &ChartData, width: f32, marks: &Marks<'_>) -> Option<El> {
     }
     frame = frame.children(targets);
     let label = data.x_label.as_deref().unwrap_or(&data.unit);
-    Some(rune::col().gap(5.0).child(frame).child(quiet(label, kit)))
+    Some(
+        rune::col()
+            .gap(5.0)
+            .child(frame)
+            .child(quiet(label, kit).wrap_anywhere()),
+    )
 }
 
 struct Link<'a> {
@@ -900,7 +919,11 @@ fn graph_with_action(
         .child(legend)
         .child(frame.children(buttons));
     if let Some(link) = selected.and_then(|index| links.get(index)) {
-        body = body.child(quiet(link_label(link, nodes), kit).role("status"));
+        body = body.child(
+            quiet(link_label(link, nodes), kit)
+                .role("status")
+                .wrap_anywhere(),
+        );
     }
     Some(body)
 }

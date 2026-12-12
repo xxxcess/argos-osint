@@ -1466,6 +1466,7 @@ mod tests {
     use fleetworks_contracts::analysis::Stage;
     use fleetworks_contracts::analysis::StageStatus;
 
+    use crate::app::Load;
     use crate::app::Page;
     use crate::app::State;
 
@@ -2035,6 +2036,101 @@ mod tests {
                     && element.focused
                     && element.visible[3] > 0.0
             }));
+        }
+    }
+
+    #[test]
+    fn studio_sidebar_finding_label_stays_inside_its_button() {
+        let runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let elements = runtime.elements();
+        let (button_index, button) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, element)| element.key.as_deref() == Some("analysis-studio-finding-1"))
+            .unwrap();
+        assert_eq!(button.label.as_deref(), Some("Highest-ranked candidate"));
+        for child in elements
+            .iter()
+            .filter(|element| element.parent == Some(button_index))
+        {
+            let [x, _, width, _] = child.rect;
+            assert!(x >= button.rect[0] && x + width <= button.rect[0] + button.rect[2]);
+        }
+    }
+
+    #[test]
+    fn compact_import_wraps_long_unbroken_filenames_headers_and_errors() {
+        let mut runtime = runtime("import", (640.0, 480.0));
+        let filename = format!("{}.csv", "W".repeat(120));
+        let field = "M".repeat(100);
+        let error = format!("Invalid header {}", "Z".repeat(120));
+        runtime.update(|state, _| {
+            state.analysis.csv.path = Some(filename.clone().into());
+            state.analysis.csv.headers = Load::Ready(vec![field.clone()]);
+            state.analysis.csv.error = Some(error.clone());
+        });
+        runtime.frame(0.5);
+        let [panel_x, _, panel_width, _] = runtime.presented("analysis-import-options").unwrap().0;
+        let elements = runtime.elements();
+        for value in [&filename, &field, &error] {
+            let element = elements
+                .iter()
+                .find(|element| element.text.as_ref() == Some(value))
+                .unwrap();
+            let [x, _, width, height] = element.rect;
+            assert!(
+                height > 25.0 && x >= panel_x && x + width <= panel_x + panel_width,
+                "long CSV text should wrap inside its panel: {:?}",
+                element.rect
+            );
+        }
+    }
+
+    #[test]
+    fn studio_contains_long_labels_in_compact_and_docked_workspaces() {
+        for (size, docked) in [((640.0, 480.0), false), ((1280.0, 800.0), true)] {
+            let mut runtime = runtime("studio-long-text", size);
+            runtime.update(|state, _| {
+                if docked {
+                    state.seed_inbox_qa_drawer_fixture();
+                }
+            });
+            runtime.frame(0.5);
+            runtime.frame(1.0);
+            assert_eq!(runtime.state.inbox_is_docked(), docked);
+
+            let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
+            let findings = &exploration.snapshot.as_ref().unwrap().run.findings;
+            let group = findings[1]
+                .chart
+                .as_ref()
+                .unwrap()
+                .x_label
+                .as_deref()
+                .unwrap();
+            let [panel_x, _, panel_width, _] =
+                runtime.presented("analysis-studio-workspace").unwrap().0;
+            let elements = runtime.elements();
+            let heading = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some("analysis-exploration-heading"))
+                .unwrap();
+            assert_eq!(heading.text.as_ref(), Some(&findings[0].title));
+            assert!(heading.rect[3] > 25.0);
+            assert!(heading.rect[0] + heading.rect[2] <= panel_x + panel_width);
+
+            let (button_index, button) = elements
+                .iter()
+                .enumerate()
+                .find(|(_, element)| element.key.as_deref() == Some("analysis-studio-group-1"))
+                .unwrap();
+            assert_eq!(button.label, Some(format!("Group by {group}")));
+            let label = elements
+                .iter()
+                .find(|element| element.parent == Some(button_index) && element.role == "text")
+                .unwrap();
+            assert!(button.rect[0] + button.rect[2] <= panel_x + panel_width);
+            assert!(label.rect[0] + label.rect[2] <= button.rect[0] + button.rect[2]);
         }
     }
 

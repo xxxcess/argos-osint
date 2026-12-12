@@ -467,7 +467,13 @@ fn timeline(state: &State, cx: &Cx<State>, preferences: ViewPreferences, kit: &K
         .center_y()
         .flex_wrap()
         .child(back("Back to games", "bbk-timeline-back", kit, preferences))
-        .child(heading(timeline.name.clone(), kit).role("heading"))
+        .child(
+            heading(timeline.name.clone(), kit)
+                .key("bbk-timeline-name")
+                .role("heading")
+                .max_w((width - 40.0).max(0.0))
+                .wrap_anywhere(),
+        )
         .child(rune::spacer())
         .children(timeline.current().map(|turn| {
             let number = turn.turn;

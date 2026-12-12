@@ -547,7 +547,7 @@ impl<'a> DetailScope<'a> {
                             .font(self.kit.ty.mono)
                             .color(self.kit.c.text_muted)
                             .selectable(true)
-                            .wrap(),
+                            .wrap_anywhere(),
                     ),
             )
             .child(

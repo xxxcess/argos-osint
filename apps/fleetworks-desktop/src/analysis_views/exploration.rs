@@ -37,6 +37,9 @@ use crate::views::quiet;
 
 use super::visuals;
 
+// Group names and values come from the dataset and can be wider than the compact stage.
+const FIELD_ACTION_MAX_WIDTH: f32 = 208.0;
+
 pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
     super::panel(
         rune::row()
@@ -98,11 +101,19 @@ pub(super) fn page(
                 .center_y()
                 .gap(8.0)
                 .child(back_action(preferences, kit))
-                .child(heading(&exploration.source_title, kit).role("heading"))
-                .child(quiet(
-                    format!("Revision {}", exploration.scope.revision),
-                    kit,
-                ))
+                .child(
+                    heading(&exploration.source_title, kit)
+                        .role("heading")
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
+                .child(
+                    quiet(format!("Revision {}", exploration.scope.revision), kit)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
         }))
         .children(exploration.read_error.as_ref().map(|error| {
             let message = if exploration.snapshot.is_some() {
@@ -114,7 +125,13 @@ pub(super) fn page(
                 .flex_wrap()
                 .center_y()
                 .gap(8.0)
-                .child(line(message, kit).role("status"))
+                .child(
+                    line(message, kit)
+                        .role("status")
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                )
                 .child(
                     ActionButton::new("Retry status")
                         .key("analysis-exploration-retry-status")
@@ -128,7 +145,7 @@ pub(super) fn page(
             exploration
                 .action_error
                 .as_ref()
-                .map(|error| line(error, kit).role("alert")),
+                .map(|error| line(error, kit).role("alert").wrap_anywhere()),
         );
     let body = body.children(
         exploration
@@ -320,7 +337,7 @@ fn progress(
         Phase::Explore if candidates.is_empty() => rune::col()
             .gap(8.0)
             .w_full()
-            .child(line(&snapshot.context.selection_reason, kit).wrap())
+            .child(line(&snapshot.context.selection_reason, kit).wrap_anywhere())
             .child(schema(snapshot, visual_width, kit)),
         Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
             snapshot,
@@ -443,7 +460,7 @@ fn progress(
                 format!("{} · Revision {}", run.lens.label(), run.scope.revision),
                 kit,
             )
-            .wrap(),
+            .wrap_anywhere(),
         );
     let ask = published
         .then(|| super::ask_product(state, run, run.lens.label(), preferences, kit))
@@ -558,13 +575,13 @@ fn progress(
                 .children((width >= 700.0).then_some(focus_action)),
         )
         .children(overflow)
-        .children(terminal_reason.map(|reason| line(reason, kit).role("alert")))
+        .children(terminal_reason.map(|reason| line(reason, kit).role("alert").wrap_anywhere()))
         .children(
             (!published && !crate::analysis::active(run))
                 .then(|| {
                     snapshot
                         .stop_reason()
-                        .map(|reason| quiet(reason, kit).wrap())
+                        .map(|reason| quiet(reason, kit).wrap_anywhere())
                 })
                 .flatten(),
         )
@@ -719,7 +736,7 @@ fn stage_receipts(snapshot: &AnalysisExploration, phase: Phase, kit: &Kit) -> El
                 receipt
                     .detail
                     .as_ref()
-                    .map(|detail| quiet(detail, kit).wrap()),
+                    .map(|detail| quiet(detail, kit).wrap_anywhere()),
             );
     }
     view
@@ -759,7 +776,7 @@ fn schema(snapshot: &AnalysisExploration, width: f32, kit: &Kit) -> El {
                 .iter()
                 .map(|column| column.name.as_str())
                 .collect::<Vec<_>>();
-            line(labels.join(" · "), kit)
+            line(labels.join(" · "), kit).wrap_anywhere()
         });
     rune::col()
         .gap(6.0)
@@ -787,7 +804,7 @@ fn ingest(snapshot: &AnalysisExploration, kit: &Kit) -> El {
                 ),
                 kit,
             )
-            .wrap(),
+            .wrap_anywhere(),
         )
         .child(
             quiet(
@@ -818,7 +835,7 @@ fn title_label(label: impl Into<String>, kit: &Kit) -> El {
         })
         .color(kit.c.text_base)
         .role("heading")
-        .wrap()
+        .wrap_anywhere()
 }
 
 fn step_links(
@@ -840,14 +857,11 @@ fn step_links(
             .as_ref()
             .and_then(|chart| chart.x_label.as_ref())
             .map_or_else(|| finding.title.clone(), |group| format!("By {group}"));
-        let mut short: String = title.chars().take(18).collect();
-        if short.len() < title.len() {
-            short.push('…');
-        }
         list = list.child(
-            ActionButton::new(short)
+            ActionButton::new(title)
                 .key(format!("analysis-studio-finding-{step}"))
                 .icon(&icons::OBSERVE)
+                .truncate_label()
                 .finish(if step == selected {
                     MetalFinish::Gunmetal
                 } else {
@@ -939,7 +953,7 @@ fn step_rail(
                 .iter()
                 .take(8)
                 .fold(rune::col().gap(6.0), |fields, field| {
-                    fields.child(quiet(&field.name, kit).wrap())
+                    fields.child(quiet(&field.name, kit).wrap_anywhere())
                 }),
         );
     }
@@ -1040,7 +1054,7 @@ fn finding_step(
                 },
                 kit,
             )
-            .wrap(),
+            .wrap_anywhere(),
         );
     if phase == Phase::Verify {
         let receipt = run
@@ -1109,7 +1123,7 @@ fn finding_step(
         finding
             .limitations
             .iter()
-            .map(|limit| quiet(limit, kit).wrap()),
+            .map(|limit| quiet(limit, kit).wrap_anywhere()),
     )
 }
 
@@ -1155,37 +1169,49 @@ fn finding_visual(
                             return None;
                         }
                         let label = other.chart.as_ref()?.x_label.as_ref()?;
+                        let label = format!("Group by {label}");
                         Some(
-                            ActionButton::new(format!("Group by {label}"))
+                            ActionButton::new(&label)
                                 .key(format!("analysis-studio-group-{position}"))
+                                .truncate_label()
                                 .on_press(move |state: &mut State| {
                                     state.select_studio_finding(phase, position)
                                 })
-                                .build(kit, preferences, None),
+                                .build(kit, preferences, None)
+                                .max_w(FIELD_ACTION_MAX_WIDTH)
+                                .help(label),
                         )
                     });
                 controls = controls
-                    .child(quiet(format!("Grouped by {group}"), kit).wrap())
+                    .child(
+                        quiet(format!("Grouped by {group}"), kit)
+                            .min_w(0.0)
+                            .shrink()
+                            .wrap_anywhere(),
+                    )
                     .children(choices);
             }
             if chart.marks.len() > 1 {
+                let label = view
+                    .filter
+                    .and_then(|index| chart.marks.get(index))
+                    .map_or("Filter · All".to_owned(), |mark| {
+                        format!("Filter · {}", mark.label)
+                    });
                 controls = controls.child(
-                    ActionButton::new(
-                        view.filter
-                            .and_then(|index| chart.marks.get(index))
-                            .map_or("Filter · All".to_owned(), |mark| {
-                                format!("Filter · {}", mark.label)
-                            }),
-                    )
-                    .key("analysis-studio-filter")
-                    .icon(&icons::CHEVRON_DOWN)
-                    .on_press(|state: &mut State| {
-                        if let Some(exploration) = &mut state.analysis.exploration {
-                            exploration.studio.show_filters = !exploration.studio.show_filters;
-                        }
-                    })
-                    .build(kit, preferences, None)
-                    .expanded(view.show_filters),
+                    ActionButton::new(&label)
+                        .key("analysis-studio-filter")
+                        .icon(&icons::CHEVRON_DOWN)
+                        .truncate_label()
+                        .on_press(|state: &mut State| {
+                            if let Some(exploration) = &mut state.analysis.exploration {
+                                exploration.studio.show_filters = !exploration.studio.show_filters;
+                            }
+                        })
+                        .build(kit, preferences, None)
+                        .max_w(FIELD_ACTION_MAX_WIDTH)
+                        .help(label)
+                        .expanded(view.show_filters),
                 );
             }
         }
@@ -1236,6 +1262,7 @@ fn finding_visual(
                             "analysis-studio-filter-{}",
                             choice.map_or("all".into(), |index| index.to_string())
                         ))
+                        .truncate_label()
                         .on_press(move |state: &mut State| {
                             if let Some(exploration) = &mut state.analysis.exploration {
                                 exploration.studio.filter = choice;
@@ -1243,7 +1270,9 @@ fn finding_visual(
                                 exploration.studio.show_filters = false;
                             }
                         })
-                        .build(kit, preferences, None),
+                        .build(kit, preferences, None)
+                        .max_w(FIELD_ACTION_MAX_WIDTH)
+                        .help(label),
                 );
             }
             content = content
@@ -1386,7 +1415,13 @@ fn studio_table_item(
         .on_press_tx(move |state: &mut State, tx| {
             state.select_studio_mark(finding, index, separate.then_some(key.as_str()), tx)
         })
-        .child(line(label, kit).wrap().a11y_hidden())
+        .child(
+            line(label, kit)
+                .min_w(0.0)
+                .shrink()
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
 }
 
 fn graph_edge_label(nodes: &[GraphNode], edge: &GraphEdge) -> String {
@@ -1423,7 +1458,7 @@ fn source_inspector(snapshot: &AnalysisExploration, preferences: ViewPreferences
                 format!("{} fields observed", snapshot.context.observed_fields.len()),
                 kit,
             ))
-            .child(quiet(format!("Revision {}", snapshot.run.scope.revision), kit).wrap()),
+            .child(quiet(format!("Revision {}", snapshot.run.scope.revision), kit).wrap_anywhere()),
         preferences,
     )
 }
@@ -1446,7 +1481,7 @@ fn evidence_inspector(
     if let Some(chart) = &finding.chart {
         if let Some(mark) = selected.and_then(|index| chart.marks.get(index)) {
             source_mark = selected;
-            content = content.child(heading(&mark.label, kit).wrap());
+            content = content.child(heading(&mark.label, kit).wrap_anywhere());
             if let (Some(current), Some(earlier)) = (
                 mark.value.as_f64(),
                 mark.comparison
@@ -1470,16 +1505,23 @@ fn evidence_inspector(
                 }
                 if let Some([before, after]) = &chart.comparison_labels {
                     content = content
-                        .child(quiet(format!("{before} · {earlier} {}", chart.unit), kit).wrap())
-                        .child(quiet(format!("{after} · {current} {}", chart.unit), kit).wrap());
+                        .child(
+                            quiet(format!("{before} · {earlier} {}", chart.unit), kit)
+                                .wrap_anywhere(),
+                        )
+                        .child(
+                            quiet(format!("{after} · {current} {}", chart.unit), kit)
+                                .wrap_anywhere(),
+                        );
                 }
             }
-            content = content.child(line(visuals::mark_description(mark, chart), kit).wrap());
+            content =
+                content.child(line(visuals::mark_description(mark, chart), kit).wrap_anywhere());
         }
     } else if let Some(FindingData::Graph { nodes, edges }) = &finding.data {
         if let Some(edge) = selected.and_then(|index| edges.get(index)) {
             source_mark = selected;
-            content = content.child(heading(graph_edge_label(nodes, edge), kit).wrap());
+            content = content.child(heading(graph_edge_label(nodes, edge), kit).wrap_anywhere());
         }
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         if let Some(row) = selected.and_then(|index| rows.get(index)) {
@@ -1487,18 +1529,18 @@ fn evidence_inspector(
                 columns
                     .iter()
                     .zip(row)
-                    .map(|(name, value)| quiet(format!("{name} · {value}"), kit).wrap()),
+                    .map(|(name, value)| quiet(format!("{name} · {value}"), kit).wrap_anywhere()),
             );
         }
     }
     content = content
         .child(heading("Calculation", kit))
-        .child(quiet(&finding.method, kit).wrap())
+        .child(quiet(&finding.method, kit).wrap_anywhere())
         .children(
             finding
                 .limitations
                 .iter()
-                .map(|limit| quiet(limit, kit).wrap()),
+                .map(|limit| quiet(limit, kit).wrap_anywhere()),
         );
     if snapshot.publication.is_some() {
         content = content.child(
@@ -1597,15 +1639,13 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
         ));
     if exploration.details {
         view = view
-            .child(quiet(
-                format!("Policy {}", snapshot.context.policy_version),
-                kit,
-            ))
-            .child(quiet(
-                format!("Profile {}", snapshot.context.profile_job_id),
-                kit,
-            ))
-            .child(quiet(format!("Job {}", snapshot.run.job_id), kit).wrap());
+            .child(
+                quiet(format!("Policy {}", snapshot.context.policy_version), kit).wrap_anywhere(),
+            )
+            .child(
+                quiet(format!("Profile {}", snapshot.context.profile_job_id), kit).wrap_anywhere(),
+            )
+            .child(quiet(format!("Job {}", snapshot.run.job_id), kit).wrap_anywhere());
     }
     view
 }

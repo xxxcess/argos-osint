@@ -3274,12 +3274,14 @@ fn sources_view(turn: &QaTurn, kit: &Kit, preferences: ViewPreferences) -> El {
                                             rune::text(finding.label.as_str())
                                                 .font(kit.ty.small_medium)
                                                 .color(kit.c.std_text)
+                                                .shrink()
                                                 .wrap_anywhere(),
                                         )
                                         .child(
                                             rune::text(finding.source.id.as_str())
                                                 .font(kit.ty.mono)
                                                 .color(kit.c.text_muted)
+                                                .shrink()
                                                 .wrap_anywhere(),
                                         ),
                                 )
@@ -5678,7 +5680,7 @@ mod tests {
                 assert!((pane[3] - size.1).abs() < 0.5);
             } else {
                 assert!(runtime.state.inbox_is_docked());
-                assert!((pane[2] - runtime.state.inbox_dock_width()).abs() < 0.5);
+                assert!((pane[2] - runtime.state.inbox_dock_width().unwrap()).abs() < 0.5);
             }
 
             press_question_link(&mut runtime, "inbox-qa-source-starter-0", 1.5);
@@ -5690,6 +5692,110 @@ mod tests {
                 .expect("scoped question");
             assert_eq!(pending.request.thread, selected);
             assert_eq!(pending.request.question, "What did this analysis find?");
+        }
+    }
+
+    #[test]
+    fn contextual_assistant_wraps_long_source_and_citation_text_inside_the_pane() {
+        const TURN_ID: &str = "fixture-long-evidence-turn";
+        let title = "WorkstationWWW".repeat(8);
+        let label = "EvidenceIDWW".repeat(10);
+        let evidence = "Unavailable".repeat(24);
+        let source = ChatSourceReference::new(ChatSourceKind::Job, "job".repeat(42)).unwrap();
+        let scope = QaThreadScope::SourceInstance {
+            source: source.clone(),
+            instance_id: "fixture-long-evidence".into(),
+        };
+        let entry = QaThread::new(scope.clone(), title.clone(), 1);
+        let mut answer = QaTurn::queued(
+            TURN_ID.into(),
+            "fixture-long-evidence-request".into(),
+            "What did this job find?".into(),
+        );
+        answer.thread = Some(scope.clone());
+        answer.state = QaTurnState::Answered;
+        answer.cursor = 4;
+        answer.reply = Some(evidence.clone());
+        answer.findings.push(QaFinding::new(
+            source.clone(),
+            label.clone(),
+            evidence.clone(),
+            0,
+            evidence.len() as u32,
+            "2026-01-01T00:00:28Z".into(),
+        ));
+        let assert_wrapped = |runtime: &Runtime<State>, text: &str, bounds: [f32; 4]| {
+            let element = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.text.as_deref() == Some(text))
+                .expect("full text should be available");
+            let [x, _, width, height] = element.rect;
+            assert!(height > 20.0, "the long text should wrap: {element:?}");
+            assert!(x >= bounds[0] - 0.5 && x + width <= bounds[0] + bounds[2] + 0.5);
+            assert!(
+                element.visible[2] >= width - 0.5,
+                "clipped text: {element:?}"
+            );
+        };
+
+        for size in [(640.0, 480.0), (1280.0, 800.0)] {
+            let mut runtime = qa_drawer(size, None);
+            runtime.update(|state, _| {
+                state.seed_inbox_threads_fixture(
+                    vec![entry.clone()],
+                    vec![answer.clone()],
+                    scope.clone(),
+                );
+                state.fixture_enable_guided_inbox();
+            });
+            runtime.frame(1.0);
+            runtime.frame(1.25);
+
+            let pane = runtime.presented("inbox-body").unwrap().0;
+            if size.0 == 640.0 {
+                assert!(!runtime.state.inbox_is_docked());
+                assert!((pane[2] - size.0).abs() < 0.5);
+            } else {
+                assert!(runtime.state.inbox_is_docked());
+                assert!((pane[2] - 352.0).abs() < 0.5);
+                let workspace = runtime.presented("page-content").unwrap().0;
+                assert!(workspace[2] >= crate::assistant::MIN_CENTER);
+                assert!((workspace[0] + workspace[2] - pane[0]).abs() < 0.5);
+            }
+            let card = runtime.presented("inbox-qa-source-context").unwrap().0;
+            assert_wrapped(&runtime, &title, card);
+
+            press_disclosure(&mut runtime, SOURCES_TOGGLE, 1.5);
+            let citation = runtime
+                .presented(&format!("chat-citation-{TURN_ID}-0"))
+                .unwrap()
+                .0;
+            for text in [&label, &source.id, &evidence] {
+                assert_wrapped(&runtime, text, citation);
+            }
+
+            if size.0 > 640.0 {
+                runtime.update(|state, _| {
+                    if state.sidebar.is_open() {
+                        state.sidebar.toggle();
+                    }
+                });
+                runtime.set_viewport((1040.0, 800.0), 1.0);
+                runtime.frame(2.0);
+                runtime.frame(2.25);
+                assert!(runtime.state.inbox_is_docked());
+                let pane = runtime.presented("inbox-body").unwrap().0;
+                assert!((312.0..352.0).contains(&pane[2]));
+                assert!(
+                    runtime.presented("page-content").unwrap().0[2] >= crate::assistant::MIN_CENTER
+                );
+
+                runtime.set_viewport((1000.0, 800.0), 1.0);
+                runtime.frame(2.5);
+                runtime.frame(2.75);
+                assert!(!runtime.state.inbox_is_docked());
+            }
         }
     }
 

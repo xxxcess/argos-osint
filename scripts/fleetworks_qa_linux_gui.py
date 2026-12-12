@@ -43,7 +43,6 @@ CONTEXT_METER = "inbox-qa-context"
 RESPONSE_TIME = "inbox-qa-response-time"
 TRANSCRIPT_TOGGLE = "inbox-qa-transcript-toggle"
 COLLAPSED_TRANSCRIPT = "inbox-qa-transcript-collapsed"
-COLLAPSED_THREADS = "inbox-qa-collapsed-threads"
 PREVIOUS_EXCHANGE = "inbox-qa-history-previous"
 NEXT_EXCHANGE = "inbox-qa-history-next"
 DRAWER = "inbox-layer"
@@ -108,7 +107,7 @@ def install_gated_pack(home, args):
     return worker, pointer, digests
 
 
-def companion_proxy(home, app, pack_override=None):
+def companion_proxy(home, app, pack_override=None, *, legacy=False):
     proxy = home / "argos-api-host"
     journal = home / "qa-ipc-journal.jsonl"
     companion_stderr = home / "qa-companion-stderr.log"
@@ -121,8 +120,10 @@ def companion_proxy(home, app, pack_override=None):
     command += [
         "/usr/bin/python3", "-B", str(observer),
         "--stderr-log", str(companion_stderr),
-        str(resolve_companion_binary(app=app)), str(journal),
     ]
+    if legacy:
+        command.append("--legacy-inbox")
+    command += [str(resolve_companion_binary(app=app)), str(journal)]
     proxy.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
     proxy.chmod(0o700)
     return proxy, journal, companion_stderr
@@ -325,7 +326,7 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
-def test_window(app, registry, atspi, home, worker, pointer, digests, journal, output):
+def test_window(app, registry, atspi, home, worker, pointer, digests, journal, output, *, legacy):
     def find(key, *, button=False, label=None):
         # Match the process we launched, even if another application is registered.
         for window in app_roots(app, registry):
@@ -535,6 +536,90 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     wait_for(lambda: True if shown_drawer() is None else None, app, "Inbox drawer closed", timeout=4)
     button(INBOX_TOOLBAR, timeout=4)
     drawer = wait_for(shown_drawer, app, "Inbox drawer reopened from toolbar", timeout=4)
+
+    if not legacy:
+        def visible_node(key, *, enabled=False):
+            node = find(key)
+            if (screen_bounds(node, atspi) is not None
+                    and (not enabled or node.getState().contains(atspi.STATE_ENABLED))):
+                return node
+            return None
+
+        def click_node(node):
+            x, y, width, height = screen_bounds(node, atspi)
+            subprocess.run(["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
+                            "click", "1"], check=True, timeout=5)
+
+        assistant_tab = wait_for(lambda: visible_node("inbox-tab-assistant"), app,
+                                 "guided Assistant tab", timeout=8, retry_stale_node=True)
+        click_node(assistant_tab)
+        starter = wait_for(lambda: visible_node("inbox-qa-starter-unresolved-checks", enabled=True),
+                           app, "enabled Guided General question for the unseeded workstation",
+                           timeout=30, retry_stale_node=True)
+        prompt = starter.name
+        require(starter.getRole() == atspi.ROLE_LINK and prompt == "Which status checks are unresolved?"
+                and shown_composer() is None and visible_node("inbox-qa-general-briefing") is not None,
+                "Guided General displayed an unexpected starter, briefing, or editor")
+        records = read_journal(journal)
+        capabilities = [row for row in records if row.get("op") == "qa_settings_capabilities"]
+        companions = [row["companion_pid"] for row in records if "companion_pid" in row]
+        require(len(capabilities) == len(companions) == 1
+                and capabilities[0].get("supports_guided_inbox") is True
+                and capabilities[0].get("supports_threads") is True
+                and not any(row.get("op") == "qa_turn_submit" for row in records),
+                "the exact companion did not open Guided General with a fresh conversation")
+        companion = companions[0]
+        initial_thinking = set()
+        wait_for(lambda: release_gate(companion, worker, initial_thinking=initial_thinking), app,
+                 "guided worker with its initial Thinking gate released", timeout=30)
+        subprocess.run(["scrot", "--overwrite", str(output / "general-starters.png")], check=True, timeout=5)
+        click_node(starter)
+
+        def admitted():
+            turns = [row for row in read_journal(journal) if row.get("op") == "qa_turn_submit"]
+            if not turns:
+                return None
+            require(len(turns) == 1 and turns[0].get("general_thread") is True,
+                    "the starter did not submit exactly one General turn")
+            return turns[0]["turn_id"]
+
+        turn_id = wait_for(admitted, app, "one accepted Guided General question", timeout=10)
+        release_gate(companion, worker)
+
+        def finished():
+            require(admitted() == turn_id, "the active General turn changed")
+            pages = event_pages(read_journal(journal), turn_id)
+            if pages and pages[-1]["state"] in TERMINAL and find("inbox-qa-stop") is None:
+                return pages
+
+        pages = wait_for(finished, app, "settled Guided General answer", timeout=22, retry_stale_node=True)
+        answer = settled_turn(pages, {"findings": pages[-1]["findings"][:1]}, "answered")
+        button(SOURCES_TOGGLE, timeout=5)
+
+        def catalog_citation():
+            for index in range(len(answer["findings"])):
+                citation = find_citation(turn_id, index)
+                if screen_bounds(citation, atspi) is not None:
+                    details = citation_details(citation)
+                    if (len(details) == 4 and details[:2] == ("Actor catalog", "actor_catalog")
+                            and details[3].startswith("Observed ")):
+                        return details
+            return None
+
+        catalog = wait_for(catalog_citation, app, "Guided Sources for the unseeded Actor catalog",
+                           timeout=5, retry_stale_node=True)
+        require(shown_composer() is None, "Guided General exposed an editable composer after the reply")
+        require_no_seed()
+        subprocess.run(["scrot", "--overwrite", str(output / "general-sources.png")],
+                       check=True, timeout=5)
+        result = {
+            "source_sha": digests["source_sha"], "target": digests["target"], "graphical": "x11",
+            "guided_inbox_negotiated": True, "starter": prompt,
+            "source_id": catalog[1], "terminal_state": answer["state"],
+            "terminal_events": answer["terminal_events"],
+        }
+        (output / "guided-inbox.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        return
 
     def focus_composer():
         field = shown_composer()
@@ -979,19 +1064,18 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
 
     def collapsed_transcript():
         strip = screen_bounds(find(COLLAPSED_TRANSCRIPT), atspi)
-        shortcut = screen_bounds(find(COLLAPSED_THREADS, button=True, label="General Chat"), atspi)
         expand = screen_bounds(find(TRANSCRIPT_TOGGLE, button=True, label="Expand transcript"), atspi)
-        if strip is None or shortcut is None or expand is None:
+        if strip is None or expand is None:
             return None
         if any(screen_bounds(find(key), atspi) is not None for key in (COMPOSER, CONTEXT_METER)):
             return None
-        require(shortcut[0] + shortcut[2] <= expand[0] and expand[0] + expand[2] <= strip[0] + strip[2],
-                "the General Chat shortcut and Expand control do not fit the bottom strip")
+        require(strip[0] <= expand[0] and expand[0] + expand[2] <= strip[0] + strip[2],
+                "the Expand control does not fit the bottom strip")
         return True
 
-    wait_for(collapsed_transcript, app, "collapsed General thread and hidden composer", timeout=4)
+    wait_for(collapsed_transcript, app, "collapsed compatibility transcript and hidden composer", timeout=4)
     subprocess.run(["scrot", "--overwrite", str(output / "transcript-collapsed.png")], check=True, timeout=5)
-    button(COLLAPSED_THREADS, "General Chat", timeout=4)
+    button(TRANSCRIPT_TOGGLE, "Expand transcript", timeout=4)
     wait_for(lambda: transcript_shows(TRACE_QUESTION), app, "the same question after reopening", timeout=4)
     require(wait_for(lambda: context_usage(find(CONTEXT_METER), "Model context window"), app,
                      "reopened Writing meter", timeout=4) == writing_usage,
@@ -999,125 +1083,6 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
     verify_draft(unsent)
     require(sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal)) == trace_admissions,
             "collapsing and reopening submitted the draft")
-
-    def settle_followup(question, expected_admissions):
-        # These checks exercise settled Sources and draft behavior. The worker's
-        # blocked signal releases the Writing gate even if it has not reached it yet.
-        release_gate(companion, worker)
-
-        def terminal_page():
-            records = read_journal(journal)
-            admitted = [row for row in records if row.get("op") == "qa_turn_submit"]
-            if len(admitted) < expected_admissions:
-                return None
-            require(len(admitted) == expected_admissions, "the composer admitted an unexpected turn")
-            pages = event_pages(records, admitted[-1]["turn_id"])
-            if not pages:
-                return None
-            page = pages[-1]
-            if page["state"] in TERMINAL:
-                return page if find("inbox-qa-stop") is None else None
-            return None
-
-        wait_for(lambda: transcript_shows(question), app, f"submitted question {question}", timeout=20)
-        return wait_for(terminal_page, app, f"terminal turn for {question}", timeout=22)
-
-    def visible_next_link(index, *, enabled=True):
-        node = find(f"inbox-qa-next-{index}")
-        if (screen_bounds(node, atspi) is not None and node.getRole() == atspi.ROLE_LINK
-                and node.name and node.getState().contains(atspi.STATE_ENABLED) == enabled):
-            return node
-        return None
-
-    def turn_count():
-        return sum(row.get("op") == "qa_turn_submit" for row in read_journal(journal))
-
-    def click_next(link, *, count=1):
-        x, y, width, height = screen_bounds(link, atspi)
-        subprocess.run(
-            ["xdotool", "mousemove", str(x + width // 2), str(y + height // 2),
-             "click", "--repeat", str(count), "--delay", "30", "1"],
-            check=True, timeout=5,
-        )
-
-    overview_question = "What is our workstation status right now?"
-    submit(overview_question)
-    overview_count = trace_admissions + 1
-    overview = settle_followup(overview_question, overview_count)
-    require(overview["state"] == "answered" and len(overview["findings"]) == 3,
-            "General did not answer with workstation health, verified empty activity, and host pressure")
-    button(SOURCES_TOGGLE, timeout=4)
-
-    def overview_sources():
-        first = sources_ready(overview["turn_id"], expanded=True)
-        if first is None or find("inbox-qa-sources-group-Readiness") is None:
-            return None
-        pressure = find("inbox-qa-sources-group-Host metric")
-        jobs = find("inbox-qa-sources-group-Job count")
-        if pressure is None or jobs is None:
-            return None
-        if not any((node.name or "").startswith("On the API host, CPU is ") for node in descendants(pressure)):
-            return None
-        return next((node for node in descendants(jobs)
-                     if node.name == "No active jobs were observed for this workstation."
-                     and screen_bounds(node, atspi) is not None), None)
-
-    wait_for(overview_sources, app, "General Sources with readiness, verified empty activity, and pressure", timeout=4)
-    subprocess.run(["scrot", "--overwrite", str(output / "general-overview-sources.png")], check=True, timeout=5)
-    button(SOURCES_BACK, "Back to reply", timeout=4)
-    prompts = [
-        wait_for(lambda: visible_next_link(index), app, f"General suggestion {index + 1}", timeout=8).name
-        for index in range(2)
-    ]
-    require(prompts[0] != prompts[1], "General offered duplicate suggested questions")
-
-    draft = "My unsent question about the workstation."
-    enter_draft(draft)
-    click_next(wait_for(lambda: visible_next_link(0, enabled=False), app,
-                        "General suggestion disabled while a draft exists", timeout=8), count=2)
-    verify_draft(draft)
-    require(turn_count() == overview_count, "A General suggestion submitted the existing draft")
-
-    next_evidence = []
-    for index, prompt in enumerate(prompts):
-        enter_draft("")
-        link = wait_for(lambda: visible_next_link(index), app, prompt, timeout=8)
-        subprocess.run(["scrot", "--overwrite", str(output / f"next-options-{index}.png")], check=True, timeout=5)
-        if index == 0:
-            # The staged draft disables the link. A second pointer down on the
-            # disabled link can leave the editor unfocused without sending it.
-            click_next(link)
-        else:
-            require(link.queryComponent().grabFocus(), "Next link rejected accessible focus")
-
-            def focused_link():
-                node = visible_next_link(index)
-                if node is not None and node.getState().contains(atspi.STATE_FOCUSED):
-                    return node
-                return None
-
-            wait_for(focused_link, app, "keyboard focus on the second General suggestion", timeout=5)
-            subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
-
-        def focused_suggested_draft():
-            field = shown_composer()
-            return field if field is not None and field.getState().contains(atspi.STATE_FOCUSED) else None
-
-        wait_for(focused_suggested_draft, app, "composer focused by a General suggestion", timeout=5)
-        verify_draft(prompt)
-        require(turn_count() == overview_count, "A General suggestion sent before the operator submitted")
-        next_evidence.append({
-            "prompt": prompt, "activation": "pointer" if index == 0 else "keyboard",
-            "staged_without_submission": True,
-        })
-        subprocess.run(["scrot", "--overwrite", str(output / f"next-draft-{index}.png")], check=True, timeout=5)
-
-    wait_for(lambda: find("inbox-qa-send", button=True), app, "enabled Send for the suggested draft", timeout=8)
-    subprocess.run(["xdotool", "key", "--clearmodifiers", "Return"], check=True, timeout=5)
-    followup = settle_followup(prompts[1], overview_count + 1)
-    require(followup["turn_id"] != overview["turn_id"] and followup["state"] == "answered" and followup["findings"],
-            "Submitting the staged General draft did not obtain a new grounded answer")
-    subprocess.run(["scrot", "--overwrite", str(output / "next-reply.png")], check=True, timeout=5)
 
     require_no_seed()
     receipts = [row["transport_attestation"] for row in read_journal(journal) if "transport_attestation" in row]
@@ -1137,10 +1102,7 @@ def test_window(app, registry, atspi, home, worker, pointer, digests, journal, o
         "thinking_trace_while_writing": thinking_label,
         "thinking_context": thinking_usage, "writing_context": writing_usage,
         "transcript_collapse_preserved_draft": True,
-        "next_route_journeys": next_evidence,
-        "general_next_preserved_existing_draft": True,
-        "general_next_sent_only_on_submit": True,
-        "general_overview_sources_visible": True,
+        "inbox_mode": "legacy_compatibility",
         "stop_enabled_before_release": True, "same_turn": True,
         "terminal_state": final["state"], "terminal_events": final["terminal_events"],
         "stop_while_running": True, "cancelled_terminal_state": canceled["state"],
@@ -1175,13 +1137,22 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     require(not any(output.iterdir()), "evidence directory must be empty")
+    guided_output = output / "guided"
+    guided_output.mkdir()
+    run_window(args, pyatspi, guided_output, legacy=False)
+    run_window(args, pyatspi, output, legacy=True)
+
+
+def run_window(args, pyatspi, output, *, legacy):
     with tempfile.TemporaryDirectory(prefix="fleetworks-qa-linux-gui-") as directory:
         home = Path(directory).resolve()
         runtime = home / "run"
         runtime.mkdir(mode=0o700)
         worker, pointer, digests = install_gated_pack(home, args)
         has_bundled_pack = bundled_inbox_worker(args.app, digests) is not None
-        proxy, journal, companion_stderr = companion_proxy(home, args.app, pointer if has_bundled_pack else None)
+        proxy, journal, companion_stderr = companion_proxy(
+            home, args.app, pointer if has_bundled_pack else None, legacy=legacy,
+        )
         desktop_stderr = home / "desktop-stderr.log"
         environment = {**os.environ, "HOME": str(home), "XDG_RUNTIME_DIR": str(runtime),
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
@@ -1200,7 +1171,7 @@ def main():
             ) as app:
                 try:
                     test_window(app, pyatspi.Registry, pyatspi, home, worker,
-                                None if has_bundled_pack else pointer, digests, journal, output)
+                                None if has_bundled_pack else pointer, digests, journal, output, legacy=legacy)
                 except Exception as error:
                     try:
                         retain_focus_diagnostics(app, pyatspi.Registry, pyatspi, output, error)

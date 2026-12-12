@@ -863,34 +863,6 @@ impl Executor {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => break RunResult::Stopped,
-                () = tokio::time::sleep_until(deadline) => {
-                    if uses_fresh_evidence(evidence) {
-                        tracing::info!(
-                            qa_turn_stage = "writing_deadline",
-                            writing_elapsed_ms = started.elapsed().as_millis() as u64,
-                            writing_budget_ms = writing_budget.as_millis() as u64,
-                            evidence_age_at_writing_ms = evidence_age_at_writing,
-                            "Inbox QA Writing used the remaining evidence budget"
-                        );
-                        break self.finish_expired_evidence(lease).await;
-                    }
-                    tracing::warn!(qa_turn_stage = "turn_deadline", "Inbox QA turn exceeded its budget");
-                    break RunResult::Error(None);
-                }
-                () = tokio::time::sleep_until(next_check) => {
-                    next_check = Instant::now() + CHECK;
-                    let authority_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
-                    if let Some(stage) = renewal_fenced(
-                        self.renew(lease, delivery, permit),
-                        authority_deadline,
-                        deadline,
-                    )
-                    .await
-                    {
-                        tracing::warn!(qa_turn_stage = stage, "Inbox QA turn lease ended");
-                        break RunResult::Fenced;
-                    }
-                }
                 result = poll_fn(|context| {
                     model_polled = true;
                     inference.as_mut().poll(context)
@@ -941,6 +913,37 @@ impl Executor {
                                 break 'inference RunResult::Error(None);
                             }
                         }
+                    }
+                }
+                // A frame or completed worker result that is already ready at the
+                // cutoff still owns the separate commit reserve. Consume it before
+                // expiring the turn so scheduler jitter cannot discard valid work.
+                () = tokio::time::sleep_until(deadline) => {
+                    if uses_fresh_evidence(evidence) {
+                        tracing::info!(
+                            qa_turn_stage = "writing_deadline",
+                            writing_elapsed_ms = started.elapsed().as_millis() as u64,
+                            writing_budget_ms = writing_budget.as_millis() as u64,
+                            evidence_age_at_writing_ms = evidence_age_at_writing,
+                            "Inbox QA Writing used the remaining evidence budget"
+                        );
+                        break self.finish_expired_evidence(lease).await;
+                    }
+                    tracing::warn!(qa_turn_stage = "turn_deadline", "Inbox QA turn exceeded its budget");
+                    break RunResult::Error(None);
+                }
+                () = tokio::time::sleep_until(next_check) => {
+                    next_check = Instant::now() + CHECK;
+                    let authority_deadline = operation_deadline(Some(permit), AUTH_TIMEOUT);
+                    if let Some(stage) = renewal_fenced(
+                        self.renew(lease, delivery, permit),
+                        authority_deadline,
+                        deadline,
+                    )
+                    .await
+                    {
+                        tracing::warn!(qa_turn_stage = stage, "Inbox QA turn lease ended");
+                        break RunResult::Fenced;
                     }
                 }
             }

@@ -320,6 +320,14 @@ def settled_turn(pages, first, expected_state, *, timing=""):
     return {**final, "terminal_events": len(terminal)}
 
 
+def memory_readings(value, *, general_thread):
+    """Mirror the measurement contract for the thread recorded by the IPC observer."""
+    if general_thread:
+        return host_pressure_texts("API host memory usage", value)
+    whole, tenths = divmod(value, 10)
+    return {f"The API host memory usage is {whole}.{tenths}%."}
+
+
 def test_window(app, registry, atspi, worker, digests, journal, output, *, legacy):
     def find(key, *, button=False, label=None):
         # Match the process we launched, even if another application is registered.
@@ -806,7 +814,7 @@ def test_window(app, registry, atspi, worker, digests, journal, output, *, legac
         require(turn["turn_id"] != final["turn_id"] and turn["state"] == "answered"
                 and len(turn["findings"]) == 1 and sample is not None,
                 "the metric did not resolve to one frozen memory observation")
-        expected_texts = host_pressure_texts("API host memory usage", sample["value"])
+        expected_texts = memory_readings(sample["value"], general_thread=turn["general_thread"])
         sources = sources_ready(turn["turn_id"], expanded=expanded)
         if sources is None:
             return None

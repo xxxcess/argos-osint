@@ -2267,8 +2267,9 @@ def named_default_startup(args, binary, digests):
             require(authorize(reopened) == context, "Companion restart did not recover the same registration")
             verify_thread_history(request, *thread_evidence)
             _, removed_scope, expected = thread_evidence
-            reopened_thread = request("open_thread", {"source": removed_scope["source"]})
-            require(reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
+            reopened_thread = request("open_thread", source_thread_open_payload(removed_scope))
+            require(reopened_thread["scope"] == removed_scope
+                    and reopened_thread["updated_at"] > expected["deletion"]["expected_updated_at"],
                     "Reopening a deleted thread reused its prior version")
             request("delete_thread", expected["deletion"], expected=409)
             require(reopened_thread in request("threads") and request("thread_history", removed_scope) == [],

@@ -404,7 +404,7 @@ impl<'a> Review<'a> {
                     if let Some(turn) = timeline.current() {
                         let key = format!("bbk-decision-{revision}");
                         state.bbk.details.open_recorded(turn, revision, &key);
-                        tx.scroll_into_view(key.clone());
+                        tx.scroll_key_to(key.clone(), 10.0);
                         tx.focus(key, tx.focus_visible());
                     }
                 }

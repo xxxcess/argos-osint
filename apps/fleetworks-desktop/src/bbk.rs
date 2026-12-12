@@ -3247,7 +3247,11 @@ mod tests {
             }
             assert!(replay.find("bbk-decision-18-stage-route").is_none());
             press_with_keyboard(&mut replay, "bbk-why-record");
-            assert!(replay.find("bbk-decision-18-stage-route").is_some());
+            assert!(replay.elements().iter().any(|element| {
+                element.key.as_deref() == Some("bbk-decision-18-stage-route")
+                    && element.visible[3] == element.rect[3]
+                    && element.visible[3] > 0.0
+            }));
             assert!(replay.elements().iter().any(|element| {
                 element.key.as_deref() == Some("bbk-decision-18") && element.focused
             }));

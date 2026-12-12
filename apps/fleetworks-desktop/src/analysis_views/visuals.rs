@@ -929,16 +929,21 @@ fn graph_with_action(
 }
 
 fn link_label(link: &Link<'_>, nodes: &[GraphNode]) -> String {
-    let (kind, _) = relationship_style(link.edge.kind);
-    let separator = if link.edge.kind == GraphEdgeKind::Recorded {
+    relationship_label(
+        link.edge.kind,
+        &nodes[link.from].label,
+        &nodes[link.to].label,
+    )
+}
+
+pub(super) fn relationship_label(kind: GraphEdgeKind, from: &str, to: &str) -> String {
+    let separator = if kind == GraphEdgeKind::Recorded {
         "→"
     } else {
         "↔"
     };
-    format!(
-        "{} {separator} {} · {kind}",
-        nodes[link.from].label, nodes[link.to].label
-    )
+    let (label, _) = relationship_style(kind);
+    format!("{from} {separator} {to} · {label}")
 }
 
 fn relationship_style(kind: GraphEdgeKind) -> (&'static str, Color) {

@@ -30,7 +30,7 @@ narrow window, expand **Coverage** or open a dossier directly under its record.
 | View | How to read it |
 | --- | --- |
 | Dossier | Use the canonical ID returned by the gateway. Origin, operating countries, aliases and source fields come from the selected dossier. A catalog projection may contain fewer fields. |
-| Connections | The map shows up to six recorded associations at a time. Select a node or use **List** to inspect its source ID, available revision, relationship ID and recording time. A claim is an assertion, a brief records a mention, and the dashed inference line identifies a possible implication. These are first-degree records only. |
+| Connections | The map shows up to six recorded associations at a time. Select a node or use **List** to inspect the linked record ID, available revision, relationship ID and recording time. A claim is an assertion, a brief records a mention, and the dashed inference line identifies a possible implication. These are first-degree records only. |
 | Timeline | Recording times sort newest first by instant. Missing and malformed timestamps appear separately. Switch from a connection to the timeline to retain the selected relationship. |
 | Compare | Compare two loaded projections by ID. The first alternative favors a matching name. Neither shared names nor search ranking resolve identity. |
 | Brief | Review the unpublished summary and source records within the loaded dossier. Gaps and server truncation stay visible. The preview cannot start a conversation. Use **Analyze** for the dataset workflow and open Assistant from a published product. |

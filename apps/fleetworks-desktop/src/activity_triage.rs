@@ -107,27 +107,36 @@ pub(crate) fn explain_job_button(
     preferences: ViewPreferences,
 ) -> Option<El> {
     let source = state.triage_job_source()?;
+    let guided = state.guided_inbox();
     Some(
-        ActionButton::new("Go to thread")
-            .icon(&icons::ASSISTANT_EXPLAIN)
-            .key(JOB_EXPLAIN)
-            .finish(MetalFinish::Fractured)
-            .disabled(!state.can_start_inbox_explanation())
-            .on_press_tx(move |state: &mut State, tx| {
-                let Load::Ready(detail) = &state.backend.detail else {
-                    return;
-                };
-                if state.triage_job_source().as_ref() == Some(&source) {
-                    let title = detail.job.display_name();
-                    state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
-                }
-            })
-            .build(
-                kit,
-                preferences,
-                (!preferences.matte()).then_some(&state.pointer_offset),
-            )
-            .help(THREAD_TOOLTIP),
+        ActionButton::new(if guided {
+            "Ask Assistant"
+        } else {
+            "Go to thread"
+        })
+        .icon(&icons::ASSISTANT_EXPLAIN)
+        .key(JOB_EXPLAIN)
+        .finish(MetalFinish::Fractured)
+        .disabled(!state.can_start_inbox_explanation())
+        .on_press_tx(move |state: &mut State, tx| {
+            let Load::Ready(detail) = &state.backend.detail else {
+                return;
+            };
+            if state.triage_job_source().as_ref() == Some(&source) {
+                let title = detail.job.display_name();
+                state.explain_inbox_source(&source, &title, ExplainOrigin::Job, tx);
+            }
+        })
+        .build(
+            kit,
+            preferences,
+            (!preferences.matte()).then_some(&state.pointer_offset),
+        )
+        .help(if guided {
+            "Start a new conversation about this job"
+        } else {
+            THREAD_TOOLTIP
+        }),
     )
 }
 
@@ -136,7 +145,11 @@ fn explain_icon(state: &State) -> IconButton {
         .variant(IconButtonVariant::Ghost)
         .control_size(ControlSize::Large)
         .label("Ask Assistant")
-        .help(THREAD_TOOLTIP)
+        .help(if state.guided_inbox() {
+            "Start a new conversation about this source"
+        } else {
+            THREAD_TOOLTIP
+        })
         .disabled(!state.can_start_inbox_explanation())
 }
 
@@ -144,6 +157,7 @@ fn explain_icon(state: &State) -> IconButton {
 mod tests {
     use fleetworks_contracts::chat::QaPhase;
     use fleetworks_contracts::chat::QaSettings;
+    use fleetworks_contracts::chat::QaThreadScope;
     use fleetworks_contracts::chat::QA_TRIAGE_FEATURE;
     use fleetworks_workstation::native::BackendKind;
     use rune::Env;
@@ -330,6 +344,25 @@ mod tests {
         assert!(runtime.elements().iter().any(|element| {
             element.key.as_deref() == Some(JOB_EXPLAIN) && element.focused && !element.exiting
         }));
+    }
+
+    #[test]
+    fn guided_job_action_announces_and_opens_a_new_conversation() {
+        let mut initial = private_job_state();
+        initial.seed_inbox_qa_fixture(QaSettings::new(true, QaPhase::Ready, 2, 1, true), None);
+        initial.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+        initial.fixture_enable_guided_inbox();
+        let mut runtime = runtime(initial);
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some(JOB_EXPLAIN)
+                && element.label.as_deref() == Some("Ask Assistant")
+                && element.help.as_deref() == Some("Start a new conversation about this job")
+        }));
+
+        press(&mut runtime, JOB_EXPLAIN, 0.5);
+        assert!(runtime.find("inbox-qa-source-context").is_some());
+        assert!(runtime.find("inbox-qa-first-question").is_some());
+        assert!(runtime.find("inbox-qa-question-row").is_none());
     }
 
     #[test]

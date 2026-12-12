@@ -296,7 +296,7 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         .key("analysis-import-options")
         .min_w(0.0)
         .gap(10.0)
-        .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GB max", kit).wrap())
+        .child(quiet("UTF-8 CSV or TSV · Header row required · 1 GiB max", kit).wrap())
         .child(
             rune::row()
                 .gap(8.0)
@@ -2552,7 +2552,7 @@ fn graph(nodes: &[GraphNode], edges: &[GraphEdge], selected: Option<usize>, kit:
             .a11y_hidden();
         let row = rune::row()
             .role("listitem")
-            .label(format!("{from} to {to} · {label}"))
+            .label(visuals::relationship_label(edge.kind, &from, &to))
             .center_y()
             .gap(6.0)
             .flex_wrap()

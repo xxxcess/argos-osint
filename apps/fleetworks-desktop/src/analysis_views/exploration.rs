@@ -855,7 +855,7 @@ fn step_links(
         let title = finding
             .chart
             .as_ref()
-            .and_then(|chart| chart.x_label.as_ref())
+            .and_then(paired_group)
             .map_or_else(|| finding.title.clone(), |group| format!("By {group}"));
         list = list.child(
             ActionButton::new(title)
@@ -1127,6 +1127,20 @@ fn finding_step(
     )
 }
 
+fn paired_group(chart: &ChartData) -> Option<&str> {
+    // Only paired change findings use the axis label for a grouping field.
+    (chart.kind == ChartKind::Paired)
+        .then_some(chart.x_label.as_deref())
+        .flatten()
+}
+
+fn filter_mark_label(mark: &ChartMark) -> String {
+    match mark.section.as_deref() {
+        Some(section) if !section.is_empty() => format!("{section} · {}", mark.label),
+        _ => mark.label.clone(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finding_visual(
     snapshot: &AnalysisExploration,
@@ -1155,8 +1169,8 @@ fn finding_visual(
     let mut controls = rune::row().gap(6.0).center_y().flex_wrap();
     if let Some(chart) = chart {
         if phase == Phase::Explore {
-            let group = chart.x_label.as_deref().or_else(|| {
-                (step == 0)
+            let group = paired_group(chart).or_else(|| {
+                (chart.kind == ChartKind::Paired && step == 0)
                     .then_some(snapshot.run.scope.group_field.as_deref())
                     .flatten()
             });
@@ -1168,7 +1182,10 @@ fn finding_visual(
                         if position == step {
                             return None;
                         }
-                        let label = other.chart.as_ref()?.x_label.as_ref()?;
+                        let label = paired_group(other.chart.as_ref()?)?;
+                        if label == group {
+                            return None;
+                        }
                         let label = format!("Group by {label}");
                         Some(
                             ActionButton::new(&label)
@@ -1196,7 +1213,7 @@ fn finding_visual(
                     .filter
                     .and_then(|index| chart.marks.get(index))
                     .map_or("Filter · All".to_owned(), |mark| {
-                        format!("Filter · {}", mark.label)
+                        format!("Filter · {}", filter_mark_label(mark))
                     });
                 controls = controls.child(
                     ActionButton::new(&label)
@@ -1248,16 +1265,16 @@ fn finding_visual(
     if view.show_filters && phase == Phase::Explore {
         if let Some(chart) = chart {
             let mut filters = rune::row().gap(4.0).flex_wrap();
-            for (choice, label) in std::iter::once((None, "All")).chain(
+            for (choice, label) in std::iter::once((None, "All".to_owned())).chain(
                 chart
                     .marks
                     .iter()
                     .take(32)
                     .enumerate()
-                    .map(|(index, mark)| (Some(index), mark.label.as_str())),
+                    .map(|(index, mark)| (Some(index), filter_mark_label(mark))),
             ) {
                 filters = filters.child(
-                    ActionButton::new(label)
+                    ActionButton::new(&label)
                         .key(format!(
                             "analysis-studio-filter-{}",
                             choice.map_or("all".into(), |index| index.to_string())
@@ -1433,13 +1450,7 @@ fn graph_edge_label(nodes: &[GraphNode], edge: &GraphEdge) -> String {
         .iter()
         .find(|node| node.id == edge.to)
         .map_or(edge.to.as_str(), |node| node.label.as_str());
-    let relationship = match edge.kind {
-        GraphEdgeKind::Recorded => "Recorded",
-        GraphEdgeKind::SharedAttribute => "Shared attribute",
-        GraphEdgeKind::Candidate => "Candidate",
-        _ => "Relationship",
-    };
-    format!("{from} → {to} · {relationship}")
+    visuals::relationship_label(edge.kind, from, to)
 }
 
 fn source_inspector(snapshot: &AnalysisExploration, preferences: ViewPreferences, kit: &Kit) -> El {

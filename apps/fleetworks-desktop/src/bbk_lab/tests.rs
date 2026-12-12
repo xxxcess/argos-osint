@@ -132,6 +132,24 @@ fn laboratory_and_results_mount_on_both_sizes_without_touching_a_session() {
                 runtime.find("bbk-lab-copy").is_some(),
                 scene == "studio-laboratory"
             );
+            if scene == "studio-results" {
+                let elements = runtime.elements();
+                for expected in [
+                    "Traversable cells revealed",
+                    "74.0%",
+                    "67.2%",
+                    "Discovery decision time p95 · 540 candidate and 560 planner decisions",
+                    "12.000 ms",
+                    "0.810 ms",
+                ] {
+                    assert!(
+                        elements
+                            .iter()
+                            .any(|element| element.text.as_deref() == Some(expected)),
+                        "missing {expected} at {size:?}",
+                    );
+                }
+            }
             assert!(runtime.state.bbk.fixture_sent.is_empty());
         }
     }

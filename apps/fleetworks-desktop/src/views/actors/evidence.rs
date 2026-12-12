@@ -290,7 +290,7 @@ fn inspector(row: &Record<'_>, timeline: bool, preferences: ViewPreferences, kit
         .child(
             quiet(
                 format!(
-                    "Source · {}  /  Revision · {}",
+                    "Record ID · {}  /  Revision · {}",
                     link.node.id,
                     available(Some(&link.node.revision))
                 ),
@@ -499,7 +499,7 @@ mod tests {
     fn long_actor_evidence_text_stays_inside_the_dossier_and_map_tiles() {
         let name = "WW".repeat(52);
         let evidence = "MM".repeat(52);
-        let source = "0123456789ABCDEF".repeat(8);
+        let record_id = "0123456789ABCDEF".repeat(8);
         for size in [(640.0, 480.0), (1280.0, 800.0)] {
             let mut state = crate::tests::registered_fixture();
             state.fixture_show_actor_search();
@@ -508,7 +508,7 @@ mod tests {
             let mut actor = dossier();
             actor.display_name.clone_from(&name);
             actor.claims[0].node.label.clone_from(&evidence);
-            actor.claims[0].node.id.clone_from(&source);
+            actor.claims[0].node.id.clone_from(&record_id);
             state
                 .brain
                 .complete_dossier(state.brain.detail_revision, Ok(actor));
@@ -547,19 +547,18 @@ mod tests {
                 })
                 .expect("the map tile retains the full evidence label");
             assert!(contained(&tile_text.rect, &tile.rect));
-            let source_text = elements
+            let record_text = elements
                 .iter()
                 .find(|element| {
-                    element
-                        .text
-                        .as_deref()
-                        .is_some_and(|text| text.starts_with("Source · ") && text.contains(&source))
+                    element.text.as_deref().is_some_and(|text| {
+                        text.starts_with("Record ID · ") && text.contains(&record_id)
+                    })
                 })
-                .expect("the inspector preserves the full source ID");
-            assert!(contained(&source_text.rect, &panel("actor-inspector").rect));
+                .expect("the inspector preserves the full linked record ID");
+            assert!(contained(&record_text.rect, &panel("actor-inspector").rect));
             assert!(
-                source_text.rect[3] > 24.0,
-                "the source ID wraps at {size:?}"
+                record_text.rect[3] > 24.0,
+                "the linked record ID wraps at {size:?}"
             );
         }
     }

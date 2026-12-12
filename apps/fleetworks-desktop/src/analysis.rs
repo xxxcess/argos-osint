@@ -1460,11 +1460,16 @@ pub(crate) mod product_build;
 mod tests {
     use fleetworks_contracts::analysis::AnalysisRequest;
     use fleetworks_contracts::analysis::AnalysisResponse;
+    use fleetworks_contracts::analysis::ChartData;
+    use fleetworks_contracts::analysis::ChartKind;
+    use fleetworks_contracts::analysis::ChartMark;
     use fleetworks_contracts::analysis::DatasetKey;
+    use fleetworks_contracts::analysis::Finding;
     use fleetworks_contracts::analysis::Lens;
     use fleetworks_contracts::analysis::RunMode;
     use fleetworks_contracts::analysis::Stage;
     use fleetworks_contracts::analysis::StageStatus;
+    use fleetworks_contracts::analysis::Verification;
 
     use crate::app::Load;
     use crate::app::Page;
@@ -1997,6 +2002,103 @@ mod tests {
         press(&mut runtime, "analysis-studio-table");
         assert!(runtime.find("analysis-studio-table-row-0").is_some());
         assert!(runtime.find("analysis-chart-1").is_none());
+    }
+
+    #[test]
+    fn studio_keeps_ordered_axes_distinct_from_groups_and_labels_series_filters() {
+        let mut runtime = runtime("studio-explore", (1280.0, 800.0));
+        runtime.update(|state, _| {
+            let exploration = state.analysis.exploration.as_mut().unwrap();
+            let run = &mut exploration.snapshot.as_mut().unwrap().run;
+            run.lens = Lens::Pulse;
+            run.scope.group_field = Some("Carrier".into());
+            let marks = [("Atlas", 54), ("Boreal", 72)]
+                .into_iter()
+                .map(|(series, value)| {
+                    let mut mark = ChartMark::new("2026-08-24", value.into());
+                    mark.position = Some(0);
+                    mark.section = Some(series.into());
+                    mark
+                })
+                .collect();
+            let mut chart = ChartData::new(ChartKind::Line, "Mean duration_minutes", marks);
+            chart.x_label = Some("Week starting (UTC)".into());
+            let mut weekly = Finding::new(
+                "Observed weekly trend".into(),
+                "Each series shows the mean for its carrier and week.".into(),
+                "UTC week buckets".into(),
+                Verification::Observed,
+            )
+            .with_stage(Stage::Analyze);
+            weekly.chart = Some(chart);
+            let mut distribution = Finding::new(
+                "Duration distribution".into(),
+                "Durations are counted in bins.".into(),
+                "Bucket counts".into(),
+                Verification::Observed,
+            )
+            .with_stage(Stage::Analyze);
+            let mut mark = ChartMark::new("[0, 60)", 12.into());
+            mark.bounds = Some([0.into(), 60.into()]);
+            let mut chart = ChartData::new(ChartKind::Histogram, "Records", vec![mark]);
+            chart.x_label = Some("duration_minutes".into());
+            distribution.chart = Some(chart);
+            run.findings = vec![weekly, distribution];
+        });
+        runtime.frame(0.5);
+        assert!(runtime.find("analysis-studio-group-1").is_none());
+        let elements = runtime.elements();
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-finding-0")
+                && element.label.as_deref() == Some("Observed weekly trend")
+        }));
+        assert!(elements
+            .iter()
+            .any(|element| { element.text.as_deref() == Some("Week starting (UTC)") }));
+        assert!(!elements.iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Grouped by"))
+        }));
+
+        press(&mut runtime, "analysis-studio-filter");
+        let elements = runtime.elements();
+        for (key, label) in [
+            ("analysis-studio-filter-0", "Atlas · 2026-08-24"),
+            ("analysis-studio-filter-1", "Boreal · 2026-08-24"),
+        ] {
+            assert!(elements.iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.label.as_deref() == Some(label)
+            }));
+        }
+        press(&mut runtime, "analysis-studio-filter-1");
+        assert!(runtime.find("analysis-visual-0-0").is_none());
+        assert!(runtime.find("analysis-visual-0-1").is_some());
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-filter")
+                && element.label.as_deref() == Some("Filter · Boreal · 2026-08-24")
+        }));
+    }
+
+    #[test]
+    fn studio_shared_edges_keep_the_same_meaning_in_graph_table_and_inspector() {
+        let mut runtime = runtime("studio-suppliers", (1280.0, 800.0));
+        let label = "S01 · North Pier Supply ↔ 18 Bay St · Shared attribute";
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .filter(|element| element.text.as_deref() == Some(label))
+                .count()
+                >= 2
+        );
+
+        press(&mut runtime, "analysis-studio-table");
+        assert!(runtime.elements().iter().any(|element| {
+            element.key.as_deref() == Some("analysis-studio-table-row-0")
+                && element.label.as_deref() == Some(label)
+        }));
     }
 
     #[test]

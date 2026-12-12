@@ -153,10 +153,14 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
                 kit,
             ));
     } else {
-        comparison = comparison.child(line(
-            "No scored rounds available for comparison. Review the match counts below.",
-            kit,
-        ));
+        let reason = if t.finished() == 0 {
+            "No completed games available for comparison."
+        } else if report.evaluation.is_none() {
+            "This report does not include Control round scores."
+        } else {
+            "No scored rounds available for comparison."
+        };
+        comparison = comparison.child(line(reason, kit));
     }
     comparison = comparison
         .child(fact(
@@ -174,12 +178,12 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
         ));
     body = body.child(panel(comparison, preferences));
     let inference = &report.inference;
-    let mut cost = rune::col().child(heading("Decision time · Lower is faster", kit));
+    let mut cost = rune::col().child(heading("Elapsed decision time · Lower is faster", kit));
     if let Some(e) = &report.evaluation {
         if let Some(timing) = e.modes.iter().find(|timing| timing.mode == lab.mode) {
             let [candidate, planner] = timing.decisions;
             if candidate != 0 && planner != 0 {
-                cost = cost.child(line(format!("{} CPU p95 · {candidate} candidate and {planner} planner decisions", lab.mode.label()), kit))
+                cost = cost.child(line(format!("{} decision time p95 · {candidate} candidate and {planner} planner decisions", lab.mode.label()), kit))
                     .child(bars(&report.candidate, timing.p95_decision_us.map(|us| us as f64 / 1000.0), " ms", kit))
                     .child(quiet("Both clocks include candidate generation. The neural clock includes worker transport.", kit));
             } else {

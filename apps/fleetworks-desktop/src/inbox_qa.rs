@@ -1531,7 +1531,7 @@ impl State {
                     && self.inbox_qa.active().is_none()))
     }
 
-    fn guided_inbox(&self) -> bool {
+    pub(crate) fn guided_inbox(&self) -> bool {
         self.inbox_qa_settings()
             .is_some_and(|settings| settings.supports_guided_inbox)
     }
@@ -2701,12 +2701,17 @@ impl State {
     }
 
     fn inbox_notification_groups(&self) -> Option<Vec<QaInboxNotificationGroup>> {
-        (self.permission(Permission::ReadBackend)
-            && self.inbox_qa_supports(QA_INBOX_NOTIFICATIONS_FEATURE))
-        .then(|| {
-            self.inbox
-                .assistant_notifications(self.permission(Permission::ReadWorkstationActivity))
-        })
+        if !self.permission(Permission::ReadBackend)
+            || !self.inbox_qa_supports(QA_INBOX_NOTIFICATIONS_FEATURE)
+        {
+            return None;
+        }
+        let groups = self
+            .inbox
+            .assistant_notifications(self.permission(Permission::ReadWorkstationActivity));
+        let projected_unread: usize = groups.iter().map(|group| usize::from(group.unread)).sum();
+        // A question about the whole Inbox needs evidence for the whole unread count.
+        (!self.guided_inbox() || projected_unread == self.inbox.unread()).then_some(groups)
     }
 
     fn with_inbox_thread(&self, request: QaTurnRequest) -> Result<QaTurnRequest, ChatInputError> {
@@ -5639,6 +5644,44 @@ mod tests {
         assert_ne!(replacement.request_id, rejected.request_id);
         assert_eq!(replacement.thread, Some(QaThreadScope::General));
         assert_eq!(replacement.starter.as_deref(), Some("status"));
+    }
+
+    #[test]
+    fn guided_general_offers_a_notification_count_only_with_complete_unread_evidence() {
+        const NOTIFICATIONS: &str = "inbox-qa-starter-notifications";
+        let mut runtime = qa_drawer((640.0, 480.0), None);
+        runtime.update(|state, _| {
+            state.inbox = inbox::Inbox::default();
+            state.seed_inbox_qa_drawer_fixture();
+            state.seed_inbox_threads_fixture(Vec::new(), Vec::new(), QaThreadScope::General);
+            state.fixture_enable_guided_inbox();
+            state
+                .connection
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .features
+                .push(QA_INBOX_NOTIFICATIONS_FEATURE.into());
+        });
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.inbox.unread(), 1);
+        assert!(runtime.find(NOTIFICATIONS).is_some());
+
+        runtime.update(|state, _| state.fixture_show_triage_job_notice());
+        runtime.frame(1.25);
+        assert_eq!(runtime.state.inbox.unread(), 2);
+        assert!(runtime.find(NOTIFICATIONS).is_none());
+        assert!(runtime.find("inbox-qa-starter-status").is_some());
+
+        runtime.update(|state, _| {
+            state.inbox = inbox::Inbox::default();
+            state.seed_inbox_qa_overflow_fixture();
+            state.fixture_enable_guided_inbox();
+        });
+        runtime.frame(1.5);
+        assert!(runtime.state.inbox.unread() > 3);
+        assert!(runtime.find(NOTIFICATIONS).is_none());
+        assert!(runtime.find("inbox-qa-starter-status").is_some());
     }
 
     #[test]

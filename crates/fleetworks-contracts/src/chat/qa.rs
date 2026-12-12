@@ -697,6 +697,7 @@ impl QaTurnRequest {
             "notifications" => "How many unread notifications are in my Inbox?",
             "unresolved-checks" => "Which status checks are unresolved?",
             "jobs" => "What is the current job activity?",
+            "job-progress" => "How far along is the running job?",
             "cpu" => "How much CPU are we using?",
             "memory" => "How much memory is in use?",
             "disk" => "How much disk space is being used at the moment?",

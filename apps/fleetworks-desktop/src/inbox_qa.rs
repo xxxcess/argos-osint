@@ -47,6 +47,7 @@ use fleetworks_contracts::context::MutationContext;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::context::RegisteredContext;
 use fleetworks_contracts::qa_worker::QaContextUsage;
+use fleetworks_contracts::readiness::ReadinessCheckId;
 use fleetworks_contracts::readiness::ReadinessState;
 use fleetworks_contracts::Client;
 use fleetworks_contracts::ClientError;
@@ -2250,6 +2251,98 @@ impl State {
             && self.displayed_inbox_qa_turn().is_none()
     }
 
+    fn guided_starter_questions(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let backend = self.permission(Permission::ReadBackend);
+        let activity = self.permission(Permission::ReadWorkstationActivity);
+        let readiness = crate::startup_checks::scoped_readiness(self);
+        let fresh_checks = readiness
+            .into_iter()
+            .flat_map(|value| &value.checks)
+            .filter(|check| {
+                backend && self.readiness_check_applies(check) && self.readiness_check_fresh(check)
+            });
+        let blocker = fresh_checks.clone().any(|check| {
+            matches!(
+                check.state,
+                ReadinessState::NotReady | ReadinessState::Degraded
+            )
+        });
+        let unresolved = fresh_checks.clone().any(|check| {
+            matches!(
+                check.state,
+                ReadinessState::NotReady | ReadinessState::Degraded | ReadinessState::Running
+            )
+        });
+        let catalog = !unresolved
+            && fresh_checks.clone().any(|check| {
+                check.id == ReadinessCheckId::ActorCatalog && check.state == ReadinessState::Ready
+            });
+
+        let observed_recently = self.host_metrics_observed_at.is_some_and(|observed| {
+            // Workstation telemetry is fetched every five seconds while it is open.
+            (0.0..=15.0).contains(&(self.clock - observed))
+        });
+        let readings = self.host_resource_readings();
+        let current_metrics = backend
+            && observed_recently
+            && readings
+                .iter()
+                .any(|reading| reading.pressure().0 != StatusTone::Neutral);
+        let pressure_key = current_metrics
+            .then(|| {
+                ["cpu", "memory", "disk"]
+                    .into_iter()
+                    .zip(readings)
+                    .filter(|(_, reading)| {
+                        matches!(reading.pressure().0, StatusTone::Warn | StatusTone::Err)
+                    })
+                    .max_by(|(_, left), (_, right)| {
+                        left.value
+                            .unwrap_or_default()
+                            .total_cmp(&right.value.unwrap_or_default())
+                    })
+                    .map(|(key, _)| key)
+            })
+            .flatten();
+        let scoped_active_work = activity
+            && self.registration.context.as_ref().is_some_and(|context| {
+                self.scoped_jobs
+                    .bound_to(context, self.connection.epoch, self.origin_revision)
+            })
+            && self.scoped_jobs.status == crate::jobs_query::JobsLoad::Ready
+            && self.scoped_jobs.page.as_ref().is_some_and(|page| {
+                let max_age_ms = (2_000.0 * crate::app::JOBS_BACKGROUND_DISCOVERY_SECS) as i64;
+                DateTime::parse_from_rfc3339(&page.observed_at).is_ok_and(|observed| {
+                    (0..=max_age_ms)
+                        .contains(&(Utc::now().timestamp_millis() - observed.timestamp_millis()))
+                })
+            })
+            && self
+                .scoped_jobs
+                .iter_rows()
+                .any(|job| crate::backend::job_is_active(&job.state));
+        let unread = self
+            .inbox_notification_groups()
+            .is_some_and(|groups| groups.iter().any(|group| group.unread > 0));
+
+        // Rank evidence about concrete blockers and work ahead of broad summaries.
+        [
+            blocker.then_some("unresolved-checks"),
+            pressure_key,
+            scoped_active_work.then_some("jobs"),
+            (unresolved && !blocker).then_some("unresolved-checks"),
+            unread.then_some("notifications"),
+            (current_metrics && pressure_key.is_none()).then_some("resources"),
+            catalog.then_some("catalog"),
+            (backend && !unresolved).then_some("status"),
+            (activity && !scoped_active_work && !backend).then_some("running-jobs"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|key| QaTurnRequest::starter_prompt(key).map(|prompt| (key, prompt)))
+        .take(2)
+    }
+
     fn inbox_starter_questions(&self) -> impl Iterator<Item = (&'static str, &'static str)> {
         let can_read_backend = self.permission(Permission::ReadBackend);
         let can_read_jobs = self.permission(Permission::ReadWorkstationActivity);
@@ -2416,7 +2509,13 @@ impl State {
             }
             return;
         }
-        let Some(prompt) = QaTurnRequest::starter_prompt(key) else {
+        let Some((_, prompt)) = self
+            .guided_starter_questions()
+            .find(|(candidate, _)| *candidate == key)
+        else {
+            self.inbox_qa.status = Some(QaStatus::Composer(
+                "This observation changed. Choose a current question.",
+            ));
             return;
         };
         let Some(context) = self.registration.context.as_ref() else {
@@ -3398,6 +3497,11 @@ fn starter_questions(
             preferences,
         )
     });
+    let suggestions = if guided {
+        state.guided_starter_questions().collect::<Vec<_>>()
+    } else {
+        state.inbox_starter_questions().collect()
+    };
     Some(
         rune::col()
             .key(STARTER_QUESTIONS)
@@ -3409,23 +3513,18 @@ fn starter_questions(
             .justify_center()
             .gap(4.0)
             .children(briefing)
-            .children(
-                state
-                    .inbox_starter_questions()
-                    .take(if guided { 2 } else { 5 })
-                    .map(|(key, prompt)| {
-                        question_link(
-                            format!("inbox-qa-starter-{key}"),
-                            prompt,
-                            enabled,
-                            move |state: &mut State, tx| {
-                                state.activate_starter_question(key, prompt, tx);
-                            },
-                            kit,
-                            preferences,
-                        )
-                    }),
-            ),
+            .children(suggestions.into_iter().map(|(key, prompt)| {
+                question_link(
+                    format!("inbox-qa-starter-{key}"),
+                    prompt,
+                    enabled,
+                    move |state: &mut State, tx| {
+                        state.activate_starter_question(key, prompt, tx);
+                    },
+                    kit,
+                    preferences,
+                )
+            })),
     )
 }
 
@@ -5381,6 +5480,23 @@ mod tests {
         assert!(runtime.find("inbox-qa-general-briefing").is_some());
         assert!(runtime.find(COMPOSER).is_none());
         assert!(runtime.find("inbox-qa-pin-source").is_none());
+        runtime.update(|state, _| {
+            state.apply_host_metrics(Ok(crate::workstation_dashboard::HostMetrics {
+                cpu_percent: Some(20.0),
+                memory_percent: Some(94.0),
+                ..Default::default()
+            }));
+        });
+        runtime.frame(1.1);
+        let prompts = runtime.state.guided_starter_questions().collect::<Vec<_>>();
+        assert_eq!(prompts.first().map(|(key, _)| *key), Some("memory"));
+        assert!(runtime.find("inbox-qa-starter-memory").is_some());
+
+        runtime.update(|state, _| {
+            state.apply_host_metrics(Err("No fresh host reading".to_owned()));
+        });
+        runtime.frame(1.2);
+        assert!(runtime.find("inbox-qa-starter-memory").is_none());
         press_question_link(&mut runtime, "inbox-qa-starter-status", 1.25);
         let request = &runtime.state.inbox_qa.pending.as_ref().unwrap().request;
         assert_eq!(request.thread, Some(QaThreadScope::General));

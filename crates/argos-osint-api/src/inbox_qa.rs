@@ -1115,6 +1115,14 @@ pub(crate) async fn submit_request(
     let mut freshness_retries = 0;
     loop {
         let snapshot = snapshot(state, context, target, &actor, &routed_request, &runtime).await?;
+        if let Some(starter) = request.starter.as_deref() {
+            if !starter_supported_by_snapshot(starter, &snapshot) {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    "The observation for this question changed",
+                ));
+            }
+        }
         context.revalidate(&state.repo).await?;
         match store::admit_fenced(
             &state.repo,
@@ -1142,6 +1150,44 @@ pub(crate) async fn submit_request(
             }
             Err(error) => return Err(storage_error(error)),
         }
+    }
+}
+
+fn starter_supported_by_snapshot(starter: &str, snapshot: &Snapshot) -> bool {
+    let has = |kind: ChatSourceKind, id: Option<&str>| {
+        snapshot.evidence.sources.iter().any(|source| {
+            source.provenance == Some(QaEvidenceProvenance::Current)
+                && source.reference.kind == kind
+                && id.is_none_or(|id: &str| source.reference.id == id)
+        })
+    };
+    match starter {
+        "notifications" => snapshot
+            .metadata
+            .conversation
+            .inbox_notifications
+            .as_ref()
+            .is_some_and(|groups| groups.iter().any(|group| group.unread > 0)),
+        "unresolved-checks" => snapshot
+            .metadata
+            .status_check_tally
+            .as_ref()
+            .is_some_and(|tally| tally.unresolved > 0 || tally.failed > 0),
+        "cpu" | "memory" | "disk" => has(ChatSourceKind::HostMetric, Some(starter)),
+        "resources" => has(ChatSourceKind::HostMetric, None),
+        "catalog" => has(
+            ChatSourceKind::Readiness,
+            Some(ReadinessCheckId::ActorCatalog.as_str()),
+        ),
+        "jobs" => has(ChatSourceKind::Job, None) || has(ChatSourceKind::JobCount, None),
+        "job-progress" => has(ChatSourceKind::Job, None),
+        "running-jobs" | "queued-jobs" => has(ChatSourceKind::JobCount, None),
+        "status-checks" | "status" => {
+            has(ChatSourceKind::Readiness, None)
+                || has(ChatSourceKind::JobCount, None)
+                || has(ChatSourceKind::Job, None)
+        }
+        _ => false,
     }
 }
 
@@ -2841,6 +2887,50 @@ mod tests {
         turn.thread = None;
         turn.findings.push(log);
         assert!(turn_matches_thread(&turn));
+    }
+
+    #[test]
+    fn guided_starter_requires_current_evidence_for_its_specific_question() {
+        let mut snapshot = Snapshot {
+            evidence: store::FrozenEvidence {
+                request: QaWorkerRequest::new(
+                    "starter-turn".into(),
+                    "starter-turn".into(),
+                    "How much memory is in use?".into(),
+                    Vec::new(),
+                ),
+                sources: Vec::new(),
+                sampled_at_ms: 1,
+            },
+            metadata: store::AdmissionMetadata {
+                subject: None,
+                observation: None,
+                related_activity: None,
+                status_check_tally: None,
+                response_started_at_ms: None,
+                used_previous_exchange: false,
+                conversation: Default::default(),
+            },
+        };
+        assert!(!starter_supported_by_snapshot("memory", &snapshot));
+        snapshot.evidence.sources.push(store::Source {
+            opaque_id: "passage-0".into(),
+            reference: ChatSourceReference::new(ChatSourceKind::HostMetric, "memory".into())
+                .unwrap(),
+            label: "Memory".into(),
+            observed_at: "2026-11-27T22:09:45Z".into(),
+            provenance: Some(QaEvidenceProvenance::PreviousObservation),
+            measurement: None,
+            whole_passage: false,
+        });
+        assert!(!starter_supported_by_snapshot("memory", &snapshot));
+        snapshot.evidence.sources[0].provenance = Some(QaEvidenceProvenance::Current);
+        assert!(starter_supported_by_snapshot("memory", &snapshot));
+        assert!(!starter_supported_by_snapshot("disk", &snapshot));
+        assert!(!starter_supported_by_snapshot(
+            "unresolved-checks",
+            &snapshot
+        ));
     }
 
     #[test]

@@ -106,17 +106,64 @@ fn status_runtime(mut state: State, size: (f32, f32)) -> Runtime<State> {
     runtime.set_system_reduced_motion(true);
     runtime.frame(0.0);
     runtime.frame(0.1);
+    runtime.update(|_, tx| tx.scroll_into_view("workstation-activity"));
+    runtime.frame(0.1);
+    let (panel, _) = runtime
+        .presented("workstation-activity")
+        .expect("Activity panel");
+    let (active, _) = runtime
+        .presented("workstation-active-work")
+        .expect("Active work panel");
+    assert_eq!(panel[3], active[3], "work panels at {size:?}");
+    assert!(
+        (panel[3] - size.1 * 0.30).abs() < 0.1,
+        "Activity panel {panel:?} at {size:?}"
+    );
     runtime
 }
 
+fn visible_center(runtime: &Runtime<State>, key: &str) -> (f32, f32) {
+    let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    assert!(
+        runtime.contains("workstation-body", x, y)
+            && runtime.contains("workstation-activity", x, y)
+            && runtime.contains(key, x, y),
+        "{key} is clipped at ({x}, {y})"
+    );
+    (x, y)
+}
+
+fn assert_activity_focus(runtime: &Runtime<State>, key: &str) -> rune::ElementInfo {
+    visible_center(runtime, key);
+    runtime
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key) && element.focused && !element.exiting)
+        .unwrap_or_else(|| panic!("expected keyboard focus on {key}"))
+}
+
 fn activate(runtime: &mut Runtime<State>, key: &str) {
-    runtime.update(|_, tx| tx.focus(key, true));
+    runtime.update(|_, tx| {
+        tx.scroll_into_view(key);
+        tx.focus(key, true);
+    });
     runtime.frame(0.1);
+    assert_activity_focus(runtime, key);
     runtime.key(KeyEvent {
         key: Key::Enter,
         mods: Mods::default(),
     });
     runtime.frame(0.1);
+}
+
+fn click_search(runtime: &mut Runtime<State>) {
+    runtime.update(|_, tx| tx.scroll_into_view("workstation-activity-search"));
+    runtime.frame(0.1);
+    let (x, y) = visible_center(runtime, "workstation-activity-search/value/input");
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(0.1);
+    assert!(runtime.state.workstation_activity.query.focused);
 }
 
 fn activity_fixture(count: u64, source: Source) -> State {
@@ -165,13 +212,11 @@ fn activity_fitting_page_waits_for_wheel_or_keyboard_and_caps_the_viewport() {
 
     activate(&mut runtime, SHOW_OLDER);
     assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
-    assert!(runtime.elements().into_iter().any(|element| {
-        element.key.as_deref() == Some("workstation-activity-event-7-toggle") && element.focused
-    }));
+    assert_activity_focus(&runtime, "workstation-activity-event-7-toggle");
 
     activate(&mut runtime, Filter::All.key());
     assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
-    let (x, y) = runtime.find(FEED_SCROLL).expect("fitting Activity feed");
+    let (x, y) = visible_center(&runtime, FEED_SCROLL);
     for _ in 0..3 {
         runtime.wheel_event(WheelEvent::new(0.0, -24.0).at(x, y));
     }
@@ -183,31 +228,94 @@ fn activity_fitting_page_waits_for_wheel_or_keyboard_and_caps_the_viewport() {
 
 #[test]
 fn activity_scroll_appends_five_then_the_remaining_older_rows() {
-    let state = activity_fixture(12, Source::Connection);
-    let mut runtime = status_runtime(state, (1280.0, 480.0));
+    for size in [(1280.0, 480.0), (640.0, 800.0), (1100.0, 755.0)] {
+        let state = activity_fixture(12, Source::Connection);
+        let mut runtime = status_runtime(state, size);
+        let (viewport, _) = runtime.presented(FEED_SCROLL).expect("Activity viewport");
+        assert!(
+            viewport[3] > 0.0 && viewport[3] < FEED_MAX_HEIGHT,
+            "{viewport:?} at {size:?}"
+        );
+        assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
+        assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+
+        let (x, y) = visible_center(&runtime, FEED_SCROLL);
+        runtime.wheel(x, y, -1000.0);
+        runtime.frame(0.1);
+        let anchor = "workstation-activity-event-8-toggle";
+        let (at_boundary, _) = runtime
+            .presented(anchor)
+            .expect("last event of the first page");
+        runtime.frame(0.1);
+        assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
+        assert_eq!(
+            runtime.presented(anchor).expect("retained event").0,
+            at_boundary
+        );
+        assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+
+        runtime.wheel(x, y, -1000.0);
+        runtime.frame(0.1);
+        runtime.frame(0.1);
+        assert_eq!(rendered_rows(&runtime), (1..=12).rev().collect::<Vec<_>>());
+        assert!(runtime.find(SHOW_OLDER).is_none());
+    }
+}
+
+#[test]
+fn tab_from_search_reveals_the_first_event_below_the_toolbar() {
+    let mut state = activity_fixture(3, Source::Connection);
+    assert!(state.seed_bbk_fixture("workstation"));
+    let mut runtime = status_runtime(state, (640.0, 480.0));
+    runtime.set_full_keyboard_access(false);
+    click_search(&mut runtime);
+    runtime.update(|_, tx| tx.scroll_to_y("workstation-body", 0.0));
+    runtime.frame(0.1);
+    runtime.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    runtime.frame(0.1);
+    let row = assert_activity_focus(&runtime, "workstation-activity-event-3-toggle");
+    assert_eq!(row.visible, row.rect);
+}
+
+#[test]
+fn compact_activity_keeps_older_events_and_retry_reachable_after_a_failed_refresh() {
+    const RETRY: &str = "workstation-activity-retry";
+    const ROW: &str = "workstation-activity-event-7-toggle";
+    let mut state = activity_fixture(12, Source::Connection);
+    state.readiness = Load::Failed("Synthetic refresh failure".into());
+    let mut runtime = status_runtime(state, (640.0, 480.0));
+    let (x, y) = visible_center(&runtime, RETRY);
+    assert!(runtime.contains(FEED_SCROLL, x, y));
     assert_eq!(rendered_rows(&runtime), [12, 11, 10, 9, 8]);
-    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
 
-    let (x, y) = runtime.find(FEED_SCROLL).expect("scrollable Activity feed");
-    runtime.wheel(x, y, -1000.0);
-    runtime.frame(0.1);
-    let anchor = "workstation-activity-event-8-toggle";
-    let (at_boundary, _) = runtime
-        .presented(anchor)
-        .expect("last event of the first page");
-    runtime.frame(0.1);
+    activate(&mut runtime, SHOW_OLDER);
     assert_eq!(rendered_rows(&runtime), (3..=12).rev().collect::<Vec<_>>());
-    assert_eq!(
-        runtime.presented(anchor).expect("retained event").0,
-        at_boundary
-    );
-    assert_eq!(runtime.scroll_at_bottom(FEED_SCROLL), Some(false));
+    let row = assert_activity_focus(&runtime, ROW);
+    assert!(row.rect[3] >= ROW_HEIGHT);
+    assert_eq!(row.visible, row.rect, "focused row is clipped");
 
-    runtime.wheel(x, y, -1000.0);
+    runtime.update(|state, _| {
+        state.workstation_activity.push(
+            Source::Connection,
+            "New observation",
+            "A new event arrived during review.",
+            at(13),
+            StatusTone::Cyan,
+        );
+    });
     runtime.frame(0.1);
-    runtime.frame(0.1);
-    assert_eq!(rendered_rows(&runtime), (1..=12).rev().collect::<Vec<_>>());
-    assert!(runtime.find(SHOW_OLDER).is_none());
+    assert_eq!(assert_activity_focus(&runtime, ROW).rect, row.rect);
+    visible_center(&runtime, SHOW_OLDER);
+    activate(&mut runtime, "workstation-activity-return-live");
+    assert_activity_focus(&runtime, Filter::All.key());
+    assert_eq!(rendered_rows(&runtime), [13, 12, 11, 10, 9]);
+    visible_center(&runtime, RETRY);
+    activate(&mut runtime, RETRY);
+    assert!(matches!(runtime.state.readiness, Load::Loading));
+    assert!(runtime.find(RETRY).is_none());
 }
 
 #[test]
@@ -231,12 +339,7 @@ fn activity_filter_and_search_restart_paging_across_the_retained_events() {
     activate(&mut runtime, SHOW_OLDER);
     assert_eq!(rendered_rows(&runtime), [6, 5, 4, 3, 2, 1]);
 
-    let (x, y) = runtime
-        .find("workstation-activity-search/value/input")
-        .expect("visible Activity search editor");
-    runtime.pointer_down(x, y);
-    runtime.pointer_up(x, y);
-    runtime.frame(0.1);
+    click_search(&mut runtime);
     runtime.key(KeyEvent {
         key: Key::Text("synthetic transition".into()),
         mods: Mods::default(),
@@ -310,6 +413,8 @@ fn activity_shows_local_time_above_age_and_updates_without_new_events() {
     assert!(tree.contains(&format!("{clock}, 3m ago")));
 
     activate(&mut runtime, &toggle);
+    assert_activity_focus(&runtime, &toggle);
+    assert_eq!(runtime.state.workstation_activity.expanded, Some(sequence));
     let previous_time = at(-120)
         .with_timezone(&Local)
         .format("%-I:%M %p")
@@ -347,15 +452,11 @@ fn activity_filter_search_and_expansion_keep_inbox_unread_and_clear_scope() {
     assert!(filter_state(&tree, Filter::Health.key(), "checked"));
     assert!(filter_state(&tree, Filter::Tools.key(), "unchecked"));
     activate(&mut runtime, "workstation-activity-event-1-toggle");
+    assert_activity_focus(&runtime, "workstation-activity-event-1-toggle");
     assert_eq!(runtime.state.workstation_activity.expanded, Some(1));
     assert_eq!(runtime.state.inbox.unread(), 1);
 
-    let (x, y) = runtime
-        .find("workstation-activity-search/value/input")
-        .expect("visible Activity search editor");
-    runtime.pointer_down(x, y);
-    runtime.pointer_up(x, y);
-    runtime.frame(0.1);
+    click_search(&mut runtime);
     runtime.key(KeyEvent {
         key: Key::Text("no such event".into()),
         mods: Mods::default(),
@@ -390,6 +491,7 @@ fn activity_preserves_the_scrolled_anchor_when_events_arrive() {
     let (viewport, _) = runtime.presented(FEED_SCROLL).expect("activity viewport");
     let anchor = "workstation-activity-event-20-toggle";
     let (before, _) = runtime.presented(anchor).expect("visible activity row");
+    visible_center(&runtime, anchor);
     assert!(
         before[1] >= viewport[1] && before[1] < viewport[1] + viewport[3],
         "{before:?} in {viewport:?}"

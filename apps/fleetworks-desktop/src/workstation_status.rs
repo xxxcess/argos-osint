@@ -45,7 +45,8 @@ const PANEL_PADDING: f32 = 8.0;
 const SIDE_BY_SIDE_WIDTH: f32 = 840.0;
 const COMPACT_HEALTH_WIDTH: f32 = 600.0;
 const CONTROLS_SPACE: f32 = 78.0;
-const ACTIVITY_MIN_HEIGHT: f32 = 220.0;
+const WORK_PANEL_HEIGHT_FRACTION: f32 = 0.30;
+const WORK_ROW: &str = "workstation-work-row";
 
 #[derive(Default)]
 pub(crate) struct WorkstationStatus {
@@ -147,31 +148,14 @@ pub(crate) fn view(
             .children(health_notice),
         preferences,
     );
-    let viewport_height = cx.layout_size(SCROLL).map_or(0.0, |size| size[1]);
-    let health_height = health_size.map_or(0.0, |size| size[1]);
-    let stacked_active_height = if side_by_side {
-        0.0
-    } else {
-        cx.layout_size(ACTIVE).map_or(0.0, |size| size[1]) + GAP
-    };
     let apps = crate::bbk_views::apps_row(state, preferences, kit);
-    let apps_height = if apps.is_some() {
-        cx.layout_size("workstation-apps")
-            .map_or(0.0, |size| size[1])
-            + GAP
-    } else {
-        0.0
-    };
-    // Give the nested feed a bounded viewport below Health, Apps and any stacked Active work.
-    let occupied_height =
-        CONTENT_TOP_PADDING + health_height + GAP + stacked_active_height + apps_height;
-    let activity_height = (viewport_height - occupied_height).max(ACTIVITY_MIN_HEIGHT);
-    let activity = rune::col().w_full().h(activity_height).child(
-        crate::workstation_activity::section(state, preferences, kit)
-            .grow(1.0)
-            .min_h(0.0),
-    );
-    let active = active_work(state, preferences, kit);
+    // Both panels track the full window, independent of Health expansion and Apps.
+    let window_height = cx
+        .layout_size("native-canvas")
+        .map_or(480.0, |size| size[1]);
+    let panel_height = window_height * WORK_PANEL_HEIGHT_FRACTION;
+    let active = active_work(state, preferences, kit).h(panel_height);
+    let activity = crate::workstation_activity::section(state, preferences, kit).h(panel_height);
     let work = if side_by_side {
         let active_width = (0.36 * content_width).clamp(320.0, 440.0);
         let activity_width = content_width - active_width - GAP;
@@ -182,7 +166,8 @@ pub(crate) fn view(
     } else {
         rune::col().child(active).child(activity)
     }
-    .key("workstation-work-row")
+    .key(WORK_ROW)
+    .on_key(reveal_work_on_tab)
     .w_full()
     .min_w(0.0)
     .gap(GAP);
@@ -197,6 +182,8 @@ pub(crate) fn view(
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        // Leave room for the focus ring when Tab reveals a control at the viewport edge.
+        .scroll_margin(4.0)
         .scroll_anchor()
         .on_scroll_offset(move |position| offset.set(position.offset[1]))
         .child(
@@ -212,6 +199,16 @@ pub(crate) fn view(
                 .children(apps)
                 .child(work),
         )
+}
+
+// Rune reveals the next control in its nearest scroll view. Keep the lists
+// inside the outer Status viewport too, including when Tab leaves a text field.
+pub(crate) fn reveal_work_on_tab(_: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let mods = event.mods;
+    if event.key == Key::Tab && !mods.cmd && !mods.ctrl && !mods.alt && !mods.logo {
+        tx.scroll_into_view(WORK_ROW);
+    }
+    false
 }
 
 fn active_work_authorized(state: &State) -> bool {
@@ -279,11 +276,12 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
     let preview = &state.workstation_status;
     let query = &preview.active_jobs;
     let authorized = active_work_authorized(state);
-    let mut content = rune::col()
+    let panel = rune::col()
         .key(ACTIVE)
         .role("region")
         .label("Active work")
         .w_full()
+        .min_h(0.0)
         .padding(PANEL_PADDING)
         .gap(4.0)
         .radius(12.0)
@@ -318,13 +316,14 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                         })
                 })),
         );
+    let mut content = rune::col().w_full().gap(4.0);
     if !authorized {
         content = content.child(
             quiet("Workstation activity access is unavailable.", kit)
                 .px(8.0)
                 .py(4.0),
         );
-        return material::glass_panel(content, preferences);
+        return material::glass_panel(panel.child(content), preferences);
     }
     if preview.refresh_failed() {
         let message = if query.page.is_some() {
@@ -412,7 +411,17 @@ fn active_work(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
                 .py(4.0),
         );
     }
-    material::glass_panel(content, preferences)
+    let rows = rune::col()
+        .key("workstation-active-work-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_anchor()
+        .child(content);
+    material::glass_panel(panel.child(rows), preferences)
 }
 
 fn elapsed(started: &str, observed: &str) -> Option<String> {

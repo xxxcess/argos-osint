@@ -467,6 +467,28 @@ fn change_finding() -> Finding {
 }
 
 /// Synthetic responses shaped like the outputs of the corresponding CSV regressions.
+fn supplier_distribution(field: &str, groups: &[(&str, u64)]) -> Finding {
+    let mut finding = Finding::new(
+        format!("Distribution of {field}"),
+        "8 populated values in the source window.".into(),
+        "Exact window distribution v1".into(),
+        Verification::Observed,
+    )
+    .with_stage(Stage::Extract);
+    finding.denominator = Some(8);
+    let marks = groups
+        .iter()
+        .map(|&(label, count)| {
+            let mut mark = ChartMark::new(label, count.into());
+            mark.count = Some(count);
+            mark.denominator = finding.denominator;
+            mark
+        })
+        .collect();
+    finding.chart = Some(ChartData::new(ChartKind::Bars, "Records", marks));
+    finding
+}
+
 fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static str)> {
     let (name, fields, count, lens, reason) = match scene {
         "studio-delivery" | "studio-explore" | "studio-focus" | "studio-compact-evidence"
@@ -631,7 +653,32 @@ fn studio_case(scene: &str) -> Option<(DatasetRef, Lens, Vec<Finding>, &'static 
                     &["tax_id", "T-101", "T-208", "Different values"],
                 ],
             ));
-            vec![graph, comparison]
+            vec![
+                graph,
+                comparison,
+                supplier_distribution(
+                    "address",
+                    &[
+                        ("18 Bay St", 3),
+                        ("1 Market Pl", 1),
+                        ("10 Hill Rd", 1),
+                        ("2 Hill Rd", 1),
+                        ("7 Oak St", 1),
+                        ("7 Oak Street", 1),
+                    ],
+                ),
+                supplier_distribution(
+                    "contact_domain",
+                    &[
+                        ("atlas.example", 2),
+                        ("pier.example", 2),
+                        ("cedar.example", 1),
+                        ("jetty.example", 1),
+                        ("river.example", 1),
+                        ("south.example", 1),
+                    ],
+                ),
+            ]
         }
         Lens::ModelReadiness => {
             let mut cutoff = Finding::new(

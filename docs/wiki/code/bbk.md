@@ -13,6 +13,8 @@ BBK is the first Fleetworks **app**. It runs inside the Embedded companion on th
 | Workstation Status → **Apps** | On a registered Embedded workstation with activity access, look directly below **Health**. When BBK is ready, choose **New game** or **Resume game** if a session is available. |
 | Data → **BBK** | BBK Studio opens paged sessions, newest first, a read-only replay and the offline Laboratory. |
 
+Use **Tab** and **Shift+Tab** to move between the available launchers. **Enter** or **Space** opens a game. **Back to Apps** returns focus to the launcher you used, or to **New game** if the saved session is no longer available. These controls work with macOS Full Keyboard Access off.
+
 The companion reports `AppPhase` through `apps_list` after probing BBK storage. Workstation Status checks readiness periodically and shows a status message until an app is ready.
 
 ## Rules

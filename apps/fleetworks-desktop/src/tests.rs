@@ -648,6 +648,15 @@ fn workstation_controls_stay_fixed_below_the_scrolling_status_checks() {
         let active = status_check_element(&runtime, "workstation-active-work");
         let activity = status_check_element(&runtime, "workstation-activity");
         let viewport = status_check_element(&runtime, "workstation-body");
+        assert_eq!(
+            active.rect[3], activity.rect[3],
+            "panel heights at {size:?}"
+        );
+        assert!(
+            (active.rect[3] - size.1 * 0.30).abs() <= 0.5,
+            "Active work {:?} at {size:?}",
+            active.rect
+        );
         let top_gap = health.rect[1] - viewport.rect[1];
         assert!(
             (top_gap - 12.0).abs() <= 0.5,
@@ -2149,6 +2158,7 @@ fn workstation_health_pages_keep_check_identity_across_navigation_and_resize() {
     let active = status_check_element(&runtime, "workstation-active-work");
     let activity = status_check_element(&runtime, "workstation-activity");
     assert!(health.rect[1] + health.rect[3] <= active.rect[1]);
+    assert_eq!((active.rect[3], activity.rect[3]), (270.0, 270.0));
     assert_eq!(active.rect[1], activity.rect[1]);
     assert!(active.rect[0] + active.rect[2] <= activity.rect[0]);
     assert!(runtime.find(CATALOG).is_some());

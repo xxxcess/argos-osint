@@ -35,6 +35,8 @@ use crate::app::Load;
 use crate::app::Page;
 use crate::app::State;
 use crate::connection::RequestTask;
+use crate::views::count_label;
+use crate::views::count_with_total;
 
 use super::DataPage;
 use super::FieldRole;
@@ -174,21 +176,20 @@ fn saved_key(saved: &SavedProductBuild) -> BuildKey {
 pub(crate) fn coverage_text(plan: &ProductBuildPlan) -> String {
     let coverage = &plan.coverage;
     if coverage.full_source {
-        format!("{} source rows · Full dataset", coverage.source_rows)
+        format!(
+            "{} · Full dataset",
+            count_label(coverage.source_rows, "source row")
+        )
     } else {
         let rows = coverage.max_input_rows.unwrap_or(coverage.source_rows);
+        let count = count_with_total(
+            rows.min(coverage.source_rows),
+            Some(coverage.source_rows),
+            "row",
+        );
         match coverage.max_input_bytes {
-            Some(bytes) => format!(
-                "Up to {} of {} rows · {} MiB input limit",
-                rows.min(coverage.source_rows),
-                coverage.source_rows,
-                bytes / (1024 * 1024)
-            ),
-            None => format!(
-                "Up to {} of {} rows",
-                rows.min(coverage.source_rows),
-                coverage.source_rows
-            ),
+            Some(bytes) => format!("Up to {count} · {} MiB input limit", bytes / (1024 * 1024)),
+            None => format!("Up to {count}"),
         }
     }
 }
@@ -1022,9 +1023,9 @@ fn observe_build(attempt: &mut TrackedBuild, received: ProductBuildAttempt) {
                     && super::published(&run)
             });
             if let Some(output) = exact {
-                let coverage = output.total_rows.map_or_else(
-                    || format!("{} rows processed", output.rows_read),
-                    |total| format!("{} of {total} rows processed", output.rows_read),
+                let coverage = format!(
+                    "{} processed",
+                    count_with_total(output.rows_read, output.total_rows, "row")
                 );
                 BuildStatus::Ready {
                     job_id: job_id.clone(),

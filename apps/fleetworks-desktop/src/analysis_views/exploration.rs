@@ -1058,7 +1058,7 @@ fn finding_step(
         .children(super::published_coverage(run, kit));
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
-            ActionButton::new(format!("{} / {}", step + 1, candidates.len()))
+            ActionButton::new(format!("Findings {} of {}", step + 1, candidates.len()))
                 .key(FINDINGS_KEY)
                 .icon(&icons::CHEVRON_DOWN)
                 .on_press(|state: &mut State| {

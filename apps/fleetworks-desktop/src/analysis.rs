@@ -2117,15 +2117,31 @@ mod tests {
     #[test]
     fn compact_studio_finding_choices_return_focus_to_the_collapsed_list() {
         let mut runtime = runtime("studio-explore", (640.0, 480.0));
-        for choice in [
-            "analysis-studio-finding-1",
-            "analysis-studio-prev-step",
-            "analysis-studio-next-step",
+        let picker_key = "analysis-studio-findings";
+        for (choice, label) in [
+            ("analysis-studio-finding-1", "Findings 2 of 2"),
+            ("analysis-studio-prev-step", "Findings 1 of 2"),
+            ("analysis-studio-next-step", "Findings 2 of 2"),
         ] {
-            press(&mut runtime, "analysis-studio-findings");
+            press(&mut runtime, picker_key);
             press(&mut runtime, choice);
             assert!(runtime.find("analysis-studio-finding-1").is_none());
-            assert_visible_focus(&runtime, "analysis-studio-findings");
+            assert_visible_focus(&runtime, picker_key);
+            let elements = runtime.elements();
+            let (index, picker) = elements
+                .iter()
+                .enumerate()
+                .find(|(_, element)| element.key.as_deref() == Some(picker_key))
+                .expect("the collapsed findings picker should remain visible");
+            assert_eq!(picker.label.as_deref(), Some(label));
+            assert!(
+                elements.iter().any(|element| {
+                    element.parent == Some(index)
+                        && element.text.as_deref() == Some(label)
+                        && element.visible == element.rect
+                }),
+                "expected the complete findings label to be visible: {label}",
+            );
         }
     }
 

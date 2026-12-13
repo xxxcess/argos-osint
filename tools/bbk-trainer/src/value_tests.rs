@@ -262,3 +262,71 @@ fn change_prefers_well_supported_recent_weeks_over_a_named_sparse_date() {
         .unwrap();
     assert_eq!(config.scope.order_field.as_deref(), Some("a"));
 }
+
+#[test]
+fn role_evidence_is_symmetric_for_links_and_flags_scaled_measures() {
+    let (profile, _, _) = fixture(&["a", "b"], 384, |i| {
+        vec![Some(format!("E{}", i / 3)), Some(format!("C{}", i / 3))]
+    });
+    let mut config = recommendation::link_config(&profile).unwrap();
+    let first = recommendation::plan(&profile, config.clone())
+        .unwrap()
+        .unwrap();
+    config.scope.fields.reverse();
+    let second = recommendation::plan(&profile, config).unwrap().unwrap();
+    let extra = |plan| {
+        recommendation::enriched_observation(&profile, plan)
+            .unwrap()
+            .evidence
+            .unwrap()
+    };
+    assert_eq!(extra(&first), extra(&second));
+    assert_eq!(extra(&first)[0], 1.);
+    assert_eq!(extra(&first)[3], 1.);
+    for copy in [false, true] {
+        let (profile, _, _) = fixture(&["date", "group", "amount", "other"], 384, |i| {
+            let n = i % 13;
+            vec![
+                Some(if i < 192 { "2026-08-03" } else { "2026-08-10" }.into()),
+                Some(format!("G{}", i % 3)),
+                Some(format!("{n}.25")),
+                Some(format!("{}.5", if copy { 2 * n } else { i % 11 })),
+            ]
+        });
+        let config = recommendation::combined_configs(&profile)
+            .find(|c| c.lens == Lens::ChangeInvestigation)
+            .unwrap();
+        let plan = recommendation::plan(&profile, config).unwrap().unwrap();
+        let obs = recommendation::enriched_observation(&profile, &plan).unwrap();
+        assert_eq!(obs.evidence.unwrap()[7], f32::from(copy));
+    }
+}
+
+#[test]
+fn second_generation_requires_role_evidence_and_replays_probes() {
+    use crate::analysis::deep_sets::sampled_policy::Model;
+    // Give the compatible legacy fixture zero extra weights so the expected
+    // logits are known independently of the new training process.
+    let mut model: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../services/api-host/models/analysis-sampled.json"
+    ))
+    .unwrap();
+    model["schema"] = "profile-bottom-k-v2".into();
+    model["training_cases"] = 80_000.into();
+    model["held_out_cases"] = 10_000.into();
+    model["available"] = 400.into();
+    model["link_threshold"] = 1.into();
+    for row in model["hidden"]["weights"].as_array_mut().unwrap() {
+        row.as_array_mut()
+            .unwrap()
+            .extend(vec![serde_json::json!(0.0); 8]);
+    }
+    let load = |value: &serde_json::Value| Model::load(&serde_json::to_vec(value).unwrap());
+    assert!(load(&model).is_err());
+    for probe in model["probes"].as_array_mut().unwrap() {
+        probe["observation"]["evidence"] = serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    assert!(load(&model).unwrap().uses_evidence());
+    model["probes"][0]["observation"]["evidence"][2] = 2.into();
+    assert!(load(&model).is_err());
+}

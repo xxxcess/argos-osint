@@ -8,7 +8,6 @@ mod analysis;
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/argos-osint-core/src/bbk/mod.rs"]
 mod bbk;
-mod dataset_fixture;
 mod gnn_benchmark;
 #[path = "../../../crates/argos-osint-core/src/graph_policy.rs"]
 mod graph_policy;
@@ -262,7 +261,7 @@ fn main() -> Result<()> {
         Command::EncodeSampled => sampled::stream::stream(None),
         Command::EvaluateSampled { input } => sampled::stream::stream(Some(&input)),
         Command::SampledFixtures { validate } => sampled::run(validate.as_deref()),
-        Command::DatasetFixtures => dataset_fixture::write_fixtures(),
+        Command::DatasetFixtures => sampled::dataset_fixture::write_fixtures(),
         Command::ValidateDatasetPolicy { input } => {
             let bytes = fs::read(&input).with_context(|| format!("read {}", input.display()))?;
             analysis::deep_sets::DeepSetsPolicy::from_json(&bytes)

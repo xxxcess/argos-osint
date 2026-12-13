@@ -30,6 +30,9 @@ use crate::analysis::deep_sets::sampled_policy::SAMPLE_ROWS;
 use crate::analysis::deep_sets::CandidateSet;
 use crate::analysis::deep_sets::DeepSetsPolicy;
 
+#[path = "role_evidence.rs"]
+mod role_evidence;
+
 #[path = "value_pairs.rs"]
 mod value_pairs;
 
@@ -501,6 +504,7 @@ pub(super) fn sampled_observation(
         0.0
     };
     Some(Observation {
+        evidence: None,
         context: [
             SAMPLE_ROWS as f32 / rows as f32,
             plan.coverage.eligible_rows as f32 / SAMPLE_ROWS as f32,
@@ -510,6 +514,15 @@ pub(super) fn sampled_observation(
         ],
         fields,
     })
+}
+
+pub(super) fn enriched_observation(
+    profile: &Checkpoint,
+    plan: &ProductBuildPlan,
+) -> Option<Observation> {
+    let mut observation = sampled_observation(profile, plan)?;
+    observation.evidence = Some(role_evidence::features(profile, &plan.config)?);
+    Some(observation)
 }
 
 /// Rank only validated plans. The full and sampled paths have separate weights.
@@ -537,7 +550,11 @@ pub(super) fn model_ranked(
         let mut scored: Vec<_> = plans
             .into_iter()
             .filter_map(|plan| {
-                let observation = sampled_observation(profile, &plan)?;
+                let observation = if model.uses_evidence() {
+                    enriched_observation(profile, &plan)?
+                } else {
+                    sampled_observation(profile, &plan)?
+                };
                 let score = model.rank(&observation)?;
                 Some((score, plan))
             })

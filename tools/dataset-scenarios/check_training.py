@@ -40,11 +40,11 @@ class TrainingTests(unittest.TestCase):
         examples = [dict(input=dict(fields=dict(lens=lens)), useful=ok)
                     for lens, ok in [('change_investigation', False), ('entity_link_review', True)]]
         cases = [dict(examples=examples)] * 3 + [dict(examples=[])]
-        result, probes = evaluate(cases, [0, 1, 2, 2, 2, 3], 1.)
+        result, probes = evaluate(cases, [0, 1, 2, 2, 2, 3], [1., 1.])
         self.assertEqual(result, dict(available=3, useful=[0, 1], unsupported=1, abstained=2))
-        self.assertFalse(any(gates(result, probes, 22.).values()))
+        self.assertFalse(any(gates(result, probes, [1., 22.]).values()))
         passed = dict(available=80, useful=[30, 30], unsupported=0)
-        self.assertTrue(all(gates(passed, [None] * 4, 1.).values()))
+        self.assertTrue(all(gates(passed, [None] * 4, [1., 2.]).values()))
 
 
 if __name__ == '__main__':

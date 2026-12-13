@@ -83,6 +83,7 @@ pub(crate) fn validate(path: &Path, replay: Option<&Path>) -> Result<()> {
         counts == [80_000, 10_000, 10_000]
             && metadata["fixtures_sha256"] == format!("{:x}", digest.finalize())
             && metadata["training_cases"] == counts[0]
+            && metadata["available"] == available
             && model.replay_matches(counts[2], useful, unsupported)
             && useful.iter().all(|n| *n >= 10)
             && useful.iter().sum::<usize>() * 10 >= 7 * available,
@@ -135,7 +136,12 @@ fn process(table: Table, model: Option<&Model>) -> Result<serde_json::Value> {
         let Ok(plan) = recommendation::plan(&profile, config)? else {
             continue;
         };
-        let Some(input) = recommendation::sampled_observation(&profile, &plan) else {
+        let observation = if model.is_none_or(Model::uses_evidence) {
+            recommendation::enriched_observation(&profile, &plan)
+        } else {
+            recommendation::sampled_observation(&profile, &plan)
+        };
+        let Some(input) = observation else {
             continue;
         };
         let scope = &plan.config.scope;

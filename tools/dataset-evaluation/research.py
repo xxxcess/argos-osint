@@ -9,7 +9,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bbk-trainer' / 'neural'))
-from sampled_policy import batch, forward
+from sampled_policy import batch, forward, LENSES
 
 
 def predict(trainer, model, payload):
@@ -27,14 +27,15 @@ def predict(trainer, model, payload):
     for line in output.splitlines():
         row = json.loads(line)
         choice = dict(id=row['id'], lens='abstain', fields=[], verified=False)
-        best = frozen['threshold']
+        best = -math.inf
         for ex in row['examples']:
             # Neither verification nor the names are features.
             data = batch([dict(examples=[dict(input=ex['input'], useful=False)])])
             score = float(forward(params, data)[0])
             if not math.isfinite(score):
                 raise ValueError('nonfinite score')
-            if score > best:
+            threshold = frozen['threshold'][LENSES.index(ex['input']['fields']['lens'])]
+            if score > threshold and score > best:
                 best = score
                 choice.update(lens=ex['input']['fields']['lens'], fields=ex['roles'],
                               verified=ex['verified'])

@@ -44,7 +44,7 @@ pub(super) fn select_exploration(
             lens != prior.run.lens && prior.context.eligible_lenses.contains(&lens)
         })
     };
-    let mut rules = rule_exploration(&profile, scope, &eligible)?;
+    let mut rules = rule_exploration(&profile, scope, eligible)?;
     let follow_up = previous.and_then(|prior| prefer(prior, &rules));
     // A finding can reorder already validated plans, never admit a new one.
     let ranked = if let Some((index, _)) = follow_up {

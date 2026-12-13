@@ -35,16 +35,27 @@ OPENBLAS_NUM_THREADS=1 python3 -B tools/dataset-scenarios/train_policy.py \
   as a deferral during evaluation. Names, seeds, questions, answer keys and
   split identifiers are excluded from model features.
 - The scorer uses 400 deterministic Adam updates with 2,048 examples per step.
-  The 10,000 calibration cases set the cutoff above the highest negative
-  example with a 0.5 logit margin and a minimum cutoff of 1. Weights and cutoff
+  Each batch balances the two lenses and positive and negative examples.
+  The 10,000 calibration cases set a cutoff per lens above its highest negative
+  example with a 0.5 logit margin and a minimum cutoff of 1. The cutoff array
+  stores change first, then link review. Weights and cutoffs
   are frozen in `research.json` before the 10,000 test cases are scored.
 - Promotion requires no unsupported choices, ten or more useful choices per
-  lens, at least 70% coverage of cases with a useful proposal, a cutoff at
+  lens, at least 70% coverage of cases with a useful proposal, cutoffs at
   most 20 and both positive and negative probes for each lens. Rust verifies
   inference parity and replays the test partition against the recorded corpus
   SHA-256 and decision counts before the candidate is published.
 - Run the [reserved real evaluation](../dataset-evaluation/sampled-evaluation.md)
   separately. Reviewing its results never changes the weights or cutoff.
+
+The v2 model adds eight aggregate features to the existing sample statistics.
+Link features measure similarity of average field widths, the weaker of the two
+directional agreement rates, repeated pair coverage and one-to-one consistency.
+Change features measure both directions of agreement between groups and measures,
+repeated pair coverage and whether another numeric feature has the same repeated
+partition. Agreement is the fraction of co-present rows predicted by the most
+common counterpart for each value. These features describe associations, not
+causal effects. The v1 model continues to receive the original inputs.
 
 ## Install or recover on an Embedded workstation
 
@@ -64,7 +75,7 @@ The CLI validates the candidate using the Rust loader, stores a digest-named
 file in `models/sampled`, then atomically replaces `registry.json`. Status
 reports the selection on disk. Restart Embedded to load it. After profiling
 a CSV with more than 256 records, choose **Start exploration**. **Run details
-→ Policy** shows `deep-sets-sample-v1:<digest>` for a learned choice.
+→ Policy** shows `deep-sets-sample-v2:<digest>` (v1 for older weights) for a learned choice.
 A rule or finding can also select the investigation. A malformed sampled
 installation falls back to the bundled weights. An invalid separate
 `models/analysis-deep-sets.json` override disables learned ranking.

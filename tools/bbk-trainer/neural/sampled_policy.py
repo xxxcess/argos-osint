@@ -49,7 +49,7 @@ def batch(cases):
         return x, weights[..., None]
 
     aux = np.asarray([i["context"] + [float(i["fields"]["lens"] == lens) for lens in LENSES]
-                      for i in inputs])
+                      + i.get("evidence", []) for i in inputs])
     labels = np.array([float(e["useful"]) for e in examples])
     return pad("columns"), pad("pairs"), aux, labels
 
@@ -57,18 +57,30 @@ def batch(cases):
 def fit(train, *, batch_size=None):
     """Deterministic Adam on binary cross entropy, normalized within each set."""
     rng = np.random.default_rng(42)
+    data = batch(train)
+    groups = []
+    if batch_size is not None:
+        # Give each lens and label equal weight even when the planner rejects
+        # nearly all spurious links or proposes many irrelevant comparisons.
+        for i in range(len(LENSES)):
+            for label in (0, 1):
+                group = np.flatnonzero((data[2][:, 5+i] == 1) & (data[-1] == label))
+                if not len(group):
+                    raise ValueError("a training class is missing")
+                groups.append(group)
+        if batch_size < 4 or batch_size % 4:
+            raise ValueError("batch size must be a positive multiple of four")
     params = {}
     for name, size, out in (("columns", 12, WIDTH), ("pairs", 4, WIDTH),
-                            ("hidden", WIDTH * 2 + 7, WIDTH), ("scorer", WIDTH, 1)):
+                            ("hidden", WIDTH * 2 + data[2].shape[1], WIDTH), ("scorer", WIDTH, 1)):
         params[name] = rng.normal(0, np.sqrt(2 / size), (size, out))
         params[name + "_bias"] = np.zeros(out)
     first = {k: np.zeros_like(v) for k, v in params.items()}
     second = {k: np.zeros_like(v) for k, v in params.items()}
-    data = batch(train)
     for step in range(1, 401):
         sample = data
         if batch_size is not None:
-            indices = rng.integers(len(data[-1]), size=batch_size)
+            indices = np.concatenate([rng.choice(g, size=batch_size // 4) for g in groups])
             columns, pairs, aux, labels = data
             sample = (tuple(x[indices] for x in columns), tuple(x[indices] for x in pairs),
                       aux[indices], labels[indices])

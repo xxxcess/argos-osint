@@ -11,6 +11,8 @@ mod eligibility;
 #[path = "../../../crates/argos-osint-core/src/storage/analysis/profile/recommendation.rs"]
 mod recommendation;
 
+#[path = "dataset_fixture.rs"]
+pub(crate) mod dataset_fixture;
 #[path = "sampled_stream.rs"]
 pub(crate) mod stream;
 
@@ -446,7 +448,7 @@ mod tests {
         profile.total_rows = Some(299);
         assert!(rank(&profile, &policy).is_none());
         profile.total_rows = Some(257);
-        profile.columns[0].recent_weeks.clear();
+        profile.columns[0].recent_weeks = None;
         assert!(rank(&profile, &policy).is_none());
         profile.joint_sample = Default::default();
         assert!(rank(&profile, &policy).is_none());

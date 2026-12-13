@@ -30,7 +30,8 @@ def validate(row, index):
         fields = observation['fields']
         lens = fields['lens']
         if (set(item) != {'input', 'useful'} or type(item['useful']) != bool
-                or set(observation) != {'fields', 'context'} or not fields['eligible']
+                or set(observation) != {'fields', 'context', 'evidence'}
+                or len(observation['evidence']) != 8 or not fields['eligible']
                 or lens not in LENSES or lens in seen or len(observation['context']) != 5
                 or not math.isclose(observation['context'][0], 256 / case.size, rel_tol=1e-6)):
             raise ValueError(f'invalid proposal at {index}')
@@ -66,7 +67,7 @@ def evaluate(cases, scores, threshold):
                 raise ValueError('invalid score')
             index = LENSES.index(item['input']['fields']['lens'])
             probes.setdefault((index, item['useful']), dict(observation=item['input'], logit=score))
-            if score > threshold:
+            if score > threshold[index]:
                 choices.append((score, index, item['useful']))
         if choices:
             _, index, ok = max(choices, key=lambda choice: choice[0])
@@ -80,7 +81,7 @@ def gates(result, probes, threshold):
     return dict(zero_unsupported=result['unsupported'] == 0,
                 both_lenses=min(result['useful']) >= 10,
                 coverage=sum(result['useful']) >= .70 * result['available'],
-                probe_coverage=len(probes) == 4, threshold=1 <= threshold <= 20)
+                probe_coverage=len(probes) == 4, threshold=all(1 <= value <= 20 for value in threshold))
 
 
 def write(path, payload):
@@ -95,10 +96,13 @@ def train(path, out, trainer):
                      for row in data['train'] for item in row['examples'])
     params = fit(data['train'], batch_size=2048)
     cal = batch(data['calibration'])
-    negatives = forward(params, cal)[cal[-1] == 0]
-    if not len(negatives) or not np.isfinite(negatives).all():
-        raise ValueError('missing valid negative controls')
-    threshold = max(1., float(negatives.max()) + .5)
+    logits = forward(params, cal)
+    threshold = []
+    for i in range(len(LENSES)):
+        negatives = logits[(cal[2][:, 5+i] == 1) & (cal[-1] == 0)]
+        if not len(negatives) or not np.isfinite(negatives).all():
+            raise ValueError('missing valid negative controls')
+        threshold.append(max(1., float(negatives.max()) + .5))
     # This file has no runtime schema and cannot be selected in Embedded.
     frozen = dict(generator=VERSION, fixtures_sha256=digest, threshold=threshold,
                   parameters={key: value.tolist() for key, value in params.items()})
@@ -111,10 +115,11 @@ def train(path, out, trainer):
                   training_examples={f'{lens}_{ok}': n for (lens, ok), n in sorted(counts.items())},
                   checks=checks, qualified=False)
     if all(checks.values()):
-        artifact = dict(schema='profile-bottom-k-v1', sample_rows=256, fixtures_sha256=digest,
+        artifact = dict(schema='profile-bottom-k-v2', sample_rows=256, fixtures_sha256=digest,
                         training_cases=len(data['train']), held_out_cases=len(data['test']),
                         useful=result['useful'], unsupported=result['unsupported'],
-                        threshold=threshold, probes=probes)
+                        available=result['available'], threshold=threshold[0],
+                        link_threshold=threshold[1], probes=probes)
         for key in ('columns', 'pairs', 'hidden', 'scorer'):
             artifact[key] = dict(weights=params[key].T.tolist(), bias=params[key + '_bias'].tolist())
         pending = out / 'validating.json'

@@ -55,6 +55,32 @@ fn focused(runtime: &Runtime<State>, key: &str) -> bool {
 }
 
 #[test]
+fn single_row_catalog_entry_uses_singular_counts() {
+    let mut runtime = runtime((640.0, 480.0));
+    runtime.update(|state, _| {
+        let Load::Ready(datasets) = &mut state.analysis.datasets else {
+            panic!("expected the catalog fixture");
+        };
+        let entry = datasets
+            .iter_mut()
+            .find(|item| matches!(item.key, DatasetKey::Csv { .. }))
+            .unwrap();
+        entry.row_count = Some(1);
+        entry.fields.truncate(1);
+    });
+    runtime.frame(0.1);
+    let elements = runtime.elements();
+    for label in ["1 row", "1 field"] {
+        assert!(
+            elements
+                .iter()
+                .any(|element| element.text.as_deref() == Some(label)),
+            "missing {label}"
+        );
+    }
+}
+
+#[test]
 fn filter_matches_only_dataset_names_and_keeps_top_right_ingest_at_both_widths() {
     for size in [(640.0, 480.0), (1280.0, 800.0)] {
         let mut runtime = runtime(size);

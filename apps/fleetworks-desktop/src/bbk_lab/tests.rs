@@ -138,6 +138,7 @@ fn laboratory_and_results_mount_on_both_sizes_without_touching_a_session() {
                     "Traversable cells revealed",
                     "74.0%",
                     "67.2%",
+                    "6 candidate wins · 5 planner wins · 1 draw",
                     "Discovery decision time p95 · 540 candidate and 560 planner decisions",
                     "12.000 ms",
                     "0.810 ms",

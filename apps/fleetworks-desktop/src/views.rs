@@ -39,6 +39,12 @@ use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
 
+/// Format a count for a noun whose plural adds an “s”.
+pub(crate) fn count_label(count: u64, noun: &str) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{suffix}")
+}
+
 pub(crate) fn line(value: impl Into<String>, kit: &Kit) -> El {
     rune::text(value.into())
         .font(kit.ty.body)

@@ -96,12 +96,12 @@ pub(super) fn counts(actor: &ActorDossier, kit: &Kit) -> El {
         .center_y()
         .child(quiet("Loaded", kit));
     for (label, count, kind) in [
-        ("claims", actor.claims.len(), Kind::Claim),
-        ("brief mentions", actor.briefs.len(), Kind::Mention),
-        ("inferences", actor.inferences.len(), Kind::Inference),
+        ("claim", actor.claims.len(), Kind::Claim),
+        ("brief mention", actor.briefs.len(), Kind::Mention),
+        ("inference", actor.inferences.len(), Kind::Inference),
     ] {
         row = row.child(status_pill(
-            format!("{count} {label}"),
+            crate::views::count_label(count as u64, label),
             None,
             kind.tone(),
             kit,
@@ -603,6 +603,15 @@ mod tests {
         };
         click(&mut runtime, "actor-tab-Connections");
         assert!(runtime.find("actor-map").is_some());
+        let elements = runtime.elements();
+        for label in ["2 claims", "1 brief mention", "1 inference"] {
+            assert!(
+                elements
+                    .iter()
+                    .any(|element| element.label.as_deref() == Some(label)),
+                "missing {label} badge"
+            );
+        }
         assert!(runtime.find("actor-truncated").is_some());
         assert!(runtime.find("actor-gaps").is_some());
         click(&mut runtime, "actor-evidence-3");

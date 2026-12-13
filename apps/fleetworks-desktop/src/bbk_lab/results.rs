@@ -13,6 +13,7 @@ use super::Lab;
 use super::OBJECTIVES;
 use crate::accessibility::ViewPreferences;
 use crate::theme::StatusTone;
+use crate::views::count_label;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
@@ -131,9 +132,9 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
         ));
     }
     let title = format!(
-        "{} · {} mirrored pairs · {} completed · {} incomplete",
+        "{} · {} · {} completed · {} incomplete",
         lab.mode.label(),
-        t.pairs,
+        count_label(t.pairs.into(), "mirrored pair"),
         t.finished(),
         t.truncated
     );
@@ -166,14 +167,20 @@ pub(super) fn view(lab: &Lab, fixture: bool, kit: &Kit, preferences: ViewPrefere
         .child(fact(
             "Outcomes",
             format!(
-                "{} candidate wins · {} planner wins · {} draws",
-                t.wins[0], t.wins[1], t.draws
+                "{} · {} · {}",
+                count_label(t.wins[0].into(), "candidate win"),
+                count_label(t.wins[1].into(), "planner win"),
+                count_label(t.draws.into(), "draw"),
             ),
             kit,
         ))
         .child(fact(
             "All attempts",
-            format!("{} decisions · {} turns", t.decisions, t.turns),
+            format!(
+                "{} · {}",
+                count_label(t.decisions, "decision"),
+                count_label(t.turns, "turn")
+            ),
             kit,
         ));
     body = body.child(panel(comparison, preferences));

@@ -325,9 +325,9 @@ fn csv_row(id: &str, dataset: &DatasetRef, kit: &Kit) -> El {
     // run may belong to an older revision, or to another dataset entirely.
     let rows = dataset.row_count.map_or_else(
         || "Rows unknown".to_owned(),
-        |count| format!("{count} rows"),
+        |count| views::count_label(count, "row"),
     );
-    let fields = format!("{} fields", dataset.fields.len());
+    let fields = views::count_label(dataset.fields.len() as u64, "field");
     rune::row()
         .key(csv_row_key(id))
         .role("button")

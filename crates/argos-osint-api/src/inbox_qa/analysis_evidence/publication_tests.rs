@@ -133,25 +133,35 @@ fn a_candidate_match_preserves_conflicts_and_never_exposes_raw_fields() {
 }
 
 #[test]
-fn a_prediction_cutoff_finding_explains_the_block_without_revealing_target_labels() {
+fn a_prediction_cutoff_answer_omits_pooled_examples_and_raw_labels() {
     let run = published(
         Lens::ModelReadiness,
-        &["snapshot", "target", "private"],
+        &["snapshot", "target", "private", "secondary"],
         &[
-            &["2026-08-17", "private", "2026-08-24"],
-            &["2026-08-17", "retained", ""],
-            &["2026-08-18", "retained", ""],
-            &["2026-08-19", "private", "2026-08-25"],
+            &["2026-08-17", "private", "", "2026-08-24"],
+            &["2026-08-17", "retained", "2026-08-24", ""],
+            &["2026-08-18", "retained", "", ""],
+            &["2026-08-19", "private", "2026-08-25", ""],
         ],
         |scope| {
             scope.order_field = Some("snapshot".into());
             scope.target_field = Some("target".into());
         },
     );
-    let answer = explanation(&run, ProductTopic::Summary).unwrap();
-    assert!(
-        answer.contains("dates in 2 of 4 rows, all after the prediction cutoff"),
-        "{answer}"
-    );
-    assert!(!answer.contains("private") && !answer.contains("retained"));
+    let finding = run
+        .findings
+        .iter()
+        .find(|finding| finding.title == "Features unavailable at prediction time")
+        .unwrap();
+    // Row 1 supports the second feature only. The engine pools both examples.
+    assert_eq!(finding.evidence, ["1", "2"]);
+    for topic in [ProductTopic::Summary, ProductTopic::Leakage] {
+        let answer = explanation(&run, topic).unwrap();
+        assert!(
+            answer.contains("dates in 2 of 4 rows, all after the prediction cutoff"),
+            "{answer}"
+        );
+        assert!(!answer.contains("Evidence row IDs"), "{answer}");
+        assert!(!answer.contains("private") && !answer.contains("retained"));
+    }
 }

@@ -53,8 +53,9 @@ struct RowRoles {
     numeric: u64,
     temporal: u64,
     integer: u64,
-    #[serde(default)]
-    non_attribute: u64,
+    // Older checkpoints did not classify these values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    non_attribute: Option<u64>,
     fingerprints: Vec<u32>,
 }
 
@@ -68,6 +69,13 @@ impl RowRoles {
         };
         mask & (1 << index) != 0
     }
+
+    fn has_link_value(&self, index: usize) -> bool {
+        self.supports(index, ValueKind::Present)
+            && self
+                .non_attribute
+                .is_some_and(|mask| mask & (1 << index) == 0)
+    }
 }
 
 /// The smallest stable row-ID hashes give a bounded, order-independent sample.
@@ -76,6 +84,10 @@ impl RowRoles {
 pub(super) struct JointSample(BTreeMap<u64, RowRoles>);
 
 impl JointSample {
+    fn classifies_attributes(&self) -> bool {
+        self.0.values().all(|row| row.non_attribute.is_some())
+    }
+
     pub(super) fn observe(&mut self, columns: &mut [ColumnFacts], row: &AnalysisRow) {
         let digest = Sha256::digest(row.id.as_bytes());
         let mut key = [0; 8];
@@ -84,6 +96,7 @@ impl JointSample {
         let keep = self.0.len() < SAMPLE_ROWS
             || self.0.last_key_value().is_some_and(|(&last, _)| key < last);
         let mut sample = RowRoles::default();
+        let mut non_attribute = 0;
         if keep {
             sample.fingerprints.resize(columns.len(), 0);
         }
@@ -94,7 +107,7 @@ impl JointSample {
             let bit = 1 << index;
             sample.present |= bit;
             if value.as_deref().is_some_and(value_pairs::non_attribute) {
-                sample.non_attribute |= bit;
+                non_attribute |= bit;
             }
             if cell.numeric {
                 sample.numeric |= bit;
@@ -108,6 +121,7 @@ impl JointSample {
             sample.fingerprints[index] = cell.fingerprint;
         }
         if keep {
+            sample.non_attribute = Some(non_attribute);
             if self.0.len() == SAMPLE_ROWS {
                 self.0.pop_last();
             }
@@ -476,7 +490,7 @@ pub(super) fn sampled_observation(
             .columns
             .iter()
             .find(|column| &column.column.name == order)?;
-        let mut weeks = dates.recent_weeks.iter().rev();
+        let mut weeks = dates.recent_weeks.as_ref()?.iter().rev();
         let ((last, n), (previous, m)) = weeks.next().zip(weeks.next())?;
         if last.checked_sub(*previous) != Some(1) {
             return None;
@@ -569,7 +583,11 @@ fn change_config(profile: &Checkpoint) -> Option<ProductBuildConfig> {
         // of the comparison when multiple timestamps are available.
         |column| {
             (
-                column.recent_weeks.values().min().copied().unwrap_or(0),
+                column
+                    .recent_weeks
+                    .as_ref()
+                    .and_then(|weeks| weeks.values().min().copied())
+                    .unwrap_or(0),
                 column.column.temporal,
             )
         },
@@ -1018,9 +1036,10 @@ pub(super) fn plan(
     if let Err(reason) = validate_features(profile, &config, roles, bounded) {
         return Ok(Err(reason));
     }
-    // Manual link review may use just one shared attribute. Report actual
-    // pair coverage without imposing the automatic admission rule on edits.
+    // Manual review can use one shared attribute. An older profile only
+    // establishes co-presence when its retained sample lacks classification.
     let link_pair = config.lens == Lens::EntityLinkReview && config.scope.fields.len() == 2;
+    let classified_link_pair = link_pair && profile.joint_sample.classifies_attributes();
     if link_pair {
         let indices: Vec<_> = profile
             .columns
@@ -1034,7 +1053,11 @@ pub(super) fn plan(
             .values()
             .filter(|row| {
                 indices.iter().all(|&i| {
-                    row.supports(i, ValueKind::Present) && row.non_attribute & (1 << i) == 0
+                    if classified_link_pair {
+                        row.has_link_value(i)
+                    } else {
+                        row.supports(i, ValueKind::Present)
+                    }
                 })
             })
             .count() as u64;
@@ -1072,8 +1095,12 @@ pub(super) fn plan(
         result.facts.push(fact);
     }
     result.reason = match (roles.order, roles.group, roles.target) {
-        (None, None, None) if link_pair => format!(
+        (None, None, None) if classified_link_pair => format!(
             "{} of {} evaluated records have usable values in both selected fields. Review repeated pairs before inferring identity.",
+            joint.eligible, joint.evaluated
+        ),
+        (None, None, None) if link_pair => format!(
+            "{} of {} evaluated records are populated in both selected fields. The profile sample lacks complete link-value classification. The build checks comparable values.",
             joint.eligible, joint.evaluated
         ),
         (None, None, None) if result.config.lens == Lens::Sentinel => {
@@ -1366,5 +1393,86 @@ mod tests {
             .limitations
             .iter()
             .any(|detail| detail.contains("profile sample")));
+    }
+
+    #[test]
+    fn resuming_unclassified_profile_rows_preserves_manual_link_review() {
+        let fields = ["a", "b"];
+        let version = |index: u64, field: &str| {
+            Some(format!("v{}.{}", index / 3 + 1, u8::from(field == "b")))
+        };
+        let current = checkpoint(&fields, 24, version);
+        assert!(link_config(&current).is_none());
+
+        let mut encoded = serde_json::to_value(&current).unwrap();
+        for row in encoded["joint_sample"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            assert_eq!(
+                row.as_object_mut().unwrap().remove("non_attribute"),
+                Some(serde_json::Value::from(3))
+            );
+        }
+        let mut legacy: Checkpoint = serde_json::from_value(encoded).unwrap();
+        let mut scope = legacy.scope.clone();
+        scope.fields = fields.map(str::to_owned).into();
+        let manual = ProductBuildConfig::new(
+            scope,
+            Lens::EntityLinkReview,
+            RunMode::Continue,
+            legacy.job_id.clone(),
+        );
+
+        for (profile, populated) in [(&current, 0), (&legacy, 24)] {
+            assert!(link_config(profile).is_none());
+            let plan = plan(profile, manual.clone()).unwrap().unwrap();
+            assert_eq!(plan.coverage.eligible_rows, populated);
+            assert_eq!(plan.reason.contains("populated in both"), populated != 0);
+            assert_eq!(plan.reason.contains("have usable values"), populated == 0);
+        }
+
+        // Continue the same source, retaining the old sample rows and adding
+        // classifications only for the newly read page.
+        for index in 24..27 {
+            let row = AnalysisRow::new(
+                index.to_string(),
+                fields.iter().map(|field| version(index, field)).collect(),
+            );
+            legacy.joint_sample.observe(&mut legacy.columns, &row);
+        }
+        legacy.rows_profiled = 27;
+        legacy.total_rows = Some(27);
+        let reopened: Checkpoint =
+            serde_json::from_value(serde_json::to_value(legacy).unwrap()).unwrap();
+        assert!(!reopened.joint_sample.classifies_attributes());
+        assert!(reopened
+            .joint_sample
+            .0
+            .values()
+            .any(|row| row.non_attribute == Some(3)));
+        assert!(link_config(&reopened).is_none());
+        let plan = plan(&reopened, manual).unwrap().unwrap();
+        assert_eq!(plan.coverage.eligible_rows, 27);
+        assert!(plan
+            .reason
+            .contains("27 of 27 evaluated records are populated"));
+    }
+
+    #[test]
+    fn link_classification_round_trips_the_current_numeric_mask() {
+        let current = checkpoint(&["a", "b"], 24, |index, field| {
+            Some(format!("entity-{field}-{}", index / 3))
+        });
+        let encoded = serde_json::to_value(current).unwrap();
+        assert!(encoded["joint_sample"]
+            .as_object()
+            .unwrap()
+            .values()
+            .all(|row| row["non_attribute"] == 0));
+        let reopened: Checkpoint = serde_json::from_value(encoded).unwrap();
+        assert!(reopened.joint_sample.classifies_attributes());
+        assert_eq!(link_config(&reopened).unwrap().scope.fields, ["a", "b"]);
     }
 }

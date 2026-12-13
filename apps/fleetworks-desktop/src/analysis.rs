@@ -1940,6 +1940,55 @@ mod tests {
     }
 
     #[test]
+    fn studio_completed_run_shows_planning_sample_and_verification_coverage() {
+        let mut runtime = runtime("studio-delivery", (640.0, 480.0));
+        let reason = "Ranked from a stable 256-row sample of 48000 profiled records. 256 of 256 evaluated records have usable values for the selected roles.";
+        let predecessor = "a".repeat(144);
+        runtime.update(|state, _| {
+            let exploration = state.analysis.exploration.as_mut().unwrap();
+            let context = &mut exploration.snapshot.as_mut().unwrap().context;
+            context.policy_version = "deep-sets-sample-v1:fixture".to_owned();
+            context.selection_reason = reason.to_owned();
+            context.previous_job_id = Some(predecessor.clone());
+        });
+        runtime.frame(0.5);
+        press(&mut runtime, "analysis-studio-more");
+        press(&mut runtime, "analysis-exploration-details");
+
+        let [left, _, width, _] = runtime.presented("analysis-exploration-body").unwrap().0;
+        let elements = runtime.elements();
+        let policy_line_height = elements
+            .iter()
+            .find(|item| item.text.as_deref() == Some("Policy deep-sets-sample-v1:fixture"))
+            .unwrap()
+            .rect[3];
+        for (key, text) in [
+            ("analysis-exploration-selection-reason", reason.to_owned()),
+            (
+                "analysis-exploration-previous-job",
+                format!("Previous job {predecessor}"),
+            ),
+        ] {
+            let element = elements
+                .iter()
+                .find(|item| item.key.as_deref() == Some(key))
+                .unwrap();
+            assert_eq!(element.text.as_deref(), Some(text.as_str()));
+            let [x, _, text_width, height] = element.rect;
+            assert!(
+                x >= left && x + text_width <= left + width && height > policy_line_height,
+                "{key} at {:?} should wrap inside the workspace starting at {left} with width {width}",
+                element.rect,
+            );
+        }
+        assert!(elements.iter().any(|element| {
+            element.key.as_deref() == Some("analysis-product-coverage")
+                && element.text.as_deref()
+                    == Some("48000 of 48000 rows examined · Full revision scan")
+        }));
+    }
+
+    #[test]
     fn studio_restores_a_bookmarked_finding_by_identity() {
         let mut runtime = runtime("studio-delivery", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-next-step");

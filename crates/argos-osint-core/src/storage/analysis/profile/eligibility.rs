@@ -27,9 +27,9 @@ pub(super) struct ColumnFacts {
     counts: BTreeMap<u64, u64>,
     pub(super) distinct_overflow: bool,
     pub(super) weeks: BTreeSet<i64>,
-    // Bounded separately from the distinct-week sketch, including on long or unsorted histories.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) recent_weeks: BTreeMap<i64, u64>,
+    // None indicates a legacy checkpoint with incomplete week counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) recent_weeks: Option<BTreeMap<i64, u64>>,
     pub(super) integer_values: u64,
     #[serde(default)]
     pub(super) value_bytes: u64,
@@ -49,7 +49,7 @@ impl ColumnFacts {
             counts: BTreeMap::new(),
             distinct_overflow: false,
             weeks: BTreeSet::new(),
-            recent_weeks: BTreeMap::new(),
+            recent_weeks: Some(BTreeMap::new()),
             integer_values: 0,
             value_bytes: 0,
         }
@@ -69,9 +69,11 @@ impl ColumnFacts {
         if let Some(time) = time {
             self.column.temporal += 1;
             let week = (time + 3 * DAY_MICROS).div_euclid(7 * DAY_MICROS);
-            *self.recent_weeks.entry(week).or_default() += 1;
-            if self.recent_weeks.len() > 2 {
-                self.recent_weeks.pop_first();
+            if let Some(recent_weeks) = &mut self.recent_weeks {
+                *recent_weeks.entry(week).or_default() += 1;
+                if recent_weeks.len() > 2 {
+                    recent_weeks.pop_first();
+                }
             }
             if self.weeks.len() < MAX_TRACKED_VALUES {
                 self.weeks.insert(week);
@@ -146,6 +148,14 @@ impl ColumnFacts {
         if !covers(self.column.temporal, rows) {
             return false;
         }
+        if let Some(recent_weeks) = &self.recent_weeks {
+            let mut latest = recent_weeks.keys().rev();
+            return latest
+                .next()
+                .zip(latest.next())
+                .is_some_and(|(later, earlier)| later.checked_sub(*earlier) == Some(1));
+        }
+        // Older profiles saved only the distinct-week sketch.
         let mut recent = self.weeks.iter().rev().copied();
         if self.weeks.len() < MAX_TRACKED_VALUES {
             return recent
@@ -600,6 +610,13 @@ pub(super) fn products(
 
 #[cfg(test)]
 mod tests {
+    use chrono::Days;
+    use chrono::NaiveDate;
+    use fleetworks_contracts::analysis::AnalysisScope;
+    use fleetworks_contracts::analysis::DatasetRef;
+
+    use super::super::recommendation;
+    use super::super::Checkpoint;
     use super::*;
 
     #[test]
@@ -719,5 +736,89 @@ mod tests {
         assert_eq!(links.status, ProductStatus::Available);
         assert_eq!(links.fields.first().map(String::as_str), Some("asset_id"));
         assert!(links.reason.contains("Bounded source preview"));
+    }
+
+    #[test]
+    fn latest_week_gap_excludes_a_date_even_when_the_older_sketch_is_full() {
+        let key = DatasetKey::Csv {
+            id: "dated-alternatives".to_owned(),
+        };
+        let fields = ["bad_date", "good_date", "carrier", "delivery_minutes"];
+        let count = 280;
+        let mut dataset = DatasetRef::new(
+            key.clone(),
+            "Delivery records".to_owned(),
+            "revision".to_owned(),
+            fields.into_iter().map(str::to_owned).collect(),
+        );
+        dataset.row_count = Some(count);
+        let scope = AnalysisScope::new(key, dataset.revision.clone());
+        let mut profile = Checkpoint::new(scope, &dataset, "profile".to_owned());
+        let start = NaiveDate::from_ymd_opt(2020, 1, 6).unwrap();
+        let date = |week| Some((start + Days::new(week * 7)).to_string());
+        for i in 0..count {
+            let (bad, good) = if i < 270 {
+                (i, i)
+            } else {
+                (
+                    if i < 275 { 270 } else { 272 },
+                    if i < 273 { 271 } else { 272 },
+                )
+            };
+            let row = AnalysisRow::new(
+                i.to_string(),
+                vec![
+                    date(bad),
+                    date(good),
+                    Some(format!("carrier-{}", i % 2)),
+                    Some((20 + i % 13).to_string()),
+                ],
+            );
+            profile.joint_sample.observe(&mut profile.columns, &row);
+        }
+        profile.rows_profiled = count;
+        assert_eq!(profile.columns[0].weeks.len(), MAX_TRACKED_VALUES);
+        assert!(!profile.columns[0].dated_comparison(count));
+        assert!(profile.columns[1].dated_comparison(count));
+        let change = recommendation::profile_products(&profile, true)
+            .into_iter()
+            .find(|product| product.lens == Lens::ChangeInvestigation)
+            .unwrap();
+        assert_eq!(change.status, ProductStatus::Available);
+        assert_eq!(change.order_field.as_deref(), Some("good_date"));
+        let config = recommendation::combined_configs(&profile)
+            .find(|config| config.lens == Lens::ChangeInvestigation)
+            .unwrap();
+        let plan = recommendation::plan(&profile, config).unwrap().unwrap();
+        assert!(recommendation::sampled_observation(&profile, &plan).is_some());
+        profile.columns[1].recent_weeks = None;
+        assert!(recommendation::sampled_observation(&profile, &plan).is_none());
+    }
+
+    #[test]
+    fn resumed_legacy_profiles_keep_incomplete_week_counts_unknown() {
+        let mut column = ColumnFacts::new("date".to_owned());
+        let _ = column.observe(Some("2026-08-31"));
+        let _ = column.observe(Some("2026-09-14"));
+        let mut saved = serde_json::to_value(column).unwrap();
+        let current: ColumnFacts = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(current.recent_weeks.as_ref().unwrap().len(), 2);
+        let week_map = saved
+            .as_object_mut()
+            .unwrap()
+            .remove("recent_weeks")
+            .unwrap();
+        assert!(week_map.is_object());
+        let mut legacy: ColumnFacts = serde_json::from_value(saved).unwrap();
+        let _ = legacy.observe(Some("2026-08-17"));
+        let _ = legacy.observe(Some("2026-08-24"));
+        let encoded = serde_json::to_value(legacy).unwrap();
+        assert!(encoded.get("recent_weeks").is_none());
+        let mut reopened: ColumnFacts = serde_json::from_value(encoded).unwrap();
+        assert!(reopened.recent_weeks.is_none());
+        assert_eq!(reopened.weeks.len(), 4);
+        assert!(!reopened.dated_comparison(4));
+        let _ = reopened.observe(Some("2026-09-07"));
+        assert!(reopened.dated_comparison(5));
     }
 }

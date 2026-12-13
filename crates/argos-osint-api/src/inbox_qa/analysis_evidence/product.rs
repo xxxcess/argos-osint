@@ -89,7 +89,9 @@ pub(super) fn select(run: &AnalysisRun, topic: ProductTopic) -> Option<Detail<'_
             }
             Some(Detail {
                 text: format!("One feature had dates in {present} of {total} rows, all after the prediction cutoff. Exclude it before evaluation to prevent leakage."),
-                examples: &finding.evidence,
+                // The finding pools example IDs across features. This answer
+                // describes only the first feature.
+                examples: &[],
             })
         }),
         _ => None,

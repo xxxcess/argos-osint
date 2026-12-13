@@ -1649,13 +1649,20 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
             kit,
         ));
     if exploration.details {
+        let context = &snapshot.context;
         view = view
-            .child(
-                quiet(format!("Policy {}", snapshot.context.policy_version), kit).wrap_anywhere(),
-            )
-            .child(
-                quiet(format!("Profile {}", snapshot.context.profile_job_id), kit).wrap_anywhere(),
-            )
+            .child(quiet(format!("Policy {}", context.policy_version), kit).wrap_anywhere())
+            .children((!context.selection_reason.trim().is_empty()).then(|| {
+                line(&context.selection_reason, kit)
+                    .key("analysis-exploration-selection-reason")
+                    .wrap_anywhere()
+            }))
+            .child(quiet(format!("Profile {}", context.profile_job_id), kit).wrap_anywhere())
+            .children(context.previous_job_id.as_ref().map(|id| {
+                quiet(format!("Previous job {id}"), kit)
+                    .key("analysis-exploration-previous-job")
+                    .wrap_anywhere()
+            }))
             .child(quiet(format!("Job {}", snapshot.run.job_id), kit).wrap_anywhere());
     }
     view

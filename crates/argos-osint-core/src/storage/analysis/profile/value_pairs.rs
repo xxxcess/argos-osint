@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use super::covers;
 use super::Checkpoint;
-use super::ValueKind;
 use super::SAMPLE_ROWS;
 
 const MIN_BLOCKS: usize = 2;
@@ -45,9 +44,7 @@ impl Field {
         let mut groups = BTreeMap::<u32, Vec<usize>>::new();
         let mut values = Vec::with_capacity(profile.joint_sample.0.len());
         for (i, row) in profile.joint_sample.0.values().enumerate() {
-            let value = if row.supports(index, ValueKind::Present)
-                && row.non_attribute & (1 << index) == 0
-            {
+            let value = if row.has_link_value(index) {
                 Some(*row.fingerprints.get(index)?)
             } else {
                 None
@@ -190,6 +187,7 @@ pub(super) fn strongest(profile: &Checkpoint) -> Option<[usize; 2]> {
     let n = profile.joint_sample.0.len();
     if n == 0
         || n > SAMPLE_ROWS
+        || !profile.joint_sample.classifies_attributes()
         || profile.columns.len() > fleetworks_contracts::analysis::MAX_ANALYSIS_FIELDS
     {
         return None;

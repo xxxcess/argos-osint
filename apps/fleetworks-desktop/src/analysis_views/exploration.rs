@@ -26,6 +26,7 @@ use crate::analysis::exploration::ENTRY_KEY;
 use crate::analysis::exploration::EVIDENCE_BACK_KEY;
 use crate::analysis::exploration::EVIDENCE_KEY;
 use crate::analysis::exploration::PRODUCT_KEY;
+use crate::analysis::exploration::SOURCE_EXAMPLES_KEY;
 use crate::app::State;
 use crate::icons;
 use crate::material::MetalFinish;
@@ -1556,7 +1557,7 @@ fn evidence_inspector(
     if snapshot.publication.is_some() {
         content = content.child(
             ActionButton::new("Open saved evidence")
-                .key("analysis-studio-source-examples")
+                .key(SOURCE_EXAMPLES_KEY)
                 .icon(&icons::SOURCES)
                 .on_press_tx(move |state: &mut State, tx| {
                     state.open_studio_source_examples(index, source_mark, tx)

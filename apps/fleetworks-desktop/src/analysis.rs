@@ -1477,6 +1477,8 @@ mod tests {
 
     use super::exploration::Phase;
     use super::exploration::EVIDENCE_BACK_KEY;
+    use super::exploration::PRODUCT_KEY;
+    use super::exploration::SOURCE_EXAMPLES_KEY;
     use super::DataPage;
     use super::FieldRole;
 
@@ -2168,6 +2170,41 @@ mod tests {
                 .selected_mark,
             Some(0),
         );
+    }
+
+    #[test]
+    fn studio_dismissing_saved_evidence_returns_focus_to_its_opener() {
+        for (scene, size, opener) in [
+            (
+                "studio-compact-evidence",
+                (640.0, 480.0),
+                SOURCE_EXAMPLES_KEY,
+            ),
+            ("studio-explore", (1280.0, 800.0), SOURCE_EXAMPLES_KEY),
+            ("studio-delivery", (1280.0, 800.0), SOURCE_EXAMPLES_KEY),
+            ("studio-delivery", (1280.0, 800.0), PRODUCT_KEY),
+        ] {
+            let mut runtime = runtime(scene, size);
+            if scene == "studio-delivery" {
+                press(&mut runtime, "analysis-studio-more");
+            }
+            press(&mut runtime, opener);
+            assert!(runtime.find("analysis-product-dialog").is_some());
+            runtime.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: rune::Mods::default(),
+            });
+            runtime.frame(1.0);
+            assert!(runtime.find("analysis-product-dialog").is_none());
+            assert!(
+                runtime.elements().iter().any(|element| {
+                    element.key.as_deref() == Some(opener)
+                        && element.focused
+                        && element.visible[3] > 0.0
+                }),
+                "expected focus on the visible {opener} in {scene}"
+            );
+        }
     }
 
     #[test]

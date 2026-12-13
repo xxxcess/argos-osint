@@ -33,6 +33,7 @@ use super::ProductView;
 pub(crate) const ENTRY_KEY: &str = "analysis-exploration-open";
 pub(crate) const BACK_KEY: &str = "analysis-exploration-back";
 pub(crate) const PRODUCT_KEY: &str = "analysis-exploration-product";
+pub(crate) const SOURCE_EXAMPLES_KEY: &str = "analysis-studio-source-examples";
 pub(crate) const EVIDENCE_KEY: &str = "analysis-studio-open-evidence";
 pub(crate) const EVIDENCE_BACK_KEY: &str = "analysis-studio-evidence-back";
 
@@ -566,7 +567,7 @@ impl State {
         mark: Option<usize>,
         tx: &mut Tx,
     ) {
-        self.open_analysis_exploration_product(tx);
+        self.show_exploration_product(SOURCE_EXAMPLES_KEY, tx);
         if self.analysis.product_modal.is_some() {
             if let Some(mark) = mark {
                 self.select_analysis_product_mark(finding, mark, tx);
@@ -835,6 +836,10 @@ impl State {
     }
 
     pub(crate) fn open_analysis_exploration_product(&mut self, tx: &mut Tx) {
+        self.show_exploration_product(PRODUCT_KEY, tx);
+    }
+
+    fn show_exploration_product(&mut self, opener: &str, tx: &mut Tx) {
         let Some(snapshot) = self
             .analysis
             .exploration
@@ -864,7 +869,7 @@ impl State {
             scope: Some(snapshot.run.scope.clone()),
             exact_scope: true,
             lens: Some(publication.lens),
-            opener: PRODUCT_KEY.to_owned(),
+            opener: opener.to_owned(),
         };
         self.show_analysis_output(modal, tx);
     }

@@ -45,6 +45,14 @@ pub(crate) fn count_label(count: u64, noun: &str) -> String {
     format!("{count} {noun}{suffix}")
 }
 
+/// With known coverage the unit belongs to the total, including “0 of 1 row”.
+pub(crate) fn count_with_total(count: u64, total: Option<u64>, noun: &str) -> String {
+    match total {
+        Some(total) => format!("{count} of {}", count_label(total, noun)),
+        None => count_label(count, noun),
+    }
+}
+
 pub(crate) fn line(value: impl Into<String>, kit: &Kit) -> El {
     rune::text(value.into())
         .font(kit.ty.body)

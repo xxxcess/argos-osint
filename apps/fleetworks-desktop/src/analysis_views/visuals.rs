@@ -21,6 +21,8 @@ use serde_json::Number;
 use crate::app::State;
 use crate::theme;
 use crate::theme::StatusTone;
+use crate::views::count_label;
+use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::quiet;
 
@@ -158,7 +160,7 @@ fn numeric_bounds(mark: &ChartMark) -> Option<[f64; 2]> {
 
 fn coverage(mark: &ChartMark) -> Option<String> {
     match (mark.count, mark.denominator) {
-        (Some(count), Some(total)) => Some(format!("{count} of {total} records")),
+        (Some(count), Some(total)) => Some(count_with_total(count, Some(total), "record")),
         (Some(count), None) | (None, Some(count)) => Some(format!("n = {count}")),
         (None, None) => None,
     }
@@ -187,10 +189,11 @@ pub(super) fn mark_description(mark: &ChartMark, data: &ChartData) -> String {
     parts.push(mark.label.clone());
     let value = mark_value(mark, data.kind);
     if data.kind == ChartKind::Histogram {
-        parts.push(mark.denominator.map_or_else(
-            || format!("{value} records"),
-            |total| format!("{value} of {total} records"),
-        ));
+        parts.push(match mark.denominator {
+            Some(total) => format!("{value} of {}", count_label(total, "record")),
+            None if value == "1" => "1 record".to_owned(),
+            None => format!("{value} records"),
+        });
         return parts.join(" · ");
     }
     if data.unit.is_empty() {

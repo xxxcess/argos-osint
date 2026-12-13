@@ -1593,6 +1593,71 @@ mod tests {
     }
 
     #[test]
+    fn single_record_counts_survive_import_profile_and_build_confirmation() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut import = runtime("import", size);
+            import.update(|state, _| state.analysis.csv.headers = Load::Ready(vec!["item".into()]));
+            import.frame(0.5);
+            assert!(import
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 column detected")));
+
+            let mut profile = runtime("profile", size);
+            profile.update(|state, _| {
+                let Load::Ready(dataset) = &mut state.analysis.profile else {
+                    panic!("dataset")
+                };
+                dataset.fields.truncate(1);
+                dataset.row_count = Some(1);
+                let Load::Ready(report) = &mut state.analysis.workspace else {
+                    panic!("profile")
+                };
+                report.rows_profiled = 1;
+                report.total_rows = Some(1);
+                report.columns.truncate(1);
+            });
+            profile.frame(0.5);
+            for expected in ["CSV · 1 field · 1 record", "1 of 1 row profiled"] {
+                assert!(
+                    profile
+                        .elements()
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some(expected)),
+                    "{expected}"
+                );
+            }
+
+            let mut dialog = runtime("build-confirmation", size);
+            dialog.update(|state, _| {
+                let draft = state.analysis.builds.draft.as_mut().unwrap();
+                draft.config.scope.fields.truncate(1);
+                let Load::Ready(plan) = &mut draft.validation else {
+                    panic!("plan")
+                };
+                plan.config = draft.config.clone();
+                plan.coverage.source_rows = 1;
+                plan.reason = "1 columns profiled across 1 records.".to_owned();
+            });
+            dialog.frame(0.5);
+            let elements = dialog.elements();
+            assert!(elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("product-build-fields")
+                    && e.label.as_deref() == Some("1 selected field")));
+            for expected in [
+                "1 column profiled across 1 record.",
+                "1 source row · Full dataset",
+            ] {
+                assert!(
+                    elements.iter().any(|e| e.text.as_deref() == Some(expected)),
+                    "{expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn actors_studio_refresh_uses_the_current_revision() {
         let mut view = runtime("actors-profile", (640.0, 480.0));
         view.update(|state, _| {
@@ -2278,6 +2343,41 @@ mod tests {
                     && element.focused
                     && element.visible[3] > 0.0
             }));
+        }
+    }
+
+    #[test]
+    fn studio_distribution_choices_distinguish_columns_and_keep_their_full_names() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("studio-suppliers", size);
+            let compact = size.0 == 640.0;
+            for (index, field) in [(2, "address"), (3, "contact_domain")] {
+                if compact {
+                    press(&mut runtime, "analysis-studio-findings");
+                }
+                let key = format!("analysis-studio-finding-{index}");
+                let title = format!("Distribution of {field}");
+                let elements = runtime.elements();
+                let (parent, button) = elements
+                    .iter()
+                    .enumerate()
+                    .find(|(_, e)| e.key.as_deref() == Some(key.as_str()))
+                    .unwrap();
+                assert_eq!(button.label.as_deref(), Some(title.as_str()));
+                let visible = if compact { title.as_str() } else { field };
+                assert!(
+                    elements
+                        .iter()
+                        .any(|e| e.parent == Some(parent) && e.text.as_deref() == Some(visible)),
+                    "{visible}"
+                );
+                press(&mut runtime, &key);
+                assert!(runtime
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("analysis-exploration-heading")
+                        && e.text.as_deref() == Some(title.as_str())));
+            }
         }
     }
 

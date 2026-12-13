@@ -43,11 +43,14 @@ use crate::material::MetalFinish;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
+use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 
 pub(crate) mod build;
+mod counts;
 mod exploration;
 mod visuals;
 
@@ -264,14 +267,12 @@ fn source_kind(key: &DatasetKey) -> (&'static Icon, &'static str) {
 }
 
 fn profile_summary(profile: &DatasetRef) -> String {
-    let count = profile
-        .row_count
-        .map_or_else(String::new, |count| format!(" · {count} records"));
-    format!(
-        "{} · {} fields{count}",
-        source_kind(&profile.key).1,
-        profile.fields.len()
-    )
+    let source = source_kind(&profile.key).1;
+    let fields = count_label(profile.fields.len() as u64, "field");
+    match profile.row_count {
+        Some(rows) => format!("{source} · {fields} · {}", count_label(rows, "record")),
+        None => format!("{source} · {fields}"),
+    }
 }
 
 const DELIMITERS: [CsvDelimiter; 4] = [
@@ -344,7 +345,10 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
             options = options
                 .child(glyph_label(
                     &icons::MODELS,
-                    quiet(format!("{} columns detected", headers.len()), kit),
+                    quiet(
+                        format!("{} detected", count_label(headers.len() as u64, "column")),
+                        kit,
+                    ),
                     kit,
                 ))
                 .child(field_chips(headers, kit));
@@ -487,7 +491,7 @@ fn product_row(
                                 .key(format!("analysis-product-{}-status", lens.id())),
                         ),
                 )
-                .child(quiet(product.reason.clone(), kit).wrap()),
+                .child(quiet(counts::reason(&product.reason), kit).wrap()),
         );
     if let Some(state) = state {
         let slot = ProductBuildAction::Lens(lens);
@@ -606,9 +610,9 @@ fn profile_progress(
     kit: &Kit,
 ) -> El {
     let id = profile.job_id.clone();
-    let count = profile.total_rows.map_or_else(
-        || format!("{} rows profiled", profile.rows_profiled),
-        |total| format!("{} of {total} rows profiled", profile.rows_profiled),
+    let count = format!(
+        "{} profiled",
+        count_with_total(profile.rows_profiled, profile.total_rows, "row")
     );
     let mut report = rune::col()
         .key("analysis-workspace-progress")
@@ -1113,7 +1117,7 @@ fn product_overview(
         if let Some((_, finding)) = legacy {
             summary = summary
                 .child(heading(&finding.title, kit).role("heading").wrap())
-                .child(quiet(&finding.detail, kit).wrap());
+                .child(quiet(counts::detail(finding, run.lens), kit).wrap());
             if let Some(FindingData::Table { columns, rows }) = &finding.data {
                 summary = summary.child(value_table(columns, rows, width < 640.0, None, kit));
             }
@@ -1184,7 +1188,7 @@ fn product_overview(
                 finding_coverage(run.lens, finding).map(|coverage| quiet(coverage, kit).wrap()),
             ),
     );
-    summary = summary.child(quiet(&finding.detail, kit).wrap());
+    summary = summary.child(quiet(counts::detail(finding, run.lens), kit).wrap());
 
     let supplement = run
         .findings
@@ -1277,9 +1281,9 @@ fn spectrum_projection(lens: Lens, finding: &Finding) -> bool {
 fn finding_coverage(lens: Lens, finding: &Finding) -> Option<String> {
     finding.denominator.map(|rows| {
         if spectrum_projection(lens, finding) {
-            format!("{rows} complete rows in the projection")
+            format!("{} in the projection", count_label(rows, "complete row"))
         } else {
-            format!("{rows} observations in this finding")
+            format!("{} in this finding", count_label(rows, "observation"))
         }
     })
 }
@@ -1322,27 +1326,24 @@ fn published_coverage(run: &AnalysisRun, kit: &Kit) -> Option<El> {
                 receipt.stage == Stage::Publish && receipt.status == StageStatus::Complete
             })
         })?;
-    let coverage = receipt.coverage.as_ref().map_or_else(
-        || match receipt.rows_total {
-            Some(total) => format!(
-                "{} of {total} rows examined · Coverage method unavailable",
-                receipt.rows_read
-            ),
-            None => format!("{} rows examined · Total unknown", receipt.rows_read),
-        },
-        |coverage| match coverage.total_rows {
-            Some(total) => format!(
-                "{} of {total} rows examined · {}",
-                coverage.rows_examined,
-                coverage.method.label()
-            ),
-            None => format!(
-                "{} rows examined · {} · Total unknown",
-                coverage.rows_examined,
-                coverage.method.label()
-            ),
-        },
-    );
+    let (read, total, method) = match &receipt.coverage {
+        Some(coverage) => (
+            coverage.rows_examined,
+            coverage.total_rows,
+            Some(coverage.method.label()),
+        ),
+        None => (receipt.rows_read, receipt.rows_total, None),
+    };
+    let mut coverage = format!("{} examined", count_with_total(read, total, "row"));
+    if let Some(method) = method {
+        coverage.push_str(" · ");
+        coverage.push_str(method);
+    } else if total.is_some() {
+        coverage.push_str(" · Coverage method unavailable");
+    }
+    if total.is_none() {
+        coverage.push_str(" · Total unknown");
+    }
     Some(quiet(coverage, kit).key("analysis-product-coverage").wrap())
 }
 
@@ -1681,7 +1682,7 @@ fn run_commands(
         let fields = if scope.fields.is_empty() {
             "All fields".to_owned()
         } else {
-            format!("{} selected fields", scope.fields.len())
+            count_label(scope.fields.len() as u64, "selected field")
         };
         let mut detail = rune::col()
             .key("analysis-full-confirmation")
@@ -1705,7 +1706,7 @@ fn run_commands(
                 choices = choices.children(scope_field_picker(state, field, profile, kit, layers));
             }
             if let Some(count) = profile.row_count {
-                source.push_str(&format!(" · {count} source records"));
+                source.push_str(&format!(" · {}", count_label(count, "source record")));
             }
             detail = detail.child(choices);
         }
@@ -1955,9 +1956,9 @@ pub(crate) fn run_panel(run: &AnalysisRun, preferences: ViewPreferences, kit: &K
         );
     for receipt in &run.receipts {
         let rows = if let Some(total) = receipt.rows_total {
-            format!("{} / {total} records", receipt.rows_read)
+            format!("{} / {}", receipt.rows_read, count_label(total, "record"))
         } else if receipt.rows_read > 0 {
-            format!("{} records read", receipt.rows_read)
+            format!("{} read", count_label(receipt.rows_read, "record"))
         } else {
             String::new()
         };
@@ -2239,7 +2240,7 @@ fn finding_row(
                     kit,
                 )),
         );
-    item = item.child(quiet(&finding.detail, kit).wrap());
+    item = item.child(quiet(counts::detail(finding, run.lens), kit).wrap());
     if !expanded {
         return item;
     }

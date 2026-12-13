@@ -20,6 +20,7 @@ use crate::material::MetalFinish;
 use crate::theme::StatusTone;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
 use crate::views::heading;
 use crate::views::quiet;
 
@@ -76,7 +77,11 @@ pub(super) fn recommendation(state: &State, preferences: ViewPreferences, kit: &
         match &builds.recommendation {
             Load::Ready(Some(plan)) => (
                 plan.title.clone(),
-                format!("{} · {}", plan.reason, coverage_text(plan)),
+                format!(
+                    "{} · {}",
+                    super::counts::reason(&plan.reason),
+                    coverage_text(plan)
+                ),
                 plan.config.lens,
             ),
             Load::Ready(None) => {
@@ -293,7 +298,7 @@ fn field_summary(count: usize) -> String {
     if count == 0 {
         "All profile fields".to_owned()
     } else {
-        format!("{count} selected fields")
+        count_label(count as u64, "selected field")
     }
 }
 
@@ -353,7 +358,7 @@ pub(crate) fn dialog(
     match &draft.validation {
         Load::Ready(plan) => {
             content = content
-                .child(quiet(&plan.reason, kit).wrap())
+                .child(quiet(super::counts::reason(&plan.reason), kit).wrap())
                 .child(
                     quiet(coverage_text(plan), kit)
                         .key("product-build-coverage")

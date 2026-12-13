@@ -33,10 +33,13 @@ use crate::icons;
 use crate::material::MetalFinish;
 use crate::ui_components;
 use crate::ui_components::ActionButton;
+use crate::views::count_label;
+use crate::views::count_with_total;
 use crate::views::heading;
 use crate::views::line;
 use crate::views::quiet;
 
+use super::counts;
 use super::visuals;
 
 // Group names and values come from the dataset and can be wider than the compact stage.
@@ -341,7 +344,7 @@ fn progress(
         Phase::Explore if candidates.is_empty() => rune::col()
             .gap(8.0)
             .w_full()
-            .child(line(&snapshot.context.selection_reason, kit).wrap_anywhere())
+            .child(line(counts::reason(&snapshot.context.selection_reason), kit).wrap_anywhere())
             .child(schema(snapshot, visual_width, kit)),
         Phase::Explore | Phase::Verify | Phase::Publish => finding_step(
             snapshot,
@@ -727,9 +730,9 @@ fn stage_receipts(snapshot: &AnalysisExploration, phase: Phase, kit: &Kit) -> El
                     .child(
                         quiet(
                             format!(
-                                "{} · {} rows read",
+                                "{} · {} read",
                                 receipt.stage.label(),
-                                receipt.rows_read
+                                count_label(receipt.rows_read, "row")
                             ),
                             kit,
                         )
@@ -758,10 +761,10 @@ fn schema(snapshot: &AnalysisExploration, width: f32, kit: &Kit) -> El {
         edges.push(GraphEdge::new(root.clone(), id, GraphEdgeKind::Recorded));
     }
     let notes = format!(
-        "{} rows profiled · {} of {} profiled fields shown",
-        source.rows_profiled,
+        "{} profiled · {} of {} shown",
+        count_label(source.rows_profiled, "row"),
         preview_fields.len(),
-        source.observed_fields.len()
+        count_label(source.observed_fields.len() as u64, "profiled field")
     );
     let fields = preview_fields
         .iter()
@@ -813,9 +816,9 @@ fn ingest(snapshot: &AnalysisExploration, kit: &Kit) -> El {
         .child(
             quiet(
                 format!(
-                    "{} rows profiled · {} fields observed",
-                    snapshot.context.rows_profiled,
-                    snapshot.context.observed_fields.len()
+                    "{} profiled · {} observed",
+                    count_label(snapshot.context.rows_profiled, "row"),
+                    count_label(snapshot.context.observed_fields.len() as u64, "field")
                 ),
                 kit,
             )
@@ -883,8 +886,17 @@ fn step_links(
             .as_ref()
             .and_then(paired_group)
             .map_or_else(|| finding.title.clone(), |group| format!("By {group}"));
+        // The narrow rail otherwise clips every "Distribution of …" before the field name.
+        let label = if sidebar && finding.stage == Stage::Extract {
+            title
+                .strip_prefix("Distribution of ")
+                .filter(|field| !field.trim().is_empty())
+                .unwrap_or(&title)
+        } else {
+            &title
+        };
         list = list.child(
-            ActionButton::new(title)
+            ActionButton::new(label)
                 .key(finding_key(step))
                 .icon(&icons::OBSERVE)
                 .truncate_label()
@@ -895,6 +907,7 @@ fn step_links(
                 })
                 .on_press_tx(select_step(phase, step, sidebar))
                 .build(kit, preferences, None)
+                .label(title)
                 .checked(step == selected)
                 .w_full()
                 .help(finding.title.clone()),
@@ -1077,9 +1090,9 @@ fn finding_step(
         .child(
             line(
                 if phase == Phase::Verify {
-                    &finding.title
+                    finding.title.clone()
                 } else {
-                    &finding.detail
+                    counts::detail(finding, run.lens)
                 },
                 kit,
             )
@@ -1093,9 +1106,9 @@ fn finding_step(
         let coverage = receipt
             .filter(|entry| entry.status != StageStatus::Pending)
             .map(|entry| {
-                entry.rows_total.map_or_else(
-                    || format!("{} rows examined", entry.rows_read),
-                    |total| format!("{} of {total} rows examined", entry.rows_read),
+                format!(
+                    "{} examined",
+                    count_with_total(entry.rows_read, entry.rows_total, "row")
                 )
             })
             .unwrap_or_else(|| "Awaiting verification receipt".to_owned());
@@ -1492,11 +1505,17 @@ fn source_inspector(snapshot: &AnalysisExploration, preferences: ViewPreferences
             .child(section_name("Source", kit))
             .child(heading(&snapshot.context.source_title, kit))
             .child(quiet(
-                format!("{} rows profiled", snapshot.context.rows_profiled),
+                format!(
+                    "{} profiled",
+                    count_label(snapshot.context.rows_profiled, "row")
+                ),
                 kit,
             ))
             .child(quiet(
-                format!("{} fields observed", snapshot.context.observed_fields.len()),
+                format!(
+                    "{} observed",
+                    count_label(snapshot.context.observed_fields.len() as u64, "field")
+                ),
                 kit,
             ))
             .child(quiet(format!("Revision {}", snapshot.run.scope.revision), kit).wrap_anywhere()),
@@ -1684,7 +1703,7 @@ fn details(exploration: &Exploration, snapshot: &AnalysisExploration, kit: &Kit)
         view = view
             .child(quiet(format!("Policy {}", context.policy_version), kit).wrap_anywhere())
             .children((!context.selection_reason.trim().is_empty()).then(|| {
-                line(&context.selection_reason, kit)
+                line(counts::reason(&context.selection_reason), kit)
                     .key("analysis-exploration-selection-reason")
                     .wrap_anywhere()
             }))

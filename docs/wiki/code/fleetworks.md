@@ -14,7 +14,7 @@ Venture, the six Fleetworks terminal clients and the legacy `argos` executable a
 
 **Health** groups the current status check cards into pages. Use the chevrons or page dots to reach more checks. The Datastore card shows the selected Embedded folder's measured size. Actor catalog shows the total record count, and Actor search shows the records indexed in the serving generation.
 
-**Apps** appears directly below **Health** on authorized Embedded workstations. Start or resume [BBK](bbk.md) here. **Active work** and **Activity** follow side by side on wide displays and stack on narrow ones.
+**Apps** appears directly below **Health** on authorized Embedded workstations. Start or resume [BBK](bbk.md) here. **Active work** and **Activity** follow side by side in wide windows and stack in narrow ones. Scroll inside either panel to see more entries. Scroll the Status page to move between panels.
 
 **Active work** previews up to six authorized jobs through its own workstation-scoped query, grouped by recovery, progress, and waiting. It keeps the Jobs page's filters and selection independent. Use **View jobs** for the full Jobs page or open a preview row for its details. **Run monitor** in a private job shows recorded timing, reported stage states, and a link to the operational logs.
 

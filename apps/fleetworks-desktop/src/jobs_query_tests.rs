@@ -582,6 +582,57 @@ fn workstation_active_preview_caps_rows_and_opens_the_selected_job() {
 }
 
 #[test]
+fn compact_active_work_scrolls_all_six_jobs_under_the_fixed_header() {
+    const JOBS: &str = "workstation-active-work-view-jobs";
+    let mut state = crate::tests::registered_fixture();
+    assert!(state.seed_bbk_fixture("workstation"));
+    let rows = (1..=6)
+        .flat_map(|number| page(&binding("a"), number, None).rows)
+        .collect();
+    state.fixture_workstation_active_jobs(rows);
+    let mut runtime = Runtime::new(state, crate::app::view, (640.0, 480.0), Env::new(true, 1.0));
+    runtime.set_full_keyboard_access(false);
+    runtime.set_system_reduced_motion(true);
+    runtime.frame(0.0);
+    runtime.update(|_, tx| {
+        tx.focus(JOBS, true);
+        tx.scroll_into_view(JOBS);
+    });
+    runtime.frame(0.1);
+    let mut header = None;
+    for (number, shift) in (1..=6)
+        .map(|n| (n, false))
+        .chain((1..6).rev().map(|n| (n, true)))
+    {
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Tab,
+            mods: rune::Mods {
+                shift,
+                ..Default::default()
+            },
+        });
+        runtime.frame(0.1);
+        let elements = runtime.elements();
+        let element = |key: &str| {
+            elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        for key in ["workstation-active-work", "workstation-activity"] {
+            assert_eq!(element(key).rect[3], 144.0, "{key}");
+        }
+        let view_jobs = element(JOBS);
+        assert_eq!(view_jobs.visible, view_jobs.rect);
+        assert_eq!(view_jobs.rect, *header.get_or_insert(view_jobs.rect));
+        let row = element(&format!("workstation-active-job-fixture-job-{number}"));
+        assert!(row.focused, "expected job {number} to have focus");
+        assert_eq!(row.visible, row.rect, "job {number} is clipped");
+        assert!(row.rect[1] >= view_jobs.rect[1] + view_jobs.rect[3]);
+    }
+}
+
+#[test]
 fn workstation_active_preview_distinguishes_empty_partial_and_unavailable() {
     use crate::app;
     use crate::app::Page;

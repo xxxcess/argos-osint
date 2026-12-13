@@ -92,11 +92,21 @@ Use the writing scene at a wide size to exercise the 400-point chat popout.
 `inbox-qa-stopped-restored` cover appearance preferences and an unknown restored
 phase. Check that Health spans the content with a small gap above it. In
 `bbk-workstation-apps` and `bbk-apps-starting`, inspect Apps directly below
-Health and check that only ready apps offer launch controls. Active work and
-Activity follow side by side when both panels fit and stack at compact widths.
+Health and check that only ready apps offer launch controls.
+
+Measure **Active work** and **Activity** in the Rune tree, including each
+panel's header. Each should occupy 30% of the full window height. At 1280×800
+the panels sit side by side at 240 points each. At 640×480 they stack in that
+order at 144 points each. Expand and collapse Health and verify both heights
+stay the same. Scroll each list independently. Check that **View jobs** remains
+reachable by pointer and keyboard while the preview scrolls. Scroll the outer
+Status page to the bottom and check that the fixed **Workstation** and
+**Connect** controls leave the last row and its focus indicator clear.
+
 Activity shows local AM/PM time above a short elapsed label.
 Verify the initial five Activity records, paging at the bottom of the feed,
-and search across records that have yet to appear.
+and search across records that have yet to appear. At compact widths, check
+that retained events remain readable when a refresh fails and **Retry** appears.
 Check the selected Embedded datastore folder size, the actor catalog total,
 and the indexed record count on the Health cards when those samples are available.
 Exercise the Health chevrons and page dots and check the fixed bottom controls.

@@ -37,6 +37,7 @@ use crate::theme::StatusTone;
 use crate::ui_components::ActionButton;
 use crate::State;
 
+const PANEL: &str = "workstation-activity";
 const FEED_SCROLL: &str = "workstation-activity-scroll";
 const SHOW_OLDER: &str = "workstation-activity-show-older";
 const LIVE_TOLERANCE: f32 = 1.0;
@@ -682,6 +683,9 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
                     true
                 })
         }));
+    let title = title.children(
+        next_sequence.map(|sequence| older_button(sequence, visible_limit, preferences, kit)),
+    );
     let list = if visible.is_empty() {
         let message = if !current || activity.events.is_empty() {
             "No activity observed yet."
@@ -702,6 +706,60 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
         }
         rows
     };
+    let (health_failed, jobs_failed) = (
+        state.connected()
+            && state.permission(Permission::ReadBackend)
+            && (state.readiness_error.is_some() || matches!(state.readiness, Load::Failed(_))),
+        can_read_jobs(state) && state.workstation_status.refresh_failed(),
+    );
+    // Keep a full event reachable even when a short panel also needs a Retry control.
+    let list = rune::col()
+        .w_full()
+        .gap(6.0)
+        .children((health_failed || jobs_failed).then(|| {
+            let label = if current && !activity.events.is_empty() {
+                "Update failed · Showing retained activity"
+            } else {
+                "Some activity could not be checked"
+            };
+            let retry = move |state: &mut State| {
+                if health_failed && !state.readiness_pending() {
+                    state.refresh_readiness();
+                }
+                if jobs_failed {
+                    state.retry_workstation_active_jobs();
+                }
+            };
+            rune::row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    rune::text(label)
+                        .role("status")
+                        .font(kit.ty.small)
+                        .color(StatusTone::Warn.fg())
+                        .grow(1.0)
+                        .wrap(),
+                )
+                .child(
+                    ActionButton::new("Retry")
+                        .key("workstation-activity-retry")
+                        .finish(material::MetalFinish::ObsidianPill)
+                        .on_press(retry)
+                        .build(kit, preferences, None)
+                        .on_key(move |state: &mut State, event, tx| {
+                            if !is_activation(event) {
+                                return false;
+                            }
+                            if !tx.key_repeat() {
+                                retry(state);
+                            }
+                            true
+                        }),
+                )
+        }))
+        .child(list);
     let scroll_position = Rc::clone(&activity.scroll);
     let scroll = rune::col()
         .key(FEED_SCROLL)
@@ -750,71 +808,17 @@ pub(crate) fn section(state: &State, preferences: ViewPreferences, kit: &Kit) ->
     } else {
         scroll
     };
-    let (health_failed, jobs_failed) = (
-        state.connected()
-            && state.permission(Permission::ReadBackend)
-            && (state.readiness_error.is_some() || matches!(state.readiness, Load::Failed(_))),
-        can_read_jobs(state) && state.workstation_status.refresh_failed(),
-    );
     material::glass_panel(
         rune::col()
-            .key("workstation-activity")
+            .key(PANEL)
             .w_full()
-            .h_full()
             .min_h(0.0)
             .radius(12.0)
             .padding(10.0)
             .gap(6.0)
             .child(title)
             .child(toolbar(activity, preferences, kit))
-            .children((health_failed || jobs_failed).then(|| {
-                let label = if current && !activity.events.is_empty() {
-                    "Update failed · Showing retained activity"
-                } else {
-                    "Some activity could not be checked"
-                };
-                let retry = move |state: &mut State| {
-                    if health_failed && !state.readiness_pending() {
-                        state.refresh_readiness();
-                    }
-                    if jobs_failed {
-                        state.retry_workstation_active_jobs();
-                    }
-                };
-                rune::row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.0)
-                    .child(
-                        rune::text(label)
-                            .role("status")
-                            .font(kit.ty.small)
-                            .color(StatusTone::Warn.fg())
-                            .grow(1.0)
-                            .wrap(),
-                    )
-                    .child(
-                        ActionButton::new("Retry")
-                            .key("workstation-activity-retry")
-                            .finish(material::MetalFinish::ObsidianPill)
-                            .on_press(retry)
-                            .build(kit, preferences, None)
-                            .on_key(move |state: &mut State, event, tx| {
-                                if !is_activation(event) {
-                                    return false;
-                                }
-                                if !tx.key_repeat() {
-                                    retry(state);
-                                }
-                                true
-                            }),
-                    )
-            }))
-            .child(scroll)
-            .children(
-                next_sequence
-                    .map(|sequence| older_button(sequence, visible_limit, preferences, kit)),
-            ),
+            .child(scroll),
         preferences,
     )
 }
@@ -828,26 +832,25 @@ fn older_button(
     let show = move |state: &mut State, tx: &mut Tx| {
         if state.workstation_activity.show_older(visible_limit) {
             let row = format!("workstation-activity-event-{sequence}-toggle");
+            tx.scroll_into_view(PANEL);
             tx.scroll_into_view_in(FEED_SCROLL, row.clone());
             tx.focus(row, tx.focus_visible());
         }
     };
-    rune::row().w_full().justify_end().child(
-        ActionButton::new("Show older events")
-            .key(SHOW_OLDER)
-            .finish(material::MetalFinish::ObsidianPill)
-            .on_press_tx(show)
-            .build(kit, preferences, None)
-            .on_key(move |state: &mut State, event, tx| {
-                if !is_activation(event) {
-                    return false;
-                }
-                if !tx.key_repeat() {
-                    show(state, tx);
-                }
-                true
-            }),
-    )
+    ActionButton::new("Show older events")
+        .key(SHOW_OLDER)
+        .finish(material::MetalFinish::ObsidianPill)
+        .on_press_tx(show)
+        .build(kit, preferences, None)
+        .on_key(move |state: &mut State, event, tx| {
+            if !is_activation(event) {
+                return false;
+            }
+            if !tx.key_repeat() {
+                show(state, tx);
+            }
+            true
+        })
 }
 
 fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) -> El {
@@ -907,6 +910,7 @@ fn toolbar(activity: &ActivityState, preferences: ViewPreferences, kit: &Kit) ->
     }
     let search = TextInput::new(&activity.query)
         .placeholder("Search activity")
+        .on_key(crate::workstation_status::reveal_work_on_tab)
         .height(28.0)
         .on_edit(|state: &mut State| &mut state.workstation_activity.query)
         .on_change(|state: &mut State, tx| {

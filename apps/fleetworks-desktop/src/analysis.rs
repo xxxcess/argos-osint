@@ -2040,14 +2040,40 @@ mod tests {
         assert_eq!(runtime.state.analysis.last_request, pending);
     }
 
+    fn assert_visible_focus(runtime: &rune::Runtime<State>, key: &str) {
+        assert!(
+            runtime.elements().iter().any(|element| {
+                element.key.as_deref() == Some(key) && element.focused && element.visible[3] > 0.0
+            }),
+            "expected focus on visible {key}"
+        );
+    }
+
+    #[test]
+    fn compact_studio_finding_choices_return_focus_to_the_collapsed_list() {
+        let mut runtime = runtime("studio-explore", (640.0, 480.0));
+        for choice in [
+            "analysis-studio-finding-1",
+            "analysis-studio-prev-step",
+            "analysis-studio-next-step",
+        ] {
+            press(&mut runtime, "analysis-studio-findings");
+            press(&mut runtime, choice);
+            assert!(runtime.find("analysis-studio-finding-1").is_none());
+            assert_visible_focus(&runtime, "analysis-studio-findings");
+        }
+    }
+
     #[test]
     fn studio_filters_a_saved_group_and_clears_selection_when_regrouping() {
         let mut runtime = runtime("studio-explore", (1280.0, 800.0));
         press(&mut runtime, "analysis-studio-filter");
         press(&mut runtime, "analysis-studio-filter-1");
+        assert_visible_focus(&runtime, "analysis-studio-filter");
         assert!(runtime.find("analysis-visual-0-0").is_none());
         assert!(runtime.find("analysis-visual-0-1").is_some());
         press(&mut runtime, "analysis-studio-group-1");
+        assert_visible_focus(&runtime, "analysis-studio-finding-1");
         let exploration = runtime.state.analysis.exploration.as_ref().unwrap();
         assert_eq!(exploration.review_step, 1);
         assert_eq!(exploration.studio.filter, None);
@@ -2231,14 +2257,7 @@ mod tests {
             });
             runtime.frame(1.0);
             assert!(runtime.find("analysis-product-dialog").is_none());
-            assert!(
-                runtime.elements().iter().any(|element| {
-                    element.key.as_deref() == Some(opener)
-                        && element.focused
-                        && element.visible[3] > 0.0
-                }),
-                "expected focus on the visible {opener} in {scene}"
-            );
+            assert_visible_focus(&runtime, opener);
         }
     }
 

@@ -14,6 +14,7 @@ use fleetworks_contracts::analysis::Stage;
 use fleetworks_contracts::analysis::StageStatus;
 use rune::Cx;
 use rune::El;
+use rune::Tx;
 use rune_kit::Kit;
 
 use crate::accessibility::ViewPreferences;
@@ -40,6 +41,8 @@ use super::visuals;
 
 // Group names and values come from the dataset and can be wider than the compact stage.
 const FIELD_ACTION_MAX_WIDTH: f32 = 208.0;
+const FINDINGS_KEY: &str = "analysis-studio-findings";
+const FILTER_KEY: &str = "analysis-studio-filter";
 
 pub(super) fn entry(preferences: ViewPreferences, kit: &Kit) -> El {
     super::panel(
@@ -839,10 +842,32 @@ fn title_label(label: impl Into<String>, kit: &Kit) -> El {
         .wrap_anywhere()
 }
 
+fn focus_control(tx: &mut Tx, key: &str) {
+    tx.focus(key, tx.focus_visible());
+    tx.scroll_into_view(key);
+}
+
+fn finding_key(step: usize) -> String {
+    format!("analysis-studio-finding-{step}")
+}
+
+fn select_step(phase: Phase, step: usize, sidebar: bool) -> impl Fn(&mut State, &mut Tx) {
+    move |state, tx| {
+        state.select_studio_finding(phase, step);
+        // The compact list closes on selection, while the rail stays visible.
+        if sidebar {
+            focus_control(tx, &finding_key(step));
+        } else {
+            focus_control(tx, FINDINGS_KEY);
+        }
+    }
+}
+
 fn step_links(
     phase: Phase,
     findings: &[(usize, &Finding)],
     selected: usize,
+    sidebar: bool,
     preferences: ViewPreferences,
     kit: &Kit,
 ) -> El {
@@ -860,7 +885,7 @@ fn step_links(
             .map_or_else(|| finding.title.clone(), |group| format!("By {group}"));
         list = list.child(
             ActionButton::new(title)
-                .key(format!("analysis-studio-finding-{step}"))
+                .key(finding_key(step))
                 .icon(&icons::OBSERVE)
                 .truncate_label()
                 .finish(if step == selected {
@@ -868,7 +893,7 @@ fn step_links(
                 } else {
                     MetalFinish::ObsidianPill
                 })
-                .on_press(move |state: &mut State| state.select_studio_finding(phase, step))
+                .on_press_tx(select_step(phase, step, sidebar))
                 .build(kit, preferences, None)
                 .checked(step == selected)
                 .w_full()
@@ -883,18 +908,14 @@ fn step_links(
                 ActionButton::new("Previous")
                     .key("analysis-studio-prev-step")
                     .disabled(selected == 0)
-                    .on_press(move |state: &mut State| {
-                        state.select_studio_finding(phase, selected.saturating_sub(1))
-                    })
+                    .on_press_tx(select_step(phase, selected.saturating_sub(1), sidebar))
                     .build(kit, preferences, None),
             )
             .child(
                 ActionButton::new("Next")
                     .key("analysis-studio-next-step")
                     .disabled(selected + 1 >= findings.len())
-                    .on_press(move |state: &mut State| {
-                        state.select_studio_finding(phase, selected + 1)
-                    })
+                    .on_press_tx(select_step(phase, selected + 1, sidebar))
                     .build(kit, preferences, None),
             )
     }))
@@ -926,7 +947,14 @@ fn step_rail(
                 ),
                 kit,
             ))
-            .child(step_links(phase, findings, selected, preferences, kit));
+            .child(step_links(
+                phase,
+                findings,
+                selected,
+                true,
+                preferences,
+                kit,
+            ));
     }
     rail = rail
         .child(section_name("Dataset", kit))
@@ -1018,7 +1046,7 @@ fn finding_step(
     if !sidebar && candidates.len() > 1 {
         topline = topline.child(
             ActionButton::new(format!("{} / {}", step + 1, candidates.len()))
-                .key("analysis-studio-findings")
+                .key(FINDINGS_KEY)
                 .icon(&icons::CHEVRON_DOWN)
                 .on_press(|state: &mut State| {
                     if let Some(exploration) = &mut state.analysis.exploration {
@@ -1032,7 +1060,7 @@ fn finding_step(
     }
     content = content.child(topline);
     if view.show_findings && !sidebar {
-        content = content.child(step_links(phase, candidates, step, preferences, kit));
+        content = content.child(step_links(phase, candidates, step, false, preferences, kit));
     }
     content = content
         .child(
@@ -1102,6 +1130,7 @@ fn finding_step(
             finding,
             width,
             docked_inspector,
+            sidebar,
             view,
             preferences,
             kit,
@@ -1152,6 +1181,7 @@ fn finding_visual(
     finding: &Finding,
     width: f32,
     docked_inspector: bool,
+    sidebar: bool,
     view: &StudioView,
     preferences: ViewPreferences,
     kit: &Kit,
@@ -1192,9 +1222,7 @@ fn finding_visual(
                             ActionButton::new(&label)
                                 .key(format!("analysis-studio-group-{position}"))
                                 .truncate_label()
-                                .on_press(move |state: &mut State| {
-                                    state.select_studio_finding(phase, position)
-                                })
+                                .on_press_tx(select_step(phase, position, sidebar))
                                 .build(kit, preferences, None)
                                 .max_w(FIELD_ACTION_MAX_WIDTH)
                                 .help(label),
@@ -1218,7 +1246,7 @@ fn finding_visual(
                     });
                 controls = controls.child(
                     ActionButton::new(&label)
-                        .key("analysis-studio-filter")
+                        .key(FILTER_KEY)
                         .icon(&icons::CHEVRON_DOWN)
                         .truncate_label()
                         .on_press(|state: &mut State| {
@@ -1281,11 +1309,12 @@ fn finding_visual(
                             choice.map_or("all".into(), |index| index.to_string())
                         ))
                         .truncate_label()
-                        .on_press(move |state: &mut State| {
+                        .on_press_tx(move |state: &mut State, tx| {
                             if let Some(exploration) = &mut state.analysis.exploration {
                                 exploration.studio.filter = choice;
                                 exploration.studio.selected_mark = choice;
                                 exploration.studio.show_filters = false;
+                                focus_control(tx, FILTER_KEY);
                             }
                         })
                         .build(kit, preferences, None)

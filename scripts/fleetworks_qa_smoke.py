@@ -288,6 +288,11 @@ def is_subject_clarification(turn):
             })
 
 
+def host_utilization_text(label, value):
+    whole, tenths = divmod(value, 10)
+    return f"The {label} is {whole}.{tenths}%."
+
+
 def host_pressure_texts(label, value):
     pressure = {"critical"} if value >= 950 else {"elevated"} if value >= 850 else {"normal"}
     # The pressure band uses the raw reading, which can round up to a displayed boundary.
@@ -459,12 +464,11 @@ def cited_metric(turn, source_id, label, *, previous=None):
     require(type(value) is int and 0 <= value <= 1000
             and measurement == {"subject": subject, "unit": "percent_tenths", "value": value},
             f"{source_id} evidence does not contain a valid utilization measurement")
-    whole, tenths = divmod(value, 10)
     if turn.get("thread") == GENERAL_THREAD:
         require(finding["label"] == subject and matches_host_pressure(finding),
                 f"{source_id} answer differs from its frozen pressure measurement")
     else:
-        require(finding["label"] == subject and finding["text"] == f"The {subject} is {whole}.{tenths}%.",
+        require(finding["label"] == subject and finding["text"] == host_utilization_text(subject, value),
                 f"{source_id} answer differs from its frozen measurement")
     if previous:
         prior = turn["findings"][1]

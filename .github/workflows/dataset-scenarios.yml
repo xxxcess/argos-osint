@@ -1,0 +1,51 @@
+name: Dataset scenario qualification
+on:
+  pull_request:
+    paths:
+      - 'tools/dataset-scenarios/**'
+      - 'tools/dataset-evaluation/**'
+      - '.github/workflows/dataset-scenarios.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dataset-scenarios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  corpus:
+    name: Synthetic corpus and real evaluation integrity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          lfs: false
+      - name: Check partitioning, answers and offline snapshot integrity
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          python3 -m unittest discover -s tools/dataset-scenarios
+          python3 -m unittest discover -s tools/dataset-evaluation
+          python3 tools/dataset-evaluation/evaluate.py
+      - name: Generate all 100000 CSV streams and verify distinct schemas
+        run: |
+          set -euo pipefail
+          python3 tools/dataset-scenarios/generate.py corpus --workers 4 --out "$RUNNER_TEMP/scenarios"
+          jq -e '
+            .scenarios == 100000 and .unique_type_multisets == 100000 and
+            .splits == {"train":80000,"calibration":10000,"test":10000} and
+            (.families | length == 20 and all(.[]; . == 5000)) and
+            (.domains | length == 10 and all(.[]; . == 10000))
+          ' "$RUNNER_TEMP/scenarios/summary.json"
+      - name: Publish synthetic answer keys and reproduction hashes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Fleetworks-synthetic-keys-${{ env.SOURCE }}
+          path: ${{ runner.temp }}/scenarios/
+          if-no-files-found: error
+          retention-days: 14

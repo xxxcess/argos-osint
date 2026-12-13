@@ -112,3 +112,9 @@ FLEETWORKS_ANALYSIS_BENCH_BYTES=33554432 \
   --lib storage::analysis::tests::csv_import_resource_measurement \
   -- --exact --ignored --nocapture
 ```
+
+## Offline datasets for training and evaluation
+
+Use the [synthetic generator](../../../tools/dataset-scenarios/README.md) for reproducible
+CSV cases with separate expected facts. Keep the [public evaluation snapshots](../../../tools/dataset-evaluation/README.md)
+reserved for frozen candidates. The generator and grader run independently of Embedded.

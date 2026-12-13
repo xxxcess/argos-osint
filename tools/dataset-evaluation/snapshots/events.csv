@@ -1,0 +1,169 @@
+event_id,time_utc,longitude,latitude,depth_km,mag,magType,place,type,status,felt,tsunami
+us1000chvf,2018-02-06T23:43:51.840Z,121.6773,23.9887,10,4.7,mb,"7km E of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chuk,2018-02-06T23:11:43.100Z,121.7221,24.0424,10,4.7,mb,"13km ENE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chs5,2018-02-06T21:54:00.730Z,72.5446,38.1608,107.81,5,mb,"98km ESE of Vanj, Tajikistan",earthquake,reviewed,1,0
+us1000chs0,2018-02-06T21:48:41.620Z,70.4201,36.6781,263.48,4.2,mb,"42km WSW of Jarm, Afghanistan",earthquake,reviewed,,0
+us1000chrt,2018-02-06T21:39:20.350Z,-84.6085,9.4429,3.3,4.4,mb,"19km S of Jaco, Costa Rica",earthquake,reviewed,14,0
+us1000chq1,2018-02-06T20:56:22.750Z,121.7366,24.054,9.91,4.9,mb,"15km ENE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chmk,2018-02-06T19:47:11.640Z,-70.3349,-32.4714,103.31,4.5,mb,"47km NNE of Los Andes, Chile",earthquake,reviewed,4,0
+us1000chmg,2018-02-06T19:36:35.710Z,121.7751,23.9506,7.95,4.8,mb,"17km E of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chn8,2018-02-06T19:34:33.950Z,72.1924,37.7994,139.92,4,mb,"63km ENE of Shughnon, Tajikistan",earthquake,reviewed,,0
+us1000chln,2018-02-06T19:15:28.390Z,121.7566,23.942,8.62,5.4,mww,"15km ESE of Hualian, Taiwan",earthquake,reviewed,6,0
+us1000chl5,2018-02-06T18:37:59.190Z,169.4658,-18.9718,246.28,5.6,mww,"67km NNE of Isangel, Vanuatu",earthquake,reviewed,,0
+us1000chjm,2018-02-06T18:07:39.270Z,121.759,24.0413,11.09,5.3,mb,"17km ENE of Hualian, Taiwan",earthquake,reviewed,4,0
+us1000chj0,2018-02-06T18:00:13.560Z,121.756,24.0521,6.78,5.2,mww,"17km ENE of Hualian, Taiwan",earthquake,reviewed,2,0
+us1000chhq,2018-02-06T16:17:57.980Z,121.654,23.9342,10,5.1,mb,"6km SE of Hualian, Taiwan",earthquake,reviewed,4,0
+us1000chhc,2018-02-06T15:50:42.400Z,121.653,24.1737,10.64,6.4,mww,"22km NNE of Hualian, Taiwan",earthquake,reviewed,261,0
+us1000chrs,2018-02-06T13:57:09.280Z,140.8677,36.7501,50.92,4.2,mb,"11km ESE of Kitaibaraki, Japan",earthquake,reviewed,2,0
+us1000chev,2018-02-06T09:41:17.620Z,167.4158,-14.2192,185.21,4.7,mb,"39km SSW of Sola, Vanuatu",earthquake,reviewed,,0
+us1000che8,2018-02-06T08:36:49.330Z,121.7601,24.0383,8.92,4.6,mb,"17km ENE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chde,2018-02-06T07:33:45.030Z,-98.1265,35.4264,4.38,2.7,mb_lg,"17km WNW of Union City, Oklahoma",earthquake,reviewed,8,0
+us1000chda,2018-02-06T07:16:48.280Z,126.2786,0.6058,40.52,4.4,mb,"122km W of Kota Ternate, Indonesia",earthquake,reviewed,,0
+us1000cheh,2018-02-06T07:09:50.360Z,-176.9015,50.1326,23.12,3,ml,"195km S of Adak, Alaska",earthquake,reviewed,,0
+us1000chc4,2018-02-06T05:09:15.240Z,121.7157,24.1594,8.09,4.8,mwr,"23km NNE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000chbz,2018-02-06T04:59:14.720Z,120.8237,18.1555,43.55,4.8,mb,"6km SW of Carasi, Philippines",earthquake,reviewed,1,0
+us1000chbp,2018-02-06T04:48:47.340Z,-74.0065,-35.2607,10,5,mb,"144km W of Constitucion, Chile",earthquake,reviewed,4,0
+us1000chbc,2018-02-06T04:13:41.920Z,-71.7207,-34.7746,44.75,4.2,mwr,"36km WSW of Santa Cruz, Chile",earthquake,reviewed,9,0
+us1000cgsk,2018-02-05T23:49:42.060Z,57.27,30.6943,10,4.4,mb,"49km NNE of Kerman, Iran",earthquake,reviewed,,0
+us1000cgkn,2018-02-05T22:54:24.480Z,-26.1669,-58.9233,153.93,4.6,mb,"23km ENE of Bristol Island, South Sandwich Islands",earthquake,reviewed,,0
+us1000cgck,2018-02-05T22:30:59.310Z,-74.7236,-15.9412,10,4.7,mb,"57km SSW of Acari, Peru",earthquake,reviewed,,0
+us1000cgd6,2018-02-05T22:15:22.700Z,-179.6445,-16.1718,470.24,4.2,mb,"107km ENE of Lambasa, Fiji",earthquake,reviewed,1,0
+us1000cgaq,2018-02-05T21:26:21.020Z,-148.903,56.4981,19.94,3.6,ml,"256km ESE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cgai,2018-02-05T21:20:47.920Z,-97.9029,36.0235,4.71,2.3,mb_lg,"9km S of Hennessey, Oklahoma",earthquake,reviewed,,0
+us1000cga3,2018-02-05T20:56:22.220Z,140.1973,26.9956,465.11,5.3,mww,"200km W of Chichi-shima, Japan",earthquake,reviewed,,0
+us1000cg8d,2018-02-05T19:28:47.470Z,-89.0515,13.0373,63.59,4.3,mb,"50km S of El Rosario, El Salvador",earthquake,reviewed,,0
+us1000cg7v,2018-02-05T19:27:05.140Z,-78.1346,-12.8818,10,4.7,mb,"139km SW of Callao, Peru",earthquake,reviewed,,0
+us1000cgav,2018-02-05T17:16:11.820Z,-149.2868,55.8559,8.49,3.3,ml,"287km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cg3x,2018-02-05T16:55:34.800Z,96.214,18.2524,10,4.6,mb,"34km SW of Pyu, Burma",earthquake,reviewed,2,0
+us1000cg3v,2018-02-05T16:37:48.010Z,26.6846,-8.446,10,4.9,mb,"124km NE of Bukama, Democratic Republic of the Congo",earthquake,reviewed,,0
+us1000cg3l,2018-02-05T16:07:09.310Z,-175.4224,-19.3174,146.55,4.6,mb,"124km WNW of Pangai, Tonga",earthquake,reviewed,,0
+us1000cg32,2018-02-05T15:58:41.120Z,121.7634,24.1032,7.33,4.9,mb,"21km NE of Hualian, Taiwan",earthquake,reviewed,7,0
+us1000cg2m,2018-02-05T15:00:32.280Z,-178.7627,-20.7575,573.76,4.5,mb,"13km SSW of Ndoi Island, Fiji",earthquake,reviewed,,0
+us1000cg1m,2018-02-05T13:13:44.690Z,88.8632,50.0039,18.59,4.4,mb,"14km E of Kosh-Agach, Russia",earthquake,reviewed,,0
+us1000cg0j,2018-02-05T11:47:33.560Z,-97.9135,36.03,6.24,2.5,mb_lg,"8km S of Hennessey, Oklahoma",earthquake,reviewed,3,0
+us1000cfzn,2018-02-05T10:10:08.620Z,-89.1634,13.1817,58.82,4.4,mb,"37km SSW of El Rosario, El Salvador",earthquake,reviewed,4,0
+us1000cfz5,2018-02-05T09:29:49.470Z,-35.4132,53.6741,10,5,mb,Reykjanes Ridge,earthquake,reviewed,,0
+us1000cfz6,2018-02-05T09:25:20.040Z,178.8275,-35.5315,8.78,5.2,mb,Off the east coast of the North Island of New Zealand,earthquake,reviewed,,0
+us1000cg26,2018-02-05T08:25:39.400Z,-97.9032,36.0355,6.871,3.2,mwr,"8km S of Hennessey, Oklahoma",earthquake,reviewed,1,0
+us1000cfxn,2018-02-05T08:20:51.480Z,-97.9111,36.0279,5,3.7,mwr,"9km S of Hennessey, Oklahoma",earthquake,reviewed,25,0
+us1000cfw5,2018-02-05T06:09:00.560Z,-92.646,14.4098,64.19,4.1,mb,"42km SW of Puerto Madero, Mexico",earthquake,reviewed,,0
+us1000cfvi,2018-02-05T02:39:00.070Z,-148.5749,56.4235,20.06,3.7,ml,"277km ESE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cfv0,2018-02-05T01:24:22.910Z,-102.2927,17.9716,35,4.1,mb,"6km WSW of La Orilla, Mexico",earthquake,reviewed,4,0
+us1000cfvu,2018-02-04T21:52:13.470Z,-69.3737,45.2457,5,1.6,ml,"9km N of Sangerville, Maine",earthquake,reviewed,,0
+us1000cft6,2018-02-04T21:47:29.550Z,-70.7435,-17.4117,52.95,4.7,mb,"24km W of Ilabaya, Peru",earthquake,reviewed,11,0
+us1000cfsg,2018-02-04T19:55:05.120Z,122.4742,-9.1216,142.29,5.2,mww,"42km SSE of Habibola, Indonesia",earthquake,reviewed,,0
+us1000cfqv,2018-02-04T18:15:23.930Z,177.572,-39.0812,10,4.5,mb,"18km ESE of Wairoa, New Zealand",earthquake,reviewed,1,0
+us1000cfqp,2018-02-04T18:06:55.150Z,-163.9068,53.1607,12.5,4,mb,"164km SE of Akutan, Alaska",earthquake,reviewed,,0
+us1000cfss,2018-02-04T16:54:22.190Z,121.841,24.1665,7.05,4.5,mb,"31km NE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000cfps,2018-02-04T16:19:15.200Z,-97.9502,37.3441,15.4,2.4,mb_lg,"9km NE of Harper, Kansas",earthquake,reviewed,1,0
+us1000cfpc,2018-02-04T15:33:46.850Z,121.7864,24.1836,12.54,4.7,mb,"29km NE of Hualian, Taiwan",earthquake,reviewed,1,0
+us1000cfp3,2018-02-04T15:11:18.290Z,-72.9837,6.7197,170.74,4.5,mb,"5km NE of Aratoca, Colombia",earthquake,reviewed,,0
+us1000cfnz,2018-02-04T15:06:21.300Z,-70.5259,-34.6404,131.73,4.5,mwr,"39km SE of Rengo, Chile",earthquake,reviewed,10,0
+us1000cfnw,2018-02-04T14:16:55.050Z,121.7267,24.0972,9.42,5.2,mb,"18km NE of Hualian, Taiwan",earthquake,reviewed,3,0
+us1000cfnf,2018-02-04T14:13:12.150Z,121.7624,24.1247,8.71,5.3,mww,"22km NE of Hualian, Taiwan",earthquake,reviewed,,0
+us1000cfns,2018-02-04T14:10:51.660Z,121.7537,24.137,9.63,4.9,mb,"23km NE of Hualian, Taiwan",earthquake,reviewed,2,0
+us1000cfn6,2018-02-04T13:56:42.150Z,121.6777,24.1595,11.97,6.1,mww,"21km NNE of Hualian, Taiwan",earthquake,reviewed,294,0
+us1000cfn2,2018-02-04T13:35:05.270Z,-7.9189,82.7981,10.02,4.4,mb,"191km NE of Nord, Greenland",earthquake,reviewed,,0
+us1000cfmz,2018-02-04T13:24:32.600Z,-6.4127,82.9954,10,5.2,mb,"220km NE of Nord, Greenland",earthquake,reviewed,,0
+us1000cfmx,2018-02-04T13:23:08.530Z,-6.7549,83.0422,10,5.2,mb,"219km NE of Nord, Greenland",earthquake,reviewed,,0
+us1000cfna,2018-02-04T13:15:04.190Z,26.3751,45.5492,152.35,3.5,mwr,"8km NNW of Gura Teghii, Romania",earthquake,reviewed,,0
+us1000cfmu,2018-02-04T13:12:52.130Z,121.7191,24.1692,11.77,5.3,mb,"24km NNE of Hualian, Taiwan",earthquake,reviewed,10,0
+us1000cfm4,2018-02-04T11:18:48.000Z,-71.4558,-26.9732,10,4.2,mb,"119km WNW of Copiapo, Chile",earthquake,reviewed,1,0
+us1000cflq,2018-02-04T09:39:36.870Z,-97.517,34.6823,5,3.1,mb_lg,"18km SSE of Lindsay, Oklahoma",earthquake,reviewed,7,0
+us1000cflk,2018-02-04T09:06:50.880Z,-13.6696,-29.5013,10,5,mb,Southern Mid-Atlantic Ridge,earthquake,reviewed,,0
+us1000cfu3,2018-02-04T08:42:02.470Z,96.5388,16.2174,10,4.1,mb,"60km S of Thongwa, Burma",earthquake,reviewed,4,0
+us1000cfl3,2018-02-04T08:23:47.620Z,178.2571,51.3199,32.41,4.3,mb,"72km SSW of Little Sitkin Island, Alaska",earthquake,reviewed,,0
+us1000cfjz,2018-02-04T05:17:34.950Z,-136.4927,59.7535,10,3.5,ml,"74km WNW of Skagway, Alaska",earthquake,reviewed,,0
+us1000cfju,2018-02-04T05:05:35.930Z,-98.1038,35.3763,6.56,2.4,mb_lg,"14km W of Union City, Oklahoma",earthquake,reviewed,,0
+us1000cfje,2018-02-04T03:16:12.650Z,-97.7361,36.469,5,2.6,mb_lg,"15km ENE of Enid, Oklahoma",earthquake,reviewed,6,0
+us1000cfiq,2018-02-04T01:32:22.780Z,144.7479,-4.7121,99.29,4.6,mb,"104km SE of Angoram, Papua New Guinea",earthquake,reviewed,,0
+us1000cfip,2018-02-04T01:18:09.380Z,-175.2378,51.6434,44.42,4.1,mb,"94km SW of Atka, Alaska",earthquake,reviewed,,0
+us1000cfid,2018-02-04T00:06:53.120Z,-149.3122,56.17,16.95,4,mb,"260km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cfi1,2018-02-03T23:49:03.160Z,-69.1974,-34.8831,169.03,4.5,mb,"73km NNE of Malargue, Argentina",earthquake,reviewed,,0
+us1000cfhz,2018-02-03T23:38:30.180Z,-148.594,56.2717,19.6,3.8,ml,"286km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cfhv,2018-02-03T23:23:52.510Z,99.6884,-1.3392,45.74,4.7,mb,"60km ENE of Muara Siberut, Indonesia",earthquake,reviewed,4,0
+us1000cfhr,2018-02-03T22:50:44.200Z,98.9888,1.099,106.01,4.2,mb,"42km SW of Padangsidempuan, Indonesia",earthquake,reviewed,,0
+us1000cffx,2018-02-03T19:30:56.700Z,121.7284,24.1489,9.35,4.8,mb,"22km NNE of Hualian, Taiwan",earthquake,reviewed,1,0
+us1000cff4,2018-02-03T18:28:58.520Z,126.6065,7.168,76.31,4.7,mb,"9km SE of Manay, Philippines",earthquake,reviewed,,0
+us1000cfey,2018-02-03T18:24:58.200Z,-98.0947,36.3594,16.25,2.4,mb_lg,"19km WSW of Enid, Oklahoma",earthquake,reviewed,,0
+us1000cfel,2018-02-03T17:53:38.910Z,-150.1174,55.9413,13.69,4.2,mb,"248km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cfe4,2018-02-03T17:26:32.460Z,-149.1538,56.2548,23.39,3.9,mb,"261km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cfcs,2018-02-03T15:49:23.290Z,-138.7482,59.2129,0,3.3,ml,"66km ESE of Yakutat, Alaska",earthquake,reviewed,,0
+us1000cfci,2018-02-03T15:29:11.050Z,99.525,20.5794,10,4.4,mb,"40km WNW of Mae Sai, Thailand",earthquake,reviewed,12,0
+us1000cfb0,2018-02-03T13:37:00.240Z,127.7248,-7.537,148.79,4.9,mb,"262km ENE of Dili, East Timor",earthquake,reviewed,,0
+us1000cfau,2018-02-03T13:06:03.780Z,-25.7488,-56.2764,10,5.2,mb,"101km ENE of Visokoi Island, South Georgia and the South Sandwich Islands",earthquake,reviewed,,0
+us1000cfak,2018-02-03T12:53:11.800Z,16.8644,43.3583,24.91,4.4,mb,"5km WSW of Donja Brela, Croatia",earthquake,reviewed,13,0
+us1000cf98,2018-02-03T09:13:36.940Z,-149.8148,55.971,19.12,4.2,mb,"256km SE of Kodiak, Alaska",earthquake,reviewed,1,0
+us1000cf8j,2018-02-03T08:02:10.670Z,-147.8505,56.4877,15.75,3.6,ml,Gulf of Alaska,earthquake,reviewed,,0
+us1000cf87,2018-02-03T07:19:23.180Z,-139.8331,61.182,1.06,3.1,ml,"134km WNW of Haines Junction, Canada",earthquake,reviewed,,0
+us1000cf82,2018-02-03T06:27:05.530Z,-7.3229,82.7623,10,4.2,mb,"195km NE of Nord, Greenland",earthquake,reviewed,,0
+us1000cf75,2018-02-03T04:44:41.420Z,119.5984,-6.3139,15.05,4.3,mb,"113km SSE of Galesong, Indonesia",earthquake,reviewed,,0
+us1000cf6z,2018-02-03T04:39:00.900Z,-149.7292,55.9404,6.96,3.7,ml,"262km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cf6u,2018-02-03T04:29:28.350Z,129.5,-6.827,148.27,4.5,mb,"235km WNW of Saumlaki, Indonesia",earthquake,reviewed,,0
+us1000cf6m,2018-02-03T03:45:22.180Z,-136.6078,59.8165,3.55,2.6,ml,"83km WNW of Skagway, Alaska",earthquake,reviewed,,0
+us1000cew6,2018-02-03T01:41:57.400Z,-149.3842,55.884,7.14,3.8,ml,"281km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cevm,2018-02-03T01:02:32.600Z,-89.0298,13.734,3.08,4.4,mb,"6km SSW of Tecoluca, El Salvador",earthquake,reviewed,20,0
+us1000ceuw,2018-02-02T23:30:02.240Z,85.087,-41.6706,10,5.1,mb,Southeast Indian Ridge,earthquake,reviewed,,0
+us1000ceur,2018-02-02T22:52:20.110Z,-114.601,44.2678,10,2.5,ml,"39km SW of Challis, Idaho",earthquake,reviewed,,0
+us1000ceta,2018-02-02T22:25:55.370Z,128.7954,-7.5723,154.46,4.4,mb,"281km W of Saumlaki, Indonesia",earthquake,reviewed,,0
+us1000ceqp,2018-02-02T21:16:10.260Z,158.797,-8.1536,148.34,5.1,mb,"28km WSW of Dadali, Solomon Islands",earthquake,reviewed,,0
+us1000cep8,2018-02-02T20:33:58.670Z,-179.4982,-22.3395,547.18,4.8,mb,"204km SSW of Ndoi Island, Fiji",earthquake,reviewed,,0
+us1000cedn,2018-02-02T17:05:52.730Z,-104.6184,40.4512,6.44,2.2,ml,"8km ENE of Greeley, Colorado",earthquake,reviewed,,0
+us1000cect,2018-02-02T15:44:51.310Z,5.5733,73.0195,10,4.4,mb,Greenland Sea,earthquake,reviewed,,0
+us1000ceb4,2018-02-02T12:55:05.590Z,-175.6578,-65.8617,10,5.2,mb,"260km NE of Scott Island Bank, Antarctica",earthquake,reviewed,,0
+us1000ceay,2018-02-02T12:40:17.150Z,-87.7257,11.2106,10,4.6,mb,"146km WSW of Masachapa, Nicaragua",earthquake,reviewed,1,0
+us1000cftj,2018-02-02T12:22:39.510Z,-90.5542,15.3622,10,3.9,ml,"12km W of Santa Cruz Verapaz, Guatemala",earthquake,reviewed,3,0
+us1000ce9r,2018-02-02T11:37:53.320Z,-175.635,-65.8111,10,6,mww,"265km NE of Scott Island Bank, Antarctica",earthquake,reviewed,,0
+us1000ce9l,2018-02-02T11:36:09.330Z,-68.762,-21.0853,144.03,4.5,mb,"153km N of Calama, Chile",earthquake,reviewed,,0
+us1000ce8z,2018-02-02T10:22:05.650Z,-173.5368,-18.5066,10,4.9,mb,"49km ENE of Neiafu, Tonga",earthquake,reviewed,1,0
+us1000ce8q,2018-02-02T10:04:51.150Z,-149.3356,56.3627,20.93,3.9,mb,"244km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cftd,2018-02-02T09:20:44.990Z,76.8717,43.1316,10,3.8,mb,"14km SSW of Almaty, Kazakhstan",earthquake,reviewed,8,0
+us1000ce82,2018-02-02T09:14:59.190Z,-69.0371,-20.4304,134.67,4.1,mb,"117km ESE of Iquique, Chile",earthquake,reviewed,,0
+us1000ce80,2018-02-02T09:13:30.400Z,-97.5187,36.2804,6.75,2.6,mb_lg,"20km W of Perry, Oklahoma",earthquake,reviewed,4,0
+us1000ce7r,2018-02-02T08:03:59.300Z,-35.1783,53.1545,10,4.7,mb,Reykjanes Ridge,earthquake,reviewed,,0
+us1000ce6s,2018-02-02T07:02:26.330Z,-139.8331,61.178,1.69,2.5,ml,"134km WNW of Haines Junction, Canada",earthquake,reviewed,,0
+us1000ce69,2018-02-02T06:23:56.230Z,-35.1364,53.1471,10,5.1,mww,Reykjanes Ridge,earthquake,reviewed,,0
+us1000cfke,2018-02-02T06:00:37.000Z,-65.85,46.14,2,2.1,mb_lg,"53km NNW of Sussex, Canada",earthquake,reviewed,,0
+us1000cf7u,2018-02-02T05:45:47.000Z,-65.85,46.16,2,2.6,mb_lg,"55km NNW of Sussex, Canada",earthquake,reviewed,,0
+us1000ce5t,2018-02-02T05:43:34.520Z,133.9625,-5.3473,33.71,4.9,mb,"54km NNW of Dobo, Indonesia",earthquake,reviewed,,0
+us1000ce58,2018-02-02T03:58:59.450Z,-95.0188,16.1547,35,4.3,mb,"5km SSW of San Mateo del Mar, Mexico",earthquake,reviewed,,0
+us1000ce2h,2018-02-02T00:20:42.860Z,125.2095,-0.2312,51.2,5.5,mww,"138km SE of Modayag, Indonesia",earthquake,reviewed,,0
+us1000ce18,2018-02-01T23:13:54.440Z,-69.9474,-31.5181,106.91,5.2,mww,"55km WSW of Calingasta, Argentina",earthquake,reviewed,12,0
+us1000cf7r,2018-02-01T22:46:41.000Z,-65.84,46.14,2,2.2,mb_lg,"53km NNW of Sussex, Canada",earthquake,reviewed,,0
+us1000cdzt,2018-02-01T22:28:07.780Z,128.6513,-6.4331,337.72,4.3,mb,Banda Sea,earthquake,reviewed,,0
+us1000cdxx,2018-02-01T21:15:23.140Z,-150.1711,56.0622,16.73,4.3,mb,"235km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000ce6e,2018-02-01T21:00:13.000Z,-65.84,46.15,2,2.6,mb_lg,"54km NNW of Sussex, Canada",earthquake,reviewed,,0
+us1000cduz,2018-02-01T19:23:27.840Z,167.9779,-15.8045,152.63,4.6,mb,"69km ENE of Norsup, Vanuatu",earthquake,reviewed,,0
+us1000cdtm,2018-02-01T18:18:37.500Z,-149.2348,55.6829,10.48,4.2,mb,Gulf of Alaska,earthquake,reviewed,,0
+us1000cdq5,2018-02-01T15:37:53.780Z,141.9655,37.2118,25.62,4.5,mb,"90km ESE of Namie, Japan",earthquake,reviewed,,0
+us1000cdp4,2018-02-01T13:40:28.160Z,-139.8335,61.172,5,3.8,ml,"134km WNW of Haines Junction, Canada",earthquake,reviewed,,0
+us1000cdp2,2018-02-01T13:31:44.590Z,-110.841,43.1318,5,3.4,ml,"17km SSW of Hoback, Wyoming",earthquake,reviewed,46,0
+us1000cdnx,2018-02-01T13:01:25.230Z,-149.4642,56.1421,17.64,3.7,ml,"256km SE of Kodiak, Alaska",earthquake,reviewed,,0
+us1000cdn0,2018-02-01T11:05:50.540Z,-177.3954,-16.645,10,6,mww,"272km SSE of Sigave, Wallis and Futuna",earthquake,reviewed,,0
+us1000cdnc,2018-02-01T10:59:57.940Z,-177.2451,-16.3907,10,5.4,mww,"251km SSE of Sigave, Wallis and Futuna",earthquake,reviewed,,0
+us1000cdl2,2018-02-01T07:54:11.120Z,-104.8007,36.9259,4.76,2.7,mb_lg,"32km W of Raton, New Mexico",earthquake,reviewed,,0
+us1000cdkp,2018-02-01T06:48:12.250Z,129.4134,28.0626,46.7,4.4,mb,"34km SSW of Naze, Japan",earthquake,reviewed,,0
+us1000cdkc,2018-02-01T06:20:40.840Z,125.4204,-4.5834,498.01,4.6,mb,"150km SW of Leksula, Indonesia",earthquake,reviewed,,0
+us1000cdk6,2018-02-01T05:35:51.680Z,-79.1473,-8.4454,59.18,4.3,mb,"30km SW of Salaverry, Peru",earthquake,reviewed,18,0
+us1000cdk1,2018-02-01T04:47:00.510Z,-77.7592,-1.6166,186.05,4.5,mb,"21km ENE of Palora, Ecuador",earthquake,reviewed,,0
+us1000cdjw,2018-02-01T04:18:30.970Z,-140.8504,-56.9349,10,5.4,mb,Pacific-Antarctic Ridge,earthquake,reviewed,,0
+us1000cdin,2018-02-01T01:47:34.010Z,9.9224,47.1899,10,3.8,ml,"4km N of Innerbraz, Austria",earthquake,reviewed,3,0
+us1000cdhv,2018-02-01T00:12:56.210Z,-74.0738,-37.4597,10,4.9,mww,"41km WNW of Lebu, Chile",earthquake,reviewed,4,0
+us1000cdgu,2018-01-31T23:13:21.590Z,-77.6944,-1.7559,18.66,5.2,mb,"27km ESE of Palora, Ecuador",earthquake,reviewed,22,0
+us1000cdef,2018-01-31T21:29:10.160Z,45.7439,33.6339,10,4.1,mb,"21km SE of Mandali, Iraq",earthquake,reviewed,5,0
+us1000cdbe,2018-01-31T19:15:51.660Z,164.3154,-10.7783,10,5.3,mb,"166km W of Lata, Solomon Islands",earthquake,reviewed,,0
+us1000cda3,2018-01-31T18:25:52.970Z,-5.2364,83.0126,10,4.9,mb,"235km NE of Nord, Greenland",earthquake,reviewed,,0
+us2000crtw,2018-01-31T16:53:56.400Z,-97.3671,36.9518,8.065,2.5,ml,"17km NNW of Blackwell, Oklahoma",earthquake,reviewed,1,0
+us2000crtp,2018-01-31T16:41:52.830Z,-79.6614,7.4777,10,5.1,mb,"41km E of Pedasi, Panama",earthquake,reviewed,7,0
+us2000crtj,2018-01-31T16:37:06.080Z,-79.6307,7.2307,10,5.7,mww,"55km SE of Pedasi, Panama",earthquake,reviewed,30,0
+us2000crse,2018-01-31T15:26:51.360Z,-164.2636,5.03,13.95,5.1,mb,"Line Islands, Kiribati region",earthquake,reviewed,,0
+us2000crrd,2018-01-31T14:32:57.100Z,124.4853,11.8444,10,4.5,mb,"9km SSE of Santo Nino, Philippines",earthquake,reviewed,,0
+us2000crq6,2018-01-31T11:49:39.210Z,147.218,-6.9339,74.7,5.6,mww,"34km SE of Lae, Papua New Guinea",earthquake,reviewed,9,1
+us2000crps,2018-01-31T11:01:38.980Z,70.273,36.4981,212.38,4,mb,"38km ESE of Farkhar, Afghanistan",earthquake,reviewed,,0
+us2000crmu,2018-01-31T07:07:00.230Z,70.8155,36.5432,191.19,6.1,mww,"35km S of Jarm, Afghanistan",earthquake,reviewed,438,0
+us2000crmd,2018-01-31T05:57:30.620Z,66.3263,26.2946,10,4.3,mb,"7km NNE of Bela, Pakistan",earthquake,reviewed,,0
+us2000crle,2018-01-31T03:13:14.380Z,155.8581,-6.9796,82.18,5.3,mww,"84km SSE of Panguna, Papua New Guinea",earthquake,reviewed,,1
+us1000cdk7,2018-01-31T02:31:03.000Z,-65.84,46.14,2,2.2,mb_lg,"53km NNW of Sussex, Canada",earthquake,reviewed,,0
+us2000crl8,2018-01-31T02:16:57.350Z,-175.7709,-28.3222,10,4.7,mb,"232km ENE of Raoul Island, New Zealand",earthquake,reviewed,,0
+us1000cdjq,2018-01-31T02:07:46.860Z,-104.8072,36.8543,4.1,2,ml,"33km W of Raton, New Mexico",earthquake,reviewed,,0
+us2000crkq,2018-01-31T02:00:31.800Z,118.7906,-7.8628,15.18,5.3,mb,"50km NNW of Sangiang, Indonesia",earthquake,reviewed,4,0

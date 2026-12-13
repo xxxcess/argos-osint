@@ -798,7 +798,6 @@ impl State {
         self.bbk.pending_viewer = None;
         self.bbk.pending_pause = None;
         self.navigate_destination(crate::app::Page::Workstation, tx);
-        self.restore_workstation_scroll(tx);
         // The catalog can change while a game is open.
         let apps = listed_apps(&self.bbk.apps);
         let target = match apps
@@ -812,7 +811,13 @@ impl State {
             Some(_) => "workstation-app-open",
             None => "nav-workstation",
         };
-        tx.scroll_into_view(target);
+        // Rune applies explicit offsets after reveals. Restoring the old offset here
+        // can hide the launcher when the catalog or Health layout has changed.
+        if target == "nav-workstation" {
+            self.restore_workstation_scroll(tx);
+        } else {
+            tx.scroll_into_view(target);
+        }
         tx.focus(target, tx.focus_visible());
     }
 
@@ -3200,7 +3205,13 @@ mod tests {
             focused.and_then(|element| element.key.as_deref()),
             Some(target)
         );
-        assert!(focused.unwrap().visible[3] > 0.0, "{target} is off screen");
+        let control = focused.unwrap();
+        assert!(
+            control.visible[3] > 0.0,
+            "{target} is off screen at {:?}, visible {:?}",
+            control.rect,
+            control.visible
+        );
     }
 
     fn launcher_key(app: &mut rune::Runtime<State>, key: rune::Key, shift: bool, target: &str) {

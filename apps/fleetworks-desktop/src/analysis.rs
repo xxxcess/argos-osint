@@ -972,6 +972,8 @@ impl State {
                         .cloned()
                         .collect()
                 }),
+                // Plain rows have a position but no row-specific source IDs.
+                Some(FindingData::Table { rows, .. }) => rows.get(mark).map(|_| Vec::new()),
                 _ => None,
             }
         };
@@ -2170,6 +2172,39 @@ mod tests {
                 .selected_mark,
             Some(0),
         );
+    }
+
+    #[test]
+    fn studio_saved_evidence_keeps_the_selected_comparison_row() {
+        for size in [(1280.0, 800.0), (640.0, 480.0)] {
+            let mut runtime = runtime("studio-suppliers", size);
+            if size.0 == 640.0 {
+                press(&mut runtime, "analysis-studio-findings");
+            }
+            press(&mut runtime, "analysis-studio-finding-1");
+            press(&mut runtime, "analysis-studio-table-row-2");
+            press(&mut runtime, SOURCE_EXAMPLES_KEY);
+            assert!(runtime.find("analysis-product-dialog").is_some());
+            let elements = runtime.elements();
+            let selected = elements
+                .iter()
+                .position(|element| {
+                    element.key.as_deref() == Some("analysis-selected-evidence-row")
+                })
+                .expect("the selected comparison should be marked in saved evidence");
+            for value in ["tax_id", "T-101", "T-208"] {
+                assert!(
+                    elements.iter().any(|element| {
+                        element.parent == Some(selected)
+                            && element
+                                .text
+                                .as_deref()
+                                .is_some_and(|text| text.ends_with(value))
+                    }),
+                    "missing {value} in the selected row at {size:?}"
+                );
+            }
+        }
     }
 
     #[test]

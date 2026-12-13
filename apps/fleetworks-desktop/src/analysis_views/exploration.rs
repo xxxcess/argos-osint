@@ -1537,6 +1537,7 @@ fn evidence_inspector(
         }
     } else if let Some(FindingData::Table { columns, rows }) = &finding.data {
         if let Some(row) = selected.and_then(|index| rows.get(index)) {
+            source_mark = selected;
             content = content.children(
                 columns
                     .iter()

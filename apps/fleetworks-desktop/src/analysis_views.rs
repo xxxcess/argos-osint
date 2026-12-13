@@ -2300,7 +2300,11 @@ fn finding_row(
                 columns,
                 rows,
                 compact,
-                mark.and_then(|mark| mark.table_row),
+                if finding.chart.is_some() {
+                    mark.and_then(|mark| mark.table_row)
+                } else {
+                    selected
+                },
                 kit,
             ),
             FindingData::Graph { nodes, edges } => graph(nodes, edges, selected, kit),
@@ -2495,7 +2499,7 @@ fn value_table(
         if selected == Some(row_index) {
             record = record
                 .key("analysis-selected-evidence-row")
-                .label("Selected chart value")
+                .label("Selected evidence row")
                 .border(1.0, kit.c.border_focus);
         }
         for (index, value) in row.iter().enumerate() {

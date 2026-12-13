@@ -282,5 +282,66 @@ pub(super) async fn run(
         eprintln!("Dataset Studio regression passed: {name} · {count} stored rows");
         results.push(run);
     }
+    results.push(Box::pin(opaque_link_review(client, directory, registration_id)).await);
     results
+}
+
+async fn opaque_link_review(
+    client: &Client,
+    directory: &Path,
+    registration_id: &str,
+) -> AnalysisRun {
+    use std::fmt::Write;
+    let path = directory.join("opaque-links.csv");
+    let mut csv = String::from("a,b,c,d,e\n");
+    for i in 0..384 {
+        writeln!(csv, "{i},G{},{}.25,E{},C{}", i % 3, i % 13, i / 3, i / 3).unwrap();
+    }
+    tokio::fs::write(&path, csv).await.unwrap();
+    let dataset = client
+        .upload_analysis_csv(
+            tokio::fs::File::open(&path).await.unwrap(),
+            "Opaque fields".into(),
+            CsvDelimiter::Comma,
+        )
+        .await
+        .unwrap();
+    tokio::fs::remove_file(&path).await.unwrap();
+    let scope = AnalysisScope::new(dataset.key, dataset.revision);
+    let profile = await_dataset_profile(client, &scope).await;
+    let link = profile
+        .products
+        .iter()
+        .find(|p| p.lens == Lens::EntityLinkReview)
+        .unwrap();
+    assert_eq!(link.fields, ["d", "e"]);
+    let request = AnalysisRequest::ExplorationStart {
+        scope,
+        registration_id: registration_id.to_owned(),
+        request_id: "studio-opaque-links".to_owned(),
+    };
+    let AnalysisResponse::Exploration(Some(started)) = client.analysis(request).await.unwrap()
+    else {
+        panic!("no exploration for opaque identifiers")
+    };
+    assert!(started
+        .context
+        .policy_version
+        .starts_with("deep-sets-sample-v1:"));
+    let run =
+        await_analysis_with_timeout(client, &started.run.job_id, Duration::from_secs(180)).await;
+    assert_eq!(run.lens, Lens::EntityLinkReview);
+    assert_eq!(run.scope.fields, link.fields);
+    assert!(run
+        .receipts
+        .iter()
+        .any(|r| r.stage == Stage::Verify && r.status == StageStatus::Complete));
+    assert!(run.findings.iter().any(|f| {
+        f.title == "Highest-ranked candidate"
+            && f.verification == Verification::Inferred
+            && f.evidence.len() == 2
+    }));
+    verify_analysis_latest(client, &run).await;
+    eprintln!("Dataset Studio opaque link review passed with 384 rows");
+    run
 }

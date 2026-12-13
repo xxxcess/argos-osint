@@ -11,6 +11,10 @@ mod eligibility;
 #[path = "../../../crates/argos-osint-core/src/storage/analysis/profile/recommendation.rs"]
 mod recommendation;
 
+#[cfg(test)]
+#[path = "value_tests.rs"]
+mod value_tests;
+
 use std::io;
 use std::io::Write;
 use std::path::Path;
@@ -58,7 +62,7 @@ const LINKS: [&str; 4] = ["paired", "disjoint", "unique", "partial"];
 // Vary period support, group cardinality, name hints, correlated omissions,
 // group composition and the density of corroborated versus spurious links.
 // Source seeds are separated before generating rows or selecting the sample.
-fn scenario(seed: usize, split: &'static str) -> Result<Scenario> {
+fn scenario(seed: usize, split: &'static str, export: bool) -> Result<Scenario> {
     let shift = SHIFTS[seed % SHIFTS.len()];
     let links = LINKS[seed / SHIFTS.len() % LINKS.len()];
     let mut state = (seed as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
@@ -155,7 +159,24 @@ fn scenario(seed: usize, split: &'static str) -> Result<Scenario> {
     }
     profile.rows_profiled = count as u64;
     let mut examples = Vec::new();
-    for config in recommendation::combined_configs(&profile) {
+    let mut candidates: Vec<_> = recommendation::combined_configs(&profile).collect();
+    // Keep the fixed two-attribute proposal for offline supervision, including
+    // disjoint negatives the runtime now rejects. Validation only replays actual
+    // planner proposals. Both routes still run recipe and publication checks.
+    if export {
+        candidates.retain(|config| config.lens != Lens::EntityLinkReview);
+        if profile.columns[3..].iter().all(|c| c.comparable_block()) {
+            let mut scope = profile.scope.clone();
+            scope.fields = dataset.fields[3..].to_vec();
+            candidates.push(ProductBuildConfig::new(
+                scope,
+                Lens::EntityLinkReview,
+                fleetworks_contracts::analysis::RunMode::Continue,
+                profile.job_id.clone(),
+            ));
+        }
+    }
+    for config in candidates {
         let Ok(plan) = recommendation::plan(&profile, config)? else {
             continue;
         };
@@ -226,7 +247,25 @@ fn verify(dataset: &DatasetRef, rows: &[AnalysisRow], config: &ProductBuildConfi
                 .iter()
                 .find(|r| r.id == *a)
                 .zip(window.iter().find(|r| r.id == *b))
-                .is_some_and(|(left, right)| left.values[3..] == right.values[3..])
+                .is_some_and(|(left, right)| {
+                    scope.fields.len() >= 2
+                        && scope.fields.iter().all(|field| {
+                            dataset
+                                .fields
+                                .iter()
+                                .position(|f| f == field)
+                                .is_some_and(|i| {
+                                    left.values[i]
+                                        .as_deref()
+                                        .zip(right.values[i].as_deref())
+                                        .is_some_and(|(a, b)| {
+                                            !a.trim().is_empty()
+                                                && a.trim().to_lowercase()
+                                                    == b.trim().to_lowercase()
+                                        })
+                                })
+                        })
+                })
     }))
 }
 
@@ -249,7 +288,7 @@ pub(crate) fn run(validate: Option<&Path>) -> Result<()> {
         for first in (start..start + count).step_by(24) {
             let cases = (first..first + 24)
                 .into_par_iter()
-                .map(|seed| scenario(seed, split))
+                .map(|seed| scenario(seed, split, model.is_none()))
                 .collect::<Result<Vec<_>>>()?;
             for case in cases {
                 if let Some(model) = &model {

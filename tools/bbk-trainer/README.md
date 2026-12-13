@@ -192,3 +192,7 @@ OPENBLAS_NUM_THREADS=1 python3 tools/bbk-trainer/neural/sampled_policy.py "$out/
 ```
 
 Each candidate is scored before selection. A change needs an observed, verified comparison. A link needs two corroborating fields in the top published pair. A successful link score supports review only. The training objective is binary cross entropy, with separate mean-pooled column and pair encoders. The exporter rejects unsupported selections, missing parity probes, inadequate recall or insufficient coverage of either lens. CI replays the bundled weights in Rust. An abstention allows the existing rules to choose a plan.
+
+### Field selection checks
+
+The runtime tests candidate pairs on the bounded joint sample before the model scores them. Run `python3 scripts/agent_cargo.py test --locked -p bbk-trainer -- sampled::value_tests` to check anonymous and reordered headers, competing attributes, conflict controls, coverage and publication. The offline fixture exporter preserves explicit two-attribute training proposals, including disjoint negative examples. The `--validate` run uses current automatic proposals. Compare the CSV and feature semantics before replacing a checkpoint.

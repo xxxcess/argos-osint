@@ -63,17 +63,12 @@ impl Checkpoint {
             "cancelled" => RunStatus::Cancelled,
             _ => RunStatus::Queued,
         };
+        let products = recommendation::profile_products(&self, status == RunStatus::Completed);
         let mut profile = DatasetProfile::new(self.job_id, self.total_rows, &[]);
         profile.status = status;
         profile.rows_profiled = self.rows_profiled;
         profile.columns = self.columns.iter().map(ColumnFacts::view).collect();
-        profile.products = eligibility::products(
-            &self.scope.dataset,
-            &self.columns,
-            self.rows_profiled,
-            self.stored_value_bytes,
-            status == RunStatus::Completed,
-        );
+        profile.products = products;
         profile.failure_reason = match status {
             RunStatus::Failed => {
                 Some("Profiling stopped before the dataset was verified.".to_owned())

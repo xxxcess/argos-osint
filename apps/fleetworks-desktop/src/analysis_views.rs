@@ -367,7 +367,9 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         Load::Loading => {
             options = options.child(quiet("Reading file headers…", kit).role("status"));
         }
-        Load::Failed(error) => options = options.child(quiet(error, kit).wrap_anywhere()),
+        Load::Failed(error) => {
+            options = options.child(quiet(error, kit).role("status").wrap_anywhere());
+        }
         _ => {}
     }
     options = options.child(
@@ -395,17 +397,15 @@ fn import_page(state: &State, preferences: ViewPreferences, kit: &Kit) -> El {
         );
     }
     if let Some(error) = &csv.error {
-        options = options
-            .child(glyph_label(
-                &icons::ALERT,
-                line(error, kit)
-                    .role("alert")
-                    .key("analysis-import-error")
-                    .shrink()
-                    .wrap_anywhere(),
-                kit,
-            ))
-            .child(quiet("Reselect the file or set its delimiter.", kit).wrap());
+        options = options.child(glyph_label(
+            &icons::ALERT,
+            line(error, kit)
+                .role("alert")
+                .key("analysis-import-error")
+                .shrink()
+                .wrap_anywhere(),
+            kit,
+        ));
     }
     rune::col()
         .key("analysis-import")

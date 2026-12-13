@@ -28,6 +28,7 @@ use fleetworks_contracts::analysis::DATASET_ANALYSIS_FEATURE;
 use fleetworks_contracts::analysis::MAX_ANALYSIS_FIELD_BYTES;
 use fleetworks_contracts::context::Permission;
 use fleetworks_contracts::Client;
+use fleetworks_contracts::ClientError;
 use rune::FileDialogOptions;
 use rune::Tx;
 
@@ -581,7 +582,10 @@ impl State {
                 client
                     .upload_analysis_csv(file, title, delimiter)
                     .await
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| match error {
+                        ClientError::Status(422) => "CSV validation failed. Check that the file is UTF-8, has a header row, and uses the selected delimiter, then try again.".to_owned(),
+                        _ => error.to_string(),
+                    })
             },
             move |state, result| {
                 state.analysis.csv.uploading = false;
